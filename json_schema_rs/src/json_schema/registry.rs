@@ -613,6 +613,33 @@ impl<'r> Node<'r> {
     }
 }
 
+/// Whether `dialect` reads a plain-name fragment of an id as an anchor (drafts 4 to 7).
+fn reads_id_anchors(dialect: Dialect) -> bool {
+    dialect.keyword("$anchor").is_none()
+}
+
+/// The anchor the id of `node`, which opens a resource of `dialect` with the id `id` (whose
+/// part before `#` is `resource_part`), declares in that draft, beside what the enclosing draft
+/// reads: the resource is processed with its own dialect (2020-12 core §9.3.2), so a draft 4–7
+/// resource inside a 2019-09 or later one is named `a` by the fragment of its own id keyword
+/// (`$id`, or draft 4's `id`) when that names the same resource.
+fn own_draft_anchor<'r>(
+    node: Node<'r>,
+    id: &'r str,
+    resource_part: &str,
+    dialect: Dialect,
+) -> Option<&'r str> {
+    if !reads_id_anchors(dialect) {
+        return None;
+    }
+    let own: &'r str = match dialect.id_keyword() {
+        "$id" => id,
+        keyword => node.get_str(keyword)?,
+    };
+    let (own_resource, fragment) = own.split_once('#')?;
+    (own_resource == resource_part).then_some(fragment)
+}
+
 /// The references `node` makes that the registry resolves: `$ref`, and, where `dialect` defines
 /// them, `$dynamicRef` and `$recursiveRef` (which first resolve like `$ref`) and `#` for a
 /// `$recursiveAnchor: true` (its resource root is the target of a dynamic `$recursiveRef`).
@@ -1293,6 +1320,17 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         resource.anchors.insert(name.to_string(), pointer);
     }
 
+    /// The dialect of the resource `node` opens in `document`, inside a resource of `dialect`:
+    /// its own `$schema`, unless the settings force a spec version.
+    fn resource_dialect(&mut self, node: Node<'_>, document: usize, dialect: Dialect) -> Dialect {
+        let settings: DialectSettings = self.dialect_settings(document);
+        if settings.forced_spec_version.is_some() {
+            return dialect;
+        }
+        let own: Dialect = self.dialect_for_schema_uri(node.schema_uri(), dialect);
+        settings.apply_overrides(own)
+    }
+
     /// Walks every schema position under `node` (at `base_pointer` in `document`, whose parent
     /// scope is `parent_scope`), registering resources and anchors and queueing `$ref`s.
     fn discover(
@@ -1331,6 +1369,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     Some((resource_part, fragment)) => (resource_part, Some(fragment)),
                     None => (id, None),
                 };
+                let mut anchor: Option<&str> = fragment.filter(|_| reads_id_anchors(dialect));
                 let base: &Uri = &self.registry.resources[parent_scope.0].uri;
                 let resolved: Option<Uri> = if resource_part.is_empty() {
                     None
@@ -1348,13 +1387,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     }
                 };
                 if let Some(uri) = resolved {
-                    let settings: DialectSettings = self.dialect_settings(document);
-                    let node_dialect: Dialect = if settings.forced_spec_version.is_some() {
-                        dialect
-                    } else {
-                        let own: Dialect = self.dialect_for_schema_uri(node.schema_uri(), dialect);
-                        settings.apply_overrides(own)
-                    };
+                    let node_dialect: Dialect = self.resource_dialect(node, document, dialect);
+                    if anchor.is_none() {
+                        anchor = own_draft_anchor(node, id, resource_part, node_dialect);
+                    }
                     let pointer: Vec<String> = materialise(&paths, path);
                     scope = match self.existing_at(&uri, document, &pointer) {
                         Some(existing) => existing,
@@ -1364,9 +1400,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         .child_ids
                         .insert(id.to_string(), scope);
                 }
-                let older_than_2019: bool = dialect.keyword("$anchor").is_none();
-                if let Some(name) = fragment
-                    && older_than_2019
+                if let Some(name) = anchor
                     && !name.is_empty()
                     && !name.starts_with('/')
                 {
@@ -3412,6 +3446,120 @@ mod tests {
             .pointer
             .to_vec();
         let expected: Vec<String> = vec!["$defs".to_string(), "A".to_string()];
+        assert_eq!(expected, actual);
+    }
+
+    // --- Anchors in the id of an embedded resource of another draft ---
+
+    /// Whether `instance` is valid against the single document `root`, or the registry's build
+    /// errors.
+    fn is_valid_alone(root: &Value, instance: &Value) -> Result<bool, Vec<RegistryError>> {
+        let root: JsonSchema = parse(root);
+        let registry: Registry<'_> = Registry::builder()
+            .build(&root)
+            .map_err(RegistryErrors::into_vec)?;
+        Ok(validate_compiled(&registry, instance).is_ok())
+    }
+
+    /// A 2020-12 root that references `x.json#a`, with the embedded resource `embedded` under
+    /// `$defs`.
+    fn root_embedding(embedded: &Value) -> Value {
+        json!({"$ref": "x.json#a", "$defs": {"x": embedded}})
+    }
+
+    #[test]
+    fn draft7_resource_in_a_2020_root_declares_the_anchor_of_its_id() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_resource_in_a_2020_root_declares_the_anchor_of_its_id() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "$id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!("s"));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(true);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_declares_the_anchor_of_its_own_id() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "$id": "x.json",
+            "id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    /// The build error of [`root_embedding`]'s `$ref` when `x.json` declares no anchor `a`.
+    fn no_embedded_anchor_error() -> Result<bool, Vec<RegistryError>> {
+        Err(vec![RegistryError::UnresolvableRef {
+            ref_str: "x.json#a".to_string(),
+            location: String::new(),
+            target: "json-schema:///x.json#a".to_string(),
+            reason: "no anchor \"a\" in \"json-schema:///x.json\"".to_string(),
+        }])
+    }
+
+    #[test]
+    fn draft4_resource_id_naming_another_resource_declares_no_anchor() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "$id": "x.json",
+            "id": "y.json#a",
+            "type": "string"
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = no_embedded_anchor_error();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_resource_in_a_2020_root_declares_no_anchor_from_its_id() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = no_embedded_anchor_error();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_resource_declares_no_anchor_from_its_id() {
+        let root: Value = root_embedding(&json!({"$id": "x.json#a", "type": "string"}));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = no_embedded_anchor_error();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_resource_in_a_draft7_root_declares_the_anchor_of_its_id() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "allOf": [{"$ref": "x.json#a"}],
+            "definitions": {"x": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "x.json#a",
+                "type": "string"
+            }}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
         assert_eq!(expected, actual);
     }
 

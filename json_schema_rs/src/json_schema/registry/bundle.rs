@@ -1,7 +1,7 @@
 //! Bundling (2020-12 core §9.3): one document holding the root schema and every document its
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
-use super::{Node, Registry, Scope, Uri, resolve_uri, without_fragment};
+use super::{Node, Registry, Resource, Scope, Uri, resolve_uri, without_fragment};
 use crate::json_pointer::push_percent_encoded;
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::SchemaRef;
@@ -18,6 +18,9 @@ struct Part {
     canonical: Uri,
     /// The document's dialect (the dialect of its root resource).
     dialect: Dialect,
+    /// The anchor a draft 4–7 root id's plain-name fragment declares (`a` for `x.json#a`), as
+    /// written.
+    anchor: Option<String>,
 }
 
 impl Registry<'_> {
@@ -40,6 +43,10 @@ impl Registry<'_> {
     ///   document at `ü.json` or `%c3%bc.json`), in the host and query too.
     /// - An embedded document of another draft than the root's gets its `$schema`, and both
     ///   `id` and `$id` when the two drafts name a resource with different keywords.
+    /// - A draft 4–7 document whose root id has a path and an anchor (`x.json#a`) keeps the
+    ///   anchor in the fragment of its own draft's id keyword, and of the root's when the root is
+    ///   draft 4–7 too (a 2019-09 or later `$id` allows no fragment): a draft-4 document in a
+    ///   2020-12 root is embedded as `{"$schema": ..., "$id": "x.json", "id": "x.json#a", ...}`.
     /// - A draft 4, 6 or 7 document whose root has `$ref` ignores the `$id` beside it, so the
     ///   `$ref` moves into `allOf` (`{"$id": ..., "allOf": [{"$ref": ...}], "definitions":
     ///   ...}`). The schema means the same; error locations gain `/allOf/0`.
@@ -129,7 +136,13 @@ impl Registry<'_> {
         };
         for (part, value) in parts[1..].iter().zip(values) {
             let id: String = strict_reference(relative_uri(&root.canonical, &part.canonical));
-            let value: Value = embedded(value, &id, part.dialect, root.dialect);
+            let value: Value = embedded(
+                value,
+                &id,
+                part.anchor.as_deref(),
+                part.dialect,
+                root.dialect,
+            );
             let mut key: String = id.clone();
             let mut suffix: usize = 2;
             while container.contains_key(&key) {
@@ -180,10 +193,25 @@ impl Registry<'_> {
                     SchemaRef::Object(schema) => self.enter_node(scope, Node::Typed(schema)),
                     SchemaRef::Bool(_) => scope,
                 };
+                let resource: &Resource = &self.resources[scope.0];
+                // Drafts 4 to 7 name the root with its id's fragment; later drafts keep their
+                // `$anchor` in the document itself.
+                let anchor: Option<String> = if resource.dialect.keyword("$anchor").is_none() {
+                    resource
+                        .anchors
+                        .iter()
+                        .filter(|(_, pointer)| pointer.is_empty())
+                        .map(|(name, _)| name)
+                        .min()
+                        .cloned()
+                } else {
+                    None
+                };
                 Part {
                     document,
-                    canonical: without_fragment(&self.resources[scope.0].uri),
-                    dialect: self.resources[scope.0].dialect,
+                    canonical: without_fragment(&resource.uri),
+                    dialect: resource.dialect,
+                    anchor,
                 }
             })
             .collect()
@@ -191,8 +219,14 @@ impl Registry<'_> {
 }
 
 /// `value`, an embedded document of `dialect`, made a schema resource named `id` inside a root
-/// of `root_dialect`.
-fn embedded(value: Value, id: &str, dialect: Dialect, root_dialect: Dialect) -> Value {
+/// of `root_dialect`, its root named `anchor` too when given (a draft 4–7 plain-name fragment).
+fn embedded(
+    value: Value,
+    id: &str,
+    anchor: Option<&str>,
+    dialect: Dialect,
+    root_dialect: Dialect,
+) -> Value {
     let mut object: Map<String, Value> = match value {
         Value::Object(object) => object,
         Value::Bool(true) => Map::new(),
@@ -200,6 +234,7 @@ fn embedded(value: Value, id: &str, dialect: Dialect, root_dialect: Dialect) -> 
         other => return other,
     };
     if dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref") {
+        // The `$ref` made the root's id, and its anchor, ignored: `anchor` is `None`.
         let Value::Object(wrapped) = ref_into_all_of(Value::Object(object), Some(id), dialect)
         else {
             unreachable!("an object stays an object");
@@ -221,8 +256,18 @@ fn embedded(value: Value, id: &str, dialect: Dialect, root_dialect: Dialect) -> 
             Value::String(dialect.spec_version.schema_uri().to_string()),
         );
     }
+    // The anchor is written as each draft spells it: in the fragment of the document's own id
+    // keyword and of a draft 4–7 root's, never in a 2019-09 or later root's `$id`, which allows
+    // no fragment (2020-12 core §8.2.1); the document's own draft reads it from its own keyword.
+    let anchored: Option<String> = anchor.map(|anchor| format!("{id}#{anchor}"));
     for key in keys {
-        out.insert(key.to_string(), Value::String(id.to_string()));
+        let fragment_allowed: bool =
+            key == dialect.id_keyword() || root_dialect.keyword("$anchor").is_none();
+        let value: &str = match &anchored {
+            Some(anchored) if fragment_allowed => anchored,
+            _ => id,
+        };
+        out.insert(key.to_string(), Value::String(value.to_string()));
     }
     for (key, value) in object {
         out.entry(key).or_insert(value);
@@ -459,7 +504,7 @@ mod tests {
     use super::{relative_uri, strict_reference};
     use crate::json_pointer::push_uri_fragment;
     use crate::json_schema::json_schema::Schema;
-    use crate::json_schema::registry::{OfflineRetriever, Registry, Uri, parse_uri};
+    use crate::json_schema::registry::{OfflineRetriever, Registry, RegistryError, Uri, parse_uri};
     use crate::validator::CompiledSchema;
     use serde_json::{Value, json};
 
@@ -476,33 +521,77 @@ mod tests {
         registry.bundle().expect("bundle")
     }
 
+    /// Why a verdict could not be reached: the step that failed, with its error.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RoundTripError {
+        Parse(String),
+        Build(Vec<RegistryError>),
+        Compile(String),
+        Bundle(String),
+    }
+
+    /// The verdict of each instance, or why there is none.
+    type Verdicts = Result<Vec<bool>, RoundTripError>;
+
     /// The verdict of each of `instances` against `root` (read from [`ROOT_URI`] with
-    /// `documents`), then against its bundle alone, read from `bundle_uri` with no retrieval.
+    /// `documents`), then against its bundle alone, read from `bundle_uri` with no retrieval;
+    /// the step that failed in place of either.
     fn verdicts(
         root: &Value,
         documents: &[(&str, Value)],
         bundle_uri: &str,
         instances: &[Value],
-    ) -> (Vec<bool>, Vec<bool>) {
-        let schema: Schema = Schema::try_from(root).expect("parse root");
+    ) -> (Verdicts, Verdicts) {
+        match original_verdicts_and_bundle(root, documents, instances) {
+            Ok((original, bundle)) => (
+                Ok(original),
+                bundle_verdicts(&bundle, bundle_uri, instances),
+            ),
+            // No verdicts to compare: the original's error, against none, fails the test.
+            Err(error) => (Err(error), Ok(Vec::new())),
+        }
+    }
+
+    /// The verdict of each of `instances` against `root` (read from [`ROOT_URI`] with
+    /// `documents`), and its bundle.
+    fn original_verdicts_and_bundle(
+        root: &Value,
+        documents: &[(&str, Value)],
+        instances: &[Value],
+    ) -> Result<(Vec<bool>, Value), RoundTripError> {
+        let schema: Schema =
+            Schema::try_from(root).map_err(|e| RoundTripError::Parse(e.to_string()))?;
         let mut builder = Registry::builder().base_uri(ROOT_URI);
         for (uri, document) in documents {
             builder = builder.document(*uri, document.clone());
         }
-        let registry: Registry<'_> = builder.build(&schema).expect("build registry");
-        let original: CompiledSchema = CompiledSchema::new(&registry).expect("compile");
-        let bundled: Schema =
-            Schema::try_from(&registry.bundle().expect("bundle")).expect("parse bundle");
+        let registry: Registry<'_> = builder
+            .build(&schema)
+            .map_err(|e| RoundTripError::Build(e.into_vec()))?;
+        let compiled: CompiledSchema =
+            CompiledSchema::new(&registry).map_err(|e| RoundTripError::Compile(e.to_string()))?;
+        let bundle: Value = registry
+            .bundle()
+            .map_err(|e| RoundTripError::Bundle(e.to_string()))?;
+        Ok((
+            instances.iter().map(|i| compiled.is_valid(i)).collect(),
+            bundle,
+        ))
+    }
+
+    /// The verdict of each of `instances` against `bundle` alone, read from `bundle_uri` with no
+    /// retrieval.
+    fn bundle_verdicts(bundle: &Value, bundle_uri: &str, instances: &[Value]) -> Verdicts {
+        let schema: Schema =
+            Schema::try_from(bundle).map_err(|e| RoundTripError::Parse(e.to_string()))?;
         let registry: Registry<'_> = Registry::builder()
             .base_uri(bundle_uri)
             .retriever(OfflineRetriever)
-            .build(&bundled)
-            .expect("build bundle registry");
-        let bundled: CompiledSchema = CompiledSchema::new(&registry).expect("compile bundle");
-        (
-            instances.iter().map(|i| original.is_valid(i)).collect(),
-            instances.iter().map(|i| bundled.is_valid(i)).collect(),
-        )
+            .build(&schema)
+            .map_err(|e| RoundTripError::Build(e.into_vec()))?;
+        let compiled: CompiledSchema =
+            CompiledSchema::new(&registry).map_err(|e| RoundTripError::Compile(e.to_string()))?;
+        Ok(instances.iter().map(|i| compiled.is_valid(i)).collect())
     }
 
     fn uri(text: &str) -> Uri {
@@ -759,7 +848,7 @@ mod tests {
             json!({"tags": ["long"]}),
             json!({"tags": [1]}),
         ];
-        let (expected, actual): (Vec<bool>, Vec<bool>) =
+        let (expected, actual): (Verdicts, Verdicts) =
             verdicts(&root, &documents, ROOT_URI, &instances);
         assert_eq!(expected, actual);
     }
@@ -772,7 +861,7 @@ mod tests {
             json!({"type": "integer"}),
         )];
         let instances: [Value; 2] = [json!([1]), json!(["x"])];
-        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
             &root,
             &documents,
             "file:///elsewhere/bundle.json",
@@ -797,7 +886,7 @@ mod tests {
             }),
         )];
         let instances: [Value; 2] = [json!(1), json!("x")];
-        let (expected, actual): (Vec<bool>, Vec<bool>) =
+        let (expected, actual): (Verdicts, Verdicts) =
             verdicts(&root, &documents, ROOT_URI, &instances);
         assert_eq!(expected, actual);
     }
@@ -814,7 +903,7 @@ mod tests {
             }),
         )];
         let instances: [Value; 2] = [json!(0), json!(1)];
-        let (expected, actual): (Vec<bool>, Vec<bool>) =
+        let (expected, actual): (Verdicts, Verdicts) =
             verdicts(&root, &documents, ROOT_URI, &instances);
         assert_eq!(expected, actual);
     }
@@ -825,6 +914,7 @@ mod tests {
     const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
     const DRAFT7: &str = "http://json-schema.org/draft-07/schema#";
     const DRAFT2019: &str = "https://json-schema.org/draft/2019-09/schema";
+    const DRAFT2020: &str = "https://json-schema.org/draft/2020-12/schema";
 
     /// A string document at `https://example.com/schemas/<name>`, referenced by the root as
     /// `name`.
@@ -984,7 +1074,7 @@ mod tests {
     fn bundle_of_an_anchor_through_a_retrieval_uri_validates_like_the_documents() {
         let root: Value = json!({"$ref": "e.json#a"});
         let instances: [Value; 2] = [json!("s"), json!(1)];
-        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
             &root,
             &[anchored_renamed_document(false)],
             ROOT_URI,
@@ -1000,7 +1090,7 @@ mod tests {
             "items": {"$ref": "e.json#a"}
         });
         let instances: [Value; 2] = [json!(["s"]), json!([1])];
-        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
             &root,
             &[anchored_renamed_document(true)],
             ROOT_URI,
@@ -1265,13 +1355,13 @@ mod tests {
             json!({"query": 5}),
             json!({"nested": []}),
         ];
-        let (expected, actual): (Vec<bool>, Vec<bool>) =
+        let (expected, actual): (Verdicts, Verdicts) =
             verdicts(&root, &documents, ROOT_URI, &instances);
         assert_eq!(expected, actual);
     }
 
     /// The verdicts [`verdicts`] gives for [`renamed_draft_bundle`]'s documents.
-    fn renamed_draft_verdicts(schema: &str, id_keyword: &str) -> (Vec<bool>, Vec<bool>) {
+    fn renamed_draft_verdicts(schema: &str, id_keyword: &str) -> (Verdicts, Verdicts) {
         let root: Value = json!({"$schema": schema, "$ref": "e.json"});
         let documents: [(&str, Value); 1] = [(
             "https://example.com/schemas/e.json",
@@ -1287,25 +1377,25 @@ mod tests {
 
     #[test]
     fn draft4_non_ascii_bundle_validates_like_the_documents_it_holds() {
-        let (expected, actual): (Vec<bool>, Vec<bool>) = renamed_draft_verdicts(DRAFT4, "id");
+        let (expected, actual): (Verdicts, Verdicts) = renamed_draft_verdicts(DRAFT4, "id");
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn draft6_non_ascii_bundle_validates_like_the_documents_it_holds() {
-        let (expected, actual): (Vec<bool>, Vec<bool>) = renamed_draft_verdicts(DRAFT6, "$id");
+        let (expected, actual): (Verdicts, Verdicts) = renamed_draft_verdicts(DRAFT6, "$id");
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn draft7_non_ascii_bundle_validates_like_the_documents_it_holds() {
-        let (expected, actual): (Vec<bool>, Vec<bool>) = renamed_draft_verdicts(DRAFT7, "$id");
+        let (expected, actual): (Verdicts, Verdicts) = renamed_draft_verdicts(DRAFT7, "$id");
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn draft2019_non_ascii_bundle_validates_like_the_documents_it_holds() {
-        let (expected, actual): (Vec<bool>, Vec<bool>) = renamed_draft_verdicts(DRAFT2019, "$id");
+        let (expected, actual): (Verdicts, Verdicts) = renamed_draft_verdicts(DRAFT2019, "$id");
         assert_eq!(expected, actual);
     }
 
@@ -1317,7 +1407,7 @@ mod tests {
             json!({"type": "integer"}),
         )];
         let instances: [Value; 2] = [json!([1]), json!(["x"])];
-        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
             &root,
             &documents,
             "file:///elsewhere/bündle.json",
@@ -1337,6 +1427,565 @@ mod tests {
     fn strict_reference_percent_encodes_every_non_ascii_character_upper_case() {
         let expected: &str = "//ex%C3%A4mple.com/%C3%A9%25?%E6%97%A5#/%F0%9F%98%80";
         let actual: String = strict_reference("//exämple.com/é%25?日#/😀".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    // --- Root ids with a path and an anchor ---
+
+    /// A string document of draft `schema` whose root `id_keyword` is `id`.
+    fn string_document(schema: &str, id_keyword: &str, id: &str) -> Value {
+        json!({"$schema": schema, id_keyword: id, "type": "string"})
+    }
+
+    /// The bundle of a root of draft `root_schema` (2020-12 when `None`) whose `items` reference
+    /// `x.json#a`, where `x.json` is [`string_document`] with the root id `x.json#a`.
+    fn anchored_root_id_bundle(root_schema: Option<&str>, schema: &str, id_keyword: &str) -> Value {
+        let mut root: Value = json!({"items": {"$ref": "x.json#a"}});
+        if let Some(root_schema) = root_schema {
+            root["$schema"] = json!(root_schema);
+        }
+        bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(schema, id_keyword, "x.json#a"),
+            )],
+        )
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_is_kept_in_a_2020_root() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a"},
+            "$defs": {"x.json": {
+                "$schema": DRAFT4,
+                "$id": "x.json",
+                "id": "x.json#a",
+                "type": "string"
+            }}
+        });
+        let actual: Value = anchored_root_id_bundle(None, DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_root_id_anchor_is_kept_in_a_2020_root() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a"},
+            "$defs": {"x.json": {"$schema": DRAFT6, "$id": "x.json#a", "type": "string"}}
+        });
+        let actual: Value = anchored_root_id_bundle(None, DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_is_kept_in_a_2020_root() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#a", "type": "string"}}
+        });
+        let actual: Value = anchored_root_id_bundle(None, DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_is_kept_in_a_draft4_root() {
+        let expected: Value = json!({
+            "$schema": DRAFT4,
+            "items": {"$ref": "x.json#a"},
+            "definitions": {"x.json": {"$schema": DRAFT4, "id": "x.json#a", "type": "string"}}
+        });
+        let actual: Value = anchored_root_id_bundle(Some(DRAFT4), DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_is_kept_in_a_draft7_root() {
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "items": {"$ref": "x.json#a"},
+            "definitions": {"x.json": {"$schema": DRAFT7, "$id": "x.json#a", "type": "string"}}
+        });
+        let actual: Value = anchored_root_id_bundle(Some(DRAFT7), DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_is_kept_in_both_ids_in_a_draft7_root() {
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "items": {"$ref": "x.json#a"},
+            "definitions": {"x.json": {
+                "$schema": DRAFT4,
+                "$id": "x.json#a",
+                "id": "x.json#a",
+                "type": "string"
+            }}
+        });
+        let actual: Value = anchored_root_id_bundle(Some(DRAFT7), DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_is_kept_in_both_ids_in_a_draft4_root() {
+        let expected: Value = json!({
+            "$schema": DRAFT4,
+            "items": {"$ref": "x.json#a"},
+            "definitions": {"x.json": {
+                "$schema": DRAFT7,
+                "$id": "x.json#a",
+                "id": "x.json#a",
+                "type": "string"
+            }}
+        });
+        let actual: Value = anchored_root_id_bundle(Some(DRAFT4), DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_root_id_fragment_is_not_an_anchor_and_is_dropped() {
+        let root: Value = json!({"items": {"$ref": "x.json"}});
+        let expected: Value = json!({
+            "items": {"$ref": "x.json"},
+            "$defs": {"x.json": {"$schema": DRAFT2019, "$id": "x.json", "type": "string"}}
+        });
+        let actual: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(DRAFT2019, "$id", "x.json#a"),
+            )],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_ignored_beside_a_ref_declares_no_anchor() {
+        let root: Value = json!({"$schema": DRAFT7, "$ref": "x.json"});
+        let expected: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "x.json"}],
+            "definitions": {"x.json": {
+                "$schema": DRAFT7,
+                "$id": "x.json",
+                "allOf": [{"$ref": "#/definitions/n"}],
+                "definitions": {"n": {"type": "number"}}
+            }}
+        });
+        let actual: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/x.json",
+                json!({
+                    "$schema": DRAFT7,
+                    "$id": "x.json#a",
+                    "$ref": "#/definitions/n",
+                    "definitions": {"n": {"type": "number"}}
+                }),
+            )],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The bundle of a 2020-12 root that references `e.json#a` (the retrieval URI) and
+    /// `x.json#a` (the root id), where `e.json` is [`string_document`] with the root id
+    /// `x.json#a`.
+    fn anchored_renamed_root_id_bundle(schema: &str, id_keyword: &str) -> Value {
+        bundle(
+            &anchored_renamed_root_id_root(),
+            &[(
+                "https://example.com/schemas/e.json",
+                string_document(schema, id_keyword, "x.json#a"),
+            )],
+        )
+    }
+
+    fn anchored_renamed_root_id_root() -> Value {
+        json!({"properties": {
+            "by_retrieval_uri": {"$ref": "e.json#a"},
+            "then_by_id": {"$ref": "x.json#a"}
+        }})
+    }
+
+    /// [`anchored_renamed_root_id_bundle`], with `embedded` under `x.json`.
+    fn expected_anchored_renamed_root_id_bundle(embedded: &Value) -> Value {
+        json!({
+            "properties": {
+                "by_retrieval_uri": {"$ref": "x.json#a"},
+                "then_by_id": {"$ref": "x.json#a"}
+            },
+            "$defs": {"x.json": embedded}
+        })
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_is_kept_through_the_retrieval_uri_and_the_id() {
+        let expected: Value = expected_anchored_renamed_root_id_bundle(&json!({
+            "$schema": DRAFT4,
+            "$id": "x.json",
+            "id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Value = anchored_renamed_root_id_bundle(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_root_id_anchor_is_kept_through_the_retrieval_uri_and_the_id() {
+        let expected: Value = expected_anchored_renamed_root_id_bundle(&json!({
+            "$schema": DRAFT6,
+            "$id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Value = anchored_renamed_root_id_bundle(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_is_kept_through_the_retrieval_uri_and_the_id() {
+        let expected: Value = expected_anchored_renamed_root_id_bundle(&json!({
+            "$schema": DRAFT7,
+            "$id": "x.json#a",
+            "type": "string"
+        }));
+        let actual: Value = anchored_renamed_root_id_bundle(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_ascii_root_id_with_an_anchor_gets_a_strict_id_and_keeps_the_anchor() {
+        let root: Value = json!({"items": {"$ref": "ü.json#a"}});
+        let expected: Value = json!({
+            "items": {"$ref": "ü.json#a"},
+            "$defs": {"%C3%BC.json": {"$schema": DRAFT7, "$id": "%C3%BC.json#a", "type": "string"}}
+        });
+        let actual: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/ü.json",
+                string_document(DRAFT7, "$id", "ü.json#a"),
+            )],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- Root ids with a path and an anchor validate the same ---
+
+    /// [`verdicts`] for a root of draft `root_schema` (2020-12 when `None`) whose `items`
+    /// reference `x.json#a`, a string document of draft `schema` with the root id `x.json#a`.
+    fn anchored_root_id_verdicts(
+        root_schema: Option<&str>,
+        schema: &str,
+        id_keyword: &str,
+        bundle_uri: &str,
+    ) -> (Verdicts, Verdicts) {
+        let mut root: Value = json!({"items": {"$ref": "x.json#a"}});
+        if let Some(root_schema) = root_schema {
+            root["$schema"] = json!(root_schema);
+        }
+        verdicts(
+            &root,
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(schema, id_keyword, "x.json#a"),
+            )],
+            bundle_uri,
+            &[json!(["s"]), json!([1])],
+        )
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(None, DRAFT4, "id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(None, DRAFT6, "$id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(None, DRAFT7, "$id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_bundle_in_a_draft4_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(Some(DRAFT4), DRAFT4, "id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_bundle_in_a_draft4_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(Some(DRAFT4), DRAFT7, "$id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_bundle_in_a_draft7_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(Some(DRAFT7), DRAFT4, "id", ROOT_URI);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_id_anchor_bundle_validates_the_same_when_read_from_another_location() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_root_id_verdicts(None, DRAFT7, "$id", "file:///elsewhere/bundle.json");
+        assert_eq!(expected, actual);
+    }
+
+    /// [`verdicts`] for [`anchored_renamed_root_id_root`], with `e.json` a string document of
+    /// draft `schema` with the root id `x.json#a`.
+    fn anchored_renamed_root_id_verdicts(schema: &str, id_keyword: &str) -> (Verdicts, Verdicts) {
+        verdicts(
+            &anchored_renamed_root_id_root(),
+            &[(
+                "https://example.com/schemas/e.json",
+                string_document(schema, id_keyword, "x.json#a"),
+            )],
+            ROOT_URI,
+            &[
+                json!({"by_retrieval_uri": "s", "then_by_id": "s"}),
+                json!({"by_retrieval_uri": 1}),
+                json!({"then_by_id": 1}),
+            ],
+        )
+    }
+
+    #[test]
+    fn draft4_root_id_anchor_through_the_retrieval_uri_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_renamed_root_id_verdicts(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_root_id_anchor_through_the_retrieval_uri_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_renamed_root_id_verdicts(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_through_the_retrieval_uri_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            anchored_renamed_root_id_verdicts(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    /// Documents of drafts 4, 6 and 7 at `d4.json`, `d6.json` and `d7.json`, each naming its
+    /// root `a` with a root id with a path and an anchor, and a 2020-12 one at `d2020.json`
+    /// naming its root `a` with `$anchor`.
+    fn mixed_anchored_documents() -> [(&'static str, Value); 4] {
+        [
+            (
+                "https://example.com/schemas/d4.json",
+                json!({"$schema": DRAFT4, "id": "d4.json#a", "type": "string"}),
+            ),
+            (
+                "https://example.com/schemas/d6.json",
+                json!({"$schema": DRAFT6, "$id": "d6.json#a", "type": "integer"}),
+            ),
+            (
+                "https://example.com/schemas/d7.json",
+                json!({"$schema": DRAFT7, "$id": "d7.json#a", "type": "boolean"}),
+            ),
+            (
+                "https://example.com/schemas/d2020.json",
+                json!({"$schema": DRAFT2020, "$anchor": "a", "type": "null"}),
+            ),
+        ]
+    }
+
+    /// [`verdicts`] for a root of draft `root_schema` (2020-12 when `None`) referencing each of
+    /// [`mixed_anchored_documents`] by its anchor `a`.
+    fn mixed_anchored_verdicts(root_schema: Option<&str>) -> (Verdicts, Verdicts) {
+        let mut root: Value = json!({"properties": {
+            "d4": {"$ref": "d4.json#a"},
+            "d6": {"$ref": "d6.json#a"},
+            "d7": {"$ref": "d7.json#a"},
+            "d2020": {"$ref": "d2020.json#a"}
+        }});
+        if let Some(root_schema) = root_schema {
+            root["$schema"] = json!(root_schema);
+        }
+        verdicts(
+            &root,
+            &mixed_anchored_documents(),
+            ROOT_URI,
+            &[
+                json!({"d4": "s", "d6": 1, "d7": true, "d2020": null}),
+                json!({"d4": 1}),
+                json!({"d6": "s"}),
+                json!({"d7": 1}),
+                json!({"d2020": 1}),
+            ],
+        )
+    }
+
+    #[test]
+    fn mixed_dialect_root_id_anchor_bundle_in_a_2020_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) = mixed_anchored_verdicts(None);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mixed_dialect_root_id_anchor_bundle_in_a_draft7_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) = mixed_anchored_verdicts(Some(DRAFT7));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mixed_dialect_root_id_anchor_bundle_in_a_draft4_root_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) = mixed_anchored_verdicts(Some(DRAFT4));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn mixed_dialect_root_id_anchor_bundle_in_a_2020_root() {
+        let root: Value = json!({"properties": {
+            "d4": {"$ref": "d4.json#a"},
+            "d6": {"$ref": "d6.json#a"},
+            "d7": {"$ref": "d7.json#a"},
+            "d2020": {"$ref": "d2020.json#a"}
+        }});
+        let expected: Value = json!({
+            "properties": {
+                "d4": {"$ref": "d4.json#a"},
+                "d6": {"$ref": "d6.json#a"},
+                "d7": {"$ref": "d7.json#a"},
+                "d2020": {"$ref": "d2020.json#a"}
+            },
+            "$defs": {
+                "d4.json": {"$schema": DRAFT4, "$id": "d4.json", "id": "d4.json#a", "type": "string"},
+                "d6.json": {"$schema": DRAFT6, "$id": "d6.json#a", "type": "integer"},
+                "d7.json": {"$schema": DRAFT7, "$id": "d7.json#a", "type": "boolean"},
+                "d2020.json": {
+                    "$schema": DRAFT2020,
+                    "$id": "d2020.json",
+                    "$anchor": "a",
+                    "type": "null"
+                }
+            }
+        });
+        let actual: Value = bundle(&root, &mixed_anchored_documents());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_root_id_anchor_in_two_documents_and_the_root_validates_like_the_documents() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "root": {"$ref": "#a"},
+                "x": {"$ref": "x.json#a"},
+                "y": {"$ref": "y.json#a"}
+            },
+            "definitions": {"r": {"$id": "#a", "type": "null"}}
+        });
+        let documents: [(&str, Value); 2] = [
+            (
+                "https://example.com/schemas/x.json",
+                json!({"$schema": DRAFT7, "$id": "x.json#a", "type": "string"}),
+            ),
+            (
+                "https://example.com/schemas/y.json",
+                json!({"$schema": DRAFT4, "id": "y.json#a", "type": "integer"}),
+            ),
+        ];
+        let instances: [Value; 4] = [
+            json!({"root": null, "x": "s", "y": 1}),
+            json!({"root": 1}),
+            json!({"x": 1}),
+            json!({"y": "s"}),
+        ];
+        let (expected, actual): (Verdicts, Verdicts) =
+            verdicts(&root, &documents, ROOT_URI, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_ascii_root_id_with_an_anchor_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
+            &json!({"items": {"$ref": "ü.json#a"}}),
+            &[(
+                "https://example.com/schemas/ü.json",
+                string_document(DRAFT7, "$id", "ü.json#a"),
+            )],
+            ROOT_URI,
+            &[json!(["s"]), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- A fragment-only root id ---
+
+    /// A 2020-12 root whose `$ref` names the anchor `a` that the document at `x.json` declares
+    /// with the fragment-only root id `#a` of `schema` (its `id_keyword`).
+    fn fragment_only_root_id_documents(schema: &str, id_keyword: &str) -> (Value, Value) {
+        (
+            json!({"items": {"$ref": "x.json#a"}}),
+            string_document(schema, id_keyword, "#a"),
+        )
+    }
+
+    #[test]
+    fn draft7_fragment_only_root_id_anchor_is_kept() {
+        let (root, document): (Value, Value) = fragment_only_root_id_documents(DRAFT7, "$id");
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#a", "type": "string"}}
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/x.json", document)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_fragment_only_root_id_anchor_is_kept() {
+        let (root, document): (Value, Value) = fragment_only_root_id_documents(DRAFT4, "id");
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a"},
+            "$defs": {"x.json": {
+                "$schema": DRAFT4,
+                "$id": "x.json",
+                "id": "x.json#a",
+                "type": "string"
+            }}
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/x.json", document)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_fragment_only_root_id_bundle_validates_like_the_documents() {
+        let (root, document): (Value, Value) = fragment_only_root_id_documents(DRAFT7, "$id");
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
+            &root,
+            &[("https://example.com/schemas/x.json", document)],
+            ROOT_URI,
+            &[json!(["s"]), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_fragment_only_root_id_bundle_validates_like_the_documents() {
+        let (root, document): (Value, Value) = fragment_only_root_id_documents(DRAFT4, "id");
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
+            &root,
+            &[("https://example.com/schemas/x.json", document)],
+            ROOT_URI,
+            &[json!(["s"]), json!([1])],
+        );
         assert_eq!(expected, actual);
     }
 
