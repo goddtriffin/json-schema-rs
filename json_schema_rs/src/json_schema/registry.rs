@@ -40,9 +40,10 @@ use super::json_schema::{JsonSchema, Schema, SchemaRef};
 use super::settings::{DialectSettings, JsonSchemaSettings};
 use super::spec_version::SpecVersion;
 use crate::error_list::ErrorList;
-use crate::json_pointer::JsonPointer;
+use crate::json_pointer::{JsonPointer, fragment_to_pointer};
 use fluent_uri::{Iri, IriRef};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
@@ -632,12 +633,22 @@ fn own_draft_anchor<'r>(
     if !reads_id_anchors(dialect) {
         return None;
     }
+    // A `$ref` beside the id makes it ignored in this draft, its fragment included.
+    node.effective_id(dialect)?;
     let own: &'r str = match dialect.id_keyword() {
         "$id" => id,
         keyword => node.get_str(keyword)?,
     };
     let (own_resource, fragment) = own.split_once('#')?;
     (own_resource == resource_part).then_some(fragment)
+}
+
+/// The anchor name a plain-name id `fragment` declares: the fragment percent-decoded, as a
+/// `$ref` fragment is before its anchor is looked up, so `x.json#%C3%A4` and `x.json#ä` both
+/// declare `ä`. A fragment that does not decode (a stray `%`, or bytes that are not UTF-8) is
+/// kept as written: no `$ref` fragment decodes to it.
+fn id_anchor_name(fragment: &str) -> Cow<'_, str> {
+    fragment_to_pointer(fragment).unwrap_or(Cow::Borrowed(fragment))
 }
 
 /// The references `node` makes that the registry resolves: `$ref`, and, where `dialect` defines
@@ -1400,12 +1411,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         .child_ids
                         .insert(id.to_string(), scope);
                 }
-                if let Some(name) = anchor
+                // Named as a `$ref` fragment names it: percent-decoded (`%C3%A4` is `ä`).
+                if let Some(name) = anchor.map(id_anchor_name)
                     && !name.is_empty()
                     && !name.starts_with('/')
                 {
                     let pointer: Vec<String> = materialise(&paths, path);
-                    self.add_anchor(scope, name, pointer, false);
+                    self.add_anchor(scope, &name, pointer, false);
                 }
             }
             if let Some(walk) = walk
@@ -3561,6 +3573,148 @@ mod tests {
         let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
         let expected: Result<bool, Vec<RegistryError>> = Ok(false);
         assert_eq!(expected, actual);
+    }
+
+    /// A draft 4–7 resource of `schema` under [`root_embedding`] whose `id_keyword` is
+    /// `x.json#a` beside a `$ref`, which makes that id ignored in its own draft.
+    fn ref_sibling_id_embedding(schema: &str, id_keyword: &str) -> Value {
+        let mut embedded: Value = json!({
+            "$schema": schema,
+            "$id": "x.json",
+            "$ref": "#/definitions/s",
+            "definitions": {"s": {"type": "string"}}
+        });
+        embedded[id_keyword] = json!("x.json#a");
+        root_embedding(&embedded)
+    }
+
+    /// Whether the build of `root` fails with an `UnresolvableRef` for `x.json#a`.
+    fn embedded_anchor_is_unresolvable(root: &Value) -> bool {
+        is_valid_alone(root, &json!("s")).is_err_and(|errors| {
+            errors.iter().any(|error| {
+                matches!(error, RegistryError::UnresolvableRef { ref_str, .. } if ref_str == "x.json#a")
+            })
+        })
+    }
+
+    #[test]
+    fn draft4_resource_id_beside_a_ref_declares_no_anchor() {
+        let root: Value = ref_sibling_id_embedding("http://json-schema.org/draft-04/schema#", "id");
+        let expected: bool = true;
+        let actual: bool = embedded_anchor_is_unresolvable(&root);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_resource_id_beside_a_ref_declares_no_anchor() {
+        let root: Value =
+            ref_sibling_id_embedding("http://json-schema.org/draft-06/schema#", "$id");
+        let expected: bool = true;
+        let actual: bool = embedded_anchor_is_unresolvable(&root);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_resource_id_beside_a_ref_declares_no_anchor() {
+        let root: Value =
+            ref_sibling_id_embedding("http://json-schema.org/draft-07/schema#", "$id");
+        let expected: bool = true;
+        let actual: bool = embedded_anchor_is_unresolvable(&root);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_resource_id_without_a_ref_still_declares_its_anchor() {
+        let root: Value = root_embedding(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "x.json#a",
+            "allOf": [{"$ref": "#/definitions/s"}],
+            "definitions": {"s": {"type": "string"}}
+        }));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    // --- A percent-encoded anchor in an id ---
+
+    /// A 2020-12 root whose `$ref` is `reference`, embedding a string resource of draft
+    /// `schema` whose `id_keyword` is `id`.
+    fn encoded_anchor_root(reference: &str, schema: &str, id_keyword: &str, id: &str) -> Value {
+        let mut embedded: Value = json!({"$schema": schema, "$id": "x.json", "type": "string"});
+        embedded[id_keyword] = json!(id);
+        json!({"$ref": reference, "$defs": {"x": embedded}})
+    }
+
+    #[test]
+    fn draft7_encoded_id_anchor_is_reached_by_a_raw_ref() {
+        let root: Value = encoded_anchor_root(
+            "x.json#ä",
+            "http://json-schema.org/draft-07/schema#",
+            "$id",
+            "x.json#%C3%A4",
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_raw_id_anchor_is_reached_by_an_encoded_ref() {
+        let root: Value = encoded_anchor_root(
+            "x.json#%C3%A4",
+            "http://json-schema.org/draft-07/schema#",
+            "$id",
+            "x.json#ä",
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_encoded_id_anchor_is_reached_by_a_raw_ref() {
+        let root: Value = encoded_anchor_root(
+            "x.json#ä",
+            "http://json-schema.org/draft-04/schema#",
+            "id",
+            "x.json#%C3%A4",
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!("s"));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(true);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_encoded_fragment_id_anchor_is_reached_by_a_raw_ref() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "allOf": [{"$ref": "#ä"}],
+            "definitions": {"s": {"$id": "#%C3%A4", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_percent_in_an_id_anchor_is_one_anchor_name() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "allOf": [{"$ref": "#a%25b"}],
+            "definitions": {"s": {"$id": "#a%25b", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_anchor_name_decodes_the_fragment_and_keeps_one_that_does_not_decode() {
+        let expected: [&str; 4] = ["ä", "a%b", "plain", "a%zz"];
+        let actual: [String; 4] = ["%C3%A4", "a%25b", "plain", "a%zz"]
+            .map(|fragment| super::id_anchor_name(fragment).into_owned());
+        assert_eq!(expected, actual.each_ref().map(String::as_str));
     }
 
     // --- Metaschemas and dialects ---

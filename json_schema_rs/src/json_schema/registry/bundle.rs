@@ -2,7 +2,7 @@
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
 use super::{Node, Registry, Resource, Scope, Uri, resolve_uri, without_fragment};
-use crate::json_pointer::push_percent_encoded;
+use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::SchemaRef;
 use serde_json::{Map, Value};
@@ -259,7 +259,17 @@ fn embedded(
     // The anchor is written as each draft spells it: in the fragment of the document's own id
     // keyword and of a draft 4–7 root's, never in a 2019-09 or later root's `$id`, which allows
     // no fragment (2020-12 core §8.2.1); the document's own draft reads it from its own keyword.
-    let anchored: Option<String> = anchor.map(|anchor| format!("{id}#{anchor}"));
+    // The name is written percent-encoded where a fragment may not hold it as is (`ä` →
+    // `%C3%A4`), so the id stays a strict URI reference; the registry decodes it back.
+    let anchored: Option<String> = anchor.map(|anchor| {
+        let mut anchored: String = String::with_capacity(id.len() + 1 + anchor.len() * 3);
+        anchored.push_str(id);
+        anchored.push('#');
+        for c in anchor.chars() {
+            push_fragment_char(c, &mut anchored);
+        }
+        anchored
+    });
     for key in keys {
         let fragment_allowed: bool =
             key == dialect.id_keyword() || root_dialect.keyword("$anchor").is_none();
@@ -1669,7 +1679,140 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The bundle of a 2020-12 root whose `items` reference `reference`, where `x.json` is
+    /// [`string_document`] of draft `schema` with the root id `id`.
+    fn non_ascii_anchor_bundle(reference: &str, schema: &str, id_keyword: &str, id: &str) -> Value {
+        bundle(
+            &json!({"items": {"$ref": reference}}),
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(schema, id_keyword, id),
+            )],
+        )
+    }
+
+    #[test]
+    fn draft7_non_ascii_root_id_anchor_is_percent_encoded() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#ä"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#%C3%A4", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json#ä", DRAFT7, "$id", "x.json#ä");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_encoded_root_id_anchor_keeps_its_encoding() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#%C3%A4"},
+            "$defs": {"x.json": {"$schema": DRAFT6, "$id": "x.json#%C3%A4", "type": "string"}}
+        });
+        let actual: Value =
+            non_ascii_anchor_bundle("x.json#%C3%A4", DRAFT6, "$id", "x.json#%C3%A4");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_non_ascii_root_id_anchor_is_percent_encoded_in_its_own_id() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#ä"},
+            "$defs": {"x.json": {
+                "$schema": DRAFT4,
+                "$id": "x.json",
+                "id": "x.json#%C3%A4",
+                "type": "string"
+            }}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json#ä", DRAFT4, "id", "x.json#ä");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_anchor_with_a_percent_sign_is_written_encoded_once() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#a%25b"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#a%25b", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json#a%25b", DRAFT7, "$id", "x.json#a%25b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_non_ascii_fragment_only_root_id_anchor_is_percent_encoded() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#ä"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#%C3%A4", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json#ä", DRAFT7, "$id", "#ä");
+        assert_eq!(expected, actual);
+    }
+
     // --- Root ids with a path and an anchor validate the same ---
+
+    /// [`verdicts`] for [`non_ascii_anchor_bundle`]'s documents.
+    fn non_ascii_anchor_verdicts(
+        reference: &str,
+        schema: &str,
+        id_keyword: &str,
+        id: &str,
+    ) -> (Verdicts, Verdicts) {
+        verdicts(
+            &json!({"items": {"$ref": reference}}),
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(schema, id_keyword, id),
+            )],
+            ROOT_URI,
+            &[json!(["s"]), json!([1])],
+        )
+    }
+
+    #[test]
+    fn draft4_non_ascii_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json#ä", DRAFT4, "id", "x.json#ä");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_non_ascii_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json#%C3%A4", DRAFT6, "$id", "x.json#ä");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_non_ascii_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json#ä", DRAFT7, "$id", "x.json#%C3%A4");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_percent_sign_root_id_anchor_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json#a%25b", DRAFT7, "$id", "x.json#a%25b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_ignored_beside_a_ref_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) = verdicts(
+            &json!({"items": {"$ref": "x.json"}}),
+            &[(
+                "https://example.com/schemas/x.json",
+                json!({
+                    "$schema": DRAFT7,
+                    "$id": "x.json#a",
+                    "$ref": "#/definitions/s",
+                    "definitions": {"s": {"type": "string"}}
+                }),
+            )],
+            ROOT_URI,
+            &[json!(["s"]), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
 
     /// [`verdicts`] for a root of draft `root_schema` (2020-12 when `None`) whose `items`
     /// reference `x.json#a`, a string document of draft `schema` with the root id `x.json#a`.

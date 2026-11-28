@@ -82,7 +82,7 @@ fn is_uri_fragment_char(c: char) -> bool {
 
 /// Appends `c` to `out` as a URI fragment holds it: as written when RFC 3986 §3.5 allows it
 /// there, else as its UTF-8 bytes percent-encoded (`é` → `%C3%A9`, `%` → `%25`).
-fn push_fragment_char(c: char, out: &mut String) {
+pub(crate) fn push_fragment_char(c: char, out: &mut String) {
     if is_uri_fragment_char(c) {
         out.push(c);
         return;
