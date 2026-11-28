@@ -1575,7 +1575,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             pointer.extend(parsed.segments().map(str::to_string));
             pointer
         } else {
-            resource_data
+            self.registry.resources[self.registry.anchor_scope(resource).0]
                 .anchors
                 .get(&fragment)
                 .cloned()
@@ -2019,6 +2019,22 @@ impl<'a> Registry<'a> {
     /// ...).
     pub(crate) fn enter_raw(&self, scope: Scope, schema: &Map<String, Value>) -> Scope {
         self.enter_node(scope, Node::Raw(schema))
+    }
+
+    /// The resource whose anchors a plain-name fragment of `scope`'s URI names. The retrieval
+    /// URI of a document whose root `$id` names it otherwise is a second URI of the document's
+    /// root resource (2020-12 core §9.1.2: a schema may have several URIs; RFC 3986 §3.5: the
+    /// fragment is read in the retrieved document), so its anchors are the root resource's, the
+    /// resource the root enters, just as its JSON Pointer fragments walk into it. A resource
+    /// nested under its own `$id` keeps its anchors to itself.
+    fn anchor_scope(&self, scope: Scope) -> Scope {
+        let document: &Document<'a> = &self.documents[self.resources[scope.0].document];
+        match document.root.schema_ref() {
+            SchemaRef::Object(root) if document.scope == scope => {
+                self.enter_node(scope, Node::Typed(root))
+            }
+            _ => scope,
+        }
     }
 
     fn enter_node(&self, scope: Scope, node: Node<'_>) -> Scope {
@@ -2906,6 +2922,496 @@ mod tests {
             JsonPointer::root().push("p"),
             kl("/properties/p/$ref/type"),
         )]);
+        assert_eq!(expected, actual);
+    }
+
+    // --- Anchors through a document's retrieval URI ---
+
+    /// Where the anchor tests' document is retrieved from; its root `$id` names it otherwise.
+    const RETRIEVAL_URI: &str = "https://example.com/schemas/e.json";
+
+    /// The registry for `root`, with `document` given at [`RETRIEVAL_URI`], or its build errors.
+    fn anchor_registry<'r>(
+        root: &'r JsonSchema,
+        document: &Value,
+    ) -> Result<Registry<'r>, Vec<RegistryError>> {
+        Registry::builder()
+            .document(RETRIEVAL_URI, document.clone())
+            .build(root)
+            .map_err(RegistryErrors::into_vec)
+    }
+
+    /// The root that references `ref_str` in the draft `document` names with `$schema`.
+    fn anchor_root(ref_str: &str, document: &Value) -> JsonSchema {
+        let mut root: Value = json!({"$ref": ref_str});
+        if let Some(schema) = document.get("$schema") {
+            root["$schema"] = schema.clone();
+        }
+        parse(&root)
+    }
+
+    /// Validates `1` against a root that references `ref_str`, with `document` given at
+    /// [`RETRIEVAL_URI`]; the build errors when the registry cannot be built.
+    fn validate_through_anchor(
+        ref_str: &str,
+        document: &Value,
+    ) -> Result<ValidationResult, Vec<RegistryError>> {
+        let root: JsonSchema = anchor_root(ref_str, document);
+        let registry: Registry<'_> = anchor_registry(&root, document)?;
+        Ok(validate_compiled(&registry, &json!(1)))
+    }
+
+    /// The build error of a `$ref` to `anchor` through [`RETRIEVAL_URI`] that names no anchor.
+    fn no_anchor_error(anchor: &str) -> Result<ValidationResult, Vec<RegistryError>> {
+        Err(vec![RegistryError::UnresolvableRef {
+            ref_str: format!("{RETRIEVAL_URI}#{anchor}"),
+            location: String::new(),
+            target: format!("{RETRIEVAL_URI}#{anchor}"),
+            reason: format!("no anchor \"{anchor}\" in \"{RETRIEVAL_URI}\""),
+        }])
+    }
+
+    /// A document of draft `schema` whose root `$id` is the non-ASCII `https://example.com/é`,
+    /// holding the string schema `anchored` under `defs`.
+    fn renamed_document(schema: &str, id_keyword: &str, defs: &str, anchored: &Value) -> Value {
+        json!({
+            "$schema": schema,
+            id_keyword: "https://example.com/é",
+            defs: {"x": anchored}
+        })
+    }
+
+    #[test]
+    fn draft4_fragment_id_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-04/schema#",
+            "id",
+            "definitions",
+            &json!({"id": "#a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/definitions/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_fragment_id_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-06/schema#",
+            "$id",
+            "definitions",
+            &json!({"$id": "#a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/definitions/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_fragment_id_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-07/schema#",
+            "$id",
+            "definitions",
+            &json!({"$id": "#a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/definitions/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_fragment_id_anchor_resolves_through_the_relative_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-07/schema#",
+            "$id",
+            "definitions",
+            &json!({"$id": "#a", "type": "string"}),
+        );
+        let root: JsonSchema = parse(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$ref": "e.json#a"
+        }));
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri("https://example.com/schemas/root.json")
+            .document(RETRIEVAL_URI, document)
+            .build(&root)
+            .expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult = expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/definitions/x/type",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2019-09/schema",
+            "$id",
+            "$defs",
+            &json!({"$anchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$anchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_anchor_resolves_through_the_canonical_id() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$anchor": "a", "type": "string"}),
+        );
+        let root: JsonSchema = parse(&json!({
+            "allOf": [{"$ref": format!("{RETRIEVAL_URI}#/$defs/x")}, {"$ref": "https://example.com/é#a"}]
+        }));
+        let registry: Registry<'_> = anchor_registry(&root, &document).expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let error = |at: &str| {
+            ValidationError::new(
+                ValidationErrorKind::ExpectedString {
+                    got: "number".to_string(),
+                },
+                JsonPointer::root(),
+                kl(at),
+            )
+            .with_absolute_keyword_location("https://example.com/%C3%A9#/$defs/x/type")
+        };
+        let expected: ValidationResult = Err(vec![
+            error("/allOf/0/$ref/type"),
+            error("/allOf/1/$ref/type"),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_dynamic_anchor_resolves_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$dynamicAnchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_dynamic_ref_through_the_retrieval_uri_reaches_its_dynamic_anchor() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$dynamicAnchor": "a", "type": "string"}),
+        );
+        let root: JsonSchema = parse(&json!({"$dynamicRef": format!("{RETRIEVAL_URI}#a")}));
+        let registry: Registry<'_> = anchor_registry(&root, &document).expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult = expected_string_error(
+            "/$dynamicRef/type",
+            "https://example.com/%C3%A9#/$defs/x/type",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_anchor_in_a_nested_resource_is_not_found_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$id": "nested.json", "$anchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = no_anchor_error("a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_dynamic_anchor_in_a_nested_resource_is_not_found_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$id": "nested.json", "$dynamicAnchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = no_anchor_error("a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_anchor_in_a_nested_resource_is_not_found_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-07/schema#",
+            "$id",
+            "definitions",
+            &json!({"$id": "nested.json#a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = no_anchor_error("a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_anchor_in_a_nested_resource_is_not_found_through_the_retrieval_uri() {
+        let document: Value = renamed_document(
+            "http://json-schema.org/draft-04/schema#",
+            "id",
+            "definitions",
+            &json!({"id": "nested.json#a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = no_anchor_error("a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_anchor_in_a_nested_resource_resolves_through_its_own_uri() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$id": "nested.json", "$anchor": "a", "type": "string"}),
+        );
+        let root: JsonSchema = parse(&json!({
+            "allOf": [
+                {"$ref": RETRIEVAL_URI},
+                {"$ref": "https://example.com/nested.json#a"}
+            ]
+        }));
+        let registry: Registry<'_> = anchor_registry(&root, &document).expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult = expected_string_error(
+            "/allOf/1/$ref/type",
+            "https://example.com/nested.json#/type",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A 2020-12 document at [`RETRIEVAL_URI`] whose root resource and nested resource both
+    /// declare the anchor `a`: a string in the root resource, an integer in the nested one.
+    fn colliding_anchors_document() -> Value {
+        json!({
+            "$id": "https://example.com/é",
+            "$defs": {
+                "x": {"$anchor": "a", "type": "string"},
+                "n": {"$id": "nested.json", "$defs": {"y": {"$anchor": "a", "type": "integer"}}}
+            }
+        })
+    }
+
+    #[test]
+    fn colliding_anchor_through_the_retrieval_uri_is_the_root_resource_one() {
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &colliding_anchors_document());
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/%C3%A9#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn colliding_anchor_through_the_nested_uri_is_the_nested_resource_one() {
+        let document: Value = colliding_anchors_document();
+        let root: JsonSchema = parse(&json!({
+            "allOf": [{"$ref": RETRIEVAL_URI}, {"$ref": "https://example.com/nested.json#a"}]
+        }));
+        let registry: Registry<'_> = anchor_registry(&root, &document).expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!("s"));
+        let expected: ValidationResult = Err(vec![
+            ValidationError::new(
+                ValidationErrorKind::ExpectedInteger {
+                    got: "string".to_string(),
+                },
+                JsonPointer::root(),
+                kl("/allOf/1/$ref/type"),
+            )
+            .with_absolute_keyword_location("https://example.com/nested.json#/$defs/y/type"),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn anchor_resolves_when_the_retrieval_uri_is_the_root_id() {
+        let document: Value = json!({
+            "$id": RETRIEVAL_URI,
+            "$defs": {"x": {"$anchor": "a", "type": "string"}}
+        });
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/schemas/e.json#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn anchor_resolves_in_a_document_without_root_id() {
+        let document: Value = json!({"$defs": {"x": {"$anchor": "a", "type": "string"}}});
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#a"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = Ok(expected_string_error(
+            "/$ref/type",
+            "https://example.com/schemas/e.json#/$defs/x/type",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn missing_anchor_through_the_retrieval_uri_is_unresolvable() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$anchor": "a", "type": "string"}),
+        );
+        let actual: Result<ValidationResult, Vec<RegistryError>> =
+            validate_through_anchor(&format!("{RETRIEVAL_URI}#b"), &document);
+        let expected: Result<ValidationResult, Vec<RegistryError>> = no_anchor_error("b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_document_anchor_resolves_through_its_base_uri() {
+        let root: JsonSchema = parse(&json!({
+            "$id": "https://example.com/é",
+            "$defs": {"x": {"$anchor": "a", "type": "string"}},
+            "$ref": format!("{RETRIEVAL_URI}#a")
+        }));
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri(RETRIEVAL_URI)
+            .build(&root)
+            .expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult =
+            expected_string_error("/$ref/type", "https://example.com/%C3%A9#/$defs/x/type");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parsed_document_anchor_resolves_through_its_retrieval_uri() {
+        let root: JsonSchema = parse(&json!({"$ref": format!("{RETRIEVAL_URI}#a")}));
+        let document: JsonSchema = parse(&json!({
+            "$id": "https://example.com/é",
+            "$defs": {"x": {"$anchor": "a", "type": "string"}}
+        }));
+        let actual: ValidationResult =
+            validate_with_parsed(&root, &[(RETRIEVAL_URI, &document)], &json!(1));
+        let expected: ValidationResult =
+            expected_string_error("/$ref/type", "https://example.com/%C3%A9#/$defs/x/type");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn retrieved_document_anchor_resolves_through_its_retrieval_uri() {
+        let root: JsonSchema = parse(&json!({"$ref": format!("{RETRIEVAL_URI}#a")}));
+        let documents: HashMap<String, Value> = HashMap::from([(
+            RETRIEVAL_URI.to_string(),
+            json!({
+                "$id": "https://example.com/é",
+                "$defs": {"x": {"$anchor": "a", "type": "string"}}
+            }),
+        )]);
+        let registry: Registry<'_> = Registry::builder()
+            .retriever(documents)
+            .build(&root)
+            .expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult =
+            expected_string_error("/$ref/type", "https://example.com/%C3%A9#/$defs/x/type");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn resolved_anchor_through_the_retrieval_uri_is_in_the_root_resource() {
+        let document: Value = renamed_document(
+            "https://json-schema.org/draft/2020-12/schema",
+            "$id",
+            "$defs",
+            &json!({"$anchor": "a", "type": "string"}),
+        );
+        let ref_str: String = format!("{RETRIEVAL_URI}#a");
+        let root: JsonSchema = anchor_root(&ref_str, &document);
+        let registry: Registry<'_> = anchor_registry(&root, &document).expect("build registry");
+        let resolved: Resolved<'_> = registry
+            .resolve(root_inner_scope(&registry, &root), &ref_str)
+            .expect("resolve");
+        let actual: (&str, Vec<String>) =
+            (registry.base_uri(resolved.scope), resolved.pointer.to_vec());
+        let expected: (&str, Vec<String>) = (
+            "https://example.com/%C3%A9",
+            vec!["$defs".to_string(), "x".to_string()],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn entry_anchor_resolves_through_the_root_base_uri() {
+        let root: JsonSchema = parse(&json!({
+            "$id": "https://example.com/é",
+            "$defs": {"A": {"$anchor": "name"}}
+        }));
+        let entry: String = format!("{RETRIEVAL_URI}#name");
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri(RETRIEVAL_URI)
+            .entry(entry.as_str())
+            .build(&root)
+            .expect("build registry");
+        let actual: Vec<String> = registry
+            .resolve(registry.root_scope(), &entry)
+            .expect("entry resolves")
+            .pointer
+            .to_vec();
+        let expected: Vec<String> = vec!["$defs".to_string(), "A".to_string()];
         assert_eq!(expected, actual);
     }
 

@@ -928,6 +928,87 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The document at `https://example.com/schemas/e.json` whose root `$id` is
+    /// `https://example.com/é` and whose root resource declares the anchor `a` (a 2020-12
+    /// `$anchor`, or a draft 7 fragment `$id`).
+    fn anchored_renamed_document(draft7: bool) -> (&'static str, Value) {
+        let document: Value = if draft7 {
+            json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/é",
+                "definitions": {"x": {"$id": "#a", "type": "string"}}
+            })
+        } else {
+            json!({
+                "$id": "https://example.com/é",
+                "$defs": {"x": {"$anchor": "a", "type": "string"}}
+            })
+        };
+        ("https://example.com/schemas/e.json", document)
+    }
+
+    #[test]
+    fn reference_to_an_anchor_through_a_retrieval_uri_is_rewritten_with_its_anchor() {
+        let root: Value = json!({"$ref": "e.json#a"});
+        let expected: Value = json!({
+            "$ref": "../%C3%A9#a",
+            "$defs": {"../%C3%A9": {
+                "$id": "../%C3%A9",
+                "$defs": {"x": {"$anchor": "a", "type": "string"}}
+            }}
+        });
+        let actual: Value = bundle(&root, &[anchored_renamed_document(false)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_reference_to_an_anchor_through_a_retrieval_uri_is_rewritten_with_its_anchor() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "items": {"$ref": "e.json#a"}
+        });
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "items": {"$ref": "../%C3%A9#a"},
+            "definitions": {"../%C3%A9": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "../%C3%A9",
+                "definitions": {"x": {"$id": "#a", "type": "string"}}
+            }}
+        });
+        let actual: Value = bundle(&root, &[anchored_renamed_document(true)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bundle_of_an_anchor_through_a_retrieval_uri_validates_like_the_documents() {
+        let root: Value = json!({"$ref": "e.json#a"});
+        let instances: [Value; 2] = [json!("s"), json!(1)];
+        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+            &root,
+            &[anchored_renamed_document(false)],
+            ROOT_URI,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_bundle_of_an_anchor_through_a_retrieval_uri_validates_like_the_documents() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "items": {"$ref": "e.json#a"}
+        });
+        let instances: [Value; 2] = [json!(["s"]), json!([1])];
+        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+            &root,
+            &[anchored_renamed_document(true)],
+            ROOT_URI,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn reference_rewritten_inside_a_nested_non_ascii_resource_is_strict_relative_to_it() {
         let expected: Value = json!({
