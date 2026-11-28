@@ -645,10 +645,12 @@ fn own_draft_anchor<'r>(
 
 /// The anchor name a plain-name id `fragment` declares: the fragment percent-decoded, as a
 /// `$ref` fragment is before its anchor is looked up, so `x.json#%C3%A4` and `x.json#ä` both
-/// declare `ä`. A fragment that does not decode (a stray `%`, or bytes that are not UTF-8) is
-/// kept as written: no `$ref` fragment decodes to it.
-fn id_anchor_name(fragment: &str) -> Cow<'_, str> {
-    fragment_to_pointer(fragment).unwrap_or(Cow::Borrowed(fragment))
+/// declare `ä`. A fragment that does not decode (a stray `%`, or bytes that are not UTF-8, as in
+/// `#%FF`) declares no anchor: no `$ref` can name it (a `$ref` fragment that does not decode is
+/// rejected), and keeping it as written would make it collide with, and be reached by, the
+/// fragment that decodes to the same text (`#%25FF`, which names `%FF`).
+fn id_anchor_name(fragment: &str) -> Option<Cow<'_, str>> {
+    fragment_to_pointer(fragment)
 }
 
 /// The references `node` makes that the registry resolves: `$ref`, and, where `dialect` defines
@@ -1412,7 +1414,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         .insert(id.to_string(), scope);
                 }
                 // Named as a `$ref` fragment names it: percent-decoded (`%C3%A4` is `ä`).
-                if let Some(name) = anchor.map(id_anchor_name)
+                if let Some(name) = anchor.and_then(id_anchor_name)
                     && !name.is_empty()
                     && !name.starts_with('/')
                 {
@@ -3709,12 +3711,279 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- An id fragment that does not percent-decode declares no anchor ---
+
+    const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
+    const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
+    const DRAFT7: &str = "http://json-schema.org/draft-07/schema#";
+
+    /// A root of draft `schema` whose `allOf` references `reference`, with a string subschema
+    /// whose `id_keyword` is `#%FF` (which does not decode) and, when `encoded`, a number
+    /// subschema whose `id_keyword` is `#%25FF` (which names `%FF`).
+    fn undecodable_id_root(
+        schema: &str,
+        id_keyword: &str,
+        reference: &str,
+        encoded: bool,
+    ) -> Value {
+        let mut root: Value = json!({
+            "$schema": schema,
+            "allOf": [{"$ref": reference}],
+            "definitions": {"raw": {id_keyword: "#%FF", "type": "string"}}
+        });
+        if encoded {
+            root["definitions"]["encoded"] = json!({id_keyword: "#%25FF", "type": "number"});
+        }
+        root
+    }
+
+    /// The verdict of each of `instances` against `root`, through `Registry::new`,
+    /// `RegistryBuilder::build` and `RegistryBuilder::build_owned`, or each one's build
+    /// errors.
+    fn verdicts_on_every_build_path(
+        root: &Value,
+        instances: &[Value],
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let schema: Schema = Schema::try_from(root).expect("parse schema");
+        let verdicts = |registry: Result<Registry<'_>, RegistryErrors>| {
+            let registry: Registry<'_> = registry.map_err(RegistryErrors::into_vec)?;
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile schema");
+            Ok(instances.iter().map(|i| compiled.is_valid(i)).collect())
+        };
+        [
+            verdicts(Registry::new(&schema)),
+            verdicts(Registry::builder().build(&schema)),
+            verdicts(Registry::builder().build_owned(schema.clone())),
+        ]
+    }
+
+    /// [`verdicts_on_every_build_path`] for [`undecodable_id_root`] with both subschemas,
+    /// referencing `#%25FF`: it reaches the number subschema, and the two ids do not collide.
+    fn undecodable_and_encoded_id_verdicts(
+        schema: &str,
+        id_keyword: &str,
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let root: Value = undecodable_id_root(schema, id_keyword, "#%25FF", true);
+        verdicts_on_every_build_path(&root, &[json!(1), json!("s")])
+    }
+
     #[test]
-    fn id_anchor_name_decodes_the_fragment_and_keeps_one_that_does_not_decode() {
-        let expected: [&str; 4] = ["ä", "a%b", "plain", "a%zz"];
-        let actual: [String; 4] = ["%C3%A4", "a%25b", "plain", "a%zz"]
-            .map(|fragment| super::id_anchor_name(fragment).into_owned());
-        assert_eq!(expected, actual.each_ref().map(String::as_str));
+    fn draft4_undecodable_and_encoded_id_anchors_do_not_collide() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+        ];
+        let actual = undecodable_and_encoded_id_verdicts(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_undecodable_and_encoded_id_anchors_do_not_collide() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+        ];
+        let actual = undecodable_and_encoded_id_verdicts(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_undecodable_and_encoded_id_anchors_do_not_collide() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+        ];
+        let actual = undecodable_and_encoded_id_verdicts(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    /// The build errors of [`undecodable_id_root`] with only the `#%FF` subschema, referencing
+    /// `#%25FF`, on every build path.
+    fn encoded_ref_to_undecodable_id_errors(
+        schema: &str,
+        id_keyword: &str,
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let root: Value = undecodable_id_root(schema, id_keyword, "#%25FF", false);
+        verdicts_on_every_build_path(&root, &[json!(1)])
+    }
+
+    /// `#%25FF` written in the root's `allOf` does not resolve.
+    fn unresolvable_encoded_ref() -> Result<Vec<bool>, Vec<RegistryError>> {
+        Err(vec![RegistryError::UnresolvableRef {
+            ref_str: "#%25FF".to_string(),
+            location: "/allOf/0".to_string(),
+            target: "json-schema:///#%25FF".to_string(),
+            reason: "no anchor \"%FF\" in \"json-schema:///\"".to_string(),
+        }])
+    }
+
+    #[test]
+    fn draft4_encoded_ref_does_not_reach_an_undecodable_id() {
+        let expected = [
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+        ];
+        let actual = encoded_ref_to_undecodable_id_errors(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_encoded_ref_does_not_reach_an_undecodable_id() {
+        let expected = [
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+        ];
+        let actual = encoded_ref_to_undecodable_id_errors(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_ref_does_not_reach_an_undecodable_id() {
+        let expected = [
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+            unresolvable_encoded_ref(),
+        ];
+        let actual = encoded_ref_to_undecodable_id_errors(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    /// The pointer the entry `json-schema:///#%25FF` resolves to in a root of draft `schema`
+    /// with a subschema whose `id_keyword` is `#%FF`, or the build errors.
+    fn encoded_entry_to_undecodable_id(
+        schema: &str,
+        id_keyword: &str,
+    ) -> Result<Vec<String>, Vec<RegistryError>> {
+        let root: JsonSchema = parse(&json!({
+            "$schema": schema,
+            "definitions": {"raw": {id_keyword: "#%FF", "type": "string"}}
+        }));
+        entry_pointer(&root, "json-schema:///#%25FF")
+    }
+
+    /// The entry `json-schema:///#%25FF` does not resolve.
+    fn unresolvable_encoded_entry() -> Result<Vec<String>, Vec<RegistryError>> {
+        Err(vec![RegistryError::UnresolvableRef {
+            ref_str: "json-schema:///#%25FF".to_string(),
+            location: String::new(),
+            target: "json-schema:///#%25FF".to_string(),
+            reason: "no anchor \"%FF\" in \"json-schema:///\"".to_string(),
+        }])
+    }
+
+    #[test]
+    fn draft4_encoded_entry_does_not_reach_an_undecodable_id() {
+        let expected = unresolvable_encoded_entry();
+        let actual = encoded_entry_to_undecodable_id(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_encoded_entry_does_not_reach_an_undecodable_id() {
+        let expected = unresolvable_encoded_entry();
+        let actual = encoded_entry_to_undecodable_id(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_entry_does_not_reach_an_undecodable_id() {
+        let expected = unresolvable_encoded_entry();
+        let actual = encoded_entry_to_undecodable_id(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_entry_reaches_an_encoded_id() {
+        let root: JsonSchema = parse(&json!({
+            "$schema": DRAFT7,
+            "definitions": {"encoded": {"$id": "#%25FF", "type": "number"}}
+        }));
+        let expected: Result<Vec<String>, Vec<RegistryError>> =
+            Ok(vec!["definitions".to_string(), "encoded".to_string()]);
+        let actual = entry_pointer(&root, "json-schema:///#%25FF");
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `1` is valid against a 2020-12 root that references `x.json#%25FF`, embedding a
+    /// string resource of draft `schema` whose `id_keyword` is `x.json#%FF` (read in that
+    /// resource's own draft), or the build errors.
+    fn encoded_ref_to_embedded_undecodable_id(
+        schema: &str,
+        id_keyword: &str,
+    ) -> Result<bool, Vec<RegistryError>> {
+        let root: Value = encoded_anchor_root("x.json#%25FF", schema, id_keyword, "x.json#%FF");
+        is_valid_alone(&root, &json!(1))
+    }
+
+    /// `x.json#%25FF` written as the root `$ref` does not resolve.
+    fn unresolvable_embedded_ref() -> Result<bool, Vec<RegistryError>> {
+        Err(vec![RegistryError::UnresolvableRef {
+            ref_str: "x.json#%25FF".to_string(),
+            location: String::new(),
+            target: "json-schema:///x.json#%25FF".to_string(),
+            reason: "no anchor \"%FF\" in \"json-schema:///x.json\"".to_string(),
+        }])
+    }
+
+    #[test]
+    fn draft4_encoded_ref_does_not_reach_an_embedded_undecodable_id() {
+        let expected = unresolvable_embedded_ref();
+        let actual = encoded_ref_to_embedded_undecodable_id(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_encoded_ref_does_not_reach_an_embedded_undecodable_id() {
+        let expected = unresolvable_embedded_ref();
+        let actual = encoded_ref_to_embedded_undecodable_id(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_ref_does_not_reach_an_embedded_undecodable_id() {
+        let expected = unresolvable_embedded_ref();
+        let actual = encoded_ref_to_embedded_undecodable_id(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_stray_percent_id_declares_no_anchor() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "#a%25zz"}],
+            "definitions": {"raw": {"$id": "#a%zz", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(vec![RegistryError::UnresolvableRef {
+                ref_str: "#a%25zz".to_string(),
+                location: "/allOf/0".to_string(),
+                target: "json-schema:///#a%25zz".to_string(),
+                reason: "no anchor \"a%zz\" in \"json-schema:///\"".to_string(),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_anchor_name_decodes_the_fragment_and_drops_one_that_does_not_decode() {
+        let expected: [Option<&str>; 7] = [
+            Some("ä"),
+            Some("a%b"),
+            Some("plain"),
+            Some("%FF"),
+            None,
+            None,
+            None,
+        ];
+        let actual: [Option<String>; 7] =
+            ["%C3%A4", "a%25b", "plain", "%25FF", "%FF", "a%zz", "a%"]
+                .map(|fragment| super::id_anchor_name(fragment).map(std::borrow::Cow::into_owned));
+        assert_eq!(expected, actual.each_ref().map(Option::as_deref));
     }
 
     // --- Metaschemas and dialects ---

@@ -2070,6 +2070,130 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- A root id fragment that does not percent-decode ---
+
+    #[test]
+    fn draft4_undecodable_root_id_fragment_declares_no_anchor_and_is_dropped() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json"},
+            "$defs": {"x.json": {"$schema": DRAFT4, "$id": "x.json", "id": "x.json", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json", DRAFT4, "id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_undecodable_root_id_fragment_declares_no_anchor_and_is_dropped() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json"},
+            "$defs": {"x.json": {"$schema": DRAFT6, "$id": "x.json", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json", DRAFT6, "$id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_undecodable_root_id_fragment_declares_no_anchor_and_is_dropped() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json", DRAFT7, "$id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_undecodable_fragment_only_root_id_declares_no_anchor_and_is_dropped() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json", DRAFT7, "$id", "#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_root_id_fragment_naming_an_undecodable_one_is_kept() {
+        let expected: Value = json!({
+            "items": {"$ref": "x.json#%25FF"},
+            "$defs": {"x.json": {"$schema": DRAFT7, "$id": "x.json#%25FF", "type": "string"}}
+        });
+        let actual: Value = non_ascii_anchor_bundle("x.json#%25FF", DRAFT7, "$id", "x.json#%25FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_undecodable_root_id_fragment_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json", DRAFT4, "id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_undecodable_root_id_fragment_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json", DRAFT6, "$id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_undecodable_root_id_fragment_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json", DRAFT7, "$id", "x.json#%FF");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_encoded_root_id_fragment_bundle_validates_like_the_documents() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            non_ascii_anchor_verdicts("x.json#%25FF", DRAFT7, "$id", "x.json#%25FF");
+        assert_eq!(expected, actual);
+    }
+
+    /// [`verdicts`] for a 2020-12 root whose `items` reference `x.json`, a document of draft
+    /// `schema` whose `allOf` references `#%25FF`, beside a string subschema with the id
+    /// `#%FF` and a number subschema with the id `#%25FF`: the reference reaches the number.
+    fn undecodable_and_encoded_id_verdicts(schema: &str, id_keyword: &str) -> (Verdicts, Verdicts) {
+        verdicts(
+            &json!({"items": {"$ref": "x.json"}}),
+            &[(
+                "https://example.com/schemas/x.json",
+                json!({
+                    "$schema": schema,
+                    id_keyword: "x.json",
+                    "allOf": [{"$ref": "#%25FF"}],
+                    "definitions": {
+                        "raw": {id_keyword: "#%FF", "type": "string"},
+                        "encoded": {id_keyword: "#%25FF", "type": "number"}
+                    }
+                }),
+            )],
+            ROOT_URI,
+            &[json!([1]), json!(["s"])],
+        )
+    }
+
+    #[test]
+    fn draft4_undecodable_and_encoded_ids_bundle_validates_like_the_documents() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = undecodable_and_encoded_id_verdicts(DRAFT4, "id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_undecodable_and_encoded_ids_bundle_validates_like_the_documents() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = undecodable_and_encoded_id_verdicts(DRAFT6, "$id");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_undecodable_and_encoded_ids_bundle_validates_like_the_documents() {
+        let expected: (Verdicts, Verdicts) = (Ok(vec![true, false]), Ok(vec![true, false]));
+        let actual: (Verdicts, Verdicts) = undecodable_and_encoded_id_verdicts(DRAFT7, "$id");
+        assert_eq!(expected, actual);
+    }
+
     // --- A fragment-only root id ---
 
     /// A 2020-12 root whose `$ref` names the anchor `a` that the document at `x.json` declares
