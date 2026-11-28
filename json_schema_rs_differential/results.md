@@ -39,8 +39,8 @@ Definitions: **compliance** = tests passed / all tests; **coverage** = tests we 
 | `cpp-blaze` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
 | `dotnet-jsonschema-net` | 100.00% | 4435 | 0 | 0 | 0 | 4435 |
 | `go-jsonschema` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
-| `java-networknt-json-schema-validator` | 81.98% | 4182 | 0 | 0 | 919 | 5101 |
-| `js-ajv` | 75.57% | 3855 | 56 | 0 | 1190 | 5101 |
+| `java-networknt-json-schema-validator` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
+| `js-ajv` | 84.36% | 4303 | 63 | 0 | 735 | 5101 |
 | `js-hyperjump` | 99.27% | 5064 | 5 | 32 | 0 | 5101 |
 | `python-jsonschema` | 99.76% | 5089 | 3 | 0 | 9 | 5101 |
 | `rust-boon` | 100.00% | 5101 | 0 | 0 | 0 | 5101 |
@@ -283,7 +283,7 @@ Non-optional suite:
 | `dotnet-jsonschema-net` | 100.00% | 1292 | 0 | 0 | 0 | 1292 |
 | `go-jsonschema` | 100.00% | 1292 | 0 | 0 | 0 | 1292 |
 | `java-networknt-json-schema-validator` | 100.00% | 1292 | 0 | 0 | 0 | 1292 |
-| `js-ajv` | 74.85% | 967 | 12 | 0 | 313 | 1292 |
+| `js-ajv` | 81.27% | 1050 | 12 | 0 | 230 | 1292 |
 | `js-hyperjump` | 99.61% | 1287 | 1 | 4 | 0 | 1292 |
 | `python-jsonschema` | 99.85% | 1290 | 2 | 0 | 0 | 1292 |
 | `rust-boon` | 100.00% | 1292 | 0 | 0 | 0 | 1292 |
@@ -341,8 +341,8 @@ Non-optional suite:
 | `cpp-blaze` | 100.00% | 1319 | 0 | 0 | 0 | 1319 |
 | `dotnet-jsonschema-net` | 100.00% | 1319 | 0 | 0 | 0 | 1319 |
 | `go-jsonschema` | 100.00% | 1319 | 0 | 0 | 0 | 1319 |
-| `java-networknt-json-schema-validator` | 30.33% | 400 | 0 | 0 | 919 | 1319 |
-| `js-ajv` | 52.39% | 691 | 20 | 0 | 608 | 1319 |
+| `java-networknt-json-schema-validator` | 100.00% | 1319 | 0 | 0 | 0 | 1319 |
+| `js-ajv` | 80.06% | 1056 | 27 | 0 | 236 | 1319 |
 | `js-hyperjump` | 99.62% | 1314 | 1 | 4 | 0 | 1319 |
 | `python-jsonschema` | 99.24% | 1309 | 1 | 0 | 9 | 1319 |
 | `rust-boon` | 100.00% | 1319 | 0 | 0 | 0 | 1319 |
