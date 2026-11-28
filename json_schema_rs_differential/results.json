@@ -254,31 +254,31 @@
       "java-networknt-json-schema-validator": {
         "tally": {
           "total": 5101,
-          "passed": 4182,
+          "passed": 5101,
           "failed": 0,
           "skipped": 0,
-          "errored": 919,
+          "errored": 0,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 4182,
+          "numerator": 5101,
           "denominator": 5101,
-          "percent": "81.98%"
+          "percent": "100.00%"
         }
       },
       "js-ajv": {
         "tally": {
           "total": 5101,
-          "passed": 3855,
-          "failed": 56,
+          "passed": 4303,
+          "failed": 63,
           "skipped": 0,
-          "errored": 1190,
+          "errored": 735,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 3855,
+          "numerator": 4303,
           "denominator": 5101,
-          "percent": "75.57%"
+          "percent": "84.36%"
         }
       },
       "js-hyperjump": {
@@ -1927,16 +1927,16 @@
           "js-ajv": {
             "tally": {
               "total": 1292,
-              "passed": 967,
+              "passed": 1050,
               "failed": 12,
               "skipped": 0,
-              "errored": 313,
+              "errored": 230,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 967,
+              "numerator": 1050,
               "denominator": 1292,
-              "percent": "74.85%"
+              "percent": "81.27%"
             }
           },
           "js-hyperjump": {
@@ -2301,31 +2301,31 @@
           "java-networknt-json-schema-validator": {
             "tally": {
               "total": 1319,
-              "passed": 400,
+              "passed": 1319,
               "failed": 0,
               "skipped": 0,
-              "errored": 919,
+              "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 400,
+              "numerator": 1319,
               "denominator": 1319,
-              "percent": "30.33%"
+              "percent": "100.00%"
             }
           },
           "js-ajv": {
             "tally": {
               "total": 1319,
-              "passed": 691,
-              "failed": 20,
+              "passed": 1056,
+              "failed": 27,
               "skipped": 0,
-              "errored": 608,
+              "errored": 236,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 691,
+              "numerator": 1056,
               "denominator": 1319,
-              "percent": "52.39%"
+              "percent": "80.06%"
             }
           },
           "js-hyperjump": {
