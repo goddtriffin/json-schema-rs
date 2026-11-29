@@ -1054,6 +1054,40 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn static_recursive_reference_is_replaced_in_2019_09() {
+        let root: Value = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$defs": {"A": {"type": "string"}},
+            "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+        });
+        let expected: Value = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "properties": {"x": {"type": "string"}}
+        });
+        let actual: Value = dereference(&root, &[]).expect("dereference");
+        assert_eq!(expected, actual);
+    }
+
+    /// `$recursiveRef` and `$recursiveAnchor` are unknown keywords in 2020-12: both stay as
+    /// written, and the `$defs` entry the reference names is dropped like any other.
+    #[test]
+    fn recursive_keywords_are_kept_as_unknown_keywords_in_2020_12() {
+        let root: Value = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$recursiveAnchor": "node",
+            "$defs": {"A": {"type": "string"}},
+            "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+        });
+        let expected: Value = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$recursiveAnchor": "node",
+            "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+        });
+        let actual: Value = dereference(&root, &[]).expect("dereference");
+        assert_eq!(expected, actual);
+    }
+
     // --- Errors ---
 
     #[test]

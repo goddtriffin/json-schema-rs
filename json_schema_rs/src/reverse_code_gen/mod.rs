@@ -15764,10 +15764,13 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A `$recursiveRef` whose target lacks `"$recursiveAnchor": true` is static. The dynamic
+    /// one disagrees between the 2020-12 model and the 2019-09 document (#362; see
+    /// `tests/known_failures.rs`).
     #[test]
-    fn an_inlined_recursive_ref_keeps_its_target_whatever_its_recursive_anchor() {
-        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 2]; 3];
-        let actual: Vec<Vec<Vec<bool>>> = [Some(true), Some(false), None]
+    fn an_inlined_static_recursive_ref_keeps_its_target() {
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 2]; 2];
+        let actual: Vec<Vec<Vec<bool>>> = [Some(false), None]
             .into_iter()
             .map(|anchor: Option<bool>| {
                 let mut standalone: serde_json::Value = recursive_standalone(anchor);
@@ -16020,46 +16023,55 @@ mod tests {
     }
 
     #[test]
-    fn inlined_dynamic_and_recursive_refs_and_anchors_are_unrepresentable_on_draft_4_7() {
-        let unrepresentable = |dialect: TargetDialect, keyword: &str, pointer: &str| {
-            ReverseCodeGenError::UnrepresentableKeyword {
-                dialect,
-                keyword: keyword.to_string(),
-                pointer: pointer.to_string(),
-            }
-        };
+    fn inlined_dynamic_ref_is_unrepresentable_on_draft_4_7() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft04,
+                keyword: "$dynamicRef".to_string(),
+                pointer: "/properties/s/properties/next".to_string(),
+            }]);
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft04));
+        let inlined: JsonSchema = generator.inline_subschema(
+            serde_json::from_value(serde_json::json!({
+                "$defs": {"A": {}},
+                "properties": {"next": {"$dynamicRef": "#/$defs/A"}}
+            }))
+            .expect("a schema"),
+        );
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> = generator
+            .into_root_schema(object_schema(&[("a", integer_schema()), ("s", inlined)]))
+            .map(|generated: GeneratedSchema| generated.to_value());
+        assert_eq!(expected, actual);
+    }
+
+    /// `$recursiveRef` and `$recursiveAnchor` are unknown keywords in the 2020-12 model and in
+    /// drafts 6 and 7 alike, so they pass through as written.
+    #[test]
+    fn inlined_recursive_ref_and_anchor_pass_through_on_draft_6_7() {
         let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = vec![
-            Err(vec![unrepresentable(
-                TargetDialect::Draft04,
-                "$dynamicRef",
-                "/properties/s/properties/next",
-            )]),
-            Err(vec![
-                unrepresentable(
-                    TargetDialect::Draft06,
-                    "$recursiveAnchor",
-                    "/definitions/Inlined",
-                ),
-                unrepresentable(
-                    TargetDialect::Draft06,
-                    "$recursiveRef",
-                    "/definitions/Inlined/properties/next",
-                ),
-            ]),
-            Err(vec![unrepresentable(
-                TargetDialect::Draft07,
-                "$recursiveRef",
-                "/properties/s/properties/next",
-            )]),
+            Ok(serde_json::json!({
+                "$schema": "http://json-schema.org/draft-06/schema#",
+                "definitions": {"Inlined": {
+                    "$recursiveAnchor": true,
+                    "properties": {"next": {"$recursiveRef": "#"}}
+                }},
+                "properties": {
+                    "a": {"type": "integer"},
+                    "s": {"$ref": "#/definitions/Inlined"}
+                },
+                "type": "object"
+            })),
+            Ok(serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {
+                    "a": {"type": "integer"},
+                    "s": {"properties": {"next": {"$recursiveRef": "#"}}}
+                },
+                "type": "object"
+            })),
         ];
-        let cases: [(TargetDialect, serde_json::Value); 3] = [
-            (
-                TargetDialect::Draft04,
-                serde_json::json!({
-                    "$defs": {"A": {}},
-                    "properties": {"next": {"$dynamicRef": "#/$defs/A"}}
-                }),
-            ),
+        let cases: [(TargetDialect, serde_json::Value); 2] = [
             (TargetDialect::Draft06, recursive_standalone(Some(true))),
             (TargetDialect::Draft07, recursive_standalone(None)),
         ];

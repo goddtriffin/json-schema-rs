@@ -2198,6 +2198,225 @@ fn recursive_ref_without_anchor_acts_like_ref() {
     assert_eq!(expected, actual);
 }
 
+// --- $recursiveRef / $recursiveAnchor are unknown keywords outside 2019-09 ---
+
+/// A `$recursiveRef` to the document root, beside an integer property.
+const RECURSIVE_REF_TO_ROOT: &str = r##"{
+  "type": "object",
+  "properties": {"v": {"type": "integer"}, "y": {"$recursiveRef": "#"}}
+}"##;
+
+/// A `$recursiveRef` to a `definitions` entry.
+const RECURSIVE_REF_TO_DEFINITION: &str = r##"{
+  "definitions": {"A": {"type": "string"}},
+  "properties": {"x": {"$recursiveRef": "#/definitions/A"}}
+}"##;
+
+/// A `$recursiveRef` to a `$defs` entry.
+const RECURSIVE_REF_TO_DEFS: &str = r##"{
+  "$defs": {"A": {"type": "string"}},
+  "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+}"##;
+
+/// Whether `instance` is valid against `json`, parsed as `version` when it has no `$schema`.
+fn valid_in(json: &str, version: SpecVersion, instance: &Value) -> bool {
+    compile(&schema_in(json, version)).is_valid(instance)
+}
+
+/// Whether `json`, parsed as `version` when it has no `$schema`, parses, builds a registry and
+/// compiles.
+fn usable_in(json: &str, version: SpecVersion) -> bool {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .default_spec_version(version)
+        .build();
+    Schema::new_from_str(json, &settings).is_ok_and(|schema: Schema| {
+        Registry::new(&schema)
+            .is_ok_and(|registry: Registry<'_>| CompiledSchema::new(&registry).is_ok())
+    })
+}
+
+#[test]
+fn recursive_ref_to_root_applies_in_2019_09() {
+    let expected: bool = false;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_ROOT,
+        SpecVersion::Draft201909,
+        &json!({"y": {"v": "x"}}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_root_is_ignored_in_2020_12() {
+    let expected: bool = true;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_ROOT,
+        SpecVersion::Draft202012,
+        &json!({"y": {"v": "x"}}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_is_ignored_without_schema_or_settings() {
+    let schema: JsonSchema = schema(RECURSIVE_REF_TO_ROOT);
+    let actual: ValidationResult = validate_usable(&schema, &json!({"y": {"v": "x"}}));
+    let expected: ValidationResult = Ok(());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_root_is_ignored_in_draft7() {
+    let expected: bool = true;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_ROOT,
+        SpecVersion::Draft07,
+        &json!({"y": {"v": "x"}}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_definition_applies_in_2019_09() {
+    let expected: bool = false;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_DEFINITION,
+        SpecVersion::Draft201909,
+        &json!({"x": 1}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_definition_is_ignored_in_2020_12() {
+    let expected: bool = true;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_DEFINITION,
+        SpecVersion::Draft202012,
+        &json!({"x": 1}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_defs_applies_in_2019_09() {
+    let expected: bool = false;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_DEFS,
+        SpecVersion::Draft201909,
+        &json!({"x": 1}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_to_defs_is_ignored_in_2020_12() {
+    let expected: bool = true;
+    let actual: bool = valid_in(
+        RECURSIVE_REF_TO_DEFS,
+        SpecVersion::Draft202012,
+        &json!({"x": 1}),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The strict tree of 2019-09 read as 2020-12: `$recursiveAnchor` does not extend the dynamic
+/// scope and `$recursiveRef` does not apply, so a nested node is unconstrained.
+#[test]
+fn recursive_anchor_and_ref_across_resources_are_ignored_in_2020_12() {
+    let json: String = RECURSIVE_STRICT_TREE.replace(
+        "https://json-schema.org/draft/2019-09/schema",
+        "https://json-schema.org/draft/2020-12/schema",
+    );
+    let schema: JsonSchema = schema(&json);
+    let instance: Value = json!({"children": [{"daat": 1, "children": 5}]});
+    let actual: ValidationResult = validate_usable(&schema, &instance);
+    let expected: ValidationResult = Ok(());
+    assert_eq!(expected, actual);
+}
+
+/// A `$recursiveRef` that resolves to nothing is an error where it is a keyword.
+#[test]
+fn dangling_recursive_ref_is_unusable_in_2019_09() {
+    let expected: bool = false;
+    let actual: bool = usable_in(
+        r##"{"properties": {"x": {"$recursiveRef": "#/$defs/missing"}}}"##,
+        SpecVersion::Draft201909,
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A `$recursiveRef` that resolves to nothing is an unknown keyword's value in 2020-12.
+#[test]
+fn dangling_recursive_ref_is_usable_in_2020_12() {
+    let expected: bool = true;
+    let actual: bool = usable_in(
+        r##"{"properties": {"x": {"$recursiveRef": "#/$defs/missing"}}}"##,
+        SpecVersion::Draft202012,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn non_string_recursive_ref_is_unusable_in_2019_09() {
+    let expected: bool = false;
+    let actual: bool = usable_in(
+        r#"{"properties": {"x": {"$recursiveRef": 5}}}"#,
+        SpecVersion::Draft201909,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn non_string_recursive_ref_is_usable_in_2020_12() {
+    let expected: bool = true;
+    let actual: bool = usable_in(
+        r#"{"properties": {"x": {"$recursiveRef": 5}}}"#,
+        SpecVersion::Draft202012,
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A 2019-09 resource embedded in a 2020-12 document keeps its `$recursiveRef`.
+#[test]
+fn recursive_ref_applies_in_2019_09_resource_embedded_in_2020_12() {
+    let json: &str = r##"{
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$ref": "https://example.com/old",
+      "$defs": {
+        "old": {
+          "$schema": "https://json-schema.org/draft/2019-09/schema",
+          "$id": "https://example.com/old",
+          "$defs": {"A": {"type": "string"}},
+          "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+        }
+      }
+    }"##;
+    let expected: bool = false;
+    let actual: bool = valid_in(json, SpecVersion::Draft202012, &json!({"x": 1}));
+    assert_eq!(expected, actual);
+}
+
+/// A 2020-12 resource embedded in a 2019-09 document ignores its `$recursiveRef`.
+#[test]
+fn recursive_ref_is_ignored_in_2020_12_resource_embedded_in_2019_09() {
+    let json: &str = r##"{
+      "$schema": "https://json-schema.org/draft/2019-09/schema",
+      "$ref": "https://example.com/new",
+      "$defs": {
+        "new": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "$id": "https://example.com/new",
+          "$defs": {"A": {"type": "string"}},
+          "properties": {"x": {"$recursiveRef": "#/$defs/A"}}
+        }
+      }
+    }"##;
+    let expected: bool = true;
+    let actual: bool = valid_in(json, SpecVersion::Draft201909, &json!({"x": 1}));
+    assert_eq!(expected, actual);
+}
+
 // --- unevaluatedProperties ---
 
 #[test]
