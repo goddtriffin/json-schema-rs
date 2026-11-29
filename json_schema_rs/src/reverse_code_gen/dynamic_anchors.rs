@@ -188,7 +188,7 @@ fn walk<S: Copy>(
                 let reading: Reading = if top {
                     parent
                 } else {
-                    Reading::of(schema.schema.as_deref(), parent)
+                    Reading::of_typed(schema, parent)
                 };
                 let Some(child) = visit(&mut Object::Typed(&mut *schema), reading, state) else {
                     continue;
@@ -211,7 +211,7 @@ fn walk<S: Copy>(
                 let reading: Reading = if top {
                     parent
                 } else {
-                    Reading::of(object.get("$schema").and_then(Value::as_str), parent)
+                    Reading::of_raw(object, parent)
                 };
                 let Some(child) = visit(&mut Object::Raw(&mut *object), reading, state) else {
                     continue;
@@ -432,10 +432,7 @@ impl<'v> Graph<'v> {
             let Value::Object(object) = pending.value else {
                 continue;
             };
-            let reading: Reading = Reading::of(
-                object.get("$schema").and_then(Value::as_str),
-                pending.parent,
-            );
+            let reading: Reading = Reading::of_raw(object, pending.parent);
             let id: Option<&str> = object
                 .get(id_keyword(reading))
                 .and_then(Value::as_str)

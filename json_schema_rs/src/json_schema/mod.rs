@@ -17,6 +17,7 @@ pub use dialect::{
 };
 pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult};
 pub(crate) use json_schema::embedded_spec_version;
+pub(crate) use json_schema::opens_embedded_resource;
 pub use json_schema::{JsonSchema, Schema, SchemaRef};
 pub(crate) use registry::RegistryDocumentKind;
 #[cfg(feature = "async")]

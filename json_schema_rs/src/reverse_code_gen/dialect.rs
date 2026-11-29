@@ -127,13 +127,12 @@ impl Source {
     }
 
     /// The source of `map`, a schema of `parent` below the document root, when its own
-    /// `$schema` switches it, exactly where the parser and the registry do (see
-    /// `embedded_dialect` in `json_schema`): the `$schema` names a draft, a string `$id` or
-    /// `parent`'s id keyword opens a resource, and no `$ref` beside it makes `parent` ignore that
-    /// identifier. Only a draft-4-to-2019-09 target switches (`OpenAPI` 3.0 reports the
-    /// `$schema` instead). None when `map` is read in `parent`, as a `$schema` with no
-    /// identifier is: 2019-09 keeps that `$schema`, and an older target keeps one naming its
-    /// own draft and reports any other.
+    /// `$schema` switches it, exactly where the parser and the registry do: the `$schema` names a
+    /// draft and `map` opens an embedded resource ([`embedded_spec_version`]). Only a
+    /// draft-4-to-2019-09 target switches (`OpenAPI` 3.0 reports the `$schema` instead). None
+    /// when `map` is read in `parent`, as a `$schema` with no identifier (or a fragment-only
+    /// one) is: 2019-09 keeps that `$schema`, and an older target keeps one naming its own draft
+    /// and reports any other.
     pub(super) fn of(
         target: TargetDialect,
         map: &Map<String, Value>,
@@ -4124,6 +4123,142 @@ mod tests {
                     document(target, &embedded_ref_root(&json!({"maximum": 3})))
                 })
                 .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    // A `$schema` names a subschema's dialect only at the root of an embedded resource (2020-12
+    // core §8.1.1), the one place the parser and the registry switch; elsewhere the subschema
+    // is read as the schema around it, so its anchors are the model's.
+
+    /// The metaschema URI of each draft the converter reads, and one this crate does not know.
+    const SCHEMA_URIS: [&str; 5] = [
+        "http://json-schema.org/draft-04/schema#",
+        "http://json-schema.org/draft-06/schema#",
+        "http://json-schema.org/draft-07/schema#",
+        "https://json-schema.org/draft/2019-09/schema",
+        "https://example.com/custom-metaschema",
+    ];
+
+    /// A ref to the plain-name anchor `a`, which a subschema `x` that names its dialect by
+    /// `schema_uri` alone (no identifier) declares: by `$anchor`, or by a fragment `$id` on its
+    /// subschema `y`.
+    fn anchors_under_schema_only(schema_uri: &str) -> [Value; 2] {
+        [
+            json!({"properties": {
+                "p": {"$ref": "#a"},
+                "x": {"$schema": schema_uri, "$anchor": "a", "type": "integer"}
+            }}),
+            json!({"properties": {
+                "p": {"$ref": "#a"},
+                "x": {"$schema": schema_uri, "properties": {"y": {"$id": "#a", "type": "integer"}}}
+            }}),
+        ]
+    }
+
+    #[test]
+    fn anchor_under_a_schema_only_subschema_of_the_targets_draft_keeps_its_verdicts() {
+        let instances: [Value; 2] = [json!({"p": 1}), json!({"p": "s"})];
+        let targets: [TargetDialect; 5] = [
+            TargetDialect::Draft04,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+            TargetDialect::Draft201909,
+            TargetDialect::Draft202012,
+        ];
+        let expected: Vec<Verdicts> =
+            vec![Ok(([vec![true, false], vec![true, false]], true)); 2 * targets.len()];
+        let actual: Vec<Verdicts> = targets
+            .iter()
+            .flat_map(|target: &TargetDialect| {
+                let uri: &str = target.schema_uri().expect("a JSON Schema draft");
+                anchors_under_schema_only(uri)
+                    .map(|body: Value| verdicts(*target, &body, &instances))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn anchor_under_a_schema_only_subschema_of_any_draft_keeps_its_verdicts_on_2019_09_and_2020_12()
+    {
+        let instances: [Value; 2] = [json!({"p": 1}), json!({"p": "s"})];
+        let targets: [TargetDialect; 2] = [TargetDialect::Draft201909, TargetDialect::Draft202012];
+        let expected: Vec<Verdicts> = vec![
+            Ok(([vec![true, false], vec![true, false]], true));
+            2 * targets.len() * SCHEMA_URIS.len()
+        ];
+        let actual: Vec<Verdicts> = targets
+            .iter()
+            .flat_map(|target: &TargetDialect| {
+                SCHEMA_URIS.iter().flat_map(|uri: &&str| {
+                    anchors_under_schema_only(uri)
+                        .map(|body: Value| verdicts(*target, &body, &instances))
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn fragment_id_under_a_schema_only_draft_07_subschema_becomes_an_anchor_in_2020_12() {
+        let [_, body] = anchors_under_schema_only("http://json-schema.org/draft-07/schema#");
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+                "p": {"$ref": "#a"},
+                "x": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "properties": {"y": {"$anchor": "a", "type": "integer"}}
+                }
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft202012, &body);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn fragment_id_in_an_embedded_draft_07_resource_stays_as_written_in_2020_12() {
+        let body: Value = json!({"properties": {
+            "p": {"$ref": "https://example.com/r.json#a"},
+            "x": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/r.json",
+                "properties": {"y": {"$id": "#a", "type": "integer"}}
+            }
+        }});
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+                "p": {"$ref": "https://example.com/r.json#a"},
+                "x": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "$id": "https://example.com/r.json",
+                    "properties": {"y": {"$id": "#a", "type": "integer"}}
+                }
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft202012, &body);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn fragment_id_in_an_embedded_draft_07_resource_keeps_its_verdicts_in_2020_12() {
+        let body: Value = json!({"properties": {
+            "p": {"$ref": "https://example.com/r.json#a"},
+            "x": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/r.json",
+                "properties": {"y": {"$id": "#a", "type": "integer"}}
+            }
+        }});
+        let instances: [Value; 2] = [json!({"p": 1}), json!({"p": "s"})];
+        let expected: Result<[Vec<bool>; 2], Vec<ReverseCodeGenError>> =
+            Ok([vec![true, false], vec![true, false]]);
+        let actual: Result<[Vec<bool>; 2], Vec<ReverseCodeGenError>> =
+            verdicts(TargetDialect::Draft202012, &body, &instances)
+                .map(|(verdicts, _): ([Vec<bool>; 2], bool)| verdicts);
         assert_eq!(expected, actual);
     }
 }

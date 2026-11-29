@@ -691,6 +691,28 @@ fn ref_target_applies_in_an_embedded_draft_07_resource_without_empty_fragment() 
     assert_eq!(expected, actual);
 }
 
+/// A 2020-12 document with a draft-07 `$schema` beside the `$id` `id`: only an id with a part
+/// before `#` opens a resource, so only there is `dependentRequired` (unknown in draft 7)
+/// ignored.
+fn draft_07_schema_beside_id(id: &str) -> JsonSchema {
+    schema(
+        &json!({"$defs": {"x": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": id,
+            "dependentRequired": {"a": ["b"]}
+        }}, "$ref": "#/$defs/x"})
+        .to_string(),
+    )
+}
+
+#[test]
+fn a_draft_07_schema_beside_a_fragment_only_id_is_read_in_the_enclosing_draft() {
+    let expected: [bool; 3] = [false, false, true];
+    let actual: [bool; 3] = ["#a", "", "https://example.com/x.json"]
+        .map(|id: &str| validate_usable(&draft_07_schema_beside_id(id), &json!({"a": 1})).is_ok());
+    assert_eq!(expected, actual);
+}
+
 // --- In-place loops ---
 
 const ANY_OF_SELF: &str = r##"{"anyOf":[{"type":"string"},{"$ref":"#"}]}"##;

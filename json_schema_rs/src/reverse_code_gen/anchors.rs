@@ -28,7 +28,9 @@ use super::escape_pointer_token;
 use super::resource_uri::starts_resource;
 use super::settings::TargetDialect;
 use crate::json_pointer::fragment_to_pointer;
-use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition};
+use crate::json_schema::{
+    Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition, opens_embedded_resource,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -104,6 +106,17 @@ impl<'a> Walk<'a> {
             }
         }
         pointer
+    }
+}
+
+/// The string the key `key` holds in the typed schema `schema`: the model's `$id` for `$id`,
+/// any other key (draft 4's `id`, which the parser leaves among the extensions) from the
+/// extensions. So a draft-4 reading, whose id keyword is `id`, never takes a `$id` for one.
+pub(super) fn typed_id<'s>(schema: &'s JsonSchema, key: &str) -> Option<&'s str> {
+    if key == "$id" {
+        schema.id.as_deref()
+    } else {
+        schema.extensions.get(key).and_then(Value::as_str)
     }
 }
 
@@ -396,9 +409,22 @@ impl Context<'_> {
         let mut stack: Vec<Pending<'_>> = vec![(node, place)];
         while let Some((node, parent)) = stack.pop() {
             let at: usize = parent.at;
+            // A `$schema` switches the draft only at the root of an embedded resource, as the
+            // parser and the registry read it in the table the schema around it is written in.
+            let enclosing: Dialect = parent.tables.own;
             let own_schema: Option<&str> = match &node {
-                Node::Typed(schema) => schema.schema.as_deref(),
-                Node::Raw(Value::Object(map)) => map.get("$schema").and_then(Value::as_str),
+                Node::Typed(schema) => schema.schema.as_deref().filter(|_| {
+                    opens_embedded_resource(enclosing, schema.ref_.is_some(), |key: &str| {
+                        typed_id(schema, key)
+                    })
+                }),
+                Node::Raw(Value::Object(map)) => {
+                    map.get("$schema").and_then(Value::as_str).filter(|_| {
+                        opens_embedded_resource(enclosing, map.contains_key("$ref"), |key: &str| {
+                            map.get(key).and_then(Value::as_str)
+                        })
+                    })
+                }
                 Node::Raw(_) => continue,
             };
             let (version, tables, model): (SpecVersion, Tables, bool) = match own_schema {
