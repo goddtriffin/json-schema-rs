@@ -67,15 +67,18 @@ pub enum ReverseCodeGenError {
         /// ([`super::SchemaGenerator::inline_subschema`]), relative to that standalone schema.
         pointer: String,
     },
-    /// The schema of a `#[serde(flatten)]` field holds a dynamic reference whose target may
-    /// reject keys it does not name. serde never hands the field the parent's own keys, so the
-    /// schema must accept them there, but the schema a dynamic reference resolves to depends on
-    /// where evaluation starts, so no copy that accepts them can stand in for it.
+    /// The schema of a `#[serde(flatten)]` field holds a reference whose target may reject keys
+    /// it does not name. serde never hands the field the parent's own keys, so the schema must
+    /// accept them there, but no copy that accepts them can stand in for the target: the schema
+    /// a dynamic reference resolves to depends on where evaluation starts, a schema resource
+    /// still being built cannot be read yet, and a copy of a schema inside a resource cannot
+    /// carry what resolves against the resource's base URI (an anchor, a relative URI, an `$id`).
     UnflattenableReference {
-        /// `$dynamicRef` or `$recursiveRef`.
+        /// `$ref`, `$dynamicRef` or `$recursiveRef`.
         keyword: String,
         /// The reference as the generator holds it, a ref into a definition naming that
-        /// definition by its preferred `$defs` key (the final key is chosen later).
+        /// definition by its preferred `$defs` key (the final key is chosen later), a ref into a
+        /// resource naming it by its `$id`.
         reference: String,
     },
     /// [`ReverseCodeGenSettings::definitions_path`](super::ReverseCodeGenSettings::definitions_path)
@@ -172,7 +175,7 @@ impl fmt::Display for ReverseCodeGenError {
             ReverseCodeGenError::UnflattenableReference { keyword, reference } => write!(
                 f,
                 "`{keyword}` {reference:?} under #[serde(flatten)] may reject the parent's keys, \
-                 and a dynamic reference cannot be made to accept them"
+                 and no copy of its target can be made to accept them"
             ),
             ReverseCodeGenError::InvalidDefinitionsPath { path, reason } => {
                 write!(f, "definitions path {path:?} is not usable: {reason}")
@@ -276,7 +279,7 @@ mod tests {
     #[test]
     fn unflattenable_reference_display_names_the_keyword_and_reference() {
         let expected: String = "`$dynamicRef` \"#meta\" under #[serde(flatten)] may reject the \
-                                parent's keys, and a dynamic reference cannot be made to accept them"
+                                parent's keys, and no copy of its target can be made to accept them"
             .to_string();
         let actual: String = ReverseCodeGenError::UnflattenableReference {
             keyword: "$dynamicRef".to_string(),

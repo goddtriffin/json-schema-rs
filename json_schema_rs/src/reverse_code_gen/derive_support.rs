@@ -400,7 +400,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
 /// A body that is a plain object (see [`is_plain_object`]) or declares an identifier (see
 /// [`declares_identifier`]) is copied by [`refer_to_body`], so that no `$id` or anchor in it is
 /// declared a second time; any other body is copied as is.
-fn flattened_view(generator: &SchemaGenerator, mut schema: JsonSchema) -> JsonSchema {
+fn flattened_view(generator: &mut SchemaGenerator, mut schema: JsonSchema) -> JsonSchema {
     let target: Option<SpecVersion> = generator.settings.target().spec_version();
     let mut followed: BTreeSet<(usize, String)> = BTreeSet::new();
     while let Some(reference) = schema.ref_.as_deref() {
@@ -423,6 +423,9 @@ fn flattened_view(generator: &SchemaGenerator, mut schema: JsonSchema) -> JsonSc
         };
         if !followed.insert((index, pointer.clone())) {
             break;
+        }
+        if pointer.is_empty() {
+            generator.mark_flattened_copy(index);
         }
         if is_plain_object(&copy) || declares_identifier(&mut copy, target) {
             let reference: String = format!(
@@ -765,7 +768,7 @@ fn allow_keys_in_place(
         }
         if !in_resource {
             if let Some(serde_json::Value::String(reference)) = object.get_mut("$ref")
-                && let Some((index, pointer)) = generator.ref_target(reference, false)
+                && let Some((index, pointer)) = flattened_ref_target(generator, reference)
                 && rejects_keys(generator, index, &pointer)
             {
                 let (twin, new): (usize, Option<TwinKey>) =
@@ -814,11 +817,31 @@ fn allow_keys_in_place(
     }
 }
 
+/// The schema the `$ref` `reference` at a flattened position names, for [`allow_keys_in_place`]:
+/// a schema of a definition ([`SchemaGenerator::ref_target`]), or the body of a copy of the
+/// schema resource it names ([`SchemaGenerator::resource_view`]). A resource that cannot be
+/// copied is a [`ReverseCodeGenError::UnflattenableReference`], since its body may reject keys.
+fn flattened_ref_target(
+    generator: &mut SchemaGenerator,
+    reference: &str,
+) -> Option<(usize, String)> {
+    match generator.resource_view(reference) {
+        Some(Ok(copy)) => Some((copy, String::new())),
+        Some(Err(error)) => {
+            if !generator.errors.contains(&error) {
+                generator.errors.push(error);
+            }
+            None
+        }
+        None => generator.ref_target(reference, false),
+    }
+}
+
 /// Whether the schema at `pointer` in the definition at `index` rejects keys it does not name
 /// (see [`rejects_keys_itself`]), on it or on a schema that applies to the same object, at any
 /// depth, through refs (each schema read once). A dynamic reference whose target cannot be
 /// read counts as rejecting, since it may resolve to one that does.
-fn rejects_keys(generator: &SchemaGenerator, index: usize, pointer: &str) -> bool {
+fn rejects_keys(generator: &mut SchemaGenerator, index: usize, pointer: &str) -> bool {
     let Some(start) = generator.definition_subschema(index, pointer) else {
         return false;
     };
@@ -834,10 +857,12 @@ fn rejects_keys(generator: &SchemaGenerator, index: usize, pointer: &str) -> boo
         let in_resource: bool = in_resource || starts_own_resource(object);
         if !in_resource {
             let mut targets: Vec<(usize, String)> = Vec::new();
-            if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str)
-                && let Some(target) = generator.ref_target(reference, false)
-            {
-                targets.push(target);
+            if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str) {
+                match generator.resource_view(reference) {
+                    Some(Ok(copy)) => targets.push((copy, String::new())),
+                    Some(Err(_)) => return true,
+                    None => targets.extend(generator.ref_target(reference, false)),
+                }
             }
             for keyword in DYNAMIC_REFERENCES {
                 if let Some(reference) = object.get(keyword).and_then(serde_json::Value::as_str) {

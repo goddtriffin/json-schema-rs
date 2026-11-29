@@ -166,6 +166,12 @@ struct Scope {
     flattened_twins: BTreeMap<TwinKey, usize>,
     /// What each twin copies, by the twin's index.
     twin_origins: BTreeMap<usize, TwinKey>,
+    /// The named types a flattened position copied in place of its ref (see
+    /// [`SchemaGenerator::mark_flattened_copy`]).
+    flattened_copies: BTreeSet<usize>,
+    /// The copy of each resource body and resource definition a flattened position reads (see
+    /// [`SchemaGenerator::resource_view`]), by what it copies; `None` when it cannot be copied.
+    transplanted: BTreeMap<Transplanted, Option<usize>>,
     /// The body of each named type written where it is used
     /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`].
     inline_bodies: BTreeMap<String, JsonSchema>,
@@ -182,6 +188,14 @@ struct Scope {
 /// JSON Pointer of the copied schema in its body (`""` for the whole body), and the keys the
 /// copy accepts beside its own.
 pub(super) type TwinKey = (usize, String, BTreeSet<String>);
+
+/// What a copy [`SchemaGenerator::resource_view`] makes in the current resource copies: the
+/// body of a built resource, or a definition of its scope (by index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Transplanted {
+    Resource(usize),
+    Definition(usize, usize),
+}
 
 /// A derived type with `$id`.
 #[derive(Debug)]
@@ -1101,6 +1115,178 @@ impl SchemaGenerator {
         (twin, Some(key))
     }
 
+    /// For a provisional ref to a schema resource (a derived type with `$id`), the index of a
+    /// definition of the current resource that copies the resource's body, so a flattened
+    /// position can read it and point at its twin ([`SchemaGenerator::flattened_twin`]) like any
+    /// other definition; `None` for any other ref.
+    ///
+    /// The copy drops the `$id` (and `$schema`), so it is no resource and declares nothing a
+    /// second time; it is named after the resource and made once per resource and scope. Its
+    /// refs are rewritten to resolve from the current resource as they did inside the resource:
+    /// a ref to the resource itself names the resource, a ref to another resource stays (or
+    /// becomes `#` for the current one), and a ref to a definition of the resource's scope names
+    /// a copy of that definition made the same way (a copy of a twin is a twin of the copy of its
+    /// origin, so a later twin of it unions their keys). A copy nothing refers to in the end is
+    /// dropped ([`drop_unreferenced_definitions`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ReverseCodeGenError::UnflattenableReference`] when no copy resolves the same: the
+    /// resource is still being built (a ref back to a type whose body is under way), or a copied
+    /// schema declares an identifier, holds a dynamic reference, or holds a ref that resolves
+    /// against the resource's base URI (an anchor, a JSON Pointer or URI written by hand).
+    pub(super) fn resource_view(
+        &mut self,
+        reference: &str,
+    ) -> Option<Result<usize, ReverseCodeGenError>> {
+        let resource: Option<usize> = if reference == SELF_RESOURCE_REF {
+            self.current_resource().or(self.root_resource)
+        } else {
+            Some(parse_resource_ref(reference)?)
+        };
+        let error = |generator: &Self| ReverseCodeGenError::UnflattenableReference {
+            keyword: "$ref".to_string(),
+            reference: resource
+                .and_then(|index| generator.resources.get(index))
+                .map_or_else(|| reference.to_string(), |resource| resource.id.clone()),
+        };
+        let Some(resource) = resource else {
+            return Some(Err(error(self)));
+        };
+        Some(
+            self.transplant(Transplanted::Resource(resource))
+                .ok_or_else(|| error(self)),
+        )
+    }
+
+    /// The index into [`SchemaGenerator::resources`] of the resource being built, if any.
+    fn current_resource(&self) -> Option<usize> {
+        let schema_id: &str = self.resource_scopes.last()?.resource.as_deref()?;
+        self.resource_indices.get(schema_id).copied()
+    }
+
+    /// See [`SchemaGenerator::resource_view`]: the copy of `origin` in the current resource,
+    /// `None` when it cannot be copied.
+    fn transplant(&mut self, origin: Transplanted) -> Option<usize> {
+        if let Some(&copy) = self.current_scope().transplanted.get(&origin) {
+            return copy;
+        }
+        let resource: usize = match origin {
+            Transplanted::Resource(resource) | Transplanted::Definition(resource, _) => resource,
+        };
+        let (_, scope): &(JsonSchema, Scope) = self.resources.get(resource)?.built.as_ref()?;
+        let (name, body, twin_of): (String, Schema, Option<TwinKey>) = match origin {
+            Transplanted::Resource(_) => {
+                let (body, _) = self.resources[resource].built.as_ref()?;
+                let mut body: JsonSchema = body.clone();
+                body.id = None;
+                body.schema = None;
+                (
+                    self.resources[resource].name.clone(),
+                    Schema::from(body),
+                    None,
+                )
+            }
+            Transplanted::Definition(_, index) => {
+                let definition: &Definition = scope.definitions.get(index)?;
+                (
+                    definition.name.clone(),
+                    definition.body.clone()?,
+                    scope.twin_origins.get(&index).cloned(),
+                )
+            }
+        };
+        let current: Option<usize> = self.current_resource();
+        let target: Option<SpecVersion> = self.settings.target().spec_version();
+        let copy: usize = self.current_scope().definitions.len();
+        self.current_scope().definitions.push(Definition {
+            identity: DefinitionIdentity::Twin(copy),
+            name,
+            body: None,
+            declares_identifier: false,
+        });
+        self.current_scope().transplanted.insert(origin, Some(copy));
+        let rewritten: Option<Schema> = self.transplanted_body(body, resource, current, target);
+        let twin_of: Option<Option<TwinKey>> = twin_of.map(|(index, pointer, keys)| {
+            self.transplant(Transplanted::Definition(resource, index))
+                .map(|origin| (origin, pointer, keys))
+        });
+        let (Some(rewritten), None | Some(Some(_))) = (rewritten, &twin_of) else {
+            self.current_scope().transplanted.insert(origin, None);
+            return None;
+        };
+        let scope: &mut Scope = self.current_scope();
+        if let Some(Some(key)) = twin_of {
+            scope.twin_origins.insert(copy, key.clone());
+            scope.flattened_twins.entry(key).or_insert(copy);
+        }
+        scope.definitions[copy].body = Some(rewritten);
+        Some(copy)
+    }
+
+    /// `body`, copied out of resource `resource` (or its scope), with its refs rewritten to
+    /// resolve from the current resource (`current`); see [`SchemaGenerator::resource_view`].
+    fn transplanted_body(
+        &mut self,
+        mut body: Schema,
+        resource: usize,
+        current: Option<usize>,
+        target: Option<SpecVersion>,
+    ) -> Option<Schema> {
+        let Some(object) = body.as_object_mut() else {
+            return Some(body);
+        };
+        if declares_identifier(object, target) {
+            return None;
+        }
+        let mut all: usize = 0;
+        for_each_ref(object, false, &mut |_: &mut String| all += 1);
+        let mut references: BTreeSet<String> = BTreeSet::new();
+        let mut plain: usize = 0;
+        for_each_ref_of(object, false, &["$ref"], &mut |reference: &mut String| {
+            plain += 1;
+            references.insert(reference.clone());
+        });
+        if plain != all {
+            return None;
+        }
+        let mut rewritten: BTreeMap<String, String> = BTreeMap::new();
+        for reference in references {
+            let to: usize = if reference == SELF_RESOURCE_REF {
+                resource
+            } else if let Some(to) = parse_resource_ref(&reference) {
+                to
+            } else {
+                let (index, rest): (usize, &str) = parse_provisional_ref(&reference)?;
+                let copy: usize = self.transplant(Transplanted::Definition(resource, index))?;
+                rewritten.insert(
+                    reference.clone(),
+                    format!("{}{rest}", provisional_ref(copy)),
+                );
+                continue;
+            };
+            let written: String = if Some(to) == current {
+                SELF_RESOURCE_REF.to_string()
+            } else {
+                resource_ref(to)
+            };
+            rewritten.insert(reference, written);
+        }
+        for_each_ref_of(object, false, &["$ref"], &mut |reference: &mut String| {
+            if let Some(written) = rewritten.get(reference.as_str()) {
+                reference.clone_from(written);
+            }
+        });
+        Some(body)
+    }
+
+    /// Records that a flattened position copied the body of the definition at `index` in the
+    /// current resource in place of its ref, so the definition is not emitted when nothing else
+    /// refers to it (see [`drop_unreferenced_definitions`]).
+    pub(super) fn mark_flattened_copy(&mut self, index: usize) {
+        self.current_scope().flattened_copies.insert(index);
+    }
+
     /// Sets the body of the definition at `index` in the current resource.
     pub(super) fn set_definition_body(&mut self, index: usize, body: JsonSchema) {
         self.current_scope().definitions[index].body = Some(Schema::from(body));
@@ -1214,6 +1400,7 @@ impl Scope {
     ) -> (JsonSchema, BTreeMap<String, Schema>) {
         let hand_written: HandWrittenContainers = HandWrittenContainers::of(&body, aliases);
         let mut definitions: Vec<Definition> = self.definitions;
+        drop_unreferenced_definitions(&mut definitions, &self.flattened_copies, &mut body);
         let mut canonical: Vec<usize> = (0..definitions.len()).collect();
         merge_equal_hoisted_definitions(&mut definitions, &mut canonical, &mut body);
         let marks: BTreeMap<usize, BTreeSet<usize>> =
@@ -2428,6 +2615,86 @@ fn ref_schema(reference: String) -> JsonSchema {
         ref_: Some(reference),
         ..Default::default()
     }
+}
+
+/// Drops the body of every definition left behind by a flattened position that `body` does not
+/// reach, at any depth through provisional refs, so it is not emitted and takes no name: a
+/// flattened twin ([`DefinitionIdentity::Twin`]), and a named type in `flattened_copies` whose
+/// body declares no identifier. A twin made for one flattened position is replaced there by the
+/// twin that unions its keys with a later position's ([`SchemaGenerator::flattened_twin`]), and a
+/// named type a flattened position copies in place of its ref
+/// ([`SchemaGenerator::mark_flattened_copy`]) may be referred to by nothing else; either is then
+/// left unused. Every other definition is kept, and what it reaches with it.
+fn drop_unreferenced_definitions(
+    definitions: &mut [Definition],
+    flattened_copies: &BTreeSet<usize>,
+    body: &mut JsonSchema,
+) {
+    let mut kept: Vec<bool> = definitions
+        .iter_mut()
+        .enumerate()
+        .map(
+            |(index, definition): (usize, &mut Definition)| match definition.identity {
+                DefinitionIdentity::Hoisted(_) => true,
+                DefinitionIdentity::Twin(_) => false,
+                DefinitionIdentity::Type(_) => {
+                    !flattened_copies.contains(&index)
+                        || definition
+                            .body
+                            .as_mut()
+                            .and_then(Schema::as_object_mut)
+                            .is_some_and(|schema: &mut JsonSchema| {
+                                [
+                                    None,
+                                    Some(SpecVersion::Draft04),
+                                    Some(SpecVersion::Draft201909),
+                                    Some(SpecVersion::Draft202012),
+                                ]
+                                .into_iter()
+                                .any(|target| declares_identifier(schema, target))
+                            })
+                }
+            },
+        )
+        .collect();
+    if kept.iter().all(|&kept| kept) {
+        return;
+    }
+    let mut pending: Vec<usize> = provisional_targets(body);
+    for (definition, &kept) in definitions.iter_mut().zip(&kept) {
+        if kept && let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
+            pending.extend(provisional_targets(schema));
+        }
+    }
+    while let Some(index) = pending.pop() {
+        if kept.get(index).copied() != Some(false) {
+            continue;
+        }
+        kept[index] = true;
+        if let Some(schema) = definitions[index]
+            .body
+            .as_mut()
+            .and_then(Schema::as_object_mut)
+        {
+            pending.extend(provisional_targets(schema));
+        }
+    }
+    for (definition, kept) in definitions.iter_mut().zip(kept) {
+        if !kept {
+            definition.body = None;
+        }
+    }
+}
+
+/// The definitions the provisional refs ([`provisional_ref`]) in `schema` name, at any depth.
+fn provisional_targets(schema: &mut JsonSchema) -> Vec<usize> {
+    let mut found: Vec<usize> = Vec::new();
+    for_each_ref(schema, false, &mut |reference: &mut String| {
+        if let Some((index, _)) = parse_provisional_ref(reference) {
+            found.push(index);
+        }
+    });
+    found
 }
 
 /// Replaces every reference ([`REFERENCE_KEYWORDS`]) in `schema` (at any depth) for which
@@ -14919,6 +15186,490 @@ mod tests {
         )
         .expect("generated")
         .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_flatten_emits_only_the_twin_of_the_widest_key_set() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "allOf": [{
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "allOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened"}]}]
+            }],
+            "$defs": {
+                "C": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "additionalProperties": false
+                },
+                "CFlattened": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "name": true, "q": true},
+                    "additionalProperties": false
+                }
+            }
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            outer_parent_flattening_a_parent,
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// An internally tagged (`t`) enum whose one variant `V` has an optional integer `x` and a
+    /// flattened [`untagged_enum_of_a_named_closed_object`].
+    fn internally_tagged_struct_variant_flattening_the_enum(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        const VARIANTS: &[derive_support::VariantSpec] = &[derive_support::VariantSpec {
+            name: "V",
+            aliases: &[],
+            doc: &[],
+            shape: derive_support::VariantShape::Struct(derive_support::ObjectSpec {
+                fields: X_FIELD,
+                flattens: &[derive_support::FlattenSpec {
+                    schema: untagged_enum_of_a_named_closed_object,
+                    optional: false,
+                }],
+                closed: false,
+            }),
+            untagged: false,
+            other: false,
+        }];
+        derive_support::enum_schema(
+            generator,
+            &derive_support::EnumSpec {
+                tagging: derive_support::Tagging::Internal { tag: "t" },
+                variants: VARIANTS,
+                closed: false,
+                flattened: false,
+            },
+        )
+    }
+
+    #[test]
+    fn an_internally_tagged_struct_variant_flatten_emits_only_the_twin_that_accepts_the_tag() {
+        let expected: Vec<String> = vec!["C".to_string(), "CFlattened".to_string()];
+        let actual: Vec<String> = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            internally_tagged_struct_variant_flattening_the_enum,
+        )
+        .expect("generated")
+        .to_value()["$defs"]
+            .as_object()
+            .map_or_else(Vec::new, |definitions| {
+                definitions.keys().cloned().collect()
+            });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_internally_tagged_struct_variant_flatten_twin_accepts_the_tag_and_the_fields() {
+        let expected: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "t": true, "x": true},
+            "additionalProperties": false
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            internally_tagged_struct_variant_flattening_the_enum,
+        )
+        .expect("generated")
+        .to_value()["$defs"]["CFlattened"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `$defs` keys of the twins (named `...Flattened`) in `document`, at any depth, that no
+    /// `$ref` in it names by its pointer from the root of its resource.
+    fn unreferenced_twins(document: &serde_json::Value) -> Vec<String> {
+        let text: String = document.to_string();
+        let mut found: Vec<String> = Vec::new();
+        let mut stack: Vec<&serde_json::Value> = vec![document];
+        while let Some(node) = stack.pop() {
+            match node {
+                serde_json::Value::Object(object) => {
+                    for container in ["$defs", "definitions"] {
+                        if let Some(serde_json::Value::Object(entries)) = object.get(container) {
+                            found.extend(
+                                entries
+                                    .keys()
+                                    .filter(|name| name.contains("Flattened"))
+                                    .filter(|name| {
+                                        !text.contains(&format!("#/{container}/{name}\""))
+                                    })
+                                    .cloned(),
+                            );
+                        }
+                    }
+                    stack.extend(object.values());
+                }
+                serde_json::Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_flatten_emits_a_twin_nothing_refers_to() {
+        let builds: [fn(&mut SchemaGenerator) -> JsonSchema; 6] = [
+            outer_parent_flattening_a_parent,
+            internally_tagged_struct_variant_flattening_the_enum,
+            parent_flattening_the_enum_twice_and_using_its_variant_at_a_field,
+            open_parent_flattening_an_untagged_enum_of_a_resource,
+            open_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+            open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+        ];
+        let expected: Vec<Vec<Vec<String>>> = builds
+            .map(|_| vec![Vec::new(); JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()])
+            .to_vec();
+        let actual: Vec<Vec<Vec<String>>> = builds
+            .map(|build| {
+                JSON_SCHEMA_TARGETS
+                    .iter()
+                    .flat_map(|target: &TargetDialect| {
+                        PLACEMENTS.map(|placement: Placement| {
+                            placed_document(*target, placement, build).map_or_else(
+                                |errors| vec![format!("{errors:?}")],
+                                |generated| unreferenced_twins(&generated.to_value()),
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `$id` type `RC` (`https://example.com/rc`): a closed object with a string property
+    /// `a`.
+    fn closed_resource(generator: &mut SchemaGenerator) -> JsonSchema {
+        generator.resource_subschema("a::RC", "RC", "https://example.com/rc", |_| JsonSchema {
+            id: Some("https://example.com/rc".to_string()),
+            type_: Some(JsonType::Object.into()),
+            properties: BTreeMap::from([("a".to_string(), Schema::from(string_schema()))]),
+            additional_properties: Some(Schema::Bool(false)),
+            ..JsonSchema::default()
+        })
+    }
+
+    /// The named type `Alias`, whose body is [`closed_resource`] (a ref to it).
+    fn alias_of_a_closed_resource(generator: &mut SchemaGenerator) -> JsonSchema {
+        generator.named_subschema("a::Alias", "Alias", closed_resource)
+    }
+
+    /// The `$id` type `RS` (`https://example.com/rs`): a closed object with a string property
+    /// `a` and a property `next` that refers to `RS` itself.
+    fn closed_self_referring_resource(generator: &mut SchemaGenerator) -> JsonSchema {
+        generator.resource_subschema(
+            "a::RS",
+            "RS",
+            "https://example.com/rs",
+            |generator: &mut SchemaGenerator| JsonSchema {
+                id: Some("https://example.com/rs".to_string()),
+                type_: Some(JsonType::Object.into()),
+                properties: BTreeMap::from([
+                    ("a".to_string(), Schema::from(string_schema())),
+                    (
+                        "next".to_string(),
+                        Schema::from(closed_self_referring_resource(generator)),
+                    ),
+                ]),
+                additional_properties: Some(Schema::Bool(false)),
+                ..JsonSchema::default()
+            },
+        )
+    }
+
+    /// The `$id` type `RN` (`https://example.com/rn`): an open object of an optional integer `r`
+    /// and a flattened [`untagged_enum_of_a_named_closed_object`], so its own `$defs` hold the
+    /// closed `C` and a twin of it.
+    fn resource_flattening_a_closed_object(generator: &mut SchemaGenerator) -> JsonSchema {
+        const R_FIELD: &[derive_support::FieldSpec] = &[optional_field("r", integer_field_schema)];
+        const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
+            schema: untagged_enum_of_a_named_closed_object,
+            optional: false,
+        }];
+        generator.resource_subschema(
+            "a::RN",
+            "RN",
+            "https://example.com/rn",
+            |generator: &mut SchemaGenerator| JsonSchema {
+                id: Some("https://example.com/rn".to_string()),
+                ..derive_support::object_schema(
+                    generator,
+                    &derive_support::ObjectSpec {
+                        fields: R_FIELD,
+                        flattens: FLATTENS,
+                        closed: false,
+                    },
+                )
+            },
+        )
+    }
+
+    /// The `$id` type `RA` (`https://example.com/ra`): a closed object whose string property `a`
+    /// declares the anchor `A`.
+    fn closed_resource_with_an_anchor(generator: &mut SchemaGenerator) -> JsonSchema {
+        generator.resource_subschema("a::RA", "RA", "https://example.com/ra", |_| {
+            serde_json::from_value::<JsonSchema>(serde_json::json!({
+                "$id": "https://example.com/ra",
+                "type": "object",
+                "properties": {"a": {"$anchor": "A", "type": "string"}},
+                "additionalProperties": false
+            }))
+            .expect("schema")
+        })
+    }
+
+    /// An untagged enum, as flattened, whose one variant `V` is a newtype of the type `schema`
+    /// builds.
+    macro_rules! untagged_enum_of {
+        ($name:ident, $schema:path) => {
+            fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
+                const VARIANTS: &[derive_support::VariantSpec] = &[derive_support::VariantSpec {
+                    name: "V",
+                    aliases: &[],
+                    doc: &[],
+                    shape: derive_support::VariantShape::Newtype {
+                        schema: $schema,
+                        flattened: $schema,
+                    },
+                    untagged: false,
+                    other: false,
+                }];
+                derive_support::enum_schema(
+                    generator,
+                    &derive_support::EnumSpec {
+                        tagging: derive_support::Tagging::Untagged {
+                            one_of: false,
+                            flatten_single_entry: false,
+                        },
+                        variants: VARIANTS,
+                        closed: false,
+                        flattened: true,
+                    },
+                )
+            }
+        };
+    }
+
+    untagged_enum_of!(untagged_enum_of_a_resource, closed_resource);
+    untagged_enum_of!(
+        untagged_enum_of_an_alias_of_a_resource,
+        alias_of_a_closed_resource
+    );
+    untagged_enum_of!(
+        untagged_enum_of_a_self_referring_resource,
+        closed_self_referring_resource
+    );
+    untagged_enum_of!(
+        untagged_enum_of_a_resource_flattening_a_closed_object,
+        resource_flattening_a_closed_object
+    );
+    untagged_enum_of!(
+        untagged_enum_of_a_resource_with_an_anchor,
+        closed_resource_with_an_anchor
+    );
+
+    flattening_parents!(
+        open_parent_flattening_an_untagged_enum_of_a_resource,
+        closed_parent_flattening_an_untagged_enum_of_a_resource,
+        untagged_enum_of_a_resource
+    );
+    flattening_parents!(
+        open_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+        closed_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+        untagged_enum_of_an_alias_of_a_resource
+    );
+    flattening_parents!(
+        open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+        closed_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+        untagged_enum_of_a_self_referring_resource
+    );
+    flattening_parents!(
+        open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+        closed_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+        untagged_enum_of_a_resource_flattening_a_closed_object
+    );
+    open_flattening_parent!(
+        open_parent_flattening_an_untagged_enum_of_a_resource_with_an_anchor,
+        untagged_enum_of_a_resource_with_an_anchor
+    );
+
+    /// Instances of a parent with `name` flattening a closed resource of a string `a` (through
+    /// one shape or another): its keys, a wrong `a`, an unknown key, nothing, and the parent's
+    /// key beside its own with and without an unknown key.
+    fn parent_and_closed_resource_instances() -> [serde_json::Value; 6] {
+        [
+            serde_json::json!({"a": "s"}),
+            serde_json::json!({"a": 5}),
+            serde_json::json!({"a": "s", "y": true}),
+            serde_json::json!({}),
+            serde_json::json!({"name": "n", "a": "s"}),
+            serde_json::json!({"name": "n", "a": "s", "y": 1}),
+        ]
+    }
+
+    const PARENT_AND_CLOSED_RESOURCE_VERDICTS: [bool; 6] = [true, false, false, true, true, false];
+
+    #[test]
+    fn a_flattened_closed_resource_accepts_only_the_parent_keys_on_every_target() {
+        let instances: [serde_json::Value; 6] = parent_and_closed_resource_instances();
+        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
+            open_parent_flattening_an_untagged_enum_of_a_resource,
+            open_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+        ];
+        let expected: Vec<Vec<PlacedVerdicts>> = parents
+            .map(|_| {
+                expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &PARENT_AND_CLOSED_RESOURCE_VERDICTS)
+            })
+            .to_vec();
+        let actual: Vec<Vec<PlacedVerdicts>> = parents
+            .map(|parent| placed_verdicts(&JSON_SCHEMA_TARGETS, parent, &instances))
+            .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_closed_parent_flattening_a_closed_resource_accepts_only_the_parent_keys() {
+        let instances: [serde_json::Value; 6] = parent_and_closed_resource_instances();
+        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
+            closed_parent_flattening_an_untagged_enum_of_a_resource,
+            closed_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+        ];
+        let expected: Vec<Vec<PlacedVerdicts>> = parents
+            .map(|_| {
+                expected_placed_verdicts(&UNEVALUATED_TARGETS, &PARENT_AND_CLOSED_RESOURCE_VERDICTS)
+            })
+            .to_vec();
+        let actual: Vec<Vec<PlacedVerdicts>> = parents
+            .map(|parent| placed_verdicts(&UNEVALUATED_TARGETS, parent, &instances))
+            .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_self_referring_resource_keeps_its_ref_to_the_closed_resource() {
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!({"name": "n", "a": "s", "next": {"a": "t"}}),
+            serde_json::json!({"name": "n", "a": "s", "next": {"a": "t", "next": {}}}),
+            serde_json::json!({"name": "n", "a": "s", "next": {"a": "t", "name": "x"}}),
+            serde_json::json!({"name": "n", "a": "s", "next": {"a": 5}}),
+        ];
+        let expected: Vec<Vec<PlacedVerdicts>> = vec![
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false, false]),
+            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, true, false, false]),
+        ];
+        let actual: Vec<Vec<PlacedVerdicts>> = vec![
+            placed_verdicts(
+                &JSON_SCHEMA_TARGETS,
+                open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+                &instances,
+            ),
+            placed_verdicts(
+                &UNEVALUATED_TARGETS,
+                closed_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+                &instances,
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_resource_that_flattens_a_closed_object_accepts_every_enclosing_key() {
+        let instances: [serde_json::Value; 5] = [
+            serde_json::json!({"name": "n", "r": 1, "a": "s"}),
+            serde_json::json!({"name": "n", "r": 1, "a": "s", "y": 1}),
+            serde_json::json!({"r": "x"}),
+            serde_json::json!({"name": "n", "a": 5}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<Vec<PlacedVerdicts>> = vec![
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, false, false, true]),
+            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false, true]),
+        ];
+        let actual: Vec<Vec<PlacedVerdicts>> = vec![
+            placed_verdicts(
+                &JSON_SCHEMA_TARGETS,
+                open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+                &instances,
+            ),
+            placed_verdicts(
+                &UNEVALUATED_TARGETS,
+                closed_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+                &instances,
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_resource_twin_writes_no_bad_ref() {
+        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 4] = [
+            open_parent_flattening_an_untagged_enum_of_a_resource,
+            open_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
+            open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+            open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+        ];
+        let expected: Vec<Vec<PlacedBadRefs>> = parents
+            .map(|_| {
+                vec![Ok([Vec::new(), Vec::new()]); JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()]
+            })
+            .to_vec();
+        let actual: Vec<Vec<PlacedBadRefs>> = parents
+            .map(|parent| placed_bad_refs(&JSON_SCHEMA_TARGETS, parent))
+            .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_closed_resource_points_at_a_twin_of_its_body() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "allOf": [{"anyOf": [{"$ref": "#/$defs/RCFlattened"}]}],
+            "$defs": {
+                "RCFlattened": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "name": true},
+                    "additionalProperties": false
+                }
+            }
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            open_parent_flattening_an_untagged_enum_of_a_resource,
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_closed_resource_with_an_anchor_is_unflattenable() {
+        let expected: GeneratedSchemaResult =
+            Err(vec![ReverseCodeGenError::UnflattenableReference {
+                keyword: "$ref".to_string(),
+                reference: "https://example.com/ra".to_string(),
+            }]);
+        let actual: GeneratedSchemaResult = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            open_parent_flattening_an_untagged_enum_of_a_resource_with_an_anchor,
+        );
         assert_eq!(expected, actual);
     }
 
