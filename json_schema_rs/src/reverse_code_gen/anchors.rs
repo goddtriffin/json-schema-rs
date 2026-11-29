@@ -121,6 +121,65 @@ fn fragment_ids_are_anchors(version: SpecVersion) -> bool {
     )
 }
 
+/// Applies [`split_id`] to a typed schema. A draft-04 `id` the typed model keeps raw declares
+/// nothing in 2020-12, so it is split too. `false` when the identifier is unrepresentable.
+fn split_typed_id(schema: &mut JsonSchema, version: SpecVersion, model: bool) -> bool {
+    let raw_id: bool = schema.id.is_none() && model_spells_id(version, model);
+    let id: Option<&str> = if raw_id {
+        schema.extensions.get("id").and_then(Value::as_str)
+    } else {
+        schema.id.as_deref()
+    };
+    match split_id(version, model, id, schema.extensions.get("$anchor")) {
+        Split::Keep => true,
+        Split::Unrepresentable => false,
+        Split::Anchor { id, anchor } => {
+            if raw_id {
+                schema.extensions.remove("id");
+            }
+            schema.id = id;
+            schema
+                .extensions
+                .insert("$anchor".to_string(), Value::String(anchor));
+            true
+        }
+    }
+}
+
+/// Applies [`split_id`] to a raw schema, its draft-04 `id` included (see [`split_typed_id`]).
+/// `false` when the identifier is unrepresentable.
+fn split_raw_id(
+    map: &mut serde_json::Map<String, Value>,
+    version: SpecVersion,
+    model: bool,
+) -> bool {
+    let id_key: &str = if model_spells_id(version, model) && !map.contains_key("$id") {
+        "id"
+    } else {
+        "$id"
+    };
+    let id: Option<&str> = map.get(id_key).and_then(Value::as_str);
+    match split_id(version, model, id, map.get("$anchor")) {
+        Split::Keep => true,
+        Split::Unrepresentable => false,
+        Split::Anchor { id, anchor } => {
+            map.remove(id_key);
+            match id {
+                Some(id) => map.insert("$id".to_string(), Value::String(id)),
+                None => map.remove("$id"),
+            };
+            map.insert("$anchor".to_string(), Value::String(anchor));
+            true
+        }
+    }
+}
+
+/// Whether a hand-written schema of the 2020-12 model for a draft-04 target may spell its
+/// identifier `id`, which the draft reads and 2020-12 does not.
+fn model_spells_id(version: SpecVersion, model: bool) -> bool {
+    model && version == SpecVersion::Draft04
+}
+
 /// The keyword that holds a schema's identifier in `version`: `id` in draft 4, `$id` after it.
 fn id_keyword(version: SpecVersion) -> &'static str {
     if version == SpecVersion::Draft04 {
@@ -356,16 +415,8 @@ impl Context<'_> {
             let dialect: Dialect = Dialect::for_spec_version(version);
             match node {
                 Node::Typed(schema) => {
-                    let anchor: Option<&Value> = schema.extensions.get("$anchor");
-                    match split_id(version, model, schema.id.as_deref(), anchor) {
-                        Split::Keep => {}
-                        Split::Unrepresentable => self.unrepresentable(&walk, at),
-                        Split::Anchor { id, anchor } => {
-                            schema.id = id;
-                            schema
-                                .extensions
-                                .insert("$anchor".to_string(), Value::String(anchor));
-                        }
+                    if !split_typed_id(schema, version, model) {
+                        self.unrepresentable(&walk, at);
                     }
                     let id: Option<&str> = schema.id.as_deref();
                     let resource: usize =
@@ -386,17 +437,8 @@ impl Context<'_> {
                     let Value::Object(map) = value else {
                         continue;
                     };
-                    let id: Option<&str> = map.get("$id").and_then(Value::as_str);
-                    match split_id(version, model, id, map.get("$anchor")) {
-                        Split::Keep => {}
-                        Split::Unrepresentable => self.unrepresentable(&walk, at),
-                        Split::Anchor { id, anchor } => {
-                            match id {
-                                Some(id) => map.insert("$id".to_string(), Value::String(id)),
-                                None => map.remove("$id"),
-                            };
-                            map.insert("$anchor".to_string(), Value::String(anchor));
-                        }
+                    if !split_raw_id(map, version, model) {
+                        self.unrepresentable(&walk, at);
                     }
                     let id: Option<&str> = map
                         .get(id_keyword(version))
