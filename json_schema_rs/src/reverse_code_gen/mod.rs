@@ -235,7 +235,8 @@ pub struct SchemaGenerator {
     /// The named types whose bodies are being inlined ([`SchemaGenerator::inline_named`]), so a
     /// type that flattens itself falls back to a `$ref` instead of recursing forever.
     inlining: BTreeSet<String>,
-    /// The `$dynamicAnchor`s inlined schemas keep, checked once the document is finished.
+    /// The `$dynamicAnchor`s inlined schemas move into a resource, settled once the document is
+    /// finished.
     kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor>,
 }
 
@@ -510,7 +511,7 @@ impl SchemaGenerator {
         } else {
             ModelAliases::None
         };
-        let (schema, definitions): (JsonSchema, BTreeMap<String, Schema>) =
+        let (mut schema, mut definitions): (JsonSchema, BTreeMap<String, Schema>) =
             if self.resources.is_empty() {
                 let existing: ExistingDefinitions = existing_definitions(&settings, &path, &body);
                 std::mem::take(&mut self.document).finish(
@@ -532,11 +533,11 @@ impl SchemaGenerator {
                 )
             };
         if target.spec_version() == Some(SpecVersion::Draft202012) {
-            dynamic_anchors::report_clashes(
+            dynamic_anchors::settle(
                 &kept_dynamic_anchors,
-                &path,
-                &schema,
-                &definitions,
+                model_path,
+                &mut schema,
+                &mut definitions,
                 &mut errors,
             );
         }
@@ -903,16 +904,16 @@ impl SchemaGenerator {
     /// definition (`#/$defs/Inlined`), the one way to name it there.
     ///
     /// A moved schema (the body or a hoisted entry, outside nested resources) lands inside
-    /// another resource, where a `$dynamicAnchor` would join the dynamic scope of every
-    /// `$dynamicRef` that passes through that resource and redirect it. So on a target that reads
-    /// `$dynamicAnchor`, a moved `$dynamicAnchor` that nothing could resolve dynamically becomes
-    /// an `$anchor` of the same name (it is dropped beside an `$anchor` or fragment `$id` of that
-    /// name). It stays dynamic when the standalone refers outside itself (a ref with a URI part),
-    /// when one of its nested resources declares the same `$dynamicAnchor`, or when the schema
-    /// already declares an anchor of another name; then
-    /// [`ReverseCodeGenError::DynamicAnchorClash`] is reported when the document is finished if
-    /// a resource other than the one it landed in (and other than its own nested ones) declares
-    /// that `$dynamicAnchor` too.
+    /// another resource, where its `$dynamicAnchor` stays dynamic, so a schema that `$ref`s it
+    /// can still extend it. When the document is finished (2020-12 and `OpenAPI` 3.1), a moved
+    /// `$dynamicAnchor` that would **capture** a reference is written as an `$anchor` of its name
+    /// (dropped beside an `$anchor` or fragment `$id` of that name, and kept on an `allOf`
+    /// wrapper beside an anchor of another name): a `$dynamicRef` of another resource whose
+    /// initial target is a `$dynamicAnchor` of that name and whose dynamic scope the landing
+    /// resource can be in, or, conservatively, a reference outside the document. Only a
+    /// captured anchor loses outward extension. When the standalone needs it dynamic itself
+    /// (one of its nested resources resolves a `$dynamicRef` through it, or it refers outside
+    /// the document), that is a [`ReverseCodeGenError::DynamicAnchorClash`].
     ///
     /// Any other same-document JSON Pointer `$ref` (`#`, `""`, `#/properties/a`, also inside a
     /// hoisted entry) points into the standalone schema's own body, which has no fixed place in
@@ -947,7 +948,7 @@ impl SchemaGenerator {
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
         let target: Option<SpecVersion> = self.settings.target().spec_version();
-        let (inlined, kept): (JsonSchema, Vec<(String, Vec<serde_json::Value>)>) =
+        let (inlined, kept, dynamic_use): (JsonSchema, Vec<String>, dynamic_anchors::DynamicUse) =
             self.current_scope().inline_subschema(schema, target);
         if !kept.is_empty() {
             let (in_document, resource): (bool, Option<usize>) = match self.resource_scopes.last() {
@@ -962,14 +963,7 @@ impl SchemaGenerator {
             };
             let id: Option<String> = resource.map(|index| self.resources[index].id.clone());
             self.kept_dynamic_anchors
-                .extend(kept.into_iter().map(|(anchor, own_resources)| {
-                    dynamic_anchors::KeptDynamicAnchor {
-                        anchor,
-                        in_document,
-                        id: id.clone(),
-                        own_resources,
-                    }
-                }));
+                .extend(dynamic_use.claims(&kept, in_document, id.as_ref()));
         }
         inlined
     }
@@ -1234,15 +1228,15 @@ impl Scope {
 
     /// See [`SchemaGenerator::inline_subschema`].
     ///
-    /// Also returns each `$dynamicAnchor` it keeps (see [`dynamic_anchors`]), with the
-    /// standalone schema's nested resources as JSON.
+    /// Also returns the name of each `$dynamicAnchor` it moves into the resource, and what in
+    /// the standalone schema could resolve through one dynamically (see [`dynamic_anchors`]).
     fn inline_subschema(
         &mut self,
         mut schema: JsonSchema,
         target: Option<SpecVersion>,
-    ) -> (JsonSchema, Vec<(String, Vec<serde_json::Value>)>) {
+    ) -> (JsonSchema, Vec<String>, dynamic_anchors::DynamicUse) {
         if resource_uri::is_resource(&schema) {
-            return (schema, Vec::new());
+            return (schema, Vec::new(), dynamic_anchors::DynamicUse::default());
         }
         let has_definitions: bool = [schema.defs.as_ref(), schema.definitions.as_ref()]
             .into_iter()
@@ -1255,14 +1249,18 @@ impl Scope {
             && !declares_identifier(&mut schema, target)
         {
             schema.schema = None;
-            return (schema, Vec::new());
+            return (schema, Vec::new(), dynamic_anchors::DynamicUse::default());
         }
         if let Some(previous) = self
             .inlined
             .iter()
             .find(|previous| previous.standalone == schema)
         {
-            return (previous.inlined.clone(), Vec::new());
+            return (
+                previous.inlined.clone(),
+                Vec::new(),
+                dynamic_anchors::DynamicUse::default(),
+            );
         }
 
         let standalone: JsonSchema = schema.clone();
@@ -1304,14 +1302,14 @@ impl Scope {
             let mut body: Schema = definition.body;
             if let Some(object) = body.as_object_mut() {
                 rewrite_refs_outside_resources(object, &resolve);
-                dynamic_anchors::downgrade(RefNode::Typed(object), target, &dynamic_use, &mut kept);
+                dynamic_anchors::moved_anchors(RefNode::Typed(object), target, &mut kept);
                 self.definitions[index].declares_identifier = declares_identifier(object, target);
             }
             self.definitions[index].body = Some(body);
         }
 
         flat.schema = None;
-        dynamic_anchors::downgrade(RefNode::Typed(&mut flat), target, &dynamic_use, &mut kept);
+        dynamic_anchors::moved_anchors(RefNode::Typed(&mut flat), target, &mut kept);
         let inlined: JsonSchema = if refers_to_body.get() || body_declares_identifier {
             self.definitions.push(Definition {
                 identity: DefinitionIdentity::Hoisted(body_index),
@@ -1330,12 +1328,7 @@ impl Scope {
         });
         kept.sort();
         kept.dedup();
-        let resources: Vec<serde_json::Value> = dynamic_use.into_resources();
-        let kept: Vec<(String, Vec<serde_json::Value>)> = kept
-            .into_iter()
-            .map(|anchor: String| (anchor, resources.clone()))
-            .collect();
-        (inlined, kept)
+        (inlined, kept, dynamic_use)
     }
 }
 
@@ -9401,7 +9394,7 @@ mod tests {
     fn a_fragment_id_beside_a_dynamic_anchor_of_its_name_is_one_anchor_on_openapi_3_1() {
         let expected: serde_json::Value = serde_json::json!({
             "prefixItems": [
-                {"$anchor": "a"},
+                {"$anchor": "a", "$dynamicAnchor": "a"},
                 {"$dynamicRef": "#a"}
             ]
         });
@@ -14329,12 +14322,11 @@ mod tests {
     }
 
     #[test]
-    fn inline_subschema_keeps_a_plain_name_dynamic_ref_and_writes_its_dynamic_anchor_as_an_anchor()
-    {
+    fn inline_subschema_keeps_a_plain_name_dynamic_ref_and_its_dynamic_anchor_on_the_body() {
         let expected: [serde_json::Value; 2] = model_and_document_for(
             SCHEMA_2020_12,
             &serde_json::json!({"Inlined": {
-                "$anchor": "node",
+                "$dynamicAnchor": "node",
                 "properties": {"next": {"$dynamicRef": "#node"}}
             }}),
             &serde_json::json!({"$ref": "#/$defs/Inlined"}),
@@ -14697,6 +14689,12 @@ mod tests {
         })
     }
 
+    /// A schema that refers outside the document, to a resource whose `$dynamicRef` may resolve
+    /// to any `$dynamicAnchor` of the document root.
+    fn remote_ref() -> serde_json::Value {
+        serde_json::json!({"$ref": "https://r.example/r"})
+    }
+
     /// The document generated on `dialect` whose root object has one property per standalone
     /// schema, each inlined in order.
     fn inlined_as_properties(
@@ -14784,7 +14782,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inlined_dynamic_anchor_nothing_resolves_dynamically_is_written_as_an_anchor() {
+    fn an_inlined_dynamic_anchor_another_resources_dynamic_ref_would_resolve_to_is_an_anchor() {
         let e: serde_json::Value = dynamic_resource("https://e.example/e");
         let expected: [serde_json::Value; 2] = [SCHEMA_2020_12; 2].map(|uri: &str| {
             serde_json::json!({
@@ -14850,7 +14848,8 @@ mod tests {
     }
 
     #[test]
-    fn inline_subschema_writes_dynamic_anchors_in_hoisted_entries_and_subschemas_as_anchors() {
+    fn inline_subschema_writes_captured_dynamic_anchors_in_hoisted_entries_and_subschemas_as_anchors()
+     {
         let expected: serde_json::Value = serde_json::json!({
             "$schema": SCHEMA_2020_12,
             "type": "object",
@@ -14866,23 +14865,26 @@ mod tests {
                     "prefixItems": [{"$anchor": "d"}]
                 }
             },
-            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+            "properties": {"r": remote_ref(), "s": {"$ref": "#/$defs/Inlined"}}
         });
         let actual: serde_json::Value = inlined_as_properties(
             TargetDialect::Draft202012,
-            &[(
-                "s",
-                serde_json::json!({
-                    "$defs": {"A": {"$dynamicAnchor": "a", "type": "string"}},
-                    "definitions": {"B": {"$dynamicAnchor": "b", "type": "integer"}},
-                    "properties": {
-                        "x": {"$ref": "#/$defs/A"},
-                        "y": {"$ref": "#/definitions/B"},
-                        "z": {"$dynamicAnchor": "c"}
-                    },
-                    "prefixItems": [{"$dynamicAnchor": "d"}]
-                }),
-            )],
+            &[
+                ("r", remote_ref()),
+                (
+                    "s",
+                    serde_json::json!({
+                        "$defs": {"A": {"$dynamicAnchor": "a", "type": "string"}},
+                        "definitions": {"B": {"$dynamicAnchor": "b", "type": "integer"}},
+                        "properties": {
+                            "x": {"$ref": "#/$defs/A"},
+                            "y": {"$ref": "#/definitions/B"},
+                            "z": {"$dynamicAnchor": "c"}
+                        },
+                        "prefixItems": [{"$dynamicAnchor": "d"}]
+                    }),
+                ),
+            ],
         )
         .expect("generated")
         .to_value();
@@ -14890,14 +14892,17 @@ mod tests {
     }
 
     #[test]
-    fn inline_subschema_drops_a_dynamic_anchor_beside_an_anchor_of_its_name() {
+    fn inline_subschema_drops_a_captured_dynamic_anchor_beside_an_anchor_of_its_name() {
         let expected: serde_json::Value = serde_json::json!({"$anchor": "a", "type": "string"});
         let actual: serde_json::Value = inlined_as_properties(
             TargetDialect::Draft202012,
-            &[(
-                "s",
-                serde_json::json!({"$anchor": "a", "$dynamicAnchor": "a", "type": "string"}),
-            )],
+            &[
+                ("r", remote_ref()),
+                (
+                    "s",
+                    serde_json::json!({"$anchor": "a", "$dynamicAnchor": "a", "type": "string"}),
+                ),
+            ],
         )
         .expect("generated")
         .to_value()["$defs"]["Inlined"]
@@ -14927,23 +14932,154 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_dynamic_anchor_another_resource_declares_is_a_dynamic_anchor_clash() {
-        let expected: GeneratedSchemaResult = Err(vec![ReverseCodeGenError::DynamicAnchorClash {
-            anchor: "a".to_string(),
-            kept: "/$defs/Inlined".to_string(),
-            other: "/properties/e".to_string(),
-        }]);
-        let actual: GeneratedSchemaResult = inlined_as_properties(
+    fn a_dynamic_anchor_another_resource_declares_without_a_dynamic_ref_is_kept() {
+        let expected: serde_json::Value =
+            serde_json::json!({"$anchor": "b", "$dynamicAnchor": "a", "type": "string"});
+        let actual: serde_json::Value = inlined_as_properties(
             TargetDialect::Draft202012,
             &[
                 (
                     "e",
-                    serde_json::json!({"$id": "https://e.example/e", "$dynamicAnchor": "a"}),
+                    serde_json::json!({
+                        "$id": "https://e.example/e",
+                        "$dynamicAnchor": "a",
+                        "type": "integer"
+                    }),
                 ),
                 (
                     "s",
-                    serde_json::json!({"$anchor": "b", "$dynamicAnchor": "a"}),
+                    serde_json::json!({"$anchor": "b", "$dynamicAnchor": "a", "type": "string"}),
                 ),
+            ],
+        )
+        .expect("generated")
+        .to_value()["$defs"]["Inlined"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_anchor_another_resource_declares_without_a_dynamic_ref_keeps_the_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false, true, false]; 2];
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+            &inlined_as_properties(
+                TargetDialect::Draft202012,
+                &[
+                    (
+                        "e",
+                        serde_json::json!({
+                            "$id": "https://e.example/e",
+                            "$dynamicAnchor": "a",
+                            "type": "integer"
+                        }),
+                    ),
+                    (
+                        "s",
+                        serde_json::json!({
+                            "$anchor": "b",
+                            "$dynamicAnchor": "a",
+                            "type": "string"
+                        }),
+                    ),
+                ],
+            )
+            .expect("generated"),
+            &[
+                serde_json::json!({"e": 1}),
+                serde_json::json!({"e": "x"}),
+                serde_json::json!({"s": "x"}),
+                serde_json::json!({"s": 1}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_captured_dynamic_anchor_beside_an_anchor_or_fragment_id_of_another_name_is_wrapped() {
+        let expected: Vec<serde_json::Value> = vec![
+            serde_json::json!({"$anchor": "a", "allOf": [{"$anchor": "b", "type": "string"}]}),
+            serde_json::json!({"$anchor": "a", "allOf": [{"$anchor": "b", "type": "string"}]}),
+        ];
+        let actual: Vec<serde_json::Value> = [
+            serde_json::json!({"$anchor": "b", "$dynamicAnchor": "a", "type": "string"}),
+            serde_json::json!({"$id": "#b", "$dynamicAnchor": "a", "type": "string"}),
+        ]
+        .into_iter()
+        .map(|standalone: serde_json::Value| {
+            inlined_as_properties(
+                TargetDialect::Draft202012,
+                &[("r", remote_ref()), ("s", standalone)],
+            )
+            .expect("generated")
+            .to_value()["$defs"]["Inlined"]
+                .clone()
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_wrapped_dynamic_anchor_moves_the_pointer_refs_into_its_schema() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$anchor": "a",
+            "allOf": [{
+                "$anchor": "b",
+                "properties": {
+                    "x": {"type": "string"},
+                    "y": {"$ref": "#/$defs/Inlined/allOf/0/properties/x"}
+                }
+            }]
+        });
+        let actual: serde_json::Value = inlined_as_properties(
+            TargetDialect::Draft202012,
+            &[
+                ("r", remote_ref()),
+                (
+                    "s",
+                    serde_json::json!({
+                        "$anchor": "b",
+                        "$dynamicAnchor": "a",
+                        "properties": {
+                            "x": {"type": "string"},
+                            "y": {"$ref": "#/properties/x"}
+                        }
+                    }),
+                ),
+            ],
+        )
+        .expect("generated")
+        .to_value()["$defs"]["Inlined"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_wrapped_dynamic_anchor_keeps_the_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false, true, false]; 2];
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+            &inlined_as_properties(
+                TargetDialect::Draft202012,
+                &[
+                    ("e", dynamic_resource("https://e.example/e")),
+                    (
+                        "s",
+                        serde_json::json!({
+                            "$anchor": "b",
+                            "$dynamicAnchor": "node",
+                            "properties": {
+                                "x": {"type": "string"},
+                                "y": {"$ref": "#/properties/x"}
+                            }
+                        }),
+                    ),
+                ],
+            )
+            .expect("generated"),
+            &[
+                serde_json::json!({"e": {"next": {}}}),
+                serde_json::json!({"e": {"next": 1}}),
+                serde_json::json!({"s": {"y": "x"}}),
+                serde_json::json!({"s": {"y": 1}}),
             ],
         );
         assert_eq!(expected, actual);
@@ -15010,7 +15146,7 @@ mod tests {
         let expected: GeneratedSchemaResult = Err(vec![ReverseCodeGenError::DynamicAnchorClash {
             anchor: "node".to_string(),
             kept: "/$defs/Inlined".to_string(),
-            other: "/properties/e".to_string(),
+            other: "/properties/e/properties/next".to_string(),
         }]);
         let actual: GeneratedSchemaResult = inlined_as_properties(
             TargetDialect::Draft202012,
@@ -15018,6 +15154,20 @@ mod tests {
                 ("e", dynamic_resource("https://e.example/e")),
                 ("s", extended_by_a_nested_resource()),
             ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_anchor_its_nested_resource_needs_beside_a_remote_ref_is_a_dynamic_anchor_clash() {
+        let expected: GeneratedSchemaResult = Err(vec![ReverseCodeGenError::DynamicAnchorClash {
+            anchor: "node".to_string(),
+            kept: "/$defs/Inlined".to_string(),
+            other: "/properties/r".to_string(),
+        }]);
+        let actual: GeneratedSchemaResult = inlined_as_properties(
+            TargetDialect::Draft202012,
+            &[("r", remote_ref()), ("s", extended_by_a_nested_resource())],
         );
         assert_eq!(expected, actual);
     }
@@ -15058,16 +15208,85 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamic_anchor_kept_in_a_resource_and_declared_by_another_is_a_dynamic_anchor_clash() {
-        let expected: GeneratedSchemaResult = Err(vec![ReverseCodeGenError::DynamicAnchorClash {
-            anchor: "node".to_string(),
-            kept: "/$defs/T/$defs/Inlined".to_string(),
-            other: "/properties/e".to_string(),
-        }]);
-        let actual: GeneratedSchemaResult = inlined_into_a_resource(
-            Some(dynamic_resource("https://e.example/e")),
-            extended_by_a_nested_resource(),
+    fn a_dynamic_anchor_kept_in_a_resource_another_resource_cannot_reach_keeps_both_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false, true, false]; 2];
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+            &inlined_into_a_resource(
+                Some(dynamic_resource("https://e.example/e")),
+                extended_by_a_nested_resource(),
+            )
+            .expect("generated"),
+            &[
+                serde_json::json!({"e": {"next": {}}}),
+                serde_json::json!({"e": {"next": 1}}),
+                serde_json::json!({"t": {"s": {"c": {"next": {}}}}}),
+                serde_json::json!({"t": {"s": {"c": {"next": 1}}}}),
+            ],
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts on `instances` of a schema `https://x.example/x` that requires `tag` and
+    /// extends, through its own `$dynamicAnchor` `node`, the schema at `reference` in the
+    /// resource `embedded` (whose `$id` it is given as `id`).
+    fn extension_verdicts(
+        embedded: &serde_json::Value,
+        id: &str,
+        reference: &str,
+        instances: &[serde_json::Value],
+    ) -> Vec<bool> {
+        let mut embedded: serde_json::Value = embedded.clone();
+        embedded["$id"] = serde_json::Value::String(id.to_string());
+        let extension: serde_json::Value = serde_json::json!({
+            "$schema": SCHEMA_2020_12,
+            "$id": "https://x.example/x",
+            "$dynamicAnchor": "node",
+            "required": ["tag"],
+            "$ref": reference,
+            "$defs": {"Embedded": embedded}
+        });
+        instances
+            .iter()
+            .map(|instance: &serde_json::Value| instance_is_valid(&extension, instance))
+            .collect()
+    }
+
+    #[test]
+    fn a_dynamic_anchor_nothing_captures_extends_as_the_standalone_schema_does() {
+        let standalone: serde_json::Value = serde_json::json!({
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {"next": {"$dynamicRef": "#node"}}
+        });
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"tag": 1, "next": {}}),
+            serde_json::json!({"tag": 1, "next": {"tag": 2}}),
+        ];
+        let generated: GeneratedSchema =
+            inlined_as_properties(TargetDialect::Draft202012, &[("s", standalone.clone())])
+                .expect("generated");
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let expected: Vec<Vec<bool>> = vec![vec![false, true]; 3];
+        let actual: Vec<Vec<bool>> = vec![
+            extension_verdicts(
+                &standalone,
+                "https://s.example/s",
+                "https://s.example/s",
+                &instances,
+            ),
+            extension_verdicts(
+                &model,
+                "https://d.example/d",
+                "https://d.example/d#/$defs/Inlined",
+                &instances,
+            ),
+            extension_verdicts(
+                &generated.to_value(),
+                "https://d.example/d",
+                "https://d.example/d#/$defs/Inlined",
+                &instances,
+            ),
+        ];
         assert_eq!(expected, actual);
     }
 

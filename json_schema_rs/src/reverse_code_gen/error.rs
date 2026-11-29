@@ -98,18 +98,19 @@ pub enum ReverseCodeGenError {
     /// A standalone schema passed to
     /// [`SchemaGenerator::inline_subschema`](super::SchemaGenerator::inline_subschema) keeps a
     /// `$dynamicAnchor` its own references may resolve through dynamically (a nested resource of
-    /// it declares the same name, or it refers outside the document), and another schema
-    /// resource of the document declares that name too. A `$dynamicRef` resolves to the
-    /// outermost resource in the dynamic scope that declares its anchor (2020-12 core §8.2.3.2),
-    /// so one of the two would capture the other's, and the document would no longer validate
-    /// as the schemas it was built from.
+    /// it resolves a `$dynamicRef` through that name, or it refers outside the document), and a
+    /// reference elsewhere in the document would now resolve to it too: a `$dynamicRef` of
+    /// another resource whose dynamic scope the anchor's resource can be in, or a reference
+    /// outside the document, which may lead to one. A `$dynamicRef` resolves to the outermost
+    /// resource in the dynamic scope that declares its anchor (2020-12 core §8.2.3.2), so the
+    /// anchor must stay dynamic for the one and must not for the other.
     DynamicAnchorClash {
         /// The anchor name, without `#`.
         anchor: String,
         /// JSON Pointer of the schema in the generated document that keeps it for the inlined
         /// schema.
         kept: String,
-        /// JSON Pointer of the schema in another resource that declares it.
+        /// JSON Pointer of the schema whose reference it would capture.
         other: String,
     },
 }
@@ -175,8 +176,7 @@ impl fmt::Display for ReverseCodeGenError {
             } => write!(
                 f,
                 "the $dynamicAnchor {anchor:?} at {kept:?} must stay dynamic for the schema \
-                 inlined there, but {other:?} declares it in another schema resource, so a \
-                 $dynamicRef to one would resolve to the other"
+                 inlined there, but the reference at {other:?} would then resolve to it"
             ),
         }
     }
@@ -301,16 +301,15 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_anchor_clash_display_names_the_anchor_and_both_places() {
+    fn dynamic_anchor_clash_display_names_the_anchor_and_the_capturing_reference() {
         let expected: String = "the $dynamicAnchor \"node\" at \"/$defs/Inlined\" must stay \
-                                dynamic for the schema inlined there, but \"/$defs/E\" declares \
-                                it in another schema resource, so a $dynamicRef to one would \
-                                resolve to the other"
+                                dynamic for the schema inlined there, but the reference at \
+                                \"/$defs/E/properties/next\" would then resolve to it"
             .to_string();
         let actual: String = ReverseCodeGenError::DynamicAnchorClash {
             anchor: "node".to_string(),
             kept: "/$defs/Inlined".to_string(),
-            other: "/$defs/E".to_string(),
+            other: "/$defs/E/properties/next".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);
