@@ -9,6 +9,10 @@
 //! `"$anchor": "a"`), which declares the same anchor in the same resource, so every `#a` ref
 //! still resolves. An empty fragment (`#`, `https://x/y#`) is legal there and kept.
 //!
+//! A draft 4-7 target is converted from the same 2020-12 model, whose registry reads no anchor
+//! from `$id` either, so its model is split the same way and the converter writes every
+//! `$anchor` back as the `$id` fragment the draft reads (`dialect.rs`).
+//!
 //! The same walk reports an anchor declared twice in one resource, which the registry rejects
 //! (2020-12 core §8.2.2): two fragment ids that were harmless as written can become two equal
 //! `$anchor`s.
@@ -117,6 +121,65 @@ fn fragment_ids_are_anchors(version: SpecVersion) -> bool {
     )
 }
 
+/// Applies [`split_id`] to a typed schema. A draft-04 `id` the typed model keeps raw declares
+/// nothing in 2020-12, so it is split too. `false` when the identifier is unrepresentable.
+fn split_typed_id(schema: &mut JsonSchema, version: SpecVersion, model: bool) -> bool {
+    let raw_id: bool = schema.id.is_none() && model_spells_id(version, model);
+    let id: Option<&str> = if raw_id {
+        schema.extensions.get("id").and_then(Value::as_str)
+    } else {
+        schema.id.as_deref()
+    };
+    match split_id(version, model, id, schema.extensions.get("$anchor")) {
+        Split::Keep => true,
+        Split::Unrepresentable => false,
+        Split::Anchor { id, anchor } => {
+            if raw_id {
+                schema.extensions.remove("id");
+            }
+            schema.id = id;
+            schema
+                .extensions
+                .insert("$anchor".to_string(), Value::String(anchor));
+            true
+        }
+    }
+}
+
+/// Applies [`split_id`] to a raw schema, its draft-04 `id` included (see [`split_typed_id`]).
+/// `false` when the identifier is unrepresentable.
+fn split_raw_id(
+    map: &mut serde_json::Map<String, Value>,
+    version: SpecVersion,
+    model: bool,
+) -> bool {
+    let id_key: &str = if model_spells_id(version, model) && !map.contains_key("$id") {
+        "id"
+    } else {
+        "$id"
+    };
+    let id: Option<&str> = map.get(id_key).and_then(Value::as_str);
+    match split_id(version, model, id, map.get("$anchor")) {
+        Split::Keep => true,
+        Split::Unrepresentable => false,
+        Split::Anchor { id, anchor } => {
+            map.remove(id_key);
+            match id {
+                Some(id) => map.insert("$id".to_string(), Value::String(id)),
+                None => map.remove("$id"),
+            };
+            map.insert("$anchor".to_string(), Value::String(anchor));
+            true
+        }
+    }
+}
+
+/// Whether a hand-written schema of the 2020-12 model for a draft-04 target may spell its
+/// identifier `id`, which the draft reads and 2020-12 does not.
+fn model_spells_id(version: SpecVersion, model: bool) -> bool {
+    model && version == SpecVersion::Draft04
+}
+
 /// The keyword that holds a schema's identifier in `version`: `id` in draft 4, `$id` after it.
 fn id_keyword(version: SpecVersion) -> &'static str {
     if version == SpecVersion::Draft04 {
@@ -193,6 +256,9 @@ struct Place {
     version: SpecVersion,
     tables: Tables,
     resource: usize,
+    /// Whether the schema is in the generator's 2020-12 model, outside any embedded resource
+    /// with its own `$schema`.
+    model: bool,
 }
 
 /// A schema still to visit, and where it sits.
@@ -219,9 +285,12 @@ type Declared = HashMap<(usize, String), String>;
 ///
 /// An anchor (`$anchor`, and `$dynamicAnchor` in 2020-12) that an earlier schema of the same
 /// resource already declares is a [`ReverseCodeGenError::DuplicateAnchor`]. On a draft 4-7
-/// target, and in an embedded resource whose own `$schema` is draft 4-7, nothing is rewritten,
-/// but the walk reports the plain-name fragment of a `$id` (draft-04 `id`) that the same resource
-/// already declares the same way, which the registry rejects too.
+/// target the 2020-12 model is rewritten all the same, so its `#a` refs resolve (the converter
+/// writes each `$anchor` back as the `$id` fragment the target reads), and the anchors are
+/// checked in the converted document ([`report_converted_anchors`]). An embedded resource whose
+/// own `$schema` is draft 4-7 is never rewritten; the walk reports the plain-name fragment of a
+/// `$id` (draft-04 `id`) that the same resource already declares the same way, which the
+/// registry rejects too.
 pub(super) fn ids_to_anchors(
     target: TargetDialect,
     body: &mut JsonSchema,
@@ -240,6 +309,7 @@ pub(super) fn ids_to_anchors(
     let mut resources: usize = 1;
     let mut context = Context {
         target,
+        model: true,
         declared: &mut declared,
         resources: &mut resources,
         errors,
@@ -278,6 +348,7 @@ pub(super) fn report_converted_anchors(
     let mut resources: usize = 1;
     let mut context = Context {
         target,
+        model: false,
         declared: &mut declared,
         resources: &mut resources,
         errors,
@@ -292,6 +363,8 @@ pub(super) fn report_converted_anchors(
 /// What [`ids_to_anchors`] carries from one tree to the next.
 struct Context<'c> {
     target: TargetDialect,
+    /// Whether the walks visit the generator's 2020-12 model, not the converted document.
+    model: bool,
     declared: &'c mut Declared,
     /// How many resources the walks have entered, the document's root resource (index 0) included.
     resources: &'c mut usize,
@@ -318,6 +391,7 @@ impl Context<'_> {
             version,
             tables,
             resource: 0,
+            model: self.model,
         };
         let mut stack: Vec<Pending<'_>> = vec![(node, place)];
         while let Some((node, parent)) = stack.pop() {
@@ -327,30 +401,22 @@ impl Context<'_> {
                 Node::Raw(Value::Object(map)) => map.get("$schema").and_then(Value::as_str),
                 Node::Raw(_) => continue,
             };
-            let (version, tables): (SpecVersion, Tables) = match own_schema {
+            let (version, tables, model): (SpecVersion, Tables, bool) = match own_schema {
                 Some(uri) if !(document_root && at == 0) => {
                     match SpecVersion::from_schema_uri(uri).filter(|version| {
                         has_anchor(*version) || fragment_ids_are_anchors(*version)
                     }) {
-                        Some(version) => (version, Tables::for_resource(version)),
+                        Some(version) => (version, Tables::for_resource(version), false),
                         None => continue,
                     }
                 }
-                _ => (parent.version, parent.tables),
+                _ => (parent.version, parent.tables, parent.model),
             };
             let dialect: Dialect = Dialect::for_spec_version(version);
             match node {
                 Node::Typed(schema) => {
-                    let anchor: Option<&Value> = schema.extensions.get("$anchor");
-                    match split_id(version, schema.id.as_deref(), anchor) {
-                        Split::Keep => {}
-                        Split::Unrepresentable => self.unrepresentable(&walk, at),
-                        Split::Anchor { id, anchor } => {
-                            schema.id = id;
-                            schema
-                                .extensions
-                                .insert("$anchor".to_string(), Value::String(anchor));
-                        }
+                    if !split_typed_id(schema, version, model) {
+                        self.unrepresentable(&walk, at);
                     }
                     let id: Option<&str> = schema.id.as_deref();
                     let resource: usize =
@@ -363,6 +429,7 @@ impl Context<'_> {
                         version,
                         tables,
                         resource,
+                        model,
                     };
                     push_typed_children(schema, here, &mut walk, &mut stack);
                 }
@@ -370,17 +437,8 @@ impl Context<'_> {
                     let Value::Object(map) = value else {
                         continue;
                     };
-                    let id: Option<&str> = map.get("$id").and_then(Value::as_str);
-                    match split_id(version, id, map.get("$anchor")) {
-                        Split::Keep => {}
-                        Split::Unrepresentable => self.unrepresentable(&walk, at),
-                        Split::Anchor { id, anchor } => {
-                            match id {
-                                Some(id) => map.insert("$id".to_string(), Value::String(id)),
-                                None => map.remove("$id"),
-                            };
-                            map.insert("$anchor".to_string(), Value::String(anchor));
-                        }
+                    if !split_raw_id(map, version, model) {
+                        self.unrepresentable(&walk, at);
                     }
                     let id: Option<&str> = map
                         .get(id_keyword(version))
@@ -396,6 +454,7 @@ impl Context<'_> {
                         version,
                         tables,
                         resource,
+                        model,
                     };
                     for (key, child) in map.iter_mut() {
                         push_raw(key, child, here, &mut walk, &mut stack);
@@ -493,16 +552,35 @@ enum Split {
 /// fragment is percent-decoded first (RFC 3986 §2.1): `#%61` and `#a` name one anchor, and the
 /// registry decodes a `$ref`'s fragment before it looks the anchor up, so `#a` and `#%61` refs
 /// both reach `"$anchor": "a"`. A malformed escape or bytes that are not UTF-8 name no anchor.
-/// Before 2019-09, which has no `$anchor`, every `$id` is kept: its fragment is the anchor.
-fn split_id(version: SpecVersion, id: Option<&str>, anchor: Option<&Value>) -> Split {
+///
+/// Before 2019-09, which has no `$anchor`, a `$id` is kept in the converted document and in an
+/// embedded resource of that draft: its fragment is the anchor. In the generator's 2020-12
+/// `model` of such a target it is split all the same, so the model declares the anchor the
+/// converted document does and its `#a` refs resolve; the converter writes the `$anchor` back
+/// as the fragment (`dialect.rs`). There the anchor is the one the target reads, whatever its
+/// name ([`fragment_anchor`]), and a fragment that declares none, or an `$anchor` of another
+/// name beside it (which the converter reports), leaves the `$id` as written.
+fn split_id(version: SpecVersion, model: bool, id: Option<&str>, anchor: Option<&Value>) -> Split {
     let Some((resource, fragment)) = id
-        .filter(|_| has_anchor(version))
+        .filter(|_| has_anchor(version) || model)
         .and_then(|id| id.split_once('#'))
     else {
         return Split::Keep;
     };
     if fragment.is_empty() {
         return Split::Keep;
+    }
+    let anchor_id = |name: Cow<'_, str>| Split::Anchor {
+        id: (!resource.is_empty()).then(|| resource.to_string()),
+        anchor: name.into_owned(),
+    };
+    if !has_anchor(version) {
+        return match fragment_anchor(id) {
+            Some(name) if anchor.is_none_or(|anchor| anchor.as_str() == Some(&*name)) => {
+                anchor_id(name)
+            }
+            _ => Split::Keep,
+        };
     }
     let Some(name) =
         fragment_to_pointer(fragment).filter(|name| is_anchor_name(version, name) == Some(true))
@@ -512,10 +590,7 @@ fn split_id(version: SpecVersion, id: Option<&str>, anchor: Option<&Value>) -> S
     if anchor.is_some_and(|anchor| anchor.as_str() != Some(&*name)) {
         return Split::Unrepresentable;
     }
-    Split::Anchor {
-        id: (!resource.is_empty()).then(|| resource.to_string()),
-        anchor: name.into_owned(),
-    }
+    anchor_id(name)
 }
 
 /// Pushes the typed subschemas of `schema` and the raw ones its `extensions` hold.

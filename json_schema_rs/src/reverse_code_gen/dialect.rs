@@ -11,6 +11,7 @@
 
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
+use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{Dialect, SpecVersion, SubschemaPosition};
 use crate::number::{cmp_num, json_equal};
 use serde_json::{Map, Number, Value};
@@ -83,6 +84,10 @@ pub(super) fn defines(target: TargetDialect, keyword: &str) -> bool {
 }
 
 /// A schema the walk still has to convert.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-node flags of one walk step, not a state machine"
+)]
 struct Work<'a> {
     node: &'a mut Value,
     /// Index of the node's JSON Pointer in [`Converter::pointers`].
@@ -95,6 +100,9 @@ struct Work<'a> {
     converted: bool,
     /// Whether this is the document root, whose `$schema` the generator sets itself.
     root: bool,
+    /// Whether the node sits in an embedded resource with its own `$schema`, which reads its
+    /// keywords by that draft, not as the 2020-12 model.
+    embedded: bool,
 }
 
 /// Converts schemas built as 2020-12 into `target`, collecting every keyword it cannot express.
@@ -149,6 +157,7 @@ impl<'a> Converter<'a> {
             boolean_ok: false,
             converted: false,
             root,
+            embedded: false,
         }];
         while let Some(work) = stack.pop() {
             let Work {
@@ -157,6 +166,7 @@ impl<'a> Converter<'a> {
                 boolean_ok,
                 converted,
                 root,
+                embedded,
             } = work;
             if let Value::Bool(value) = node {
                 // Draft 4 and OpenAPI 3.0 have no boolean schemas, except where a keyword takes
@@ -175,7 +185,8 @@ impl<'a> Converter<'a> {
             let Value::Object(map) = node else {
                 continue;
             };
-            let split: bool = !converted && self.convert_keywords(map, at, root);
+            let embedded: bool = embedded || (!root && map.contains_key("$schema"));
+            let split: bool = !converted && self.convert_keywords(map, at, root, embedded);
             if split {
                 if let Some(Value::Array(branches)) = map.get_mut("anyOf") {
                     let any_of: usize = self.child(at, "anyOf");
@@ -186,11 +197,17 @@ impl<'a> Converter<'a> {
                             boolean_ok: false,
                             converted: true,
                             root: false,
+                            embedded,
                         });
                     }
                 }
             } else {
-                push_subschemas(map, at, self.target_table, &mut self.pointers, &mut stack);
+                let parent: Parent = Parent {
+                    at,
+                    target_table: self.target_table,
+                    embedded,
+                };
+                push_subschemas(map, parent, &mut self.pointers, &mut stack);
             }
         }
     }
@@ -246,7 +263,13 @@ impl<'a> Converter<'a> {
         clippy::too_many_lines,
         reason = "one block per construct, in the order the table in design.md lists them"
     )]
-    fn convert_keywords(&mut self, map: &mut Map<String, Value>, at: usize, root: bool) -> bool {
+    fn convert_keywords(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        root: bool,
+        embedded: bool,
+    ) -> bool {
         let target: TargetDialect = self.target;
         let mut reported: BTreeSet<String> = BTreeSet::new();
         let is_draft_4_to_7: bool = matches!(
@@ -322,6 +345,20 @@ impl<'a> Converter<'a> {
                         Value::Array(vec![Value::Object(wrapped)]),
                     );
                 }
+            }
+        }
+
+        // Before 2019-09 a plain-name anchor is the fragment of `$id` (`super::anchors`).
+        if is_draft_4_to_7
+            && !embedded
+            && let Some(anchor) = map.remove("$anchor")
+        {
+            if let Some(id) = id_with_anchor(map.get("$id"), &anchor) {
+                map.insert("$id".to_string(), Value::String(id));
+            } else {
+                map.insert("$anchor".to_string(), anchor);
+                self.report("$anchor", at);
+                reported.insert("$anchor".to_string());
             }
         }
 
@@ -590,16 +627,29 @@ fn as_schema(entry: Value) -> Value {
     }
 }
 
-/// Pushes the schemas `map`'s keywords hold, per the 2020-12 keyword table, then the target's
-/// (`additionalItems`, `dependencies` and `definitions` are not 2020-12 keywords). `at` is
-/// `map`'s own entry in `pointers`; each pushed schema gets an entry of its own.
-fn push_subschemas<'a>(
-    map: &'a mut Map<String, Value>,
+/// The schema whose subschemas [`push_subschemas`] pushes: its own entry in `pointers`, the
+/// target's keyword table, and whether it sits in an embedded resource ([`Work::embedded`]).
+#[derive(Clone, Copy)]
+struct Parent {
     at: usize,
     target_table: Option<Dialect>,
+    embedded: bool,
+}
+
+/// Pushes the schemas `map`'s keywords hold, per the 2020-12 keyword table, then the target's
+/// (`additionalItems`, `dependencies` and `definitions` are not 2020-12 keywords). Each pushed
+/// schema gets an entry of its own in `pointers`, below `parent`'s.
+fn push_subschemas<'a>(
+    map: &'a mut Map<String, Value>,
+    parent: Parent,
     pointers: &mut Vec<(usize, String)>,
     stack: &mut Vec<Work<'a>>,
 ) {
+    let Parent {
+        at,
+        target_table,
+        embedded,
+    } = parent;
     let source: Dialect = Dialect::default();
     let mut child = |parent: usize, token: &str| -> usize {
         pointers.push((parent, escape(token)));
@@ -638,6 +688,7 @@ fn push_subschemas<'a>(
                         boolean_ok: false,
                         converted: false,
                         root: false,
+                        embedded,
                     });
                 }
             }
@@ -652,6 +703,7 @@ fn push_subschemas<'a>(
                             boolean_ok: false,
                             converted: false,
                             root: false,
+                            embedded,
                         });
                     }
                 }
@@ -663,9 +715,35 @@ fn push_subschemas<'a>(
                 boolean_ok,
                 converted: false,
                 root: false,
+                embedded,
             });
         }
     }
+}
+
+/// The `$id` that declares the plain-name anchor `anchor` before 2019-09, written beside the
+/// `$id` `id`: `#a` alone, `https://x/y#a` with a `$id` without a fragment (or an empty one), and
+/// `id` itself when its fragment already names the anchor. The name is percent-encoded where a
+/// URI fragment needs it (`ä` is `#%C3%A4`), which the registry decodes back. None when there is
+/// no such `$id`: `anchor` is no name (not a string, empty, or a JSON Pointer such as `/a`), or
+/// `id` is not a string or has a fragment that names something else.
+fn id_with_anchor(id: Option<&Value>, anchor: &Value) -> Option<String> {
+    let name: &str = anchor
+        .as_str()
+        .filter(|name| !name.is_empty() && !name.starts_with('/'))?;
+    let resource: &str = match id {
+        None => "",
+        Some(Value::String(id)) => match id.split_once('#') {
+            None => id,
+            Some((resource, "")) => resource,
+            Some((_, fragment)) => {
+                return (fragment_to_pointer(fragment).as_deref() == Some(name))
+                    .then(|| id.clone());
+            }
+        },
+        Some(_) => return None,
+    };
+    Some(format!("{resource}#{}", pointer_to_fragment(name)))
 }
 
 /// A JSON Pointer reference token (RFC 6901 §3).
@@ -1515,6 +1593,57 @@ mod tests {
         while let Value::Object(mut map) = current {
             current = map.remove("items").unwrap_or(Value::Null);
         }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_without_an_id_is_written_as_a_fragment_id() {
+        let expected: Option<String> = Some("#a".to_string());
+        let actual: Option<String> = id_with_anchor(None, &json!("a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_beside_a_resource_id_is_written_as_its_fragment() {
+        let expected: Option<String> = Some("https://example.com/r.json#a".to_string());
+        let actual: Option<String> =
+            id_with_anchor(Some(&json!("https://example.com/r.json")), &json!("a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_beside_an_id_with_an_empty_fragment_replaces_the_fragment() {
+        let expected: Option<String> = Some("x.json#a".to_string());
+        let actual: Option<String> = id_with_anchor(Some(&json!("x.json#")), &json!("a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_is_percent_encoded_in_the_fragment() {
+        let expected: Option<String> = Some("#%C3%A4".to_string());
+        let actual: Option<String> = id_with_anchor(None, &json!("ä"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_beside_a_fragment_id_of_its_name_keeps_the_id() {
+        let expected: Option<String> = Some("#a".to_string());
+        let actual: Option<String> = id_with_anchor(Some(&json!("#a")), &json!("a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_beside_a_fragment_id_of_another_name_has_no_id() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = id_with_anchor(Some(&json!("#b")), &json!("a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_that_a_draft_reads_as_a_pointer_or_nothing_has_no_id() {
+        let expected: [Option<String>; 3] = [None, None, None];
+        let actual: [Option<String>; 3] =
+            [json!(""), json!("/a"), json!(1)].map(|anchor: Value| id_with_anchor(None, &anchor));
         assert_eq!(expected, actual);
     }
 }

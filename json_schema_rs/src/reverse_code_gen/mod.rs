@@ -7267,68 +7267,35 @@ mod tests {
     // --- inline_subschema hoists `definitions` entries as well as `$defs` entries, and every
     // `$ref` of the output resolves, in the model and in the document ---
 
-    /// The fragment references ([`super::REFERENCE_KEYWORDS`]) in `document` that resolve to
-    /// nothing. Each one is read as a JSON
-    /// Pointer (tokens decoded as in a URI fragment) against the nearest enclosing schema with
-    /// a string `$id` (or draft-04 `id`) that is not fragment-only, else the document root. Anchors count as dangling;
-    /// refs that are not fragments are not checked.
+    /// The references in `document` that resolve to nothing or to no schema, as the registry
+    /// reads them when it builds (`RegistryError::UnresolvableRef`,
+    /// `RegistryError::RefTargetNotSchema`): each resource's draft (an embedded `$schema`
+    /// included) decides which keywords hold subschemas, which declare identifiers and anchors
+    /// (`id` or `$id`, fragment ids, `$anchor`, `$dynamicAnchor`) and which identifiers it
+    /// ignores (an `$id` beside `$ref` before 2019-09). A ref to a document it cannot retrieve
+    /// is reported too. Any other registry error panics, so it cannot pass as no dangling ref.
     fn dangling_refs(document: &serde_json::Value) -> Vec<String> {
-        let mut dangling: Vec<String> = Vec::new();
-        let mut stack: Vec<(&serde_json::Value, &serde_json::Value)> = vec![(document, document)];
-        while let Some((value, base)) = stack.pop() {
-            match value {
-                serde_json::Value::Object(object) => {
-                    let is_resource: bool = ["$id", "id"].iter().any(|keyword: &&str| {
-                        object
-                            .get(*keyword)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(super::resource_uri::starts_resource)
-                    });
-                    let base: &serde_json::Value = if is_resource { value } else { base };
-                    for keyword in super::REFERENCE_KEYWORDS {
-                        if let Some(serde_json::Value::String(reference)) = object.get(keyword)
-                            && let Some(fragment) = reference.strip_prefix('#')
-                            && resolve_fragment(base, fragment).is_none()
-                        {
-                            dangling.push(reference.clone());
-                        }
+        let schema: Schema = Schema::try_from(document).expect("schema");
+        let Err(errors) = crate::json_schema::registry::Registry::new(&schema) else {
+            return Vec::new();
+        };
+        errors
+            .into_vec()
+            .into_iter()
+            .map(
+                |error: crate::json_schema::registry::RegistryError| match error {
+                    crate::json_schema::registry::RegistryError::UnresolvableRef {
+                        ref_str,
+                        ..
                     }
-                    stack.extend(
-                        object
-                            .values()
-                            .map(|child: &serde_json::Value| (child, base)),
-                    );
-                }
-                serde_json::Value::Array(items) => {
-                    stack.extend(items.iter().map(|child: &serde_json::Value| (child, base)));
-                }
-                _ => {}
-            }
-        }
-        dangling
-    }
-
-    /// The value a URI fragment's JSON Pointer names in `base`: the fragment percent-decoded,
-    /// then split into tokens, as the registry reads it.
-    fn resolve_fragment<'a>(
-        base: &'a serde_json::Value,
-        fragment: &str,
-    ) -> Option<&'a serde_json::Value> {
-        if fragment.is_empty() {
-            return Some(base);
-        }
-        let decoded: std::borrow::Cow<'_, str> = super::fragment_to_pointer(fragment)?;
-        let pointer: &str = decoded.strip_prefix('/')?;
-        let mut current: &serde_json::Value = base;
-        for token in pointer.split('/') {
-            let token: String = crate::json_pointer::decode_token(token).ok()?;
-            current = match current {
-                serde_json::Value::Object(object) => object.get(&token)?,
-                serde_json::Value::Array(items) => items.get(token.parse::<usize>().ok()?)?,
-                _ => return None,
-            };
-        }
-        Some(current)
+                    | crate::json_schema::registry::RegistryError::RefTargetNotSchema {
+                        ref_str,
+                        ..
+                    } => ref_str,
+                    other => panic!("registry error: {other}"),
+                },
+            )
+            .collect()
     }
 
     #[test]
@@ -8587,7 +8554,7 @@ mod tests {
             "type": "object",
             "definitions": {"B": {"type": "integer"}},
             "$defs": {
-                "A": {"$id": "#a", "properties": {"y": {"$ref": "#/$defs/B0"}}},
+                "A": {"$anchor": "a", "properties": {"y": {"$ref": "#/$defs/B0"}}},
                 "B0": {"type": "string"}
             },
             "properties": {
@@ -9139,6 +9106,1004 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- on a draft 4-7 target the 2020-12 model declares a fragment id's anchor with
+    // `$anchor`, and the document writes it back as the fragment the draft reads ---
+
+    /// A definition `A` with `$id` `id`, referred to by `#/definitions/A` (`x`) and by `anchor`
+    /// (`y`), inlined.
+    fn inlined_fragment_id_ref(
+        settings: ReverseCodeGenSettings,
+        definition: &serde_json::Value,
+        anchor: &str,
+    ) -> GeneratedSchemaResult {
+        generated_result_with_inlined(
+            settings,
+            serde_json::json!({
+                "definitions": {"A": definition},
+                "properties": {"x": {"$ref": "#/definitions/A"}, "y": {"$ref": anchor}}
+            }),
+            serde_json::json!({}),
+        )
+    }
+
+    /// The root body with the fragment id `#r`, whose property `p` refers to it.
+    fn root_fragment_id(settings: ReverseCodeGenSettings) -> GeneratedSchemaResult {
+        generated_result_with_inlined(
+            settings,
+            serde_json::json!({"type": "string"}),
+            serde_json::json!({"$id": "#r", "properties": {"p": {"$ref": "#r"}}}),
+        )
+    }
+
+    /// The resource `abs.json`, holding the fragment id `#n` and the resource `x.json#a`, and
+    /// referring to both, inlined.
+    fn nested_fragment_ids(settings: ReverseCodeGenSettings) -> GeneratedSchemaResult {
+        generated_result_with_inlined(
+            settings,
+            serde_json::json!({
+                "definitions": {
+                    "Abs": {
+                        "$id": "https://example.com/abs.json",
+                        "definitions": {
+                            "N": {"$id": "#n", "type": "integer"},
+                            "XA": {"$id": "x.json#a", "type": "string"}
+                        },
+                        "properties": {"n": {"$ref": "#n"}, "x": {"$ref": "x.json#a"}}
+                    }
+                },
+                "properties": {"y": {"$ref": "#/definitions/Abs"}}
+            }),
+            serde_json::json!({}),
+        )
+    }
+
+    /// The model of `generated`, as JSON.
+    fn model_value(generated: &GeneratedSchema) -> serde_json::Value {
+        serde_json::to_value(generated.schema()).expect("json")
+    }
+
+    /// The [`dangling_refs`] of the model and of the document of `generated`, in that order.
+    fn model_and_document_dangling_refs(generated: &GeneratedSchema) -> [Vec<String>; 2] {
+        [
+            dangling_refs(&model_value(generated)),
+            dangling_refs(&generated.to_value()),
+        ]
+    }
+
+    /// Instances of [`inlined_fragment_id_ref`] with a string `A`: valid, then invalid
+    /// through the anchor ref.
+    fn fragment_id_ref_instances() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"s": {"x": "a", "y": "b"}}),
+            serde_json::json!({"s": {"x": "a", "y": 5}}),
+        ]
+    }
+
+    /// Instances of [`root_fragment_id`]: valid, then invalid through the anchor ref.
+    fn root_anchor_instances() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"s": "a", "p": {"s": "b"}}),
+            serde_json::json!({"s": "a", "p": {"s": 5}}),
+        ]
+    }
+
+    /// Instances of [`nested_fragment_ids`]: valid, then invalid through each ref.
+    fn nested_anchor_instances() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"s": {"y": {"n": 1, "x": "a"}}}),
+            serde_json::json!({"s": {"y": {"n": "a"}}}),
+            serde_json::json!({"s": {"y": {"x": 1}}}),
+        ]
+    }
+
+    /// The model of every target: 2020-12, with `$anchor`.
+    fn nested_fragment_ids_model() -> serde_json::Value {
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "Abs": {
+                    "$id": "https://example.com/abs.json",
+                    "definitions": {
+                        "N": {"$anchor": "n", "type": "integer"},
+                        "XA": {"$id": "x.json", "$anchor": "a", "type": "string"}
+                    },
+                    "properties": {"n": {"$ref": "#n"}, "x": {"$ref": "x.json#a"}}
+                }
+            },
+            "properties": {"s": {"properties": {"y": {"$ref": "#/$defs/Abs"}}}}
+        })
+    }
+
+    /// The model of [`inlined_fragment_id_ref`] with `A` = `definition`.
+    fn fragment_id_ref_model(definition: &serde_json::Value, anchor: &str) -> serde_json::Value {
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"A": definition},
+            "properties": {
+                "s": {"properties": {"x": {"$ref": "#/$defs/A"}, "y": {"$ref": anchor}}}
+            }
+        })
+    }
+
+    /// The tests of one draft 4-7 target, whose identifier keyword is `$id_keyword`.
+    macro_rules! fragment_id_model_tests {
+        ($dialect:expr, $schema_uri:literal, $id_keyword:literal) => {
+            use super::*;
+
+            const DIALECT: TargetDialect = $dialect;
+
+            /// The document of [`inlined_fragment_id_ref`] with `A` = `definition`.
+            fn fragment_id_ref_document(
+                definition: &serde_json::Value,
+                anchor: &str,
+            ) -> serde_json::Value {
+                serde_json::json!({
+                    "$schema": $schema_uri,
+                    "type": "object",
+                    "definitions": {"A": definition},
+                    "properties": {
+                        "s": {
+                            "properties": {
+                                "x": {"$ref": "#/definitions/A"},
+                                "y": {"$ref": anchor}
+                            }
+                        }
+                    }
+                })
+            }
+
+            fn fragment_id(id: &str) -> GeneratedSchemaResult {
+                inlined_fragment_id_ref(
+                    settings_for(DIALECT),
+                    &serde_json::json!({"$id": id, "type": "string"}),
+                    id,
+                )
+            }
+
+            #[test]
+            fn a_fragment_id_in_a_definition_is_an_anchor_in_the_model() {
+                let expected: serde_json::Value = fragment_id_ref_model(
+                    &serde_json::json!({"$anchor": "a", "type": "string"}),
+                    "#a",
+                );
+                let actual: serde_json::Value =
+                    model_value(&fragment_id("#a").expect("generated"));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_in_a_definition_stays_an_id_in_the_document() {
+                let expected: serde_json::Value = fragment_id_ref_document(
+                    &serde_json::json!({$id_keyword: "#a", "type": "string"}),
+                    "#a",
+                );
+                let actual: serde_json::Value = fragment_id("#a").expect("generated").to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_in_a_definition_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] =
+                    model_and_document_dangling_refs(&fragment_id("#a").expect("generated"));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_in_a_definition_gives_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &fragment_id("#a").expect("generated"),
+                    &fragment_id_ref_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_is_an_anchor_in_the_model() {
+                let expected: serde_json::Value = serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$anchor": "r",
+                    "type": "object",
+                    "properties": {"p": {"$ref": "#r"}, "s": {"type": "string"}}
+                });
+                let actual: serde_json::Value =
+                    model_value(&root_fragment_id(settings_for(DIALECT)).expect("generated"));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_stays_an_id_in_the_document() {
+                let expected: serde_json::Value = serde_json::json!({
+                    "$schema": $schema_uri,
+                    $id_keyword: "#r",
+                    "type": "object",
+                    "properties": {"p": {"$ref": "#r"}, "s": {"type": "string"}}
+                });
+                let actual: serde_json::Value = root_fragment_id(settings_for(DIALECT))
+                    .expect("generated")
+                    .to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                    &root_fragment_id(settings_for(DIALECT)).expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_gives_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &root_fragment_id(settings_for(DIALECT)).expect("generated"),
+                    &root_anchor_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_are_anchors_in_the_model() {
+                let expected: serde_json::Value = nested_fragment_ids_model();
+                let actual: serde_json::Value =
+                    model_value(&nested_fragment_ids(settings_for(DIALECT)).expect("generated"));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_stay_ids_in_the_document() {
+                let expected: serde_json::Value = serde_json::json!({
+                    "$schema": $schema_uri,
+                    "type": "object",
+                    "definitions": {
+                        "Abs": {
+                            $id_keyword: "https://example.com/abs.json",
+                            "definitions": {
+                                "N": {$id_keyword: "#n", "type": "integer"},
+                                "XA": {$id_keyword: "x.json#a", "type": "string"}
+                            },
+                            "properties": {"n": {"$ref": "#n"}, "x": {"$ref": "x.json#a"}}
+                        }
+                    },
+                    "properties": {"s": {"properties": {"y": {"$ref": "#/definitions/Abs"}}}}
+                });
+                let actual: serde_json::Value = nested_fragment_ids(settings_for(DIALECT))
+                    .expect("generated")
+                    .to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_leave_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                    &nested_fragment_ids(settings_for(DIALECT)).expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_give_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &nested_fragment_ids(settings_for(DIALECT)).expect("generated"),
+                    &nested_anchor_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_that_is_no_2020_12_anchor_name_is_an_anchor_in_the_model() {
+                let expected: [serde_json::Value; 2] = [
+                    fragment_id_ref_model(
+                        &serde_json::json!({"$anchor": "a:b", "type": "string"}),
+                        "#a:b",
+                    ),
+                    fragment_id_ref_model(
+                        &serde_json::json!({"$anchor": "ä", "type": "string"}),
+                        "#%C3%A4",
+                    ),
+                ];
+                let actual: [serde_json::Value; 2] = ["#a:b", "#%C3%A4"]
+                    .map(|id: &str| model_value(&fragment_id(id).expect("generated")));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_that_is_no_2020_12_anchor_name_stays_an_id_in_the_document() {
+                let expected: [serde_json::Value; 2] = [
+                    fragment_id_ref_document(
+                        &serde_json::json!({$id_keyword: "#a:b", "type": "string"}),
+                        "#a:b",
+                    ),
+                    fragment_id_ref_document(
+                        &serde_json::json!({$id_keyword: "#%C3%A4", "type": "string"}),
+                        "#%C3%A4",
+                    ),
+                ];
+                let actual: [serde_json::Value; 2] = ["#a:b", "#%C3%A4"]
+                    .map(|id: &str| fragment_id(id).expect("generated").to_value());
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_that_is_no_2020_12_anchor_name_gives_one_verdict() {
+                let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; 2];
+                let actual: Vec<Vec<Vec<bool>>> = ["#a:b", "#%C3%A4"]
+                    .iter()
+                    .map(|id: &&str| {
+                        model_and_document_verdicts(
+                            &fragment_id(id).expect("generated"),
+                            &fragment_id_ref_instances(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn an_empty_fragment_id_is_kept_in_the_model() {
+                let expected: serde_json::Value = serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "$defs": {"A": {"$id": "#", "type": "string"}},
+                    "properties": {"s": {"properties": {"x": {"$ref": "#/$defs/A"}}}}
+                });
+                let actual: serde_json::Value = model_value(
+                    &generated_result_with_inlined(
+                        settings_for(DIALECT),
+                        serde_json::json!({
+                            "definitions": {"A": {"$id": "#", "type": "string"}},
+                            "properties": {"x": {"$ref": "#/definitions/A"}}
+                        }),
+                        serde_json::json!({}),
+                    )
+                    .expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_beside_an_anchor_of_its_name_is_one_anchor_in_the_model() {
+                let expected: serde_json::Value = fragment_id_ref_model(
+                    &serde_json::json!({"$anchor": "a", "type": "string"}),
+                    "#a",
+                );
+                let actual: serde_json::Value = model_value(
+                    &inlined_fragment_id_ref(
+                        settings_for(DIALECT),
+                        &serde_json::json!({"$id": "#a", "$anchor": "a", "type": "string"}),
+                        "#a",
+                    )
+                    .expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_beside_an_anchor_of_its_name_is_one_id_in_the_document() {
+                let expected: serde_json::Value = fragment_id_ref_document(
+                    &serde_json::json!({$id_keyword: "#a", "type": "string"}),
+                    "#a",
+                );
+                let actual: serde_json::Value = inlined_fragment_id_ref(
+                    settings_for(DIALECT),
+                    &serde_json::json!({"$id": "#a", "$anchor": "a", "type": "string"}),
+                    "#a",
+                )
+                .expect("generated")
+                .to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_beside_an_anchor_of_another_name_is_unrepresentable() {
+                let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                        dialect: DIALECT,
+                        keyword: "$anchor".to_string(),
+                        pointer: "/definitions/A".to_string(),
+                    }]);
+                let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    inlined_fragment_id_ref(
+                        settings_for(DIALECT),
+                        &serde_json::json!({"$id": "#a", "$anchor": "b", "type": "string"}),
+                        "#a",
+                    )
+                    .map(|generated: GeneratedSchema| generated.to_value());
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_hand_written_anchor_is_written_as_a_fragment_id() {
+                let expected: serde_json::Value = fragment_id_ref_document(
+                    &serde_json::json!({$id_keyword: "#a", "type": "string"}),
+                    "#a",
+                );
+                let actual: serde_json::Value = inlined_fragment_id_ref(
+                    settings_for(DIALECT),
+                    &serde_json::json!({"$anchor": "a", "type": "string"}),
+                    "#a",
+                )
+                .expect("generated")
+                .to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_hand_written_anchor_gives_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &inlined_fragment_id_ref(
+                        settings_for(DIALECT),
+                        &serde_json::json!({"$anchor": "a", "type": "string"}),
+                        "#a",
+                    )
+                    .expect("generated"),
+                    &fragment_id_ref_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_hand_written_anchor_beside_a_resource_id_joins_it_as_its_fragment() {
+                let expected: serde_json::Value = fragment_id_ref_document(
+                    &serde_json::json!({
+                        $id_keyword: "https://example.com/r.json#a",
+                        "type": "string"
+                    }),
+                    "https://example.com/r.json#a",
+                );
+                let actual: serde_json::Value = inlined_fragment_id_ref(
+                    settings_for(DIALECT),
+                    &serde_json::json!({
+                        "$id": "https://example.com/r.json",
+                        "$anchor": "a",
+                        "type": "string"
+                    }),
+                    "https://example.com/r.json#a",
+                )
+                .expect("generated")
+                .to_value();
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_hand_written_anchor_and_a_fragment_id_of_one_name_are_a_duplicate_anchor() {
+                let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    Err(vec![ReverseCodeGenError::DuplicateAnchor {
+                        first: "#/definitions/A".to_string(),
+                        second: "#/definitions/B".to_string(),
+                        anchor: "a".to_string(),
+                    }]);
+                let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    generated_result_with_inlined(
+                        settings_for(DIALECT),
+                        serde_json::json!({
+                            "definitions": {
+                                "A": {"$id": "#a", "type": "string"},
+                                "B": {"$anchor": "a", "type": "integer"}
+                            },
+                            "properties": {
+                                "y": {"$ref": "#a"},
+                                "z": {"$ref": "#/definitions/B"}
+                            }
+                        }),
+                        serde_json::json!({}),
+                    )
+                    .map(|generated: GeneratedSchema| generated.to_value());
+                assert_eq!(expected, actual);
+            }
+        };
+    }
+
+    mod fragment_id_model_draft_04 {
+        fragment_id_model_tests!(
+            TargetDialect::Draft04,
+            "http://json-schema.org/draft-04/schema#",
+            "id"
+        );
+
+        /// A definition with the hand-written draft-04 identifier `"id": "#a"`.
+        fn draft_04_fragment_id() -> GeneratedSchemaResult {
+            inlined_fragment_id_ref(
+                settings_for(DIALECT),
+                &serde_json::json!({"id": "#a", "type": "string"}),
+                "#a",
+            )
+        }
+
+        /// The resource `abs.json` holding the raw definition `N` with `"id": "#n"`, which it
+        /// refers to, inlined.
+        fn draft_04_fragment_id_in_a_resource() -> GeneratedSchemaResult {
+            generated_result_with_inlined(
+                settings_for(DIALECT),
+                serde_json::json!({
+                    "definitions": {
+                        "Abs": {
+                            "$id": "https://example.com/abs.json",
+                            "definitions": {"N": {"id": "#n", "type": "integer"}},
+                            "properties": {"n": {"$ref": "#n"}}
+                        }
+                    },
+                    "properties": {"y": {"$ref": "#/definitions/Abs"}}
+                }),
+                serde_json::json!({}),
+            )
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_in_a_definition_is_an_anchor_in_the_model() {
+            let expected: serde_json::Value =
+                fragment_id_ref_model(&serde_json::json!({"$anchor": "a", "type": "string"}), "#a");
+            let actual: serde_json::Value =
+                model_value(&draft_04_fragment_id().expect("generated"));
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_in_a_definition_gives_the_model_and_the_document_one_verdict() {
+            let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+            let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                &draft_04_fragment_id().expect("generated"),
+                &fragment_id_ref_instances(),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_in_a_raw_definition_is_an_anchor_in_the_model() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$id": "https://example.com/abs.json",
+                "definitions": {"N": {"$anchor": "n", "type": "integer"}},
+                "properties": {"n": {"$ref": "#n"}}
+            });
+            let actual: serde_json::Value = model_value(
+                &draft_04_fragment_id_in_a_resource().expect("generated"),
+            )["$defs"]["Abs"]
+                .clone();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_in_a_raw_definition_stays_an_id_in_the_document() {
+            let expected: serde_json::Value = serde_json::json!({
+                "id": "https://example.com/abs.json",
+                "definitions": {"N": {"id": "#n", "type": "integer"}},
+                "properties": {"n": {"$ref": "#n"}}
+            });
+            let actual: serde_json::Value = draft_04_fragment_id_in_a_resource()
+                .expect("generated")
+                .to_value()["definitions"]["Abs"]
+                .clone();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_in_a_raw_definition_leaves_no_dangling_ref() {
+            let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_fragment_id_in_a_resource().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        /// The standalone `standalone` inlined, on the draft-04 target.
+        fn draft_04_inlined(standalone: serde_json::Value) -> GeneratedSchemaResult {
+            generated_result_with_inlined(settings_for(DIALECT), standalone, serde_json::json!({}))
+        }
+
+        /// A raw `"id": "#a"` two `not`s deep, which `n` refers to.
+        fn draft_04_fragment_id_under_not() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "properties": {
+                    "y": {"not": {"not": {"id": "#a", "type": "string"}}},
+                    "n": {"$ref": "#a"}
+                }
+            }))
+        }
+
+        /// A raw `"id": "#a"` in a schema dependency, which `n` refers to.
+        fn draft_04_fragment_id_in_a_dependency() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "dependencies": {"d": {"id": "#a", "type": "string"}},
+                "properties": {"n": {"$ref": "#a"}}
+            }))
+        }
+
+        /// Instances of a schema whose `n` must be a string: valid, then invalid.
+        fn string_n_instances() -> [serde_json::Value; 2] {
+            [
+                serde_json::json!({"s": {"n": "x"}}),
+                serde_json::json!({"s": {"n": 5}}),
+            ]
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_under_not_leaves_no_dangling_ref() {
+            let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_fragment_id_under_not().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_under_not_gives_the_model_and_the_document_one_verdict() {
+            let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+            let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                &draft_04_fragment_id_under_not().expect("generated"),
+                &string_n_instances(),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_in_a_dependency_leaves_no_dangling_ref() {
+            let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_fragment_id_in_a_dependency().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_in_a_dependency_gives_the_model_and_the_document_one_verdict()
+        {
+            let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+            let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                &draft_04_fragment_id_in_a_dependency().expect("generated"),
+                &string_n_instances(),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        /// A definition with the draft-04 id `r.json#a`, and a ref `#a` in the root resource.
+        fn draft_04_resource_id_with_a_fragment() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "definitions": {"A": {"id": "https://example.com/r.json#a", "type": "string"}},
+                "properties": {"x": {"$ref": "#/definitions/A"}, "n": {"$ref": "#a"}}
+            }))
+        }
+
+        #[test]
+        fn a_draft_04_resource_id_with_a_fragment_is_an_id_and_an_anchor_in_the_model() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$id": "https://example.com/r.json",
+                "$anchor": "a",
+                "type": "string"
+            });
+            let actual: serde_json::Value = model_value(
+                &draft_04_resource_id_with_a_fragment().expect("generated"),
+            )["$defs"]["A"]
+                .clone();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_root_ref_to_the_anchor_of_a_draft_04_resource_id_dangles_in_the_model_and_the_document()
+         {
+            let expected: [Vec<String>; 2] = [vec!["#a".to_string()], vec!["#a".to_string()]];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_resource_id_with_a_fragment().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_id_beside_an_id_is_unrepresentable() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: DIALECT,
+                    keyword: "$id".to_string(),
+                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                draft_04_inlined(serde_json::json!({
+                    "properties": {
+                        "y": {"not": {"id": "#a", "$id": "https://example.com/b.json", "type": "string"}}
+                    }
+                }))
+                .map(|generated: GeneratedSchema| generated.to_value());
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_beside_an_anchor_of_another_name_is_unrepresentable() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: DIALECT,
+                    keyword: "$id".to_string(),
+                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                draft_04_inlined(serde_json::json!({
+                    "properties": {
+                        "y": {"not": {"id": "#a", "$anchor": "b", "type": "string"}}
+                    }
+                }))
+                .map(|generated: GeneratedSchema| generated.to_value());
+            assert_eq!(expected, actual);
+        }
+    }
+
+    mod fragment_id_model_draft_06 {
+        fragment_id_model_tests!(
+            TargetDialect::Draft06,
+            "http://json-schema.org/draft-06/schema#",
+            "$id"
+        );
+    }
+
+    mod fragment_id_model_draft_07 {
+        fragment_id_model_tests!(
+            TargetDialect::Draft07,
+            "http://json-schema.org/draft-07/schema#",
+            "$id"
+        );
+
+        #[test]
+        fn an_anchor_in_an_embedded_draft_07_resource_is_not_written_as_a_fragment_id() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: DIALECT,
+                    keyword: "$anchor".to_string(),
+                    pointer: "/definitions/E/properties/f".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                generated_result_with_inlined(
+                    settings_for(DIALECT),
+                    serde_json::json!({
+                        "definitions": {
+                            "E": {
+                                "$schema": "http://json-schema.org/draft-07/schema#",
+                                "$id": "https://example.com/e.json",
+                                "properties": {
+                                    "f": {"$id": "#f", "$anchor": "g", "type": "string"}
+                                }
+                            }
+                        },
+                        "properties": {"y": {"$ref": "#/definitions/E"}}
+                    }),
+                    serde_json::json!({}),
+                )
+                .map(|generated: GeneratedSchema| generated.to_value());
+            assert_eq!(expected, actual);
+        }
+    }
+
+    /// The tests of a target with `$anchor`, where the model is the document's own form.
+    macro_rules! fragment_id_anchor_target_tests {
+        ($dialect:expr) => {
+            use super::*;
+
+            const DIALECT: TargetDialect = $dialect;
+
+            #[test]
+            fn a_fragment_id_in_a_definition_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                    &inlined_fragment_id_ref(
+                        settings_for(DIALECT),
+                        &serde_json::json!({"$id": "#a", "type": "string"}),
+                        "#a",
+                    )
+                    .expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                    &root_fragment_id(settings_for(DIALECT)).expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_on_the_root_gives_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &root_fragment_id(settings_for(DIALECT)).expect("generated"),
+                    &root_anchor_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_are_anchors_in_the_model() {
+                let expected: serde_json::Value = nested_fragment_ids_model();
+                let actual: serde_json::Value =
+                    model_value(&nested_fragment_ids(settings_for(DIALECT)).expect("generated"));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_leave_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                    &nested_fragment_ids(settings_for(DIALECT)).expect("generated"),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn fragment_ids_in_a_nested_resource_give_the_model_and_the_document_one_verdict() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &nested_fragment_ids(settings_for(DIALECT)).expect("generated"),
+                    &nested_anchor_instances(),
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_fragment_id_that_is_no_anchor_name_is_unrepresentable() {
+                let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                        dialect: DIALECT,
+                        keyword: "$id".to_string(),
+                        pointer: "/$defs/A".to_string(),
+                    }]);
+                let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    inlined_fragment_id_ref(
+                        settings_for(DIALECT),
+                        &serde_json::json!({"$id": "#%C3%A4", "type": "string"}),
+                        "#%C3%A4",
+                    )
+                    .map(|generated: GeneratedSchema| generated.to_value());
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_hand_written_anchor_and_a_fragment_id_of_one_name_are_a_duplicate_anchor() {
+                let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    Err(vec![ReverseCodeGenError::DuplicateAnchor {
+                        first: "#/$defs/A".to_string(),
+                        second: "#/$defs/B".to_string(),
+                        anchor: "a".to_string(),
+                    }]);
+                let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                    generated_result_with_inlined(
+                        settings_for(DIALECT),
+                        serde_json::json!({
+                            "definitions": {
+                                "A": {"$id": "#a", "type": "string"},
+                                "B": {"$anchor": "a", "type": "integer"}
+                            },
+                            "properties": {
+                                "y": {"$ref": "#a"},
+                                "z": {"$ref": "#/definitions/B"}
+                            }
+                        }),
+                        serde_json::json!({}),
+                    )
+                    .map(|generated: GeneratedSchema| generated.to_value());
+                assert_eq!(expected, actual);
+            }
+        };
+    }
+
+    mod fragment_id_anchor_target_2019_09 {
+        fragment_id_anchor_target_tests!(TargetDialect::Draft201909);
+    }
+
+    mod fragment_id_anchor_target_2020_12 {
+        fragment_id_anchor_target_tests!(TargetDialect::Draft202012);
+    }
+
+    #[test]
+    fn dangling_refs_reads_anchors_the_way_the_documents_draft_declares_them() {
+        let expected: Vec<Vec<String>> = vec![vec!["#b".to_string()], vec!["#a".to_string()]];
+        let document = |schema: &str| {
+            serde_json::json!({
+                "$schema": schema,
+                "definitions": {"A": {"$id": "#a"}, "B": {"$anchor": "b"}},
+                "properties": {"a": {"$ref": "#a"}, "b": {"$ref": "#b"}}
+            })
+        };
+        let actual: Vec<Vec<String>> = [
+            "http://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft/2020-12/schema",
+        ]
+        .map(|schema: &str| dangling_refs(&document(schema)))
+        .into_iter()
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_an_anchor_only_in_its_own_resource() {
+        let expected: Vec<String> = vec!["#n".to_string()];
+        let actual: Vec<String> = dangling_refs(&serde_json::json!({
+            "definitions": {
+                "R": {"$id": "https://example.com/r.json", "definitions": {"N": {"$anchor": "n"}}}
+            },
+            "properties": {"n": {"$ref": "#n"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_no_draft_04_id_in_a_draft_07_document() {
+        let expected: Vec<String> = vec!["#a".to_string()];
+        let actual: Vec<String> = dangling_refs(&serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {"A": {"id": "#a"}},
+            "properties": {"a": {"$ref": "#a"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_no_anchor_in_a_value_that_is_no_subschema() {
+        let expected: [Vec<String>; 2] = [vec!["#a".to_string()], vec!["#a".to_string()]];
+        let actual: [Vec<String>; 2] = [
+            dangling_refs(&serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "enum": [{"$id": "#a"}],
+                "properties": {"a": {"$ref": "#a"}}
+            })),
+            dangling_refs(&serde_json::json!({
+                "examples": [{"$anchor": "a"}],
+                "properties": {"a": {"$ref": "#a"}}
+            })),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_no_dynamic_anchor_in_a_2019_09_document() {
+        let expected: Vec<String> = vec!["#a".to_string()];
+        let actual: Vec<String> = dangling_refs(&serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$defs": {"A": {"$dynamicAnchor": "a"}},
+            "properties": {"a": {"$ref": "#a"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_an_embedded_resource_by_its_own_draft() {
+        let embedded = |definition: serde_json::Value| {
+            serde_json::json!({
+                "$defs": {
+                    "E": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "$id": "https://example.com/e.json",
+                        "definitions": {"A": definition},
+                        "properties": {"a": {"$ref": "#a"}}
+                    }
+                },
+                "properties": {"e": {"$ref": "#/$defs/E"}}
+            })
+        };
+        let expected: [Vec<String>; 2] = [vec!["#a".to_string()], Vec::new()];
+        let actual: [Vec<String>; 2] = [
+            dangling_refs(&embedded(serde_json::json!({"$anchor": "a"}))),
+            dangling_refs(&embedded(serde_json::json!({"$id": "#a"}))),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_refs_reads_no_fragment_id_beside_a_ref_in_draft_07() {
+        let expected: Vec<String> = vec!["#a".to_string()];
+        let actual: Vec<String> = dangling_refs(&serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {"A": {"$id": "#a", "$ref": "#/definitions/B"}, "B": {}},
+            "properties": {"a": {"$ref": "#a"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn a_fragment_id_beside_an_anchor_of_its_name_leaves_only_the_anchor() {
         let expected: serde_json::Value = anchor_document(
@@ -9352,8 +10317,8 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_encoded_fragment_id_stays_an_id_on_draft_07() {
-        let expected: serde_json::Value = serde_json::json!({"$id": "#%61", "type": "string"});
+    fn a_percent_encoded_fragment_id_is_written_decoded_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({"$id": "#a", "type": "string"});
         let actual: serde_json::Value =
             inlined_fragment_id(settings_for(TargetDialect::Draft07), "#%61")
                 .expect("generated")
@@ -14436,17 +15401,25 @@ mod tests {
 
     #[test]
     fn dangling_refs_finds_a_dynamic_or_recursive_ref_that_resolves_to_nothing() {
-        let expected: Vec<String> = vec!["#/$defs/B".to_string(), "#/$defs/C".to_string()];
-        let mut actual: Vec<String> = dangling_refs(&serde_json::json!({
-            "$defs": {"A": {}},
-            "properties": {
-                "a": {"$dynamicRef": "#/$defs/A"},
-                "b": {"$dynamicRef": "#/$defs/B"},
-                "c": {"$recursiveRef": "#/$defs/C"},
-                "d": {"$recursiveRef": "#"}
-            }
-        }));
-        actual.sort();
+        let expected: [Vec<String>; 2] =
+            [vec!["#/$defs/B".to_string()], vec!["#/$defs/C".to_string()]];
+        let actual: [Vec<String>; 2] = [
+            dangling_refs(&serde_json::json!({
+                "$defs": {"A": {}},
+                "properties": {
+                    "a": {"$dynamicRef": "#/$defs/A"},
+                    "b": {"$dynamicRef": "#/$defs/B"}
+                }
+            })),
+            dangling_refs(&serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$defs": {"A": {}},
+                "properties": {
+                    "c": {"$recursiveRef": "#/$defs/C"},
+                    "d": {"$recursiveRef": "#"}
+                }
+            })),
+        ];
         assert_eq!(expected, actual);
     }
 
