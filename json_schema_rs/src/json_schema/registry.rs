@@ -1676,8 +1676,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// `ref_str` (at `location`).
     ///
     /// Inside an unknown keyword (2020-12 core §9.4.2 leaves such locations undefined) the walk
-    /// treats raw values as schemas once something shows they are: an object with an effective
-    /// `$id` along the path, or the target itself. That object is discovered as a schema, and
+    /// treats raw values as schemas once something shows they are: an object along the path with
+    /// an effective `$id` or that the pointer leaves through a keyword of the dialect, or the
+    /// target itself. That object is discovered as a schema, and
     /// when it is an entry of a value inside the unknown keyword (`components/schemas`, a
     /// definitions path of its own), every entry of that container is discovered too, as `$defs`
     /// entries are, so their ids and anchors are known to the other entries. Values of data
@@ -1710,9 +1711,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut discovered: bool = false;
         let mut i: usize = 0;
         while i < pointer.len() {
+            // An object inside an unknown keyword is a schema once it has an `$id` or the
+            // pointer steps into it through a keyword its dialect defines.
             if let Step::RawUnknown(value @ Value::Object(o)) = step {
                 let dialect: Dialect = self.registry.resources[scope_before.0].dialect;
-                if Node::Raw(o).effective_id(dialect).is_some() {
+                if Node::Raw(o).effective_id(dialect).is_some()
+                    || dialect.keyword(&pointer[i]).is_some()
+                {
                     self.discover_unknown(document, &pointer[..i], value, container, scope_before);
                     step = Step::RawSchema(value);
                     discovered = true;
@@ -3008,6 +3013,100 @@ mod tests {
         let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
         let expected: Result<Vec<bool>, Vec<RegistryError>> =
             Err(vec![not_retrieved("https://example.com/w", "/allOf/2")]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Entry `A` of `x` holds data: an `enum` whose items declare `https://example.com/e`; the
+    /// root refs `refs` in order.
+    fn entry_with_data(refs: &[&str]) -> Value {
+        let all_of: Vec<Value> = refs.iter().map(|r| json!({"$ref": r})).collect();
+        json!({
+            "x": {
+                "A": {"enum": [
+                    {"type": "string"},
+                    {"$id": "https://example.com/e"},
+                    {"$id": "https://example.com/e"}
+                ]},
+                "B": {}
+            },
+            "allOf": all_of
+        })
+    }
+
+    #[test]
+    fn ref_through_a_data_keyword_of_an_entry_of_an_unknown_keyword_keeps_the_data() {
+        let schema: Value = entry_with_data(&["#/x/A/enum/0"]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_through_a_data_keyword_of_an_entry_after_its_sibling_keeps_the_data() {
+        let schema: Value = entry_with_data(&["#/x/B", "#/x/A/enum/0"]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s")]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_through_a_data_keyword_of_an_entry_before_its_sibling_keeps_the_data() {
+        let schema: Value = entry_with_data(&["#/x/A/enum/0", "#/x/B"]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s")]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_a_data_keyword_of_an_entry_of_an_unknown_keyword_is_not_a_resource() {
+        let schema: Value = json!({
+            "x": {"A": {"enum": [
+                {"type": "string"},
+                {"$id": "https://example.com/e", "type": "integer"}
+            ]}},
+            "allOf": [{"$ref": "#/x/A/enum/0"}, {"$ref": "https://example.com/e"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![not_retrieved("https://example.com/e", "/allOf/1")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_through_defs_of_an_entry_without_id_brings_its_siblings_along() {
+        let schema: Value = json!({
+            "x": {
+                "R": {"$defs": {"I": {"$ref": "https://example.com/s"}}},
+                "S": {"$id": "https://example.com/s", "type": "string"}
+            },
+            "$ref": "#/x/R/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_to_a_map_inside_an_unknown_keyword_reads_its_siblings_as_schemas() {
+        let schema: Value = json!({
+            "components": {
+                "schemas": {"A": {}},
+                "responses": {"$id": "https://example.com/r"},
+                "x": {"$id": "https://example.com/r"}
+            },
+            "$ref": "#/components/schemas"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::DuplicateId {
+                uri: "https://example.com/r".to_string(),
+                first: "/components/responses".to_string(),
+                second: "/components/x".to_string(),
+            }]);
         assert_eq!(expected, actual);
     }
 
