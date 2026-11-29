@@ -11,6 +11,23 @@ fn jsonschemars_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_jsonschemars"))
 }
 
+/// Runs `command` with `payload` as its stdin and returns its output.
+///
+/// The payload goes in a temp file that becomes the child's stdin, not a pipe. With a pipe,
+/// a child that exits before reading (an argument or schema error) closes the read end, and
+/// the test's write fails with `BrokenPipe` depending on timing. A file has no reader to lose.
+fn output_with_stdin(command: &mut Command, payload: &str) -> std::process::Output {
+    let mut stdin_file = tempfile::tempfile().expect("temp stdin");
+    stdin_file
+        .write_all(payload.as_bytes())
+        .expect("write payload");
+    std::io::Seek::rewind(&mut stdin_file).expect("rewind payload");
+    command
+        .stdin(Stdio::from(stdin_file))
+        .output()
+        .expect("run jsonschemars")
+}
+
 #[test]
 fn cli_generate_rust_single_file_to_output_dir() {
     let schema_json =
@@ -3476,16 +3493,7 @@ fn run_cli_validate(
     let schema_path: String = schema_file.path().to_str().unwrap().to_string();
     let mut args: Vec<&str> = vec!["validate", "-s", schema_path.as_str()];
     args.extend_from_slice(extra_args);
-    let mut child = Command::new(jsonschemars_bin())
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jsonschemars");
-    std::io::Write::write_all(child.stdin.as_mut().unwrap(), payload_json.as_bytes())
-        .expect("write payload");
-    let output = child.wait_with_output().expect("wait jsonschemars");
+    let output = output_with_stdin(Command::new(jsonschemars_bin()).args(&args), payload_json);
     let stderr: String = String::from_utf8(output.stderr).expect("utf8 stderr");
     (
         schema_path,
@@ -3770,6 +3778,25 @@ fn cli_validate_apply_defaults_conflicts_with_output() {
     );
     let expected: i32 = 2;
     let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+/// A payload larger than any OS pipe buffer, on an argument error the CLI reports before reading
+/// stdin: writing it to a pipe always fails with `BrokenPipe` once the child exits. The run must
+/// still report the conflict (#313).
+#[test]
+fn cli_validate_argument_error_leaves_a_large_payload_unread() {
+    let payload: String = format!("[{}0]", "0,".repeat(1 << 20));
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"maximum":10}"#,
+        payload.as_str(),
+        &["--apply-defaults", "--output", "basic"],
+    );
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "error: the argument '--apply-defaults' cannot be used with '--output <FORMAT>'\n\nUsage: jsonschemars validate --schema <FILE> --apply-defaults\n\nFor more information, try '--help'.\n".to_string(),
+    );
     assert_eq!(expected, actual);
 }
 
@@ -4671,18 +4698,13 @@ fn cli_validate_from(
     payload: &str,
     extra_args: &[&str],
 ) -> (i32, String) {
-    let mut child = Command::new(jsonschemars_bin())
-        .current_dir(cwd)
-        .args(["validate", "-s", schema])
-        .args(extra_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jsonschemars");
-    std::io::Write::write_all(child.stdin.as_mut().unwrap(), payload.as_bytes())
-        .expect("write payload");
-    let output = child.wait_with_output().expect("wait jsonschemars");
+    let output = output_with_stdin(
+        Command::new(jsonschemars_bin())
+            .current_dir(cwd)
+            .args(["validate", "-s", schema])
+            .args(extra_args),
+        payload,
+    );
     (
         output.status.code().expect("exit code"),
         String::from_utf8(output.stderr).expect("utf8 stderr"),
@@ -4997,17 +5019,12 @@ fn run_cli_validate_streams(
     std::io::Write::write_all(&mut schema_file, schema_json.as_bytes()).expect("write schema");
     schema_file.flush().expect("flush schema");
     let schema_path: String = schema_file.path().to_str().unwrap().to_string();
-    let mut child = Command::new(jsonschemars_bin())
-        .args(["validate", "-s", schema_path.as_str()])
-        .args(extra_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jsonschemars");
-    std::io::Write::write_all(child.stdin.as_mut().unwrap(), payload_json.as_bytes())
-        .expect("write payload");
-    let output = child.wait_with_output().expect("wait jsonschemars");
+    let output = output_with_stdin(
+        Command::new(jsonschemars_bin())
+            .args(["validate", "-s", schema_path.as_str()])
+            .args(extra_args),
+        payload_json,
+    );
     (
         output.status.code().expect("exit code"),
         String::from_utf8(output.stdout).expect("utf8 stdout"),
