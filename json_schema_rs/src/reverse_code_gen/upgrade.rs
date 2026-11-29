@@ -1499,11 +1499,11 @@ mod tests {
                 .map(|generated: GeneratedSchema| generated.to_value())
         };
         let expected: [Result<Value, Vec<ReverseCodeGenError>>; 2] = [
-            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft07,
-                keyword: "$schema".to_string(),
-                pointer: "/properties/s".to_string(),
-            }]),
+            Ok(json!({
+                "$schema": DRAFT_07,
+                "type": "object",
+                "properties": {"s": {"$id": "https://example.com/s.json", "type": "integer"}}
+            })),
             Ok(json!({
                 "$schema": DRAFT_2020_12,
                 "type": "object",
@@ -2368,7 +2368,8 @@ mod tests {
 
     /// What [`outcomes`] gives for a draft-4 resource embedded at `pointer` (the standalone's
     /// `s`, or a subschema in it) on each target: the verdicts of the resource itself where the
-    /// target can embed a draft-4 resource, else its `$schema` is unrepresentable.
+    /// target can embed or convert a draft-4 resource (every target but `OpenAPI` 3.0, which
+    /// reports its keywords).
     fn embedded_draft_04_outcomes(pointer: &str, verdicts: &[bool]) -> Vec<Outcome> {
         let unrepresentable = |dialect: TargetDialect, keywords: &[&str]| {
             Err(keywords
@@ -2382,23 +2383,14 @@ mod tests {
                 )
                 .collect())
         };
-        let definitions = |defs: &str| -> String { pointer.replace("{defs}", defs) };
         let embeds = Ok((
             [verdicts.to_vec(), verdicts.to_vec()],
             [Vec::new(), Vec::new()],
         ));
         vec![
             embeds.clone(),
-            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft06,
-                keyword: "$schema".to_string(),
-                pointer: definitions("/definitions"),
-            }]),
-            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft07,
-                keyword: "$schema".to_string(),
-                pointer: definitions("/definitions"),
-            }]),
+            embeds.clone(),
+            embeds.clone(),
             embeds.clone(),
             embeds.clone(),
             unrepresentable(TargetDialect::OpenApi30, &["$schema", "$id", "definitions"]),

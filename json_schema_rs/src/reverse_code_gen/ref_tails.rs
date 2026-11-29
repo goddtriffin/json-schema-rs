@@ -358,16 +358,13 @@ impl<'d> Document<'d> {
         source: Source,
         enclosing: Option<Source>,
     ) -> Option<&'d str> {
-        // A draft-4 `$id` declares nothing (#357); the model names a resource by `$id`, which a
-        // draft-4 target reads as `id`.
+        // An embedded resource is named by the enclosing draft's id keyword (2020-12 core
+        // §9.3), and a draft-4 `$id` declares nothing; the model names a resource by `$id`,
+        // which a draft-4 target reads as `id`.
         let keywords: &[&str] = match enclosing {
-            Some(enclosing) if enclosing.dialect.id_keyword() == "id" => &["$id", "id"],
-            Some(_) => &["$id"],
+            Some(enclosing) => &[enclosing.dialect.id_keyword()],
             None if source.is_model() && self.target == TargetDialect::Draft04 => &["$id", "id"],
             None if source.is_model() => &["$id"],
-            // On main the parser reads a nested draft-4 `id` into `$id`, so a draft-4 source
-            // may hold either until #371 (#357) lands; then this is `["id"]` alone.
-            None if source.dialect.id_keyword() == "id" => &["$id", "id"],
             None => &[source.dialect.id_keyword()],
         };
         keywords.iter().find_map(|keyword: &&str| {
