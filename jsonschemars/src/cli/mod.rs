@@ -3,6 +3,7 @@
 mod documents;
 mod generate;
 mod retrieval;
+mod stderr;
 mod stdout;
 mod transform;
 mod utils;
@@ -16,6 +17,7 @@ use json_schema_rs::{
 };
 use retrieval::RefRetrieval;
 use std::path::PathBuf;
+use stderr::write_stderr_line;
 use transform::Transform;
 
 /// Why a subcommand failed: the message for the final `error:` line and the process exit code.
@@ -602,14 +604,14 @@ pub fn run() {
             )
         }
         _ => {
-            eprintln!(
+            write_stderr_line(format_args!(
                 "expected subcommand: generate, validate, bundle, dereference or canonicalize"
-            );
+            ));
             std::process::exit(1);
         }
     };
     if let Err(failure) = result {
-        eprintln!("error: {}", failure.message);
+        write_stderr_line(format_args!("error: {}", failure.message));
         std::process::exit(failure.exit_code);
     }
 }

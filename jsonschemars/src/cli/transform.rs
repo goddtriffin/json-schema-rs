@@ -13,7 +13,8 @@
 //! result: a document could not be read or parsed (one `error:` line per problem), the schema
 //! cannot be used (one `schema error:` line per problem), or it cannot be transformed.
 //! A reader of stdout that stops early (`| head`) is not a write failure: the rest is dropped
-//! and the exit code is `0`.
+//! and the exit code is `0`. A stderr that cannot be written (`2>&1 | head`) does not change
+//! the exit code either: the messages are dropped.
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder, schema_problems};

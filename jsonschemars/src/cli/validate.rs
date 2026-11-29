@@ -16,12 +16,13 @@
 //! `2` no verdict could be reached for a payload: a schema document or the payload could not be
 //! read or parsed (one `error:` line per problem), the schema cannot be used (one
 //! `schema error:` line per problem), or the result could not be written to stdout. A reader
-//! of stdout that stops early (`| head`) changes nothing: the rest of the output is dropped and
-//! the exit code is the verdict's.
+//! of stdout or stderr that stops early (`| head`, `2>&1 | head`) changes nothing: the rest of
+//! the output is dropped and the exit code is the verdict's.
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder};
 use super::retrieval::{CliRetriever, RefRetrieval};
+use super::stderr::write_stderr_line;
 use super::stdout::write_stdout;
 use super::utils::{read_payload_from_path, read_payload_from_reader};
 use clap::ArgMatches;
@@ -394,10 +395,10 @@ fn print_verdicts(
         match verdict {
             Verdict::None { problems, summary } => {
                 for problem in problems {
-                    eprintln!("{}{problem}", prefix(&name));
+                    write_stderr_line(format_args!("{}{problem}", prefix(&name)));
                 }
                 if several {
-                    eprintln!("error: {name}: {summary}");
+                    write_stderr_line(format_args!("error: {name}: {summary}"));
                 }
                 last_summary = summary;
                 no_verdict_count += 1;
@@ -420,9 +421,9 @@ fn print_verdicts(
                 let masked: bool = matches!(report, Report::Lines { masked: true, .. });
                 for e in &errors {
                     if masked {
-                        eprintln!("{}{}", prefix(&name), e.masked());
+                        write_stderr_line(format_args!("{}{}", prefix(&name), e.masked()));
                     } else {
-                        eprintln!("{}{e}", prefix(&name));
+                        write_stderr_line(format_args!("{}{e}", prefix(&name)));
                     }
                 }
             }

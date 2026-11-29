@@ -1,5 +1,6 @@
 //! CLI helpers: schema/payload I/O, schema file discovery, mod.rs emission.
 
+use super::stderr::write_stderr_line;
 use json_schema_rs::sanitizers::{sanitize_output_relative, sanitize_path_component};
 use json_schema_rs::{DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,7 +73,10 @@ pub(crate) fn print_dialect_warnings(
             {
                 continue;
             }
-            eprintln!("warning: {}: {warning}", display_schema_path(path));
+            write_stderr_line(format_args!(
+                "warning: {}: {warning}",
+                display_schema_path(path)
+            ));
         }
     }
 }

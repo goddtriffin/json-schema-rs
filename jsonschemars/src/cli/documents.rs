@@ -3,6 +3,7 @@
 
 use super::CliFailure;
 use super::retrieval::CliRetriever;
+use super::stderr::write_stderr_line;
 use super::utils::{display_schema_path, print_dialect_warnings, read_schema_from_path};
 use json_schema_rs::{JsonSchemaSettings, Registry, RegistryBuilder, Schema, file_uri};
 use std::fmt;
@@ -55,7 +56,7 @@ pub(crate) fn read_documents(
     let mut failed: usize = 0;
     let mut report = |path: &Path, error: &str| {
         for line in error.lines() {
-            eprintln!("error: {}: {line}", display_schema_path(path));
+            write_stderr_line(format_args!("error: {}: {line}", display_schema_path(path)));
         }
         failed += 1;
     };
@@ -101,7 +102,7 @@ pub(crate) fn read_documents(
 pub(crate) fn schema_problems(problems: impl Iterator<Item = impl fmt::Display>) -> CliFailure {
     let mut count: usize = 0;
     for problem in problems {
-        eprintln!("schema error: {problem}");
+        write_stderr_line(format_args!("schema error: {problem}"));
         count += 1;
     }
     no_verdict(format!("the schema cannot be used: {count} problem(s)"))

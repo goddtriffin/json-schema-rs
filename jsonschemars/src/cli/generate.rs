@@ -1,6 +1,7 @@
 //! `jsonschemars generate` subcommand: generate Rust from JSON Schema files.
 
 use super::retrieval::{CliRetriever, RefRetrieval};
+use super::stderr::write_stderr_line;
 use super::utils::{
     collect_schema_entries, display_schema_path, print_dialect_warnings, read_schema_from_path,
     write_mod_rs_files,
@@ -47,7 +48,10 @@ pub(crate) fn run_generate(
             Err(e) => {
                 // One line per problem the schema has, each naming the file.
                 for line in e.lines() {
-                    eprintln!("error: {}: {line}", display_schema_path(input_path));
+                    write_stderr_line(format_args!(
+                        "error: {}: {line}",
+                        display_schema_path(input_path)
+                    ));
                 }
                 had_errors = true;
             }
