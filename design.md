@@ -613,7 +613,7 @@ Behaviour that differs between drafts lives in one place: a **`Dialect`** (`json
 
 **Our implementation:** The values stay in `JsonSchema::extensions`; codegen does not read them, and reverse codegen rewrites them like `$ref` when inlining (see *Dynamic references are rewritten like `$ref`*). The registry resolves the reference like `$ref` (its initial target). When that target declares the `$dynamicAnchor` the fragment names, the compiled validator resolves it at run time to the outermost resource in the dynamic scope that declares that anchor; otherwise it is a plain `$ref`. 2019-09's `$recursiveRef` works the same way with `$recursiveAnchor: true` on resource roots. See *JSON Schema validator*, *Dynamic references*.
 
-**Spec version quirks:** 2020-12 `$dynamicRef` / `$dynamicAnchor`; 2019-09 `$recursiveRef` / `$recursiveAnchor`.
+**Spec version quirks:** 2020-12 `$dynamicRef` / `$dynamicAnchor`; 2019-09 `$recursiveRef` / `$recursiveAnchor`. In 2020-12 `$recursiveRef` and `$recursiveAnchor` are unknown keywords: its metaschema still checks their syntax (marked deprecated), but no 2020-12 vocabulary defines them, so they are not in its keyword table. A 2020-12 schema's `$recursiveRef` never resolves or applies (even one that resolves to nothing or is not a string), its `$recursiveAnchor` never extends the dynamic scope, both are annotations, dereferencing keeps them as written and a strict parse rejects them, as it does `additionalItems`. A 2019-09 resource embedded in a 2020-12 document keeps both. Likewise `$dynamicRef` / `$dynamicAnchor` are unknown keywords in 2019-09.
 
 ### $vocabulary
 

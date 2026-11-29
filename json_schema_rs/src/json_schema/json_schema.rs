@@ -2819,6 +2819,23 @@ mod tests {
     }
 
     #[test]
+    fn strict_rejects_recursive_keywords_in_2020_12() {
+        let expected: StrictOutcome = unknowns(&[("$recursiveAnchor", ""), ("$recursiveRef", "")]);
+        let actual: StrictOutcome =
+            strict_parse(r##"{"$recursiveAnchor":"node","$recursiveRef":"#"}"##);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_accepts_recursive_keywords_in_2019_09() {
+        let expected: StrictOutcome = Ok(());
+        let actual: StrictOutcome = strict_parse(
+            r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$recursiveAnchor":true,"properties":{"a":{"$recursiveRef":"#"}}}"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn strict_from_serde_value_reports_nested_unknown_key() {
         let value: serde_json::Value = serde_json::json!({"anyOf": [{"bogus": 1}]});
         let settings: JsonSchemaSettings = JsonSchemaSettings::builder()

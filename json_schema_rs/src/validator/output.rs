@@ -1387,6 +1387,63 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// In 2020-12 `$recursiveRef` and `$recursiveAnchor` are unknown keywords, so they annotate
+    /// like any other.
+    #[test]
+    fn recursive_keywords_annotate_in_2020_12() {
+        let expected: Vec<Annotation> = vec![
+            Annotation {
+                keyword: "$recursiveAnchor".to_string(),
+                keyword_location: ptr("/properties/x/$recursiveAnchor"),
+                absolute_keyword_location: None,
+                instance_location: ptr("/x"),
+                value: json!(true),
+            },
+            Annotation {
+                keyword: "$recursiveRef".to_string(),
+                keyword_location: ptr("/properties/x/$recursiveRef"),
+                absolute_keyword_location: None,
+                instance_location: ptr("/x"),
+                value: json!("#/$defs/A"),
+            },
+            Annotation {
+                keyword: "properties".to_string(),
+                keyword_location: ptr("/properties"),
+                absolute_keyword_location: None,
+                instance_location: ptr(""),
+                value: json!(["x"]),
+            },
+        ];
+        let actual: Vec<Annotation> = compile_annotating(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"A": {"type": "string"}},
+            "properties": {"x": {"$recursiveAnchor": true, "$recursiveRef": "#/$defs/A"}}
+        }))
+        .annotations(&json!({"x": 1}))
+        .expect("instance is valid");
+        assert_eq!(expected, actual);
+    }
+
+    /// In 2019-09 `$recursiveRef` and `$recursiveAnchor` are keywords, never annotations.
+    #[test]
+    fn recursive_keywords_do_not_annotate_in_2019_09() {
+        let expected: Vec<Annotation> = vec![Annotation {
+            keyword: "properties".to_string(),
+            keyword_location: ptr("/properties"),
+            absolute_keyword_location: None,
+            instance_location: ptr(""),
+            value: json!(["x"]),
+        }];
+        let actual: Vec<Annotation> = compile_annotating(&json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$defs": {"A": {"type": "string"}},
+            "properties": {"x": {"$recursiveAnchor": true, "$recursiveRef": "#/$defs/A"}}
+        }))
+        .annotations(&json!({"x": "a"}))
+        .expect("instance is valid");
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn annotations_of_an_invalid_instance_are_its_errors() {
         let expected: Result<Vec<Annotation>, Vec<ValidationError>> =

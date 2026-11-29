@@ -352,8 +352,10 @@ const DRAFT201909_ADDED: &[Keyword] = &[
 ];
 
 /// 2020-12: `prefixItems` replaces the array form of `items` and `additionalItems`; dynamic
-/// references. The metaschema keeps `$recursiveAnchor` / `$recursiveRef` for compatibility.
-const DRAFT202012_REMOVED: &[&str] = &["additionalItems"];
+/// references replace recursive ones. The metaschema still checks the syntax of
+/// `$recursiveAnchor` / `$recursiveRef`, but no 2020-12 vocabulary defines them, so they are
+/// unknown keywords (annotations) that never apply.
+const DRAFT202012_REMOVED: &[&str] = &["$recursiveAnchor", "$recursiveRef", "additionalItems"];
 const DRAFT202012_ADDED: &[Keyword] = &[
     kw("$dynamicAnchor"),
     kw("$dynamicRef"),
@@ -1012,8 +1014,6 @@ mod tests {
             "$dynamicAnchor",
             "$dynamicRef",
             "$id",
-            "$recursiveAnchor",
-            "$recursiveRef",
             "$ref",
             "$schema",
             "$vocabulary",
