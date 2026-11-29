@@ -583,18 +583,12 @@ impl<'r> Node<'r> {
         }
     }
 
-    /// The node's resource identifier, as written.
+    /// The node's resource identifier, as written in `dialect`'s id keyword (draft 4's `id`, or
+    /// `$id`): the other spelling is an unknown keyword there and declares nothing.
     fn id(self, dialect: Dialect) -> Option<&'r str> {
         match self {
-            Node::Typed(schema) => schema.id.as_deref().or_else(|| {
-                (dialect.id_keyword() == "id")
-                    .then(|| self.get_str("id"))
-                    .flatten()
-            }),
-            Node::Raw(obj) => obj
-                .get("$id")
-                .or_else(|| obj.get(dialect.id_keyword()))
-                .and_then(Value::as_str),
+            Node::Typed(schema) => schema.id_in(dialect),
+            Node::Raw(obj) => obj.get(dialect.id_keyword()).and_then(Value::as_str),
         }
     }
 
@@ -2473,8 +2467,8 @@ mod tests {
         crate::json_pointer::JsonPointer::try_from(pointer).expect("valid JSON Pointer")
     }
     use super::{
-        Registry, RegistryDocumentKind, RegistryError, RegistryErrors, Resolved, Scope, UnknownRef,
-        parse_uri, strict_spelling,
+        DEFAULT_BASE_URI, Registry, RegistryDocumentKind, RegistryError, RegistryErrors, Resolved,
+        Scope, UnknownRef, parse_uri, strict_spelling,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::{Dialect, FormatMode, VocabularyKind, VocabularySet};
@@ -4838,6 +4832,322 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- Draft 4 names a resource with `id`; its `$id` is an unknown keyword ---
+
+    /// A draft-4 root whose `p` refers to `ref_str`, with the string schema `a` under `defs`.
+    fn draft4_root_referring(ref_str: &str, defs: &str, a: &Value) -> Value {
+        json!({
+            "$schema": DRAFT4,
+            "properties": {"p": {"$ref": ref_str}},
+            defs: {"A": a}
+        })
+    }
+
+    /// `UnresolvableRef` for the `$ref` `ref_str` of a root's property `p`, which names no
+    /// anchor `anchor` in the resource `base`.
+    fn no_anchor_from_p(ref_str: &str, base: &str, anchor: &str) -> Vec<RegistryError> {
+        vec![RegistryError::UnresolvableRef {
+            ref_str: ref_str.to_string(),
+            location: "/properties/p".to_string(),
+            target: format!("{base}#{anchor}"),
+            reason: format!("no anchor \"{anchor}\" in \"{base}\""),
+        }]
+    }
+
+    #[test]
+    fn draft4_dollar_id_fragment_declares_no_anchor() {
+        let root: Value =
+            draft4_root_referring("#a", "definitions", &json!({"$id": "#a", "type": "string"}));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dollar_id_fragment_under_dollar_defs_declares_no_anchor() {
+        let root: Value =
+            draft4_root_referring("#a", "$defs", &json!({"$id": "#a", "type": "string"}));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_fragment_declares_an_anchor() {
+        let root: Value =
+            draft4_root_referring("#a", "definitions", &json!({"id": "#a", "type": "string"}));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_fragment_under_dollar_defs_declares_an_anchor() {
+        let root: Value =
+            draft4_root_referring("#a", "$defs", &json!({"id": "#a", "type": "string"}));
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_fragment_beside_a_dollar_id_declares_the_anchor() {
+        let root: Value = draft4_root_referring(
+            "#a",
+            "definitions",
+            &json!({"$id": "#b", "id": "#a", "type": "string"}),
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dollar_id_fragment_beside_an_id_declares_no_anchor() {
+        let root: Value = draft4_root_referring(
+            "#b",
+            "definitions",
+            &json!({"$id": "#b", "id": "#a", "type": "string"}),
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#b", DEFAULT_BASE_URI, "b"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_pointer_reaches_a_schema_with_a_dollar_id() {
+        let root: Value = draft4_root_referring(
+            "#/definitions/A",
+            "definitions",
+            &json!({"$id": "#a", "type": "string"}),
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dollar_defs_pointer_reaches_a_schema_with_a_dollar_id() {
+        let root: Value = draft4_root_referring(
+            "#/$defs/A",
+            "$defs",
+            &json!({"$id": "#a", "type": "string"}),
+        );
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-4 root `https://example.com/root.json` whose string `B` is reached from inside
+    /// definition `A`, which `id_keyword` names `https://example.com/other/a.json` and which
+    /// holds its own integer `B`.
+    fn draft4_nested_resource(id_keyword: &str) -> Value {
+        json!({
+            "$schema": DRAFT4,
+            "id": "https://example.com/root.json",
+            "properties": {"p": {"$ref": "#/definitions/A"}},
+            "definitions": {
+                "A": {
+                    id_keyword: "https://example.com/other/a.json",
+                    "allOf": [{"$ref": "#/definitions/B"}],
+                    "definitions": {"B": {"type": "integer"}}
+                },
+                "B": {"type": "string"}
+            }
+        })
+    }
+
+    #[test]
+    fn draft4_dollar_id_uri_starts_no_resource() {
+        let root: Value = draft4_nested_resource("$id");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": "s"}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(true);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_uri_starts_a_resource() {
+        let root: Value = draft4_nested_resource("id");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": "s"}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dollar_id_uri_is_not_a_ref_target() {
+        let root: Value = json!({
+            "$schema": DRAFT4,
+            "id": "https://example.com/root.json",
+            "properties": {"p": {"$ref": "https://example.com/a.json"}},
+            "definitions": {"A": {"$id": "https://example.com/a.json", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![not_retrieved(
+            "https://example.com/a.json",
+            "/properties/p",
+        )]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_uri_is_a_ref_target() {
+        let root: Value = json!({
+            "$schema": DRAFT4,
+            "id": "https://example.com/root.json",
+            "properties": {"p": {"$ref": "https://example.com/a.json"}},
+            "definitions": {"A": {"id": "https://example.com/a.json", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-4 root `https://example.com/root.json` that refers to `a.json#b`, where resource
+    /// `a.json` holds the string schema named `#b` by `id_keyword`.
+    fn draft4_anchor_in_nested_resource(id_keyword: &str) -> Value {
+        json!({
+            "$schema": DRAFT4,
+            "id": "https://example.com/root.json",
+            "properties": {"p": {"$ref": "a.json#b"}},
+            "definitions": {"A": {
+                "id": "a.json",
+                "definitions": {"B": {id_keyword: "#b", "type": "string"}}
+            }}
+        })
+    }
+
+    #[test]
+    fn draft4_id_fragment_declares_an_anchor_in_a_nested_resource() {
+        let root: Value = draft4_anchor_in_nested_resource("id");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dollar_id_fragment_declares_no_anchor_in_a_nested_resource() {
+        let root: Value = draft4_anchor_in_nested_resource("$id");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Err(no_anchor_from_p(
+            "a.json#b",
+            "https://example.com/a.json",
+            "b",
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    /// A root of draft `schema` whose `p` refers to `#a`, with the string `A` named `#a` by `id`.
+    fn root_with_plain_id_anchor(schema: &str) -> Value {
+        json!({
+            "$schema": schema,
+            "properties": {"p": {"$ref": "#a"}},
+            "definitions": {"A": {"id": "#a", "type": "string"}}
+        })
+    }
+
+    #[test]
+    fn draft6_id_fragment_declares_no_anchor() {
+        let root: Value = root_with_plain_id_anchor("http://json-schema.org/draft-06/schema#");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_fragment_declares_no_anchor() {
+        let root: Value = root_with_plain_id_anchor("http://json-schema.org/draft-07/schema#");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_09_id_fragment_declares_no_anchor() {
+        let root: Value = root_with_plain_id_anchor("https://json-schema.org/draft/2019-09/schema");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_12_id_fragment_declares_no_anchor() {
+        let root: Value = root_with_plain_id_anchor("https://json-schema.org/draft/2020-12/schema");
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(no_anchor_from_p("#a", DEFAULT_BASE_URI, "a"));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_dollar_id_fragment_declares_an_anchor() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "properties": {"p": {"$ref": "#a"}},
+            "definitions": {"A": {"$id": "#a", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_dollar_id_fragment_declares_an_anchor() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {"p": {"$ref": "#a"}},
+            "definitions": {"A": {"$id": "#a", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": 1}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_12_id_uri_starts_no_resource() {
+        let root: Value = json!({
+            "$id": "https://example.com/root.json",
+            "properties": {"p": {"$ref": "#/$defs/A"}},
+            "$defs": {
+                "A": {
+                    "id": "https://example.com/other/a.json",
+                    "allOf": [{"$ref": "#/$defs/B"}],
+                    "$defs": {"B": {"type": "integer"}}
+                },
+                "B": {"type": "string"}
+            }
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!({"p": "s"}));
+        let expected: Result<bool, Vec<RegistryError>> = Ok(true);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_reads_no_anchor_from_its_dollar_id_fragment() {
+        let root: Value = json!({
+            "$ref": "x.json#a",
+            "$defs": {"x": {
+                "$schema": DRAFT4,
+                "$id": "x.json",
+                "definitions": {"A": {"$id": "#a", "type": "string"}}
+            }}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> =
+            Err(vec![RegistryError::UnresolvableRef {
+                ref_str: "x.json#a".to_string(),
+                location: String::new(),
+                target: format!("{DEFAULT_BASE_URI}x.json#a"),
+                reason: format!("no anchor \"a\" in \"{DEFAULT_BASE_URI}x.json\""),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
     // --- A percent-encoded anchor in an id ---
 
     /// A 2020-12 root whose `$ref` is `reference`, embedding a string resource of draft
@@ -5776,11 +6086,14 @@ mod tests {
     }
 
     /// A 2020-12 root with a draft-4 resource and a 2020-12 sibling, both `"type": "integer"`.
+    /// The resource is named by `$id` and by `id`, so a root read in draft 4 (which names it by
+    /// `id` only) finds it too.
     fn mixed_dialect_root() -> JsonSchema {
         parse(&json!({
             "$defs": {
                 "old": {
                     "$id": "old.json",
+                    "id": "old.json",
                     "$schema": "http://json-schema.org/draft-04/schema#",
                     "type": "integer"
                 },

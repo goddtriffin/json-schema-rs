@@ -907,7 +907,10 @@ impl<'r> Builder<'_, 'r> {
             }
             let keep: bool = !drop_self
                 && (contributes(s, c.skip)
-                    || (is_seed && !had_ref && !c.skips(skip::ANNOTATIONS) && has_annotations(s))
+                    || (is_seed
+                        && !had_ref
+                        && !c.skips(skip::ANNOTATIONS)
+                        && has_annotations(s, self.registry.dialect(c.scope)))
                     || (self.settings.validates()
                         && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
                     || (self.rust_types && s.extensions.contains_key(RUST_TYPE)));
@@ -1027,7 +1030,7 @@ impl<'r> Builder<'_, 'r> {
         };
         Some(Newtype {
             numbers,
-            annotations: annotations_of(flat, self.settings.schema_defaults),
+            annotations: self.annotations(flat),
         })
     }
 
@@ -1265,13 +1268,18 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// Builds the node for a reserved id.
+    /// The annotations of `flat`, with `default` only under the `schema_defaults` setting.
+    fn annotations(&self, flat: &Flat<'_>) -> Annotations {
+        annotations_of(flat, self.registry, self.settings.schema_defaults)
+    }
+
     fn build_node(
         &mut self,
         flat: &Flat<'r>,
         mask: TypeSet,
         context: &Context,
     ) -> CodeGenResult<TypeNode> {
-        let annotations: Annotations = annotations_of(flat, self.settings.schema_defaults);
+        let annotations: Annotations = self.annotations(flat);
         if flat.never {
             return Ok(uninhabited(annotations));
         }
@@ -2005,8 +2013,9 @@ fn asserts_beyond_shape(s: &JsonSchema, dialect: Dialect) -> bool {
 }
 
 /// Keywords kept in `extensions` that never decide whether an instance is valid.
-const ANNOTATION_KEYWORDS: [&str; 5] = [
+const ANNOTATION_KEYWORDS: [&str; 6] = [
     "$anchor",
+    "id",
     "$vocabulary",
     "readOnly",
     "writeOnly",
@@ -2048,13 +2057,13 @@ fn has_keyword_entries(s: &JsonSchema, keyword: &str, dialect: Dialect) -> bool 
         }
 }
 
-fn has_annotations(s: &JsonSchema) -> bool {
+fn has_annotations(s: &JsonSchema, dialect: Dialect) -> bool {
     s.title.is_some()
         || s.description.is_some()
         || s.comment.is_some()
         || s.examples.is_some()
         || s.deprecated.is_some()
-        || s.id.is_some()
+        || s.id_in(dialect).is_some()
 }
 
 /// Whether `s` contributes only `type` (given `skip_bits`).
@@ -2142,9 +2151,9 @@ fn first_union<'r>(flat: &Flat<'r>) -> Option<(usize, UnionKind, &'r [Schema])> 
     })
 }
 
-/// The first non-empty value of each annotation, in conjunction order; `default` only with
-/// `defaults`.
-fn annotations_of(flat: &Flat<'_>, defaults: bool) -> Annotations {
+/// The first non-empty value of each annotation, in conjunction order (the id as each
+/// conjunct's dialect spells it); `default` only with `defaults`.
+fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> Annotations {
     let mut a: Annotations = Annotations::default();
     for c in flat
         .conjuncts
@@ -2168,7 +2177,7 @@ fn annotations_of(flat: &Flat<'_>, defaults: bool) -> Annotations {
             a.deprecated = s.deprecated;
         }
         if a.id.is_none() {
-            a.id.clone_from(&s.id);
+            a.id = s.id_in(registry.dialect(c.scope)).map(str::to_string);
         }
         if defaults && a.default.is_none() {
             a.default.clone_from(&s.default_value);

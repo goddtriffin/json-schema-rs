@@ -104,7 +104,7 @@ impl Registry<'_> {
                 SchemaRef::Bool(b) => Value::Bool(b),
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
-            restore_draft4_shapes(&mut value, part.dialect);
+            restore_draft4_bounds(&mut value, part.dialect);
             if !renamed.is_empty() {
                 let scope: Scope = self.documents[part.document].scope;
                 rewrite_refs(self, &mut value, scope, &part.canonical, &renamed);
@@ -242,12 +242,8 @@ fn embedded(
         };
         object = wrapped;
     }
-    // The id keyword of each draft, and a `$id` a draft-4 document wrote (which this crate
-    // reads as its identifier too): all name the embedded resource.
+    // The id keyword of each draft: both name the embedded resource.
     let mut keys: Vec<&str> = vec![dialect.id_keyword(), root_dialect.id_keyword()];
-    if object.contains_key("$id") {
-        keys.push("$id");
-    }
     keys.sort_unstable();
     keys.dedup();
     let mut out: Map<String, Value> = Map::with_capacity(object.len() + 3);
@@ -430,10 +426,7 @@ fn rewrite_refs(
         let id: Option<&str> = if ignores_id {
             None
         } else {
-            object
-                .get("$id")
-                .or_else(|| object.get(parent_dialect.id_keyword()))
-                .and_then(Value::as_str)
+            object.get(parent_dialect.id_keyword()).and_then(Value::as_str)
         };
         let base: Uri = match id.map(|id| resolve_uri(&base, id)) {
             Some(Ok(resolved)) => without_fragment(&resolved),
@@ -487,15 +480,12 @@ fn push_subschemas<'v>(
     }
 }
 
-/// Rewrites the shapes the model normalises draft 4 into back into draft 4's own, as `dialect`
-/// says, so a draft-4 implementation reads the bundle: `$id` becomes `id` (an object with both
-/// keeps both), and under [`ExclusiveBounds::BooleanModifier`] a numeric `exclusiveMinimum`
-/// without `minimum` becomes `minimum` with `exclusiveMinimum: true` (likewise for
-/// `exclusiveMaximum`). Iterative.
-pub(super) fn restore_draft4_shapes(value: &mut Value, dialect: Dialect) {
-    let legacy_id: bool = dialect.id_keyword() == "id";
-    let boolean_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
-    if !legacy_id && !boolean_bounds {
+/// Rewrites the bounds the model normalises draft 4's boolean form into back into draft 4's own,
+/// as `dialect` says, so a draft-4 implementation reads the bundle: under
+/// [`ExclusiveBounds::BooleanModifier`] a numeric `exclusiveMinimum` without `minimum` becomes
+/// `minimum` with `exclusiveMinimum: true` (likewise for `exclusiveMaximum`). Iterative.
+pub(super) fn restore_draft4_bounds(value: &mut Value, dialect: Dialect) {
+    if dialect.exclusive_bounds != ExclusiveBounds::BooleanModifier {
         return;
     }
     let mut stack: Vec<&mut Value> = vec![value];
@@ -503,24 +493,16 @@ pub(super) fn restore_draft4_shapes(value: &mut Value, dialect: Dialect) {
         let Value::Object(object) = node else {
             continue;
         };
-        if legacy_id
-            && !object.contains_key("id")
-            && let Some(id) = object.remove("$id")
-        {
-            object.insert("id".to_string(), id);
-        }
-        if boolean_bounds {
-            for (modifier, bound) in [
-                ("exclusiveMinimum", "minimum"),
-                ("exclusiveMaximum", "maximum"),
-            ] {
-                if object.get(modifier).is_some_and(Value::is_number)
-                    && !object.contains_key(bound)
-                    && let Some(limit) = object.remove(modifier)
-                {
-                    object.insert(bound.to_string(), limit);
-                    object.insert(modifier.to_string(), Value::Bool(true));
-                }
+        for (modifier, bound) in [
+            ("exclusiveMinimum", "minimum"),
+            ("exclusiveMaximum", "maximum"),
+        ] {
+            if object.get(modifier).is_some_and(Value::is_number)
+                && !object.contains_key(bound)
+                && let Some(limit) = object.remove(modifier)
+            {
+                object.insert(bound.to_string(), limit);
+                object.insert(modifier.to_string(), Value::Bool(true));
             }
         }
         push_subschemas(object, dialect, |child| stack.push(child));
@@ -1431,6 +1413,33 @@ mod tests {
             &[(
                 "https://example.com/schemas/öld.json",
                 json!({"$schema": DRAFT4}),
+            )],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_document_in_a_newer_root_keeps_its_subschema_ids_as_written() {
+        let root: Value = json!({"$ref": "%C3%B6ld.json#b"});
+        let expected: Value = json!({
+            "$ref": "%C3%B6ld.json#b",
+            "$defs": {
+                "%C3%B6ld.json": {
+                    "$schema": DRAFT4,
+                    "$id": "%C3%B6ld.json",
+                    "id": "%C3%B6ld.json",
+                    "definitions": {"A": {"$id": "#a", "id": "#b", "type": "string"}}
+                }
+            }
+        });
+        let actual: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/öld.json",
+                json!({
+                    "$schema": DRAFT4,
+                    "definitions": {"A": {"$id": "#a", "id": "#b", "type": "string"}}
+                }),
             )],
         );
         assert_eq!(expected, actual);
