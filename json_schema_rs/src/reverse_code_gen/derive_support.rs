@@ -7,11 +7,12 @@
 
 use super::anchors::Tables;
 use super::{
-    ReverseCodeGenError, SchemaGenerator, TwinKey, declares_identifier, escape_pointer_token,
-    parse_provisional_ref, pointer_to_fragment, provisional_ref, raw_declares_identifier,
-    resource_uri,
+    HiddenKeys, ReverseCodeGenError, SchemaGenerator, TwinKey, declares_identifier,
+    escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
+    raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition};
+use crate::validator::ecma_regex;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
@@ -294,8 +295,8 @@ enum Unnamed {
 /// `additionalProperties`.
 ///
 /// Such a part sees the whole object, but serde hands the flattened field only the keys no
-/// field and no earlier flattened struct took, so the part accepts those keys wherever it
-/// rejects keys it does not name (see [`allow_parent_keys`]).
+/// field and no earlier flattened struct took, so the part judges the object as if those keys
+/// were not there (see [`allow_parent_keys`]); the required ones are always there.
 pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
@@ -311,7 +312,15 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         let inner: JsonSchema = (flatten.schema)(generator);
         let mut inner: JsonSchema = flattened_view(generator, inner);
         if !is_plain_object(&inner) {
-            allow_parent_keys(generator, &mut inner, &taken);
+            let hidden: HiddenKeys = HiddenKeys {
+                present: required
+                    .iter()
+                    .filter(|key: &&String| taken.contains(*key))
+                    .cloned()
+                    .collect(),
+                keys: taken.clone(),
+            };
+            allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(Schema::from(if flatten.optional {
                 JsonSchema {
                     any_of: Some(vec![Schema::from(inner), Schema::Bool(true)]),
@@ -602,22 +611,22 @@ fn readable_reference(generator: &SchemaGenerator, reference: &str) -> String {
         })
         .unwrap_or_else(|| reference.to_string())
 }
-/// Makes `schema`, at a flattened position, accept the keys in `hidden` (the parent's own
-/// fields' and those of the flattened structs before it, or an internal tag), which serde never
-/// hands the flattened field but the schema sees beside its own: wherever it rejects keys it
-/// does not name, at any depth through the keywords that apply to the same object, it names
-/// these too. Nothing changes when `hidden` is empty: the schema then rejects what serde does.
+/// Makes `schema`, at a flattened position, judge an object as it would judge the object
+/// without the keys in `hidden` (the parent's own fields' and aliases', those of the flattened
+/// structs before it, or an internal tag), which serde never hands the flattened field but the
+/// schema sees beside its own. Each schema that applies to the object itself, at any depth
+/// through the keywords that apply to the same object, is rewritten keyword by keyword (see
+/// [`hide_keys_in_object`]); nothing changes when `hidden` is empty. The rewrite is exact for
+/// every object the enclosing schema accepts (the only ones whose verdict it decides), where
+/// the keys of `hidden.present` are always there.
 ///
-/// - `additionalProperties` and `unevaluatedProperties` (other than `true` or `{}`) keep their
-///   closure, and `properties` gains `key: true` for each hidden key it lacks;
-/// - `propertyNames` `X` becomes `{"anyOf": [{"enum": [hidden...]}, X]}`;
-/// - a `$ref` to a schema of a definition (see [`SchemaGenerator::ref_target`]) that rejects keys
-///   this way (see [`rejects_keys`]) points at that schema's twin
-///   ([`SchemaGenerator::flattened_twin`]) instead: a copy that accepts the hidden keys the same
-///   way, made once per schema and key set, so the definition stays as it is where it is used as
-///   a value. A twin copies its schema like [`flattened_view`] does, through [`refer_to_body`]
-///   when it declares an identifier;
-/// - a `$dynamicRef` or `$recursiveRef` whose target may reject keys this way is a
+/// - a `$ref` to a schema of a definition (see [`SchemaGenerator::ref_target`]) that any of
+///   this touches (see [`sees_keys`]) points at that schema's twin
+///   ([`SchemaGenerator::flattened_twin`]) instead: a copy rewritten the same way, made once per
+///   schema and key set, so the definition stays as it is where it is used as a value. A twin
+///   copies its schema like [`flattened_view`] does, through [`refer_to_body`] when it declares
+///   an identifier;
+/// - a `$dynamicRef` or `$recursiveRef` whose target may be touched is a
 ///   [`ReverseCodeGenError::UnflattenableReference`]: the schema it resolves to depends on where
 ///   evaluation starts, so no copy can stand in for it.
 ///
@@ -626,9 +635,9 @@ fn readable_reference(generator: &SchemaGenerator, reference: &str) -> String {
 fn allow_parent_keys(
     generator: &mut SchemaGenerator,
     schema: &mut JsonSchema,
-    hidden: &BTreeSet<String>,
+    hidden: &HiddenKeys,
 ) {
-    if hidden.is_empty() {
+    if hidden.keys.is_empty() {
         return;
     }
     let target: Option<SpecVersion> = generator.settings.target().spec_version();
@@ -664,7 +673,7 @@ fn allow_parent_keys(
 }
 
 /// The keywords whose subschemas apply to the same object as the schema holding them, by
-/// position, for [`allow_keys_in_place`] and [`rejects_keys`].
+/// position, for [`allow_keys_in_place`] and [`sees_keys`].
 const SAME_OBJECT_ARRAYS: [&str; 3] = ["allOf", "anyOf", "oneOf"];
 const SAME_OBJECT_SINGLES: [&str; 4] = ["not", "if", "then", "else"];
 const SAME_OBJECT_MAPS: [&str; 2] = ["dependentSchemas", "dependencies"];
@@ -681,39 +690,349 @@ fn accepts_all(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether `object` rejects keys by name itself: an `additionalProperties`,
-/// `unevaluatedProperties` or `propertyNames` other than `true` or `{}`.
-fn rejects_keys_itself(object: &serde_json::Map<String, serde_json::Value>) -> bool {
-    [
-        "additionalProperties",
-        "unevaluatedProperties",
-        "propertyNames",
-    ]
-    .iter()
-    .any(|keyword: &&str| {
-        object
-            .get(*keyword)
-            .is_some_and(|value| !accepts_all(value))
+/// `{"not": {}}`, which rejects everything, in every draft (draft 4 has no `false` schema).
+fn rejects_all() -> serde_json::Value {
+    serde_json::json!({"not": {}})
+}
+
+/// Whether `object` closes itself to keys it does not name: an `additionalProperties` or
+/// `unevaluatedProperties` other than `true` or `{}`.
+fn closes(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["additionalProperties", "unevaluatedProperties"]
+        .iter()
+        .any(|keyword: &&str| {
+            object
+                .get(*keyword)
+                .is_some_and(|value| !accepts_all(value))
+        })
+}
+
+/// The keys of `hidden` the `patternProperties` pattern `pattern` matches (ECMA-262 with
+/// Unicode semantics, as the validator reads it); none for a pattern that does not compile,
+/// which no validator can apply.
+fn matched_keys<'a>(pattern: &str, hidden: &'a HiddenKeys) -> Vec<&'a str> {
+    let Ok(regex) = ecma_regex::compile(pattern) else {
+        return Vec::new();
+    };
+    hidden
+        .keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key: &&str| regex.find(key).is_some())
+        .collect()
+}
+
+/// `key` as an ECMA-262 pattern matching it literally under the `u` flag: each syntax
+/// character and `/` escaped (the only escapes of punctuation the `u` grammar allows).
+fn literal_pattern(key: &str) -> String {
+    let mut pattern: String = String::with_capacity(key.len());
+    for character in key.chars() {
+        if "^$\\.*+?()[]{}|/".contains(character) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern
+}
+
+/// `pattern` made to match no key in `keys` and every other key it matches: a lookahead at the
+/// start of the key refuses each of `keys` whole, then the pattern is searched as before.
+fn pattern_without(pattern: &str, keys: &[&str]) -> String {
+    let refused: Vec<String> = keys.iter().map(|key: &&str| literal_pattern(key)).collect();
+    format!("^(?!(?:{})$)[\\s\\S]*?(?:{pattern})", refused.join("|"))
+}
+
+/// Whether the trigger list `required` (a `dependentRequired` entry, an array `dependencies`
+/// entry) names a hidden key.
+fn names_hidden(required: &serde_json::Value, hidden: &HiddenKeys) -> bool {
+    required.as_array().is_some_and(|keys| {
+        keys.iter()
+            .any(|key| key.as_str().is_some_and(|key| hidden.keys.contains(key)))
     })
 }
 
-/// The subschemas of `object` that apply to the same object, for [`rejects_keys`].
-fn same_object_subschemas(
+/// Whether `value` (a `const` or one `enum` value) is an object, which the keyword compares
+/// with the whole instance, hidden keys included.
+fn holds_object(keyword: &str, value: &serde_json::Value) -> bool {
+    match (keyword, value) {
+        ("const", value) => value.is_object(),
+        ("enum", serde_json::Value::Array(values)) => {
+            values.iter().any(serde_json::Value::is_object)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the verdict of `object` itself (not its subschemas) depends on the keys of `hidden`,
+/// so that [`hide_keys_in_object`] changes it.
+fn sees_keys_itself(
     object: &serde_json::Map<String, serde_json::Value>,
-) -> impl Iterator<Item = &serde_json::Value> {
-    object.iter().flat_map(|(keyword, value)| {
-        let children: Vec<&serde_json::Value> = match value {
-            serde_json::Value::Array(items) if SAME_OBJECT_ARRAYS.contains(&keyword.as_str()) => {
-                items.iter().collect()
+    hidden: &HiddenKeys,
+) -> bool {
+    let named = |keyword: &str| -> bool {
+        object
+            .get(keyword)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| hidden.keys.iter().any(|key| map.contains_key(key)))
+    };
+    closes(object)
+        || object
+            .get("propertyNames")
+            .is_some_and(|names| !accepts_all(names))
+        || named("properties")
+        || named("dependentRequired")
+        || named("dependentSchemas")
+        || named("dependencies")
+        || object
+            .get("required")
+            .is_some_and(|required| names_hidden(required, hidden))
+        || object
+            .get("patternProperties")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|patterns| {
+                patterns
+                    .keys()
+                    .any(|pattern| !matched_keys(pattern, hidden).is_empty())
+            })
+        || ["dependentRequired", "dependencies"]
+            .iter()
+            .any(|keyword: &&str| {
+                object
+                    .get(*keyword)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|entries| {
+                        entries.values().any(|entry| names_hidden(entry, hidden))
+                    })
+            })
+        || object.get("maxProperties").is_some()
+        || object
+            .get("minProperties")
+            .is_some_and(|minimum| minimum.as_u64() != Some(0))
+        || ["const", "enum"].iter().any(|keyword: &&str| {
+            object
+                .get(*keyword)
+                .is_some_and(|value| holds_object(keyword, value))
+        })
+}
+
+/// Records `error` once.
+fn report_once(generator: &mut SchemaGenerator, error: ReverseCodeGenError) {
+    if !generator.errors.contains(&error) {
+        generator.errors.push(error);
+    }
+}
+
+/// Rewrites the keywords of `object` itself (not its subschemas) so that it judges an object as
+/// it judged the object without the keys of `hidden`, for every object the enclosing schema
+/// accepts:
+///
+/// - `additionalProperties` and `unevaluatedProperties` (other than `true` or `{}`) keep their
+///   closure, and `properties` names each hidden key as `true`; a `properties` entry for a
+///   hidden key becomes `true` in any case, since the key's value is the parent's;
+/// - `propertyNames` `X` becomes `{"anyOf": [{"enum": [hidden...]}, X]}`;
+/// - a `patternProperties` pattern matching hidden keys refuses them (see [`pattern_without`]);
+/// - a `required` naming a hidden key can never hold, so `{"not": {}}` joins `allOf`;
+/// - a `dependentRequired` or `dependencies` entry triggered by a hidden key never applies and
+///   goes, as does a `dependentSchemas` or schema `dependencies` one; an entry requiring a
+///   hidden key can only hold without its trigger, and becomes `{"not": {}}` in
+///   `dependentSchemas` (or `dependencies`, for an array entry);
+/// - `minProperties` and `maxProperties` count the hidden keys when all of them are always
+///   present; otherwise their count is unknown, a [`ReverseCodeGenError::UnflattenableKeyword`],
+///   as is a `const` or `enum` with an object value.
+fn hide_keys_in_object(
+    generator: &mut SchemaGenerator,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+) {
+    let never: bool = object
+        .get("required")
+        .is_some_and(|required| names_hidden(required, hidden));
+    hide_keys_in_properties(object, hidden);
+    hide_keys_in_patterns(object, hidden);
+    hide_keys_in_dependencies(object, hidden);
+    hide_keys_in_counts(generator, object, hidden);
+    if never {
+        let all_of: &mut serde_json::Value = object
+            .entry("allOf")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let serde_json::Value::Array(parts) = all_of {
+            parts.push(rejects_all());
+        }
+    }
+}
+
+/// Lets the hidden keys through `properties` (when the object is closed or names them) and
+/// `propertyNames`.
+fn hide_keys_in_properties(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+) {
+    let closed: bool = closes(object);
+    if closed || object.contains_key("properties") {
+        let properties: &mut serde_json::Value = object
+            .entry("properties")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(properties) = properties {
+            for key in &hidden.keys {
+                if closed || properties.contains_key(key) {
+                    properties.insert(key.clone(), serde_json::Value::Bool(true));
+                }
             }
-            serde_json::Value::Object(entries) if SAME_OBJECT_MAPS.contains(&keyword.as_str()) => {
-                entries.values().filter(|entry| !entry.is_array()).collect()
+        }
+    }
+    if let Some(names) = object.get_mut("propertyNames")
+        && !accepts_all(names)
+    {
+        let keys: Vec<serde_json::Value> = hidden
+            .keys
+            .iter()
+            .map(|key: &String| serde_json::Value::String(key.clone()))
+            .collect();
+        *names = serde_json::json!({"anyOf": [{"enum": keys}, names.take()]});
+    }
+}
+
+/// Rewrites each `patternProperties` pattern that matches a hidden key to skip it.
+fn hide_keys_in_patterns(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+) {
+    if let Some(serde_json::Value::Object(patterns)) = object.get_mut("patternProperties")
+        && patterns
+            .keys()
+            .any(|pattern| !matched_keys(pattern, hidden).is_empty())
+    {
+        let mut rewritten: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        for (pattern, schema) in std::mem::take(patterns) {
+            let matched: Vec<&str> = matched_keys(&pattern, hidden);
+            let pattern: String = if matched.is_empty() {
+                pattern
+            } else {
+                pattern_without(&pattern, &matched)
+            };
+            match rewritten.remove(&pattern) {
+                Some(previous) => {
+                    rewritten.insert(pattern, serde_json::json!({"allOf": [previous, schema]}));
+                }
+                None => {
+                    rewritten.insert(pattern, schema);
+                }
             }
-            _ if SAME_OBJECT_SINGLES.contains(&keyword.as_str()) => vec![value],
-            _ => Vec::new(),
+        }
+        *patterns = rewritten;
+    }
+}
+
+/// Drops dependency entries triggered by hidden keys, turns entries requiring one into
+/// `{"not": {}}`, and removes a dependency map the rewrite emptied.
+fn hide_keys_in_dependencies(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+) {
+    let dependency_keywords: [&str; 3] = ["dependentRequired", "dependentSchemas", "dependencies"];
+    let filled: Vec<&str> = dependency_keywords
+        .into_iter()
+        .filter(|keyword: &&str| {
+            object
+                .get(*keyword)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|entries| !entries.is_empty())
+        })
+        .collect();
+    let mut forbidden: Vec<(&str, String)> = Vec::new();
+    for keyword in ["dependentRequired", "dependencies"] {
+        let Some(serde_json::Value::Object(entries)) = object.get_mut(keyword) else {
+            continue;
         };
-        children
-    })
+        entries.retain(|trigger, _| !hidden.keys.contains(trigger));
+        for (trigger, entry) in entries.iter_mut() {
+            if names_hidden(entry, hidden) {
+                if keyword == "dependencies" {
+                    *entry = rejects_all();
+                } else {
+                    forbidden.push(("dependentSchemas", trigger.clone()));
+                }
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(entries)) = object.get_mut("dependentRequired") {
+        entries.retain(|trigger, _| {
+            !forbidden
+                .iter()
+                .any(|(_, forbidden): &(&str, String)| forbidden == trigger)
+        });
+    }
+    if let Some(serde_json::Value::Object(entries)) = object.get_mut("dependentSchemas") {
+        entries.retain(|trigger, _| !hidden.keys.contains(trigger));
+    }
+    for (keyword, trigger) in forbidden {
+        let entries: &mut serde_json::Value = object
+            .entry(keyword)
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(entries) = entries {
+            let schema: serde_json::Value = match entries.remove(&trigger) {
+                Some(previous) => serde_json::json!({"allOf": [previous, rejects_all()]}),
+                None => rejects_all(),
+            };
+            entries.insert(trigger, schema);
+        }
+    }
+    // A dependency keyword the rewrite emptied goes too.
+    for keyword in filled {
+        if object
+            .get(keyword)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            object.remove(keyword);
+        }
+    }
+}
+
+/// Adds the hidden keys to `minProperties` and `maxProperties` when all are always present,
+/// and reports a count or an object `const`/`enum` that cannot be written without them.
+fn hide_keys_in_counts(
+    generator: &mut SchemaGenerator,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+) {
+    let all_present: bool = hidden.present.len() == hidden.keys.len();
+    let absent: Vec<String> = hidden.keys.difference(&hidden.present).cloned().collect();
+    for keyword in ["minProperties", "maxProperties"] {
+        let Some(count) = object.get_mut(keyword) else {
+            continue;
+        };
+        if keyword == "minProperties" && count.as_u64() == Some(0) {
+            continue;
+        }
+        match count.as_u64() {
+            Some(limit) if all_present => {
+                let hidden_count: u64 = u64::try_from(hidden.keys.len()).unwrap_or(u64::MAX);
+                *count = serde_json::Value::from(limit.saturating_add(hidden_count));
+            }
+            _ => report_once(
+                generator,
+                ReverseCodeGenError::UnflattenableKeyword {
+                    keyword: keyword.to_string(),
+                    keys: absent.clone(),
+                },
+            ),
+        }
+    }
+    for keyword in ["const", "enum"] {
+        if object
+            .get(keyword)
+            .is_some_and(|value| holds_object(keyword, value))
+        {
+            report_once(
+                generator,
+                ReverseCodeGenError::UnflattenableKeyword {
+                    keyword: keyword.to_string(),
+                    keys: hidden.keys.iter().cloned().collect(),
+                },
+            );
+        }
+    }
 }
 
 /// Whether `object` is the root of a schema resource of its own.
@@ -729,7 +1048,7 @@ fn starts_own_resource(object: &serde_json::Map<String, serde_json::Value>) -> b
 fn allow_keys_in_place(
     generator: &mut SchemaGenerator,
     value: &mut serde_json::Value,
-    hidden: &BTreeSet<String>,
+    hidden: &HiddenKeys,
     twins: &mut Vec<(usize, TwinKey)>,
 ) {
     let mut stack: Vec<(&mut serde_json::Value, bool)> = vec![(value, false)];
@@ -738,38 +1057,11 @@ fn allow_keys_in_place(
             continue;
         };
         let in_resource: bool = in_resource || starts_own_resource(object);
-        let closes: bool = ["additionalProperties", "unevaluatedProperties"]
-            .iter()
-            .any(|keyword: &&str| {
-                object
-                    .get(*keyword)
-                    .is_some_and(|value| !accepts_all(value))
-            });
-        if closes {
-            let properties: &mut serde_json::Value = object
-                .entry("properties")
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let serde_json::Value::Object(properties) = properties {
-                for key in hidden {
-                    properties
-                        .entry(key.clone())
-                        .or_insert(serde_json::Value::Bool(true));
-                }
-            }
-        }
-        if let Some(names) = object.get_mut("propertyNames")
-            && !accepts_all(names)
-        {
-            let keys: Vec<serde_json::Value> = hidden
-                .iter()
-                .map(|key: &String| serde_json::Value::String(key.clone()))
-                .collect();
-            *names = serde_json::json!({"anyOf": [{"enum": keys}, names.take()]});
-        }
+        hide_keys_in_object(generator, object, hidden);
         if !in_resource {
             if let Some(serde_json::Value::String(reference)) = object.get_mut("$ref")
                 && let Some((index, pointer)) = flattened_ref_target(generator, reference)
-                && rejects_keys(generator, index, &pointer)
+                && sees_keys(generator, index, &pointer, hidden)
             {
                 let (twin, new): (usize, Option<TwinKey>) =
                     generator.flattened_twin((index, pointer, hidden.clone()));
@@ -785,13 +1077,13 @@ fn allow_keys_in_place(
                 };
                 let safe: bool = generator
                     .ref_target(reference, true)
-                    .is_some_and(|(index, pointer)| !rejects_keys(generator, index, &pointer));
-                let error: ReverseCodeGenError = ReverseCodeGenError::UnflattenableReference {
-                    keyword: keyword.to_string(),
-                    reference: readable_reference(generator, reference),
-                };
-                if !safe && !generator.errors.contains(&error) {
-                    generator.errors.push(error);
+                    .is_some_and(|(index, pointer)| !sees_keys(generator, index, &pointer, hidden));
+                if !safe {
+                    let error: ReverseCodeGenError = ReverseCodeGenError::UnflattenableReference {
+                        keyword: keyword.to_string(),
+                        reference: readable_reference(generator, reference),
+                    };
+                    report_once(generator, error);
                 }
             }
         }
@@ -817,10 +1109,29 @@ fn allow_keys_in_place(
     }
 }
 
+/// The subschemas of `object` that apply to the same object, for [`sees_keys`].
+fn same_object_subschemas(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    object.iter().flat_map(|(keyword, value)| {
+        let children: Vec<&serde_json::Value> = match value {
+            serde_json::Value::Array(items) if SAME_OBJECT_ARRAYS.contains(&keyword.as_str()) => {
+                items.iter().collect()
+            }
+            serde_json::Value::Object(entries) if SAME_OBJECT_MAPS.contains(&keyword.as_str()) => {
+                entries.values().filter(|entry| !entry.is_array()).collect()
+            }
+            _ if SAME_OBJECT_SINGLES.contains(&keyword.as_str()) => vec![value],
+            _ => Vec::new(),
+        };
+        children
+    })
+}
+
 /// The schema the `$ref` `reference` at a flattened position names, for [`allow_keys_in_place`]:
 /// a schema of a definition ([`SchemaGenerator::ref_target`]), or the body of a copy of the
 /// schema resource it names ([`SchemaGenerator::resource_view`]). A resource that cannot be
-/// copied is a [`ReverseCodeGenError::UnflattenableReference`], since its body may reject keys.
+/// copied is a [`ReverseCodeGenError::UnflattenableReference`], since its body may see the keys.
 fn flattened_ref_target(
     generator: &mut SchemaGenerator,
     reference: &str,
@@ -828,20 +1139,23 @@ fn flattened_ref_target(
     match generator.resource_view(reference) {
         Some(Ok(copy)) => Some((copy, String::new())),
         Some(Err(error)) => {
-            if !generator.errors.contains(&error) {
-                generator.errors.push(error);
-            }
+            report_once(generator, error);
             None
         }
         None => generator.ref_target(reference, false),
     }
 }
 
-/// Whether the schema at `pointer` in the definition at `index` rejects keys it does not name
-/// (see [`rejects_keys_itself`]), on it or on a schema that applies to the same object, at any
-/// depth, through refs (each schema read once). A dynamic reference whose target cannot be
-/// read counts as rejecting, since it may resolve to one that does.
-fn rejects_keys(generator: &mut SchemaGenerator, index: usize, pointer: &str) -> bool {
+/// Whether the verdict of the schema at `pointer` in the definition at `index` depends on the
+/// keys of `hidden` (see [`sees_keys_itself`]), on it or on a schema that applies to the same
+/// object, at any depth, through refs (each schema read once). A reference whose target cannot
+/// be read counts as depending on them, since it may resolve to one that does.
+fn sees_keys(
+    generator: &mut SchemaGenerator,
+    index: usize,
+    pointer: &str,
+    hidden: &HiddenKeys,
+) -> bool {
     let Some(start) = generator.definition_subschema(index, pointer) else {
         return false;
     };
@@ -851,7 +1165,7 @@ fn rejects_keys(generator: &mut SchemaGenerator, index: usize, pointer: &str) ->
         let serde_json::Value::Object(object) = &node else {
             continue;
         };
-        if rejects_keys_itself(object) {
+        if sees_keys_itself(object, hidden) {
             return true;
         }
         let in_resource: bool = in_resource || starts_own_resource(object);
@@ -1205,7 +1519,7 @@ fn internal_branch(
                 },
             );
             // serde takes the tag out before it reads the fields, flattened ones included.
-            allow_parent_keys(generator, &mut object, &BTreeSet::from([tag.to_string()]));
+            allow_parent_keys(generator, &mut object, &HiddenKeys::tag(tag));
             object
         }
         VariantShape::Newtype { flattened, .. } => {
@@ -1223,7 +1537,7 @@ fn internal_branch(
                 }
             } else {
                 let mut payload: JsonSchema = payload;
-                allow_parent_keys(generator, &mut payload, &BTreeSet::from([tag.to_string()]));
+                allow_parent_keys(generator, &mut payload, &HiddenKeys::tag(tag));
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
                     all_of: Some(vec![Schema::from(payload)]),

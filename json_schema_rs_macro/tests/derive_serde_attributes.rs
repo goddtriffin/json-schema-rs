@@ -485,6 +485,33 @@ fn flattened_enum_schema_agrees_with_serde() {
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum NamedPart {
+    Named { name: Option<u8> },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattenNamedPart {
+    name: String,
+    #[serde(flatten)]
+    part: NamedPart,
+}
+
+#[test]
+fn flattened_enum_typing_a_parent_key_agrees_with_serde() {
+    let instances: Vec<serde_json::Value> = vec![
+        serde_json::json!({"name": "n"}),
+        serde_json::json!({"name": 5}),
+        serde_json::json!({}),
+    ];
+    let expected: Vec<bool> = serde_accepts::<FlattenNamedPart>(&instances);
+    let actual: Vec<bool> = schema_accepts::<FlattenNamedPart>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
 struct FlattenOptionalEnum {
     id: u8,

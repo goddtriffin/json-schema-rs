@@ -186,8 +186,36 @@ struct Scope {
 
 /// What a twin ([`SchemaGenerator::flattened_twin`]) copies: the index of a definition, the
 /// JSON Pointer of the copied schema in its body (`""` for the whole body), and the keys the
-/// copy accepts beside its own.
-pub(super) type TwinKey = (usize, String, BTreeSet<String>);
+/// copy sees beside the ones serde hands it.
+pub(super) type TwinKey = (usize, String, HiddenKeys);
+
+/// The keys a schema at a flattened position sees beside the ones serde hands the flattened
+/// field (the parent's own fields' and aliases', those of the flattened structs before it, an
+/// internal tag), and which of them every object the enclosing schema accepts holds (a required
+/// field without an alias, a tag), so that a count of keys can leave them out exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct HiddenKeys {
+    /// Every hidden key.
+    pub(super) keys: BTreeSet<String>,
+    /// The hidden keys always present, a subset of `keys`.
+    pub(super) present: BTreeSet<String>,
+}
+
+impl HiddenKeys {
+    /// An internal tag, which every object of the enum holds.
+    pub(super) fn tag(tag: &str) -> HiddenKeys {
+        HiddenKeys {
+            keys: BTreeSet::from([tag.to_string()]),
+            present: BTreeSet::from([tag.to_string()]),
+        }
+    }
+
+    /// Adds the keys of `other`, which are hidden too (an enclosing flatten's).
+    fn extend(&mut self, other: &HiddenKeys) {
+        self.keys.extend(other.keys.iter().cloned());
+        self.present.extend(other.present.iter().cloned());
+    }
+}
 
 /// What a copy [`SchemaGenerator::resource_view`] makes in the current resource copies: the
 /// body of a built resource, or a definition of its scope (by index).
@@ -1082,11 +1110,11 @@ impl SchemaGenerator {
     }
 
     /// The index of the twin of what `key` names in the current resource: the definition a
-    /// `#[serde(flatten)]` position refers to instead, since the schema there rejects keys the
-    /// flattened field never sees (the parent's own). Its preferred key is the definition's with
+    /// `#[serde(flatten)]` position refers to instead, since the schema there sees keys the
+    /// flattened field never does (the parent's own). Its preferred key is the definition's with
     /// `Flattened` appended. One twin is made per definition, pointer and key set, so equal
     /// positions share it and a cycle of refs terminates. A `key` that names a twin names that
-    /// twin's origin instead, accepting the keys of both. A new twin has no body yet, and is
+    /// twin's origin instead, leaving out the keys of both. A new twin has no body yet, and is
     /// returned with what it copies; the caller sets it with
     /// [`SchemaGenerator::set_definition_body`].
     pub(super) fn flattened_twin(&mut self, key: TwinKey) -> (usize, Option<TwinKey>) {
@@ -1094,7 +1122,7 @@ impl SchemaGenerator {
         let (index, pointer, mut keys): TwinKey = key;
         let key: TwinKey = match scope.twin_origins.get(&index) {
             Some((origin, origin_pointer, origin_keys)) => {
-                keys.extend(origin_keys.iter().cloned());
+                keys.extend(origin_keys);
                 (*origin, format!("{origin_pointer}{pointer}"), keys)
             }
             None => (index, pointer, keys),
@@ -13602,7 +13630,7 @@ mod tests {
             generator,
             serde_json::json!({
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
                 "additionalProperties": false
             }),
@@ -13615,7 +13643,7 @@ mod tests {
             generator,
             serde_json::json!({
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {
                     "a": {"$anchor": "A", "type": "string"},
                     "b": {"$ref": "#/properties/a"}
@@ -13694,7 +13722,7 @@ mod tests {
             serde_json::json!({"a": "s", "b": 5}),
             serde_json::json!({}),
         ];
-        let verdicts: Vec<bool> = vec![true, false, false];
+        let verdicts: Vec<bool> = vec![true, false, true];
         let expected: Vec<Vec<Vec<bool>>> =
             vec![vec![verdicts.clone(), verdicts]; JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()];
         let actual: Vec<Vec<Vec<bool>>> = JSON_SCHEMA_TARGETS
@@ -13728,7 +13756,7 @@ mod tests {
             "properties": {"x": {"type": "integer"}},
             "allOf": [{
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {
                     "a": {"$ref": "#/$defs/Inlined/properties/a"},
                     "b": {"$ref": "#/$defs/Inlined/properties/b"},
@@ -13738,7 +13766,7 @@ mod tests {
             }],
             "$defs": {"Inlined": {
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {
                     "a": {"$anchor": "A", "type": "string"},
                     "b": {"$ref": "#/$defs/Inlined/properties/a"}
@@ -13831,14 +13859,14 @@ mod tests {
         )
     }
 
-    /// A `$ref` to the closed entry `Closed` beside `minProperties`.
+    /// A `$ref` to the closed entry `Closed` beside `required`.
     fn inlined_ref_with_a_sibling_to_a_closed_entry(generator: &mut SchemaGenerator) -> JsonSchema {
         inline_json(
             generator,
             serde_json::json!({
                 "$defs": {"Closed": closed_body_definition("#/$defs/Closed")},
                 "$ref": "#/$defs/Closed",
-                "minProperties": 1
+                "required": ["a"]
             }),
         )
     }
@@ -14390,7 +14418,7 @@ mod tests {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {"name": {"type": "string"}},
-            "allOf": [{"$ref": "#/$defs/ClosedFlattened", "minProperties": 1}],
+            "allOf": [{"$ref": "#/$defs/ClosedFlattened", "required": ["a"]}],
             "unevaluatedProperties": false,
             "$defs": {
                 "Closed": closed_body_definition("#/$defs/Closed"),
@@ -14453,7 +14481,7 @@ mod tests {
             closed_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry,
         ];
         let expected: Vec<Vec<PlacedVerdicts>> = vec![
-            // `minProperties: 1` rejects `{}`.
+            // `required: ["a"]` rejects an object without `a`.
             expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false]),
             expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false]),
         ];
@@ -14828,13 +14856,13 @@ mod tests {
         )
     }
 
-    /// A map of integers: `additionalProperties` a schema, beside `maxProperties`.
+    /// A map of integers: `additionalProperties` a schema, beside `minProperties`.
     fn inlined_map_of_integers(generator: &mut SchemaGenerator) -> JsonSchema {
         inline_json(
             generator,
             serde_json::json!({
                 "type": "object",
-                "maxProperties": 3,
+                "minProperties": 0,
                 "additionalProperties": {"type": "integer"}
             }),
         )
@@ -14884,7 +14912,7 @@ mod tests {
             serde_json::json!({
                 "$recursiveAnchor": true,
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "additionalProperties": false,
                 "anyOf": [{"required": ["a"]}, {"not": {"$recursiveRef": "#"}}]
             }),
@@ -17049,7 +17077,7 @@ mod tests {
             generator,
             serde_json::json!({
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"$anchor": "A", "type": "string"}},
                 "additionalProperties": false
             }),
@@ -17063,7 +17091,7 @@ mod tests {
             generator,
             serde_json::json!({
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"$id": "#A", "type": "string"}},
                 "additionalProperties": false
             }),
@@ -17076,7 +17104,7 @@ mod tests {
             generator,
             serde_json::json!({
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"$id": "#A", "type": "string"}, "b": {"$ref": "#A"}},
                 "additionalProperties": false
             }),
@@ -17246,13 +17274,13 @@ mod tests {
             "properties": {"x": {"type": "integer"}},
             "allOf": [{
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"$ref": "#/$defs/Inlined/properties/a"}, "x": true},
                 "additionalProperties": false
             }],
             "$defs": {"Inlined": {
                 "type": "object",
-                "minProperties": 1,
+                "minProperties": 0,
                 "properties": {"a": {"$anchor": "A", "type": "string"}},
                 "additionalProperties": false
             }}
@@ -17274,7 +17302,7 @@ mod tests {
             serde_json::json!({"a": 5}),
             serde_json::json!({}),
         ];
-        let verdicts: Vec<bool> = vec![true, false, false];
+        let verdicts: Vec<bool> = vec![true, false, true];
         let expected: Vec<Vec<Vec<bool>>> =
             vec![vec![verdicts.clone(), verdicts]; PLACEMENTS.len()];
         let actual: Vec<Vec<Vec<bool>>> = PLACEMENTS
@@ -17300,7 +17328,7 @@ mod tests {
 
     #[test]
     fn a_flattened_fragment_id_body_accepts_the_parent_keys_on_every_target_and_placement() {
-        let verdicts: Vec<bool> = vec![true, false, false];
+        let verdicts: Vec<bool> = vec![true, false, true];
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> =
             vec![
                 Ok(vec![verdicts.clone(), verdicts]);
@@ -19764,6 +19792,814 @@ mod tests {
                 )
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    // --- What a flattened part sees of the parent's keys: counts, `required`, patterns,
+    // dependencies ---
+
+    /// The parent's own field: a required string `name`.
+    const REQUIRED_NAME_FIELD: &[derive_support::FieldSpec] = &[derive_support::FieldSpec {
+        required: true,
+        ..optional_string_field("name")
+    }];
+
+    /// The parent's own field: an optional string `a.b`, whose key holds a regex metacharacter.
+    const DOTTED_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("a.b")];
+
+    /// The inner parent's own field in [`required_name_parent_flattening_a_parent_of_one_property`]:
+    /// a required string `b`.
+    const REQUIRED_B_FIELD: &[derive_support::FieldSpec] = &[derive_support::FieldSpec {
+        required: true,
+        ..optional_string_field("b")
+    }];
+
+    /// The draft 4-7 targets, where `dependencies` is a keyword.
+    const DEPENDENCIES_TARGETS: [TargetDialect; 3] = [
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+    ];
+
+    /// An open parent of `$fields` flattening `$schema` once, as a field that is not an `Option`.
+    macro_rules! parent_of_fields_flattening {
+        ($name:ident, $fields:expr, $schema:path) => {
+            fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
+                const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
+                    schema: $schema,
+                    optional: false,
+                }];
+                derive_support::object_schema(
+                    generator,
+                    &derive_support::ObjectSpec {
+                        fields: $fields,
+                        flattens: FLATTENS,
+                        closed: false,
+                    },
+                )
+            }
+        };
+    }
+
+    /// An object of at most one property.
+    fn inlined_object_of_at_most_one_property(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"type": "object", "maxProperties": 1}),
+        )
+    }
+
+    /// An object of at most one property, which may be `a` (the issue's schema).
+    fn inlined_at_most_one_property_beside_a(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"maxProperties": 1, "properties": {"a": {}}}),
+        )
+    }
+
+    /// An object of at least one property.
+    fn inlined_object_of_at_least_one_property(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"type": "object", "minProperties": 1}),
+        )
+    }
+
+    /// An object whose `name` is an integer.
+    fn inlined_integer_name(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"properties": {"name": {"type": "integer"}}}),
+        )
+    }
+
+    /// An `allOf` of an object whose `name` and `a` are integers.
+    fn inlined_all_of_integer_name_and_a(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"allOf": [{"properties": {
+                "name": {"type": "integer"},
+                "a": {"type": "integer"}
+            }}]}),
+        )
+    }
+
+    /// An optional integer field `name`.
+    const OPTIONAL_INTEGER_NAME: &[derive_support::FieldSpec] =
+        &[optional_field("name", integer_field_schema)];
+
+    /// An untagged enum whose one variant is a closed struct of an optional integer `name`.
+    fn untagged_enum_of_a_closed_integer_name(generator: &mut SchemaGenerator) -> JsonSchema {
+        const VARIANTS: &[derive_support::VariantSpec] = &[derive_support::VariantSpec {
+            name: "V",
+            aliases: &[],
+            doc: &[],
+            shape: derive_support::VariantShape::Struct(derive_support::ObjectSpec {
+                fields: OPTIONAL_INTEGER_NAME,
+                flattens: &[],
+                closed: true,
+            }),
+            untagged: false,
+            other: false,
+        }];
+        derive_support::enum_schema(
+            generator,
+            &derive_support::EnumSpec {
+                tagging: derive_support::Tagging::Untagged {
+                    one_of: false,
+                    flatten_single_entry: false,
+                },
+                variants: VARIANTS,
+                closed: true,
+                flattened: true,
+            },
+        )
+    }
+
+    /// An `allOf` of an object requiring `name`.
+    fn inlined_all_of_required_name(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"allOf": [{"required": ["name"]}]}),
+        )
+    }
+
+    /// An object whose keys starting with `n` are integers.
+    fn inlined_integer_n_keys(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "type": "object",
+                "patternProperties": {"^n": {"type": "integer"}}
+            }),
+        )
+    }
+
+    /// A closed object whose keys starting with `n` are integers.
+    fn inlined_closed_integer_n_keys(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "type": "object",
+                "patternProperties": {"^n": {"type": "integer"}},
+                "additionalProperties": false
+            }),
+        )
+    }
+
+    /// An object whose keys starting with `a` are integers.
+    fn inlined_integer_a_keys(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "type": "object",
+                "patternProperties": {"^a": {"type": "integer"}}
+            }),
+        )
+    }
+
+    /// `dependencies` triggered by `name` (a list and a schema) and requiring `name`.
+    fn inlined_dependencies_on_name(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "type": "object",
+                "dependencies": {
+                    "name": ["z"],
+                    "a": ["name"],
+                    "b": {"required": ["c"]}
+                },
+                "allOf": [{"dependencies": {"name": {"required": ["z"]}}}]
+            }),
+        )
+    }
+
+    /// `dependentRequired` triggered by `name` and requiring `name` beside a `dependentSchemas`
+    /// of its own for the same trigger, and `dependentSchemas` triggered by `name`.
+    fn inlined_dependent_keywords_on_name(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "type": "object",
+                "dependentRequired": {"name": ["z"], "a": ["name"]},
+                "dependentSchemas": {"name": {"required": ["z"]}, "a": {"required": ["c"]}}
+            }),
+        )
+    }
+
+    /// A `$ref` beside `allOf` to the entry `M` (in `$defs` or `definitions`), an object of at most
+    /// one property.
+    fn inlined_ref_to_an_entry_of_at_most_one_property_in_defs(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "$defs": {"M": {"type": "object", "maxProperties": 1}},
+                "allOf": [{"$ref": "#/$defs/M"}]
+            }),
+        )
+    }
+
+    /// [`inlined_ref_to_an_entry_of_at_most_one_property_in_defs`] in `definitions`.
+    fn inlined_ref_to_an_entry_of_at_most_one_property_in_definitions(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "definitions": {"M": {"type": "object", "maxProperties": 1}},
+                "allOf": [{"$ref": "#/definitions/M"}]
+            }),
+        )
+    }
+
+    /// An `anyOf` of an object `const`.
+    fn inlined_any_of_an_object_const(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({"anyOf": [{"const": {"a": 1}}]}),
+        )
+    }
+
+    /// An `enum` of an object.
+    fn inlined_object_enum(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(generator, serde_json::json!({"enum": [{"a": 1}]}))
+    }
+
+    /// An internally tagged (`t`) enum whose one variant `V` is a newtype of an object of at
+    /// most one property.
+    fn internally_tagged_newtype_of_at_most_one_property(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        const VARIANTS: &[derive_support::VariantSpec] = &[derive_support::VariantSpec {
+            name: "V",
+            aliases: &[],
+            doc: &[],
+            shape: derive_support::VariantShape::Newtype {
+                schema: inlined_object_of_at_most_one_property,
+                flattened: inlined_object_of_at_most_one_property,
+            },
+            untagged: false,
+            other: false,
+        }];
+        derive_support::enum_schema(
+            generator,
+            &derive_support::EnumSpec {
+                tagging: derive_support::Tagging::Internal { tag: "t" },
+                variants: VARIANTS,
+                closed: false,
+                flattened: false,
+            },
+        )
+    }
+
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_at_most_one_property,
+        REQUIRED_NAME_FIELD,
+        inlined_object_of_at_most_one_property
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_at_most_one_property_beside_a,
+        REQUIRED_NAME_FIELD,
+        inlined_at_most_one_property_beside_a
+    );
+    parent_of_fields_flattening!(
+        optional_name_parent_flattening_at_most_one_property_beside_a,
+        NAME_FIELD,
+        inlined_at_most_one_property_beside_a
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_at_least_one_property,
+        REQUIRED_NAME_FIELD,
+        inlined_object_of_at_least_one_property
+    );
+    parent_of_fields_flattening!(
+        optional_name_parent_flattening_at_least_one_property,
+        NAME_FIELD,
+        inlined_object_of_at_least_one_property
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_integer_name,
+        NAME_FIELD,
+        inlined_integer_name
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_all_of_integer_name_and_a,
+        NAME_FIELD,
+        inlined_all_of_integer_name_and_a
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_untagged_enum_of_a_closed_integer_name,
+        NAME_FIELD,
+        untagged_enum_of_a_closed_integer_name
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_all_of_required_name,
+        NAME_FIELD,
+        inlined_all_of_required_name
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_integer_n_keys,
+        NAME_FIELD,
+        inlined_integer_n_keys
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_closed_integer_n_keys,
+        NAME_FIELD,
+        inlined_closed_integer_n_keys
+    );
+    parent_of_fields_flattening!(
+        dotted_parent_flattening_integer_a_keys,
+        DOTTED_FIELD,
+        inlined_integer_a_keys
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_dependencies_on_name,
+        NAME_FIELD,
+        inlined_dependencies_on_name
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_dependent_keywords_on_name,
+        NAME_FIELD,
+        inlined_dependent_keywords_on_name
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_an_entry_of_at_most_one_property_in_defs
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_at_most_one_property_in_definitions,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_an_entry_of_at_most_one_property_in_definitions
+    );
+    parent_of_fields_flattening!(
+        optional_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+        NAME_FIELD,
+        inlined_ref_to_an_entry_of_at_most_one_property_in_defs
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_any_of_an_object_const,
+        NAME_FIELD,
+        inlined_any_of_an_object_const
+    );
+    parent_of_fields_flattening!(
+        name_parent_flattening_an_object_enum,
+        NAME_FIELD,
+        inlined_object_enum
+    );
+    parent_of_fields_flattening!(
+        required_b_parent_flattening_at_most_one_property,
+        REQUIRED_B_FIELD,
+        inlined_object_of_at_most_one_property
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_parent_of_one_property,
+        REQUIRED_NAME_FIELD,
+        required_b_parent_flattening_at_most_one_property
+    );
+
+    /// The error of a count beside the optional hidden key `name`, for every target and
+    /// placement in `targets`.
+    fn expected_count_errors(targets: &[TargetDialect], keyword: &str) -> Vec<PlacedVerdicts> {
+        vec![
+            Err(vec![ReverseCodeGenError::UnflattenableKeyword {
+                keyword: keyword.to_string(),
+                keys: vec!["name".to_string()],
+            }]);
+            targets.len() * PLACEMENTS.len()
+        ]
+    }
+
+    #[test]
+    fn a_flattened_max_properties_leaves_out_an_always_present_parent_key() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": 1, "b": 2}),
+            serde_json::json!({"name": "n"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_at_most_one_property,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_max_properties_beside_properties_accepts_the_parent_key_and_one_more() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": 1, "b": 2}),
+            serde_json::json!({"name": "n", "b": 2}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_at_most_one_property_beside_a,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_max_properties_beside_an_optional_parent_key_is_an_unflattenable_keyword() {
+        let expected: Vec<PlacedVerdicts> =
+            expected_count_errors(&JSON_SCHEMA_TARGETS, "maxProperties");
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            optional_name_parent_flattening_at_most_one_property_beside_a,
+            &[serde_json::json!({"name": "n", "a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_min_properties_leaves_out_an_always_present_parent_key() {
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_at_least_one_property,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_min_properties_beside_an_optional_parent_key_is_an_unflattenable_keyword() {
+        let expected: Vec<PlacedVerdicts> =
+            expected_count_errors(&JSON_SCHEMA_TARGETS, "minProperties");
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            optional_name_parent_flattening_at_least_one_property,
+            &[serde_json::json!({"name": "n", "a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_max_properties_entry_in_defs_leaves_out_the_parent_key() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": 1, "b": 2}),
+            serde_json::json!({"name": "n"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_max_properties_entry_in_definitions_leaves_out_the_parent_key() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": 1, "b": 2}),
+            serde_json::json!({"name": "n"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_a_ref_to_at_most_one_property_in_definitions,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_max_properties_entry_leaves_no_bad_ref_on_every_target_and_placement() {
+        let expected: Vec<PlacedBadRefs> =
+            vec![Ok([Vec::new(), Vec::new()]); JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()];
+        let actual: Vec<PlacedBadRefs> = placed_bad_refs(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_max_properties_entry_twins_it_and_keeps_the_entry() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "allOf": [{"allOf": [{"$ref": "#/$defs/MFlattened"}]}],
+            "$defs": {
+                "M": {"type": "object", "maxProperties": 1},
+                "MFlattened": {"type": "object", "maxProperties": 2}
+            }
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            required_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_max_properties_entry_beside_an_optional_parent_key_is_an_unflattenable_keyword()
+     {
+        let expected: Vec<PlacedVerdicts> =
+            expected_count_errors(&JSON_SCHEMA_TARGETS, "maxProperties");
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            optional_name_parent_flattening_a_ref_to_at_most_one_property_in_defs,
+            &[serde_json::json!({"name": "n", "a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_max_properties_under_an_internal_tag_leaves_out_the_tag() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"t": "V", "a": 1}),
+            serde_json::json!({"t": "V", "a": 1, "b": 2}),
+            serde_json::json!({"t": "V"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            internally_tagged_newtype_of_at_most_one_property,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_max_properties_flattened_twice_leaves_out_the_keys_of_both_parents() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "b": "s", "a": 1}),
+            serde_json::json!({"name": "n", "b": "s", "a": 1, "c": 2}),
+            serde_json::json!({"name": "n", "b": "s"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            required_name_parent_flattening_a_parent_of_one_property,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_property_schema_for_a_parent_key_leaves_its_value_to_the_parent() {
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!({"name": "n"}), serde_json::json!({})];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_an_integer_name,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_all_of_property_schema_for_a_parent_key_types_only_its_own_keys() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": "s"}),
+            serde_json::json!({"name": "n"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_an_all_of_integer_name_and_a,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_closed_variant_typing_a_parent_key_accepts_the_parent_value() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({}),
+            serde_json::json!({"name": "n", "y": 1}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, true, false]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &UNEVALUATED_TARGETS,
+            name_parent_flattening_an_untagged_enum_of_a_closed_integer_name,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_required_parent_key_rejects_every_object() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[false, false, false]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_an_all_of_required_name,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_pattern_matching_a_parent_key_applies_only_to_the_other_keys() {
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "nx": 1}),
+            serde_json::json!({"name": "n", "nx": "s"}),
+            serde_json::json!({"nx": 1}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_integer_n_keys,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_pattern_matching_a_parent_key_refuses_it_by_lookahead() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "allOf": [{
+                "type": "object",
+                "patternProperties": {
+                    "^(?!(?:name)$)[\\s\\S]*?(?:^n)": {"type": "integer"}
+                }
+            }]
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            name_parent_flattening_integer_n_keys,
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_closed_pattern_matching_a_parent_key_accepts_it_and_closes_the_rest() {
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "nx": 1}),
+            serde_json::json!({"name": "n", "nx": "s"}),
+            serde_json::json!({"name": "n", "a": 1}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false, false]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_closed_integer_n_keys,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_pattern_refuses_a_parent_key_with_a_metacharacter_literally() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"a.b": "s"}),
+            serde_json::json!({"a.b": "s", "aXb": 1}),
+            serde_json::json!({"a.b": "s", "aXb": "s"}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            dotted_parent_flattening_integer_a_keys,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn flattened_dependencies_on_a_parent_key_judge_only_the_other_keys_on_drafts_4_to_7() {
+        let instances: [serde_json::Value; 6] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"name": "n", "b": 1}),
+            serde_json::json!({"name": "n", "b": 1, "c": 1}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<PlacedVerdicts> = expected_placed_verdicts(
+            &DEPENDENCIES_TARGETS,
+            &[true, false, false, false, true, true],
+        );
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &DEPENDENCIES_TARGETS,
+            name_parent_flattening_dependencies_on_name,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn flattened_dependent_keywords_on_a_parent_key_judge_only_the_other_keys() {
+        let instances: [serde_json::Value; 6] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({"name": "n", "a": 1, "c": 1}),
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"name": "n", "c": 1}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<PlacedVerdicts> = expected_placed_verdicts(
+            &UNEVALUATED_TARGETS,
+            &[true, false, false, false, true, true],
+        );
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &UNEVALUATED_TARGETS,
+            name_parent_flattening_dependent_keywords_on_name,
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn flattened_dependent_keywords_on_a_parent_key_become_dependent_schemas() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "allOf": [{
+                "type": "object",
+                "dependentSchemas": {"a": {"allOf": [{"required": ["c"]}, {"not": {}}]}}
+            }]
+        });
+        let actual: serde_json::Value = placed_document(
+            TargetDialect::Draft202012,
+            Placement::Root,
+            name_parent_flattening_dependent_keywords_on_name,
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_object_const_is_an_unflattenable_keyword() {
+        let expected: Vec<PlacedVerdicts> =
+            vec![
+                Err(vec![ReverseCodeGenError::UnflattenableKeyword {
+                    keyword: "const".to_string(),
+                    keys: vec!["name".to_string()],
+                }]);
+                JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()
+            ];
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_an_any_of_an_object_const,
+            &[serde_json::json!({"a": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_object_enum_is_an_unflattenable_keyword() {
+        let expected: Vec<PlacedVerdicts> =
+            vec![
+                Err(vec![ReverseCodeGenError::UnflattenableKeyword {
+                    keyword: "enum".to_string(),
+                    keys: vec!["name".to_string()],
+                }]);
+                JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()
+            ];
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            name_parent_flattening_an_object_enum,
+            &[serde_json::json!({"a": 1})],
+        );
         assert_eq!(expected, actual);
     }
 }
