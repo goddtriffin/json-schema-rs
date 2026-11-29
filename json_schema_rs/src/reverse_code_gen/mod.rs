@@ -7272,8 +7272,8 @@ mod tests {
     /// `RegistryError::RefTargetNotSchema`): each resource's draft (an embedded `$schema`
     /// included) decides which keywords hold subschemas, which declare identifiers and anchors
     /// (`id` or `$id`, fragment ids, `$anchor`, `$dynamicAnchor`) and which identifiers it
-    /// ignores (an `$id` beside `$ref` before 2019-09). Refs to documents it cannot retrieve are
-    /// not reported.
+    /// ignores (an `$id` beside `$ref` before 2019-09). A ref to a document it cannot retrieve
+    /// is reported too. Any other registry error panics, so it cannot pass as no dangling ref.
     fn dangling_refs(document: &serde_json::Value) -> Vec<String> {
         let schema: Schema = Schema::try_from(document).expect("schema");
         let Err(errors) = crate::json_schema::registry::Registry::new(&schema) else {
@@ -7282,7 +7282,7 @@ mod tests {
         errors
             .into_vec()
             .into_iter()
-            .filter_map(
+            .map(
                 |error: crate::json_schema::registry::RegistryError| match error {
                     crate::json_schema::registry::RegistryError::UnresolvableRef {
                         ref_str,
@@ -7291,8 +7291,8 @@ mod tests {
                     | crate::json_schema::registry::RegistryError::RefTargetNotSchema {
                         ref_str,
                         ..
-                    } => Some(ref_str),
-                    _ => None,
+                    } => ref_str,
+                    other => panic!("registry error: {other}"),
                 },
             )
             .collect()
@@ -9690,6 +9690,144 @@ mod tests {
             let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
                 &draft_04_fragment_id_in_a_resource().expect("generated"),
             );
+            assert_eq!(expected, actual);
+        }
+
+        /// The standalone `standalone` inlined, on the draft-04 target.
+        fn draft_04_inlined(standalone: serde_json::Value) -> GeneratedSchemaResult {
+            generated_result_with_inlined(settings_for(DIALECT), standalone, serde_json::json!({}))
+        }
+
+        /// A raw `"id": "#a"` two `not`s deep, which `n` refers to.
+        fn draft_04_fragment_id_under_not() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "properties": {
+                    "y": {"not": {"not": {"id": "#a", "type": "string"}}},
+                    "n": {"$ref": "#a"}
+                }
+            }))
+        }
+
+        /// A raw `"id": "#a"` in a schema dependency, which `n` refers to.
+        fn draft_04_fragment_id_in_a_dependency() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "dependencies": {"d": {"id": "#a", "type": "string"}},
+                "properties": {"n": {"$ref": "#a"}}
+            }))
+        }
+
+        /// Instances of a schema whose `n` must be a string: valid, then invalid.
+        fn string_n_instances() -> [serde_json::Value; 2] {
+            [
+                serde_json::json!({"s": {"n": "x"}}),
+                serde_json::json!({"s": {"n": 5}}),
+            ]
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_under_not_leaves_no_dangling_ref() {
+            let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_fragment_id_under_not().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_under_not_gives_the_model_and_the_document_one_verdict() {
+            let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+            let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                &draft_04_fragment_id_under_not().expect("generated"),
+                &string_n_instances(),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_in_a_dependency_leaves_no_dangling_ref() {
+            let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_fragment_id_in_a_dependency().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_raw_draft_04_fragment_id_in_a_dependency_gives_the_model_and_the_document_one_verdict()
+        {
+            let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+            let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                &draft_04_fragment_id_in_a_dependency().expect("generated"),
+                &string_n_instances(),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        /// A definition with the draft-04 id `r.json#a`, and a ref `#a` in the root resource.
+        fn draft_04_resource_id_with_a_fragment() -> GeneratedSchemaResult {
+            draft_04_inlined(serde_json::json!({
+                "definitions": {"A": {"id": "https://example.com/r.json#a", "type": "string"}},
+                "properties": {"x": {"$ref": "#/definitions/A"}, "n": {"$ref": "#a"}}
+            }))
+        }
+
+        #[test]
+        fn a_draft_04_resource_id_with_a_fragment_is_an_id_and_an_anchor_in_the_model() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$id": "https://example.com/r.json",
+                "$anchor": "a",
+                "type": "string"
+            });
+            let actual: serde_json::Value = model_value(
+                &draft_04_resource_id_with_a_fragment().expect("generated"),
+            )["$defs"]["A"]
+                .clone();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_root_ref_to_the_anchor_of_a_draft_04_resource_id_dangles_in_the_model_and_the_document()
+         {
+            let expected: [Vec<String>; 2] = [vec!["#a".to_string()], vec!["#a".to_string()]];
+            let actual: [Vec<String>; 2] = model_and_document_dangling_refs(
+                &draft_04_resource_id_with_a_fragment().expect("generated"),
+            );
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_id_beside_an_id_is_unrepresentable() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: DIALECT,
+                    keyword: "$id".to_string(),
+                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                draft_04_inlined(serde_json::json!({
+                    "properties": {
+                        "y": {"not": {"id": "#a", "$id": "https://example.com/b.json", "type": "string"}}
+                    }
+                }))
+                .map(|generated: GeneratedSchema| generated.to_value());
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_draft_04_fragment_id_beside_an_anchor_of_another_name_is_unrepresentable() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: DIALECT,
+                    keyword: "$id".to_string(),
+                    pointer: "/definitions/Inlined/properties/y/not".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                draft_04_inlined(serde_json::json!({
+                    "properties": {
+                        "y": {"not": {"id": "#a", "$anchor": "b", "type": "string"}}
+                    }
+                }))
+                .map(|generated: GeneratedSchema| generated.to_value());
             assert_eq!(expected, actual);
         }
     }
