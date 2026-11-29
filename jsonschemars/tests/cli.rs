@@ -6699,3 +6699,315 @@ fn cli_generate_rust_root_name_flag_rejects_non_identifier() {
     );
     assert_eq!(expected, actual);
 }
+
+// --- A reader of stdout that stops early (`jsonschemars ... | head`) ---
+
+/// Bytes of output that overflow any pipe buffer (64 KiB on Linux and macOS, less on
+/// Windows), so the writer is still writing when the reader goes away.
+const MORE_THAN_A_PIPE_BUFFER: usize = 1 << 20;
+
+/// Runs `command` with its stdout on a pipe whose reader reads `read` bytes and then closes
+/// it, and returns the exit code and stderr.
+fn exit_with_stdout_closed_after(command: &mut Command, read: usize) -> (Option<i32>, String) {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jsonschemars");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut start: Vec<u8> = vec![0; read];
+    std::io::Read::read_exact(&mut stdout, &mut start).expect("read the start of stdout");
+    drop(stdout);
+    let output = child.wait_with_output().expect("wait for jsonschemars");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Files for the closed-stdout tests: a schema with a `default`, a payload larger than a pipe
+/// buffer for `--apply-defaults` and the transforms, and an array payload whose `--output
+/// basic` (one annotation or one error per item) is larger than a pipe buffer.
+struct ClosedStdoutFixture {
+    dir: tempfile::TempDir,
+}
+
+impl ClosedStdoutFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let big: String = "x".repeat(MORE_THAN_A_PIPE_BUFFER);
+        fs::write(
+            dir.path().join("defaults.json"),
+            format!(r#"{{"description":"{big}","properties":{{"a":{{"default":1}}}}}}"#),
+        )
+        .expect("write schema");
+        fs::write(dir.path().join("big.json"), format!(r#"{{"b":"{big}"}}"#))
+            .expect("write payload");
+        fs::write(dir.path().join("titled.json"), r#"{"items":{"title":"t"}}"#)
+            .expect("write schema");
+        fs::write(
+            dir.path().join("strings.json"),
+            r#"{"items":{"type":"string"}}"#,
+        )
+        .expect("write schema");
+        let items: Vec<u32> = vec![1; 20_000];
+        fs::write(
+            dir.path().join("items.json"),
+            serde_json::to_string(&items).expect("serialize items"),
+        )
+        .expect("write payload");
+        ClosedStdoutFixture { dir }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_str().unwrap().to_string()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(jsonschemars_bin());
+        command.args(args.iter().map(|arg| {
+            if Path::new(arg).extension().is_some_and(|e| e == "json") {
+                self.path(arg)
+            } else {
+                (*arg).to_string()
+            }
+        }));
+        command
+    }
+}
+
+const APPLY_DEFAULTS: [&str; 6] = [
+    "validate",
+    "-s",
+    "defaults.json",
+    "--apply-defaults",
+    "-p",
+    "big.json",
+];
+const OUTPUT_VALID: [&str; 7] = [
+    "validate",
+    "-s",
+    "titled.json",
+    "--output",
+    "basic",
+    "-p",
+    "items.json",
+];
+const OUTPUT_INVALID: [&str; 7] = [
+    "validate",
+    "-s",
+    "strings.json",
+    "--output",
+    "basic",
+    "-p",
+    "items.json",
+];
+const OUTPUT_SEVERAL: [&str; 9] = [
+    "validate",
+    "-s",
+    "titled.json",
+    "--output",
+    "basic",
+    "-p",
+    "items.json",
+    "-p",
+    "items.json",
+];
+
+/// The exit code and stderr of `args` when the reader of stdout closes it after 10 bytes.
+fn closed_after_ten_bytes(args: &[&str]) -> (Option<i32>, String) {
+    let fixture: ClosedStdoutFixture = ClosedStdoutFixture::new();
+    exit_with_stdout_closed_after(&mut fixture.command(args), 10)
+}
+
+#[test]
+fn cli_validate_apply_defaults_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&APPLY_DEFAULTS).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_apply_defaults_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&APPLY_DEFAULTS).1;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_output_of_a_valid_payload_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&OUTPUT_VALID).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_output_of_a_valid_payload_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&OUTPUT_VALID).1;
+    assert_eq!(expected, actual);
+}
+
+/// The verdict survives the closed pipe: a pipeline with `pipefail` still sees the failure.
+#[test]
+fn cli_validate_output_of_an_invalid_payload_to_a_closed_stdout_exits_one() {
+    let expected: Option<i32> = Some(1);
+    let actual: Option<i32> = closed_after_ten_bytes(&OUTPUT_INVALID).0;
+    assert_eq!(expected, actual);
+}
+
+/// Only the verdict's own summary line, no panic and no write error.
+#[test]
+fn cli_validate_output_of_an_invalid_payload_to_a_closed_stdout_prints_only_the_verdict() {
+    let expected: String = "error: validation failed\n".to_string();
+    let actual: String = closed_after_ten_bytes(&OUTPUT_INVALID).1;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_output_of_several_payloads_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&OUTPUT_SEVERAL).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_output_of_several_payloads_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&OUTPUT_SEVERAL).1;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&["bundle", "defaults.json"]).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&["bundle", "defaults.json"]).1;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_dereference_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&["dereference", "defaults.json"]).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_dereference_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&["dereference", "defaults.json"]).1;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_canonicalize_to_a_closed_stdout_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = closed_after_ten_bytes(&["canonicalize", "defaults.json"]).0;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_canonicalize_to_a_closed_stdout_prints_nothing_on_stderr() {
+    let expected: String = String::new();
+    let actual: String = closed_after_ten_bytes(&["canonicalize", "defaults.json"]).1;
+    assert_eq!(expected, actual);
+}
+
+/// A reader that closes stdout before reading anything: the output is smaller than a pipe
+/// buffer, so the write either fails at once or lands in the buffer; both end the same way.
+#[test]
+fn cli_validate_small_output_to_a_stdout_closed_before_reading_exits_quietly() {
+    let fixture: ClosedStdoutFixture = ClosedStdoutFixture::new();
+    let expected: (Option<i32>, String) = (Some(0), String::new());
+    let actual: (Option<i32>, String) = exit_with_stdout_closed_after(
+        &mut fixture.command(&[
+            "validate",
+            "-s",
+            "titled.json",
+            "--output",
+            "flag",
+            "-p",
+            "titled.json",
+        ]),
+        0,
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The transform counterpart of the small-output case above.
+#[test]
+fn cli_canonicalize_small_output_to_a_stdout_closed_before_reading_exits_quietly() {
+    let fixture: ClosedStdoutFixture = ClosedStdoutFixture::new();
+    let expected: (Option<i32>, String) = (Some(0), String::new());
+    let actual: (Option<i32>, String) =
+        exit_with_stdout_closed_after(&mut fixture.command(&["canonicalize", "titled.json"]), 0);
+    assert_eq!(expected, actual);
+}
+
+/// Any other stdout error is still reported: `/dev/full` fails every write with `ENOSPC`.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_canonicalize_to_a_full_stdout_reports_the_write_error() {
+    let fixture: ClosedStdoutFixture = ClosedStdoutFixture::new();
+    let full: fs::File = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = fixture
+        .command(&["canonicalize", "titled.json"])
+        .stdout(Stdio::from(full))
+        .output()
+        .expect("run jsonschemars");
+    let expected: (Option<i32>, String) = (
+        Some(1),
+        "error: failed to write the canonical schema to stdout: No space left on device (os error 28)\n"
+            .to_string(),
+    );
+    let actual: (Option<i32>, String) = (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The `validate` counterpart: a result that cannot be written is a no-verdict failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_validate_output_to_a_full_stdout_reports_the_write_error() {
+    let fixture: ClosedStdoutFixture = ClosedStdoutFixture::new();
+    let full: fs::File = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = fixture
+        .command(&[
+            "validate",
+            "-s",
+            "titled.json",
+            "--output",
+            "flag",
+            "-p",
+            "titled.json",
+        ])
+        .stdout(Stdio::from(full))
+        .output()
+        .expect("run jsonschemars");
+    let expected: (Option<i32>, String) = (
+        Some(2),
+        "error: failed to write the output to stdout: No space left on device (os error 28)\n"
+            .to_string(),
+    );
+    let actual: (Option<i32>, String) = (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    );
+    assert_eq!(expected, actual);
+}

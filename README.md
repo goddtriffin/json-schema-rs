@@ -871,8 +871,11 @@ jsonschemars validate -s https-refs.json --allow-remote-refs --timeout 5 --cacer
 
 Exit codes: `0` every payload conforms; `1` a payload does not (one line per error on
 stderr, or the `--output` JSON on stdout); `2` no verdict for a payload, because a schema
-document or the payload could not be read or parsed, or the schema cannot be used (one
-`schema error:` line per problem).
+document or the payload could not be read or parsed, the schema cannot be used (one
+`schema error:` line per problem), or the result could not be written to stdout. Every
+subcommand treats a reader of stdout that stops early (`| head`) as a normal end: the rest of
+the output is dropped, nothing is printed about it, and the exit code is the one the run
+would have had anyway.
 
 Coming from another validator's CLI: `jsonschema-cli validate schema.json -i a.json -i b.json`
 and `boon schema.json a.json b.json` become `jsonschemars validate -s schema.json -p a.json

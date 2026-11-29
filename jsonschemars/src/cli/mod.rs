@@ -3,6 +3,7 @@
 mod documents;
 mod generate;
 mod retrieval;
+mod stdout;
 mod transform;
 mod utils;
 mod validate;
