@@ -15802,6 +15802,7 @@ mod tests {
     }
 
     /// A `$recursiveRef` whose target lacks `"$recursiveAnchor": true` is static. The dynamic
+    /// one disagrees between the 2020-12 model and the 2019-09 document (#362; see
     /// `tests/known_failures.rs`).
     #[test]
     fn an_inlined_static_recursive_ref_keeps_its_target() {
