@@ -150,6 +150,61 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A `$schema` with or without its empty fragment picks the same metaschema; any other
+    /// spelling falls back to 2020-12's. Draft 4 allows a boolean `exclusiveMinimum` and needs a
+    /// non-empty `required`; drafts 6 to 2019-09 allow an array `items`, which 2020-12 does not.
+    #[test]
+    fn validate_reads_the_schema_uri_with_or_without_its_empty_fragment() {
+        let cases: [(&str, Value); 9] = [
+            (
+                "http://json-schema.org/draft-04/schema",
+                json!({"required": []}),
+            ),
+            (
+                "http://json-schema.org/draft-04/schema",
+                json!({"minimum": 1, "exclusiveMinimum": true}),
+            ),
+            (
+                "http://json-schema.org/draft-06/schema",
+                json!({"items": [{}]}),
+            ),
+            (
+                "http://json-schema.org/draft-07/schema",
+                json!({"items": [{}]}),
+            ),
+            (
+                "http://json-schema.org/draft-07/schema#",
+                json!({"items": [{}]}),
+            ),
+            (
+                "https://json-schema.org/draft/2019-09/schema#",
+                json!({"items": [{}]}),
+            ),
+            (
+                "https://json-schema.org/draft/2020-12/schema#",
+                json!({"items": [{}]}),
+            ),
+            (
+                "https://json-schema.org/draft-07/schema#",
+                json!({"items": [{}]}),
+            ),
+            (
+                "http://json-schema.org/draft-07/schema/",
+                json!({"items": [{}]}),
+            ),
+        ];
+        let expected: Vec<bool> = vec![false, true, true, true, true, true, false, false, false];
+        let actual: Vec<bool> = cases
+            .iter()
+            .map(|(uri, body)| {
+                let mut schema: Value = body.clone();
+                schema["$schema"] = json!(uri);
+                is_valid(&schema)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn validate_uses_2020_12_without_schema() {
         let expected: ValidationResult = Ok(());

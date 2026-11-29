@@ -3960,6 +3960,19 @@ fn cli_validate_content_mode_annotation_flag_ignores_draft7_content() {
     assert_eq!(expected, actual);
 }
 
+/// A draft-07 `$schema` without its empty fragment is draft 7, so `$ref`'s siblings are
+/// ignored, and it is not rejected as unknown.
+#[test]
+fn cli_validate_reads_a_draft7_schema_uri_without_its_empty_fragment() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(
+        r##"{"$schema":"http://json-schema.org/draft-07/schema","definitions":{"int":{"type":"integer"}},"$ref":"#/definitions/int","minimum":10}"##,
+        "5",
+        &["--jss-unknown-schema-uri", "reject"],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_unknown_format_is_ignored_by_default() {
     let (_, actual): (String, (i32, String)) = run_cli_validate(
