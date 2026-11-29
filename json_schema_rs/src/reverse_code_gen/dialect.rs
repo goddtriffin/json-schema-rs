@@ -694,11 +694,17 @@ impl<'a> Converter<'a> {
         }
 
         // Every other keyword the source defines must exist in the target, or only annotate
-        // (and `OpenAPI` 3.0 has no unknown keywords at all).
+        // (and `OpenAPI` 3.0 has no unknown keywords at all). The content keywords of an
+        // embedded resource whose draft asserts them (draft 7) are no annotation there, so a
+        // target that ignores them would accept more; the model keeps its reading.
+        let source_asserts_content: bool =
+            !source.model && dialect.content_mode == ContentMode::Assertion;
         let missing: Vec<String> = map
             .keys()
             .filter(|key| {
-                let annotation: bool = is_draft_4_to_7 && ANNOTATIONS.contains(&key.as_str());
+                let annotation: bool = is_draft_4_to_7
+                    && ANNOTATIONS.contains(&key.as_str())
+                    && !(source_asserts_content && CONTENT.contains(&key.as_str()));
                 // `OpenAPI` 3.0 forbids every key but its own and `x-` extensions; the drafts
                 // ignore a keyword they do not define, so only the ones the source defines can
                 // change a verdict.
@@ -3890,6 +3896,115 @@ mod tests {
             unrepresentable(TargetDialect::Draft07, "contentMediaType", "/properties/p"),
         ]);
         let actual: Verdicts = verdicts(TargetDialect::Draft07, &body, &[json!({"p": "!!!"})]);
+        assert_eq!(expected, actual);
+    }
+
+    fn embedded_draft_07_content() -> Value {
+        json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft07.schema_uri(),
+                    "$id": "https://example.com/c.json",
+                    "type": "string",
+                    "contentEncoding": "base64"
+                }
+            }
+        })
+    }
+
+    /// Draft 7 asserts them in this library, so drafts 4 and 6, which ignore them, would accept
+    /// `"!!!"`.
+    #[test]
+    fn content_keywords_of_an_embedded_draft_07_resource_are_unrepresentable_in_drafts_4_and_6() {
+        let targets: [TargetDialect; 2] = [TargetDialect::Draft04, TargetDialect::Draft06];
+        let expected: Vec<Verdicts> = targets
+            .iter()
+            .map(|target: &TargetDialect| {
+                Err(vec![unrepresentable(
+                    *target,
+                    "contentEncoding",
+                    "/properties/p",
+                )])
+            })
+            .collect();
+        let actual: Vec<Verdicts> = targets
+            .iter()
+            .map(|target: &TargetDialect| {
+                verdicts(
+                    *target,
+                    &embedded_draft_07_content(),
+                    &[json!({"p": "!!!"})],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn content_keywords_of_an_embedded_draft_07_resource_read_the_same_in_draft_07() {
+        let expected: Verdicts = Ok(([vec![false, true], vec![false, true]], true));
+        let actual: Verdicts = verdicts(
+            TargetDialect::Draft07,
+            &embedded_draft_07_content(),
+            &[json!({"p": "!!!"}), json!({"p": "YQ=="})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The model only annotates them, so they pass through (see `design.md`).
+    #[test]
+    fn content_keywords_of_the_model_pass_through_in_draft_06() {
+        let expected: Verdicts = Ok(([vec![true, true], vec![true, true]], true));
+        let actual: Verdicts = verdicts(
+            TargetDialect::Draft06,
+            &json!({"properties": {"p": {"type": "string", "contentEncoding": "base64"}}}),
+            &[json!({"p": "!!!"}), json!({"p": "YQ=="})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The parser reads the nested draft-4 `id` into `$id`, so the ref inside `N` resolves from
+    /// `N`'s root and its `$defs` token is renamed with the 2020-12 resource it crosses.
+    #[test]
+    fn a_ref_inside_a_nested_draft_04_resource_follows_the_conversion_in_drafts_6_and_7() {
+        let body: Value = json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft04.schema_uri(),
+                    "$id": "https://example.com/d.json",
+                    "properties": {
+                        "z": {"type": "object"},
+                        "n": {"$ref": "#/definitions/N"}
+                    },
+                    "definitions": {
+                        "N": {
+                            "id": "https://example.com/n.json",
+                            "properties": {
+                                "z": {
+                                    "$schema": SpecVersion::Draft202012.schema_uri(),
+                                    "$id": "https://example.com/z.json",
+                                    "$defs": {"Y": {"type": "integer"}}
+                                },
+                                "r": {"$ref": "#/properties/z/$defs/Y"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let targets: [TargetDialect; 2] = [TargetDialect::Draft06, TargetDialect::Draft07];
+        let instances: [Value; 2] = [
+            json!({"p": {"n": {"r": 1}}}),
+            json!({"p": {"n": {"r": "a"}}}),
+        ];
+        let expected: Vec<Verdicts> = targets
+            .iter()
+            .map(|_: &TargetDialect| Ok(([vec![true, false], vec![true, false]], true)))
+            .collect();
+        let actual: Vec<Verdicts> = targets
+            .iter()
+            .map(|target: &TargetDialect| verdicts(*target, &body, &instances))
+            .collect();
         assert_eq!(expected, actual);
     }
 

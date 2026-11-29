@@ -365,6 +365,9 @@ impl<'d> Document<'d> {
             Some(_) => &["$id"],
             None if source.is_model() && self.target == TargetDialect::Draft04 => &["$id", "id"],
             None if source.is_model() => &["$id"],
+            // On main the parser reads a nested draft-4 `id` into `$id`, so a draft-4 source
+            // may hold either until #371 (#357) lands; then this is `["id"]` alone.
+            None if source.dialect.id_keyword() == "id" => &["$id", "id"],
             None => &[source.dialect.id_keyword()],
         };
         keywords.iter().find_map(|keyword: &&str| {
