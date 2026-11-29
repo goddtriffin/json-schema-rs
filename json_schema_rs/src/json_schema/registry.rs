@@ -45,7 +45,7 @@ use crate::json_pointer::{JsonPointer, fragment_to_pointer};
 use fluent_uri::{Iri, IriRef};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -701,8 +701,13 @@ enum Step<'r> {
     RawSchema(&'r Value),
     /// A raw value whose subschema positions follow `position` (one more segment selects one).
     RawContainer(&'r Value),
-    /// A raw value that is not at a schema position (data, or an unknown keyword's value).
+    /// A raw value of a keyword the dialect defines with no subschemas (`enum`, `const`,
+    /// `examples`, `default`, ...), or inside one: data, never a schema position.
     RawData(&'r Value),
+    /// A raw value of a keyword the dialect does not define, or inside one: not a schema
+    /// position, but a `$ref` into it or an `$id` along the way shows that it holds schemas
+    /// (see [`Builder::locate`]).
+    RawUnknown(&'r Value),
     /// A typed value that is not a schema (`properties` itself, `title`, `required`, ...).
     NotSchema,
     /// Nothing is there: a map without the key, a list without the index, an absent subschema.
@@ -922,6 +927,10 @@ struct Builder<'a, 'b> {
     fetched: HashMap<Uri, Arc<Schema>>,
     /// Detached schemas by `(document, pointer)`.
     detached_at: HashMap<(usize, Vec<String>), usize>,
+    /// Raw values inside unknown keywords discovered as schemas, by `(document, pointer)`: each
+    /// container whose entries were discovered (`true`), and each object discovered alone for its
+    /// `$id` (`false`). See [`Builder::locate`].
+    discovered_unknown: HashSet<(usize, Vec<String>, bool)>,
     /// `$ref`s waiting to be resolved, in discovery order.
     pending: VecDeque<PendingRef>,
     /// Documents that could not be fetched, by URI, so each is tried once.
@@ -1008,6 +1017,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             settings: options.settings,
             fetched: HashMap::new(),
             detached_at: HashMap::new(),
+            discovered_unknown: HashSet::new(),
             pending: VecDeque::new(),
             fetch_failed: HashMap::new(),
             errors: Vec::new(),
@@ -1664,6 +1674,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
 
     /// Walks `pointer` from `document`'s root, tracking the scope, and returns the target of
     /// `ref_str` (at `location`).
+    ///
+    /// Inside an unknown keyword (2020-12 core §9.4.2 leaves such locations undefined) the walk
+    /// treats raw values as schemas once something shows they are: an object with an effective
+    /// `$id` along the path, or the target itself. That object is discovered as a schema, and
+    /// when it is an entry of a value inside the unknown keyword (`components/schemas`, a
+    /// definitions path of its own), every entry of that container is discovered too, as `$defs`
+    /// entries are, so their ids and anchors are known to the other entries. Values of data
+    /// keywords (`enum`, `const`, `examples`, `default`) are never discovered this way.
     fn locate(
         &mut self,
         document: usize,
@@ -1686,59 +1704,61 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         };
         let mut scope_before: Scope = self.registry.documents[document].scope;
         let mut step: Step<'_> = Step::Typed(root.schema_ref());
+        // The value `step` is an entry of, when both are inside an unknown keyword.
+        let mut container: Option<&Value> = None;
+        // Whether `step` lies in a raw subtree this walk discovered, so `detach` need not.
+        let mut discovered: bool = false;
         let mut i: usize = 0;
         while i < pointer.len() {
+            if let Step::RawUnknown(value @ Value::Object(o)) = step {
+                let dialect: Dialect = self.registry.resources[scope_before.0].dialect;
+                if Node::Raw(o).effective_id(dialect).is_some() {
+                    self.discover_unknown(document, &pointer[..i], value, container, scope_before);
+                    step = Step::RawSchema(value);
+                    discovered = true;
+                }
+            }
             // Enter the resource of the schema we are at before stepping into it.
-            let scope: Scope = match step {
-                Step::Typed(SchemaRef::Object(s)) => {
-                    self.registry.enter_node(scope_before, Node::Typed(s))
-                }
-                Step::RawSchema(Value::Object(o)) => {
-                    self.registry.enter_node(scope_before, Node::Raw(o))
-                }
-                _ => scope_before,
-            };
+            let scope: Scope = self.registry.enter_step(scope_before, step);
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
-            let seg: &str = &pointer[i];
             let next_seg: Option<&str> = pointer.get(i + 1).map(String::as_str);
-            let (next, consumed): (Step<'_>, usize) = match step {
-                Step::Typed(SchemaRef::Bool(_)) | Step::NotSchema | Step::Missing => {
-                    return Err(not_found("no such location"));
-                }
-                Step::Typed(SchemaRef::Object(s)) => typed_step(s, seg, next_seg),
-                Step::RawSchema(value) => match (value, dialect.keyword(seg)) {
-                    (Value::Object(o), Some(keyword)) => match (o.get(seg), keyword.subschemas) {
-                        (Some(v), Some(SubschemaPosition::Single)) => (Step::RawSchema(v), 1),
-                        (Some(v @ Value::Array(_)), Some(SubschemaPosition::SingleOrArray)) => {
-                            (Step::RawContainer(v), 1)
-                        }
-                        (Some(v), Some(SubschemaPosition::SingleOrArray)) => {
-                            (Step::RawSchema(v), 1)
-                        }
-                        (Some(v), Some(_)) => (Step::RawContainer(v), 1),
-                        (Some(v), None) => (Step::RawData(v), 1),
-                        (None, _) => return Err(not_found("no such location")),
-                    },
-                    _ => match raw_get(value, seg) {
-                        Some(v) => (Step::RawData(v), 1),
-                        None => return Err(not_found("no such location")),
-                    },
-                },
-                Step::RawContainer(value) => match raw_get(value, seg) {
-                    Some(v) => (Step::RawSchema(v), 1),
-                    None => return Err(not_found("no such location")),
-                },
-                Step::RawData(value) => match raw_get(value, seg) {
-                    Some(v) => (Step::RawData(v), 1),
-                    None => return Err(not_found("no such location")),
-                },
-            };
-            if matches!(next, Step::NotSchema) && i + consumed < pointer.len() {
+            let Some((mut next, consumed)) = next_step(step, &pointer[i], next_seg, dialect)
+                .filter(|(next, consumed)| {
+                    !matches!(next, Step::NotSchema) || i + consumed == pointer.len()
+                })
+            else {
                 return Err(not_found("no such location"));
+            };
+            container = match (step, next) {
+                (Step::RawUnknown(parent), Step::RawUnknown(_)) => Some(parent),
+                _ => None,
+            };
+            if matches!(next, Step::RawData(_) | Step::RawUnknown(_)) {
+                discovered = false;
+            }
+            // An entry of a container discovered before is a schema now.
+            if let Step::RawUnknown(value) = next
+                && container.is_some()
+                && self
+                    .discovered_unknown
+                    .contains(&(document, pointer[..i].to_vec(), true))
+            {
+                next = Step::RawSchema(value);
+                container = None;
+                discovered = true;
             }
             scope_before = scope;
             step = next;
             i += consumed;
+        }
+        if let Step::RawUnknown(value @ (Value::Object(_) | Value::Bool(_))) = step {
+            // The target is a schema; an entry of a container inside the unknown keyword brings
+            // its siblings along. A keyword's value itself is discovered by `detach`.
+            if container.is_some() {
+                self.discover_unknown(document, &pointer, value, container, scope_before);
+                discovered = true;
+            }
+            step = Step::RawSchema(value);
         }
         match step {
             Step::Typed(_) => Ok(Target {
@@ -1749,8 +1769,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             Step::RawSchema(value) | Step::RawData(value)
                 if matches!(value, Value::Object(_) | Value::Bool(_)) =>
             {
-                let index: usize =
-                    self.detach(document, &pointer, value, scope_before, target_uri)?;
+                let index: usize = self.detach(
+                    document,
+                    &pointer,
+                    value,
+                    scope_before,
+                    target_uri,
+                    !discovered,
+                )?;
                 Ok(Target {
                     schema: TargetSchema::Detached(index),
                     pointer,
@@ -1758,13 +1784,63 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 })
             }
             Step::Missing => Err(not_found("no such location")),
-            Step::RawSchema(_) | Step::RawData(_) | Step::RawContainer(_) | Step::NotSchema => {
-                Err(not_schema())
-            }
+            Step::RawSchema(_)
+            | Step::RawData(_)
+            | Step::RawUnknown(_)
+            | Step::RawContainer(_)
+            | Step::NotSchema => Err(not_schema()),
         }
     }
 
-    /// Parses the raw `value` at `pointer` into a detached schema (once) and discovers it.
+    /// Discovers, in `scope`, the raw `value` at `pointer` inside an unknown keyword as a schema:
+    /// with every other entry of `container` when it is one's entry, else alone. Each is
+    /// discovered once.
+    fn discover_unknown(
+        &mut self,
+        document: usize,
+        pointer: &[String],
+        value: &Value,
+        container: Option<&Value>,
+        scope: Scope,
+    ) {
+        let Some(container) = container else {
+            if let Value::Object(o) = value
+                && self
+                    .discovered_unknown
+                    .insert((document, pointer.to_vec(), false))
+            {
+                self.discover(Node::Raw(o), document, pointer, scope, None);
+            }
+            return;
+        };
+        let at: &[String] = &pointer[..pointer.len() - 1];
+        if !self
+            .discovered_unknown
+            .insert((document, at.to_vec(), true))
+        {
+            return;
+        }
+        let entries: Vec<(String, &Map<String, Value>)> = match container {
+            Value::Object(map) => map
+                .iter()
+                .filter_map(|(key, entry)| entry.as_object().map(|o| (key.clone(), o)))
+                .collect(),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| entry.as_object().map(|o| (index.to_string(), o)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (key, entry) in entries {
+            let mut entry_pointer: Vec<String> = at.to_vec();
+            entry_pointer.push(key);
+            self.discover(Node::Raw(entry), document, &entry_pointer, scope, None);
+        }
+    }
+
+    /// Parses the raw `value` at `pointer` into a detached schema (once) and, when `discover`,
+    /// discovers it.
     fn detach(
         &mut self,
         document: usize,
@@ -1772,6 +1848,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         value: &Value,
         scope: Scope,
         target_uri: &Uri,
+        discover: bool,
     ) -> Result<usize, RegistryError> {
         let key: (usize, Vec<String>) = (document, pointer.to_vec());
         if let Some(index) = self.detached_at.get(&key) {
@@ -1790,7 +1867,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         self.registry.detached.push(schema);
         self.detached_at.insert(key, index);
         // Discover it so the `$ref`s inside a value no schema position reached are resolved.
-        if let Value::Object(obj) = value {
+        if discover && let Value::Object(obj) = value {
             self.discover(Node::Raw(obj), document, pointer, scope, None);
         }
         Ok(index)
@@ -1989,7 +2066,12 @@ fn encoded_pointer(base: &[String], paths: &[(usize, Segment<'_>)], at: Option<u
 
 /// One step of a JSON Pointer into a typed schema: the value `seg` (and, for maps and arrays,
 /// `next`) selects, and how many segments it consumed.
-fn typed_step<'r>(s: &'r JsonSchema, seg: &str, next: Option<&str>) -> (Step<'r>, usize) {
+fn typed_step<'r>(
+    s: &'r JsonSchema,
+    seg: &str,
+    next: Option<&str>,
+    dialect: Dialect,
+) -> (Step<'r>, usize) {
     let in_map = |map: Option<&'r BTreeMap<String, Schema>>| match (map, next) {
         (Some(map), Some(key)) => map
             .get(key)
@@ -2036,9 +2118,42 @@ fn typed_step<'r>(s: &'r JsonSchema, seg: &str, next: Option<&str>) -> (Step<'r>
             .as_ref()
             .map_or((Step::NotSchema, 1), |v| (Step::RawData(v), 1)),
         _ => match s.extensions.get(seg) {
-            Some(v) => (Step::RawSchema(v), 1),
+            Some(v) => (raw_keyword_step(v, seg, dialect), 1),
             None => (Step::NotSchema, 1),
         },
+    }
+}
+
+/// The step from `step` through `seg` (`next` is the segment after it) in `dialect`, with the
+/// number of segments it consumed, or `None` when there is no such location.
+fn next_step<'r>(
+    step: Step<'r>,
+    seg: &str,
+    next: Option<&str>,
+    dialect: Dialect,
+) -> Option<(Step<'r>, usize)> {
+    Some(match step {
+        Step::Typed(SchemaRef::Object(s)) => typed_step(s, seg, next, dialect),
+        Step::RawSchema(Value::Object(o)) => (raw_keyword_step(o.get(seg)?, seg, dialect), 1),
+        Step::Typed(SchemaRef::Bool(_)) | Step::RawSchema(_) | Step::NotSchema | Step::Missing => {
+            return None;
+        }
+        Step::RawContainer(value) => (Step::RawSchema(raw_get(value, seg)?), 1),
+        Step::RawData(value) => (Step::RawData(raw_get(value, seg)?), 1),
+        Step::RawUnknown(value) => (Step::RawUnknown(raw_get(value, seg)?), 1),
+    })
+}
+
+/// The step to `value`, the raw value of `keyword` in a schema of `dialect`: by where the
+/// keyword's value holds subschemas, data for a keyword that holds none, unknown for one the
+/// dialect does not define.
+fn raw_keyword_step<'r>(value: &'r Value, keyword: &str, dialect: Dialect) -> Step<'r> {
+    match dialect.keyword(keyword).map(|k| k.subschemas) {
+        Some(Some(SubschemaPosition::Single)) => Step::RawSchema(value),
+        Some(Some(SubschemaPosition::SingleOrArray)) if !value.is_array() => Step::RawSchema(value),
+        Some(Some(_)) => Step::RawContainer(value),
+        Some(None) => Step::RawData(value),
+        None => Step::RawUnknown(value),
     }
 }
 
@@ -2105,6 +2220,16 @@ impl<'a> Registry<'a> {
             SchemaRef::Object(root) if document.scope == scope => {
                 self.enter_node(scope, Node::Typed(root))
             }
+            _ => scope,
+        }
+    }
+
+    /// The scope of the schema `step` is at, entered from `scope`; `scope` itself when `step`
+    /// is at no schema object.
+    fn enter_step(&self, scope: Scope, step: Step<'_>) -> Scope {
+        match step {
+            Step::Typed(SchemaRef::Object(s)) => self.enter_node(scope, Node::Typed(s)),
+            Step::RawSchema(Value::Object(o)) => self.enter_node(scope, Node::Raw(o)),
             _ => scope,
         }
     }
@@ -2250,6 +2375,7 @@ impl<'a> Registry<'a> {
                         s,
                         &target.pointer[i],
                         target.pointer.get(i + 1).map(String::as_str),
+                        self.resources[target.scope.0].dialect,
                     );
                     match next {
                         Step::Typed(next) => current = next,
@@ -2599,6 +2725,565 @@ mod tests {
             }
             .to_string(),
         }]);
+        assert_eq!(expected, actual);
+    }
+
+    // --- Schemas inside unknown keywords (`components/schemas`, a custom definitions path) ---
+
+    /// The verdict on each of `instances` of `schema` (parsed with the defaults), or the
+    /// registry's build errors.
+    fn unknown_keyword_verdicts(
+        schema: &Value,
+        instances: &[Value],
+    ) -> Result<Vec<bool>, Vec<RegistryError>> {
+        let schema: JsonSchema = parse(schema);
+        let registry: Registry<'_> = Registry::new(&schema).map_err(RegistryErrors::into_vec)?;
+        let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile schema");
+        Ok(instances
+            .iter()
+            .map(|instance| compiled.is_valid(instance))
+            .collect())
+    }
+
+    /// `UnresolvableRef` for a `$ref` the registry cannot retrieve.
+    fn not_retrieved(ref_str: &str, location: &str) -> RegistryError {
+        RegistryError::UnresolvableRef {
+            ref_str: ref_str.to_string(),
+            location: location.to_string(),
+            target: ref_str.to_string(),
+            reason: RegistryError::Retrieve {
+                uri: ref_str.to_string(),
+                reason: format!("retrieval is disabled; no document was given for \"{ref_str}\""),
+            }
+            .to_string(),
+        }
+    }
+
+    /// `UnresolvableRef` for a JSON Pointer `$ref` to nothing in the root document.
+    fn no_location(ref_str: &str, location: &str) -> RegistryError {
+        RegistryError::UnresolvableRef {
+            ref_str: ref_str.to_string(),
+            location: location.to_string(),
+            target: format!("json-schema:///{ref_str}"),
+            reason: "no such location".to_string(),
+        }
+    }
+
+    #[test]
+    fn id_along_a_pointer_into_an_unknown_keyword_scopes_the_refs_under_it() {
+        let schema: Value = json!({
+            "x": {"R": {
+                "$id": "https://example.com/r",
+                "$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}}
+            }},
+            "$ref": "#/x/R/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn pointer_into_an_unknown_keyword_without_id_keeps_the_root_scope() {
+        let schema: Value = json!({
+            "x": {"R": {"$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}}}},
+            "$ref": "#/x/R/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s")]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![no_location("#/$defs/J", "/x/R/$defs/I")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_of_an_unknown_keyword_value_scopes_the_refs_under_it() {
+        let schema: Value = json!({
+            "x": {
+                "$id": "https://example.com/x",
+                "$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}}
+            },
+            "$ref": "#/x/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_relative_ids_in_different_scopes_inside_an_unknown_keyword_are_not_duplicates() {
+        let schema: Value = json!({
+            "x": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$defs": {"S": {"$id": "s.json", "type": "string"}}
+                },
+                "S": {"$id": "s.json", "type": "integer"}
+            },
+            "anyOf": [{"$ref": "#/x/R/$defs/S"}, {"$ref": "#/x/S"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1), json!(true)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_id_on_two_entries_of_an_unknown_keyword_is_a_duplicate() {
+        let schema: Value = json!({
+            "x": {
+                "A": {"$id": "https://example.com/s"},
+                "B": {"$id": "https://example.com/s"}
+            },
+            "$ref": "#/x/A"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::DuplicateId {
+                uri: "https://example.com/s".to_string(),
+                first: "/x/A".to_string(),
+                second: "/x/B".to_string(),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_id_inside_an_entry_and_beside_it_in_an_unknown_keyword_is_a_duplicate() {
+        let schema: Value = json!({
+            "x": {
+                "R": {"$defs": {"S": {"$id": "https://example.com/s"}}},
+                "S": {"$id": "https://example.com/s"}
+            },
+            "$ref": "#/x/S"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::DuplicateId {
+                uri: "https://example.com/s".to_string(),
+                first: "/x/R/$defs/S".to_string(),
+                second: "/x/S".to_string(),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Entry `R` of `x` refs its sibling `S` by `$id` (`r_id` → `s_ref` → `s_id`); the root
+    /// reaches only `R`, by pointer.
+    fn sibling_by_id(r_id: &str, s_ref: &str, s_id: &str) -> Value {
+        json!({
+            "$id": "https://example.com/root.json",
+            "x": {
+                "R": {"$id": r_id, "$ref": s_ref},
+                "S": {"$id": s_id, "type": "string"}
+            },
+            "$ref": "#/x/R"
+        })
+    }
+
+    #[test]
+    fn entry_of_an_unknown_keyword_reaches_its_sibling_by_absolute_id() {
+        let schema: Value = sibling_by_id(
+            "https://example.com/r",
+            "https://example.com/s",
+            "https://example.com/s",
+        );
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn entry_of_an_unknown_keyword_reaches_its_sibling_by_relative_id() {
+        let schema: Value = sibling_by_id("r.json", "s.json", "s.json");
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn entry_of_an_unknown_keyword_reaches_its_sibling_by_dot_segment_id() {
+        let schema: Value = sibling_by_id("a/r.json", "../b/s.json", "b/s.json");
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn entry_of_an_unknown_keyword_misses_a_sibling_id_that_differs() {
+        let schema: Value = sibling_by_id("a/r.json", "../b/s.json", "a/b/s.json");
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Err(vec![RegistryError::UnresolvableRef {
+            ref_str: "../b/s.json".to_string(),
+            location: "/x/R".to_string(),
+            target: "https://example.com/b/s.json".to_string(),
+            reason: RegistryError::Retrieve {
+                uri: "https://example.com/b/s.json".to_string(),
+                reason: "retrieval is disabled; no document was given for \"https://example.com/b/s.json\"".to_string(),
+            }
+            .to_string(),
+        }]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn entry_of_an_array_in_an_unknown_keyword_reaches_its_sibling_by_id() {
+        let schema: Value = json!({
+            "x": [
+                {"$id": "https://example.com/r", "$ref": "s"},
+                {"$id": "https://example.com/s", "type": "string"}
+            ],
+            "$ref": "#/x/0"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_resolved_after_a_pointer_reached_the_container_finds_the_entry() {
+        let schema: Value = json!({
+            "x": {"S": {"$id": "https://example.com/s", "type": "string"}, "T": {}},
+            "allOf": [{"$ref": "#/x/T"}, {"$ref": "https://example.com/s"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_resolved_before_any_pointer_reaches_the_container_is_unresolvable() {
+        let schema: Value = json!({
+            "x": {"S": {"$id": "https://example.com/s", "type": "string"}, "T": {}},
+            "allOf": [{"$ref": "https://example.com/s"}, {"$ref": "#/x/T"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![not_retrieved("https://example.com/s", "/allOf/0")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_an_unknown_keyword_no_ref_reaches_is_not_a_resource() {
+        let schema: Value = json!({
+            "x": {"S": {"$id": "https://example.com/s"}},
+            "$ref": "https://example.com/s"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![not_retrieved("https://example.com/s", "")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_ref_in_an_entry_beside_the_target_in_an_unknown_keyword_is_an_error() {
+        let schema: Value = json!({
+            "x": {"A": {}, "B": {"properties": {"p": {"$ref": "#/$defs/missing"}}}},
+            "$ref": "#/x/A"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![no_location("#/$defs/missing", "/x/B/properties/p")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn pointer_into_an_entry_of_a_discovered_container_follows_its_data_keywords() {
+        let schema: Value = json!({
+            "x": {
+                "A": {},
+                "B": {"enum": [{"y": {"z": {}, "w": {"$id": "https://example.com/w"}}}]}
+            },
+            "allOf": [
+                {"$ref": "#/x/A"},
+                {"$ref": "#/x/B/enum/0/y/z"},
+                {"$ref": "https://example.com/w"}
+            ]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![not_retrieved("https://example.com/w", "/allOf/2")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dangling_ref_in_an_unknown_keyword_no_ref_reaches_is_not_an_error() {
+        let schema: Value = json!({
+            "x": {"A": {}, "B": {"properties": {"p": {"$ref": "#/missing"}}}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nested_resources_in_an_unknown_keyword_scope_their_own_refs() {
+        let schema: Value = json!({
+            "x": {"R": {
+                "$id": "https://example.com/r/",
+                "$defs": {"N": {
+                    "$id": "n.json",
+                    "$defs": {"M": {"type": "string"}},
+                    "$ref": "#/$defs/M"
+                }},
+                "$ref": "n.json"
+            }},
+            "$ref": "#/x/R"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nested_resource_reached_through_two_unknown_keywords_scopes_its_refs() {
+        let schema: Value = json!({
+            "x": {"R": {
+                "$id": "https://example.com/r",
+                "y": {"N": {
+                    "$id": "https://example.com/n",
+                    "$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}}
+                }}
+            }},
+            "$ref": "#/x/R/y/N/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn anchor_on_an_entry_of_an_unknown_keyword_is_reached_from_its_sibling() {
+        let schema: Value = json!({
+            "x": {"A": {"$anchor": "a", "type": "string"}, "B": {"$ref": "#a"}},
+            "$ref": "#/x/B"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn anchor_on_an_entry_of_a_resource_in_an_unknown_keyword_is_its_own() {
+        let schema: Value = json!({
+            "x": {
+                "R": {"$id": "https://example.com/r", "$ref": "#a", "$defs": {"A": {"$anchor": "a", "type": "string"}}},
+                "A": {"$anchor": "a", "type": "integer"}
+            },
+            "$ref": "#/x/R"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_anchor_on_two_entries_of_an_unknown_keyword_is_a_duplicate() {
+        let schema: Value = json!({
+            "x": {"A": {"$anchor": "a"}, "B": {"$anchor": "a"}},
+            "$ref": "#/x/A"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::DuplicateAnchor {
+                uri: "json-schema:///".to_string(),
+                anchor: "a".to_string(),
+                first: "/x/A".to_string(),
+                second: "/x/B".to_string(),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dynamic_anchor_on_an_entry_of_an_unknown_keyword_is_reached_from_its_sibling() {
+        let schema: Value = json!({
+            "x": {
+                "A": {"$dynamicAnchor": "d", "type": "string"},
+                "B": {"$dynamicRef": "#d"}
+            },
+            "$ref": "#/x/B"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_a_data_keyword_along_a_pointer_does_not_scope_the_refs_under_it() {
+        let schema: Value = json!({
+            "examples": [{"R": {
+                "$id": "https://example.com/r",
+                "$defs": {"J": {"type": "string"}},
+                "I": {"$ref": "#/$defs/J"}
+            }}],
+            "$defs": {"J": {"type": "integer"}},
+            "$ref": "#/examples/0/R/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![false, true]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_an_enum_beside_a_ref_target_in_an_unknown_keyword_is_not_a_resource() {
+        let schema: Value = json!({
+            "x": {"A": {}, "B": {"enum": [{"$id": "https://example.com/e"}]}},
+            "allOf": [{"$ref": "#/x/A"}, {"$ref": "https://example.com/e"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![not_retrieved("https://example.com/e", "/allOf/1")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_in_a_known_raw_keyword_along_a_pointer_scopes_the_refs_under_it() {
+        let schema: Value = json!({
+            "patternProperties": {"^a": {
+                "$id": "https://example.com/p",
+                "$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}}
+            }},
+            "$ref": "#/patternProperties/%5Ea/$defs/I"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_to_a_raw_keyword_map_is_not_a_schema() {
+        let schema: Value = json!({
+            "patternProperties": {"^a": {"type": "string"}},
+            "$ref": "#/patternProperties"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::RefTargetNotSchema {
+                ref_str: "#/patternProperties".to_string(),
+                location: String::new(),
+                target: "json-schema:///#/patternProperties".to_string(),
+            }]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn custom_definitions_path_reaches_a_sibling_by_id() {
+        let schema: Value = json!({
+            "x y": {"a/b%": {
+                "R": {"$id": "https://example.com/r.json", "$ref": "s.json"},
+                "S": {"$id": "https://example.com/s.json", "type": "string"}
+            }},
+            "$ref": "#/x%20y/a~1b%25/R"
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_along_a_pointer_into_an_unknown_keyword_scopes_the_refs_under_it() {
+        let schema: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "x": {"R": {
+                "id": "https://example.com/r",
+                "definitions": {"I": {"$ref": "#/definitions/J"}, "J": {"type": "string"}}
+            }},
+            "properties": {"p": {"$ref": "#/x/R/definitions/I"}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!({"p": "s"}), json!({"p": 1})]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_entry_of_an_unknown_keyword_reaches_its_sibling_by_id() {
+        let schema: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "x": {
+                "R": {"id": "https://example.com/r", "allOf": [{"$ref": "s"}]},
+                "S": {"id": "https://example.com/s", "type": "string"}
+            },
+            "properties": {"p": {"$ref": "#/x/R"}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!({"p": "s"}), json!({"p": 1})]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_beside_a_ref_along_a_pointer_into_an_unknown_keyword_is_ignored() {
+        let schema: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "x": {"R": {
+                "$id": "https://example.com/r",
+                "$ref": "#/definitions/K",
+                "definitions": {"I": {"$ref": "#/definitions/J"}, "J": {"type": "string"}}
+            }},
+            "definitions": {"K": {}},
+            "properties": {"p": {"$ref": "#/x/R/definitions/I"}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![no_location("#/definitions/J", "/x/R/definitions/I")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn id_beside_a_ref_along_a_pointer_into_an_unknown_keyword_scopes_from_2019_09() {
+        let schema: Value = json!({
+            "x": {"R": {
+                "$id": "https://example.com/r",
+                "$ref": "#/$defs/K",
+                "$defs": {"I": {"$ref": "#/$defs/J"}, "J": {"type": "string"}, "K": {}}
+            }},
+            "properties": {"p": {"$ref": "#/x/R/$defs/I"}}
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!({"p": "s"}), json!({"p": 1})]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn errors_from_entries_of_an_unknown_keyword_follow_key_order_on_every_build() {
+        let schema: Value = json!({
+            "x": {
+                "c": {"$ref": "#/missing/c"},
+                "a": {"$ref": "#/missing/a"},
+                "b": {"$ref": "#/missing/b"}
+            },
+            "$ref": "#/x/b"
+        });
+        let errors = || unknown_keyword_verdicts(&schema, &[]);
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 2] = [
+            Err(vec![
+                no_location("#/missing/a", "/x/a"),
+                no_location("#/missing/b", "/x/b"),
+                no_location("#/missing/c", "/x/c"),
+            ]),
+            Err(vec![
+                no_location("#/missing/a", "/x/a"),
+                no_location("#/missing/b", "/x/b"),
+                no_location("#/missing/c", "/x/c"),
+            ]),
+        ];
+        let actual: [Result<Vec<bool>, Vec<RegistryError>>; 2] = [errors(), errors()];
         assert_eq!(expected, actual);
     }
 
