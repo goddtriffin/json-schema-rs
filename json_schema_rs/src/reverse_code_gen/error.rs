@@ -81,6 +81,17 @@ pub enum ReverseCodeGenError {
         /// resource naming it by its `$id`.
         reference: String,
     },
+    /// The schema of a `#[serde(flatten)]` field holds a keyword whose verdict depends on keys
+    /// serde never hands the field (the parent's own), and no rewrite of it leaves them out
+    /// exactly: `minProperties` or `maxProperties` beside a hidden key an object may lack (an
+    /// optional or aliased field), whose count is then unknown, or a `const` or `enum` with an
+    /// object value, which compares the whole object.
+    UnflattenableKeyword {
+        /// `minProperties`, `maxProperties`, `const` or `enum`.
+        keyword: String,
+        /// The hidden keys it would see: for a count, the ones an object may lack.
+        keys: Vec<String>,
+    },
     /// [`ReverseCodeGenSettings::definitions_path`](super::ReverseCodeGenSettings::definitions_path)
     /// is not a usable JSON Pointer for the target dialect.
     InvalidDefinitionsPath {
@@ -176,6 +187,11 @@ impl fmt::Display for ReverseCodeGenError {
                 f,
                 "`{keyword}` {reference:?} under #[serde(flatten)] may reject the parent's keys, \
                  and no copy of its target can be made to accept them"
+            ),
+            ReverseCodeGenError::UnflattenableKeyword { keyword, keys } => write!(
+                f,
+                "`{keyword}` under #[serde(flatten)] sees the parent's keys {keys:?}, which serde \
+                 never hands the flattened field, and cannot be written without them"
             ),
             ReverseCodeGenError::InvalidDefinitionsPath { path, reason } => {
                 write!(f, "definitions path {path:?} is not usable: {reason}")
@@ -284,6 +300,20 @@ mod tests {
         let actual: String = ReverseCodeGenError::UnflattenableReference {
             keyword: "$dynamicRef".to_string(),
             reference: "#meta".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unflattenable_keyword_display_names_the_keyword_and_keys() {
+        let expected: String = "`maxProperties` under #[serde(flatten)] sees the parent's keys \
+                                [\"name\"], which serde never hands the flattened field, and \
+                                cannot be written without them"
+            .to_string();
+        let actual: String = ReverseCodeGenError::UnflattenableKeyword {
+            keyword: "maxProperties".to_string(),
+            keys: vec!["name".to_string()],
         }
         .to_string();
         assert_eq!(expected, actual);

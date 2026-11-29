@@ -7,7 +7,7 @@
 mod compiled;
 pub(crate) mod content;
 mod defaults;
-mod ecma_regex;
+pub(crate) mod ecma_regex;
 mod equivalence;
 mod error;
 mod eval;
