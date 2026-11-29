@@ -420,19 +420,15 @@ fn rewrite_refs(
         let Value::Object(object) = node else {
             continue;
         };
-        let parent_dialect: Dialect = registry.dialect(parent);
-        let ignores_id: bool =
-            parent_dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref");
-        let id: Option<&str> = if ignores_id {
-            None
-        } else {
-            object.get(parent_dialect.id_keyword()).and_then(Value::as_str)
-        };
-        let base: Uri = match id.map(|id| resolve_uri(&base, id)) {
-            Some(Ok(resolved)) => without_fragment(&resolved),
-            _ => base,
-        };
+        // The base is the URI of the resource the schema is in, as the registry opened it: by
+        // the enclosing resource's id keyword, unless a draft 4–7 `$ref` sibling makes it
+        // ignored (2020-12 core §9.3), so a draft-4 `$id` moves no base.
         let scope: Scope = registry.enter_raw(parent, object);
+        let base: Uri = if scope == parent {
+            base
+        } else {
+            without_fragment(&registry.resources[scope.0].uri)
+        };
         let dialect: Dialect = registry.dialect(scope);
         for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
             if keyword != "$ref" && dialect.keyword(keyword).is_none() {
@@ -1442,6 +1438,42 @@ mod tests {
                 }),
             )],
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// The reference at `/properties/x/properties/y` of the bundle of a draft-4 root whose
+    /// subschema `x` carries `id_keyword: "sub/"` and references `reference`, the document
+    /// `https://example.com/schemas/e.json`, which its root `id` renames to
+    /// `https://example.com/%C3%A9`.
+    fn draft4_rewritten_reference_under(id_keyword: &str, reference: &str) -> Value {
+        let root: Value = json!({
+            "$schema": DRAFT4,
+            "properties": {"x": {
+                id_keyword: "sub/",
+                "properties": {"y": {"$ref": reference}}
+            }}
+        });
+        let bundled: Value = bundle(
+            &root,
+            &[(
+                "https://example.com/schemas/e.json",
+                json!({"$schema": DRAFT4, "id": "https://example.com/%C3%A9", "type": "string"}),
+            )],
+        );
+        bundled["properties"]["x"]["properties"]["y"]["$ref"].clone()
+    }
+
+    #[test]
+    fn draft4_stray_dollar_id_moves_no_rewrite_base() {
+        let expected: Value = json!("../%C3%A9");
+        let actual: Value = draft4_rewritten_reference_under("$id", "e.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_moves_the_rewrite_base() {
+        let expected: Value = json!("../../%C3%A9");
+        let actual: Value = draft4_rewritten_reference_under("id", "../e.json");
         assert_eq!(expected, actual);
     }
 
