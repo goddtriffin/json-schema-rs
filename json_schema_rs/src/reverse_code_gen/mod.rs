@@ -2539,9 +2539,10 @@ fn for_each_ref_of(
 
 /// Whether `schema` declares an identifier at any depth (nested resources included): an `$id`
 /// (draft-04 `id` where draft 4 reads the schema) that starts a resource or names an anchor, an
-/// `$anchor`, a `$dynamicAnchor`, or `"$recursiveAnchor": true`. A copy of such a schema
-/// written beside it would declare it twice. An empty `$id` (`""`, `"#"`) and
-/// `"$recursiveAnchor": false` name nothing.
+/// `$anchor`, a `$dynamicAnchor`, or `"$recursiveAnchor": true` where the schema is read as
+/// 2019-09 (or an unknown draft). A copy of such a schema written beside it would declare it
+/// twice. An empty `$id` (`""`, `"#"`) and `"$recursiveAnchor": false` name nothing, and so does
+/// `$recursiveAnchor` in any other draft, where it is an unknown keyword.
 ///
 /// Subschemas are found as [`drop_ids_beside_refs`] finds them: raw (extension) ones by
 /// [`anchors::Tables`] for `target` (the 2020-12 model's table, then the target's:
@@ -2623,7 +2624,10 @@ fn names_identifier<'v>(
         || ["$anchor", "$dynamicAnchor"]
             .iter()
             .any(|keyword: &&str| get(keyword).is_some_and(serde_json::Value::is_string))
-        || get("$recursiveAnchor") == Some(&serde_json::Value::Bool(true))
+        || (get("$recursiveAnchor") == Some(&serde_json::Value::Bool(true))
+            && reading
+                .dialect
+                .is_none_or(|dialect: Dialect| dialect.keyword("$recursiveAnchor").is_some()))
 }
 
 /// A `$defs` or `definitions` entry taken out of a standalone schema by [`flatten_defs`].
@@ -15183,7 +15187,7 @@ mod tests {
             [false, false],
             [false, false],
             [false, false],
-            [true, true],
+            [false, false],
             [true, true],
             [true, true],
             [true, true],
@@ -15200,6 +15204,61 @@ mod tests {
                 })
             })
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `"$recursiveAnchor": true` declares an identifier only where the schema is read as
+    /// 2019-09, or in an unknown draft (`OpenAPI` 3.0, no target).
+    #[test]
+    fn declares_identifier_counts_a_true_recursive_anchor_only_in_2019_09() {
+        let expected: [bool; 6] = [false, false, false, true, false, true];
+        let actual: [bool; 6] = [
+            Some(SpecVersion::Draft04),
+            Some(SpecVersion::Draft06),
+            Some(SpecVersion::Draft07),
+            Some(SpecVersion::Draft201909),
+            Some(SpecVersion::Draft202012),
+            None,
+        ]
+        .map(|target: Option<SpecVersion>| {
+            let mut schema: JsonSchema =
+                serde_json::from_value(serde_json::json!({"$recursiveAnchor": true}))
+                    .expect("a schema");
+            declares_identifier(&mut schema, target)
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// An embedded `$schema` decides, typed or raw: a 2019-09 resource on a 2020-12 target
+    /// declares its `$recursiveAnchor`, a 2020-12 one on a 2019-09 target does not.
+    #[test]
+    fn declares_identifier_reads_a_recursive_anchor_in_an_embedded_schemas_draft() {
+        let expected: [bool; 4] = [true, true, false, false];
+        let embedded = |schema: &str, keyword: &str| -> serde_json::Value {
+            let inner: serde_json::Value =
+                serde_json::json!({"$schema": schema, "$recursiveAnchor": true});
+            if keyword == "properties" {
+                serde_json::json!({"properties": {"x": inner}})
+            } else {
+                serde_json::json!({keyword: inner})
+            }
+        };
+        let actual: [bool; 4] = [
+            (
+                embedded(SCHEMA_2019_09, "properties"),
+                SpecVersion::Draft202012,
+            ),
+            (embedded(SCHEMA_2019_09, "not"), SpecVersion::Draft202012),
+            (
+                embedded(SCHEMA_2020_12, "properties"),
+                SpecVersion::Draft201909,
+            ),
+            (embedded(SCHEMA_2020_12, "not"), SpecVersion::Draft201909),
+        ]
+        .map(|(schema, target): (serde_json::Value, SpecVersion)| {
+            let mut schema: JsonSchema = serde_json::from_value(schema).expect("a schema");
+            declares_identifier(&mut schema, Some(target))
+        });
         assert_eq!(expected, actual);
     }
 
@@ -15222,6 +15281,19 @@ mod tests {
         let expected: Vec<bool> = vec![true; ALL_TARGETS.len()];
         let standalone: serde_json::Value =
             serde_json::json!({"properties": {"x": {"$id": "#", "type": "string"}}});
+        let actual: Vec<bool> = ALL_TARGETS
+            .iter()
+            .map(|target: &TargetDialect| written_in_place_twice(*target, &standalone))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Outside 2019-09 `$recursiveAnchor` is an unknown keyword: a copy declares nothing twice.
+    #[test]
+    fn a_true_recursive_anchor_is_written_in_place_outside_2019_09() {
+        let expected: Vec<bool> = vec![true, true, true, false, true, true];
+        let standalone: serde_json::Value =
+            serde_json::json!({"$recursiveAnchor": true, "type": "string"});
         let actual: Vec<bool> = ALL_TARGETS
             .iter()
             .map(|target: &TargetDialect| written_in_place_twice(*target, &standalone))
@@ -16411,13 +16483,12 @@ mod tests {
         let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = vec![
             Ok(serde_json::json!({
                 "$schema": "http://json-schema.org/draft-06/schema#",
-                "definitions": {"Inlined": {
-                    "$recursiveAnchor": true,
-                    "properties": {"next": {"$recursiveRef": "#"}}
-                }},
                 "properties": {
                     "a": {"type": "integer"},
-                    "s": {"$ref": "#/definitions/Inlined"}
+                    "s": {
+                        "$recursiveAnchor": true,
+                        "properties": {"next": {"$recursiveRef": "#"}}
+                    }
                 },
                 "type": "object"
             })),

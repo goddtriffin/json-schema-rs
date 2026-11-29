@@ -2053,8 +2053,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
             if self.uses_recursive_ref
                 && !recursive_anchors.contains_key(&scope)
                 && let Ok(resolved) = self.registry.resolve(scope, "#")
+                && self.registry.has_recursive_anchor(&resolved)
                 && let SchemaRef::Object(root) = resolved.schema
-                && root.extensions.get("$recursiveAnchor") == Some(&Value::Bool(true))
             {
                 let location: usize = self.target_location(resolved.pointer);
                 let id: NodeId = self.node_for(Source::Typed(root), resolved.scope, location);
@@ -2796,11 +2796,10 @@ impl<'r, 'a> Compiler<'r, 'a> {
         if let Some(ref_str) = parts.recursive_ref
             && let Some(fallback) = self.reference(ref_str, scope, location)
         {
-            let bookended: bool = matches!(
-                self.registry.resolve(scope, ref_str).map(|r| r.schema),
-                Ok(SchemaRef::Object(target))
-                    if target.extensions.get("$recursiveAnchor") == Some(&Value::Bool(true))
-            );
+            let bookended: bool = self
+                .registry
+                .resolve(scope, ref_str)
+                .is_ok_and(|target| self.registry.has_recursive_anchor(&target));
             if bookended {
                 self.uses_recursive_ref = true;
                 self.uses_dynamic_scope = true;

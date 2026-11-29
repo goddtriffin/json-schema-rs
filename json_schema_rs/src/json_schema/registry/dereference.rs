@@ -433,17 +433,13 @@ impl Registry<'_> {
     /// outermost resource that has it too; otherwise the static target (2019-09 core
     /// §8.2.4.2).
     fn recursive_target<'s>(&'s self, resolved: Resolved<'s>, scopes: &[Scope]) -> Resolved<'s> {
-        let anchored = |schema: SchemaRef<'_>| -> bool {
-            matches!(schema, SchemaRef::Object(root)
-                if root.extensions.get("$recursiveAnchor") == Some(&Value::Bool(true)))
-        };
-        if !anchored(resolved.schema) {
+        if !self.has_recursive_anchor(&resolved) {
             return resolved;
         }
         scopes
             .iter()
             .filter_map(|scope| self.resolve(*scope, "#").ok())
-            .find(|target| anchored(target.schema))
+            .find(|target| self.has_recursive_anchor(target))
             .unwrap_or(resolved)
     }
 
