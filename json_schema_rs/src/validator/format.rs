@@ -753,20 +753,24 @@ fn ipv6_group_count(bytes: &[u8], ipv4_tail_allowed: bool) -> Option<usize> {
 
 // --- URI templates (RFC 6570) -------------------------------------------------------------------
 
-/// RFC 3987 `ucschar` or `iprivate`.
+/// RFC 3987 `ucschar` or `iprivate`: `ucschar` is `%xA0-D7FF / %xF900-FDCF / %xFDF0-FFEF` and
+/// each supplementary plane's `%xN0000-NFFFD`, except plane 14, which starts at `%xE1000` (the
+/// tag characters `%xE0000-E0FFF` are excluded); `iprivate` is `%xE000-F8FF / %xF0000-FFFFD /
+/// %x100000-10FFFD`.
 fn is_ucschar_or_iprivate(character: char) -> bool {
     let code_point: u32 = u32::from(character);
     let plane_offset: u32 = code_point & 0xFFFF;
     match code_point {
         0xA0..=0xD7FF | 0xE000..=0xFDCF | 0xFDF0..=0xFFEF => true,
+        0xE_0000..=0xE_0FFF => false,
         0x1_0000..=0x10_FFFF => plane_offset <= 0xFFFD,
         _ => false,
     }
 }
 
-/// RFC 6570 level 4 URI template: literals (URI characters other than space, `"`, `'`, `<`,
-/// `>`, `\`, `^`, the backtick, `{`, `|` and `}`, plus
-/// `ucschar` / `iprivate` and percent-encodings) and `{` expressions `}` of an optional operator
+/// RFC 6570 level 4 URI template: literals (printable ASCII other than space, `"`, `%`, `<`,
+/// `>`, `\`, `^`, the backtick, `{`, `|` and `}`, plus `ucschar` / `iprivate` and
+/// percent-encodings; `'` is a literal since Verified Errata 6937 to section 2.1) and `{` expressions `}` of an optional operator
 /// and comma-separated variables, each a dotted name of `ALPHA` / `DIGIT` / `_` / percent-encoded
 /// characters with an optional `:1-9999` prefix or `*` explode modifier.
 fn is_valid_uri_template(value: &str) -> bool {
@@ -779,8 +783,7 @@ fn is_valid_uri_template(value: &str) -> bool {
             b'%' => percent_encoded_end(bytes, at),
             0x21
             | 0x23..=0x24
-            | 0x26
-            | 0x28..=0x3B
+            | 0x26..=0x3B
             | 0x3D
             | 0x3F..=0x5B
             | 0x5D
@@ -1782,6 +1785,117 @@ mod tests {
     fn uri_template_rejects_empty_expression() {
         let expected: bool = false;
         let actual: bool = Format::UriTemplate.is_valid("{}");
+        assert_eq!(expected, actual);
+    }
+
+    /// RFC 6570 section 2.1 (with Verified Errata 6937): a literal is any ASCII character except
+    /// CTL, SP, DQUOTE, `%` (aside from pct-encoded), `<`, `>`, `\`, `^`, the backtick, `{`, `|`
+    /// and `}`. Every ASCII character, as a one-character template.
+    #[test]
+    fn uri_template_ascii_literals_follow_rfc_6570_with_errata_6937() {
+        let excluded: &[u8] = b" \"%<>\\^`{|}";
+        let expected: Vec<(char, bool)> = (0u8..=0x7F)
+            .map(|byte| {
+                let is_ctl: bool = byte < 0x20 || byte == 0x7F;
+                (char::from(byte), !is_ctl && !excluded.contains(&byte))
+            })
+            .collect();
+        let actual: Vec<(char, bool)> = (0u8..=0x7F)
+            .map(|byte| {
+                let character: char = char::from(byte);
+                (
+                    character,
+                    Format::UriTemplate.is_valid(&character.to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn uri_template_accepts_apostrophe_in_literal() {
+        let expected: Vec<bool> = vec![true; 4];
+        let actual: Vec<bool> = ["a'b", "'", "'{a}'", "http://example.com/it's/{name}"]
+            .iter()
+            .map(|template| Format::UriTemplate.is_valid(template))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `'` is a literal character, not a `varchar`, so it stays invalid inside an expression.
+    #[test]
+    fn uri_template_rejects_apostrophe_in_expression() {
+        let expected: Vec<bool> = vec![false; 3];
+        let actual: Vec<bool> = ["{a'b}", "{'}", "{+a,'}"]
+            .iter()
+            .map(|template| Format::UriTemplate.is_valid(template))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn uri_template_percent_encodings_in_literals() {
+        let expected: Vec<(&str, bool)> = vec![
+            ("%27", true),
+            ("a%2Fb", true),
+            ("%", false),
+            ("%2", false),
+            ("%G0", false),
+            ("a%b", false),
+        ];
+        let actual: Vec<(&str, bool)> = expected
+            .iter()
+            .map(|&(template, _)| (template, Format::UriTemplate.is_valid(template)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// RFC 6570 literals take RFC 3987 `ucschar` and `iprivate`: the edges of each range, and
+    /// plane 14's tag characters (`U+E0000` to `U+E0FFF`), which `ucschar` leaves out.
+    #[test]
+    fn uri_template_non_ascii_literals_follow_ucschar_and_iprivate() {
+        let expected: Vec<(char, bool)> = vec![
+            ('\u{9F}', false),
+            ('\u{A0}', true),
+            ('\u{D7FF}', true),
+            ('\u{E000}', true),
+            ('\u{F8FF}', true),
+            ('\u{F900}', true),
+            ('\u{FDCF}', true),
+            ('\u{FDD0}', false),
+            ('\u{FDEF}', false),
+            ('\u{FDF0}', true),
+            ('\u{FFEF}', true),
+            ('\u{FFF0}', false),
+            ('\u{FFFD}', false),
+            ('\u{10000}', true),
+            ('\u{1FFFD}', true),
+            ('\u{1FFFE}', false),
+            ('\u{20000}', true),
+            ('\u{DFFFD}', true),
+            ('\u{DFFFE}', false),
+            ('\u{E0000}', false),
+            ('\u{E0001}', false),
+            ('\u{E0FFF}', false),
+            ('\u{E1000}', true),
+            ('\u{EFFFD}', true),
+            ('\u{EFFFE}', false),
+            ('\u{F0000}', true),
+            ('\u{FFFFD}', true),
+            ('\u{FFFFE}', false),
+            ('\u{100000}', true),
+            ('\u{10FFFD}', true),
+            ('\u{10FFFF}', false),
+        ];
+        let actual: Vec<(char, bool)> = expected
+            .iter()
+            .map(|&(character, _)| {
+                (
+                    character,
+                    Format::UriTemplate.is_valid(&format!("a{character}b")),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

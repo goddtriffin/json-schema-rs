@@ -464,6 +464,17 @@ fn in_place_ref_loop_schema_accepts_matching_branch() {
     assert_eq!(expected, actual);
 }
 
+/// RFC 6570 section 2.1 as corrected by Verified Errata 6937: `'` is allowed in a literal.
+#[test]
+fn uri_template_accepts_apostrophe_in_literal() {
+    let expected: bool = true;
+    let actual: bool = is_valid(
+        r#"{"$schema": "http://json-schema.org/draft-07/schema#", "format": "uri-template"}"#,
+        r#""a'b""#,
+    );
+    assert_eq!(expected, actual);
+}
+
 // --- #330: idn-hostname skips the UTS 46 mapping and the RFC 5893 Bidi rule ---
 
 /// Draft 7 asserts `format`, so these see the verdict, not an annotation.
@@ -486,21 +497,6 @@ fn idn_hostname_rejects_left_to_right_label_with_right_to_left_letter() {
     known_failure(330, || {
         let expected: bool = false;
         let actual: bool = is_valid(IDN_HOSTNAME_SCHEMA, r#""a\u05d0""#);
-        assert_eq!(expected, actual);
-    });
-}
-
-// --- #331: uri-template rejects an apostrophe in a literal ---
-
-/// RFC 6570 section 2.1 as corrected by Verified Errata 6937: `'` is allowed in a literal.
-#[test]
-fn uri_template_accepts_apostrophe_in_literal() {
-    known_failure(331, || {
-        let expected: bool = true;
-        let actual: bool = is_valid(
-            r#"{"$schema": "http://json-schema.org/draft-07/schema#", "format": "uri-template"}"#,
-            r#""a'b""#,
-        );
         assert_eq!(expected, actual);
     });
 }
