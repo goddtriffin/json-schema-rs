@@ -2996,6 +2996,135 @@ fn format_in_raw_subschema_is_asserted_in_draft_7() {
     assert_eq!(expected, actual);
 }
 
+/// The drafts, oldest first.
+const FORMAT_DRAFTS: [SpecVersion; 5] = [
+    SpecVersion::Draft04,
+    SpecVersion::Draft06,
+    SpecVersion::Draft07,
+    SpecVersion::Draft201909,
+    SpecVersion::Draft202012,
+];
+
+/// Every built-in format: its name, the index in [`FORMAT_DRAFTS`] of the first draft whose
+/// specification defines it (each later draft keeps it), a member and a non-member.
+const FORMAT_SAMPLES: [(&str, usize, &str, &str); 19] = [
+    (
+        "date-time",
+        0,
+        "2024-01-31T08:30:06.25+05:30",
+        "2024-01-31T08:30:06",
+    ),
+    (
+        "email",
+        0,
+        "joe.bloggs@example.com",
+        "joe.bloggs.example.com",
+    ),
+    ("hostname", 0, "www.example.com", "-www.example.com"),
+    ("ipv4", 0, "192.168.0.1", "256.256.256.256"),
+    ("ipv6", 0, "::ffff:192.168.0.1", "12345::"),
+    ("uri", 0, "http://example.com/a?b=c#d", "//example.com/a"),
+    ("json-pointer", 1, "/foo/0/a~1b", "foo/0"),
+    ("uri-reference", 1, "../a/b?c", "\\\\WINDOWS\\share"),
+    (
+        "uri-template",
+        1,
+        "http://example.com/{id}",
+        "http://example.com/{id",
+    ),
+    ("date", 2, "2024-02-29", "2023-02-29"),
+    ("time", 2, "08:30:06Z", "08:30:06"),
+    (
+        "idn-email",
+        2,
+        "\u{c2e4}\u{b840}@example.com",
+        "\u{c2e4}\u{b840}.example.com",
+    ),
+    (
+        "idn-hostname",
+        2,
+        "\u{c2e4}\u{b840}.\u{d14c}\u{c2a4}\u{d2b8}",
+        "a\u{5d0}",
+    ),
+    ("iri", 2, "http://\u{e9}xample.com/\u{3c0}", "/\u{3c0}"),
+    ("iri-reference", 2, "/\u{3c0}?\u{e9}", "\\\\WINDOWS\\\u{e9}"),
+    ("regex", 2, "^a+(b|c)$", "^(abc]"),
+    ("relative-json-pointer", 2, "1/foo", "/foo"),
+    ("duration", 3, "P4DT12H30M5S", "PT"),
+    (
+        "uuid",
+        3,
+        "2eb8aa08-aa98-11ea-b4aa-73b441d16380",
+        "2eb8aa08aa9811eab4aa73b441d16380",
+    ),
+];
+
+/// Per draft and format: whether the member and the non-member are valid against
+/// `{"format": <name>}`, with `mode` (`None`: the draft's default).
+fn format_matrix(mode: Option<FormatMode>) -> Vec<(SpecVersion, &'static str, bool, bool)> {
+    let mut verdicts: Vec<(SpecVersion, &'static str, bool, bool)> = Vec::new();
+    for version in FORMAT_DRAFTS {
+        let settings: JsonSchemaSettings = JsonSchemaSettings {
+            format_mode: mode,
+            ..JsonSchemaSettings::builder()
+                .default_spec_version(version)
+                .build()
+        };
+        for (name, _, member, non_member) in FORMAT_SAMPLES {
+            let schema: JsonSchema = schema_with(&json!({ "format": name }).to_string(), &settings);
+            verdicts.push((
+                version,
+                name,
+                validate_usable(&schema, &json!(member)).is_ok(),
+                validate_usable(&schema, &json!(non_member)).is_ok(),
+            ));
+        }
+    }
+    verdicts
+}
+
+/// The verdicts [`format_matrix`] should give, where `asserts(draft index, first draft index)`
+/// says whether the format is checked.
+fn expected_format_matrix(
+    asserts: impl Fn(usize, usize) -> bool,
+) -> Vec<(SpecVersion, &'static str, bool, bool)> {
+    let mut verdicts: Vec<(SpecVersion, &'static str, bool, bool)> = Vec::new();
+    for (index, version) in FORMAT_DRAFTS.into_iter().enumerate() {
+        for (name, first, _, _) in FORMAT_SAMPLES {
+            verdicts.push((version, name, true, !asserts(index, first)));
+        }
+    }
+    verdicts
+}
+
+/// Asserted, every format accepts its member everywhere and rejects its non-member in exactly
+/// the drafts that define it; in an earlier draft it is an unknown format, which is ignored.
+#[test]
+fn every_format_asserted_rejects_non_members_only_in_drafts_defining_it() {
+    let expected: Vec<(SpecVersion, &str, bool, bool)> =
+        expected_format_matrix(|draft, first| draft >= first);
+    let actual: Vec<(SpecVersion, &str, bool, bool)> = format_matrix(Some(FormatMode::Assertion));
+    assert_eq!(expected, actual);
+}
+
+/// As an annotation, no format rejects anything, in any draft.
+#[test]
+fn every_format_as_annotation_accepts_every_string_in_every_draft() {
+    let expected: Vec<(SpecVersion, &str, bool, bool)> = expected_format_matrix(|_, _| false);
+    let actual: Vec<(SpecVersion, &str, bool, bool)> = format_matrix(Some(FormatMode::Annotation));
+    assert_eq!(expected, actual);
+}
+
+/// With no setting, drafts 4, 6 and 7 assert every format they define, and 2019-09 and 2020-12
+/// only annotate.
+#[test]
+fn every_format_follows_each_drafts_default_format_mode() {
+    let expected: Vec<(SpecVersion, &str, bool, bool)> =
+        expected_format_matrix(|draft, first| draft >= first && draft <= 2);
+    let actual: Vec<(SpecVersion, &str, bool, bool)> = format_matrix(None);
+    assert_eq!(expected, actual);
+}
+
 // --- contentEncoding / contentMediaType ---
 
 fn invalid_encoding(value: &str) -> ValidationResult {

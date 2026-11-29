@@ -219,7 +219,11 @@ else
     echo "==> bowtie suite ${draft} (${#IMPLEMENTATIONS[@]} implementations)"
     run_bowtie "${REPORTS_DIR}/suite/${draft}.jsonl" \
       suite -D "${draft}" $(implementation_args) "${SUITE_DIR}/validation/tests"
-    # `bowtie suite <dir>` runs only the directory's own files, so optional/ is its own run.
+    # `bowtie suite <dir>` reads only the directory's own files, not its subdirectories, so
+    # optional/ is its own run. The format tests are the top-level format-*.json files, in the
+    # first run, but Bowtie keeps only the cases whose tags it expects for the dialect: it drops
+    # every `format-assertion` case for drafts 4 to 2020-12 (and every `format-annotation` case
+    # before 2019-09). `make test` runs all of them (json_schema_rs/tests/json_schema_test_suite.rs).
     drop_required_suite_only_competitors
     echo "==> bowtie suite ${draft} (optional, ${#IMPLEMENTATIONS[@]} implementations)"
     run_bowtie "${REPORTS_DIR}/suite/${draft}__optional.jsonl" \
