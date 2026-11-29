@@ -873,9 +873,10 @@ Exit codes: `0` every payload conforms; `1` a payload does not (one line per err
 stderr, or the `--output` JSON on stdout); `2` no verdict for a payload, because a schema
 document or the payload could not be read or parsed, the schema cannot be used (one
 `schema error:` line per problem), or the result could not be written to stdout. Every
-subcommand treats a reader of stdout that stops early (`| head`) as a normal end: the rest of
-the output is dropped, nothing is printed about it, and the exit code is the one the run
-would have had anyway.
+subcommand treats a reader of stdout or stderr that stops early (`| head`, `2>&1 | head`) as
+a normal end: the rest of the output is dropped, nothing is printed about it, and the exit
+code is the one the run would have had anyway. A stderr that cannot be written for any other
+reason is ignored the same way, since stderr is where the error would be reported.
 
 Coming from another validator's CLI: `jsonschema-cli validate schema.json -i a.json -i b.json`
 and `boon schema.json a.json b.json` become `jsonschemars validate -s schema.json -p a.json

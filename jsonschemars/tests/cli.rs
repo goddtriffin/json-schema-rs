@@ -7024,3 +7024,395 @@ fn cli_validate_output_to_a_full_stdout_reports_the_write_error() {
     );
     assert_eq!(expected, actual);
 }
+
+// --- A reader of stderr that stops early (`jsonschemars ... 2>&1 | head`) ---
+
+/// Runs `command` with its stderr on a pipe whose reader reads `read` bytes and then closes
+/// it, and returns the exit code and stdout.
+fn exit_with_stderr_closed_after(command: &mut Command, read: usize) -> (Option<i32>, String) {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jsonschemars");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut start: Vec<u8> = vec![0; read];
+    std::io::Read::read_exact(&mut stderr, &mut start).expect("read the start of stderr");
+    drop(stderr);
+    let output = child.wait_with_output().expect("wait for jsonschemars");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// Runs `command` with stdout and stderr on one pipe (`2>&1`) whose reader reads `read` bytes
+/// and then closes it, and returns the exit code.
+fn exit_with_both_closed_after(mut command: Command, read: usize) -> Option<i32> {
+    let (mut reader, writer) = std::io::pipe().expect("create a pipe");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone().expect("clone the pipe's writer"))
+        .stderr(writer)
+        .spawn()
+        .expect("run jsonschemars");
+    // The command holds the parent's copies of the writer; the reader only sees the end of
+    // the output once they are closed.
+    drop(command);
+    let mut start: Vec<u8> = vec![0; read];
+    std::io::Read::read_exact(&mut reader, &mut start).expect("read the start of the output");
+    drop(reader);
+    child.wait().expect("wait for jsonschemars").code()
+}
+
+/// Files for the closed-stderr tests, each making stderr larger than a pipe buffer: an array
+/// payload with one error per item against `strings.json`, a `$schema` URI that is unknown and
+/// longer than a pipe buffer (one `warning:` line, then a valid verdict), a schema whose
+/// `type` is not a type name and is echoed in its load error, and a schema with one dangling
+/// `$ref` per item of `anyOf` (one `schema error:` line each).
+struct ClosedStderrFixture {
+    dir: tempfile::TempDir,
+}
+
+impl ClosedStderrFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let big: String = "x".repeat(MORE_THAN_A_PIPE_BUFFER);
+        fs::write(
+            dir.path().join("strings.json"),
+            r#"{"items":{"type":"string"}}"#,
+        )
+        .expect("write schema");
+        fs::write(dir.path().join("titled.json"), r#"{"items":{"title":"t"}}"#)
+            .expect("write schema");
+        fs::write(
+            dir.path().join("unknown.json"),
+            format!(r#"{{"$schema":"https://example.com/{big}","items":{{"title":"t"}}}}"#),
+        )
+        .expect("write schema");
+        fs::write(
+            dir.path().join("badtype.json"),
+            format!(r#"{{"type":"{big}"}}"#),
+        )
+        .expect("write schema");
+        let refs: Vec<String> = (0..20_000)
+            .map(|i| format!(r##"{{"$ref":"#/nope{i}"}}"##))
+            .collect();
+        fs::write(
+            dir.path().join("dangling.json"),
+            format!(r#"{{"anyOf":[{}]}}"#, refs.join(",")),
+        )
+        .expect("write schema");
+        let items: Vec<u32> = vec![1; 20_000];
+        fs::write(
+            dir.path().join("items.json"),
+            serde_json::to_string(&items).expect("serialize items"),
+        )
+        .expect("write payload");
+        fs::write(dir.path().join("strs.json"), r#"["a"]"#).expect("write payload");
+        ClosedStderrFixture { dir }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(jsonschemars_bin());
+        command.current_dir(self.dir.path()).args(args);
+        command
+    }
+}
+
+const INVALID_LINES: [&str; 5] = ["validate", "-s", "strings.json", "-p", "items.json"];
+const VALID_WITH_WARNING: [&str; 5] = ["validate", "-s", "unknown.json", "-p", "items.json"];
+const SEVERAL_INVALID: [&str; 7] = [
+    "validate",
+    "-s",
+    "strings.json",
+    "-p",
+    "items.json",
+    "-p",
+    "items.json",
+];
+const SEVERAL_VALID_AND_INVALID: [&str; 7] = [
+    "validate",
+    "-s",
+    "strings.json",
+    "-p",
+    "strs.json",
+    "-p",
+    "items.json",
+];
+const SEVERAL_WITH_NO_VERDICT: [&str; 7] = [
+    "validate",
+    "-s",
+    "strings.json",
+    "-p",
+    "items.json",
+    "-p",
+    "missing.json",
+];
+const VALIDATE_SCHEMA_LOAD_ERROR: [&str; 5] =
+    ["validate", "-s", "badtype.json", "-p", "items.json"];
+const VALIDATE_RESOURCE_LOAD_ERROR: [&str; 7] = [
+    "validate",
+    "-s",
+    "titled.json",
+    "-r",
+    "badtype.json",
+    "-p",
+    "items.json",
+];
+const GENERATE_LOAD_ERROR: [&str; 5] = ["generate", "rust", "-o", "out", "badtype.json"];
+const BUNDLE_SCHEMA_PROBLEMS: [&str; 2] = ["bundle", "dangling.json"];
+const BUNDLE_LOAD_ERROR: [&str; 2] = ["bundle", "badtype.json"];
+const CANONICALIZE_RESOURCE_LOAD_ERROR: [&str; 4] =
+    ["canonicalize", "titled.json", "-r", "badtype.json"];
+
+/// The exit code and stdout of `args` when the reader of stderr closes it after 10 bytes.
+fn stderr_closed_after_ten_bytes(args: &[&str]) -> (Option<i32>, String) {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    exit_with_stderr_closed_after(&mut fixture.command(args), 10)
+}
+
+/// The exit code of `args` when stdout and stderr share one pipe (`2>&1`) whose reader closes
+/// it after 10 bytes.
+fn both_closed_after_ten_bytes(args: &[&str]) -> Option<i32> {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    exit_with_both_closed_after(fixture.command(args), 10)
+}
+
+/// The verdict survives the closed pipe: one error line per item, then exit `1`.
+#[test]
+fn cli_validate_invalid_payload_to_a_closed_stderr_exits_one() {
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&INVALID_LINES);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_invalid_payload_to_a_closed_stdout_and_stderr_exits_one() {
+    let expected: Option<i32> = Some(1);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&INVALID_LINES);
+    assert_eq!(expected, actual);
+}
+
+/// A `warning:` line that cannot be written does not change the valid verdict.
+#[test]
+fn cli_validate_valid_payload_with_a_warning_to_a_closed_stderr_exits_zero() {
+    let expected: (Option<i32>, String) = (Some(0), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&VALID_WITH_WARNING);
+    assert_eq!(expected, actual);
+}
+
+/// The warning on stderr and the `--output` annotations on stdout both outgrow the pipe.
+#[test]
+fn cli_validate_valid_output_with_a_warning_to_a_closed_stdout_and_stderr_exits_zero() {
+    let expected: Option<i32> = Some(0);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&[
+        "validate",
+        "-s",
+        "unknown.json",
+        "--output",
+        "basic",
+        "-p",
+        "items.json",
+    ]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_several_invalid_payloads_to_a_closed_stderr_exits_one() {
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&SEVERAL_INVALID);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_several_invalid_payloads_to_a_closed_stdout_and_stderr_exits_one() {
+    let expected: Option<i32> = Some(1);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&SEVERAL_INVALID);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_valid_and_invalid_payloads_to_a_closed_stderr_exits_one() {
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&SEVERAL_VALID_AND_INVALID);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_valid_and_invalid_payloads_to_a_closed_stdout_and_stderr_exits_one() {
+    let expected: Option<i32> = Some(1);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&SEVERAL_VALID_AND_INVALID);
+    assert_eq!(expected, actual);
+}
+
+/// The worst verdict still wins after stderr closes during the first payload's errors.
+#[test]
+fn cli_validate_payloads_with_no_verdict_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&SEVERAL_WITH_NO_VERDICT);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_payloads_with_no_verdict_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&SEVERAL_WITH_NO_VERDICT);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_schema_load_error_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&VALIDATE_SCHEMA_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_schema_load_error_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&VALIDATE_SCHEMA_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_resource_load_error_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) =
+        stderr_closed_after_ten_bytes(&VALIDATE_RESOURCE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_resource_load_error_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&VALIDATE_RESOURCE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_load_error_to_a_closed_stderr_exits_one() {
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&GENERATE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_load_error_to_a_closed_stdout_and_stderr_exits_one() {
+    let expected: Option<i32> = Some(1);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&GENERATE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_schema_problems_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&BUNDLE_SCHEMA_PROBLEMS);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_schema_problems_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&BUNDLE_SCHEMA_PROBLEMS);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_load_error_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) = stderr_closed_after_ten_bytes(&BUNDLE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_load_error_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&BUNDLE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_canonicalize_resource_load_error_to_a_closed_stderr_exits_two() {
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) =
+        stderr_closed_after_ten_bytes(&CANONICALIZE_RESOURCE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_canonicalize_resource_load_error_to_a_closed_stdout_and_stderr_exits_two() {
+    let expected: Option<i32> = Some(2);
+    let actual: Option<i32> = both_closed_after_ten_bytes(&CANONICALIZE_RESOURCE_LOAD_ERROR);
+    assert_eq!(expected, actual);
+}
+
+/// A transform's own failure (`1`, the result cannot be written to `-o`) keeps its exit code
+/// when its one error line cannot be written. The line is smaller than a pipe buffer, so the
+/// write either fails at once or lands in the buffer; both end the same way.
+#[test]
+fn cli_canonicalize_write_failure_to_a_stderr_closed_before_reading_exits_one() {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = exit_with_stderr_closed_after(
+        &mut fixture.command(&["canonicalize", "titled.json", "-o", "no-such-dir/out.json"]),
+        0,
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A usage error (clap's message, exit `2`) keeps its exit code when stderr is closed.
+#[test]
+fn cli_usage_error_to_a_stderr_closed_before_reading_exits_two() {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) =
+        exit_with_stderr_closed_after(&mut fixture.command(&["validate", "--no-such-flag"]), 0);
+    assert_eq!(expected, actual);
+}
+
+/// Any other stderr error has nowhere to be reported, so it changes nothing: `/dev/full` fails
+/// every write with `ENOSPC`, and the verdict is still `1`.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_validate_invalid_payload_to_a_full_stderr_exits_one() {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    let full: fs::File = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = fixture
+        .command(&INVALID_LINES)
+        .stderr(Stdio::from(full))
+        .output()
+        .expect("run jsonschemars");
+    let expected: (Option<i32>, String) = (Some(1), String::new());
+    let actual: (Option<i32>, String) = (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The transform counterpart: schema problems on a full stderr still exit `2`.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_bundle_schema_problems_to_a_full_stderr_exits_two() {
+    let fixture: ClosedStderrFixture = ClosedStderrFixture::new();
+    let full: fs::File = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = fixture
+        .command(&BUNDLE_SCHEMA_PROBLEMS)
+        .stderr(Stdio::from(full))
+        .output()
+        .expect("run jsonschemars");
+    let expected: (Option<i32>, String) = (Some(2), String::new());
+    let actual: (Option<i32>, String) = (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    );
+    assert_eq!(expected, actual);
+}
