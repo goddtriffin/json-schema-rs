@@ -52,6 +52,8 @@ test: ## runs tests twice: every feature but arbitrary-precision (64-bit numbers
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features generated-types
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen,generated-types
+	# Default features too (a plain `cargo test --workspace`), where tests that assume a feature fail.
+	cargo test
 	cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	cargo test --all-features
 
