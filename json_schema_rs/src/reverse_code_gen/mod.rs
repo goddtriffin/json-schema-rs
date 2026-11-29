@@ -13,6 +13,7 @@ mod generated;
 mod ref_tails;
 mod resource_uri;
 mod settings;
+mod upgrade;
 
 pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
 pub use generated::{GeneratedSchema, GeneratedSchemaResult};
@@ -956,8 +957,19 @@ impl SchemaGenerator {
     /// and its `$ref` keeps resolving where it did. The dialect is the one the schema's own
     /// `$schema` (or the nearest enclosing one) names, else the target's; under a `$schema`
     /// this crate does not know, nothing is dropped.
+    ///
+    /// A schema that is not a resource and whose `$schema` names a draft this crate knows is
+    /// read in that draft, not the target's: it is rewritten into the 2020-12 schema that
+    /// accepts the same instances (an array `items` becomes `prefixItems`, a keyword its draft
+    /// does not define is dropped), and its same-document refs follow what moved. A ref into a
+    /// dropped keyword is a [`ReverseCodeGenError::UnrepresentableKeyword`] when the document
+    /// is finished. Without `$schema`, or under one this crate does not know, the schema is
+    /// read in the target's draft.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
+        let errors: Vec<ReverseCodeGenError> =
+            upgrade::read_in_own_draft(&mut schema, self.settings.target());
+        self.report_errors(errors);
         let target: Option<SpecVersion> = self.settings.target().spec_version();
         let (inlined, kept, moved): (JsonSchema, Vec<String>, Vec<usize>) =
             self.current_scope().inline_subschema(schema, target);
