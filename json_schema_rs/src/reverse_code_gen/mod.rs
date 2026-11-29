@@ -912,8 +912,8 @@ impl SchemaGenerator {
     /// resolving to the anchor in the same resource. A `$recursiveRef: "#"` to the body becomes a
     /// pointer to its definition (`#/$defs/Inlined`), the one way to name it there. 2019-09
     /// defines `$recursiveRef` only for `"#"`, so a rewritten one whose initial target lacks
-    /// `"$recursiveAnchor": true` (and so acts as `$ref`) is written as `$ref`, unless its schema
-    /// has a `$ref` already.
+    /// `"$recursiveAnchor": true` (and so acts as `$ref`) is written as `$ref`; beside a `$ref`
+    /// already there, as an `{"$ref": ..}` appended to its schema's `allOf`.
     ///
     /// A moved schema (the body or a hoisted entry, outside nested resources) lands inside
     /// another resource, where its `$dynamicAnchor` stays dynamic, so a schema that `$ref`s it
@@ -1439,7 +1439,7 @@ fn refers_to_own_body(schema: &mut JsonSchema, keywords: &[&str]) -> bool {
 ///
 /// A rewritten `$recursiveRef` no longer reads `#`, the one value 2019-09 defines it for. When
 /// its initial target lacks `"$recursiveAnchor": true` it is static, so it is written as the
-/// `$ref` it acts as.
+/// `$ref` it acts as (see [`static_recursive_refs_as_refs`]).
 fn rewrite_inlined_refs(
     schema: &mut JsonSchema,
     keywords: &[&str],
@@ -1470,8 +1470,12 @@ fn rewrite_inlined_refs(
 }
 
 /// Writes each `$recursiveRef` in `schema` (outside nested resources) whose value `is_static`
-/// holds for as a `$ref`, unless its schema has a `$ref` already. Raw (extension) subschemas
-/// are found as [`for_each_ref`] finds them.
+/// holds for as a `$ref`. A schema holds one `$ref`, so beside an existing one it becomes an
+/// `{"$ref": ..}` appended to the schema's `allOf` (created when absent; appended, so pointers
+/// to the entries already there still hold). Both apply in place, so the schema checks the same
+/// instances (2019-09 §8.2.4.2.1). A raw `allOf` that is not an array is no subschema list, so
+/// a `$recursiveRef` beside it stays as written. Raw (extension) subschemas are found as
+/// [`for_each_ref`] finds them.
 fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&str) -> bool) {
     let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
     let static_ref = |value: Option<&serde_json::Value>| -> bool {
@@ -1486,12 +1490,21 @@ fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&s
                 if resource_uri::is_resource(current) {
                     continue;
                 }
-                if current.ref_.is_none()
-                    && static_ref(current.extensions.get("$recursiveRef"))
+                if static_ref(current.extensions.get("$recursiveRef"))
                     && let Some(serde_json::Value::String(reference)) =
                         current.extensions.remove("$recursiveRef")
                 {
-                    current.ref_ = Some(reference);
+                    if current.ref_.is_none() {
+                        current.ref_ = Some(reference);
+                    } else {
+                        current
+                            .all_of
+                            .get_or_insert_with(Vec::new)
+                            .push(Schema::Object(Box::new(JsonSchema {
+                                ref_: Some(reference),
+                                ..JsonSchema::default()
+                            })));
+                    }
                 }
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
@@ -1510,11 +1523,22 @@ fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&s
                 {
                     continue;
                 }
-                if !object.contains_key("$ref")
-                    && static_ref(object.get("$recursiveRef"))
+                let all_of_is_list: bool =
+                    object.get("allOf").is_none_or(serde_json::Value::is_array);
+                if static_ref(object.get("$recursiveRef"))
+                    && (!object.contains_key("$ref") || all_of_is_list)
                     && let Some(reference) = object.remove("$recursiveRef")
                 {
-                    object.insert("$ref".to_string(), reference);
+                    if object.contains_key("$ref") {
+                        let all_of: &mut serde_json::Value = object
+                            .entry("allOf")
+                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                        if let serde_json::Value::Array(entries) = all_of {
+                            entries.push(serde_json::json!({"$ref": reference}));
+                        }
+                    } else {
+                        object.insert("$ref".to_string(), reference);
+                    }
                 }
                 for (keyword, value) in object.iter_mut() {
                     push_raw_subschemas(dialect, keyword, value, &mut stack);
@@ -15842,26 +15866,348 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    #[test]
-    fn inline_subschema_keeps_a_static_recursive_ref_beside_a_ref_as_a_recursive_ref() {
-        let expected: [serde_json::Value; 2] = model_and_document_for(
+    /// The standalone `{"$defs": {"A": a}, <body>}` inlined for 2019-09: the model and the
+    /// document whose `$defs` are `A` and the body as `Inlined`, the subschema a `$ref` to it.
+    fn inlined_body_beside_entry_a(
+        a: &serde_json::Value,
+        body: &serde_json::Value,
+    ) -> [serde_json::Value; 2] {
+        model_and_document_for(
             SCHEMA_2019_09,
-            &serde_json::json!({
-                "A": {"type": "string"},
-                "Inlined": {"properties": {"next": {
-                    "$ref": "#/$defs/A",
-                    "$recursiveRef": "#/$defs/Inlined"
-                }}}
-            }),
+            &serde_json::json!({"A": a, "Inlined": body}),
             &serde_json::json!({"$ref": "#/$defs/Inlined"}),
+        )
+    }
+
+    /// `body` inlined for 2019-09 with `$defs` `{"A": a}`.
+    fn inlined_with_entry_a(
+        a: &serde_json::Value,
+        body: &serde_json::Value,
+    ) -> [serde_json::Value; 2] {
+        let mut standalone: serde_json::Value = body.clone();
+        standalone["$defs"] = serde_json::json!({"A": a});
+        inlined_dynamic(TargetDialect::Draft201909, standalone)
+    }
+
+    #[test]
+    fn inline_subschema_writes_a_static_recursive_ref_beside_a_ref_as_an_all_of_ref() {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({"properties": {"next": {
+                "$ref": "#/$defs/A",
+                "allOf": [{"$ref": "#/$defs/Inlined"}]
+            }}}),
         );
-        let actual: [serde_json::Value; 2] = inlined_dynamic(
-            TargetDialect::Draft201909,
-            serde_json::json!({
-                "$defs": {"A": {"type": "string"}},
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({
                 "properties": {"next": {"$ref": "#/$defs/A", "$recursiveRef": "#"}}
             }),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_appends_a_static_recursive_ref_beside_a_ref_to_its_all_of() {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({
+                "properties": {"next": {
+                    "$ref": "#/$defs/A",
+                    "allOf": [{"minLength": 1}, {"$ref": "#/$defs/Inlined"}]
+                }},
+                "then": {"$ref": "#/$defs/Inlined/properties/next/allOf/0"}
+            }),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({
+                "properties": {"next": {
+                    "$ref": "#/$defs/A",
+                    "allOf": [{"minLength": 1}],
+                    "$recursiveRef": "#"
+                }},
+                "then": {"$ref": "#/properties/next/allOf/0"}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_writes_a_static_recursive_ref_to_a_hoisted_entry_beside_a_ref_as_an_all_of_ref()
+     {
+        let expected: Vec<[serde_json::Value; 2]> = vec![
+            model_and_document_for(
+                SCHEMA_2019_09,
+                &serde_json::json!({"A": {"type": "string"}, "B": {"minLength": 1}}),
+                &serde_json::json!({"properties": {"x": {
+                    "$ref": "#/$defs/A",
+                    "allOf": [{"$ref": "#/$defs/B"}]
+                }}}),
+            );
+            2
+        ];
+        let actual: Vec<[serde_json::Value; 2]> = ["$defs", "definitions"]
+            .into_iter()
+            .map(|container: &str| {
+                inlined_dynamic(
+                    TargetDialect::Draft201909,
+                    serde_json::json!({
+                        container: {"A": {"type": "string"}, "B": {"minLength": 1}},
+                        "properties": {"x": {
+                            "$ref": format!("#/{container}/A"),
+                            "$recursiveRef": format!("#/{container}/B")
+                        }}
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_keeps_a_dynamic_recursive_ref_beside_a_ref_as_a_recursive_ref() {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({
+                "$recursiveAnchor": true,
+                "properties": {"next": {
+                    "$ref": "#/$defs/A",
+                    "$recursiveRef": "#/$defs/Inlined"
+                }}
+            }),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({
+                "$recursiveAnchor": true,
+                "properties": {"next": {"$ref": "#/$defs/A", "$recursiveRef": "#"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_writes_a_static_recursive_ref_in_a_raw_subschema_as_a_ref() {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({"then": {"properties": {"next": {"$ref": "#/$defs/Inlined"}}}}),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({"then": {"properties": {"next": {"$recursiveRef": "#"}}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_writes_a_static_recursive_ref_beside_a_ref_in_a_raw_subschema_as_an_all_of_ref()
+     {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({"then": {
+                "$ref": "#/$defs/A",
+                "allOf": [{"$ref": "#/$defs/Inlined"}]
+            }}),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({"then": {"$ref": "#/$defs/A", "$recursiveRef": "#"}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_appends_a_static_recursive_ref_beside_a_ref_to_a_raw_all_of() {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({"then": {
+                "$ref": "#/$defs/A",
+                "allOf": [{"minLength": 1}, {"$ref": "#/$defs/Inlined"}]
+            }}),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({"then": {
+                "$ref": "#/$defs/A",
+                "allOf": [{"minLength": 1}],
+                "$recursiveRef": "#"
+            }}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn inline_subschema_keeps_a_static_recursive_ref_beside_a_ref_and_a_raw_all_of_that_is_no_list()
+    {
+        let a: serde_json::Value = serde_json::json!({"type": "string"});
+        let expected: [serde_json::Value; 2] = inlined_body_beside_entry_a(
+            &a,
+            &serde_json::json!({"then": {
+                "$ref": "#/$defs/A",
+                "allOf": "not a list",
+                "$recursiveRef": "#/$defs/Inlined"
+            }}),
+        );
+        let actual: [serde_json::Value; 2] = inlined_with_entry_a(
+            &a,
+            &serde_json::json!({"then": {
+                "$ref": "#/$defs/A",
+                "allOf": "not a list",
+                "$recursiveRef": "#"
+            }}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Standalones with a static `$recursiveRef: "#"` beside a `$ref` to `A` (an object that
+    /// requires `w`) at `next`, whose body types `v` as an integer: in a typed subschema, beside
+    /// an `allOf`, and in a raw subschema (`not` inside `not`, a keyword of every draft), without and with an `allOf`.
+    fn static_recursive_refs_beside_refs() -> [serde_json::Value; 4] {
+        let a: serde_json::Value = serde_json::json!({"type": "object", "required": ["w"]});
+        let next: serde_json::Value =
+            serde_json::json!({"$ref": "#/$defs/A", "$recursiveRef": "#"});
+        let mut next_with_all_of: serde_json::Value = next.clone();
+        next_with_all_of["allOf"] = serde_json::json!([{"type": "object"}]);
+        let standalone = |next: &serde_json::Value, raw: bool| -> serde_json::Value {
+            let properties: serde_json::Value =
+                serde_json::json!({"v": {"type": "integer"}, "next": next});
+            if raw {
+                serde_json::json!({
+                    "$defs": {"A": a},
+                    "type": "object",
+                    "not": {"not": {"properties": properties}}
+                })
+            } else {
+                serde_json::json!({"$defs": {"A": a}, "type": "object", "properties": properties})
+            }
+        };
+        [
+            standalone(&next, false),
+            standalone(&next_with_all_of, false),
+            standalone(&next, true),
+            standalone(&next_with_all_of, true),
+        ]
+    }
+
+    /// Instances of a [`static_recursive_refs_beside_refs`] standalone: `next` matches the body
+    /// and `A`; matches `A` only (`v` is no integer); matches the body only (no `w`).
+    fn static_recursive_ref_instances() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"next": {"v": 1, "w": 0}}),
+            serde_json::json!({"next": {"v": "x", "w": 0}}),
+            serde_json::json!({"next": {"v": 1}}),
+        ]
+    }
+
+    /// Each of `instances` checked against `standalone` read in `schema_uri`, then, as root
+    /// property `s`, against the model and the document of `standalone` inlined for `dialect`.
+    fn standalone_model_and_document_verdicts(
+        dialect: TargetDialect,
+        schema_uri: &str,
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<Vec<bool>> {
+        let mut own: serde_json::Value = standalone.clone();
+        own["$schema"] = serde_json::Value::String(schema_uri.to_string());
+        let wrapped: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|instance: &serde_json::Value| serde_json::json!({"s": instance}))
+            .collect();
+        let mut verdicts: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect(),
+        ];
+        verdicts.extend(model_and_document_verdicts(
+            &inlined_beside_root_property(dialect, standalone.clone()),
+            &wrapped,
+        ));
+        verdicts
+    }
+
+    /// On 2019-09 the static `$recursiveRef` applies the body; elsewhere it is no keyword, so
+    /// only `A` applies. The standalone, the model and the document agree on every target.
+    #[test]
+    fn an_inlined_static_recursive_ref_beside_a_ref_keeps_the_standalones_verdicts() {
+        let targets: [(TargetDialect, &str, [bool; 3]); 6] = [
+            (
+                TargetDialect::Draft201909,
+                SCHEMA_2019_09,
+                [true, false, false],
+            ),
+            (
+                TargetDialect::Draft202012,
+                SCHEMA_2020_12,
+                [true, true, false],
+            ),
+            (
+                TargetDialect::OpenApi31,
+                SCHEMA_2020_12,
+                [true, true, false],
+            ),
+            (
+                TargetDialect::Draft07,
+                "http://json-schema.org/draft-07/schema#",
+                [true, true, false],
+            ),
+            (
+                TargetDialect::Draft06,
+                "http://json-schema.org/draft-06/schema#",
+                [true, true, false],
+            ),
+            (
+                TargetDialect::Draft04,
+                "http://json-schema.org/draft-04/schema#",
+                [true, true, false],
+            ),
+        ];
+        let expected: Vec<Vec<Vec<bool>>> = targets
+            .iter()
+            .flat_map(|(_, _, verdicts)| vec![vec![verdicts.to_vec(); 3]; 4])
+            .collect();
+        let actual: Vec<Vec<Vec<bool>>> = targets
+            .iter()
+            .flat_map(|(dialect, schema_uri, _)| {
+                static_recursive_refs_beside_refs().map(|standalone: serde_json::Value| {
+                    standalone_model_and_document_verdicts(
+                        *dialect,
+                        schema_uri,
+                        &standalone,
+                        &static_recursive_ref_instances(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_inlined_static_recursive_ref_beside_a_ref_resolves_in_the_model_and_document() {
+        let dialects: [TargetDialect; 6] = [
+            TargetDialect::Draft201909,
+            TargetDialect::Draft202012,
+            TargetDialect::OpenApi31,
+            TargetDialect::Draft07,
+            TargetDialect::Draft06,
+            TargetDialect::Draft04,
+        ];
+        let expected: Vec<[Vec<String>; 2]> = vec![[Vec::new(), Vec::new()]; dialects.len() * 4];
+        let actual: Vec<[Vec<String>; 2]> = dialects
+            .into_iter()
+            .flat_map(|dialect: TargetDialect| {
+                static_recursive_refs_beside_refs().map(|standalone: serde_json::Value| {
+                    inlined_dynamic(dialect, standalone).map(|v| bad_refs(&v))
+                })
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
