@@ -10725,12 +10725,13 @@ mod tests {
         ("-._!$&'()*+,;=:@?", "-._!$&'()*+,;=:@?"),
     ];
 
-    const JSON_SCHEMA_TARGETS: [TargetDialect; 5] = [
+    const JSON_SCHEMA_TARGETS: [TargetDialect; 6] = [
         TargetDialect::Draft04,
         TargetDialect::Draft06,
         TargetDialect::Draft07,
         TargetDialect::Draft201909,
         TargetDialect::Draft202012,
+        TargetDialect::OpenApi31,
     ];
 
     #[test]
