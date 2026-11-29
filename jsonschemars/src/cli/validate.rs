@@ -14,12 +14,15 @@
 //!
 //! Exit codes: `0` every payload conforms; `1` a payload does not conform;
 //! `2` no verdict could be reached for a payload: a schema document or the payload could not be
-//! read or parsed (one `error:` line per problem), or the schema cannot be used (one
-//! `schema error:` line per problem).
+//! read or parsed (one `error:` line per problem), the schema cannot be used (one
+//! `schema error:` line per problem), or the result could not be written to stdout. A reader
+//! of stdout that stops early (`| head`) changes nothing: the rest of the output is dropped and
+//! the exit code is the verdict's.
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder};
 use super::retrieval::{CliRetriever, RefRetrieval};
+use super::stdout::write_stdout;
 use super::utils::{read_payload_from_path, read_payload_from_reader};
 use clap::ArgMatches;
 #[cfg(feature = "linear-regex")]
@@ -408,9 +411,7 @@ fn print_verdicts(
                     Some(value),
                 ) = (report, value)
                 {
-                    let json: String = serde_json::to_string_pretty(&value)
-                        .map_err(|e| no_verdict(format!("failed to serialize the payload: {e}")))?;
-                    println!("{json}");
+                    print_payload(&value)?;
                 }
             }
             Verdict::Result(Err(errors)) => {
@@ -475,6 +476,15 @@ fn print_verdicts(
     })
 }
 
+/// Prints the payload with its defaults (`--apply-defaults`).
+fn print_payload(value: &Value) -> Result<(), CliFailure> {
+    let mut json: String = serde_json::to_string_pretty(value)
+        .map_err(|e| no_verdict(format!("failed to serialize the payload: {e}")))?;
+    json.push('\n');
+    write_stdout(&json)
+        .map_err(|e| no_verdict(format!("failed to write the payload to stdout: {e}")))
+}
+
 /// Prints the `--output` records: the one payload's output, or an array of every record.
 fn print_records(mut records: Vec<Record>, several: bool) -> Result<(), CliFailure> {
     let json: Option<Result<String, serde_json::Error>> = if several {
@@ -485,9 +495,11 @@ fn print_records(mut records: Vec<Record>, several: bool) -> Result<(), CliFailu
             .map(|record| serde_json::to_string_pretty(&record.output))
     };
     if let Some(json) = json {
-        let json: String =
+        let mut json: String =
             json.map_err(|e| no_verdict(format!("failed to serialize the output: {e}")))?;
-        println!("{json}");
+        json.push('\n');
+        write_stdout(&json)
+            .map_err(|e| no_verdict(format!("failed to write the output to stdout: {e}")))?;
     }
     Ok(())
 }

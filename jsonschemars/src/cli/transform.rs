@@ -12,10 +12,13 @@
 //! Exit codes: `0` the result was written; `1` it could not be written; `2` there is no
 //! result: a document could not be read or parsed (one `error:` line per problem), the schema
 //! cannot be used (one `schema error:` line per problem), or it cannot be transformed.
+//! A reader of stdout that stops early (`| head`) is not a write failure: the rest is dropped
+//! and the exit code is `0`.
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder, schema_problems};
 use super::retrieval::{CliRetriever, RefRetrieval};
+use super::stdout::write_stdout;
 use json_schema_rs::{JsonSchemaSettings, Registry};
 use std::path::{Path, PathBuf};
 
@@ -74,7 +77,7 @@ pub(crate) fn run_transform(
         std::fs::write(path, json)
             .map_err(|e| CliFailure::from(format!("failed to write {}: {e}", path.display())))
     } else {
-        print!("{json}");
-        Ok(())
+        write_stdout(&json)
+            .map_err(|e| CliFailure::from(format!("failed to write the {noun} to stdout: {e}")))
     }
 }
