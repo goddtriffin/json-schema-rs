@@ -95,6 +95,23 @@ pub enum ReverseCodeGenError {
         /// Why it is not an absolute URI.
         reason: String,
     },
+    /// A standalone schema passed to
+    /// [`SchemaGenerator::inline_subschema`](super::SchemaGenerator::inline_subschema) keeps a
+    /// `$dynamicAnchor` its own references may resolve through dynamically (a nested resource of
+    /// it declares the same name, or it refers outside the document), and another schema
+    /// resource of the document declares that name too. A `$dynamicRef` resolves to the
+    /// outermost resource in the dynamic scope that declares its anchor (2020-12 core §8.2.3.2),
+    /// so one of the two would capture the other's, and the document would no longer validate
+    /// as the schemas it was built from.
+    DynamicAnchorClash {
+        /// The anchor name, without `#`.
+        anchor: String,
+        /// JSON Pointer of the schema in the generated document that keeps it for the inlined
+        /// schema.
+        kept: String,
+        /// JSON Pointer of the schema in another resource that declares it.
+        other: String,
+    },
 }
 
 impl fmt::Display for ReverseCodeGenError {
@@ -151,6 +168,16 @@ impl fmt::Display for ReverseCodeGenError {
             ReverseCodeGenError::InvalidMetaSchemaUri { uri, reason } => {
                 write!(f, "meta schema {uri:?} is not an absolute URI: {reason}")
             }
+            ReverseCodeGenError::DynamicAnchorClash {
+                anchor,
+                kept,
+                other,
+            } => write!(
+                f,
+                "the $dynamicAnchor {anchor:?} at {kept:?} must stay dynamic for the schema \
+                 inlined there, but {other:?} declares it in another schema resource, so a \
+                 $dynamicRef to one would resolve to the other"
+            ),
         }
     }
 }
@@ -268,6 +295,22 @@ mod tests {
         let actual: String = ReverseCodeGenError::InvalidMetaSchemaUri {
             uri: "x".to_string(),
             reason: "no scheme".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dynamic_anchor_clash_display_names_the_anchor_and_both_places() {
+        let expected: String = "the $dynamicAnchor \"node\" at \"/$defs/Inlined\" must stay \
+                                dynamic for the schema inlined there, but \"/$defs/E\" declares \
+                                it in another schema resource, so a $dynamicRef to one would \
+                                resolve to the other"
+            .to_string();
+        let actual: String = ReverseCodeGenError::DynamicAnchorClash {
+            anchor: "node".to_string(),
+            kept: "/$defs/Inlined".to_string(),
+            other: "/$defs/E".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);
