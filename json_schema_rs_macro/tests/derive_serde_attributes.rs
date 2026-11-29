@@ -439,22 +439,27 @@ fn flattened_enum_is_an_all_of_part_closed_by_unevaluated_properties() {
                 {
                     "type": "object",
                     "properties": {
+                        "id": true,
                         "type": { "type": "string", "const": "Circle" },
                         "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
+                    "additionalProperties": false,
                     "required": ["type", "radius"]
                 },
                 {
                     "type": "object",
                     "properties": {
+                        "id": true,
                         "type": { "type": "string", "const": "Square" },
                         "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
+                    "additionalProperties": false,
                     "required": ["type", "side"]
                 },
                 {
                     "type": "object",
-                    "properties": { "type": { "type": "string", "const": "Empty" } },
+                    "properties": { "id": true, "type": { "type": "string", "const": "Empty" } },
+                    "additionalProperties": false,
                     "required": ["type"]
                 }
             ]
@@ -501,22 +506,27 @@ fn optional_flattened_enum_also_accepts_none_of_its_variants() {
                         {
                             "type": "object",
                             "properties": {
+                                "id": true,
                                 "type": { "type": "string", "const": "Circle" },
                                 "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
+                            "additionalProperties": false,
                             "required": ["type", "radius"]
                         },
                         {
                             "type": "object",
                             "properties": {
+                                "id": true,
                                 "type": { "type": "string", "const": "Square" },
                                 "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
+                            "additionalProperties": false,
                             "required": ["type", "side"]
                         },
                         {
                             "type": "object",
-                            "properties": { "type": { "type": "string", "const": "Empty" } },
+                            "properties": { "id": true, "type": { "type": "string", "const": "Empty" } },
+                            "additionalProperties": false,
                             "required": ["type"]
                         }
                     ]
@@ -544,7 +554,7 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
         "type": "object",
         "allOf": [{
             "oneOf": [
-                { "type": "object", "properties": { "A": { "type": "string" } }, "required": ["A"] },
+                { "type": "object", "properties": { "A": { "type": "string" } }, "additionalProperties": false, "required": ["A"] },
                 {
                     "type": "object",
                     "properties": {
@@ -555,9 +565,9 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                             "required": ["x"]
                         }
                     },
-                    "required": ["B"]
+                    "additionalProperties": false, "required": ["B"]
                 },
-                { "type": "object", "properties": { "C": { "type": "null" } }, "required": ["C"] },
+                { "type": "object", "properties": { "C": { "type": "null" } }, "additionalProperties": false, "required": ["C"] },
                 {
                     "type": "object",
                     "properties": {
@@ -571,9 +581,9 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                             "maxItems": 2
                         }
                     },
-                    "required": ["D"]
+                    "additionalProperties": false, "required": ["D"]
                 },
-                { "type": "object", "properties": { "e": { "type": "null" } }, "required": ["e"] }
+                { "type": "object", "properties": { "e": { "type": "null" } }, "additionalProperties": false, "required": ["e"] }
             ]
         }],
         "unevaluatedProperties": false
@@ -621,9 +631,9 @@ fn flattened_unit_enum_reads_each_variant_as_a_key_with_null() {
                     "type": "object",
                     "description": "The first.",
                     "properties": { "A": { "type": "null" } },
-                    "required": ["A"]
+                    "additionalProperties": false, "required": ["A"]
                 },
-                { "type": "object", "properties": { "C": { "type": "null" } }, "required": ["C"] }
+                { "type": "object", "properties": { "C": { "type": "null" } }, "additionalProperties": false, "required": ["C"] }
             ]
         }],
         "unevaluatedProperties": false
