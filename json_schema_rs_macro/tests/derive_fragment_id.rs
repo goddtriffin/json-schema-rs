@@ -250,12 +250,12 @@ fn fragment_only_and_empty_ids_are_definitions_of_the_document_in_draft_04() {
 }
 
 #[test]
-fn fragment_only_and_empty_ids_keep_the_2020_12_model_definitions_in_draft_04() {
+fn a_fragment_only_id_is_an_anchor_in_the_2020_12_model_definitions_in_draft_04() {
     let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$defs": {
             "Anchored": {
-                "$id": "#a",
+                "$anchor": "a",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
                 "required": ["leaf"],
