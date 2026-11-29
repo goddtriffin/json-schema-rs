@@ -547,6 +547,85 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Every draft's meta-schema URI is read with and without its empty fragment, even where
+    /// unknown URIs are rejected.
+    #[test]
+    fn resolve_dialect_reads_each_schema_uri_with_or_without_its_empty_fragment() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .unknown_schema_uri(UnknownSchemaUri::Reject)
+            .build();
+        let cases: [(&str, SpecVersion); 10] = [
+            (
+                "http://json-schema.org/draft-04/schema",
+                SpecVersion::Draft04,
+            ),
+            (
+                "http://json-schema.org/draft-04/schema#",
+                SpecVersion::Draft04,
+            ),
+            (
+                "http://json-schema.org/draft-06/schema",
+                SpecVersion::Draft06,
+            ),
+            (
+                "http://json-schema.org/draft-06/schema#",
+                SpecVersion::Draft06,
+            ),
+            (
+                "http://json-schema.org/draft-07/schema",
+                SpecVersion::Draft07,
+            ),
+            (
+                "http://json-schema.org/draft-07/schema#",
+                SpecVersion::Draft07,
+            ),
+            (
+                "https://json-schema.org/draft/2019-09/schema",
+                SpecVersion::Draft201909,
+            ),
+            (
+                "https://json-schema.org/draft/2019-09/schema#",
+                SpecVersion::Draft201909,
+            ),
+            (
+                "https://json-schema.org/draft/2020-12/schema",
+                SpecVersion::Draft202012,
+            ),
+            (
+                "https://json-schema.org/draft/2020-12/schema#",
+                SpecVersion::Draft202012,
+            ),
+        ];
+        let expected: Vec<ResolvedDialect> = cases
+            .iter()
+            .map(|(_, version)| ResolvedDialect {
+                dialect: Dialect::for_spec_version(*version),
+                warnings: vec![],
+            })
+            .collect();
+        let actual: Vec<ResolvedDialect> = cases
+            .iter()
+            .map(|(uri, _)| resolve_dialect(&schema_with_uri(uri), &settings).expect("resolve"))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A trailing slash makes another URI, so it names no standard meta-schema.
+    #[test]
+    fn resolve_dialect_rejects_a_schema_uri_with_a_trailing_slash() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .unknown_schema_uri(UnknownSchemaUri::Reject)
+            .build();
+        let actual: Result<ResolvedDialect, JsonSchemaParseError> = resolve_dialect(
+            &schema_with_uri("http://json-schema.org/draft-07/schema/"),
+            &settings,
+        );
+        assert!(matches!(
+            actual,
+            Err(JsonSchemaParseError::UnknownSchemaUri { ref uri }) if uri == "http://json-schema.org/draft-07/schema/"
+        ));
+    }
+
     #[test]
     fn resolve_dialect_defaults_to_2020_12_without_schema_uri() {
         let expected: ResolvedDialect = ResolvedDialect {

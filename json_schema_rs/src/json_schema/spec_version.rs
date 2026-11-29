@@ -38,32 +38,31 @@ impl SpecVersion {
         }
     }
 
-    /// Parses a `$schema` URI string and returns the corresponding [`SpecVersion`], if recognized.
+    /// The draft whose meta-schema `uri` names, if it names one: [`schema_uri`](Self::schema_uri)
+    /// with or without a trailing empty fragment (`#`). Every reader of `$schema` (registry,
+    /// validator, metaschema check, codegen, reverse codegen) decides the dialect here.
     ///
-    /// Matching is done by comparing the trimmed string to canonical URIs (with or without
-    /// trailing slash). The legacy draft-04 URI `http://json-schema.org/schema#` is
-    /// deprecated and returns [`Some(SpecVersion::Draft04)`] for compatibility.
-    ///
-    /// Returns `None` for empty, unknown, or malformed URIs.
+    /// The empty fragment is optional because `application/schema+json` defines a URI with an
+    /// empty fragment as the same resource as the URI without it (2019-09 core §8.2.1 lets an
+    /// implementation remove it; 2020-12 core §8.2.1 calls the URI without it canonical). So
+    /// `http://json-schema.org/draft-07/schema` names draft 7 and
+    /// `https://json-schema.org/draft/2020-12/schema#` names 2020-12. Nothing else is
+    /// normalised: another scheme, a trailing slash, surrounding whitespace or a second `#` is a
+    /// different URI, so it names no standard meta-schema (`None`). The legacy draft-04 URI
+    /// `http://json-schema.org/schema#` names draft 4.
     #[must_use]
-    pub fn from_schema_uri(s: &str) -> Option<SpecVersion> {
-        let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
-        // Normalize: strip trailing slash for comparison (canonical URIs have no trailing slash except hyper-schema#)
-        let s_normalized = s.trim_end_matches('/');
-        match s_normalized {
-            "http://json-schema.org/draft-00/hyper-schema#" => Some(SpecVersion::Draft00),
-            "http://json-schema.org/draft-01/hyper-schema#" => Some(SpecVersion::Draft01),
-            "http://json-schema.org/draft-02/hyper-schema#" => Some(SpecVersion::Draft02),
-            "http://json-schema.org/draft-03/schema#" => Some(SpecVersion::Draft03),
-            "http://json-schema.org/draft-04/schema#" | "http://json-schema.org/schema#" => {
+    pub fn from_schema_uri(uri: &str) -> Option<SpecVersion> {
+        match uri.strip_suffix('#').unwrap_or(uri) {
+            "http://json-schema.org/draft-00/hyper-schema" => Some(SpecVersion::Draft00),
+            "http://json-schema.org/draft-01/hyper-schema" => Some(SpecVersion::Draft01),
+            "http://json-schema.org/draft-02/hyper-schema" => Some(SpecVersion::Draft02),
+            "http://json-schema.org/draft-03/schema" => Some(SpecVersion::Draft03),
+            "http://json-schema.org/draft-04/schema" | "http://json-schema.org/schema" => {
                 Some(SpecVersion::Draft04)
-            } // second is legacy deprecated
-            "http://json-schema.org/draft-05/schema#" => Some(SpecVersion::Draft05),
-            "http://json-schema.org/draft-06/schema#" => Some(SpecVersion::Draft06),
-            "http://json-schema.org/draft-07/schema#" => Some(SpecVersion::Draft07),
+            }
+            "http://json-schema.org/draft-05/schema" => Some(SpecVersion::Draft05),
+            "http://json-schema.org/draft-06/schema" => Some(SpecVersion::Draft06),
+            "http://json-schema.org/draft-07/schema" => Some(SpecVersion::Draft07),
             "https://json-schema.org/draft/2019-09/schema" => Some(SpecVersion::Draft201909),
             "https://json-schema.org/draft/2020-12/schema" => Some(SpecVersion::Draft202012),
             _ => None,
@@ -350,16 +349,96 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- from_schema_uri() and the empty fragment ---
+
+    const ALL: [SpecVersion; 10] = [
+        SpecVersion::Draft00,
+        SpecVersion::Draft01,
+        SpecVersion::Draft02,
+        SpecVersion::Draft03,
+        SpecVersion::Draft04,
+        SpecVersion::Draft05,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+
     #[test]
-    fn from_schema_uri_trailing_slash_normalized() {
-        // We trim trailing slash; draft/2020-12/schema has no trailing slash in canonical form,
-        // so with trailing slash it may not match unless we add that in from_schema_uri.
-        // Current implementation does exact match after trim_end_matches('/') only for the string
-        // that already has no trailing slash. So "https://json-schema.org/draft/2020-12/schema/"
-        // becomes "https://json-schema.org/draft/2020-12/schema" and matches.
+    fn from_schema_uri_accepts_every_meta_schema_uri_without_an_empty_fragment() {
+        let expected: Vec<Option<SpecVersion>> = ALL.iter().copied().map(Some).collect();
+        let actual: Vec<Option<SpecVersion>> = ALL
+            .iter()
+            .map(|v| {
+                let uri: &str = v.schema_uri();
+                SpecVersion::from_schema_uri(uri.strip_suffix('#').unwrap_or(uri))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn from_schema_uri_accepts_every_meta_schema_uri_with_an_empty_fragment() {
+        let expected: Vec<Option<SpecVersion>> = ALL.iter().copied().map(Some).collect();
+        let actual: Vec<Option<SpecVersion>> = ALL
+            .iter()
+            .map(|v| {
+                let uri: &str = v.schema_uri();
+                let with_fragment: String = format!("{}#", uri.strip_suffix('#').unwrap_or(uri));
+                SpecVersion::from_schema_uri(&with_fragment)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn from_schema_uri_draft07_without_empty_fragment() {
+        let expected: Option<SpecVersion> = Some(SpecVersion::Draft07);
+        let actual: Option<SpecVersion> =
+            SpecVersion::from_schema_uri("http://json-schema.org/draft-07/schema");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn from_schema_uri_2020_12_with_empty_fragment() {
         let expected: Option<SpecVersion> = Some(SpecVersion::Draft202012);
         let actual: Option<SpecVersion> =
-            SpecVersion::from_schema_uri("https://json-schema.org/draft/2020-12/schema/");
+            SpecVersion::from_schema_uri("https://json-schema.org/draft/2020-12/schema#");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn from_schema_uri_legacy_draft04_without_empty_fragment() {
+        let expected: Option<SpecVersion> = Some(SpecVersion::Draft04);
+        let actual: Option<SpecVersion> =
+            SpecVersion::from_schema_uri("http://json-schema.org/schema");
+        assert_eq!(expected, actual);
+    }
+
+    /// Only an empty fragment is optional: every other spelling is a different URI.
+    #[test]
+    fn from_schema_uri_rejects_near_misses() {
+        let uris: [&str; 14] = [
+            "https://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft-07/schema",
+            "http://json-schema.org/draft/2020-12/schema",
+            "http://json-schema.org/draft-07/schema/",
+            "http://json-schema.org/draft-07/schema/#",
+            "https://json-schema.org/draft/2020-12/schema/",
+            "http://json-schema.org/draft-07/schema##",
+            "https://json-schema.org/draft/2020-12/schema##",
+            "http://json-schema.org/draft-07/schema#/",
+            "https://json-schema.org/draft/2020-12/schema#meta",
+            " http://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft/2020-12/schema ",
+            "https://json-schema.org/draft/2020-12/schema?",
+            "#",
+        ];
+        let expected: Vec<Option<SpecVersion>> = vec![None; uris.len()];
+        let actual: Vec<Option<SpecVersion>> = uris
+            .iter()
+            .map(|uri| SpecVersion::from_schema_uri(uri))
+            .collect();
         assert_eq!(expected, actual);
     }
 }

@@ -1167,13 +1167,13 @@ fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaS
 }
 
 /// Whether raw JSON text can hold the URI of a metaschema that follows draft 4's rules
-/// (drafts 0 to 5, and the legacy `http://json-schema.org/schema#`), written literally or
-/// with escaped slashes. A string that is not a `$schema` value also matches; the walk on the
-/// `Value` sorts that out.
+/// (drafts 0 to 5, and the legacy `http://json-schema.org/schema`, each with or without its
+/// empty fragment), written literally or with escaped slashes. A string that is not a `$schema`
+/// value also matches; the walk on the `Value` sorts that out.
 fn may_name_draft4_metaschema(bytes: &[u8]) -> bool {
     memmem::find_iter(bytes, b"draft-0").any(|at| matches!(bytes.get(at + 7), Some(b'0'..=b'5')))
-        || memmem::find(bytes, b"json-schema.org/schema#").is_some()
-        || memmem::find(bytes, b"json-schema.org\\/schema#").is_some()
+        || memmem::find(bytes, b"json-schema.org/schema").is_some()
+        || memmem::find(bytes, b"json-schema.org\\/schema").is_some()
 }
 
 /// The dialect of a schema object of `parent` that is an embedded schema resource with a
@@ -4220,6 +4220,28 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The embedded resource's `$schema` names draft 4 without its empty fragment, as the
+    /// draft-4 URI and as the legacy one.
+    #[test]
+    fn embedded_draft4_resource_without_empty_fragment_rejects_a_decimal_count() {
+        let uris: [&str; 2] = [
+            "http://json-schema.org/draft-04/schema",
+            "http://json-schema.org/schema",
+        ];
+        let expected: Vec<KeywordValueOutcome> =
+            vec![invalid_value("minLength", "/$defs/old", "2.0"); 2];
+        let actual: Vec<KeywordValueOutcome> = uris
+            .iter()
+            .map(|uri| {
+                let json: String = format!(
+                    r#"{{"$defs":{{"old":{{"$schema":"{uri}","$id":"old.json","minLength":2.0}}}}}}"#
+                );
+                keyword_value_outcome(Schema::new_from_str(&json, &JsonSchemaSettings::default()))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn draft4_metaschema_uri_with_escaped_slashes_is_detected() {
         let expected: bool = true;
@@ -4234,6 +4256,22 @@ mod tests {
         let expected: bool = true;
         let actual: bool =
             super::may_name_draft4_metaschema(br#"{"$schema":"http://json-schema.org/schema#"}"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn legacy_draft4_metaschema_uri_without_empty_fragment_is_detected() {
+        let expected: bool = true;
+        let actual: bool =
+            super::may_name_draft4_metaschema(br#"{"$schema":"http://json-schema.org/schema"}"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn escaped_legacy_draft4_metaschema_uri_without_empty_fragment_is_detected() {
+        let expected: bool = true;
+        let actual: bool =
+            super::may_name_draft4_metaschema(br#"{"$schema":"http:\/\/json-schema.org\/schema"}"#);
         assert_eq!(expected, actual);
     }
 

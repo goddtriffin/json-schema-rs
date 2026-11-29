@@ -41,7 +41,7 @@ codegen from `///` doc comments on structs, enums and fields, or `#[json_schema(
 **examples** (draft-06+; meta-data only; stored and round-tripped; codegen emits examples in doc comments for structs and enums; not used for validation; Full dedupe includes in key, Functional excludes), **deprecated** (draft 2019-09+; meta-data only; codegen emits `#[deprecated]` on the corresponding field or struct; reverse codegen via `#[json_schema(deprecated = true)]`), **$comment** (draft-07+; stored and round-tripped; not used for validation; reverse codegen via `#[json_schema(comment = "...")]`), and **$schema**
 (stored and round-tripped; selects the draft's rules, per schema resource, unless a draft is forced;
 reverse codegen emits Draft 2020-12 URI by default; default is Draft 2020-12
-when absent; an unrecognized URI falls back to Draft 2020-12 with a warning, or is
+when absent; a metaschema URI matches with or without its empty `#` fragment; an unrecognized URI falls back to Draft 2020-12 with a warning, or is
 rejected with `UnknownSchemaUri::Reject`), and
 **$id** (unique identifier; stored and round-tripped; a draft-4 document's `id` is read as `$id`; Full dedupe includes`
 $id` in the key, Functional does not; reverse codegen via `#[json_schema(id = \"...\")]`; forward codegen emits the attribute when the schema has `$id`

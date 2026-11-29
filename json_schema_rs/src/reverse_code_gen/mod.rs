@@ -12873,6 +12873,88 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The draft-07 standalone `id_beside_ref_with_own_definitions_in` (`$schema` `uri`)
+    /// inlined on 2020-12.
+    fn inlined_draft_07_id_beside_ref_on_2020_12(uri: &str) -> serde_json::Value {
+        generated_with_inlined(
+            settings_for(TargetDialect::Draft202012),
+            id_beside_ref_with_own_definitions_in(uri, "definitions"),
+            serde_json::json!({}),
+        )
+        .to_value()
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_draft_07_standalone_without_empty_fragment_is_dropped_on_2020_12() {
+        let expected: serde_json::Value = inlined_draft_07_id_beside_ref_on_2020_12(DRAFT_07_URI);
+        let actual: serde_json::Value =
+            inlined_draft_07_id_beside_ref_on_2020_12("http://json-schema.org/draft-07/schema");
+        assert_eq!(expected, actual);
+    }
+
+    /// `https` is not the draft-07 meta-schema's scheme: the dialect is unknown, so the `$id` is
+    /// kept, as under any unknown `$schema`.
+    #[test]
+    fn an_id_beside_a_ref_under_an_https_draft_07_schema_is_kept_on_draft_07() {
+        let expected: serde_json::Value = id_beside_ref_kept_from_2020_12(DRAFT_07_URI, "$id");
+        let actual: serde_json::Value = generated_with_inlined(
+            settings_for(TargetDialect::Draft07),
+            id_beside_ref_with_own_definitions_in(
+                "https://json-schema.org/draft-07/schema#",
+                "definitions",
+            ),
+            serde_json::json!({}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_2020_12_standalone_with_empty_fragment_is_kept_on_draft_07() {
+        let expected: serde_json::Value = id_beside_ref_kept_from_2020_12(DRAFT_07_URI, "$id");
+        let actual: serde_json::Value = generated_with_inlined(
+            settings_for(TargetDialect::Draft07),
+            id_beside_ref_with_own_definitions_in(
+                "https://json-schema.org/draft/2020-12/schema#",
+                "$defs",
+            ),
+            serde_json::json!({}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// A nested resource's `$schema` is read without its empty fragment and written back as the
+    /// input spells it.
+    #[test]
+    fn an_id_beside_a_ref_under_a_nested_draft_07_schema_without_empty_fragment_is_dropped_on_2020_12()
+     {
+        let uri: &str = "http://json-schema.org/draft-07/schema";
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": {
+                "$id": "https://example.com/r.json",
+                "$schema": uri,
+                "definitions": {"B": {"type": "string"}},
+                "properties": {"x": {"$ref": "#/definitions/B"}}
+            }}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: serde_json::Value = generated_with_inlined(
+            settings_for(TargetDialect::Draft202012),
+            serde_json::json!({"properties": {"r": {
+                "$id": "https://example.com/r.json",
+                "$schema": uri,
+                "definitions": {"B": {"type": "string"}},
+                "properties": {"x": {"$id": "https://example.com/x.json", "$ref": "#/definitions/B"}}
+            }}}),
+            serde_json::json!({}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
     /// The fragment refs that dangle in the model or the document when each `id_beside_ref`
     /// variant, and the nested-resource one, is inlined on `target` with and without
     /// `inline_subschemas`.

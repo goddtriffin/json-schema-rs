@@ -584,6 +584,113 @@ fn ref_siblings_setting_ignored_overrides_2019_09() {
     assert_eq!(expected, actual);
 }
 
+// --- $schema spelled with or without its empty fragment ---
+
+/// `REF_SIBLINGS_DEFINITIONS` (or `REF_SIBLINGS_DEFS`) under `$schema: uri`, validating `5`.
+fn ref_siblings_under(uri: &str, body: &str) -> ValidationResult {
+    let json: String = format!(r#"{{"$schema":"{uri}",{}"#, &body[1..]);
+    validate_usable(&schema(&json), &json!(5))
+}
+
+#[test]
+fn ref_siblings_ignored_under_each_draft_4_to_7_schema_uri_without_empty_fragment() {
+    let uris: [&str; 3] = [
+        "http://json-schema.org/draft-04/schema",
+        "http://json-schema.org/draft-06/schema",
+        "http://json-schema.org/draft-07/schema",
+    ];
+    let expected: Vec<ValidationResult> = vec![Ok(()); 3];
+    let actual: Vec<ValidationResult> = uris
+        .iter()
+        .map(|uri| ref_siblings_under(uri, REF_SIBLINGS_DEFINITIONS))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn ref_siblings_evaluated_under_2019_09_and_2020_12_schema_uris_with_empty_fragment() {
+    let uris: [&str; 2] = [
+        "https://json-schema.org/draft/2019-09/schema#",
+        "https://json-schema.org/draft/2020-12/schema#",
+    ];
+    let expected: Vec<ValidationResult> = vec![Err(vec![below_minimum("", "/minimum", 10, 5)]); 2];
+    let actual: Vec<ValidationResult> = uris
+        .iter()
+        .map(|uri| ref_siblings_under(uri, REF_SIBLINGS_DEFS))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An `https` draft-07 URI names no standard meta-schema, so the default draft (2020-12)
+/// applies and evaluates `$ref`'s siblings.
+#[test]
+fn ref_siblings_evaluated_under_an_https_draft_07_schema_uri() {
+    let expected: ValidationResult = Err(vec![below_minimum("", "/minimum", 10, 5)]);
+    let actual: ValidationResult = ref_siblings_under(
+        "https://json-schema.org/draft-07/schema#",
+        REF_SIBLINGS_DEFINITIONS,
+    );
+    assert_eq!(expected, actual);
+}
+
+/// 2019-09 has no `prefixItems`, so a 2019-09 `$schema` with its empty fragment ignores it.
+#[test]
+fn prefix_items_ignored_under_a_2019_09_schema_uri_with_empty_fragment() {
+    let schema: JsonSchema = schema(
+        r#"{"$schema":"https://json-schema.org/draft/2019-09/schema#","prefixItems":[{"type":"integer"}]}"#,
+    );
+    let expected: ValidationResult = Ok(());
+    let actual: ValidationResult = validate_usable(&schema, &json!(["x"]));
+    assert_eq!(expected, actual);
+}
+
+/// An embedded draft-07 resource whose `$schema` has no empty fragment is read as draft 7:
+/// the siblings of its `$ref` are ignored.
+const EMBEDDED_DRAFT_07_WITHOUT_EMPTY_FRAGMENT: &str = r##"{
+    "$ref": "#/$defs/old",
+    "$defs": {"old": {
+        "$schema": "http://json-schema.org/draft-07/schema",
+        "$id": "https://example.com/old.json",
+        "definitions": {"int": {"type": "integer"}},
+        "properties": {"a": {"$ref": "#/definitions/int", "minimum": 10}}
+    }}
+}"##;
+
+#[test]
+fn ref_siblings_ignored_in_an_embedded_draft_07_resource_without_empty_fragment() {
+    let schema: JsonSchema = schema(EMBEDDED_DRAFT_07_WITHOUT_EMPTY_FRAGMENT);
+    let expected: ValidationResult = Ok(());
+    let actual: ValidationResult = validate_usable(&schema, &json!({"a": 5}));
+    assert_eq!(expected, actual);
+}
+
+/// With an `https` draft-07 `$schema` the embedded resource is read in the default draft,
+/// which evaluates `$ref`'s siblings.
+#[test]
+fn ref_siblings_evaluated_in_an_embedded_resource_with_an_https_draft_07_schema_uri() {
+    let schema: JsonSchema = schema(&EMBEDDED_DRAFT_07_WITHOUT_EMPTY_FRAGMENT.replace(
+        "http://json-schema.org/draft-07/schema",
+        "https://json-schema.org/draft-07/schema#",
+    ));
+    let expected: ValidationResult = Err(vec![
+        below_minimum("/a", "/$ref/properties/a/minimum", 10, 5)
+            .with_absolute_keyword_location("https://example.com/old.json#/properties/a/minimum"),
+    ]);
+    let actual: ValidationResult = validate_usable(&schema, &json!({"a": 5}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn ref_target_applies_in_an_embedded_draft_07_resource_without_empty_fragment() {
+    let schema: JsonSchema = schema(EMBEDDED_DRAFT_07_WITHOUT_EMPTY_FRAGMENT);
+    let expected: ValidationResult = Err(vec![
+        expected_integer("/a", "/$ref/properties/a/$ref/type", "string")
+            .with_absolute_keyword_location("https://example.com/old.json#/definitions/int/type"),
+    ]);
+    let actual: ValidationResult = validate_usable(&schema, &json!({"a": "x"}));
+    assert_eq!(expected, actual);
+}
+
 // --- In-place loops ---
 
 const ANY_OF_SELF: &str = r##"{"anyOf":[{"type":"string"},{"$ref":"#"}]}"##;

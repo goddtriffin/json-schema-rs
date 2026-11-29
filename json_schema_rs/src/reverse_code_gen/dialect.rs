@@ -1448,6 +1448,51 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The embedded `$schema` names the target's draft without its empty fragment, on each of
+    /// draft 4, 6 and 7, and is written back as the input spells it.
+    #[test]
+    fn an_embedded_resource_with_the_target_schema_without_empty_fragment_is_kept_in_drafts_4_to_7()
+    {
+        let cases: [(TargetDialect, &str); 3] = [
+            (
+                TargetDialect::Draft04,
+                "http://json-schema.org/draft-04/schema",
+            ),
+            (
+                TargetDialect::Draft06,
+                "http://json-schema.org/draft-06/schema",
+            ),
+            (
+                TargetDialect::Draft07,
+                "http://json-schema.org/draft-07/schema",
+            ),
+        ];
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = cases
+            .iter()
+            .map(|(_, uri)| Ok(json!({"definitions": {"R": {"$schema": uri}}})))
+            .collect();
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = cases
+            .iter()
+            .map(|(target, uri)| converted(*target, json!({"$defs": {"R": {"$schema": uri}}})))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `https` is not the draft-07 meta-schema's scheme, so it names another dialect.
+    #[test]
+    fn an_embedded_resource_with_an_https_draft_07_schema_is_unrepresentable_in_draft_07() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
+            TargetDialect::Draft07,
+            "$schema",
+            "/definitions/R",
+        )]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft07,
+            json!({"$defs": {"R": {"$schema": "https://json-schema.org/draft-07/schema#"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn deep_nesting_does_not_overflow_the_stack() {
         let mut value: Value = json!({"type": "string"});
