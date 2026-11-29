@@ -9,10 +9,14 @@
 //! can still extend it. [`settle`] rewrites only an anchor that something in the finished
 //! document captures: as an `$anchor` of its name, dropped beside one, or wrapped in an `allOf`
 //! beside an anchor of another name. When the inlined schema needs the anchor dynamic itself
-//! (one of its nested resources resolves through it, or it refers outside the document), no
-//! rewrite keeps both meanings, and that is a [`ReverseCodeGenError::DynamicAnchorClash`].
+//! (something it reaches resolves through it, or it refers outside the document), no rewrite
+//! keeps both meanings, and that is a [`ReverseCodeGenError::DynamicAnchorClash`].
+//!
+//! What belongs to the inlined schema is told by position: [`Scope::finish`] marks the
+//! definitions it moved ([`mark`]), and [`settle`] reads the marks and strips them.
 //!
 //! [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
+//! [`Scope::finish`]: super::Scope::finish
 
 use super::{
     REFERENCE_KEYWORDS, Reading, RefNode, ReverseCodeGenError, anchors, escape_pointer_token,
@@ -23,44 +27,27 @@ use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosi
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What in a standalone schema could resolve through its own `$dynamicAnchor`s dynamically.
-#[derive(Debug, Default)]
-pub(super) struct DynamicUse {
-    /// The `$dynamicAnchor` names a nested resource of it declares.
-    nested: BTreeSet<String>,
-    /// The plain names a `$dynamicRef` in a nested resource of it refers to.
-    nested_refs: BTreeSet<String>,
-    /// Whether it holds a reference that is not a same-document fragment, which may reach a
-    /// resource outside the document.
-    remote: bool,
-    /// Those references outside its nested resources, as written.
-    moved_remote: BTreeSet<String>,
-    /// Its nested resources (hoisted `$defs` entries with `$id` too), as JSON.
-    resources: Vec<Value>,
-}
+/// The key of the mark [`mark`] writes: no keyword, and no key a schema author writes.
+const REGION_MARK: &str = "\u{0}json-schema-rs-inlined-region";
 
-impl DynamicUse {
-    /// The claim of each of `names` (`$dynamicAnchor`s the standalone schema moves) kept in a
-    /// resource: the document root when `in_document`, else the one whose `$id` is `id`.
-    pub(super) fn claims(
-        &self,
-        names: &[String],
-        in_document: bool,
-        id: Option<&String>,
-    ) -> Vec<KeptDynamicAnchor> {
-        names
-            .iter()
-            .map(|anchor: &String| KeptDynamicAnchor {
-                anchor: anchor.clone(),
-                in_document,
-                id: id.cloned(),
-                needs_dynamic: self.remote
-                    || (self.nested.contains(anchor) && self.nested_refs.contains(anchor)),
-                own_resources: self.resources.clone(),
-                own_remote: self.moved_remote.clone(),
-            })
-            .collect()
-    }
+/// The claims of `names` (`$dynamicAnchor`s a standalone schema moves, as the definitions of
+/// `region`) kept in a resource: the document root when `in_document`, else the one whose `$id`
+/// is `id`.
+pub(super) fn claims(
+    names: &[String],
+    in_document: bool,
+    id: Option<&str>,
+    region: usize,
+) -> Vec<KeptDynamicAnchor> {
+    names
+        .iter()
+        .map(|anchor: &String| KeptDynamicAnchor {
+            anchor: anchor.clone(),
+            in_document,
+            id: id.map(str::to_string),
+            region,
+        })
+        .collect()
 }
 
 /// A `$dynamicAnchor` an inlined schema moves into a resource, which [`settle`] keeps unless
@@ -72,14 +59,70 @@ pub(super) struct KeptDynamicAnchor {
     in_document: bool,
     /// The `$id` (as written) of the resource it is kept in, if that has one.
     id: Option<String>,
-    /// Whether the inlined schema itself may resolve through it dynamically, so writing it as
-    /// `$anchor` would change what that schema means.
-    needs_dynamic: bool,
-    /// The nested resources of the standalone schema, as JSON: a `$dynamicRef` in one already
-    /// had the anchor in its dynamic scope.
-    own_resources: Vec<Value>,
-    /// The references outside the document that the standalone schema moves along, as written.
-    own_remote: BTreeSet<String>,
+    /// The marks of the definitions the inlined schema moved there (its body among them).
+    region: usize,
+}
+
+/// The regions each emitted definition carries, by index: those of every definition merged
+/// into it (`canonical` holds what each one was merged into).
+pub(super) fn region_marks(
+    regions: &BTreeMap<usize, BTreeSet<usize>>,
+    canonical: &[usize],
+) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut marks: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (index, of) in regions {
+        let mut at: usize = *index;
+        while let Some(next) = canonical
+            .get(at)
+            .copied()
+            .filter(|next: &usize| *next != at)
+        {
+            at = next;
+        }
+        marks.entry(at).or_default().extend(of);
+    }
+    marks
+}
+
+/// Marks `definition` as moved by each inlined schema in `regions`, for [`settle`].
+pub(super) fn mark(definition: &mut JsonSchema, regions: &BTreeSet<usize>) {
+    definition.extensions.insert(
+        REGION_MARK.to_string(),
+        Value::Array(
+            regions
+                .iter()
+                .map(|region: &usize| Value::from(*region))
+                .collect(),
+        ),
+    );
+}
+
+/// The regions the mark on `object` names.
+fn regions_marked(object: &serde_json::Map<String, Value>) -> impl Iterator<Item = usize> + '_ {
+    object
+        .get(REGION_MARK)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter_map(|region: u64| usize::try_from(region).ok())
+}
+
+/// Removes every mark from `value`; returns whether there was one.
+fn strip_marks(value: &mut Value) -> bool {
+    let mut found: bool = false;
+    let mut stack: Vec<&mut Value> = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                found |= object.remove(REGION_MARK).is_some();
+                stack.extend(object.values_mut());
+            }
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// A schema object [`walk`] visits.
@@ -100,32 +143,6 @@ impl Object<'_> {
         match self {
             Object::Typed(schema) => schema.id.as_deref(),
             Object::Raw(object) => object.get("$id").and_then(Value::as_str),
-        }
-    }
-
-    /// Its references ([`REFERENCE_KEYWORDS`]) that are not a same-document fragment (`#...`
-    /// or empty).
-    fn outside_refs(&self) -> Vec<String> {
-        let typed_ref: Option<&str> = match self {
-            Object::Typed(schema) => schema.ref_.as_deref(),
-            Object::Raw(_) => None,
-        };
-        typed_ref
-            .into_iter()
-            .chain(
-                REFERENCE_KEYWORDS
-                    .iter()
-                    .filter_map(|keyword: &&str| self.get(keyword).and_then(Value::as_str)),
-            )
-            .filter(|reference: &&str| !reference.is_empty() && !reference.starts_with('#'))
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn to_json(&self) -> Value {
-        match self {
-            Object::Typed(schema) => to_json(&**schema),
-            Object::Raw(object) => Value::Object((**object).clone()),
         }
     }
 }
@@ -213,43 +230,6 @@ fn walk<S: Copy>(
     }
 }
 
-/// What in the standalone schema `schema` (not itself a resource) could resolve through its own
-/// `$dynamicAnchor`s dynamically, read as the model reads it on `target`.
-pub(super) fn dynamic_use(schema: &mut JsonSchema, target: Option<SpecVersion>) -> DynamicUse {
-    let mut found: DynamicUse = DynamicUse::default();
-    walk(
-        RefNode::Typed(schema),
-        moved_reading(target),
-        (true, false),
-        |object: &mut Object<'_>, reading: Reading, (top, inside): (bool, bool)| {
-            let starts: bool = !top && object.id().is_some_and(resource_uri::starts_resource);
-            if starts {
-                found.resources.push(object.to_json());
-            }
-            let inside: bool = inside || starts;
-            if inside && has_keyword(reading, "$dynamicAnchor") {
-                if let Some(name) = object.get("$dynamicAnchor").and_then(Value::as_str) {
-                    found.nested.insert(name.to_string());
-                }
-                if let Some((_, name)) = object
-                    .get("$dynamicRef")
-                    .and_then(Value::as_str)
-                    .and_then(|reference: &str| reference.split_once('#'))
-                {
-                    found.nested_refs.insert(name.to_string());
-                }
-            }
-            let outside: Vec<String> = object.outside_refs();
-            found.remote |= !outside.is_empty();
-            if !inside {
-                found.moved_remote.extend(outside);
-            }
-            Some((false, inside))
-        },
-    );
-    found
-}
-
 /// Adds the name of each `$dynamicAnchor` in `moved` (a schema an inlined standalone schema
 /// moves into the enclosing resource), outside its nested resources, to `names`.
 pub(super) fn moved_anchors(
@@ -285,6 +265,8 @@ struct Node {
     pointer: String,
     resource: usize,
     reading: Reading,
+    /// The inlined regions it is in: those marked on it and on the objects it is under.
+    regions: BTreeSet<usize>,
 }
 
 /// A schema resource of the finished document.
@@ -297,7 +279,6 @@ struct Resource {
     pointer: String,
     /// The resource it is embedded in.
     parent: Option<usize>,
-    value: Value,
 }
 
 /// Where a reference leads.
@@ -323,6 +304,10 @@ struct Graph<'v> {
     refs: Vec<Vec<(&'static str, String, Target)>>,
     /// The nodes declaring each `$dynamicAnchor` name.
     dynamic_anchors: BTreeMap<String, Vec<usize>>,
+    /// The first node declaring each plain-name anchor in each resource.
+    anchors: BTreeMap<(usize, String), usize>,
+    /// The first resource at each URI (under both placeholder bases).
+    uris: BTreeMap<(String, String), usize>,
 }
 
 /// Whether `keyword` holds definitions, which the evaluation does not apply in place.
@@ -405,6 +390,8 @@ struct Pending<'v> {
     within: Option<usize>,
     /// The node it is a subschema of, and whether that applies it in place; none for a root.
     parent_node: Option<(usize, bool)>,
+    /// The inlined regions of the objects it is under.
+    regions: BTreeSet<usize>,
 }
 
 impl<'v> Graph<'v> {
@@ -421,6 +408,8 @@ impl<'v> Graph<'v> {
             applied: Vec::new(),
             refs: Vec::new(),
             dynamic_anchors: BTreeMap::new(),
+            anchors: BTreeMap::new(),
+            uris: BTreeMap::new(),
         };
         let top: Reading = moved_reading(Some(SpecVersion::Draft202012));
         let mut stack: Vec<Pending<'v>> = roots
@@ -435,6 +424,7 @@ impl<'v> Graph<'v> {
                 parent: top,
                 within: (root > 0).then_some(0),
                 parent_node: None,
+                regions: BTreeSet::new(),
             })
             .collect();
         let mut pending_refs: Vec<(usize, &'static str, String)> = Vec::new();
@@ -451,6 +441,8 @@ impl<'v> Graph<'v> {
                 .and_then(Value::as_str)
                 .filter(|id: &&str| resource_uri::starts_resource(id));
             let resource: usize = graph.enter(&bases, &pending, id);
+            let mut regions: BTreeSet<usize> = pending.regions;
+            regions.extend(regions_marked(object));
             let node: usize = graph.nodes.len();
             graph.by_pointer.insert(pending.pointer.clone(), node);
             graph.applied.push(Vec::new());
@@ -488,6 +480,7 @@ impl<'v> Graph<'v> {
                     parent: reading,
                     within: Some(resource),
                     parent_node: Some((node, applied)),
+                    regions: regions.clone(),
                 });
             }
             graph.nodes.push(Node {
@@ -496,8 +489,10 @@ impl<'v> Graph<'v> {
                 pointer: pending.pointer,
                 resource,
                 reading,
+                regions,
             });
         }
+        graph.index_anchors();
         for (node, keyword, reference) in pending_refs {
             let target: Target = graph.resolve(node, &reference);
             graph.refs[node].push((keyword, reference, target));
@@ -517,19 +512,13 @@ impl<'v> Graph<'v> {
                 let placed: resource_uri::Placed = id
                     .and_then(|id: &str| resource_uri::place(bases, id).ok())
                     .unwrap_or_else(|| bases.clone());
-                self.push_resource(id, placed, &pending.pointer, None, pending.value)
+                self.push_resource(id, placed, &pending.pointer, None)
             }
             (Some(enclosing), Some(id)) => {
                 let placed: resource_uri::Placed =
                     resource_uri::place(&self.resources[enclosing].placed, id)
                         .unwrap_or_else(|_| self.resources[enclosing].placed.clone());
-                self.push_resource(
-                    Some(id),
-                    placed,
-                    &pending.pointer,
-                    Some(enclosing),
-                    pending.value,
-                )
+                self.push_resource(Some(id), placed, &pending.pointer, Some(enclosing))
             }
             (Some(enclosing), None) => enclosing,
         }
@@ -541,16 +530,16 @@ impl<'v> Graph<'v> {
         placed: resource_uri::Placed,
         pointer: &str,
         parent: Option<usize>,
-        value: &Value,
     ) -> usize {
+        let index: usize = self.resources.len();
+        self.uris.entry(uri_key(&placed)).or_insert(index);
         self.resources.push(Resource {
             id: id.map(str::to_string),
             placed,
             pointer: pointer.to_string(),
             parent,
-            value: value.clone(),
         });
-        self.resources.len() - 1
+        index
     }
 
     /// Where `reference`, written in `node`, leads.
@@ -559,11 +548,7 @@ impl<'v> Graph<'v> {
         let Ok(resolved) = resource_uri::place(from, reference) else {
             return Target::Remote;
         };
-        let Some(resource) = self
-            .resources
-            .iter()
-            .position(|resource: &Resource| resource.placed == resolved)
-        else {
+        let Some(resource) = self.uris.get(&uri_key(&resolved)).copied() else {
             return Target::Remote;
         };
         let fragment: &str = reference
@@ -579,10 +564,7 @@ impl<'v> Graph<'v> {
                 self.by_pointer.get(&at).copied()
             })
         } else {
-            (0..self.nodes.len()).find(|candidate: &usize| {
-                self.nodes[*candidate].resource == resource
-                    && self.declares_anchor(*candidate, fragment)
-            })
+            self.anchors.get(&(resource, fragment.to_string())).copied()
         };
         found.map_or(Target::Dangling, |target: usize| {
             Target::Node(target, resource)
@@ -596,25 +578,40 @@ impl<'v> Graph<'v> {
             .and_then(Value::as_object)
     }
 
-    /// Whether `node` declares the plain-name anchor `name`.
-    fn declares_anchor(&self, node: usize, name: &str) -> bool {
+    /// Fills [`Graph::anchors`].
+    fn index_anchors(&mut self) {
+        for node in 0..self.nodes.len() {
+            let resource: usize = self.nodes[node].resource;
+            for name in self.declared_anchors(node) {
+                self.anchors
+                    .entry((resource, name.to_string()))
+                    .or_insert(node);
+            }
+        }
+    }
+
+    /// The plain-name anchors `node` declares.
+    fn declared_anchors(&self, node: usize) -> Vec<&'v str> {
         let Some(object) = self.object(node) else {
-            return false;
+            return Vec::new();
         };
         let reading: Reading = self.nodes[node].reading;
-        let named = |keyword: &str| -> bool {
-            has_keyword(reading, keyword)
-                && object.get(keyword).and_then(Value::as_str) == Some(name)
-        };
-        named("$anchor")
-            || named("$dynamicAnchor")
-            || object
+        let mut names: Vec<&'v str> = ["$anchor", "$dynamicAnchor"]
+            .into_iter()
+            .filter(|keyword: &&str| has_keyword(reading, keyword))
+            .filter_map(|keyword: &str| object.get(keyword).and_then(Value::as_str))
+            .collect();
+        names.extend(
+            object
                 .get(id_keyword(reading))
                 .and_then(Value::as_str)
                 .and_then(|id: &str| id.split_once('#'))
-                .is_some_and(|(resource, fragment): (&str, &str)| {
-                    resource.is_empty() && fragment == name
+                .filter(|(resource, fragment): &(&str, &str)| {
+                    resource.is_empty() && !fragment.is_empty()
                 })
+                .map(|(_, fragment): (&str, &str)| fragment),
+        );
+        names
     }
 
     /// The anchor name a `$dynamicRef` `reference` resolves through dynamically: its fragment,
@@ -628,10 +625,35 @@ impl<'v> Graph<'v> {
         .then_some(name)
     }
 
-    /// The resources that can be in the dynamic scope of each node: the ones it is embedded
-    /// in, and every one on an evaluation path that reaches it through applied subschemas,
-    /// references and the dynamic jumps of `$dynamicRef`s.
-    fn scopes(&self) -> Vec<BTreeSet<usize>> {
+    /// What the evaluation can go on to from `node`, whose dynamic scope can hold `scope`:
+    /// its applied subschemas, its references' targets, and the `$dynamicAnchor`s a bookended
+    /// `$dynamicRef` of it can jump to.
+    fn successors(&self, node: usize, scope: &BTreeSet<usize>) -> Vec<usize> {
+        let mut next: Vec<usize> = self.applied[node].clone();
+        for (keyword, reference, target) in &self.refs[node] {
+            let Target::Node(target, _) = *target else {
+                continue;
+            };
+            next.push(target);
+            if *keyword == "$dynamicRef"
+                && let Some(name) = self.bookend(reference, target)
+            {
+                next.extend(
+                    self.dynamic_anchors
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|anchor: &&usize| scope.contains(&self.nodes[**anchor].resource)),
+                );
+            }
+        }
+        next
+    }
+
+    /// What the evaluation can go on to from each node ([`Graph::successors`]), given the
+    /// resources that can be in its dynamic scope: the ones it is embedded in, and every one
+    /// on an evaluation path that reaches it.
+    fn edges(&self) -> Vec<Vec<usize>> {
         let mut scopes: Vec<BTreeSet<usize>> = self
             .nodes
             .iter()
@@ -646,70 +668,153 @@ impl<'v> Graph<'v> {
             })
             .collect();
         let mut work: Vec<usize> = (0..self.nodes.len()).rev().collect();
+        let mut queued: Vec<bool> = vec![true; self.nodes.len()];
         while let Some(node) = work.pop() {
-            let mut next: Vec<usize> = self.applied[node].clone();
-            for (keyword, reference, target) in &self.refs[node] {
-                let Target::Node(target, _) = *target else {
-                    continue;
-                };
-                next.push(target);
-                if *keyword == "$dynamicRef"
-                    && let Some(name) = self.bookend(reference, target)
-                {
-                    next.extend(self.dynamic_anchors.get(name).into_iter().flatten().filter(
-                        |anchor: &&usize| scopes[node].contains(&self.nodes[**anchor].resource),
-                    ));
-                }
-            }
-            for successor in next {
+            queued[node] = false;
+            for successor in self.successors(node, &scopes[node]) {
                 if !scopes[node].is_subset(&scopes[successor]) {
                     let added: BTreeSet<usize> = scopes[node].clone();
                     scopes[successor].extend(added);
-                    work.push(successor);
+                    if !queued[successor] {
+                        queued[successor] = true;
+                        work.push(successor);
+                    }
                 }
             }
         }
-        scopes
+        (0..self.nodes.len())
+            .map(|node: usize| self.successors(node, &scopes[node]))
+            .collect()
     }
 
-    /// The first node (in document order) whose reference the kept `$dynamicAnchor` copy `copy`
-    /// of `claim` would capture: a bookended `$dynamicRef` of its name in another resource, or
-    /// a reference outside the document, in a node its resource can be in the dynamic scope of.
-    fn capture(
-        &self,
-        scopes: &[BTreeSet<usize>],
-        claim: &KeptDynamicAnchor,
-        copy: usize,
-    ) -> Option<usize> {
-        let resource: usize = self.nodes[copy].resource;
-        let own = |at: usize| -> bool {
-            claim
-                .own_resources
-                .iter()
-                .any(|value: &Value| *value == self.resources[at].value)
-        };
+    /// The nodes in document order.
+    fn document_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.nodes.len()).collect();
         order.sort_by(|a: &usize, b: &usize| {
             (self.nodes[*a].root, &self.nodes[*a].local)
                 .cmp(&(self.nodes[*b].root, &self.nodes[*b].local))
         });
-        order.into_iter().find(|node: &usize| {
-            let at: usize = self.nodes[*node].resource;
-            !own(at)
-                && scopes[*node].contains(&resource)
-                && self.refs[*node]
-                    .iter()
-                    .any(|(keyword, reference, target)| match *target {
-                        Target::Node(target, _) => {
-                            *keyword == "$dynamicRef"
-                                && self.nodes[target].resource != resource
-                                && self.bookend(reference, target) == Some(claim.anchor.as_str())
-                        }
-                        Target::Remote => !(at == resource && claim.own_remote.contains(reference)),
-                        Target::Dangling => false,
-                    })
-        })
+        order
     }
+
+    /// Every node an evaluation can reach along `edges` from `starts` without entering a
+    /// `blocked` one.
+    fn reach(
+        &self,
+        edges: &[Vec<usize>],
+        starts: impl Iterator<Item = usize>,
+        blocked: &[bool],
+    ) -> Vec<bool> {
+        let mut reached: Vec<bool> = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for start in starts {
+            if !reached[start] {
+                reached[start] = true;
+                stack.push(start);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            for successor in &edges[node] {
+                if !reached[*successor] && !blocked[*successor] {
+                    reached[*successor] = true;
+                    stack.push(*successor);
+                }
+            }
+        }
+        reached
+    }
+
+    /// Whether a `$dynamicAnchor` of `name` kept in `landing` would change where a reference of
+    /// `node` leads: a bookended `$dynamicRef` of that name into another resource, or a
+    /// reference outside the document.
+    fn is_site(&self, node: usize, name: &str, landing: usize) -> bool {
+        self.refs[node]
+            .iter()
+            .any(|(keyword, reference, target)| match *target {
+                Target::Node(target, _) => {
+                    *keyword == "$dynamicRef"
+                        && self.nodes[target].resource != landing
+                        && self.bookend(reference, target) == Some(name)
+                }
+                Target::Remote => true,
+                Target::Dangling => false,
+            })
+    }
+
+    /// The first node (in `order`) whose reference the `copies` of `claim` kept in `landing`
+    /// capture, and whether the inlined schema reaches such a reference itself, so needs them
+    /// dynamic.
+    ///
+    /// Its region is what it moved into `landing` (marked, and the copies). A reference is
+    /// captured when the evaluation can reach it with `landing` in the dynamic scope but
+    /// without passing through the region: entering `landing` (or a resource embedded in it
+    /// that is not one of the inlined schema's own) and going on from there. The inlined
+    /// schema's own resources are reached through the region, where its anchor was in scope
+    /// before inlining too.
+    fn capture(
+        &self,
+        edges: &[Vec<usize>],
+        order: &[usize],
+        claim: &KeptDynamicAnchor,
+        landing: usize,
+        copies: &[usize],
+    ) -> (Option<usize>, bool) {
+        let count: usize = self.nodes.len();
+        let marked = |node: usize| -> bool { self.nodes[node].regions.contains(&claim.region) };
+        let own: BTreeSet<usize> = (0..self.resources.len())
+            .filter(|resource: &usize| {
+                *resource != landing
+                    && self
+                        .by_pointer
+                        .get(&self.resources[*resource].pointer)
+                        .is_some_and(|root: &usize| marked(*root))
+            })
+            .collect();
+        let region: Vec<bool> = (0..count)
+            .map(|node: usize| {
+                (marked(node) && self.nodes[node].resource == landing) || copies.contains(&node)
+            })
+            .collect();
+        let enters_landing = |node: usize| -> bool {
+            let mut at: Option<usize> = Some(self.nodes[node].resource);
+            while let Some(current) = at {
+                if current == landing {
+                    return true;
+                }
+                if own.contains(&current) {
+                    return false;
+                }
+                at = self.resources[current].parent;
+            }
+            false
+        };
+        let outside: Vec<bool> = self.reach(
+            edges,
+            (0..count).filter(|node: &usize| !region[*node] && enters_landing(*node)),
+            &region,
+        );
+        let within: Vec<bool> = self.reach(
+            edges,
+            (0..count).filter(|node: &usize| region[*node]),
+            &vec![false; count],
+        );
+        let capture: Option<usize> = order
+            .iter()
+            .copied()
+            .find(|node: &usize| outside[*node] && self.is_site(*node, &claim.anchor, landing));
+        let needs: bool = capture.is_some()
+            && (0..count)
+                .any(|node: usize| within[node] && self.is_site(node, &claim.anchor, landing));
+        (capture, needs)
+    }
+}
+
+/// The two URIs of `placed`, as a map key.
+fn uri_key(placed: &resource_uri::Placed) -> (String, String) {
+    (
+        placed[0].as_str().to_string(),
+        placed[1].as_str().to_string(),
+    )
 }
 
 /// Writes the `$dynamicAnchor` of `object` as an `$anchor` of its name `name`: dropped beside an
@@ -787,40 +892,49 @@ fn find_captures(
         .map(|(pointer, value)| (pointer.clone(), value))
         .collect();
     let graph: Graph<'_> = Graph::read(&roots);
-    let scopes: Vec<BTreeSet<usize>> = graph.scopes();
+    let edges: Vec<Vec<usize>> = graph.edges();
+    let order: Vec<usize> = graph.document_order();
     for claim in kept {
         let lands = |resource: usize| -> bool {
             (claim.in_document && resource == 0)
                 || (resource != 0 && claim.id.is_some() && graph.resources[resource].id == claim.id)
         };
-        let copies = graph
+        let mut landings: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for copy in graph
             .dynamic_anchors
             .get(&claim.anchor)
             .into_iter()
             .flatten()
-            .copied()
-            .filter(|node: &usize| lands(graph.nodes[*node].resource));
-        for copy in copies {
-            let Some(capture) = graph.capture(&scopes, claim, copy) else {
+        {
+            let resource: usize = graph.nodes[*copy].resource;
+            if lands(resource) {
+                landings.entry(resource).or_default().push(*copy);
+            }
+        }
+        for (landing, copies) in landings {
+            let (Some(capture), needs) = graph.capture(&edges, &order, claim, landing, &copies)
+            else {
                 continue;
             };
-            let node: &Node = &graph.nodes[copy];
-            if claim.needs_dynamic {
-                let error: ReverseCodeGenError = ReverseCodeGenError::DynamicAnchorClash {
-                    anchor: claim.anchor.clone(),
-                    kept: node.pointer.clone(),
-                    other: graph.nodes[capture].pointer.clone(),
-                };
-                if !errors.contains(&error) {
-                    errors.push(error);
+            for copy in copies {
+                let node: &Node = &graph.nodes[copy];
+                if needs {
+                    let error: ReverseCodeGenError = ReverseCodeGenError::DynamicAnchorClash {
+                        anchor: claim.anchor.clone(),
+                        kept: node.pointer.clone(),
+                        other: graph.nodes[capture].pointer.clone(),
+                    };
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
+                } else {
+                    let within: String =
+                        node.pointer[graph.resources[node.resource].pointer.len()..].to_string();
+                    captured.insert(
+                        (node.root, node.local.clone()),
+                        (claim.anchor.clone(), node.resource, within),
+                    );
                 }
-            } else {
-                let within: String =
-                    node.pointer[graph.resources[node.resource].pointer.len()..].to_string();
-                captured.insert(
-                    (node.root, node.local.clone()),
-                    (claim.anchor.clone(), node.resource, within),
-                );
             }
         }
     }
@@ -847,7 +961,7 @@ fn find_captures(
 /// Keeps each `kept` anchor of the finished 2020-12 model (`body` with `definitions` under
 /// `path`) dynamic unless it would capture a reference ([`Graph::capture`]). A captured one is
 /// written as an `$anchor` ([`downgrade`]), or, when the inlined schema needs it dynamic
-/// itself, reported as a [`ReverseCodeGenError::DynamicAnchorClash`].
+/// itself, reported as a [`ReverseCodeGenError::DynamicAnchorClash`]. Strips every [`mark`].
 pub(super) fn settle(
     kept: &[KeptDynamicAnchor],
     path: &str,
@@ -866,7 +980,11 @@ pub(super) fn settle(
     }));
     let (captured, pointer_refs): (Captured, Vec<PointerRef>) =
         find_captures(kept, &values, errors);
-    if captured.is_empty() {
+    let mut marked: bool = false;
+    for (_, value) in &mut values {
+        marked |= strip_marks(value);
+    }
+    if captured.is_empty() && !marked {
         return;
     }
     // Innermost first, so a wrap moves no copy still to rewrite.
