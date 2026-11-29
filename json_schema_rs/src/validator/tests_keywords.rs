@@ -2417,6 +2417,100 @@ fn recursive_ref_is_ignored_in_2020_12_resource_embedded_in_2019_09() {
     assert_eq!(expected, actual);
 }
 
+// --- $recursiveAnchor counts only in a 2019-09 resource ---
+
+const SCHEMA_2019_09_URI: &str = "https://json-schema.org/draft/2019-09/schema";
+const SCHEMA_2020_12_URI: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// A 2019-09 root with `"$recursiveAnchor": true` that requires `r`, whose `next` is a
+/// `$recursiveRef` to a resource of `target_schema` with `"$recursiveAnchor": true` and no
+/// constraint. The reference is dynamic (to the root) only where the target's draft defines
+/// `$recursiveAnchor`.
+fn recursive_ref_to_resource_of(target_schema: &str) -> String {
+    format!(
+        r#"{{
+          "$schema": "{SCHEMA_2019_09_URI}",
+          "$id": "https://example.com/root",
+          "$recursiveAnchor": true,
+          "required": ["r"],
+          "properties": {{"next": {{"$recursiveRef": "new"}}}},
+          "$defs": {{"new": {{
+            "$schema": "{target_schema}",
+            "$id": "https://example.com/new",
+            "$recursiveAnchor": true
+          }}}}
+        }}"#
+    )
+}
+
+/// A root of `root_schema` with `"$recursiveAnchor": true` that requires `r`, whose `inner` is a
+/// 2019-09 resource with `"$recursiveAnchor": true` and a `$recursiveRef: "#"` at `next`. The
+/// reference reaches the root only where the root's draft defines `$recursiveAnchor`; otherwise
+/// the outermost anchored resource is `inner`, which requires nothing.
+fn recursive_ref_inside_root_of(root_schema: &str) -> String {
+    format!(
+        r##"{{
+          "$schema": "{root_schema}",
+          "$id": "https://example.com/root",
+          "$recursiveAnchor": true,
+          "required": ["r"],
+          "properties": {{"inner": {{"$ref": "inner"}}}},
+          "$defs": {{"inner": {{
+            "$schema": "{SCHEMA_2019_09_URI}",
+            "$id": "https://example.com/inner",
+            "$recursiveAnchor": true,
+            "properties": {{"next": {{"$recursiveRef": "#"}}}}
+          }}}}
+        }}"##
+    )
+}
+
+#[test]
+fn recursive_ref_to_2019_09_anchored_target_is_dynamic() {
+    let expected: bool = false;
+    let actual: bool = compile(&schema(&recursive_ref_to_resource_of(SCHEMA_2019_09_URI)))
+        .is_valid(&json!({"r": 1, "next": {}}));
+    assert_eq!(expected, actual);
+}
+
+/// `$recursiveAnchor` is an unknown keyword in the 2020-12 target, so the reference is static.
+#[test]
+fn recursive_ref_to_2020_12_target_with_recursive_anchor_is_static() {
+    let expected: bool = true;
+    let actual: bool = compile(&schema(&recursive_ref_to_resource_of(SCHEMA_2020_12_URI)))
+        .is_valid(&json!({"r": 1, "next": {}}));
+    assert_eq!(expected, actual);
+}
+
+/// `$recursiveAnchor` is an unknown keyword in draft 7 too.
+#[test]
+fn recursive_ref_to_draft7_target_with_recursive_anchor_is_static() {
+    let expected: bool = true;
+    let actual: bool = compile(&schema(&recursive_ref_to_resource_of(
+        "http://json-schema.org/draft-07/schema#",
+    )))
+    .is_valid(&json!({"r": 1, "next": {}}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn recursive_ref_reaches_an_anchored_2019_09_root() {
+    let expected: bool = false;
+    let actual: bool = compile(&schema(&recursive_ref_inside_root_of(SCHEMA_2019_09_URI)))
+        .is_valid(&json!({"r": 1, "inner": {"next": {}}}));
+    assert_eq!(expected, actual);
+}
+
+/// The 2020-12 root's `$recursiveAnchor` is an unknown keyword, so it does not extend the
+/// dynamic scope: the reference stays at `inner`.
+#[test]
+fn recursive_ref_skips_a_2020_12_root_with_recursive_anchor() {
+    let expected: bool = true;
+    let actual: bool = compile(&schema(&recursive_ref_inside_root_of(SCHEMA_2020_12_URI)))
+        .is_valid(&json!({"r": 1, "inner": {"next": {}}}));
+    assert_eq!(expected, actual);
+}
+
 // --- unevaluatedProperties ---
 
 #[test]

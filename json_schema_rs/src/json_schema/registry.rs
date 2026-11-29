@@ -2410,6 +2410,20 @@ impl<'a> Registry<'a> {
         Some(self.resources[document.scope.0].strict_uri())
     }
 
+    /// Whether the target `resolved` has `"$recursiveAnchor": true` where its own resource's
+    /// dialect defines the keyword (2019-09 only): elsewhere it is an unknown keyword, and a
+    /// `$recursiveRef` to the target is static (2019-09 core §8.2.4.2).
+    pub(crate) fn has_recursive_anchor(&self, resolved: &Resolved<'_>) -> bool {
+        let SchemaRef::Object(schema) = resolved.schema else {
+            return false;
+        };
+        schema.extensions.get("$recursiveAnchor") == Some(&Value::Bool(true))
+            && self
+                .dialect(self.enter(resolved.scope, schema))
+                .keyword("$recursiveAnchor")
+                .is_some()
+    }
+
     /// Whether the resource `scope` is in declares the `$dynamicAnchor` `name` (resolvable in
     /// that scope as `#name`).
     pub(crate) fn has_dynamic_anchor(&self, scope: Scope, name: &str) -> bool {

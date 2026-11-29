@@ -1397,7 +1397,7 @@ mod tests {
                 keyword_location: ptr("/properties/x/$recursiveAnchor"),
                 absolute_keyword_location: None,
                 instance_location: ptr("/x"),
-                value: json!(true),
+                value: json!("node"),
             },
             Annotation {
                 keyword: "$recursiveRef".to_string(),
@@ -1417,7 +1417,7 @@ mod tests {
         let actual: Vec<Annotation> = compile_annotating(&json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$defs": {"A": {"type": "string"}},
-            "properties": {"x": {"$recursiveAnchor": true, "$recursiveRef": "#/$defs/A"}}
+            "properties": {"x": {"$recursiveAnchor": "node", "$recursiveRef": "#/$defs/A"}}
         }))
         .annotations(&json!({"x": 1}))
         .expect("instance is valid");

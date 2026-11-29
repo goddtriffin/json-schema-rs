@@ -106,7 +106,8 @@ impl Registry<'_> {
             };
             restore_draft4_shapes(&mut value, part.dialect);
             if !renamed.is_empty() {
-                rewrite_refs(&mut value, &part.canonical, part.dialect, &renamed);
+                let scope: Scope = self.documents[part.document].scope;
+                rewrite_refs(self, &mut value, scope, &part.canonical, &renamed);
             }
             values.push(value);
         }
@@ -405,30 +406,45 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
     Some(&text[start..])
 }
 
-/// Rewrites every reference in `value` (a document whose root resource is `base`) whose URI
-/// without fragment is a key of `renamed` to the URI it maps to, written relative to the base
-/// the reference is resolved against. Iterative.
-fn rewrite_refs(value: &mut Value, base: &Uri, dialect: Dialect, renamed: &HashMap<Uri, Uri>) {
-    let mut stack: Vec<(&mut Value, Uri)> = vec![(value, base.clone())];
-    while let Some((node, base)) = stack.pop() {
+/// Rewrites every reference in `value` (a document of `registry` whose root resource is `base`,
+/// entered from `scope`) whose URI without fragment is a key of `renamed` to the URI it maps to,
+/// written relative to the base the reference is resolved against. Each schema is read in its
+/// own resource's dialect, so only the references that dialect defines are rewritten (`$ref`
+/// everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in 2020-12); any other is an unknown
+/// keyword, kept as written (2020-12 core §9.3.1). Iterative.
+fn rewrite_refs(
+    registry: &Registry<'_>,
+    value: &mut Value,
+    scope: Scope,
+    base: &Uri,
+    renamed: &HashMap<Uri, Uri>,
+) {
+    let mut stack: Vec<(&mut Value, Uri, Scope)> = vec![(value, base.clone(), scope)];
+    while let Some((node, base, parent)) = stack.pop() {
         let Value::Object(object) = node else {
             continue;
         };
+        let parent_dialect: Dialect = registry.dialect(parent);
         let ignores_id: bool =
-            dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref");
+            parent_dialect.ref_siblings == RefSiblings::Ignored && object.contains_key("$ref");
         let id: Option<&str> = if ignores_id {
             None
         } else {
             object
                 .get("$id")
-                .or_else(|| object.get(dialect.id_keyword()))
+                .or_else(|| object.get(parent_dialect.id_keyword()))
                 .and_then(Value::as_str)
         };
         let base: Uri = match id.map(|id| resolve_uri(&base, id)) {
             Some(Ok(resolved)) => without_fragment(&resolved),
             _ => base,
         };
+        let scope: Scope = registry.enter_raw(parent, object);
+        let dialect: Dialect = registry.dialect(scope);
         for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
+            if keyword != "$ref" && dialect.keyword(keyword).is_none() {
+                continue;
+            }
             let Some(Value::String(reference)) = object.get_mut(keyword) else {
                 continue;
             };
@@ -444,7 +460,9 @@ fn rewrite_refs(value: &mut Value, base: &Uri, dialect: Dialect, renamed: &HashM
                 *reference = strict_reference(rewritten);
             }
         }
-        push_subschemas(object, dialect, |child| stack.push((child, base.clone())));
+        push_subschemas(object, dialect, |child| {
+            stack.push((child, base.clone(), scope));
+        });
     }
 }
 
@@ -683,6 +701,148 @@ mod tests {
             }
         });
         let actual: Value = bundle(&root, &[("https://example.com/schemas/money.json", money)]);
+        assert_eq!(expected, actual);
+    }
+
+    const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
+    const DRAFT_2019_09: &str = "https://json-schema.org/draft/2019-09/schema";
+    const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+    /// A document of `schema` retrieved from `money.json` whose `$id` names it otherwise.
+    fn renamed_money(schema: &str) -> (&'static str, Value) {
+        (
+            "https://example.com/schemas/money.json",
+            json!({"$schema": schema, "$id": "https://other.org/money", "type": "number"}),
+        )
+    }
+
+    /// The same three references to `money.json` by its retrieval URI.
+    fn three_references() -> Value {
+        json!({
+            "r": {"$ref": "money.json"},
+            "d": {"$dynamicRef": "money.json"},
+            "c": {"$recursiveRef": "money.json"}
+        })
+    }
+
+    #[test]
+    fn bundle_rewrites_only_ref_and_dynamic_ref_in_2020_12() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "properties": {
+                "r": {"$ref": "https://other.org/money"},
+                "d": {"$dynamicRef": "https://other.org/money"},
+                "c": {"$recursiveRef": "money.json"}
+            },
+            "$defs": {"https://other.org/money": {
+                "$schema": DRAFT_2020_12,
+                "$id": "https://other.org/money",
+                "type": "number"
+            }}
+        });
+        let root: Value = json!({"$schema": DRAFT_2020_12, "properties": three_references()});
+        let actual: Value = bundle(&root, &[renamed_money(DRAFT_2020_12)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bundle_rewrites_only_ref_and_recursive_ref_in_2019_09() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2019_09,
+            "properties": {
+                "r": {"$ref": "https://other.org/money"},
+                "d": {"$dynamicRef": "money.json"},
+                "c": {"$recursiveRef": "https://other.org/money"}
+            },
+            "$defs": {"https://other.org/money": {
+                "$schema": DRAFT_2019_09,
+                "$id": "https://other.org/money",
+                "type": "number"
+            }}
+        });
+        let root: Value = json!({"$schema": DRAFT_2019_09, "properties": three_references()});
+        let actual: Value = bundle(&root, &[renamed_money(DRAFT_2019_09)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bundle_rewrites_only_ref_in_draft7() {
+        let expected: Value = json!({
+            "$schema": DRAFT_07,
+            "properties": {
+                "r": {"$ref": "https://other.org/money"},
+                "d": {"$dynamicRef": "money.json"},
+                "c": {"$recursiveRef": "money.json"}
+            },
+            "definitions": {"https://other.org/money": {
+                "$schema": DRAFT_07,
+                "$id": "https://other.org/money",
+                "type": "number"
+            }}
+        });
+        let root: Value = json!({"$schema": DRAFT_07, "properties": three_references()});
+        let actual: Value = bundle(&root, &[renamed_money(DRAFT_07)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Each embedded resource is read in its own draft: a 2019-09 resource inside a 2020-12
+    /// document rewrites its `$recursiveRef`, and a 2020-12 one inside a 2019-09 document its
+    /// `$dynamicRef`, while their parents keep theirs as written.
+    #[test]
+    fn bundle_rewrites_the_references_of_each_resources_own_draft() {
+        // [`three_references`] as a resource of `schema` writes them in the bundle.
+        let written = |schema: &str| -> Value {
+            let (d, c): (&str, &str) = if schema == DRAFT_2019_09 {
+                ("money.json", "https://other.org/money")
+            } else {
+                ("https://other.org/money", "money.json")
+            };
+            json!({
+                "r": {"$ref": "https://other.org/money"},
+                "d": {"$dynamicRef": d},
+                "c": {"$recursiveRef": c}
+            })
+        };
+        let expected: Vec<Value> = [
+            (DRAFT_2020_12, DRAFT_2019_09),
+            (DRAFT_2019_09, DRAFT_2020_12),
+        ]
+        .map(|(outer, inner): (&str, &str)| {
+            json!({
+                "$schema": outer,
+                "properties": written(outer),
+                "$defs": {
+                    "inner": {
+                        "$schema": inner,
+                        "$id": "https://example.com/schemas/inner.json",
+                        "properties": written(inner)
+                    },
+                    "https://other.org/money": {
+                        "$schema": outer,
+                        "$id": "https://other.org/money",
+                        "type": "number"
+                    }
+                }
+            })
+        })
+        .to_vec();
+        let actual: Vec<Value> = [
+            (DRAFT_2020_12, DRAFT_2019_09),
+            (DRAFT_2019_09, DRAFT_2020_12),
+        ]
+        .map(|(outer, inner): (&str, &str)| {
+            let root: Value = json!({
+                "$schema": outer,
+                "properties": three_references(),
+                "$defs": {"inner": {
+                    "$schema": inner,
+                    "$id": "https://example.com/schemas/inner.json",
+                    "properties": three_references()
+                }}
+            });
+            bundle(&root, &[renamed_money(outer)])
+        })
+        .to_vec();
         assert_eq!(expected, actual);
     }
 
