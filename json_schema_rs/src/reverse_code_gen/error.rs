@@ -63,7 +63,7 @@ pub enum ReverseCodeGenError {
         /// The keyword (or, for a `null` type no keyword spells, `type`).
         keyword: String,
         /// JSON Pointer of the schema object holding it, in the generated document; for a ref
-        /// of a standalone schema into a keyword its own draft drops
+        /// of a standalone schema to a location its own draft drops that holds no schema
         /// ([`super::SchemaGenerator::inline_subschema`]), relative to that standalone schema.
         pointer: String,
     },

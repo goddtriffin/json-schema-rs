@@ -5,34 +5,43 @@
 //! would be read again in 2020-12 (or, through the converter, in the target's draft): an array
 //! `items` of draft 7 would become a 2020-12 `items` that holds one schema, and a 2019-09
 //! `$dynamicAnchor` (not a keyword there) would become a live anchor. So before it is inlined,
-//! such a schema is rewritten into the 2020-12 schema that accepts the same instances:
+//! such a schema is rewritten into the 2020-12 schema that reads as its own draft does:
 //!
 //! - a keyword its own draft does not define, but another draft does, is dropped: it is an
 //!   unknown keyword there, so it never changes a verdict (`$defs` is kept, since refs may
 //!   point into it as into `definitions`);
 //! - in a draft that ignores the siblings of `$ref` (4, 6 and 7), every sibling of a `$ref`
-//!   that 2020-12 defines is dropped, except `definitions` and `$defs`;
+//!   that the draft or 2020-12 defines is dropped, except `definitions` and `$defs`;
 //! - an array `items` becomes `prefixItems` and its `additionalItems` becomes `items`; an
 //!   `additionalItems` beside a single `items` (or none) has no effect and is dropped;
+//! - in draft 4 to 7, `dependencies` becomes `dependentRequired` (its array entries) and
+//!   `dependentSchemas` (its schema entries);
 //! - in draft 4, a string `id` becomes `$id` (a `$id` beside it is not a keyword there).
 //!
-//! Every same-document ref (fragment-only or empty) to a moved location is rewritten to its
-//! new place, against its own schema resource (a nested `$id` starts one). A ref into a
-//! dropped location has nowhere to point, so it is a
-//! [`ReverseCodeGenError::UnrepresentableKeyword`]. A ref with a URI part is left as written.
+//! A dropped location that a ref still names is moved into the `$defs` of its schema resource
+//! instead (and read in the same draft), so the ref keeps naming the schema it named. Every
+//! ref to a moved location is rewritten to its new place: a fragment-only ref against its own
+//! schema resource (a nested `$id` starts one), and a ref with a URI part against the resource
+//! of the standalone it resolves to; a JSON Pointer that crosses into a nested resource
+//! continues in that resource. A ref that names no schema of the standalone is left as
+//! written, and one to a dropped location that holds no schema is a
+//! [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read
-//! here: it follows the rules of embedded resources. The draft-level
-//! rules that are not keywords (draft-4 integers, asserted `format` and content keywords) are
-//! not converted, as the converter does not convert them either.
+//! here: it follows the rules of embedded resources. Neither is a schema held under a key no
+//! draft defines. The draft-level rules that are not keywords (draft-4 integers, asserted
+//! `format` and content keywords) are not converted, as the converter does not convert them
+//! either.
 
 use super::error::ReverseCodeGenError;
+use super::resource_uri::{self, Placed, place, placeholder_bases, placeholder_depth};
 use super::settings::TargetDialect;
-use super::{REFERENCE_KEYWORDS, escape_pointer_token, resource_uri, same_document_pointer};
-use crate::json_pointer::pointer_to_fragment;
+use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
+use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Bound;
 
 /// Where a location of the standalone schema went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,20 +52,88 @@ enum Moved {
     Dropped,
 }
 
-/// The old and new place of every location in one schema resource of the standalone.
-type Unit = BTreeMap<String, Moved>;
+/// One schema resource of the standalone (the standalone itself, or a nested `$id`).
+struct Unit {
+    /// JSON Pointer of its root in the standalone as written.
+    written: String,
+    /// JSON Pointer of its root in the converted standalone.
+    converted: String,
+    /// The resource it is embedded in.
+    parent: Option<usize>,
+    /// Its `$id` (draft-04 `id`), for a nested resource.
+    id: Option<String>,
+    /// The old place (relative to this resource) of every location recorded, and the new one.
+    moves: BTreeMap<String, Moved>,
+    /// The resources embedded in it, by the old place of their root.
+    resources: BTreeMap<String, usize>,
+}
 
-/// One schema object still to read: the object, its JSON Pointer before and after (relative to
-/// its schema resource), its JSON Pointer after (relative to the standalone), and the index of
-/// its schema resource.
-type Pending<'a> = (&'a mut Value, String, String, String, usize);
+impl Unit {
+    fn new(written: String, converted: String, parent: Option<usize>, id: Option<String>) -> Self {
+        Unit {
+            written,
+            converted,
+            parent,
+            id,
+            moves: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        }
+    }
+}
+
+/// One schema object still to convert.
+struct Node<'a> {
+    value: &'a mut Value,
+    /// Its JSON Pointer before conversion, relative to its schema resource.
+    old: String,
+    /// Its JSON Pointer after conversion, relative to its schema resource.
+    new: String,
+    /// Its JSON Pointer in the standalone as written.
+    written: String,
+    /// Its JSON Pointer in the converted standalone.
+    converted: String,
+    /// Index of its schema resource.
+    unit: usize,
+}
+
+/// A dropped subschema a ref names, to move into the `$defs` of its schema resource.
+struct Lift {
+    unit: usize,
+    /// Its JSON Pointer before conversion, relative to its schema resource.
+    old: String,
+    /// Its JSON Pointer in the standalone as written.
+    written: String,
+    /// The subschema, as written.
+    value: Value,
+}
+
+/// A ref found in the converted standalone.
+struct Found {
+    /// JSON Pointer of the schema object that holds it, in the converted standalone.
+    at: String,
+    keyword: &'static str,
+    unit: usize,
+    reference: String,
+}
+
+/// What [`convert_object`] did to one schema object's keywords.
+#[derive(Default)]
+struct Changes {
+    /// Each keyword renamed (to its new name) or dropped (to `None`).
+    renamed: BTreeMap<String, Option<String>>,
+    /// Locations below a keyword that moved on their own (relative to the object): the
+    /// `dependencies` entries that became `dependentRequired` entries.
+    entries: Vec<(String, String)>,
+    /// Each dropped keyword and its value.
+    dropped: Vec<(String, Value)>,
+}
 
 /// Rewrites `schema` into the 2020-12 shape that reads as its own `$schema` says, and drops that
 /// `$schema`, when it names a draft this crate knows and `schema` is not a schema resource (a
 /// resource keeps its `$schema` and is embedded whole). Otherwise `schema` is left as it is.
 ///
-/// Returns an [`ReverseCodeGenError::UnrepresentableKeyword`] for each ref into a dropped
-/// location, its pointer relative to `schema`, written for `target`.
+/// Returns an [`ReverseCodeGenError::UnrepresentableKeyword`] for each ref to a dropped
+/// location that holds no schema, its pointer relative to `schema`, written for `target`.
 pub(super) fn read_in_own_draft(
     schema: &mut JsonSchema,
     target: TargetDialect,
@@ -69,23 +146,37 @@ pub(super) fn read_in_own_draft(
         return Vec::new();
     };
     let dialect: Dialect = Dialect::for_spec_version(source);
-    if dialect.id_keyword() == "id"
-        && let Some(Value::String(id)) = schema.extensions.remove("id")
-    {
-        schema.id = Some(id);
-    }
-    if resource_uri::is_resource(schema) {
+    // A draft-04 `id` that serde left in `extensions` (parsing the document normalises it to
+    // `$id`) names a draft-04 resource: it is left as written, `id` included.
+    let legacy_resource: bool = dialect.id_keyword() == "id"
+        && schema
+            .extensions
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(resource_uri::starts_resource);
+    if legacy_resource || resource_uri::is_resource(schema) {
         return Vec::new();
     }
-    let mut value: Value = match serde_json::to_value(&*schema) {
+    let mut original: Value = match serde_json::to_value(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
-    if let Value::Object(object) = &mut value {
+    if let Value::Object(object) = &mut original {
         object.remove("$schema");
     }
-    let units: BTreeMap<String, Unit> = convert(&mut value, dialect);
-    let mut errors: Vec<ReverseCodeGenError> = rewrite_refs(&mut value, &units, target);
+    // Each round lifts the dropped subschemas the previous one found named by a ref (a lifted
+    // one may name more); a lifted location is never found again, so this ends.
+    let mut lifted: BTreeSet<String> = BTreeSet::new();
+    let (value, mut errors): (Value, Vec<ReverseCodeGenError>) = loop {
+        let mut value: Value = original.clone();
+        let units: Vec<Unit> = convert(&mut value, dialect, &lifted);
+        let (errors, wanted): (Vec<ReverseCodeGenError>, BTreeSet<String>) =
+            rewrite_refs(&mut value, &units, &lifted, target);
+        if wanted.is_empty() {
+            break (value, errors);
+        }
+        lifted.extend(wanted);
+    };
     match serde_json::from_value::<JsonSchema>(value) {
         Ok(converted) => {
             *schema = JsonSchema {
@@ -106,43 +197,149 @@ fn invalid_schema(schema: &JsonSchema, error: &serde_json::Error) -> ReverseCode
     }
 }
 
-/// Converts every schema object of `root` read as `dialect`, and returns each schema resource
-/// (by its JSON Pointer from `root`, after) with where its locations went.
-fn convert(root: &mut Value, dialect: Dialect) -> BTreeMap<String, Unit> {
+/// Converts every schema object of `root` read as `dialect`, moving each dropped subschema at a
+/// `lifted` location (JSON Pointer as written) into the `$defs` of its schema resource, and
+/// returns each schema resource with where its locations went.
+fn convert(root: &mut Value, dialect: Dialect, lifted: &BTreeSet<String>) -> Vec<Unit> {
+    let mut units: Vec<Unit> = vec![Unit::new(String::new(), String::new(), None, None)];
+    let mut lifts: VecDeque<Lift> = VecDeque::new();
+    let top: Node<'_> = Node {
+        value: root,
+        old: String::new(),
+        new: String::new(),
+        written: String::new(),
+        converted: String::new(),
+        unit: 0,
+    };
+    walk(top, true, dialect, lifted, &mut units, &mut lifts);
+    while let Some(lift) = lifts.pop_front() {
+        let resource: String = units[lift.unit].converted.clone();
+        let Some(new) = insert_definition(root, &resource, &lift.old, lift.value) else {
+            continue;
+        };
+        let converted: String = format!("{resource}{new}");
+        let Some(value) = root.pointer_mut(&converted) else {
+            continue;
+        };
+        let node: Node<'_> = Node {
+            value,
+            old: lift.old,
+            new,
+            written: lift.written,
+            converted,
+            unit: lift.unit,
+        };
+        walk(node, false, dialect, lifted, &mut units, &mut lifts);
+    }
+    units
+}
+
+/// Puts `value` into the `$defs` of the schema resource whose root is at `resource` in `root`,
+/// under a name built from `old` (its JSON Pointer relative to that resource) that no entry of
+/// its `$defs` or `definitions` holds yet, and returns its JSON Pointer relative to that
+/// resource. `None` when that root is no object or its `$defs` is no object.
+fn insert_definition(root: &mut Value, resource: &str, old: &str, value: Value) -> Option<String> {
+    let Some(Value::Object(holder)) = root.pointer_mut(resource) else {
+        return None;
+    };
+    let base: String = old
+        .split('/')
+        .skip(1)
+        .map(|token: &str| decode_token(token).unwrap_or_else(|_| token.to_string()))
+        .collect::<Vec<String>>()
+        .join("-");
+    let taken = |name: &str| -> bool {
+        ["$defs", "definitions"].iter().any(|container: &&str| {
+            holder
+                .get(*container)
+                .and_then(Value::as_object)
+                .is_some_and(|entries: &Map<String, Value>| entries.contains_key(name))
+        })
+    };
+    // Each taken name rules out at most one candidate, so one more than their count is enough.
+    let entries: usize = ["$defs", "definitions"]
+        .iter()
+        .filter_map(|container: &&str| holder.get(*container).and_then(Value::as_object))
+        .map(Map::len)
+        .sum();
+    let name: String = std::iter::once(base.clone())
+        .chain((2..=entries + 2).map(|n: usize| format!("{base}-{n}")))
+        .find(|name: &String| !taken(name))?;
+    let Value::Object(definitions) = holder
+        .entry("$defs")
+        .or_insert_with(|| Value::Object(Map::new()))
+    else {
+        return None;
+    };
+    let new: String = format!("/$defs/{}", escape_pointer_token(&name));
+    definitions.insert(name, value);
+    Some(new)
+}
+
+/// Converts the schema object `top` and everything below it read as `dialect` (see
+/// [`convert`]); `standalone_root` when it is the standalone itself.
+fn walk(
+    top: Node<'_>,
+    standalone_root: bool,
+    dialect: Dialect,
+    lifted: &BTreeSet<String>,
+    units: &mut Vec<Unit>,
+    lifts: &mut VecDeque<Lift>,
+) {
     let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
-    let mut units: Vec<(String, Unit)> = vec![(String::new(), Unit::new())];
-    let mut stack: Vec<Pending<'_>> = vec![(root, String::new(), String::new(), String::new(), 0)];
-    let mut is_root: bool = true;
-    while let Some((node, old, new, absolute, unit)) = stack.pop() {
+    let mut stack: Vec<Node<'_>> = vec![top];
+    let mut is_root: bool = standalone_root;
+    while let Some(Node {
+        value,
+        old,
+        new,
+        written,
+        converted,
+        unit,
+    }) = stack.pop()
+    {
         let root_node: bool = std::mem::take(&mut is_root);
-        let Value::Object(object) = node else {
-            units[unit].1.insert(old, Moved::To(new));
+        let Value::Object(object) = value else {
+            units[unit].moves.insert(old, Moved::To(new));
             continue;
         };
         // A subschema with its own `$schema` is read by the rules of embedded resources, not
         // converted here.
         if !root_node && object.contains_key("$schema") {
-            units[unit].1.insert(old, Moved::To(new));
+            units[unit].moves.insert(old, Moved::To(new));
             continue;
         }
         let (unit, old, new): (usize, String, String) =
-            if !root_node && starts_resource(object, dialect) {
-                units[unit].1.insert(old, Moved::To(new));
-                units.push((absolute.clone(), Unit::new()));
-                (units.len() - 1, String::new(), String::new())
-            } else {
-                (unit, old, new)
+            match resource_id(object, dialect).filter(|_| !root_node) {
+                Some(id) => {
+                    let child: usize = units.len();
+                    units[unit].moves.insert(old.clone(), Moved::To(new));
+                    units[unit].resources.insert(old, child);
+                    units.push(Unit::new(
+                        written.clone(),
+                        converted.clone(),
+                        Some(unit),
+                        Some(id),
+                    ));
+                    (child, String::new(), String::new())
+                }
+                None => (unit, old, new),
             };
-        let renamed: BTreeMap<String, Option<String>> = convert_object(object, dialect, model);
-        let moves: &mut Unit = &mut units[unit].1;
+        let changes: Changes = convert_object(object, dialect, model);
+        let moves: &mut BTreeMap<String, Moved> = &mut units[unit].moves;
         moves.insert(old.clone(), Moved::To(new.clone()));
-        for (key, renamed_to) in &renamed {
+        for (key, renamed_to) in &changes.renamed {
             let location: Moved = renamed_to.as_ref().map_or(Moved::Dropped, |to: &String| {
                 Moved::To(format!("{new}/{}", escape_pointer_token(to)))
             });
             moves.insert(format!("{old}/{}", escape_pointer_token(key)), location);
         }
-        let original: BTreeMap<&str, &str> = renamed
+        for (from, to) in &changes.entries {
+            moves.insert(format!("{old}{from}"), Moved::To(format!("{new}{to}")));
+        }
+        queue_lifts(&changes.dropped, [&old, &written], unit, lifted, lifts);
+        let original: BTreeMap<&str, &str> = changes
+            .renamed
             .iter()
             .filter_map(|(from, to)| Some((to.as_deref()?, from.as_str())))
             .collect();
@@ -150,82 +347,140 @@ fn convert(root: &mut Value, dialect: Dialect) -> BTreeMap<String, Unit> {
             let Some(position) = model.keyword(key).and_then(|k| k.subschemas) else {
                 continue;
             };
-            let old_key: &str = original.get(key.as_str()).copied().unwrap_or(key);
+            let old_token: String =
+                escape_pointer_token(original.get(key.as_str()).copied().unwrap_or(key));
             let token: String = escape_pointer_token(key);
-            let old: String = format!("{old}/{}", escape_pointer_token(old_key));
+            let old: String = format!("{old}/{old_token}");
             let new: String = format!("{new}/{token}");
-            let absolute: String = format!("{absolute}/{token}");
+            let written: String = format!("{written}/{old_token}");
+            let converted: String = format!("{converted}/{token}");
+            let paths: [&str; 4] = [&old, &new, &written, &converted];
             match (position, child) {
                 (
                     SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
                     Value::Array(items),
                 ) => {
                     for (index, item) in items.iter_mut().enumerate() {
-                        stack.push((
-                            item,
-                            format!("{old}/{index}"),
-                            format!("{new}/{index}"),
-                            format!("{absolute}/{index}"),
-                            unit,
-                        ));
+                        stack.push(child_node(item, paths, &format!("/{index}"), unit));
                     }
                 }
                 (SubschemaPosition::Map, Value::Object(entries)) => {
                     for (name, entry) in entries.iter_mut() {
-                        let name: String = escape_pointer_token(name);
-                        stack.push((
+                        stack.push(child_node(
                             entry,
-                            format!("{old}/{name}"),
-                            format!("{new}/{name}"),
-                            format!("{absolute}/{name}"),
+                            paths,
+                            &format!("/{}", escape_pointer_token(name)),
                             unit,
                         ));
                     }
                 }
                 (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-                    stack.push((child, old, new, absolute, unit));
+                    stack.push(child_node(child, paths, "", unit));
                 }
                 (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
             }
         }
     }
-    units.into_iter().collect()
 }
 
-/// Whether `object`, read as `dialect`, starts a schema resource of its own. In draft 4 that is
-/// its `id`, or the `$id` parsing normalised it to.
-fn starts_resource(object: &Map<String, Value>, dialect: Dialect) -> bool {
+/// Queues each subschema of the `dropped` keywords of the schema object at `paths` (old, as
+/// written, as in [`Node`]) in `unit` whose location as written is among the outermost of
+/// `lifted`.
+fn queue_lifts(
+    dropped: &[(String, Value)],
+    paths: [&str; 2],
+    unit: usize,
+    lifted: &BTreeSet<String>,
+    lifts: &mut VecDeque<Lift>,
+) {
+    let [old, written] = paths;
+    for (key, value) in dropped {
+        let token: String = escape_pointer_token(key);
+        let prefix: String = format!("{written}/{token}");
+        for target in outermost_under(lifted, &prefix) {
+            let tail: &str = &target[prefix.len()..];
+            if let Some(found) = value
+                .pointer(tail)
+                .filter(|found: &&Value| found.is_object() || found.is_boolean())
+            {
+                lifts.push_back(Lift {
+                    unit,
+                    old: format!("{old}/{token}{tail}"),
+                    written: target.clone(),
+                    value: found.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// The node of `value`, whose JSON Pointers are `paths` (old, new, written, converted, as in
+/// [`Node`]) followed by `suffix`, in `unit`.
+fn child_node<'a>(value: &'a mut Value, paths: [&str; 4], suffix: &str, unit: usize) -> Node<'a> {
+    let [old, new, written, converted] = paths;
+    Node {
+        value,
+        old: format!("{old}{suffix}"),
+        new: format!("{new}{suffix}"),
+        written: format!("{written}{suffix}"),
+        converted: format!("{converted}{suffix}"),
+        unit,
+    }
+}
+
+/// The locations of `lifted` at or below `prefix` that no other one of them holds.
+fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a String> {
+    let below = |outer: &str, inner: &str| -> bool {
+        inner.starts_with(outer)
+            && (inner.len() == outer.len() || inner[outer.len()..].starts_with('/'))
+    };
+    let mut outermost: Vec<&String> = Vec::new();
+    for target in lifted
+        .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(|target: &&String| target.starts_with(prefix))
+    {
+        if below(prefix, target) && !outermost.iter().any(|outer| below(outer, target)) {
+            outermost.push(target);
+        }
+    }
+    outermost
+}
+
+/// The `$id` (in draft 4, the `id`, or the `$id` parsing normalised it to) with which
+/// `object`, read as `dialect`, starts a schema resource of its own.
+fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> {
     let keywords: &[&str] = if dialect.id_keyword() == "id" {
         &["id", "$id"]
     } else {
         &["$id"]
     };
-    keywords.iter().any(|keyword: &&str| {
-        object
-            .get(*keyword)
-            .and_then(Value::as_str)
-            .is_some_and(resource_uri::starts_resource)
-    })
+    keywords
+        .iter()
+        .find_map(|keyword: &&str| {
+            object
+                .get(*keyword)
+                .and_then(Value::as_str)
+                .filter(|id: &&str| resource_uri::starts_resource(id))
+        })
+        .map(str::to_string)
 }
 
 /// Rewrites the keywords of the schema object `object`, read as `dialect`, into the 2020-12
-/// (`model`) keywords that read the same, and returns each keyword it renamed (to its new name)
-/// or dropped (to `None`).
-fn convert_object(
-    object: &mut Map<String, Value>,
-    dialect: Dialect,
-    model: Dialect,
-) -> BTreeMap<String, Option<String>> {
-    let mut renamed: BTreeMap<String, Option<String>> = BTreeMap::new();
+/// (`model`) keywords that read the same.
+fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dialect) -> Changes {
+    let mut changes: Changes = Changes::default();
     let legacy_id: bool = dialect.id_keyword() == "id";
     if legacy_id && object.get("id").is_some_and(Value::is_string) {
         // `$id` is not a keyword in draft 4: the `id` beside it is the identifier.
-        if object.remove("$id").is_some() {
-            renamed.insert("$id".to_string(), None);
+        if let Some(value) = object.remove("$id") {
+            changes.renamed.insert("$id".to_string(), None);
+            changes.dropped.push(("$id".to_string(), value));
         }
         if let Some(id) = object.remove("id") {
             object.insert("$id".to_string(), id);
-            renamed.insert("id".to_string(), Some("$id".to_string()));
+            changes
+                .renamed
+                .insert("id".to_string(), Some("$id".to_string()));
         }
     }
     let ignores_ref_siblings: bool =
@@ -239,48 +494,139 @@ fn convert_object(
                 && key != "$defs"
                 && !(legacy_id && key == "$id");
             let ignored_beside_ref: bool = ignores_ref_siblings
-                && model.keyword(key).is_some()
+                && (dialect.keyword(key).is_some() || model.keyword(key).is_some())
                 && !["$ref", "definitions", "$defs"].contains(&key);
             unknown_here || ignored_beside_ref
         })
         .cloned()
         .collect();
     for key in dropped {
-        object.remove(&key);
-        let original: String = if legacy_id && key == "$id" && renamed.contains_key("id") {
+        let Some(value) = object.remove(&key) else {
+            continue;
+        };
+        let original: String = if legacy_id && key == "$id" && changes.renamed.contains_key("id") {
             "id".to_string()
         } else {
             key
         };
-        renamed.insert(original, None);
+        changes.renamed.insert(original.clone(), None);
+        changes.dropped.push((original, value));
     }
     if object.get("items").is_some_and(Value::is_array) {
         if let Some(items) = object.remove("items") {
             object.insert("prefixItems".to_string(), items);
-            renamed.insert("items".to_string(), Some("prefixItems".to_string()));
+            changes
+                .renamed
+                .insert("items".to_string(), Some("prefixItems".to_string()));
         }
         if let Some(additional) = object.remove("additionalItems") {
             object.insert("items".to_string(), additional);
-            renamed.insert("additionalItems".to_string(), Some("items".to_string()));
+            changes
+                .renamed
+                .insert("additionalItems".to_string(), Some("items".to_string()));
         }
-    } else if object.remove("additionalItems").is_some() {
-        renamed.insert("additionalItems".to_string(), None);
+    } else if let Some(value) = object.remove("additionalItems") {
+        changes.renamed.insert("additionalItems".to_string(), None);
+        changes.dropped.push(("additionalItems".to_string(), value));
     }
-    renamed
+    if dialect.keyword("dependentSchemas").is_none()
+        && object.get("dependencies").is_some_and(Value::is_object)
+        && let Some(Value::Object(dependencies)) = object.remove("dependencies")
+    {
+        let (required, schemas): (Map<String, Value>, Map<String, Value>) = dependencies
+            .into_iter()
+            .partition(|(_, dependency): &(String, Value)| dependency.is_array());
+        for name in required.keys() {
+            let token: String = escape_pointer_token(name);
+            changes.entries.push((
+                format!("/dependencies/{token}"),
+                format!("/dependentRequired/{token}"),
+            ));
+        }
+        let renamed_to: &str = if schemas.is_empty() {
+            "dependentRequired"
+        } else {
+            "dependentSchemas"
+        };
+        changes
+            .renamed
+            .insert("dependencies".to_string(), Some(renamed_to.to_string()));
+        if !required.is_empty() {
+            object.insert("dependentRequired".to_string(), Value::Object(required));
+        }
+        if !schemas.is_empty() {
+            object.insert("dependentSchemas".to_string(), Value::Object(schemas));
+        }
+    }
+    changes
 }
 
-/// Rewrites every same-document ref in `root` (converted by [`convert`] into `units`) that
-/// points to a moved location, and returns an error for each that points to a dropped one.
+/// Rewrites every ref in `root` (converted by [`convert`] into `units`) that names a moved
+/// location of the standalone. Returns an error for each that names a dropped location already
+/// `lifted` (it holds no schema to lift), and the JSON Pointer as written of each dropped
+/// location it found named that is not lifted yet.
 fn rewrite_refs(
     root: &mut Value,
-    units: &BTreeMap<String, Unit>,
+    units: &[Unit],
+    lifted: &BTreeSet<String>,
     target: TargetDialect,
-) -> Vec<ReverseCodeGenError> {
-    let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+) -> (Vec<ReverseCodeGenError>, BTreeSet<String>) {
+    let found: Vec<Found> = find_refs(root, units);
+    let placed: Vec<Option<Placed>> = place_units(
+        units,
+        found.iter().map(|found: &Found| found.reference.as_str()),
+    );
+    let mut by_uri: HashMap<[&str; 2], usize> = HashMap::new();
+    for (index, uris) in placed.iter().enumerate() {
+        if let Some([a, b]) = uris {
+            by_uri.entry([a.as_str(), b.as_str()]).or_insert(index);
+        }
+    }
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-    let mut stack: Vec<(&mut Value, String, &Unit)> = vec![(root, String::new(), &units[""])];
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    for found in &found {
+        let Some((unit, pointer, uri)) = resolve(&found.reference, found.unit, &placed, &by_uri)
+        else {
+            continue;
+        };
+        match moved_to(units, unit, &pointer) {
+            Some((Moved::To(moved), _)) if moved != pointer => {
+                if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
+                    object.insert(
+                        found.keyword.to_string(),
+                        Value::String(format!("{uri}#{}", pointer_to_fragment(&moved))),
+                    );
+                }
+            }
+            Some((Moved::Dropped, written)) => {
+                if lifted.contains(&written) {
+                    errors.push(ReverseCodeGenError::UnrepresentableKeyword {
+                        dialect: target,
+                        keyword: found.keyword.to_string(),
+                        pointer: found.at.clone(),
+                    });
+                } else {
+                    wanted.insert(written);
+                }
+            }
+            Some((Moved::To(_), _)) | None => {}
+        }
+    }
+    (errors, wanted)
+}
+
+/// Every ref in the converted standalone `root`, with the schema resource it is read in.
+fn find_refs(root: &Value, units: &[Unit]) -> Vec<Found> {
+    let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+    let by_converted: HashMap<&str, usize> = units
+        .iter()
+        .enumerate()
+        .map(|(index, unit): (usize, &Unit)| (unit.converted.as_str(), index))
+        .collect();
+    let mut found: Vec<Found> = Vec::new();
+    let mut stack: Vec<(&Value, String, usize)> = vec![(root, String::new(), 0)];
     let mut is_root: bool = true;
-    while let Some((node, absolute, unit)) = stack.pop() {
+    while let Some((node, at, unit)) = stack.pop() {
         let root_node: bool = std::mem::take(&mut is_root);
         let Value::Object(object) = node else {
             continue;
@@ -288,34 +634,25 @@ fn rewrite_refs(
         if !root_node && object.contains_key("$schema") {
             continue;
         }
-        let unit: &Unit = match units.get(&absolute) {
-            Some(own) if !root_node => own,
+        let unit: usize = match by_converted.get(at.as_str()) {
+            Some(&own) if !root_node => own,
             _ => unit,
         };
         for keyword in REFERENCE_KEYWORDS {
-            let Some(Value::String(reference)) = object.get_mut(keyword) else {
-                continue;
-            };
-            let Some(pointer) = same_document_pointer(reference) else {
-                continue;
-            };
-            match moved_to(unit, &pointer) {
-                Some(Moved::Dropped) => errors.push(ReverseCodeGenError::UnrepresentableKeyword {
-                    dialect: target,
-                    keyword: keyword.to_string(),
-                    pointer: absolute.clone(),
-                }),
-                Some(Moved::To(moved)) if moved != pointer => {
-                    *reference = format!("#{}", pointer_to_fragment(&moved));
-                }
-                Some(Moved::To(_)) | None => {}
+            if let Some(Value::String(reference)) = object.get(keyword) {
+                found.push(Found {
+                    at: at.clone(),
+                    keyword,
+                    unit,
+                    reference: reference.clone(),
+                });
             }
         }
-        for (key, child) in object.iter_mut() {
+        for (key, child) in object {
             let Some(position) = model.keyword(key).and_then(|k| k.subschemas) else {
                 continue;
             };
-            let absolute: String = format!("{absolute}/{}", escape_pointer_token(key));
+            let at: String = format!("{at}/{}", escape_pointer_token(key));
             match (position, child) {
                 (
                     SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
@@ -323,44 +660,116 @@ fn rewrite_refs(
                 ) => {
                     stack.extend(
                         items
-                            .iter_mut()
+                            .iter()
                             .enumerate()
-                            .map(|(index, item)| (item, format!("{absolute}/{index}"), unit)),
+                            .map(|(index, item)| (item, format!("{at}/{index}"), unit)),
                     );
                 }
                 (SubschemaPosition::Map, Value::Object(entries)) => {
-                    stack.extend(entries.iter_mut().map(|(name, entry)| {
-                        (
-                            entry,
-                            format!("{absolute}/{}", escape_pointer_token(name)),
-                            unit,
-                        )
+                    stack.extend(entries.iter().map(|(name, entry)| {
+                        (entry, format!("{at}/{}", escape_pointer_token(name)), unit)
                     }));
                 }
                 (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-                    stack.push((child, absolute, unit));
+                    stack.push((child, at, unit));
                 }
                 (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
             }
         }
     }
-    errors
+    found
 }
 
-/// Where the JSON Pointer `pointer` (old, relative to `unit`'s resource) went: the deepest
-/// recorded location that holds it decides. `None` when nothing holds it (never for a unit
+/// Each unit's URI under the two placeholder document bases (see [`placeholder_bases`]): the
+/// bases themselves for the standalone, which is no resource, and `None` for a nested `$id`
+/// that does not resolve. `references` are the refs that will be resolved against them.
+fn place_units<'a>(
+    units: &'a [Unit],
+    references: impl Iterator<Item = &'a str>,
+) -> Vec<Option<Placed>> {
+    let mut nesting: Vec<usize> = Vec::with_capacity(units.len());
+    for unit in units {
+        nesting.push(unit.parent.map_or(0, |parent: usize| nesting[parent] + 1));
+    }
+    let ids = units
+        .iter()
+        .filter_map(|unit: &Unit| unit.id.as_deref())
+        .chain(references);
+    let depth: usize = placeholder_depth(ids, nesting.iter().copied().max().unwrap_or(0) + 1);
+    let bases: Placed = placeholder_bases(depth);
+    // A unit comes after the one it is embedded in.
+    let mut placed: Vec<Option<Placed>> = Vec::with_capacity(units.len());
+    for unit in units {
+        let here: Option<Placed> = match (unit.parent, unit.id.as_deref()) {
+            (None, _) => Some(bases.clone()),
+            (Some(parent), Some(id)) => placed[parent]
+                .as_ref()
+                .and_then(|from: &Placed| place(from, id).ok()),
+            (Some(_), None) => None,
+        };
+        placed.push(here);
+    }
+    placed
+}
+
+/// The unit a ref read in `unit` names, the JSON Pointer it names there, and its URI part
+/// (empty for a fragment-only ref). `None` for a plain-name fragment and a ref that names no
+/// unit of the standalone.
+fn resolve<'r>(
+    reference: &'r str,
+    unit: usize,
+    placed: &[Option<Placed>],
+    by_uri: &HashMap<[&str; 2], usize>,
+) -> Option<(usize, String, &'r str)> {
+    if let Some(pointer) = same_document_pointer(reference) {
+        return Some((unit, pointer.into_owned(), ""));
+    }
+    let (uri, fragment): (&str, &str) = reference.split_once('#').unwrap_or((reference, ""));
+    if uri.is_empty() {
+        return None;
+    }
+    let pointer: String = fragment_to_pointer(fragment)?.into_owned();
+    if !(pointer.is_empty() || pointer.starts_with('/')) {
+        return None;
+    }
+    let [a, b] = place(placed[unit].as_ref()?, uri).ok()?;
+    let named: usize = *by_uri.get(&[a.as_str(), b.as_str()])?;
+    Some((named, pointer, uri))
+}
+
+/// Where the JSON Pointer `pointer` (old, relative to the resource of `unit`) went, relative to
+/// the same resource, and its JSON Pointer as written in the standalone: the deepest recorded
+/// location that holds it decides, and one that is the root of a nested resource hands the
+/// rest of the pointer to that resource. `None` when nothing holds it (never for a unit
 /// [`convert`] built, which records its root).
-fn moved_to(unit: &Unit, pointer: &str) -> Option<Moved> {
-    let mut holder: &str = pointer;
+fn moved_to(units: &[Unit], unit: usize, pointer: &str) -> Option<(Moved, String)> {
+    let mut unit: usize = unit;
+    let mut pointer: String = pointer.to_string();
+    let mut prefix: String = String::new();
     loop {
-        if let Some(location) = unit.get(holder) {
-            let rest: &str = &pointer[holder.len()..];
-            return Some(match location {
-                Moved::To(new) => Moved::To(format!("{new}{rest}")),
-                Moved::Dropped => Moved::Dropped,
-            });
+        let current: &Unit = &units[unit];
+        let mut holder: &str = &pointer;
+        let location: &Moved = loop {
+            if let Some(location) = current.moves.get(holder) {
+                break location;
+            }
+            holder = &holder[..holder.rfind('/')?];
+        };
+        let rest: &str = &pointer[holder.len()..];
+        if let (false, Some(&child), Moved::To(new)) =
+            (rest.is_empty(), current.resources.get(holder), location)
+        {
+            prefix.push_str(new);
+            let rest: String = rest.to_string();
+            unit = child;
+            pointer = rest;
+            continue;
         }
-        holder = &holder[..holder.rfind('/')?];
+        let written: String = format!("{}{pointer}", current.written);
+        return Some(match location {
+            Moved::To(new) => (Moved::To(format!("{prefix}{new}{rest}")), written),
+            Moved::Dropped => (Moved::Dropped, written),
+        });
     }
 }
 
@@ -443,6 +852,20 @@ mod tests {
                         .collect()
                 })
             })
+            .collect()
+    }
+
+    /// For each target, whether each instance is valid against `standalone` itself, then
+    /// whether each `{"s": instance}` is valid against the model and against the document.
+    fn verdicts_beside_original(standalone: &Value, instances: &[Value]) -> Vec<[Vec<bool>; 3]> {
+        let original: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
+        let own: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| crate::validate(&original, instance).is_ok())
+            .collect();
+        verdicts(standalone, instances)
+            .into_iter()
+            .map(|[model, document]: [Vec<bool>; 2]| [own.clone(), model, document])
             .collect()
     }
 
@@ -714,39 +1137,16 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_into_a_dropped_keyword_is_unrepresentable() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft202012,
-                keyword: "$ref".to_string(),
-                pointer: "/properties/x".to_string(),
-            }]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+    fn a_ref_into_an_unknown_keyword_moves_its_subschema_into_defs() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"prefixItems-0": {"type": "integer"}},
+            "properties": {"s": {"properties": {"x": {"$ref": "#/$defs/prefixItems-0"}}}}
+        });
+        let actual: Value = model(
             TargetDialect::Draft202012,
-            &json!({
-                "$schema": DRAFT_07,
-                "prefixItems": [{"type": "integer"}],
-                "properties": {"x": {"$ref": "#/prefixItems/0"}}
-            }),
-        );
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn a_ref_to_an_additional_items_without_a_tuple_is_unrepresentable() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft07,
-                keyword: "$ref".to_string(),
-                pointer: "/properties/x".to_string(),
-            }]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
-            TargetDialect::Draft07,
-            &json!({
-                "$schema": DRAFT_07,
-                "additionalItems": {"type": "string"},
-                "properties": {"x": {"$ref": "#/additionalItems"}}
-            }),
+            &draft_07_ref_to_an_unknown_prefix_items(),
         );
         assert_eq!(expected, actual);
     }
@@ -846,20 +1246,32 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_04_id_read_by_serde_makes_the_standalone_a_resource() {
+    fn a_draft_04_id_read_by_serde_is_kept_as_written() {
         let standalone: JsonSchema = serde_json::from_value(json!({
             "$schema": DRAFT_04,
             "id": "https://example.com/s.json",
             "type": "integer"
         }))
         .expect("a schema");
-        let expected: JsonSchema = JsonSchema {
-            schema: Some(DRAFT_04.to_string()),
-            id: Some("https://example.com/s.json".to_string()),
-            type_: Some(JsonType::Integer.into()),
+        let mut generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings {
+            dialect: Some(TargetDialect::Draft07),
+            ..ReverseCodeGenSettings::default()
+        });
+        let inlined: JsonSchema = generator.inline_subschema(standalone);
+        let root: JsonSchema = JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: [("s".to_string(), inlined.into())].into_iter().collect(),
             ..JsonSchema::default()
         };
-        let actual: JsonSchema = SchemaGenerator::default().inline_subschema(standalone);
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_07,
+            "type": "object",
+            "definitions": {"Inlined": {"id": "https://example.com/s.json", "type": "integer"}},
+            "properties": {"s": {"$ref": "#/definitions/Inlined"}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = generator
+            .into_root_schema(root)
+            .map(|generated: GeneratedSchema| generated.to_value());
         assert_eq!(expected, actual);
     }
 
@@ -887,6 +1299,494 @@ mod tests {
         let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
             &json!({"items": [{"type": "integer"}], "additionalItems": false}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- refs with a URI part, and pointers that cross into a nested resource ---
+
+    /// A draft-7 schema whose `x` names the first tuple entry of its nested resource `r` with
+    /// `reference`.
+    fn draft_07_ref_into_a_nested_tuple(reference: &str) -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "properties": {
+                "r": {"$id": "https://example.com/r.json", "items": [{"type": "integer"}]},
+                "x": {"$ref": reference}
+            }
+        })
+    }
+
+    #[test]
+    fn a_ref_with_a_uri_part_follows_a_tuple_entry_of_its_resource() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {
+                "r": {"$id": "https://example.com/r.json", "prefixItems": [{"type": "integer"}]},
+                "x": {"$ref": "https://example.com/r.json#/prefixItems/0"}
+            }}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_into_a_nested_tuple("https://example.com/r.json#/items/0"),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_with_a_uri_part_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 5];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_ref_into_a_nested_tuple("https://example.com/r.json#/items/0"),
+            &[json!({"x": 1}), json!({"x": "a"})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_pointer_into_a_nested_resource_follows_its_tuple_entry() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {
+                "r": {"$id": "https://example.com/r.json", "prefixItems": [{"type": "integer"}]},
+                "x": {"$ref": "#/$defs/Inlined/properties/r/prefixItems/0"}
+            }}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_into_a_nested_tuple("#/properties/r/items/0"),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_pointer_into_a_nested_resource_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 5];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_ref_into_a_nested_tuple("#/properties/r/items/0"),
+            &[json!({"x": 1}), json!({"x": "a"})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-7 resource `r` whose `y` names its own first tuple entry by a relative URI.
+    fn draft_07_relative_ref_inside_a_resource() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "properties": {"r": {
+                "$id": "https://example.com/r.json",
+                "items": [{"type": "integer"}],
+                "properties": {"y": {"$ref": "r.json#/items/0"}}
+            }}
+        })
+    }
+
+    #[test]
+    fn a_relative_ref_inside_a_resource_follows_its_tuple_entry() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": {
+                "$id": "https://example.com/r.json",
+                "prefixItems": [{"type": "integer"}],
+                "properties": {"y": {"$ref": "r.json#/prefixItems/0"}}
+            }}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_relative_ref_inside_a_resource(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_relative_ref_inside_a_resource_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 5];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_relative_ref_inside_a_resource(),
+            &[json!({"r": {"y": 1}}), json!({"r": {"y": "a"}})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_another_document_is_left_as_written() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {
+                "r": {"$id": "https://example.com/r.json", "prefixItems": [{"type": "integer"}]},
+                "x": {"$ref": "https://example.com/other.json#/items/0"}
+            }}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_into_a_nested_tuple("https://example.com/other.json#/items/0"),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- a dropped location a ref names moves into `$defs` ---
+
+    /// A draft-7 schema whose `x` names its `additionalItems`, which a single `items` makes
+    /// inert.
+    fn draft_07_ref_to_inert_additional_items() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "items": {"type": "integer"},
+            "additionalItems": {"type": "string"},
+            "properties": {"x": {"$ref": "#/additionalItems"}}
+        })
+    }
+
+    #[test]
+    fn a_ref_to_an_inert_additional_items_moves_it_into_defs() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"additionalItems": {"type": "string"}},
+            "properties": {"s": {
+                "items": {"type": "integer"},
+                "properties": {"x": {"$ref": "#/$defs/additionalItems"}}
+            }}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_to_inert_additional_items(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_inert_additional_items_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true, false],
+                vec![true, false, true, false],
+                vec![true, false, true, false]
+            ];
+            5
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_ref_to_inert_additional_items(),
+            &[
+                json!({"x": "a"}),
+                json!({"x": 1}),
+                json!([1, 2]),
+                json!(["a"]),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-7 schema whose `$ref` target names a `properties` beside that `$ref`, which
+    /// draft 7 ignores.
+    fn draft_07_ref_to_an_ignored_sibling() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "$ref": "#/definitions/A",
+            "definitions": {"A": {"properties": {"p": {"$ref": "#/properties/q"}}}},
+            "properties": {"q": {"type": "integer"}}
+        })
+    }
+
+    #[test]
+    fn a_ref_to_an_ignored_sibling_of_a_ref_moves_it_into_defs() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {
+                "A": {"properties": {"p": {"$ref": "#/$defs/properties-q"}}},
+                "properties-q": {"type": "integer"}
+            },
+            "properties": {"s": {"$ref": "#/$defs/A"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_to_an_ignored_sibling(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_ignored_sibling_of_a_ref_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true],
+                vec![true, false, true],
+                vec![true, false, true]
+            ];
+            5
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_ref_to_an_ignored_sibling(),
+            &[json!({"p": 1}), json!({"p": "a"}), json!({"q": "a"})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-7 schema whose `x` names its `prefixItems`, no keyword in draft 7.
+    fn draft_07_ref_to_an_unknown_prefix_items() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "prefixItems": [{"type": "integer"}],
+            "properties": {"x": {"$ref": "#/prefixItems/0"}}
+        })
+    }
+
+    #[test]
+    fn a_ref_into_an_unknown_keyword_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true],
+                vec![true, false, true],
+                vec![true, false, true]
+            ];
+            5
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_ref_to_an_unknown_prefix_items(),
+            &[json!({"x": 1}), json!({"x": "a"}), json!(["a"])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_moved_subschema_that_names_another_dropped_location_moves_it_too() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {
+                "additionalItems": {"$ref": "#/$defs/prefixItems-0"},
+                "prefixItems-0": {"type": "integer"}
+            },
+            "properties": {"s": {"properties": {"x": {"$ref": "#/$defs/additionalItems"}}}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_07,
+                "additionalItems": {"$ref": "#/prefixItems/0"},
+                "prefixItems": [{"type": "integer"}],
+                "properties": {"x": {"$ref": "#/additionalItems"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn refs_into_one_dropped_subschema_share_one_definition() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"additionalItems": {"properties": {"a": {"type": "string"}}}},
+            "properties": {"s": {"properties": {
+                "x": {"$ref": "#/$defs/additionalItems/properties/a"},
+                "y": {"$ref": "#/$defs/additionalItems"}
+            }}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_07,
+                "additionalItems": {"properties": {"a": {"type": "string"}}},
+                "properties": {
+                    "x": {"$ref": "#/additionalItems/properties/a"},
+                    "y": {"$ref": "#/additionalItems"}
+                }
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-7 schema whose `x` names, by URI, the inert `additionalItems` of its nested
+    /// resource `r`.
+    fn draft_07_uri_ref_to_inert_additional_items() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "properties": {
+                "r": {"$id": "https://example.com/r.json", "additionalItems": {"type": "string"}},
+                "x": {"$ref": "https://example.com/r.json#/additionalItems"}
+            }
+        })
+    }
+
+    #[test]
+    fn a_uri_ref_to_a_dropped_location_moves_it_into_the_defs_of_its_resource() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {
+                "r": {
+                    "$id": "https://example.com/r.json",
+                    "$defs": {"additionalItems": {"type": "string"}}
+                },
+                "x": {"$ref": "https://example.com/r.json#/$defs/additionalItems"}
+            }}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_uri_ref_to_inert_additional_items(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_uri_ref_to_a_dropped_location_accepts_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 5];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_uri_ref_to_inert_additional_items(),
+            &[json!({"x": "a"}), json!({"x": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_dropped_location_that_holds_no_schema_is_unrepresentable() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft202012,
+                keyword: "$ref".to_string(),
+                pointer: "/properties/x".to_string(),
+            }]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_04,
+                "const": 1,
+                "properties": {"x": {"$ref": "#/const"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- `dependencies` ---
+
+    /// A draft-7 `dependencies` with a property list and a schema.
+    fn draft_07_dependencies() -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "dependencies": {"a": ["b"], "c": {"required": ["d"]}},
+            "properties": {"x": {"$ref": "#/dependencies/c"}}
+        })
+    }
+
+    #[test]
+    fn draft_07_dependencies_become_dependent_keywords_in_the_model() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {
+                "dependentRequired": {"a": ["b"]},
+                "dependentSchemas": {"c": {"required": ["d"]}},
+                "properties": {"x": {"$ref": "#/$defs/Inlined/dependentSchemas/c"}}
+            }},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(TargetDialect::Draft202012, &draft_07_dependencies());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_07_dependencies_are_dependent_keywords_on_a_2019_09_target() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_2019_09,
+            "type": "object",
+            "$defs": {"Inlined": {
+                "dependentRequired": {"a": ["b"]},
+                "dependentSchemas": {"c": {"required": ["d"]}},
+                "properties": {"x": {"$ref": "#/$defs/Inlined/dependentSchemas/c"}}
+            }},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft201909, &draft_07_dependencies());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_07_dependencies_accept_what_draft_07_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true, false, true, false],
+                vec![true, false, true, false, true, false],
+                vec![true, false, true, false, true, false]
+            ];
+            5
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_07_dependencies(),
+            &[
+                json!({}),
+                json!({"a": 1}),
+                json!({"a": 1, "b": 1}),
+                json!({"c": 1}),
+                json!({"c": 1, "d": 1}),
+                json!({"x": {}}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- a 2019-09 source, an OpenAPI 3.1 target ---
+
+    /// A 2019-09 tuple: one integer, then nothing else.
+    fn draft_2019_09_tuple() -> Value {
+        json!({"$schema": DRAFT_2019_09, "items": [{"type": "integer"}], "additionalItems": false})
+    }
+
+    #[test]
+    fn a_draft_2019_09_tuple_accepts_what_2019_09_accepts_on_every_target() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, true, false, false],
+                vec![true, true, false, false],
+                vec![true, true, false, false]
+            ];
+            5
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_original(
+            &draft_2019_09_tuple(),
+            &[json!([]), json!([1]), json!([1, 2]), json!(["a"])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_07_tuple_is_prefix_items_on_an_openapi_3_1_target() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "type": "object",
+            "properties": {"s": {"prefixItems": [{"type": "integer"}], "items": false}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::OpenApi31, &draft_07_tuple());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_07_ref_to_an_ignored_sibling_is_written_for_openapi_3_1() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "type": "object",
+            "components": {"schemas": {
+                "A": {"properties": {"p": {"$ref": "#/components/schemas/properties-q"}}},
+                "properties-q": {"type": "integer"}
+            }},
+            "properties": {"s": {"$ref": "#/components/schemas/A"}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::OpenApi31,
+            &draft_07_ref_to_an_ignored_sibling(),
         );
         assert_eq!(expected, actual);
     }

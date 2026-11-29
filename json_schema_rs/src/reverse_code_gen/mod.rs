@@ -960,11 +960,12 @@ impl SchemaGenerator {
     ///
     /// A schema that is not a resource and whose `$schema` names a draft this crate knows is
     /// read in that draft, not the target's: it is rewritten into the 2020-12 schema that
-    /// accepts the same instances (an array `items` becomes `prefixItems`, a keyword its draft
-    /// does not define is dropped), and its same-document refs follow what moved. A ref into a
-    /// dropped keyword is a [`ReverseCodeGenError::UnrepresentableKeyword`] when the document
-    /// is finished. Without `$schema`, or under one this crate does not know, the schema is
-    /// read in the target's draft.
+    /// reads as its draft does (an array `items` becomes `prefixItems`, a keyword its draft
+    /// does not define is dropped, a dropped subschema a ref names moves into `$defs`), and its
+    /// refs follow what moved. A ref to a dropped location that holds no schema is a
+    /// [`ReverseCodeGenError::UnrepresentableKeyword`] when the document is finished. Without
+    /// `$schema`, or under one this crate does not know, the schema is read in the target's
+    /// draft.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
         let errors: Vec<ReverseCodeGenError> =
