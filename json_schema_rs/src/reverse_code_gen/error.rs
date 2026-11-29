@@ -62,9 +62,11 @@ pub enum ReverseCodeGenError {
         dialect: TargetDialect,
         /// The keyword (or, for a `null` type no keyword spells, `type`).
         keyword: String,
-        /// JSON Pointer of the schema object holding it, in the generated document; for a ref
-        /// of a standalone schema to a location its own draft drops that holds no schema
-        /// ([`super::SchemaGenerator::inline_subschema`]), relative to that standalone schema.
+        /// JSON Pointer of the schema object holding it, in the generated document; relative to
+        /// the standalone schema for what [`super::SchemaGenerator::inline_subschema`] refuses
+        /// itself (a ref to a location the standalone's own draft drops that holds no schema,
+        /// and a 2019-09 `$recursiveRef` or root `$recursiveAnchor` whose target the inlined
+        /// body cannot keep).
         pointer: String,
     },
     /// The schema of a `#[serde(flatten)]` field holds a reference whose target may reject keys
