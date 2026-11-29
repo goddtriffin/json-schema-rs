@@ -34,12 +34,10 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: ## runs tests twice: every feature but arbitrary-precision (64-bit numbers), then all features (exact big numbers)
+test: ## runs tests three times: default features, every feature but arbitrary-precision (64-bit numbers), then all features (exact big numbers)
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cargo check
-	# The macro's unit tests without `indexmap`, where `unique_items = IndexSet` is a compile error.
-	cargo test -p json-schema-rs-macro --lib
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
 	cargo clippy --tests
 	cargo clippy --tests --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
