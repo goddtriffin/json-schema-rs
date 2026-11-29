@@ -1031,6 +1031,7 @@ impl SchemaGenerator {
         self.report_errors(errors);
         let target: Option<SpecVersion> = self.settings.target().spec_version();
         if target == Some(SpecVersion::Draft201909)
+            && schema.extensions.get("$recursiveAnchor") == Some(&serde_json::Value::Bool(true))
             && !resource_uri::is_resource(&schema)
             && !self
                 .current_scope()
@@ -1897,7 +1898,8 @@ fn has_recursive_anchor(schema: &serde_json::Value) -> bool {
 ///   when something can reach the root through the dynamic scope from outside the standalone's
 ///   own resource: a `$recursiveRef` in a nested resource that is not static (its initial
 ///   target in that resource has the anchor, or is not one of its schemas), or a ref that leaves
-///   the document (not fragment-only, or a generator resource ref).
+///   the standalone: a generator resource ref, or one that, resolved against its resource's
+///   base URI, names none of the standalone's own resources (its root or an embedded `$id`).
 fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
     let document: serde_json::Value = to_json(schema);
     if !has_recursive_anchor(&document) {
@@ -1916,8 +1918,12 @@ fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
         dialect: Some(Dialect::for_spec_version(SpecVersion::Draft201909)),
         tables: anchors::Tables::for_model(Some(SpecVersion::Draft201909)),
     };
-    let mut stack: Vec<JsonEntry<'_>> = vec![(&document, String::new(), model, None)];
-    while let Some((value, pointer, parent, resource)) = stack.pop() {
+    let depth: usize = 1 + document.to_string().matches("..").count();
+    let mut resources: Vec<Placed> = vec![resource_uri::placeholder_bases(depth)];
+    let mut outgoing: Vec<Placed> = Vec::new();
+    let root: JsonEntry<'_> = (&document, String::new(), model, None, resources[0].clone());
+    let mut stack: Vec<JsonEntry<'_>> = vec![root];
+    while let Some((value, pointer, parent, resource, base)) = stack.pop() {
         let serde_json::Value::Object(object) = value else {
             continue;
         };
@@ -1933,22 +1939,33 @@ fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
         let id_keyword: &str = reading
             .dialect
             .map_or("$id", |dialect: Dialect| dialect.id_keyword());
-        let starts_resource: bool = !top
-            && object
-                .get(id_keyword)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(resource_uri::starts_resource);
-        let resource: Option<&serde_json::Value> = if starts_resource {
-            Some(value)
-        } else {
-            resource
+        let id: Option<&str> = object
+            .get(id_keyword)
+            .and_then(serde_json::Value::as_str)
+            .filter(|id: &&str| !top && resource_uri::starts_resource(id));
+        let (resource, base): (Option<&serde_json::Value>, Placed) = match id {
+            Some(id) => {
+                if let Ok(placed) = resource_uri::place(&base, id) {
+                    resources.push(placed.clone());
+                    (Some(value), placed)
+                } else {
+                    root_needed = true;
+                    (Some(value), base)
+                }
+            }
+            None => (resource, base),
         };
         for keyword in REFERENCE_KEYWORDS {
-            if let Some(reference) = object.get(keyword).and_then(serde_json::Value::as_str)
-                && (reference.starts_with(RESOURCE_REF_PREFIX)
-                    || !(reference.is_empty() || reference.starts_with('#')))
-            {
+            let Some(reference) = object.get(keyword).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if reference.starts_with(RESOURCE_REF_PREFIX) {
                 root_needed = true;
+            } else if !(reference.is_empty() || reference.starts_with('#')) {
+                match resource_uri::place(&base, reference) {
+                    Ok(placed) => outgoing.push(placed),
+                    Err(_) => root_needed = true,
+                }
             }
         }
         if reading
@@ -1970,32 +1987,37 @@ fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
             }
         }
         for (keyword, child) in object {
-            push_json_subschemas(reading, keyword, child, &pointer, resource, &mut stack);
+            let at: (&str, Option<&serde_json::Value>, &Placed) = (&pointer, resource, &base);
+            push_json_subschemas(reading, keyword, child, at, &mut stack);
         }
     }
+    root_needed = root_needed
+        || outgoing
+            .iter()
+            .any(|placed: &Placed| !resources.contains(placed));
     if root_needed {
         errors.insert(0, unrepresentable("$recursiveAnchor", String::new()));
     }
     errors
 }
 
-/// A schema [`recursive_anchor_errors`] visits: its JSON, its JSON Pointer, how it is read, and
-/// the nested resource it is in.
+/// A schema [`recursive_anchor_errors`] visits: its JSON, its JSON Pointer, how it is read, the
+/// nested resource it is in, and that resource's base URI under the placeholder bases.
 type JsonEntry<'v> = (
     &'v serde_json::Value,
     String,
     Reading,
     Option<&'v serde_json::Value>,
+    Placed,
 );
 
 /// Pushes the subschemas `keyword: child` holds in the schema at `pointer` (read as `reading`,
-/// in `resource`), per `reading`'s keyword tables, with their pointers.
+/// in `resource` with base URI `base`), per `reading`'s keyword tables, with their pointers.
 fn push_json_subschemas<'v>(
     reading: Reading,
     keyword: &str,
     child: &'v serde_json::Value,
-    pointer: &str,
-    resource: Option<&'v serde_json::Value>,
+    (pointer, resource, base): (&str, Option<&'v serde_json::Value>, &Placed),
     stack: &mut Vec<JsonEntry<'v>>,
 ) {
     let Some(position) = reading.tables.position(keyword) else {
@@ -2009,7 +2031,13 @@ fn push_json_subschemas<'v>(
         ) => {
             stack.extend(items.iter().enumerate().map(
                 |(index, item): (usize, &serde_json::Value)| {
-                    (item, format!("{at}/{index}"), reading, resource)
+                    (
+                        item,
+                        format!("{at}/{index}"),
+                        reading,
+                        resource,
+                        base.clone(),
+                    )
                 },
             ));
         }
@@ -2018,12 +2046,12 @@ fn push_json_subschemas<'v>(
                 map.iter()
                     .map(|(key, item): (&String, &serde_json::Value)| {
                         let at: String = format!("{at}/{}", escape_pointer_token(key));
-                        (item, at, reading, resource)
+                        (item, at, reading, resource, base.clone())
                     }),
             );
         }
         (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
-            stack.push((child, at, reading, resource));
+            stack.push((child, at, reading, resource, base.clone()));
         }
         _ => {}
     }
@@ -15098,6 +15126,20 @@ mod tests {
         )
     }
 
+    /// [`inlined_recursive_ref_to_a_closed_root`] with a `$ref` in place of the `$recursiveRef`.
+    fn inlined_ref_to_a_closed_anchored_root(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "$recursiveAnchor": true,
+                "type": "object",
+                "minProperties": 0,
+                "additionalProperties": false,
+                "anyOf": [{"required": ["a"]}, {"not": {"$ref": "#"}}]
+            }),
+        )
+    }
+
     flattening_parents!(
         open_parent_flattening_an_any_of_an_anchor_ref_to_a_closed_entry,
         closed_parent_flattening_an_any_of_an_anchor_ref_to_a_closed_entry,
@@ -15127,6 +15169,10 @@ mod tests {
     open_flattening_parent!(
         open_parent_flattening_a_recursive_ref_to_a_closed_root,
         inlined_recursive_ref_to_a_closed_root
+    );
+    open_flattening_parent!(
+        open_parent_flattening_a_ref_to_a_closed_anchored_root,
+        inlined_ref_to_a_closed_anchored_root
     );
 
     /// Instances of a parent with `name` flattening a closed object of a string `a` (alone or
@@ -15291,19 +15337,21 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A `$recursiveRef: "#"` to the standalone's anchored root is written as the `$ref` it acts
+    /// as (#362), so under `#[serde(flatten)]` it is flattened exactly as that `$ref` is.
     #[test]
-    fn a_flattened_recursive_ref_to_a_closed_root_is_an_unflattenable_reference() {
-        let expected: Vec<ReverseCodeGenError> =
-            vec![ReverseCodeGenError::UnflattenableReference {
-                keyword: "$recursiveRef".to_string(),
-                reference: "#/$defs/Inlined".to_string(),
-            }];
-        let actual: Vec<ReverseCodeGenError> = placed_document(
-            TargetDialect::Draft201909,
-            Placement::Root,
-            open_parent_flattening_a_recursive_ref_to_a_closed_root,
-        )
-        .expect_err("unflattenable");
+    fn a_flattened_recursive_ref_to_a_closed_root_is_flattened_as_a_ref() {
+        let placed = |build: fn(&mut SchemaGenerator) -> JsonSchema| -> Vec<GeneratedSchemaResult> {
+            PLACEMENTS
+                .map(|placement: Placement| {
+                    placed_document(TargetDialect::Draft201909, placement, build)
+                })
+                .to_vec()
+        };
+        let expected: Vec<GeneratedSchemaResult> =
+            placed(open_parent_flattening_a_ref_to_a_closed_anchored_root);
+        let actual: Vec<GeneratedSchemaResult> =
+            placed(open_parent_flattening_a_recursive_ref_to_a_closed_root);
         assert_eq!(expected, actual);
     }
 
@@ -19212,6 +19260,111 @@ mod tests {
                     }))
                 })
                 .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A standalone with an anchored root, a dynamic `next` and an `x` that refs `reference`
+    /// beside embedded resources `https://example.com/r` (which refs `r_ref` when given) and
+    /// `https://example.com/s`, both strings.
+    fn anchored_root_beside_embedded_resources(
+        reference: &str,
+        r_ref: Option<&str>,
+    ) -> serde_json::Value {
+        let mut r: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/r", "type": "string"});
+        if let Some(r_ref) = r_ref {
+            r["$ref"] = serde_json::Value::String(r_ref.to_string());
+        }
+        serde_json::json!({
+            "$recursiveAnchor": true,
+            "$defs": {
+                "R": r,
+                "S": {"$id": "https://example.com/s", "type": "string"}
+            },
+            "properties": {"x": {"$ref": reference}, "next": {"$recursiveRef": "#"}}
+        })
+    }
+
+    /// Instances of [`anchored_root_beside_embedded_resources`]: valid, a non-string `x`, and a
+    /// non-string `x` one level down.
+    fn embedded_resource_instances() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"x": "a", "next": {"x": "b"}}),
+            serde_json::json!({"x": 1}),
+            serde_json::json!({"next": {"x": 1}}),
+        ]
+    }
+
+    /// A ref naming one of the standalone's own embedded resources (absolute, or relative to
+    /// its resource's base) stays inside it, so the root's anchor is kept; a ref naming none
+    /// (the classic meta-schema extension, or a relative ref to no embedded `$id`) may reach a
+    /// schema that recurses to the root, so it is unrepresentable.
+    #[test]
+    fn an_anchored_root_beside_a_ref_to_its_own_resource_is_representable() {
+        let expected: Vec<Option<Vec<ReverseCodeGenError>>> = vec![
+            None,
+            None,
+            Some(vec![unrepresentable_on_2019_09("$recursiveAnchor", "")]),
+            Some(vec![unrepresentable_on_2019_09("$recursiveAnchor", "")]),
+        ];
+        let actual: Vec<Option<Vec<ReverseCodeGenError>>> = [
+            anchored_root_beside_embedded_resources("https://example.com/r", None),
+            anchored_root_beside_embedded_resources("https://example.com/r", Some("s")),
+            serde_json::json!({
+                "$recursiveAnchor": true,
+                "allOf": [{"$ref": "https://json-schema.org/draft/2019-09/meta/core"}]
+            }),
+            anchored_root_beside_embedded_resources("https://example.com/r", Some("t")),
+        ]
+        .into_iter()
+        .map(|standalone: serde_json::Value| inlined_for_2019_09(standalone).err())
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone, the model and the document agree on a ref to an embedded resource.
+    #[test]
+    fn an_anchored_root_beside_an_absolute_ref_to_its_own_resource_keeps_its_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false, false]; 3];
+        let actual: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+            TargetDialect::Draft201909,
+            SCHEMA_2019_09,
+            &anchored_root_beside_embedded_resources("https://example.com/r", None),
+            &embedded_resource_instances(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone, the model and the document agree on a relative ref between embedded
+    /// resources, resolved against the base of the resource holding it.
+    #[test]
+    fn an_anchored_root_beside_a_relative_ref_between_its_own_resources_keeps_its_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false, false]; 3];
+        let actual: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+            TargetDialect::Draft201909,
+            SCHEMA_2019_09,
+            &anchored_root_beside_embedded_resources("https://example.com/r", Some("s")),
+            &embedded_resource_instances(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// An error's pointer names the upgraded 2020-12 form: under its own `$schema`, a 2019-09
+    /// `items: [..]` entry is reported under `/prefixItems`.
+    #[test]
+    fn an_unrepresentable_recursive_ref_in_an_items_array_is_reported_under_prefix_items() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable_on_2019_09(
+                "$recursiveRef",
+                "/prefixItems/0",
+            )]);
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            inlined_for_2019_09(serde_json::json!({
+                "$schema": SCHEMA_2019_09,
+                "$recursiveAnchor": true,
+                "$defs": {"A": {"$recursiveAnchor": true, "type": "string"}},
+                "items": [{"$recursiveRef": "#/$defs/A"}]
+            }));
         assert_eq!(expected, actual);
     }
 

@@ -66,7 +66,9 @@ pub enum ReverseCodeGenError {
         /// the standalone schema for what [`super::SchemaGenerator::inline_subschema`] refuses
         /// itself (a ref to a location the standalone's own draft drops that holds no schema,
         /// and a 2019-09 `$recursiveRef` or root `$recursiveAnchor` whose target the inlined
-        /// body cannot keep).
+        /// body cannot keep). When the standalone's `$schema` names its draft, the pointer
+        /// names the upgraded 2020-12 form the generator holds, not the form as written (a
+        /// 2019-09 `items: [..]` entry is `/prefixItems/..`).
         pointer: String,
     },
     /// The schema of a `#[serde(flatten)]` field holds a reference whose target may reject keys
