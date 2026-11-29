@@ -23,7 +23,11 @@
 //! ref to a moved location is rewritten to its new place: a fragment-only ref against its own
 //! schema resource (a nested `$id` starts one), and a ref with a URI part against the resource
 //! of the standalone it resolves to; a JSON Pointer that crosses into a nested resource
-//! continues in that resource. A ref that names no schema of the standalone is left as
+//! continues in that resource. A dropped value can hold resources (nested `$id`s) and anchors
+//! of its own: a ref that names one, by URI, by anchor, or by a pointer that crosses such a
+//! nested `$id`, moves the outermost resource root of that value that holds it (else the
+//! anchored subschema) into `$defs` whole, `$id` included, so the rest of the ref still
+//! resolves in that resource. A ref that names no schema of the standalone is left as
 //! written, and one to a dropped location that holds no schema is a
 //! [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
@@ -56,7 +60,7 @@ enum Moved {
 struct Unit {
     /// JSON Pointer of its root in the standalone as written.
     written: String,
-    /// JSON Pointer of its root in the converted standalone.
+    /// JSON Pointer of its root in the converted standalone (empty for a dropped one).
     converted: String,
     /// The resource it is embedded in.
     parent: Option<usize>,
@@ -66,6 +70,13 @@ struct Unit {
     moves: BTreeMap<String, Moved>,
     /// The resources embedded in it, by the old place of their root.
     resources: BTreeMap<String, usize>,
+    /// For a resource inside a dropped value: the JSON Pointer as written of the outermost
+    /// resource root of that value that holds it, which a ref naming it lifts whole.
+    dropped: Option<String>,
+    /// The plain-name anchors it declares inside dropped values, each with the JSON Pointer as
+    /// written of what a ref naming it lifts (the anchored subschema, or the outermost dropped
+    /// resource root that holds it).
+    anchors: BTreeMap<String, String>,
 }
 
 impl Unit {
@@ -77,6 +88,8 @@ impl Unit {
             id,
             moves: BTreeMap::new(),
             resources: BTreeMap::new(),
+            dropped: None,
+            anchors: BTreeMap::new(),
         }
     }
 }
@@ -338,6 +351,7 @@ fn walk(
             moves.insert(format!("{old}{from}"), Moved::To(format!("{new}{to}")));
         }
         queue_lifts(&changes.dropped, [&old, &written], unit, lifted, lifts);
+        scan_dropped(&changes.dropped, &written, unit, dialect, lifted, units);
         let original: BTreeMap<&str, &str> = changes
             .renamed
             .iter()
@@ -414,6 +428,99 @@ fn queue_lifts(
     }
 }
 
+/// Records, as units of their own, the schema resources (nested `$id`s) in the values of the
+/// `dropped` keywords of the schema object at `written` (as written) in `unit`, and the
+/// plain-name anchors there, read as `dialect`, so a ref that names one can lift it (see
+/// [`rewrite_refs`]). What lies at or below a `lifted` location is skipped: its lift walks it.
+fn scan_dropped(
+    dropped: &[(String, Value)],
+    written: &str,
+    unit: usize,
+    dialect: Dialect,
+    lifted: &BTreeSet<String>,
+    units: &mut Vec<Unit>,
+) {
+    for (key, value) in dropped {
+        let prefix: String = format!("{written}/{}", escape_pointer_token(key));
+        let skipped: Vec<&String> = outermost_under(lifted, &prefix);
+        // Each entry: the value, its JSON Pointer as written, its unit, and the outermost
+        // dropped resource root above it, if any.
+        let mut stack: Vec<(&Value, String, usize, Option<String>)> =
+            vec![(value, prefix, unit, None)];
+        while let Some((node, at, mut here, mut root)) = stack.pop() {
+            let Value::Object(object) = node else {
+                continue;
+            };
+            if skipped.iter().any(|outer: &&String| holds(outer, &at)) {
+                continue;
+            }
+            if let Some(id) = resource_id(object, dialect) {
+                let child: usize = units.len();
+                let outermost: String = root.clone().unwrap_or_else(|| at.clone());
+                units.push(Unit {
+                    dropped: Some(outermost.clone()),
+                    ..Unit::new(at.clone(), String::new(), Some(here), Some(id))
+                });
+                here = child;
+                root = Some(outermost);
+            }
+            let lift: String = root.clone().unwrap_or_else(|| at.clone());
+            // The fragment of an identifier, and the bare name of `$anchor` and `$dynamicAnchor`.
+            let mut names: Vec<&str> = id_keywords(dialect)
+                .iter()
+                .filter_map(|keyword: &&str| object.get(*keyword).and_then(Value::as_str))
+                .filter_map(|id: &str| Some(id.split_once('#')?.1))
+                .collect();
+            for keyword in ["$anchor", "$dynamicAnchor"] {
+                if dialect.keyword(keyword).is_some()
+                    && let Some(name) = object.get(keyword).and_then(Value::as_str)
+                {
+                    names.push(name);
+                }
+            }
+            for name in names
+                .into_iter()
+                .filter(|name: &&str| !name.is_empty() && !name.starts_with('/'))
+            {
+                units[here]
+                    .anchors
+                    .entry(name.to_string())
+                    .or_insert_with(|| lift.clone());
+            }
+            // A subschema with its own `$schema` is not read in this draft.
+            if object.contains_key("$schema") {
+                continue;
+            }
+            for (key, child) in object {
+                let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
+                    continue;
+                };
+                let at: String = format!("{at}/{}", escape_pointer_token(key));
+                match (position, child) {
+                    (
+                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                        Value::Array(items),
+                    ) => {
+                        stack.extend(items.iter().enumerate().map(|(index, item)| {
+                            (item, format!("{at}/{index}"), here, root.clone())
+                        }));
+                    }
+                    (SubschemaPosition::Map, Value::Object(entries)) => {
+                        stack.extend(entries.iter().map(|(name, entry)| {
+                            let at: String = format!("{at}/{}", escape_pointer_token(name));
+                            (entry, at, here, root.clone())
+                        }));
+                    }
+                    (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                        stack.push((child, at, here, root.clone()));
+                    }
+                    (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+                }
+            }
+        }
+    }
+}
+
 /// The node of `value`, whose JSON Pointers are `paths` (old, new, written, converted, as in
 /// [`Node`]) followed by `suffix`, in `unit`.
 fn child_node<'a>(value: &'a mut Value, paths: [&str; 4], suffix: &str, unit: usize) -> Node<'a> {
@@ -428,18 +535,20 @@ fn child_node<'a>(value: &'a mut Value, paths: [&str; 4], suffix: &str, unit: us
     }
 }
 
+/// Whether the JSON Pointer `inner` is `outer` or below it.
+fn holds(outer: &str, inner: &str) -> bool {
+    inner.starts_with(outer)
+        && (inner.len() == outer.len() || inner[outer.len()..].starts_with('/'))
+}
+
 /// The locations of `lifted` at or below `prefix` that no other one of them holds.
 fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a String> {
-    let below = |outer: &str, inner: &str| -> bool {
-        inner.starts_with(outer)
-            && (inner.len() == outer.len() || inner[outer.len()..].starts_with('/'))
-    };
     let mut outermost: Vec<&String> = Vec::new();
     for target in lifted
         .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
         .take_while(|target: &&String| target.starts_with(prefix))
     {
-        if below(prefix, target) && !outermost.iter().any(|outer| below(outer, target)) {
+        if holds(prefix, target) && !outermost.iter().any(|outer| holds(outer, target)) {
             outermost.push(target);
         }
     }
@@ -449,12 +558,7 @@ fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a St
 /// The `$id` (in draft 4, the `id`, or the `$id` parsing normalised it to) with which
 /// `object`, read as `dialect`, starts a schema resource of its own.
 fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> {
-    let keywords: &[&str] = if dialect.id_keyword() == "id" {
-        &["id", "$id"]
-    } else {
-        &["$id"]
-    };
-    keywords
+    id_keywords(dialect)
         .iter()
         .find_map(|keyword: &&str| {
             object
@@ -463,6 +567,16 @@ fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> 
                 .filter(|id: &&str| resource_uri::starts_resource(id))
         })
         .map(str::to_string)
+}
+
+/// The keywords that declare an identifier in `dialect`: `$id` (in draft 4, `id`, and the `$id`
+/// parsing normalised it to).
+fn id_keywords(dialect: Dialect) -> &'static [&'static str] {
+    if dialect.id_keyword() == "id" {
+        &["id", "$id"]
+    } else {
+        &["$id"]
+    }
 }
 
 /// Rewrites the keywords of the schema object `object`, read as `dialect`, into the 2020-12
@@ -585,34 +699,72 @@ fn rewrite_refs(
     let mut errors: Vec<ReverseCodeGenError> = Vec::new();
     let mut wanted: BTreeSet<String> = BTreeSet::new();
     for found in &found {
-        let Some((unit, pointer, uri)) = resolve(&found.reference, found.unit, &placed, &by_uri)
-        else {
-            continue;
+        // The dropped location (as written) to lift so the ref keeps its target.
+        let location: String = match resolve(&found.reference, found.unit, &placed, &by_uri) {
+            // A resource inside a dropped value: its outermost dropped resource root.
+            Some((unit, _, _)) if let Some(root) = &units[unit].dropped => root.clone(),
+            Some((unit, pointer, uri)) => match moved_to(units, unit, &pointer) {
+                Some((Moved::To(moved), _)) if moved != pointer => {
+                    if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
+                        object.insert(
+                            found.keyword.to_string(),
+                            Value::String(format!("{uri}#{}", pointer_to_fragment(&moved))),
+                        );
+                    }
+                    continue;
+                }
+                // A pointer that crosses a nested `$id` inside the dropped value lifts the
+                // outermost such resource root whole, so the rest resolves in that resource.
+                Some((Moved::Dropped, written)) => dropped_root(units, &written).unwrap_or(written),
+                Some((Moved::To(_), _)) | None => continue,
+            },
+            None => match dropped_anchor(&found.reference, found.unit, units, &placed, &by_uri) {
+                Some(location) => location,
+                None => continue,
+            },
         };
-        match moved_to(units, unit, &pointer) {
-            Some((Moved::To(moved), _)) if moved != pointer => {
-                if let Some(Value::Object(object)) = root.pointer_mut(&found.at) {
-                    object.insert(
-                        found.keyword.to_string(),
-                        Value::String(format!("{uri}#{}", pointer_to_fragment(&moved))),
-                    );
-                }
-            }
-            Some((Moved::Dropped, written)) => {
-                if lifted.contains(&written) {
-                    errors.push(ReverseCodeGenError::UnrepresentableKeyword {
-                        dialect: target,
-                        keyword: found.keyword.to_string(),
-                        pointer: found.at.clone(),
-                    });
-                } else {
-                    wanted.insert(written);
-                }
-            }
-            Some((Moved::To(_), _)) | None => {}
+        if lifted.contains(&location) {
+            errors.push(ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: target,
+                keyword: found.keyword.to_string(),
+                pointer: found.at.clone(),
+            });
+        } else {
+            wanted.insert(location);
         }
     }
     (errors, wanted)
+}
+
+/// The outermost root (as written) of a resource inside a dropped value that holds the JSON
+/// Pointer `written` (as written), if any.
+fn dropped_root(units: &[Unit], written: &str) -> Option<String> {
+    units
+        .iter()
+        .filter(|unit: &&Unit| holds(&unit.written, written))
+        .find_map(|unit: &Unit| unit.dropped.clone())
+}
+
+/// What to lift (as written) for `reference`, read in `unit`, when it names a plain-name anchor
+/// declared inside a dropped value. `None` for any other ref.
+fn dropped_anchor(
+    reference: &str,
+    unit: usize,
+    units: &[Unit],
+    placed: &[Option<Placed>],
+    by_uri: &HashMap<[&str; 2], usize>,
+) -> Option<String> {
+    let (uri, name): (&str, &str) = reference.split_once('#')?;
+    if name.is_empty() || name.starts_with('/') {
+        return None;
+    }
+    let named: usize = if uri.is_empty() {
+        unit
+    } else {
+        let [a, b] = place(placed[unit].as_ref()?, uri).ok()?;
+        *by_uri.get(&[a.as_str(), b.as_str()])?
+    };
+    units[named].anchors.get(name).cloned()
 }
 
 /// Every ref in the converted standalone `root`, with the schema resource it is read in.
@@ -621,6 +773,7 @@ fn find_refs(root: &Value, units: &[Unit]) -> Vec<Found> {
     let by_converted: HashMap<&str, usize> = units
         .iter()
         .enumerate()
+        .filter(|(_, unit): &(usize, &Unit)| unit.dropped.is_none())
         .map(|(index, unit): (usize, &Unit)| (unit.converted.as_str(), index))
         .collect();
     let mut found: Vec<Found> = Vec::new();
@@ -1666,6 +1819,278 @@ mod tests {
                 "$schema": DRAFT_04,
                 "const": 1,
                 "properties": {"x": {"$ref": "#/const"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- resources and anchors inside a dropped value ---
+
+    /// For each target, the refs of the model and of the document that resolve to nothing.
+    fn dangling(standalone: &Value) -> Vec<[Vec<String>; 2]> {
+        TARGETS
+            .iter()
+            .map(|target: &TargetDialect| {
+                let generated: GeneratedSchema = generated(*target, standalone).expect("generated");
+                let model: Value = serde_json::to_value(generated.schema()).expect("json");
+                [model, generated.to_value()]
+                    .map(|schema: Value| crate::reverse_code_gen::tests::dangling_refs(&schema))
+            })
+            .collect()
+    }
+
+    /// A draft-7 schema whose `x` names, by `reference`, its inert `additionalItems`, a schema
+    /// identified by `id`.
+    fn draft_07_ref_to_a_resource_in_inert_additional_items(id: &str, reference: &str) -> Value {
+        json!({
+            "$schema": DRAFT_07,
+            "items": {"type": "integer"},
+            "additionalItems": {"$id": id, "type": "string"},
+            "properties": {"x": {"$ref": reference}}
+        })
+    }
+
+    #[test]
+    fn a_uri_ref_to_a_resource_in_a_dropped_value_moves_it_into_defs_whole() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"additionalItems": {"$id": "https://example.com/a.json", "type": "string"}},
+            "properties": {"s": {
+                "items": {"type": "integer"},
+                "properties": {"x": {"$ref": "https://example.com/a.json"}}
+            }}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_ref_to_a_resource_in_inert_additional_items(
+                "https://example.com/a.json",
+                "https://example.com/a.json",
+            ),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_resource_or_anchor_in_a_dropped_value_accepts_what_draft_07_accepts() {
+        let expected: Vec<Vec<[Vec<bool>; 3]>> =
+            vec![vec![[vec![true, false], vec![true, false], vec![true, false]]; 5]; 3];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = [
+            ("https://example.com/a.json", "https://example.com/a.json"),
+            ("a.json", "a.json"),
+            ("#a", "#a"),
+        ]
+        .iter()
+        .map(|(id, reference): &(&str, &str)| {
+            verdicts_beside_original(
+                &draft_07_ref_to_a_resource_in_inert_additional_items(id, reference),
+                &[json!({"x": "a"}), json!({"x": 1})],
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_resource_or_anchor_in_a_dropped_value_resolves_on_every_target() {
+        let expected: Vec<Vec<[Vec<String>; 2]>> = vec![vec![[Vec::new(), Vec::new()]; 5]; 3];
+        let actual: Vec<Vec<[Vec<String>; 2]>> = [
+            ("https://example.com/a.json", "https://example.com/a.json"),
+            ("a.json", "a.json"),
+            ("#a", "#a"),
+        ]
+        .iter()
+        .map(|(id, reference): &(&str, &str)| {
+            dangling(&draft_07_ref_to_a_resource_in_inert_additional_items(
+                id, reference,
+            ))
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-4 resource (`id`), a 2019-09 `$anchor`, and a resource nested in another one,
+    /// each in an inert `additionalItems` and named by `x`.
+    fn refs_into_dropped_values_of_other_drafts() -> Vec<Value> {
+        vec![
+            json!({
+                "$schema": DRAFT_04,
+                "items": {"type": "integer"},
+                "additionalItems": {"id": "https://example.com/a.json", "type": "string"},
+                "properties": {"x": {"$ref": "https://example.com/a.json"}}
+            }),
+            json!({
+                "$schema": DRAFT_2019_09,
+                "items": {"type": "integer"},
+                "additionalItems": {"$anchor": "a", "type": "string"},
+                "properties": {"x": {"$ref": "#a"}}
+            }),
+            json!({
+                "$schema": DRAFT_07,
+                "items": {"type": "integer"},
+                "additionalItems": {
+                    "$id": "https://example.com/o.json",
+                    "properties": {"i": {"$id": "i.json", "type": "string"}}
+                },
+                "properties": {"x": {"$ref": "https://example.com/i.json"}}
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_ref_into_a_dropped_value_of_another_draft_accepts_what_its_draft_accepts() {
+        let expected: Vec<Vec<[Vec<bool>; 3]>> =
+            vec![vec![[vec![true, false], vec![true, false], vec![true, false]]; 5]; 3];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = refs_into_dropped_values_of_other_drafts()
+            .iter()
+            .map(|standalone: &Value| {
+                verdicts_beside_original(standalone, &[json!({"x": "a"}), json!({"x": 1})])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_into_a_dropped_value_of_another_draft_resolves_on_every_target() {
+        let expected: Vec<Vec<[Vec<String>; 2]>> = vec![vec![[Vec::new(), Vec::new()]; 5]; 3];
+        let actual: Vec<Vec<[Vec<String>; 2]>> = refs_into_dropped_values_of_other_drafts()
+            .iter()
+            .map(dangling)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-7 schema whose `x` names, by a pointer from the standalone's root, a `p` inside
+    /// its inert `additionalItems`, a schema identified by `id` whose `p` names its own `d`;
+    /// the standalone has a `d` of another type when `outer_d`.
+    fn draft_07_pointer_through_a_resource_in_inert_additional_items(
+        id: &str,
+        outer_d: bool,
+    ) -> Value {
+        let mut standalone: Value = json!({
+            "$schema": DRAFT_07,
+            "items": {},
+            "additionalItems": {
+                "$id": id,
+                "definitions": {"d": {"type": "string"}},
+                "properties": {"p": {"$ref": "#/definitions/d"}}
+            },
+            "properties": {"x": {"$ref": "#/additionalItems/properties/p"}}
+        });
+        if outer_d {
+            standalone["definitions"] = json!({"d": {"type": "integer"}});
+        }
+        standalone
+    }
+
+    #[test]
+    fn a_pointer_through_a_resource_in_a_dropped_value_moves_that_resource_into_defs_whole() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {
+                "additionalItems": {
+                    "$id": "https://example.com/r.json",
+                    "definitions": {"d": {"type": "string"}},
+                    "properties": {"p": {"$ref": "#/definitions/d"}}
+                },
+                "d": {"type": "integer"}
+            },
+            "properties": {"s": {
+                "items": {},
+                "properties": {"x": {"$ref": "#/$defs/additionalItems/properties/p"}}
+            }}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &draft_07_pointer_through_a_resource_in_inert_additional_items(
+                "https://example.com/r.json",
+                true,
+            ),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The pointer-through-a-resource schemas: an absolute, a relative and a fragment-only
+    /// `$id`, each with and without the standalone's own `d`, and a resource deeper inside
+    /// the dropped value.
+    fn pointers_through_dropped_values() -> Vec<Value> {
+        let mut schemas: Vec<Value> = Vec::new();
+        for id in ["https://example.com/r.json", "r.json", "#r"] {
+            for outer_d in [true, false] {
+                schemas.push(
+                    draft_07_pointer_through_a_resource_in_inert_additional_items(id, outer_d),
+                );
+            }
+        }
+        schemas.push(json!({
+            "$schema": DRAFT_07,
+            "definitions": {"d": {"type": "integer"}},
+            "items": {},
+            "additionalItems": {"properties": {"r": {
+                "$id": "https://example.com/r.json",
+                "definitions": {"d": {"type": "string"}},
+                "properties": {"p": {"$ref": "#/definitions/d"}}
+            }}},
+            "properties": {"x": {"$ref": "#/additionalItems/properties/r/properties/p"}}
+        }));
+        schemas
+    }
+
+    #[test]
+    fn a_pointer_through_a_resource_in_a_dropped_value_accepts_what_draft_07_accepts() {
+        // A fragment-only `$id` starts no resource, so `p` names the standalone's `d` (the
+        // one without it, whose ref names nothing as written, is left out).
+        let resource: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 5];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> = vec![
+            resource.clone(),
+            resource.clone(),
+            resource.clone(),
+            resource.clone(),
+            vec![[vec![false, true], vec![false, true], vec![false, true]]; 5],
+            resource,
+        ];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = pointers_through_dropped_values()
+            .iter()
+            .enumerate()
+            .filter(|(index, _): &(usize, &Value)| *index != 5)
+            .map(|(_, standalone): (usize, &Value)| {
+                verdicts_beside_original(standalone, &[json!({"x": "a"}), json!({"x": 1})])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_pointer_through_a_resource_in_a_dropped_value_resolves_on_every_target() {
+        let expected: Vec<Vec<[Vec<String>; 2]>> = vec![vec![[Vec::new(), Vec::new()]; 5]; 6];
+        let actual: Vec<Vec<[Vec<String>; 2]>> = pointers_through_dropped_values()
+            .iter()
+            .enumerate()
+            .filter(|(index, _): &(usize, &Value)| *index != 5)
+            .map(|(_, standalone): (usize, &Value)| dangling(standalone))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_in_a_dropped_value_that_no_ref_names_is_dropped() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {"s": {"items": {}, "properties": {"x": {"type": "integer"}}}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_07,
+                "items": {},
+                "additionalItems": {
+                    "$id": "https://example.com/a.json",
+                    "properties": {"i": {"$id": "#i", "type": "string"}}
+                },
+                "properties": {"x": {"type": "integer"}}
             }),
         );
         assert_eq!(expected, actual);

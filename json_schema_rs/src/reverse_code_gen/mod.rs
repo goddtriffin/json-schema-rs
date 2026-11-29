@@ -7287,7 +7287,7 @@ mod tests {
     /// (`id` or `$id`, fragment ids, `$anchor`, `$dynamicAnchor`) and which identifiers it
     /// ignores (an `$id` beside `$ref` before 2019-09). A ref to a document it cannot retrieve
     /// is reported too. Any other registry error panics, so it cannot pass as no dangling ref.
-    fn dangling_refs(document: &serde_json::Value) -> Vec<String> {
+    pub(super) fn dangling_refs(document: &serde_json::Value) -> Vec<String> {
         let schema: Schema = Schema::try_from(document).expect("schema");
         let Err(errors) = crate::json_schema::registry::Registry::new(&schema) else {
             return Vec::new();
