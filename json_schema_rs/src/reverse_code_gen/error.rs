@@ -67,6 +67,17 @@ pub enum ReverseCodeGenError {
         /// ([`super::SchemaGenerator::inline_subschema`]), relative to that standalone schema.
         pointer: String,
     },
+    /// The schema of a `#[serde(flatten)]` field holds a dynamic reference whose target may
+    /// reject keys it does not name. serde never hands the field the parent's own keys, so the
+    /// schema must accept them there, but the schema a dynamic reference resolves to depends on
+    /// where evaluation starts, so no copy that accepts them can stand in for it.
+    UnflattenableReference {
+        /// `$dynamicRef` or `$recursiveRef`.
+        keyword: String,
+        /// The reference as the generator holds it, a ref into a definition naming that
+        /// definition by its preferred `$defs` key (the final key is chosen later).
+        reference: String,
+    },
     /// [`ReverseCodeGenSettings::definitions_path`](super::ReverseCodeGenSettings::definitions_path)
     /// is not a usable JSON Pointer for the target dialect.
     InvalidDefinitionsPath {
@@ -157,6 +168,11 @@ impl fmt::Display for ReverseCodeGenError {
             } => write!(
                 f,
                 "`{keyword}` at {pointer:?} cannot be written exactly in {dialect}"
+            ),
+            ReverseCodeGenError::UnflattenableReference { keyword, reference } => write!(
+                f,
+                "`{keyword}` {reference:?} under #[serde(flatten)] may reject the parent's keys, \
+                 and a dynamic reference cannot be made to accept them"
             ),
             ReverseCodeGenError::InvalidDefinitionsPath { path, reason } => {
                 write!(f, "definitions path {path:?} is not usable: {reason}")
@@ -252,6 +268,19 @@ mod tests {
             dialect: TargetDialect::Draft07,
             keyword: "unevaluatedProperties".to_string(),
             pointer: "/allOf/0".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unflattenable_reference_display_names_the_keyword_and_reference() {
+        let expected: String = "`$dynamicRef` \"#meta\" under #[serde(flatten)] may reject the \
+                                parent's keys, and a dynamic reference cannot be made to accept them"
+            .to_string();
+        let actual: String = ReverseCodeGenError::UnflattenableReference {
+            keyword: "$dynamicRef".to_string(),
+            reference: "#meta".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

@@ -7,11 +7,12 @@
 
 use super::anchors::Tables;
 use super::{
-    SchemaGenerator, declares_identifier, escape_pointer_token, pointer_to_fragment,
-    raw_declares_identifier, resource_uri,
+    ReverseCodeGenError, SchemaGenerator, TwinKey, declares_identifier, escape_pointer_token,
+    parse_provisional_ref, pointer_to_fragment, provisional_ref, raw_declares_identifier,
+    resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
@@ -291,8 +292,13 @@ enum Unnamed {
 /// a `$ref`) is an `allOf` part, and the parent then closes itself with
 /// `unevaluatedProperties` (which sees the keys the parts evaluate) instead of
 /// `additionalProperties`.
+///
+/// Such a part sees the whole object, but serde hands the flattened field only the keys no
+/// field and no earlier flattened struct took, so the part accepts those keys wherever it
+/// rejects keys it does not name (see [`allow_parent_keys`]).
 pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
+    let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
     let mut unnamed: Unnamed = if spec.closed {
         Unnamed::Closed
@@ -305,7 +311,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         let inner: JsonSchema = (flatten.schema)(generator);
         let mut inner: JsonSchema = flattened_view(generator, inner);
         if !is_plain_object(&inner) {
-            allow_unknown_properties(&mut inner);
+            allow_parent_keys(generator, &mut inner, &taken);
             parts.push(Schema::from(if flatten.optional {
                 JsonSchema {
                     any_of: Some(vec![Schema::from(inner), Schema::Bool(true)]),
@@ -316,7 +322,9 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             }));
             continue;
         }
+        // serde reads a flattened struct with the keys it names, so later fields never see them.
         for (key, schema) in inner.properties {
+            taken.insert(key.clone());
             properties.entry(key).or_insert(schema);
         }
         if !flatten.optional {
@@ -381,24 +389,52 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
 }
 
 /// The schema a flattened position (a `#[serde(flatten)]` field, an internally tagged newtype's
-/// payload) merges: `schema` itself, except for the `$ref` to a standalone schema's body that
-/// [`SchemaGenerator::inline_subschema`] made a definition, which is read as a copy of that
-/// body so it merges as it would in place (a `$ref` to a closed body would reject the parent's
-/// keys). The body's refs already point into the definition, which stays.
+/// payload) merges: `schema` itself, except for a `$ref` alone to a schema of a definition (see
+/// [`SchemaGenerator::ref_target`]: a standalone schema's body that
+/// [`SchemaGenerator::inline_subschema`] made a definition, an entry it hoisted, a named type,
+/// a schema inside one by pointer or anchor), which is read as a copy of that schema so it
+/// merges as it would in place (a `$ref` to a closed body would reject the parent's keys). A
+/// copy that is itself such a `$ref` is read the same way, until a schema repeats. The copy's
+/// refs already point into the definitions, which stay.
 ///
 /// A body that is a plain object (see [`is_plain_object`]) or declares an identifier (see
 /// [`declares_identifier`]) is copied by [`refer_to_body`], so that no `$id` or anchor in it is
 /// declared a second time; any other body is copied as is.
-fn flattened_view(generator: &SchemaGenerator, schema: JsonSchema) -> JsonSchema {
-    let Some((body, reference)) = generator.inlined_body(&schema) else {
-        return schema;
-    };
+fn flattened_view(generator: &SchemaGenerator, mut schema: JsonSchema) -> JsonSchema {
     let target: Option<SpecVersion> = generator.settings.target().spec_version();
-    let mut copy: JsonSchema = body.clone();
-    if is_plain_object(body) || declares_identifier(&mut copy, target) {
-        refer_to_body(&mut copy, reference, target);
+    let mut followed: BTreeSet<(usize, String)> = BTreeSet::new();
+    while let Some(reference) = schema.ref_.as_deref() {
+        if schema
+            != (JsonSchema {
+                ref_: Some(reference.to_string()),
+                ..JsonSchema::default()
+            })
+        {
+            break;
+        }
+        let Some((index, pointer)) = generator.ref_target(reference, false) else {
+            break;
+        };
+        let Some(mut copy) = generator
+            .definition_subschema(index, &pointer)
+            .and_then(|value| serde_json::from_value::<JsonSchema>(value).ok())
+        else {
+            break;
+        };
+        if !followed.insert((index, pointer.clone())) {
+            break;
+        }
+        if is_plain_object(&copy) || declares_identifier(&mut copy, target) {
+            let reference: String = format!(
+                "{}{}",
+                provisional_ref(index),
+                pointer_to_fragment(&pointer)
+            );
+            refer_to_body(&mut copy, &reference, target);
+        }
+        schema = copy;
     }
-    copy
+    schema
 }
 
 /// Rewrites `copy`, a copy of the body definition `reference` names, into the schema a
@@ -552,31 +588,276 @@ fn is_plain_object(schema: &JsonSchema) -> bool {
             .is_none_or(|types| types == JsonType::Object.into())
 }
 
-/// Removes `additionalProperties: false` (and `unevaluatedProperties: false`) from `schema`
-/// and from the branches of its `allOf`, `anyOf` and `oneOf`, at any depth: under
-/// `#[serde(flatten)]` the parent's own keys sit beside the flattened ones, and the parent's
-/// `unevaluatedProperties` rejects unknown keys instead.
-fn allow_unknown_properties(schema: &mut JsonSchema) {
-    let mut stack: Vec<&mut JsonSchema> = vec![schema];
-    while let Some(current) = stack.pop() {
-        if current.additional_properties == Some(Schema::Bool(false)) {
-            current.additional_properties = None;
+/// `reference` as an error shows it: a provisional ref (see [`provisional_ref`]) names its
+/// definition by its preferred `$defs` key, since the final key is not chosen yet.
+fn readable_reference(generator: &SchemaGenerator, reference: &str) -> String {
+    parse_provisional_ref(reference)
+        .and_then(|(index, pointer)| {
+            generator
+                .definition_name(index)
+                .map(|name| format!("#/$defs/{name}{pointer}"))
+        })
+        .unwrap_or_else(|| reference.to_string())
+}
+/// Makes `schema`, at a flattened position, accept the keys in `hidden` (the parent's own
+/// fields' and those of the flattened structs before it, or an internal tag), which serde never
+/// hands the flattened field but the schema sees beside its own: wherever it rejects keys it
+/// does not name, at any depth through the keywords that apply to the same object, it names
+/// these too. Nothing changes when `hidden` is empty: the schema then rejects what serde does.
+///
+/// - `additionalProperties` and `unevaluatedProperties` (other than `true` or `{}`) keep their
+///   closure, and `properties` gains `key: true` for each hidden key it lacks;
+/// - `propertyNames` `X` becomes `{"anyOf": [{"enum": [hidden...]}, X]}`;
+/// - a `$ref` to a schema of a definition (see [`SchemaGenerator::ref_target`]) that rejects keys
+///   this way (see [`rejects_keys`]) points at that schema's twin
+///   ([`SchemaGenerator::flattened_twin`]) instead: a copy that accepts the hidden keys the same
+///   way, made once per schema and key set, so the definition stays as it is where it is used as
+///   a value. A twin copies its schema like [`flattened_view`] does, through [`refer_to_body`]
+///   when it declares an identifier;
+/// - a `$dynamicRef` or `$recursiveRef` whose target may reject keys this way is a
+///   [`ReverseCodeGenError::UnflattenableReference`]: the schema it resolves to depends on where
+///   evaluation starts, so no copy can stand in for it.
+///
+/// The walk descends `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else`, and the schemas of
+/// `dependentSchemas` and `dependencies`; refs inside a resource of its own stay as written.
+fn allow_parent_keys(
+    generator: &mut SchemaGenerator,
+    schema: &mut JsonSchema,
+    hidden: &BTreeSet<String>,
+) {
+    if hidden.is_empty() {
+        return;
+    }
+    let target: Option<SpecVersion> = generator.settings.target().spec_version();
+    let mut twins: Vec<(usize, TwinKey)> = Vec::new();
+    let Ok(mut value) = serde_json::to_value(&*schema) else {
+        return;
+    };
+    allow_keys_in_place(generator, &mut value, hidden, &mut twins);
+    if let Ok(allowed) = serde_json::from_value::<JsonSchema>(value) {
+        *schema = allowed;
+    }
+    while let Some((twin, (index, pointer, keys))) = twins.pop() {
+        let mut copy: JsonSchema = generator
+            .definition_subschema(index, &pointer)
+            .and_then(|value| serde_json::from_value::<JsonSchema>(value).ok())
+            .unwrap_or_default();
+        if declares_identifier(&mut copy, target) {
+            let reference: String = format!(
+                "{}{}",
+                provisional_ref(index),
+                pointer_to_fragment(&pointer)
+            );
+            refer_to_body(&mut copy, &reference, target);
         }
-        if current.extensions.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false))
-        {
-            current.extensions.remove("unevaluatedProperties");
+        if let Ok(mut value) = serde_json::to_value(&copy) {
+            allow_keys_in_place(generator, &mut value, &keys, &mut twins);
+            if let Ok(allowed) = serde_json::from_value::<JsonSchema>(value) {
+                copy = allowed;
+            }
         }
-        for list in [
-            current.all_of.as_mut(),
-            current.any_of.as_mut(),
-            current.one_of.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
+        generator.set_definition_body(twin, copy);
+    }
+}
+
+/// The keywords whose subschemas apply to the same object as the schema holding them, by
+/// position, for [`allow_keys_in_place`] and [`rejects_keys`].
+const SAME_OBJECT_ARRAYS: [&str; 3] = ["allOf", "anyOf", "oneOf"];
+const SAME_OBJECT_SINGLES: [&str; 4] = ["not", "if", "then", "else"];
+const SAME_OBJECT_MAPS: [&str; 2] = ["dependentSchemas", "dependencies"];
+
+/// The dynamic reference keywords, which [`allow_parent_keys`] cannot point at a twin.
+const DYNAMIC_REFERENCES: [&str; 2] = ["$dynamicRef", "$recursiveRef"];
+
+/// Whether `value` is `true` or `{}`, which reject nothing.
+fn accepts_all(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(accepts) => *accepts,
+        serde_json::Value::Object(object) => object.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `object` rejects keys by name itself: an `additionalProperties`,
+/// `unevaluatedProperties` or `propertyNames` other than `true` or `{}`.
+fn rejects_keys_itself(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+    ]
+    .iter()
+    .any(|keyword: &&str| {
+        object
+            .get(*keyword)
+            .is_some_and(|value| !accepts_all(value))
+    })
+}
+
+/// The subschemas of `object` that apply to the same object, for [`rejects_keys`].
+fn same_object_subschemas(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    object.iter().flat_map(|(keyword, value)| {
+        let children: Vec<&serde_json::Value> = match value {
+            serde_json::Value::Array(items) if SAME_OBJECT_ARRAYS.contains(&keyword.as_str()) => {
+                items.iter().collect()
+            }
+            serde_json::Value::Object(entries) if SAME_OBJECT_MAPS.contains(&keyword.as_str()) => {
+                entries.values().filter(|entry| !entry.is_array()).collect()
+            }
+            _ if SAME_OBJECT_SINGLES.contains(&keyword.as_str()) => vec![value],
+            _ => Vec::new(),
+        };
+        children
+    })
+}
+
+/// Whether `object` is the root of a schema resource of its own.
+fn starts_own_resource(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object
+        .get("$id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(resource_uri::starts_resource)
+}
+
+/// The walk of [`allow_parent_keys`] over one schema, as JSON: each twin it makes is pushed to
+/// `twins` (with what it copies) for the caller to fill.
+fn allow_keys_in_place(
+    generator: &mut SchemaGenerator,
+    value: &mut serde_json::Value,
+    hidden: &BTreeSet<String>,
+    twins: &mut Vec<(usize, TwinKey)>,
+) {
+    let mut stack: Vec<(&mut serde_json::Value, bool)> = vec![(value, false)];
+    while let Some((node, in_resource)) = stack.pop() {
+        let serde_json::Value::Object(object) = node else {
+            continue;
+        };
+        let in_resource: bool = in_resource || starts_own_resource(object);
+        let closes: bool = ["additionalProperties", "unevaluatedProperties"]
+            .iter()
+            .any(|keyword: &&str| {
+                object
+                    .get(*keyword)
+                    .is_some_and(|value| !accepts_all(value))
+            });
+        if closes {
+            let properties: &mut serde_json::Value = object
+                .entry("properties")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let serde_json::Value::Object(properties) = properties {
+                for key in hidden {
+                    properties
+                        .entry(key.clone())
+                        .or_insert(serde_json::Value::Bool(true));
+                }
+            }
+        }
+        if let Some(names) = object.get_mut("propertyNames")
+            && !accepts_all(names)
         {
-            stack.extend(list.iter_mut().filter_map(Schema::as_object_mut));
+            let keys: Vec<serde_json::Value> = hidden
+                .iter()
+                .map(|key: &String| serde_json::Value::String(key.clone()))
+                .collect();
+            *names = serde_json::json!({"anyOf": [{"enum": keys}, names.take()]});
+        }
+        if !in_resource {
+            if let Some(serde_json::Value::String(reference)) = object.get_mut("$ref")
+                && let Some((index, pointer)) = generator.ref_target(reference, false)
+                && rejects_keys(generator, index, &pointer)
+            {
+                let (twin, new): (usize, Option<TwinKey>) =
+                    generator.flattened_twin((index, pointer, hidden.clone()));
+                if let Some(key) = new {
+                    twins.push((twin, key));
+                }
+                *reference = provisional_ref(twin);
+            }
+            for keyword in DYNAMIC_REFERENCES {
+                let Some(reference) = object.get(keyword).and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let safe: bool = generator
+                    .ref_target(reference, true)
+                    .is_some_and(|(index, pointer)| !rejects_keys(generator, index, &pointer));
+                let error: ReverseCodeGenError = ReverseCodeGenError::UnflattenableReference {
+                    keyword: keyword.to_string(),
+                    reference: readable_reference(generator, reference),
+                };
+                if !safe && !generator.errors.contains(&error) {
+                    generator.errors.push(error);
+                }
+            }
+        }
+        for (keyword, child) in object.iter_mut() {
+            let keyword: &str = keyword.as_str();
+            if SAME_OBJECT_SINGLES.contains(&keyword) {
+                stack.push((child, in_resource));
+            } else if SAME_OBJECT_ARRAYS.contains(&keyword) {
+                if let serde_json::Value::Array(items) = child {
+                    stack.extend(items.iter_mut().map(|item| (item, in_resource)));
+                }
+            } else if SAME_OBJECT_MAPS.contains(&keyword)
+                && let serde_json::Value::Object(entries) = child
+            {
+                stack.extend(
+                    entries
+                        .values_mut()
+                        .filter(|entry| !entry.is_array())
+                        .map(|entry| (entry, in_resource)),
+                );
+            }
         }
     }
+}
+
+/// Whether the schema at `pointer` in the definition at `index` rejects keys it does not name
+/// (see [`rejects_keys_itself`]), on it or on a schema that applies to the same object, at any
+/// depth, through refs (each schema read once). A dynamic reference whose target cannot be
+/// read counts as rejecting, since it may resolve to one that does.
+fn rejects_keys(generator: &SchemaGenerator, index: usize, pointer: &str) -> bool {
+    let Some(start) = generator.definition_subschema(index, pointer) else {
+        return false;
+    };
+    let mut read: BTreeSet<(usize, String)> = BTreeSet::from([(index, pointer.to_string())]);
+    let mut stack: Vec<(serde_json::Value, bool)> = vec![(start, false)];
+    while let Some((node, in_resource)) = stack.pop() {
+        let serde_json::Value::Object(object) = &node else {
+            continue;
+        };
+        if rejects_keys_itself(object) {
+            return true;
+        }
+        let in_resource: bool = in_resource || starts_own_resource(object);
+        if !in_resource {
+            let mut targets: Vec<(usize, String)> = Vec::new();
+            if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str)
+                && let Some(target) = generator.ref_target(reference, false)
+            {
+                targets.push(target);
+            }
+            for keyword in DYNAMIC_REFERENCES {
+                if let Some(reference) = object.get(keyword).and_then(serde_json::Value::as_str) {
+                    match generator.ref_target(reference, true) {
+                        Some(target) => targets.push(target),
+                        None => return true,
+                    }
+                }
+            }
+            for (index, pointer) in targets {
+                if let Some(target) = generator.definition_subschema(index, &pointer)
+                    && read.insert((index, pointer))
+                {
+                    stack.push((target, false));
+                }
+            }
+        }
+        stack.extend(same_object_subschemas(object).map(|child| (child.clone(), in_resource)));
+    }
+    false
 }
 
 /// How a derived enum's variants are tagged: serde's enum representations.
@@ -890,13 +1171,18 @@ fn internal_branch(
             additional_properties: spec.closed.then_some(Schema::Bool(false)),
             ..JsonSchema::default()
         },
-        VariantShape::Struct(object) => object_schema(
-            generator,
-            &ObjectSpec {
-                closed: object.closed && spec.closed,
-                ..object
-            },
-        ),
+        VariantShape::Struct(object) => {
+            let mut object: JsonSchema = object_schema(
+                generator,
+                &ObjectSpec {
+                    closed: object.closed && spec.closed,
+                    ..object
+                },
+            );
+            // serde takes the tag out before it reads the fields, flattened ones included.
+            allow_parent_keys(generator, &mut object, &BTreeSet::from([tag.to_string()]));
+            object
+        }
         VariantShape::Newtype { flattened, .. } => {
             let payload: JsonSchema = flattened(generator);
             let payload: JsonSchema = flattened_view(generator, payload);
@@ -912,7 +1198,7 @@ fn internal_branch(
                 }
             } else {
                 let mut payload: JsonSchema = payload;
-                allow_unknown_properties(&mut payload);
+                allow_parent_keys(generator, &mut payload, &BTreeSet::from([tag.to_string()]));
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
                     all_of: Some(vec![Schema::from(payload)]),
