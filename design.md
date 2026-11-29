@@ -1186,9 +1186,7 @@ The `format` annotation is stored on `JsonSchema` as `Option<String>`. When the 
 formats, the validator checks every format the specifications define (`validator/format.rs`,
 hand-written, no allocation): `date-time`, `date`, `time` (RFC 3339; a leap second is valid only
 at 23:59:60 UTC), `duration` (RFC 3339 appendix A), `email` / `idn-email` (RFC 5321 / 6531,
-quoted local parts and address literals), `hostname` / `idn-hostname` (RFC 1123; IDNA2008 with its
-contextual rules, from a code point table generated from the Unicode Character Database by
-`research/scripts/gen_idna_table.py`; the bidi rule is not applied), `ipv4`, `ipv6`, `uri`,
+quoted local parts and address literals), `hostname` / `idn-hostname` (see below), `ipv4`, `ipv6`, `uri`,
 `uri-reference`, `iri`, `iri-reference` (`fluent-uri`), `uri-template` (RFC 6570 level 4, literals as corrected by Verified Errata 6937, so `'` is a literal; non-ASCII literals are RFC 3987 `ucschar` / `iprivate`),
 `json-pointer`, `relative-json-pointer`, `regex` (compiles under the `pattern` dialect, see [pattern](#pattern)) and `uuid`. A failure
 is `InvalidFormat { format, value }`; non-strings are ignored. A format is checked only in the drafts that define it (`Dialect::defines_format`: draft 4 `date-time`, `email`, `hostname`, `ipv4`, `ipv6`, `uri`; draft 6 adds `json-pointer`, `uri-reference`, `uri-template`; draft 7 adds `date`, `time`, `idn-email`, `idn-hostname`, `iri`, `iri-reference`, `regex`, `relative-json-pointer`; 2019-09 adds `duration`, `uuid`); elsewhere it is an unknown format, which is ignored, except under the 2020-12 `format-assertion` vocabulary, where it is a `CompileError::UnknownFormat` (validation §7.2.3: implementations MUST fail on unknown formats). **Unknown-format policy** (`Dialect::unknown_formats`, setting `JsonSchemaSettings::unknown_formats`, CLI `--jss-unknown-formats`, macro `unknown_formats`): `UnknownFormats::Ignore` (every draft's default) is the behaviour above; `UnknownFormats::Reject` makes an unknown format a `CompileError::UnknownFormat` wherever formats are asserted, in any draft, so a typo (`"emial"`) or a format the draft does not define (`uuid` in draft 7) is reported when the schema is compiled instead of silently accepting every string. It never rejects where formats are annotations: nothing would be checked, so nothing is unknown. Opt-in because drafts 4–2019-09 say an unknown format SHOULD be ignored and many schemas use custom names as documentation; the strict setting matches jsonschema-rs `should_ignore_unknown_formats(false)`, ajv's `strict` mode and JsonSchema.Net `OnlyKnownFormats`. Every unknown format is reported, not only the first. One enum rather than a boolean, like the other dialect settings. A 2019-09 `format` vocabulary declared `true` keeps `format` an annotation (asserting it there is optional). User-defined formats (`CompiledSchema::builder().format(name, check)`) are checked like these, in every draft, and replace a built-in format of the same name (see *JSON Schema validator*, *User-defined formats*).
@@ -1197,6 +1195,52 @@ and 7 check `format` by default (their specs say an implementation SHOULD, with 
 it off); 2019-09 and 2020-12 only record it (2020-12: assertion "MUST be disabled by default").
 `JsonSchemaSettings::builder().format_mode(..)` overrides either way. In annotation mode the
 validator runs no format check.
+
+**Host names.** `hostname` is RFC 1123 section 2.1 with A-labels: dot-separated LDH labels of 1–63
+characters, no leading or trailing hyphen, at most 253 characters. Hyphens in both the third and
+fourth positions (RFC 5890 section 2.3.1 "R-LDH") stay valid there, since RFC 1123 allows them and
+the suite asserts `ab--cd.example`; a label starting `xn--` (any case) must be an A-label. The
+validation spec allows "host names produced using the Punycode algorithm specified in RFC 5891,
+section 4.4", that is registered IDNs, so an A-label passes the RFC 5891 section 5.3 checks: the
+label is lowercased, its Punycode (RFC 3492, Verified Erratum 265) decodes to a U-label with at
+least one non-ASCII code point, which is NFC and valid by RFC 5891 section 5.4 / RFC 5892, and it
+encodes back to exactly the lowercased input (so `xn---9uc` fails). A name with a right-to-left
+A-label must also satisfy the RFC 5893 Bidi rule (RFC 5891 section 4.2.3.4 makes it a MUST for
+registration).
+
+`idn-hostname` follows the JSON Schema format registry: "an internationalized host name as
+defined by IDNA2008 using the UTS #46 mapping". The check is UTS 46 section 4 processing,
+Nontransitional, with `UseSTD3ASCIIRules`, `CheckHyphens`, `CheckBidi`, `CheckJoiners` and
+`VerifyDnsLength`: each code point is mapped by the UTS 46 section 5 table (uppercase and
+fullwidth forms to their lowercase / ASCII ones, `ignored` code points such as U+200B and U+00AD
+dropped, `deviation` code points ß, ς, ZWJ and ZWNJ kept), the result is split at `.` (so the
+mapped forms U+3002, U+FF0E and U+FF61 separate labels), and each label is normalised to NFC
+(UAX 15). An ASCII label is then a `hostname` label, except that an R-LDH label other than
+`xn--` is invalid (RFC 5890 section 2.3.1; UTS 46 `CheckHyphens`); an `xn--` label (including one the
+mapping produced, `ｘｎ--nxasmq6b`) is an A-label as above. Any other label is a U-label by RFC 5891
+section 5.4 and the RFC 5892 tables (no hyphen first, last, or in both the third and fourth
+positions; no combining mark first; every code point `PVALID` or `CONTEXTJ` / `CONTEXTO` with its
+Appendix A rule met for every occurrence, per Verified Erratum 3312), and its A-label fits 63
+characters (RFC 5890 section 2.3.2.1, which counts octets per Verified Errata 4695 and 4696). The
+validity test is IDNA2008's table rather than UTS 46's own `valid` status, so code points UTS 46
+marks valid only for IDNA 2003 compatibility (`NV8`: U+0640, U+3031–U+3035, U+302E, U+303B) stay
+invalid, as the suite requires. Then the whole name is at most 253 characters in its ASCII form,
+and a Bidi domain name (one with a label containing R, AL or AN, RFC 5893 section 1.4) has every
+label, ASCII ones included, satisfying the six conditions of RFC 5893 section 2 (RFC 5893 has no
+errata). `idn-email` checks its domain the same way.
+
+Every table is generated by `research/scripts/gen_idna_table.py` from the Unicode 17.0 Character
+Database and UTS 46 `IdnaMappingTable.txt` 17.0, and the script asserts the assumptions the code
+makes (ASCII maps only `A`–`Z`; every IDNA2008-valid code point is UTS 46 `valid` or `deviation`;
+every one has a Bidi class the rule names): `idna_table.rs` (RFC 5892 section 3 derived property,
+with the joining types, scripts, virama and Bidi class the rules read), `uts46_table.rs` (the
+mapping, as ranges of constant offsets, alternating case pairs and a pool of multi-code-point
+mappings) and `nfc_table.rs` (combining classes, `NFC_Quick_Check`, full canonical decompositions
+and primary composites; Hangul is algorithmic). The tables are ours rather than a crate's
+(`idna`, `unicode-normalization`) so every table is the same Unicode version and the check stays
+allocation-free: a label is mapped into a fixed buffer of 63 × the longest canonical decomposition
+(4) code points, which is exact, since a label that needs more cannot fit 63 characters after
+NFC; ignored code points take no room, so a name of any length is scanned in one bounded pass.
 
 **Typed formats (codegen).** A string with one of these formats gets a Rust type instead of `String` (`StringFormat`, `code_gen/type_graph`):
 

@@ -7,13 +7,20 @@
 //! RFC 3987 parsers, which borrow the input).
 
 mod idna_table;
+mod nfc_table;
+mod uts46_table;
 
 use super::ecma_regex;
 
 use idna_table::{
-    GREEK, HEBREW, IDNA_VALID, JOIN_DUAL, JOIN_LEFT, JOIN_RIGHT, JOIN_TRANSPARENT, KANA_HAN, MARK,
-    VIRAMA,
+    BIDI_AN, BIDI_EN, BIDI_L, BIDI_MASK, BIDI_NEUTRAL, BIDI_NSM, BIDI_RTL, GREEK, HEBREW,
+    IDNA_VALID, JOIN_DUAL, JOIN_LEFT, JOIN_RIGHT, JOIN_TRANSPARENT, KANA_HAN, MARK, VIRAMA,
 };
+use nfc_table::{
+    COMBINING_CLASS, COMPOSITION, DECOMPOSITION, DECOMPOSITION_POOL, MAX_DECOMPOSITION,
+    NFC_QUICK_CHECK_NOT_YES,
+};
+use uts46_table::{MAPPING_POOL, UTS46_MAPPING, Uts46};
 
 /// A `format` this library checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -361,26 +368,87 @@ fn is_valid_email(value: &str, international: bool) -> bool {
     }
 }
 
-// --- Host names (RFC 1123, IDNA2008) ------------------------------------------------------------
+// --- Host names (RFC 1123, IDNA2008, UTS 46) ----------------------------------------------------
 
 /// Longest host name in its ASCII form.
 const MAX_HOSTNAME_LEN: usize = 253;
 /// Longest label in its ASCII form.
 const MAX_LABEL_LEN: usize = 63;
+/// The ACE prefix that starts every A-label.
+const ACE_PREFIX: &[u8] = b"xn--";
+/// Longest Punycode part of an A-label.
+const MAX_PUNYCODE_LEN: usize = MAX_LABEL_LEN - ACE_PREFIX.len();
+/// Most code points a label holds between the UTS 46 mapping and NFC: every code point of the
+/// normalised label costs at least one character of its ASCII form and decomposes canonically
+/// to at most [`MAX_DECOMPOSITION`] code points, so a longer canonical decomposition can never
+/// fit 63 characters.
+const LABEL_BUFFER_LEN: usize = MAX_LABEL_LEN * MAX_DECOMPOSITION;
+
+/// One valid label's ASCII length and its RFC 5893 section 1.4 / section 2 facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Label {
+    ascii_len: usize,
+    /// It contains a code point of `Bidi_Class` R, AL or AN.
+    right_to_left: bool,
+    /// It satisfies the six conditions of the Bidi rule.
+    satisfies_bidi_rule: bool,
+}
+
+/// The labels of a host name seen so far.
+#[derive(Debug, Default)]
+struct HostName {
+    ascii_len: usize,
+    labels: usize,
+    has_right_to_left_label: bool,
+    every_label_satisfies_bidi_rule: bool,
+}
+
+impl HostName {
+    fn new() -> HostName {
+        HostName {
+            every_label_satisfies_bidi_rule: true,
+            ..HostName::default()
+        }
+    }
+
+    /// Adds a label; `false` once the name is longer than 253 characters.
+    fn push(&mut self, label: Label) -> bool {
+        self.ascii_len += label.ascii_len + usize::from(self.labels != 0);
+        self.labels += 1;
+        self.has_right_to_left_label |= label.right_to_left;
+        self.every_label_satisfies_bidi_rule &= label.satisfies_bidi_rule;
+        self.ascii_len <= MAX_HOSTNAME_LEN
+    }
+
+    /// RFC 5893 section 2: in a Bidi domain name (one with a right-to-left label), every label
+    /// satisfies the Bidi rule.
+    fn is_valid(&self) -> bool {
+        self.labels != 0 && (!self.has_right_to_left_label || self.every_label_satisfies_bidi_rule)
+    }
+}
 
 /// RFC 1123 host name: dot-separated labels of 1 - 63 letters, digits and hyphens, neither
 /// starting nor ending with a hyphen, at most 253 characters in all. A label starting `xn--`
-/// (any case) must be an IDNA2008 A-label.
+/// (any case) must be an IDNA2008 A-label, and a name with a right-to-left A-label must satisfy
+/// the RFC 5893 Bidi rule.
 fn is_valid_hostname(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HOSTNAME_LEN
-        && value
-            .split('.')
-            .all(|label| is_valid_ascii_label(label.as_bytes()))
+    if value.is_empty() || value.len() > MAX_HOSTNAME_LEN {
+        return false;
+    }
+    let mut host_name: HostName = HostName::new();
+    for label in value.split('.') {
+        let Some(label) = ascii_label(label.as_bytes(), false) else {
+            return false;
+        };
+        host_name.push(label);
+    }
+    host_name.is_valid()
 }
 
-/// One ASCII host name label (see [`is_valid_hostname`]).
-fn is_valid_ascii_label(label: &[u8]) -> bool {
+/// One ASCII host name label (see [`is_valid_hostname`]). With `idn`, a label with hyphens in
+/// both the third and fourth positions must be an A-label (RFC 5890 section 2.3.1: other
+/// "R-LDH" labels are reserved; UTS 46 `CheckHyphens`).
+fn ascii_label(label: &[u8], idn: bool) -> Option<Label> {
     let shape_ok: bool = !label.is_empty()
         && label.len() <= MAX_LABEL_LEN
         && label[0] != b'-'
@@ -389,64 +457,160 @@ fn is_valid_ascii_label(label: &[u8]) -> bool {
             .iter()
             .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-');
     if !shape_ok {
-        return false;
-    }
-    match label.get(..4) {
-        Some(prefix) if prefix.eq_ignore_ascii_case(b"xn--") => is_valid_a_label(&label[4..]),
-        _ => true,
-    }
-}
-
-/// IDNA2008 internationalised host name: labels separated by `.` or its ideographic / fullwidth
-/// forms (U+3002, U+FF0E, U+FF61), each an ASCII label (see [`is_valid_hostname`]) or a valid
-/// U-label, with the ASCII (A-label) form of the whole name at most 253 characters.
-fn is_valid_idn_hostname(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    let mut ascii_len: usize = 0;
-    for label in value.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}']) {
-        let label_len: Option<usize> = if label.is_ascii() {
-            is_valid_ascii_label(label.as_bytes()).then_some(label.len())
-        } else {
-            u_label_ascii_len(label)
-        };
-        let Some(label_len) = label_len else {
-            return false;
-        };
-        ascii_len += label_len + usize::from(ascii_len != 0);
-    }
-    ascii_len <= MAX_HOSTNAME_LEN
-}
-
-/// The length of a non-ASCII label's A-label form, or `None` when it is not a valid U-label or
-/// its A-label exceeds 63 characters.
-fn u_label_ascii_len(label: &str) -> Option<usize> {
-    // Every code point costs at least one A-label character, so a label of more than 63 code
-    // points can never fit.
-    let mut buffer: [char; MAX_LABEL_LEN] = ['\0'; MAX_LABEL_LEN];
-    let mut len: usize = 0;
-    for character in label.chars() {
-        *buffer.get_mut(len)? = character;
-        len += 1;
-    }
-    let characters: &[char] = &buffer[..len];
-    if !is_valid_u_label(characters) {
         return None;
     }
-    let ascii_len: usize = "xn--".len() + punycode_encoded_len(characters)?;
-    (ascii_len <= MAX_LABEL_LEN).then_some(ascii_len)
+    let mut lowercase: [u8; MAX_LABEL_LEN] = [0; MAX_LABEL_LEN];
+    let lowercase: &mut [u8] = &mut lowercase[..label.len()];
+    lowercase.copy_from_slice(label);
+    lowercase.make_ascii_lowercase();
+    if let Some(encoded) = lowercase.strip_prefix(ACE_PREFIX) {
+        return a_label(encoded);
+    }
+    if idn && lowercase.get(2..4) == Some(&b"--"[..]) {
+        return None;
+    }
+    // An LDH label is left-to-right: letters are L, digits EN and the hyphen ES, and it ends in
+    // a letter or digit, so only the first-character condition can fail.
+    Some(Label {
+        ascii_len: label.len(),
+        right_to_left: false,
+        satisfies_bidi_rule: label[0].is_ascii_alphabetic(),
+    })
 }
 
-/// Whether the Punycode after an `xn--` prefix decodes to a valid U-label containing at least
-/// one non-ASCII code point.
-fn is_valid_a_label(encoded: &[u8]) -> bool {
-    let mut buffer: [char; MAX_LABEL_LEN] = ['\0'; MAX_LABEL_LEN];
-    let Some(len) = punycode_decode(encoded, &mut buffer) else {
-        return false;
+/// RFC 5891 section 5.3: the lowercase Punycode after an `xn--` prefix decodes to a U-label
+/// with at least one non-ASCII code point (section 5.4 and UTS 46 section 4.1, including NFC)
+/// and encodes back to exactly itself.
+fn a_label(encoded: &[u8]) -> Option<Label> {
+    let mut decoded: [char; MAX_LABEL_LEN] = ['\0'; MAX_LABEL_LEN];
+    let len: usize = punycode_decode(encoded, &mut decoded)?;
+    let decoded: &[char] = &decoded[..len];
+    let valid: bool = decoded.iter().any(|character| !character.is_ascii())
+        && is_valid_u_label(decoded)
+        && is_nfc(decoded);
+    if !valid {
+        return None;
+    }
+    let mut reencoded: [u8; MAX_PUNYCODE_LEN] = [0; MAX_PUNYCODE_LEN];
+    let reencoded_len: usize = punycode_encode(decoded, &mut reencoded)?;
+    if reencoded[..reencoded_len] != *encoded {
+        return None;
+    }
+    Some(Label {
+        ascii_len: ACE_PREFIX.len() + encoded.len(),
+        right_to_left: is_right_to_left(decoded),
+        satisfies_bidi_rule: satisfies_bidi_rule(decoded),
+    })
+}
+
+/// Internationalised host name: IDNA2008 with the UTS 46 mapping (the JSON Schema format
+/// registry's definition). UTS 46 section 4 processing (Nontransitional, `UseSTD3ASCIIRules`,
+/// `CheckHyphens`, `CheckBidi`, `CheckJoiners`, `VerifyDnsLength`): map each code point
+/// (section 5; `ignored` ones vanish, and `.` or its mapped forms such as U+3002 separate
+/// labels), normalise each label to NFC, then check each: an ASCII label as in
+/// [`is_valid_hostname`], any other as a U-label (RFC 5891 section 5.4, RFC 5892) whose A-label
+/// fits 63 characters. The ASCII form of the whole name is at most 253 characters, and a Bidi
+/// domain name satisfies the RFC 5893 rule in every label.
+fn is_valid_idn_hostname(value: &str) -> bool {
+    let mut host_name: HostName = HostName::new();
+    let mut label: [char; LABEL_BUFFER_LEN] = ['\0'; LABEL_BUFFER_LEN];
+    let mut len: usize = 0;
+    for character in value.chars() {
+        let single: [char; 1];
+        let mapped: &[char] = match uts46_mapping(character) {
+            Uts46Mapping::Keep(mapped) => {
+                single = [mapped];
+                &single
+            }
+            Uts46Mapping::Pool(mapped) => mapped,
+        };
+        for &mapped in mapped {
+            if mapped == '.' {
+                let pushed: bool =
+                    idn_label(&mut label, len).is_some_and(|finished| host_name.push(finished));
+                if !pushed {
+                    return false;
+                }
+                len = 0;
+            } else {
+                let Some(slot) = label.get_mut(len) else {
+                    return false;
+                };
+                *slot = mapped;
+                len += 1;
+            }
+        }
+    }
+    idn_label(&mut label, len).is_some_and(|finished| host_name.push(finished))
+        && host_name.is_valid()
+}
+
+/// One mapped label of an internationalised host name (see [`is_valid_idn_hostname`]),
+/// normalised to NFC in place.
+fn idn_label(label: &mut [char; LABEL_BUFFER_LEN], len: usize) -> Option<Label> {
+    let len: usize = if is_nfc_quick(&label[..len]) {
+        len
+    } else {
+        nfc_in_place(label, len)?
     };
-    let characters: &[char] = &buffer[..len];
-    characters.iter().any(|character| !character.is_ascii()) && is_valid_u_label(characters)
+    let label: &[char] = &label[..len];
+    if label.iter().all(char::is_ascii) {
+        let mut bytes: [u8; MAX_LABEL_LEN] = [0; MAX_LABEL_LEN];
+        let bytes: &mut [u8] = bytes.get_mut(..label.len())?;
+        for (byte, &character) in bytes.iter_mut().zip(label) {
+            *byte = u8::try_from(character).ok()?;
+        }
+        return ascii_label(bytes, true);
+    }
+    if !is_valid_u_label(label) {
+        return None;
+    }
+    let mut encoded: [u8; MAX_PUNYCODE_LEN] = [0; MAX_PUNYCODE_LEN];
+    let encoded_len: usize = punycode_encode(label, &mut encoded)?;
+    Some(Label {
+        ascii_len: ACE_PREFIX.len() + encoded_len,
+        right_to_left: is_right_to_left(label),
+        satisfies_bidi_rule: satisfies_bidi_rule(label),
+    })
+}
+
+/// A code point after the UTS 46 mapping step.
+enum Uts46Mapping {
+    /// One code point (itself, or the one it maps to).
+    Keep(char),
+    /// Zero (`ignored`) or several code points.
+    Pool(&'static [char]),
+}
+
+/// UTS 46 section 5: what `character` maps to. `disallowed` code points stay unchanged (the
+/// IDNA2008 table rejects them), as do `valid` and `deviation` ones (Nontransitional
+/// processing keeps U+00DF, U+03C2, U+200C and U+200D).
+fn uts46_mapping(character: char) -> Uts46Mapping {
+    if character.is_ascii() {
+        return Uts46Mapping::Keep(character.to_ascii_lowercase());
+    }
+    let code_point: u32 = u32::from(character);
+    let index: usize = UTS46_MAPPING.partition_point(|&(first, _, _)| first <= code_point);
+    let Some(&(first, last, mapping)) = index.checked_sub(1).and_then(|row| UTS46_MAPPING.get(row))
+    else {
+        return Uts46Mapping::Keep(character);
+    };
+    if code_point > last {
+        return Uts46Mapping::Keep(character);
+    }
+    let offset: i32 = match mapping {
+        Uts46::Offset(offset) => offset,
+        Uts46::Alternate(offset) if (code_point - first).is_multiple_of(2) => offset,
+        Uts46::Alternate(_) => 0,
+        Uts46::Pool(start, len) => {
+            let start: usize = usize::from(start);
+            return Uts46Mapping::Pool(&MAPPING_POOL[start..start + usize::from(len)]);
+        }
+    };
+    let mapped: Option<char> = code_point
+        .checked_add_signed(offset)
+        .and_then(char::from_u32);
+    Uts46Mapping::Keep(mapped.unwrap_or(character))
 }
 
 /// The IDNA2008 table flags of a non-ASCII code point, or `None` when it is `DISALLOWED` or
@@ -543,6 +707,245 @@ fn zero_width_non_joiner_joins(label: &[char], index: usize) -> bool {
         && after.is_some_and(|&after| has_flags(after, JOIN_RIGHT | JOIN_DUAL))
 }
 
+// --- Bidi rule (RFC 5893) -----------------------------------------------------------------------
+
+/// The `Bidi_Class` group ([`BIDI_MASK`] bits) of a code point of a valid label.
+fn bidi_class(character: char) -> u16 {
+    if character.is_ascii_alphabetic() {
+        BIDI_L
+    } else if character.is_ascii_digit() {
+        BIDI_EN
+    } else if character.is_ascii() {
+        BIDI_NEUTRAL
+    } else {
+        idna_flags(character).map_or(BIDI_NEUTRAL, |flags| flags & BIDI_MASK)
+    }
+}
+
+/// RFC 5893 section 1.4 RTL label: it contains a code point of `Bidi_Class` R, AL or AN.
+fn is_right_to_left(label: &[char]) -> bool {
+    label
+        .iter()
+        .any(|&character| matches!(bidi_class(character), BIDI_RTL | BIDI_AN))
+}
+
+/// RFC 5893 section 2, conditions 1 - 6. The first code point is L (a left-to-right label) or
+/// R / AL (a right-to-left one). A right-to-left label holds no L, ends (ignoring trailing NSM)
+/// in R, AL, EN or AN, and does not mix EN and AN; a left-to-right label holds no R, AL or AN
+/// and ends (ignoring trailing NSM) in L or EN. Valid labels hold no other class.
+fn satisfies_bidi_rule(label: &[char]) -> bool {
+    let Some(&first) = label.first() else {
+        return false;
+    };
+    let right_to_left: bool = match bidi_class(first) {
+        BIDI_L => false,
+        BIDI_RTL => true,
+        _ => return false,
+    };
+    let mut has_european_number: bool = false;
+    let mut has_arabic_number: bool = false;
+    let mut last: u16 = BIDI_NSM;
+    for &character in label {
+        let class: u16 = bidi_class(character);
+        let allowed: bool = if right_to_left {
+            class != BIDI_L
+        } else {
+            !matches!(class, BIDI_RTL | BIDI_AN)
+        };
+        if !allowed {
+            return false;
+        }
+        has_european_number |= class == BIDI_EN;
+        has_arabic_number |= class == BIDI_AN;
+        if class != BIDI_NSM {
+            last = class;
+        }
+    }
+    if right_to_left {
+        matches!(last, BIDI_RTL | BIDI_EN | BIDI_AN) && !(has_european_number && has_arabic_number)
+    } else {
+        matches!(last, BIDI_L | BIDI_EN)
+    }
+}
+
+// --- Normalization Form C (UAX 15) --------------------------------------------------------------
+
+const HANGUL_S_BASE: u32 = 0xAC00;
+const HANGUL_L_BASE: u32 = 0x1100;
+const HANGUL_V_BASE: u32 = 0x1161;
+const HANGUL_T_BASE: u32 = 0x11A7;
+const HANGUL_L_COUNT: u32 = 19;
+const HANGUL_V_COUNT: u32 = 21;
+const HANGUL_T_COUNT: u32 = 28;
+const HANGUL_N_COUNT: u32 = HANGUL_V_COUNT * HANGUL_T_COUNT;
+const HANGUL_S_COUNT: u32 = HANGUL_L_COUNT * HANGUL_N_COUNT;
+
+/// The `Canonical_Combining_Class` of `character`.
+fn combining_class(character: char) -> u8 {
+    if character.is_ascii() {
+        return 0;
+    }
+    let code_point: u32 = u32::from(character);
+    let index: usize = COMBINING_CLASS.partition_point(|&(first, _, _)| first <= code_point);
+    match index
+        .checked_sub(1)
+        .and_then(|row| COMBINING_CLASS.get(row))
+    {
+        Some(&(_, last, class)) if code_point <= last => class,
+        _ => 0,
+    }
+}
+
+/// UAX 15 section 9 quick check: `true` when `label` is certainly NFC (every code point
+/// `NFC_Quick_Check=Yes` and the combining classes in canonical order), `false` when it may not
+/// be.
+fn is_nfc_quick(label: &[char]) -> bool {
+    let mut last_class: u8 = 0;
+    for &character in label {
+        if character.is_ascii() {
+            last_class = 0;
+            continue;
+        }
+        let class: u8 = combining_class(character);
+        if class != 0 && last_class > class {
+            return false;
+        }
+        let code_point: u32 = u32::from(character);
+        let index: usize =
+            NFC_QUICK_CHECK_NOT_YES.partition_point(|&(first, _)| first <= code_point);
+        let not_yes: bool = index
+            .checked_sub(1)
+            .and_then(|row| NFC_QUICK_CHECK_NOT_YES.get(row))
+            .is_some_and(|&(_, last)| code_point <= last);
+        if not_yes {
+            return false;
+        }
+        last_class = class;
+    }
+    true
+}
+
+/// Whether `label` (at most 63 code points) is in Normalization Form C.
+fn is_nfc(label: &[char]) -> bool {
+    if is_nfc_quick(label) {
+        return true;
+    }
+    let mut buffer: [char; LABEL_BUFFER_LEN] = ['\0'; LABEL_BUFFER_LEN];
+    let Some(input) = buffer.get_mut(..label.len()) else {
+        return false;
+    };
+    input.copy_from_slice(label);
+    nfc_in_place(&mut buffer, label.len()).is_some_and(|len| buffer[..len] == *label)
+}
+
+/// Normalises `label[..len]` to NFC in place (UAX 15 section 3: full canonical decomposition,
+/// canonical ordering, canonical composition) and returns its new length, or `None` when the
+/// decomposition exceeds the buffer (the label can then never fit 63 characters).
+fn nfc_in_place(label: &mut [char; LABEL_BUFFER_LEN], len: usize) -> Option<usize> {
+    let mut decomposed: [char; LABEL_BUFFER_LEN] = ['\0'; LABEL_BUFFER_LEN];
+    let mut classes: [u8; LABEL_BUFFER_LEN] = [0; LABEL_BUFFER_LEN];
+    let mut decomposed_len: usize = 0;
+    for &character in &label[..len] {
+        let mut scratch: [char; 3] = ['\0'; 3];
+        let parts: &[char] = canonical_decomposition(character, &mut scratch);
+        for &part in parts {
+            *decomposed.get_mut(decomposed_len)? = part;
+            classes[decomposed_len] = combining_class(part);
+            // Canonical ordering: a mark moves before every preceding mark of a higher class.
+            let mut at: usize = decomposed_len;
+            while at > 0 && classes[at] != 0 && classes[at - 1] > classes[at] {
+                decomposed.swap(at - 1, at);
+                classes.swap(at - 1, at);
+                at -= 1;
+            }
+            decomposed_len += 1;
+        }
+    }
+    let mut composed_len: usize = 0;
+    let mut starter: Option<usize> = None;
+    // The class of the last code point kept since the starter, or `None` right after it.
+    let mut last_class: Option<u8> = None;
+    for index in 0..decomposed_len {
+        let character: char = decomposed[index];
+        let class: u8 = classes[index];
+        if let Some(starter) = starter
+            && last_class.is_none_or(|last_class| last_class < class)
+            && let Some(composite) = compose(label[starter], character)
+        {
+            label[starter] = composite;
+            continue;
+        }
+        if class == 0 {
+            starter = Some(composed_len);
+            last_class = None;
+        } else {
+            last_class = Some(class);
+        }
+        label[composed_len] = character;
+        composed_len += 1;
+    }
+    Some(composed_len)
+}
+
+/// The full canonical decomposition of `character`; a code point that is its own decomposition or a Hangul syllable is written to `scratch`.
+fn canonical_decomposition(character: char, scratch: &mut [char; 3]) -> &[char] {
+    let code_point: u32 = u32::from(character);
+    if let Some(syllable) = code_point
+        .checked_sub(HANGUL_S_BASE)
+        .filter(|&syllable| syllable < HANGUL_S_COUNT)
+    {
+        let parts: [u32; 3] = [
+            HANGUL_L_BASE + syllable / HANGUL_N_COUNT,
+            HANGUL_V_BASE + (syllable % HANGUL_N_COUNT) / HANGUL_T_COUNT,
+            HANGUL_T_BASE + syllable % HANGUL_T_COUNT,
+        ];
+        let len: usize = if parts[2] == HANGUL_T_BASE { 2 } else { 3 };
+        for (slot, part) in scratch.iter_mut().zip(parts) {
+            *slot = char::from_u32(part).unwrap_or(character);
+        }
+        return &scratch[..len];
+    }
+    if character.is_ascii() {
+        scratch[0] = character;
+        return &scratch[..1];
+    }
+    if let Ok(row) = DECOMPOSITION.binary_search_by_key(&code_point, |&(source, _, _)| source) {
+        let (_, start, len) = DECOMPOSITION[row];
+        let start: usize = usize::from(start);
+        return &DECOMPOSITION_POOL[start..start + usize::from(len)];
+    }
+    scratch[0] = character;
+    &scratch[..1]
+}
+
+/// The primary composite of `first` and `second`, if any.
+fn compose(first: char, second: char) -> Option<char> {
+    let (first, second): (u32, u32) = (u32::from(first), u32::from(second));
+    if let (Some(l), Some(v)) = (
+        first
+            .checked_sub(HANGUL_L_BASE)
+            .filter(|&l| l < HANGUL_L_COUNT),
+        second
+            .checked_sub(HANGUL_V_BASE)
+            .filter(|&v| v < HANGUL_V_COUNT),
+    ) {
+        return char::from_u32(HANGUL_S_BASE + (l * HANGUL_V_COUNT + v) * HANGUL_T_COUNT);
+    }
+    let lv_syllable: bool = first
+        .checked_sub(HANGUL_S_BASE)
+        .is_some_and(|syllable| syllable < HANGUL_S_COUNT && syllable % HANGUL_T_COUNT == 0);
+    let t: Option<u32> = second
+        .checked_sub(HANGUL_T_BASE)
+        .filter(|&t| (1..HANGUL_T_COUNT).contains(&t));
+    if let (true, Some(t)) = (lv_syllable, t) {
+        return char::from_u32(first + t);
+    }
+    let row: usize = COMPOSITION
+        .binary_search_by_key(&(first, second), |&(a, b, _)| (a, b))
+        .ok()?;
+    char::from_u32(COMPOSITION[row].2)
+}
+
 // --- Punycode (RFC 3492) ------------------------------------------------------------------------
 
 const PUNYCODE_BASE: u32 = 36;
@@ -572,6 +975,16 @@ fn punycode_adapt(delta: u32, points: u32, first_time: bool) -> u32 {
 /// The threshold `t` for the digit at position `k` (RFC 3492 section 6.2).
 fn punycode_threshold(k: u32, bias: u32) -> u32 {
     k.saturating_sub(bias).clamp(PUNYCODE_T_MIN, PUNYCODE_T_MAX)
+}
+
+/// RFC 3492 section 5 digit value `digit` (below 36) as a lowercase basic code point.
+fn punycode_digit(digit: u32) -> Option<u8> {
+    let digit: u8 = u8::try_from(digit).ok()?;
+    Some(if digit < 26 {
+        b'a' + digit
+    } else {
+        b'0' + digit - 26
+    })
 }
 
 /// RFC 3492 section 6.2 decoding into `output`; `None` on malformed input, overflow, a basic
@@ -634,17 +1047,27 @@ fn punycode_decode(input: &[u8], output: &mut [char]) -> Option<usize> {
     Some(len)
 }
 
-/// The length of the RFC 3492 section 6.3 encoding of `input` (without the `xn--` prefix), or
-/// `None` on overflow.
-fn punycode_encoded_len(input: &[char]) -> Option<usize> {
-    let basic: usize = input
-        .iter()
-        .filter(|character| character.is_ascii())
-        .count();
-    let mut len: usize = basic + usize::from(basic > 0);
+/// RFC 3492 section 6.3 encoding of `input` (without the `xn--` prefix) into `output`, in
+/// lowercase; `None` on overflow or when it does not fit `output`.
+fn punycode_encode(input: &[char], output: &mut [u8]) -> Option<usize> {
+    // Every code point costs at least one output character.
+    if input.len() > output.len() {
+        return None;
+    }
+    let mut len: usize = 0;
+    for &character in input {
+        if character.is_ascii() {
+            output[len] = u8::try_from(character).ok()?;
+            len += 1;
+        }
+    }
+    let basic_count: u32 = u32::try_from(len).ok()?;
+    if len > 0 {
+        *output.get_mut(len)? = b'-';
+        len += 1;
+    }
     let total: u32 = u32::try_from(input.len()).ok()?;
-    let mut handled: u32 = u32::try_from(basic).ok()?;
-    let basic_count: u32 = handled;
+    let mut handled: u32 = basic_count;
     let mut n: u32 = PUNYCODE_INITIAL_N;
     let mut delta: u32 = 0;
     let mut bias: u32 = PUNYCODE_INITIAL_BIAS;
@@ -668,10 +1091,13 @@ fn punycode_encoded_len(input: &[char]) -> Option<usize> {
                     if q < threshold {
                         break;
                     }
+                    *output.get_mut(len)? =
+                        punycode_digit(threshold + (q - threshold) % (PUNYCODE_BASE - threshold))?;
                     len += 1;
                     q = (q - threshold) / (PUNYCODE_BASE - threshold);
                     k += PUNYCODE_BASE;
                 }
+                *output.get_mut(len)? = punycode_digit(q)?;
                 len += 1;
                 bias = punycode_adapt(delta, handled + 1, handled == basic_count);
                 delta = 0;
@@ -927,7 +1353,7 @@ fn is_valid_uuid(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, u_label_ascii_len};
+    use super::{Format, punycode_encode};
 
     const ALL_FORMATS: [Format; 19] = [
         Format::DateTime,
@@ -995,19 +1421,46 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The RFC 3492 section 6.3 encoding of `input`, as a string.
+    fn punycode(input: &str, capacity: usize) -> Option<String> {
+        let characters: Vec<char> = input.chars().collect();
+        let mut output: Vec<u8> = vec![0; capacity];
+        let len: usize = punycode_encode(&characters, &mut output)?;
+        String::from_utf8(output[..len].to_vec()).ok()
+    }
+
     #[test]
-    fn u_label_ascii_len_counts_xn_prefix_and_punycode() {
-        // "실례" is "xn--9n2bp8q".
-        let expected: Option<usize> = Some(11);
-        let actual: Option<usize> = u_label_ascii_len("실례");
+    fn punycode_encode_encodes_non_ascii_label() {
+        let expected: Option<String> = Some("9n2bp8q".to_owned());
+        let actual: Option<String> = punycode("실례", 59);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn u_label_ascii_len_counts_basic_code_points_and_delimiter() {
-        // "ll·" with a middle dot between the l's is "xn--ll-0ea".
-        let expected: Option<usize> = Some(10);
-        let actual: Option<usize> = u_label_ascii_len("l\u{b7}l");
+    fn punycode_encode_writes_basic_code_points_and_delimiter_first() {
+        let expected: Option<String> = Some("ll-0ea".to_owned());
+        let actual: Option<String> = punycode("l\u{b7}l", 59);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn punycode_encode_accepts_output_that_exactly_fits() {
+        let expected: Option<String> = Some("ll-0ea".to_owned());
+        let actual: Option<String> = punycode("l\u{b7}l", 6);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn punycode_encode_rejects_output_one_short() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = punycode("l\u{b7}l", 5);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn punycode_encode_rejects_more_code_points_than_output() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = punycode("\u{e9}\u{e9}\u{e9}", 2);
         assert_eq!(expected, actual);
     }
 
@@ -1448,8 +1901,8 @@ mod tests {
     }
 
     #[test]
-    fn idn_hostname_rejects_uppercase_non_ascii() {
-        let expected: bool = false;
+    fn idn_hostname_accepts_uppercase_non_ascii_after_mapping() {
+        let expected: bool = true;
         let actual: bool = Format::IdnHostname.is_valid("\u{c9}cole");
         assert_eq!(expected, actual);
     }
@@ -1565,6 +2018,302 @@ mod tests {
         // The A-label is 62 characters long.
         let expected: bool = true;
         let actual: bool = Format::IdnHostname.is_valid("실례테스트가나다라마바사아자차카타파하");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_fullwidth_letters_after_mapping() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname
+            .is_valid("\u{ff45}\u{ff58}\u{ff41}\u{ff4d}\u{ff50}\u{ff4c}\u{ff45}.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_capital_sharp_s_mapped_to_deviation_sharp_s() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("stra\u{1e9e}e");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_ignores_zero_width_space() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("exa\u{200b}mple.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_ignores_soft_hyphen() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("exa\u{ad}mple.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_label_of_only_ignored_code_points() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("\u{200b}\u{ad}.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_does_not_count_ignored_code_points_towards_label_length() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid(&format!("a{}b", "\u{200b}".repeat(1000)));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_code_point_mapped_to_disallowed_ascii() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{ff3f}b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_no_break_space_mapped_to_space() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{a0}b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_63_fullwidth_letters_in_a_label() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid(&"\u{ff41}".repeat(63));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_64_fullwidth_letters_in_a_label() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid(&"\u{ff41}".repeat(64));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_253_characters_after_mapping() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid(&format!(
+            "{0}.{0}.{0}.{1}",
+            "\u{ff41}".repeat(63),
+            "\u{ff42}".repeat(61)
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_254_characters_after_mapping() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid(&format!(
+            "{0}.{0}.{0}.{1}",
+            "\u{ff41}".repeat(63),
+            "\u{ff42}".repeat(62)
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_composes_combining_mark_to_nfc() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("cafe\u{301}.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_composes_hangul_leading_and_vowel_jamo() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{1100}\u{1161}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_composes_hangul_syllable_and_trailing_jamo() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{ac00}\u{11a8}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_reorders_combining_marks_before_composing() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{302}\u{323}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_leading_combining_mark_left_after_composition() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("\u{301}e");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_nfc_a_label() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("xn--caf-dma.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_a_label_decoding_to_non_nfc() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("xn--e-xbb.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_rejects_a_label_decoding_to_non_nfc() {
+        let expected: bool = false;
+        let actual: bool = Format::Hostname.is_valid("xn--e-xbb.com");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_rejects_a_label_that_does_not_re_encode_to_itself() {
+        let expected: bool = false;
+        let actual: bool = Format::Hostname.is_valid("xn---9uc");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_accepts_uppercase_a_label() {
+        let expected: bool = true;
+        let actual: bool = Format::Hostname.is_valid("xn--NXASMQ6B");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_reserved_hyphens_in_third_and_fourth_positions() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("ab--cd.example");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_hyphens_in_second_and_third_positions() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("a--b.example");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_accepts_reserved_hyphens_in_third_and_fourth_positions() {
+        let expected: bool = true;
+        let actual: bool = Format::Hostname.is_valid("ab--cd.example");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_right_to_left_label_starting_with_digit() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("1\u{5d0}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_right_to_left_label_ending_with_digit() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}1");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_right_to_left_label_with_left_to_right_letter() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}a\u{5d1}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_neutral_inside_right_to_left_label() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}\u{2b9}\u{5d1}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_right_to_left_label_ending_with_neutral() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}\u{2b9}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_right_to_left_label_ending_with_non_spacing_mark() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}\u{5b4}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_right_to_left_label_with_european_digits() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{628}1");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_right_to_left_label_mixing_european_and_arabic_digits() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("\u{628}1\u{660}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_left_to_right_label_with_arabic_digit() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{660}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_left_to_right_label_ending_with_non_spacing_mark() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("\u{5d0}.a\u{300}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_left_to_right_label_ending_with_neutral_in_bidi_domain() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{2b9}.\u{5d0}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_left_to_right_label_ending_with_neutral_outside_bidi_domain() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("a\u{2b9}.b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_rejects_digit_first_label_in_bidi_domain() {
+        let expected: bool = false;
+        let actual: bool = Format::IdnHostname.is_valid("1a.\u{5d0}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn idn_hostname_accepts_digit_first_label_outside_bidi_domain() {
+        let expected: bool = true;
+        let actual: bool = Format::IdnHostname.is_valid("1a.b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_rejects_digit_first_label_beside_right_to_left_a_label() {
+        let expected: bool = false;
+        let actual: bool = Format::Hostname.is_valid("1a.xn--4dbc");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hostname_accepts_letter_first_label_beside_right_to_left_a_label() {
+        let expected: bool = true;
+        let actual: bool = Format::Hostname.is_valid("a.xn--4dbc");
         assert_eq!(expected, actual);
     }
 
