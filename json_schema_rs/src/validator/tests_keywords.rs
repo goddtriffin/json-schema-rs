@@ -2660,6 +2660,82 @@ fn uri_template_apostrophe_literal_asserted_by_default_in_draft_7() {
     assert_eq!(expected, actual);
 }
 
+/// `{"format":"idn-hostname"}` verdicts for `instances` in `version`, with `format` asserted.
+fn idn_hostname_verdicts(version: SpecVersion, instances: &[&str]) -> Vec<bool> {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .default_spec_version(version)
+        .format_mode(FormatMode::Assertion)
+        .build();
+    let schema: JsonSchema = schema_with(r#"{"format":"idn-hostname"}"#, &settings);
+    instances
+        .iter()
+        .map(|instance| validate_usable(&schema, &json!(instance)).is_ok())
+        .collect()
+}
+
+/// UTS 46 mapping (fullwidth digits, an ignored zero width space) and the RFC 5893 Bidi rule,
+/// in every draft that defines `idn-hostname`.
+#[test]
+fn idn_hostname_uts46_mapping_and_bidi_rule_in_every_draft_defining_it() {
+    let instances: [&str; 4] = [
+        "\u{ff11}\u{ff12}\u{ff13}",
+        "a\u{200b}b",
+        "a\u{5d0}",
+        "1.\u{5d0}",
+    ];
+    let versions: [SpecVersion; 3] = [
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+    let expected: Vec<(SpecVersion, Vec<bool>)> = versions
+        .iter()
+        .map(|&version| (version, vec![true, true, false, false]))
+        .collect();
+    let actual: Vec<(SpecVersion, Vec<bool>)> = versions
+        .iter()
+        .map(|&version| (version, idn_hostname_verdicts(version, &instances)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Drafts 4 and 6 do not define `idn-hostname`, so it is an unknown format there and ignored.
+#[test]
+fn idn_hostname_is_unknown_format_in_drafts_4_and_6() {
+    let instances: [&str; 2] = ["a\u{5d0}", "1.\u{5d0}"];
+    let expected: Vec<(SpecVersion, Vec<bool>)> = vec![
+        (SpecVersion::Draft04, vec![true, true]),
+        (SpecVersion::Draft06, vec![true, true]),
+    ];
+    let actual: Vec<(SpecVersion, Vec<bool>)> = [SpecVersion::Draft04, SpecVersion::Draft06]
+        .iter()
+        .map(|&version| (version, idn_hostname_verdicts(version, &instances)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Draft 7 asserts `format` by default, so the Bidi rule is checked without any setting.
+#[test]
+fn idn_hostname_bidi_rule_asserted_by_default_in_draft_7() {
+    let schema: JsonSchema = schema_in(r#"{"format":"idn-hostname"}"#, SpecVersion::Draft07);
+    let actual: (ValidationResult, ValidationResult) = (
+        validate_usable(&schema, &json!("\u{5d0}\u{5d1}")),
+        validate_usable(&schema, &json!("a\u{5d0}")),
+    );
+    let expected: (ValidationResult, ValidationResult) = (
+        Ok(()),
+        Err(vec![ValidationError::new(
+            ValidationErrorKind::InvalidFormat {
+                format: "idn-hostname".to_string(),
+                value: Value::String("a\u{5d0}".to_string()),
+            },
+            root(),
+            kl("/format"),
+        )]),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn format_annotation_setting_ignores_in_draft_7() {
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
