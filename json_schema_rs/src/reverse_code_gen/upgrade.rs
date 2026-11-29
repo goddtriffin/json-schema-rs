@@ -16,7 +16,7 @@
 //!   `additionalItems` beside a single `items` (or none) has no effect and is dropped;
 //! - in draft 4 to 7, `dependencies` becomes `dependentRequired` (its array entries) and
 //!   `dependentSchemas` (its schema entries);
-//! - in draft 4, a string `id` becomes `$id` (a `$id` beside it is not a keyword there).
+//! - in draft 4, a string `id` becomes `$id`, and a `$id` is dropped (it is not a keyword there).
 //!
 //! A dropped location that a ref still names is moved into the `$defs` of its schema resource
 //! instead (and read in the same draft), so the ref keeps naming the schema it named. Every
@@ -159,15 +159,11 @@ pub(super) fn read_in_own_draft(
         return Vec::new();
     };
     let dialect: Dialect = Dialect::for_spec_version(source);
-    // A draft-04 `id` that serde left in `extensions` (parsing the document normalises it to
-    // `$id`) names a draft-04 resource: it is left as written, `id` included.
-    let legacy_resource: bool = dialect.id_keyword() == "id"
-        && schema
-            .extensions
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(resource_uri::starts_resource);
-    if legacy_resource || resource_uri::is_resource(schema) {
+    // A schema its draft's id keyword (draft-04 `id`) names a resource is left as written.
+    if schema
+        .id_in(dialect)
+        .is_some_and(resource_uri::starts_resource)
+    {
         return Vec::new();
     }
     let mut original: Value = match serde_json::to_value(&*schema) {
@@ -466,10 +462,11 @@ fn scan_dropped(
             }
             let lift: String = root.clone().unwrap_or_else(|| at.clone());
             // The fragment of an identifier, and the bare name of `$anchor` and `$dynamicAnchor`.
-            let mut names: Vec<&str> = id_keywords(dialect)
-                .iter()
-                .filter_map(|keyword: &&str| object.get(*keyword).and_then(Value::as_str))
-                .filter_map(|id: &str| Some(id.split_once('#')?.1))
+            let mut names: Vec<&str> = object
+                .get(dialect.id_keyword())
+                .and_then(Value::as_str)
+                .and_then(|id: &str| Some(id.split_once('#')?.1))
+                .into_iter()
                 .collect();
             for keyword in ["$anchor", "$dynamicAnchor"] {
                 if dialect.keyword(keyword).is_some()
@@ -555,28 +552,14 @@ fn outermost_under<'a>(lifted: &'a BTreeSet<String>, prefix: &str) -> Vec<&'a St
     outermost
 }
 
-/// The `$id` (in draft 4, the `id`, or the `$id` parsing normalised it to) with which
-/// `object`, read as `dialect`, starts a schema resource of its own.
+/// The `$id` (in draft 4, the `id`) with which `object`, read as `dialect`, starts a schema
+/// resource of its own.
 fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> {
-    id_keywords(dialect)
-        .iter()
-        .find_map(|keyword: &&str| {
-            object
-                .get(*keyword)
-                .and_then(Value::as_str)
-                .filter(|id: &&str| resource_uri::starts_resource(id))
-        })
+    object
+        .get(dialect.id_keyword())
+        .and_then(Value::as_str)
+        .filter(|id: &&str| resource_uri::starts_resource(id))
         .map(str::to_string)
-}
-
-/// The keywords that declare an identifier in `dialect`: `$id` (in draft 4, `id`, and the `$id`
-/// parsing normalised it to).
-fn id_keywords(dialect: Dialect) -> &'static [&'static str] {
-    if dialect.id_keyword() == "id" {
-        &["id", "$id"]
-    } else {
-        &["$id"]
-    }
 }
 
 /// Rewrites the keywords of the schema object `object`, read as `dialect`, into the 2020-12
@@ -584,13 +567,15 @@ fn id_keywords(dialect: Dialect) -> &'static [&'static str] {
 fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dialect) -> Changes {
     let mut changes: Changes = Changes::default();
     let legacy_id: bool = dialect.id_keyword() == "id";
-    if legacy_id && object.get("id").is_some_and(Value::is_string) {
-        // `$id` is not a keyword in draft 4: the `id` beside it is the identifier.
+    if legacy_id {
+        // `$id` is not a keyword in draft 4: it is dropped, and `id` is the identifier.
         if let Some(value) = object.remove("$id") {
             changes.renamed.insert("$id".to_string(), None);
             changes.dropped.push(("$id".to_string(), value));
         }
-        if let Some(id) = object.remove("id") {
+        if object.get("id").is_some_and(Value::is_string)
+            && let Some(id) = object.remove("id")
+        {
             object.insert("$id".to_string(), id);
             changes
                 .renamed
@@ -1351,6 +1336,68 @@ mod tests {
                     "items": [{"type": "integer"}],
                     "properties": {"y": {"$ref": "#/items/0"}}
                 }}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_dollar_id_starts_no_resource_and_is_dropped() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": {
+                "prefixItems": [{"type": "integer"}],
+                "properties": {"y": {"$ref": "#/$defs/Inlined/properties/r/prefixItems/0"}}
+            }}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_04,
+                "properties": {"r": {
+                    "$id": "https://example.com/r.json",
+                    "items": [{"type": "integer"}],
+                    "properties": {"y": {"$ref": "#/properties/r/items/0"}}
+                }}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_standalone_named_by_dollar_id_is_read_in_draft_04() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "properties": {"s": {"prefixItems": [{"type": "integer"}]}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_04,
+                "$id": "https://example.com/s.json",
+                "items": [{"type": "integer"}]
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_dollar_id_fragment_is_dropped_and_declares_no_anchor() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"A": {"type": "integer"}},
+            "properties": {"s": {"properties": {"r": {"$ref": "#a"}}}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({
+                "$schema": DRAFT_04,
+                "properties": {"r": {"$ref": "#a"}},
+                "definitions": {"A": {"$id": "#a", "type": "integer"}}
             }),
         );
         assert_eq!(expected, actual);
