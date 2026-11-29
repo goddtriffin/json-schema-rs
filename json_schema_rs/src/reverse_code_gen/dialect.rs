@@ -13,7 +13,9 @@
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::{Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition};
+use crate::json_schema::{
+    ContentMode, Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition,
+};
 use crate::number::{cmp_num, json_equal};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
@@ -73,6 +75,26 @@ const ANNOTATIONS: &[&str] = &[
     "writeOnly",
 ];
 
+/// The content keywords among [`ANNOTATIONS`], which draft 7 asserts in this library
+/// ([`ContentMode::Assertion`]).
+const CONTENT: &[&str] = &["contentEncoding", "contentMediaType"];
+
+/// The keywords beside a `$ref` that assert nothing (with the identifier), so a draft that
+/// ignores them reads the same when they apply.
+const ASSERT_NOTHING: &[&str] = &[
+    "$comment",
+    "$defs",
+    "$schema",
+    "default",
+    "definitions",
+    "deprecated",
+    "description",
+    "examples",
+    "readOnly",
+    "title",
+    "writeOnly",
+];
+
 /// Whether `target` defines `keyword`: it is in the target draft's keyword table, or in the
 /// `OpenAPI` 3.0 Schema Object's.
 pub(super) fn defines(target: TargetDialect, keyword: &str) -> bool {
@@ -103,12 +125,19 @@ impl Source {
         }
     }
 
-    /// The source of `map`, a schema below the document root, when its own `$schema` switches
-    /// it: one that names draft 4, 6, 7, 2019-09 or 2020-12, for a draft-4-to-2019-09 target
-    /// (`OpenAPI` 3.0 reports the `$schema` instead). None when `map` is read in the enclosing
-    /// dialect: no `$schema`, or one that names no draft the converter reads, which a 2019-09
-    /// target keeps and an older one reports.
-    pub(super) fn of(target: TargetDialect, map: &Map<String, Value>) -> Option<Self> {
+    /// The source of `map`, a schema of `parent` below the document root, when its own
+    /// `$schema` switches it, exactly where the parser and the registry do (see
+    /// `embedded_dialect` in `json_schema`): the `$schema` names a draft, a string `$id` or
+    /// `parent`'s id keyword opens a resource, and no `$ref` beside it makes `parent` ignore that
+    /// identifier. Only a draft-4-to-2019-09 target switches (`OpenAPI` 3.0 reports the
+    /// `$schema` instead). None when `map` is read in `parent`, as a `$schema` with no
+    /// identifier is: 2019-09 keeps that `$schema`, and an older target keeps one naming its
+    /// own draft and reports any other.
+    pub(super) fn of(
+        target: TargetDialect,
+        map: &Map<String, Value>,
+        parent: Dialect,
+    ) -> Option<Self> {
         if !matches!(
             target,
             TargetDialect::Draft04
@@ -121,21 +150,52 @@ impl Source {
         let version: SpecVersion = map
             .get("$schema")
             .and_then(Value::as_str)
-            .and_then(SpecVersion::from_schema_uri)
-            .filter(|version: &SpecVersion| {
-                matches!(
-                    version,
-                    SpecVersion::Draft04
-                        | SpecVersion::Draft06
-                        | SpecVersion::Draft07
-                        | SpecVersion::Draft201909
-                        | SpecVersion::Draft202012
-                )
-            })?;
+            .and_then(SpecVersion::from_schema_uri)?;
+        if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
+            return None;
+        }
+        // PR #371 (#357) reads only `parent`'s id keyword here.
+        map.get("$id")
+            .or_else(|| map.get(parent.id_keyword()))
+            .filter(|id: &&Value| id.is_string())?;
         Some(Source {
             dialect: Dialect::for_spec_version(version),
             model: false,
         })
+    }
+
+    /// The identifier keywords of a schema of this source that is no resource root, in the
+    /// model's shape: the parser reads a draft-4 `id` into `$id` (on main, until #371), so a
+    /// draft-4 schema may hold either.
+    fn ids(self) -> &'static [&'static str] {
+        if self.dialect.id_keyword() == "id" {
+            &["$id", "id"]
+        } else {
+            &["$id"]
+        }
+    }
+
+    /// How a document written for `target` spells the identifier of a schema of this source:
+    /// in its own draft when it is kept as written, else in the target's. None for a target
+    /// that spells it as the model does or has none (2019-09 and later, `OpenAPI`).
+    fn written_id(self, target: TargetDialect) -> Option<&'static str> {
+        if self.as_written(target) {
+            Some(self.dialect.id_keyword())
+        } else {
+            match target {
+                TargetDialect::Draft04 => Some("id"),
+                TargetDialect::Draft06 | TargetDialect::Draft07 => Some("$id"),
+                TargetDialect::Draft201909
+                | TargetDialect::Draft202012
+                | TargetDialect::OpenApi30
+                | TargetDialect::OpenApi31 => None,
+            }
+        }
+    }
+
+    /// Whether it is the model itself, not an embedded `$schema`.
+    pub(super) fn is_model(self) -> bool {
+        self.model
     }
 
     /// Whether `target` reads a schema of this source as written, so it is kept: a 2019-09
@@ -173,14 +233,14 @@ struct Work<'a> {
 
 /// The schema object [`Converter::convert_keywords`] converts: its entry in
 /// [`Converter::pointers`], whether it is the document root, its source dialect, and the
-/// dialect of the schema it sits in when its own `$schema` switched it (that schema reads its
+/// source of the schema it sits in when its own `$schema` switched it (that schema reads its
 /// identifier).
 #[derive(Clone, Copy)]
 struct Place {
     at: usize,
     root: bool,
     source: Source,
-    enclosing: Option<Dialect>,
+    enclosing: Option<Source>,
 }
 
 /// Converts schemas built as 2020-12 into `target`, collecting every keyword it cannot express.
@@ -265,11 +325,11 @@ impl<'a> Converter<'a> {
             };
             // An embedded resource reads its keywords by its own `$schema`; its identifier is
             // still read by the schema it sits in.
-            let (source, enclosing): (Source, Option<Dialect>) = match (!root && !converted)
-                .then(|| Source::of(self.target, map))
+            let (source, enclosing): (Source, Option<Source>) = match (!root && !converted)
+                .then(|| Source::of(self.target, map, source.dialect))
                 .flatten()
             {
-                Some(own) => (own, Some(source.dialect)),
+                Some(own) => (own, Some(source)),
                 None => (source, None),
             };
             let split: bool = !converted
@@ -347,34 +407,65 @@ impl<'a> Converter<'a> {
             });
     }
 
-    /// Renames the identifier `keywords` of one schema object to the target's spelling: draft
-    /// 4 spells `$id` as `id`, and later drafts spell its `id` as `$id`. One that would collide
-    /// with an identifier already there is reported and kept.
+    /// Renames the identifier keywords `ids` of one schema object to `spelled`, the keyword
+    /// the document reads it by (none: as the model spells it). One that would collide with an
+    /// identifier already there is reported and kept.
     fn rename_ids(
         &mut self,
         map: &mut Map<String, Value>,
-        keywords: &[Option<&'static str>],
+        ids: &[&'static str],
+        spelled: Option<&'static str>,
         at: usize,
         reported: &mut BTreeSet<String>,
     ) {
-        let target_id: &str = match self.target {
-            TargetDialect::Draft04 => "id",
-            TargetDialect::Draft06 | TargetDialect::Draft07 => "$id",
-            _ => return,
+        let Some(spelled) = spelled else {
+            return;
         };
-        for keyword in keywords.iter().copied().flatten() {
-            if keyword == target_id || reported.contains(keyword) {
+        for keyword in ids.iter().copied() {
+            if keyword == spelled || reported.contains(keyword) {
                 continue;
             }
             let Some(id) = map.remove(keyword) else {
                 continue;
             };
-            if map.contains_key(target_id) {
+            if map.contains_key(spelled) {
                 map.insert(keyword.to_string(), id);
                 self.report(keyword, at);
                 reported.insert(keyword.to_string());
             } else {
-                map.insert(target_id.to_string(), id);
+                map.insert(spelled.to_string(), id);
+            }
+        }
+    }
+
+    /// Moves the `$ref` of `map` into its `allOf`, so the keywords beside it apply in a draft
+    /// that ignores `$ref` siblings. A malformed `allOf` has no place for it: it is reported.
+    fn wrap_ref(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        reported: &mut BTreeSet<String>,
+    ) {
+        let Some(reference) = map.remove("$ref") else {
+            return;
+        };
+        let mut wrapped: Map<String, Value> = Map::new();
+        wrapped.insert("$ref".to_string(), reference);
+        match map.get_mut("allOf") {
+            Some(Value::Array(items)) => items.push(Value::Object(wrapped)),
+            Some(_) => {
+                map.insert(
+                    "$ref".to_string(),
+                    wrapped.remove("$ref").unwrap_or_default(),
+                );
+                self.report("allOf", at);
+                reported.insert("allOf".to_string());
+            }
+            None => {
+                map.insert(
+                    "allOf".to_string(),
+                    Value::Array(vec![Value::Object(wrapped)]),
+                );
             }
         }
     }
@@ -411,45 +502,97 @@ impl<'a> Converter<'a> {
 
         // `$schema` below the root names the dialect of an embedded resource. 2019-09 reads
         // it, and any target reads its own draft; a resource converted from another draft
-        // reads as the target's, so it drops its `$schema` (drafts 6 and 7 forbid one in a
-        // subschema). One that names no draft the converter reads is kept by 2019-09 alone.
-        if !root && map.contains_key("$schema") {
+        // reads as the target's, so it drops its `$schema`. A `$schema` that opens no resource
+        // is read in the enclosing dialect, as before: 2019-09 keeps it, and an older target
+        // keeps one naming its own draft and reports any other (drafts 6 and 7 forbid it in a
+        // subschema).
+        if !root && let Some(value) = map.get("$schema") {
+            let allowed: bool = enclosing.is_some()
+                || match target {
+                    TargetDialect::Draft201909 => true,
+                    TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
+                        value.as_str().and_then(SpecVersion::from_schema_uri)
+                            == target.spec_version()
+                    }
+                    TargetDialect::Draft202012
+                    | TargetDialect::OpenApi30
+                    | TargetDialect::OpenApi31 => false,
+                };
             if enclosing.is_some() && !as_written {
                 map.remove("$schema");
-            } else if enclosing.is_none() && target != TargetDialect::Draft201909 {
+            } else if !allowed {
                 self.report("$schema", at);
             }
             reported.insert("$schema".to_string());
         }
 
-        // The identifier of the resource: its draft's keyword, and at an embedded resource's
-        // root the one the schema it sits in reads too. A resource kept as written still sits
-        // in a schema of the target, which reads its identifier in the target's spelling.
-        let ids: [Option<&'static str>; 2] = [
-            Some(dialect.id_keyword()),
-            enclosing.map(|enclosing: Dialect| enclosing.id_keyword()),
-        ];
+        // The identifier keywords, and how the document spells them: the schema an embedded
+        // resource sits in reads its root's identifier, its own draft every other.
+        let (ids, spelled): (Vec<&'static str>, Option<&'static str>) = match enclosing {
+            Some(enclosing) => {
+                let mut ids: Vec<&'static str> = vec!["$id"];
+                if enclosing.dialect.id_keyword() != "$id" {
+                    ids.push(enclosing.dialect.id_keyword());
+                }
+                (ids, enclosing.written_id(target))
+            }
+            None => (source.ids().to_vec(), source.written_id(target)),
+        };
         // A keyword the source draft does not define, which it ignores, would assert in the
         // target. The model keeps its existing reading (`additionalItems` and `dependencies`
-        // read as hand-written there), so only an embedded resource is checked. It is
-        // taken before the identifier renames below.
+        // read as hand-written there), so only an embedded resource is checked. The content
+        // keywords only annotate where the target does not assert them. It is taken before the
+        // identifier renames below.
+        let asserts_content: bool = self
+            .target_table
+            .is_some_and(|table: Dialect| table.content_mode == ContentMode::Assertion);
         let undefined: Vec<String> = if source.model || as_written {
             Vec::new()
         } else {
             map.keys()
                 .filter(|key| {
+                    let annotation: bool = ANNOTATIONS.contains(&key.as_str())
+                        && !(asserts_content && CONTENT.contains(&key.as_str()));
                     !defines(key)
                         && self.target_defines(key)
-                        && !ANNOTATIONS.contains(&key.as_str())
-                        && !ids.contains(&Some(key.as_str()))
+                        && !annotation
+                        && !ids.contains(&key.as_str())
                         // 2020-12's array form is `prefixItems`, whose rename handles it.
                         && (key.as_str() != "additionalItems" || !defines("prefixItems"))
                 })
                 .cloned()
                 .collect()
         };
+
+        // The identifier of an embedded resource is hidden by a `$ref` beside it before
+        // 2019-09, so the refs inside would resolve against the enclosing resource. A source
+        // that evaluates `$ref` siblings has its `$ref` wrapped below. One that ignores them,
+        // like the target, has it wrapped only when nothing else beside it asserts (which
+        // would start to); else it cannot be written.
+        if enclosing.is_some()
+            && ignores_ref_siblings
+            && dialect.ref_siblings == RefSiblings::Ignored
+            && map.contains_key("$ref")
+        {
+            if map.keys().all(|key: &String| {
+                key == "$ref"
+                    || ASSERT_NOTHING.contains(&key.as_str())
+                    || ids.contains(&key.as_str())
+            }) {
+                self.wrap_ref(map, at, &mut reported);
+            } else {
+                self.report("$ref", at);
+                reported.insert("$ref".to_string());
+            }
+        }
+
         if as_written {
-            self.rename_ids(map, &ids[1..], at, &mut reported);
+            // The model holds draft 4's boolean bounds as numbers (the parser rewrites them).
+            if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
+                convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
+                convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
+            }
+            self.rename_ids(map, &ids, spelled, at, &mut reported);
             return false;
         }
 
@@ -484,28 +627,8 @@ impl<'a> Converter<'a> {
         if ignores_ref_siblings
             && dialect.ref_siblings == RefSiblings::Evaluated
             && (map.len() > 1 || (root && self.root_siblings))
-            && let Some(reference) = map.remove("$ref")
         {
-            let mut wrapped: Map<String, Value> = Map::new();
-            wrapped.insert("$ref".to_string(), reference);
-            match map.get_mut("allOf") {
-                Some(Value::Array(items)) => items.push(Value::Object(wrapped)),
-                Some(_) => {
-                    // A malformed `allOf` has no place for the reference.
-                    map.insert(
-                        "$ref".to_string(),
-                        wrapped.remove("$ref").unwrap_or_default(),
-                    );
-                    self.report("allOf", at);
-                    reported.insert("allOf".to_string());
-                }
-                None => {
-                    map.insert(
-                        "allOf".to_string(),
-                        Value::Array(vec![Value::Object(wrapped)]),
-                    );
-                }
-            }
+            self.wrap_ref(map, at, &mut reported);
         }
 
         // Before 2019-09 a plain-name anchor is the fragment of `$id` (`super::anchors`).
@@ -521,7 +644,7 @@ impl<'a> Converter<'a> {
                 reported.insert("$anchor".to_string());
             }
         }
-        self.rename_ids(map, &ids, at, &mut reported);
+        self.rename_ids(map, &ids, spelled, at, &mut reported);
 
         // 2020-12's `prefixItems` is the array form of `items` before it, and its `items`
         // is `additionalItems`. An `additionalItems` beside it (no keyword in 2020-12) has no
@@ -552,16 +675,6 @@ impl<'a> Converter<'a> {
             Self::convert_const(map);
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
-        } else if is_draft_4_to_7 && dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
-            for (inclusive, exclusive) in [
-                ("minimum", "exclusiveMinimum"),
-                ("maximum", "exclusiveMaximum"),
-            ] {
-                if !numeric_bound(map, inclusive, exclusive) {
-                    self.report(exclusive, at);
-                    reported.insert(exclusive.to_string());
-                }
-            }
         }
 
         if is_draft_4_to_7 && defines("dependentSchemas") {
@@ -697,27 +810,6 @@ impl<'a> Converter<'a> {
                 true
             }
         }
-    }
-}
-
-/// Draft 4's boolean `exclusive` bound (`exclusiveMinimum` / `exclusiveMaximum`) as the number
-/// later drafts write: `true` makes the `inclusive` bound beside it exclusive, and `false`
-/// asserts nothing. Returns false, leaving `map` as it was, for any other value: `true` with no
-/// numeric bound beside it (which draft 4's metaschema forbids), or a value that is no boolean.
-fn numeric_bound(map: &mut Map<String, Value>, inclusive: &str, exclusive: &str) -> bool {
-    match (map.get(exclusive), map.get(inclusive)) {
-        (None, _) => true,
-        (Some(Value::Bool(false)), _) => {
-            map.remove(exclusive);
-            true
-        }
-        (Some(Value::Bool(true)), Some(Value::Number(_))) => {
-            if let Some(bound) = map.remove(inclusive) {
-                map.insert(exclusive.to_string(), bound);
-            }
-            true
-        }
-        _ => false,
     }
 }
 
@@ -1681,11 +1773,13 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// A resource converted from another draft reads as the target's, so its `$schema` goes.
     #[test]
-    fn an_embedded_resource_with_another_schema_is_converted_to_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"definitions": {"R": {}}}));
+    fn an_embedded_resource_with_another_schema_is_unrepresentable_in_draft_07() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
+            TargetDialect::Draft07,
+            "$schema",
+            "/definitions/R",
+        )]);
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::Draft07,
             json!({
@@ -1773,13 +1867,18 @@ mod tests {
         TargetDialect::Draft202012,
     ];
 
-    /// The document the generator writes for `target` from the model `body`.
+    /// The document the generator writes for `target` from `body`, parsed as a 2020-12
+    /// document into the model.
     fn generated(
         target: TargetDialect,
         body: &Value,
     ) -> Result<super::super::GeneratedSchema, Vec<ReverseCodeGenError>> {
-        let body: crate::json_schema::JsonSchema =
-            serde_json::from_value(body.clone()).expect("a schema");
+        let parsed: crate::json_schema::Schema =
+            crate::json_schema::Schema::try_from(body.to_string().as_str()).expect("a schema");
+        let Some(body) = parsed.as_object() else {
+            unreachable!("an object schema");
+        };
+        let body: crate::json_schema::JsonSchema = body.clone();
         super::super::SchemaGenerator::new(super::super::ReverseCodeGenSettings {
             dialect: Some(target),
             ..super::super::ReverseCodeGenSettings::default()
@@ -1790,6 +1889,28 @@ mod tests {
     /// The document the generator writes for `target` from the model `body`, as JSON.
     fn document(target: TargetDialect, body: &Value) -> Result<Value, Vec<ReverseCodeGenError>> {
         generated(target, body).map(|generated: super::super::GeneratedSchema| generated.to_value())
+    }
+
+    /// The model's and the document's verdicts, and whether the document passes its metaschema.
+    type Verdicts = Result<([Vec<bool>; 2], bool), Vec<ReverseCodeGenError>>;
+
+    /// Whether each instance is valid against the model of `body` and against the document
+    /// written for `target`, in that order, and whether that document conforms to its
+    /// metaschema; or the keywords the document could not express.
+    fn verdicts(target: TargetDialect, body: &Value, instances: &[Value]) -> Verdicts {
+        let generated: super::super::GeneratedSchema = generated(target, body)?;
+        let model: Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: Value = generated.to_value();
+        let verdicts: [Vec<bool>; 2] = [&model, &document].map(|schema: &Value| {
+            let schema: crate::json_schema::Schema =
+                crate::json_schema::Schema::try_from(schema.to_string().as_str())
+                    .expect("a schema");
+            instances
+                .iter()
+                .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+                .collect()
+        });
+        Ok((verdicts, crate::meta::is_valid(&document)))
     }
 
     /// An embedded resource `https://example.com/r.json` written in `draft`: a definition `D`
@@ -2049,6 +2170,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// 2020-12 writes the model as it is, in its shape: the parser reads a draft-4 `id` into
+    /// `$id`.
     #[test]
     fn an_embedded_draft_04_resource_is_kept_in_2020_12() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
@@ -2061,7 +2184,7 @@ mod tests {
                     },
                     "definitions": {
                         "A": {
-                            "id": "#a",
+                            "$id": "#a",
                             "type": "string"
                         },
                         "D": {
@@ -3140,14 +3263,16 @@ mod tests {
         let resource: Value = json!({
             "$id": "https://example.com/a.json",
             "$schema": "https://json-schema.org/draft/2019-09/schema",
-            "prefixItems": [{"$id": "#p"}],
-            "items": [{"$id": "#b"}]
+            "prefixItems": [{"type": "string"}],
+            "items": [{"type": "integer"}]
         });
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"$defs": {"A": resource.clone()}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft201909.schema_uri(),
+            "$defs": {"A": resource.clone()}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft201909,
-            json!({"$defs": {"A": resource}}),
+            &json!({"$defs": {"A": resource}}),
         );
         assert_eq!(expected, actual);
     }
@@ -3180,10 +3305,34 @@ mod tests {
         let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
             .iter()
             .map(|target: &TargetDialect| {
-                converted(*target, json!({"properties": {"a": schema.clone()}}))
+                document(*target, &json!({"properties": {"a": schema.clone()}}))
             })
             .collect();
         assert_eq!(expected, actual);
+    }
+
+    /// `$schema` and `$id` together open an embedded resource of that draft.
+    fn embedded(draft: SpecVersion, keywords: &Value) -> Value {
+        let mut resource: Value = json!({
+            "$schema": draft.schema_uri(),
+            "$id": "https://example.com/r.json"
+        });
+        if let (Value::Object(resource), Value::Object(keywords)) = (&mut resource, keywords) {
+            resource.extend(keywords.clone());
+        }
+        json!({"$defs": {"R": resource}})
+    }
+
+    /// The document for `target` with the definition `R` holding `keywords` beside `$id`.
+    fn with_r(target: TargetDialect, keywords: &Value) -> Value {
+        let mut resource: Value = json!({"$id": "https://example.com/r.json"});
+        if let (Value::Object(resource), Value::Object(keywords)) = (&mut resource, keywords) {
+            resource.extend(keywords.clone());
+        }
+        json!({
+            "$schema": target.schema_uri(),
+            "definitions": {"R": resource}
+        })
     }
 
     #[test]
@@ -3194,36 +3343,49 @@ mod tests {
             "prefixItems",
             "/definitions/R",
         )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "prefixItems": [{"type": "string"}],
-                "items": {"type": "integer"},
-                "additionalItems": {"$id": "#c"}
-            }}}),
+            &embedded(
+                SpecVersion::Draft202012,
+                &json!({
+                    "prefixItems": [{"type": "string"}],
+                    "items": {"type": "integer"},
+                    "additionalItems": {"$id": "#c"}
+                }),
+            ),
         );
         assert_eq!(expected, actual);
     }
 
+    /// The parser reads draft 4's boolean bound as the number later drafts write.
     #[test]
     fn a_draft_04_exclusive_minimum_true_becomes_a_numeric_exclusive_minimum_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"definitions": {"R": {"exclusiveMinimum": 1}}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(with_r(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 1, "exclusiveMinimum": true}}}),
+            &json!({"exclusiveMinimum": 1}),
+        ));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &embedded(
+                SpecVersion::Draft04,
+                &json!({"minimum": 1, "exclusiveMinimum": true}),
+            ),
         );
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_draft_04_exclusive_maximum_true_becomes_a_numeric_exclusive_maximum_in_draft_06() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"definitions": {"R": {"exclusiveMaximum": 9}}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(with_r(
             TargetDialect::Draft06,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "maximum": 9, "exclusiveMaximum": true}}}),
+            &json!({"exclusiveMaximum": 9}),
+        ));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft06,
+            &embedded(
+                SpecVersion::Draft04,
+                &json!({"maximum": 9, "exclusiveMaximum": true}),
+            ),
         );
         assert_eq!(expected, actual);
     }
@@ -3232,26 +3394,25 @@ mod tests {
     #[test]
     fn a_draft_04_exclusive_minimum_false_is_dropped_beside_its_inclusive_minimum_in_draft_07() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"definitions": {"R": {"minimum": 1}}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            Ok(with_r(TargetDialect::Draft07, &json!({"minimum": 1})));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 1, "exclusiveMinimum": false}}}),
+            &embedded(
+                SpecVersion::Draft04,
+                &json!({"minimum": 1, "exclusiveMinimum": false}),
+            ),
         );
         assert_eq!(expected, actual);
     }
 
-    /// Without `maximum`, draft 4's `exclusiveMaximum: true` modifies nothing, and later drafts
-    /// would read the boolean as an invalid bound.
+    /// Without `maximum`, draft 4's `exclusiveMaximum: true` modifies nothing.
     #[test]
-    fn a_draft_04_exclusive_maximum_without_maximum_is_unrepresentable_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
+    fn a_draft_04_exclusive_maximum_without_maximum_is_dropped_in_draft_07() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(with_r(TargetDialect::Draft07, &json!({})));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            "exclusiveMaximum",
-            "/definitions/R",
-        )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
-            TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "exclusiveMaximum": true}}}),
+            &embedded(SpecVersion::Draft04, &json!({"exclusiveMaximum": true})),
         );
         assert_eq!(expected, actual);
     }
@@ -3264,9 +3425,9 @@ mod tests {
             "if",
             "/definitions/R",
         )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-06/schema#", "if": {"type": "string"}}}}),
+            &embedded(SpecVersion::Draft06, &json!({"if": {"type": "string"}})),
         );
         assert_eq!(expected, actual);
     }
@@ -3279,9 +3440,9 @@ mod tests {
             "const",
             "/definitions/R",
         )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft06,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "const": 1}}}),
+            &embedded(SpecVersion::Draft04, &json!({"const": 1})),
         );
         assert_eq!(expected, actual);
     }
@@ -3290,28 +3451,10 @@ mod tests {
     #[test]
     fn an_annotation_draft_06_lacks_passes_through_to_draft_07() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"definitions": {"R": {"$comment": "note"}}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            Ok(with_r(TargetDialect::Draft07, &json!({"$comment": "note"})));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-06/schema#", "$comment": "note"}}}),
-        );
-        assert_eq!(expected, actual);
-    }
-
-    /// Draft 7 ignores a `$ref`'s siblings, and so does draft 6.
-    #[test]
-    fn ref_siblings_of_an_embedded_draft_07_resource_stay_ignored_in_draft_06() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"definitions": {"R": {
-            "$ref": "#/definitions/R",
-            "type": "string"
-        }}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
-            TargetDialect::Draft06,
-            json!({"$defs": {"R": {
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "$ref": "#/definitions/R",
-                "type": "string"
-            }}}),
+            &embedded(SpecVersion::Draft06, &json!({"$comment": "note"})),
         );
         assert_eq!(expected, actual);
     }
@@ -3319,43 +3462,54 @@ mod tests {
     /// 2019-09 evaluates a `$ref`'s siblings, which draft 7 reaches through `allOf`.
     #[test]
     fn ref_siblings_of_an_embedded_2019_09_resource_are_wrapped_in_all_of_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"definitions": {"R": {
-            "allOf": [{"$ref": "#/definitions/R"}],
-            "type": "string"
-        }}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(with_r(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {
-                "$schema": "https://json-schema.org/draft/2019-09/schema",
-                "$ref": "#/$defs/R",
-                "type": "string"
-            }}}),
+            &json!({
+                "definitions": {"S": {"type": "string"}},
+                "allOf": [{"$ref": "#/definitions/S"}],
+                "minLength": 1
+            }),
+        ));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &embedded(
+                SpecVersion::Draft201909,
+                &json!({
+                    "$defs": {"S": {"type": "string"}},
+                    "$ref": "#/$defs/S",
+                    "minLength": 1
+                }),
+            ),
         );
         assert_eq!(expected, actual);
     }
 
     /// The model holds a 2019-09 resource that holds a draft-04 one: each converts by its own
-    /// draft, so the inner `id` and boolean bound and the outer `$defs` all reach draft 7.
+    /// draft, so the inner identifiers and boolean bound and the outer `$defs` all reach draft
+    /// 7.
     #[test]
     fn a_nested_resource_with_another_schema_than_its_parent_converts_by_its_own_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"definitions": {"R": {
-            "$id": "https://example.com/r.json",
-            "definitions": {"S": {
-                "$id": "https://example.com/s.json",
-                "definitions": {"T": {"$id": "#t", "exclusiveMinimum": 0}}
-            }}
-        }}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(with_r(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {
-                "$schema": "https://json-schema.org/draft/2019-09/schema",
-                "$id": "https://example.com/r.json",
-                "$defs": {"S": {
-                    "$schema": "http://json-schema.org/draft-04/schema#",
-                    "id": "https://example.com/s.json",
-                    "definitions": {"T": {"id": "#t", "minimum": 0, "exclusiveMinimum": true}}
+            &json!({
+                "definitions": {"S": {
+                    "$id": "https://example.com/s.json",
+                    "definitions": {"T": {"$id": "#t", "exclusiveMinimum": 0}}
                 }}
-            }}}),
+            }),
+        ));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &embedded(
+                SpecVersion::Draft201909,
+                &json!({
+                    "$defs": {"S": {
+                        "$schema": SpecVersion::Draft04.schema_uri(),
+                        "$id": "https://example.com/s.json",
+                        "definitions": {"T": {"id": "#t", "minimum": 0, "exclusiveMinimum": true}}
+                    }}
+                }),
+            ),
         );
         assert_eq!(expected, actual);
     }
@@ -3364,40 +3518,41 @@ mod tests {
     /// document, which reads its identifier as `id`.
     #[test]
     fn a_draft_04_resource_kept_in_draft_04_spells_its_identifier_id() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"definitions": {"R": {
-            "$schema": "http://json-schema.org/draft-04/schema#",
-            "id": "https://example.com/r.json"
-        }}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft04.schema_uri(),
+            "definitions": {"R": {
+                "$schema": SpecVersion::Draft04.schema_uri(),
+                "id": "https://example.com/r.json"
+            }}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft04,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-04/schema#", "$id": "https://example.com/r.json"}}}),
+            &embedded(SpecVersion::Draft04, &json!({})),
         );
         assert_eq!(expected, actual);
     }
 
-    /// Draft 4's `id` cannot become `$id` beside one, and that `$id`, which draft 4 ignores,
-    /// would identify the schema in draft 7.
+    /// The parser reads a draft-4 `id` into `$id` unless one is there: the `$id` identifies
+    /// the schema, and the `id` beside it has no place in draft 7.
     #[test]
     fn a_draft_04_schema_with_both_identifiers_is_unrepresentable_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![
-            unrepresentable(TargetDialect::Draft07, "id", "/definitions/R/definitions/S"),
-            unrepresentable(
-                TargetDialect::Draft07,
-                "$id",
-                "/definitions/R/definitions/S",
-            ),
-        ]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {
-                "$schema": "http://json-schema.org/draft-04/schema#",
-                "definitions": {"S": {"id": "#s", "$id": "#t"}}
-            }}}),
+            "id",
+            "/definitions/R/definitions/S",
+        )]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &embedded(
+                SpecVersion::Draft04,
+                &json!({"definitions": {"S": {"id": "#s", "$id": "#t"}}}),
+            ),
         );
         assert_eq!(expected, actual);
     }
 
-    /// Draft 3 is no dialect the converter reads.
+    /// A `$schema` that names no draft opens no resource of another dialect: the schema reads
+    /// in the enclosing one, and a subschema of draft 7 cannot name another metaschema.
     #[test]
     fn an_embedded_resource_with_an_unknown_schema_is_unrepresentable_in_draft_07() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
@@ -3405,25 +3560,34 @@ mod tests {
             "$schema",
             "/definitions/R",
         )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
-            json!({"$defs": {"R": {"$schema": "http://json-schema.org/draft-03/schema#"}}}),
+            &json!({"$defs": {"R": {
+                "$schema": "https://example.com/meta",
+                "$id": "https://example.com/r.json"
+            }}}),
         );
         assert_eq!(expected, actual);
     }
 
-    /// 2019-09 reads an embedded `$schema` itself, so it keeps one it cannot convert.
+    /// 2019-09 reads an embedded `$schema` itself, so it keeps one that names no draft, beside
+    /// keywords converted as the model's.
     #[test]
     fn an_embedded_resource_with_an_unknown_schema_is_kept_in_2019_09() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"$defs": {"R": {
-            "$schema": "http://json-schema.org/draft-03/schema#",
-            "$defs": {"D": {}}
-        }}}));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft201909.schema_uri(),
+            "$defs": {"R": {
+                "$schema": "https://example.com/meta",
+                "$id": "https://example.com/r.json",
+                "items": [{"type": "string"}]
+            }}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft201909,
-            json!({"$defs": {"R": {
-                "$schema": "http://json-schema.org/draft-03/schema#",
-                "$defs": {"D": {}}
+            &json!({"$defs": {"R": {
+                "$schema": "https://example.com/meta",
+                "$id": "https://example.com/r.json",
+                "prefixItems": [{"type": "string"}]
             }}}),
         );
         assert_eq!(expected, actual);
@@ -3431,14 +3595,17 @@ mod tests {
 
     #[test]
     fn an_embedded_resource_with_its_own_schema_is_unrepresentable_in_openapi_30() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![
+            unrepresentable(TargetDialect::OpenApi30, "$schema", "/properties/r"),
+            unrepresentable(TargetDialect::OpenApi30, "$id", "/properties/r"),
+        ]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::OpenApi30,
-            "$schema",
-            "/properties/r",
-        )]);
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
-            TargetDialect::OpenApi30,
-            json!({"properties": {"r": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"}}}),
+            &json!({"properties": {"r": {
+                "$schema": SpecVersion::Draft07.schema_uri(),
+                "$id": "https://example.com/r.json",
+                "type": "string"
+            }}}),
         );
         assert_eq!(expected, actual);
     }
@@ -3540,6 +3707,285 @@ mod tests {
         let expected: [Option<String>; 3] = [None, None, None];
         let actual: [Option<String>; 3] =
             [json!(""), json!("/a"), json!(1)].map(|anchor: Value| id_with_anchor(None, &anchor));
+        assert_eq!(expected, actual);
+    }
+
+    // --- end to end: parsed, generated, then the model's and the document's verdicts ---
+
+    /// The targets that convert an embedded resource (2020-12 writes the model as it is).
+    const CONVERTING: [TargetDialect; 4] = [
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+    ];
+
+    /// A `$schema` with no identifier opens no resource, so the parser reads the schema in the
+    /// model's dialect; 2019-09 converts it as such and keeps the `$schema`.
+    #[test]
+    fn a_schema_without_an_identifier_reads_as_the_model_in_2019_09() {
+        let body: Value = json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft202012.schema_uri(),
+                    "prefixItems": [{"type": "string"}],
+                    "items": false
+                }
+            }
+        });
+        let instances: [Value; 3] = [
+            json!({"p": ["a"]}),
+            json!({"p": ["a", "b"]}),
+            json!({"p": [1]}),
+        ];
+        let expected: Verdicts = Ok(([vec![true, false, false], vec![true, false, false]], true));
+        let actual: Verdicts = verdicts(TargetDialect::Draft201909, &body, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$schema` with no identifier, naming the target's draft: the schema reads as the
+    /// model, whose `$ref` siblings apply, so the `$ref` is wrapped.
+    #[test]
+    fn a_ref_beside_a_schema_without_an_identifier_is_wrapped_in_draft_07() {
+        let body: Value = json!({
+            "$defs": {"S": {"type": "integer"}},
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft07.schema_uri(),
+                    "$ref": "#/$defs/S",
+                    "maximum": 3
+                }
+            }
+        });
+        let instances: [Value; 3] = [json!({"p": 5}), json!({"p": 2}), json!({"p": "x"})];
+        let expected: Verdicts = Ok(([vec![false, true, false], vec![false, true, false]], true));
+        let actual: Verdicts = verdicts(TargetDialect::Draft07, &body, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    /// The same schema in draft 6: its `$schema` names another draft, which a subschema of
+    /// draft 6 cannot.
+    #[test]
+    fn a_schema_without_an_identifier_naming_another_draft_is_unrepresentable_in_draft_06() {
+        let body: Value = json!({
+            "$defs": {"S": {"type": "integer"}},
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft07.schema_uri(),
+                    "$ref": "#/$defs/S",
+                    "maximum": 3
+                }
+            }
+        });
+        let expected: Verdicts = Err(vec![unrepresentable(
+            TargetDialect::Draft06,
+            "$schema",
+            "/properties/p",
+        )]);
+        let actual: Verdicts = verdicts(TargetDialect::Draft06, &body, &[]);
+        assert_eq!(expected, actual);
+    }
+
+    /// An embedded draft-4 resource with a boolean exclusive bound and a fragment `id`, which
+    /// the parser rewrites to the model's shape (a numeric bound, `$id`).
+    fn embedded_draft_04() -> Value {
+        json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft04.schema_uri(),
+                    "$id": "https://example.com/d.json",
+                    "definitions": {"X": {"id": "#x", "minimum": 5, "exclusiveMinimum": true, "maximum": 9}},
+                    "properties": {"q": {"$ref": "#x"}}
+                }
+            }
+        })
+    }
+
+    /// Every target that converts it reads it as the model does, in a document that conforms
+    /// to its metaschema. The 2019-09 metaschema reads the resource as 2019-09, not by its own
+    /// `$schema`, so it rejects draft 4's boolean bound there.
+    #[test]
+    fn an_embedded_draft_04_resource_reads_the_same_in_every_target() {
+        let instances: [Value; 5] = [5, 6, 9, 10]
+            .map(|number: i32| json!({"p": {"q": number}}))
+            .into_iter()
+            .chain([json!({"p": {"q": "a"}})])
+            .collect::<Vec<Value>>()
+            .try_into()
+            .expect("five instances");
+        let expected: Vec<Verdicts> = CONVERTING
+            .iter()
+            .map(|target: &TargetDialect| {
+                let verdicts: Vec<bool> = vec![false, true, true, false, true];
+                Ok((
+                    [verdicts.clone(), verdicts],
+                    *target != TargetDialect::Draft201909,
+                ))
+            })
+            .collect();
+        let actual: Vec<Verdicts> = CONVERTING
+            .iter()
+            .map(|target: &TargetDialect| verdicts(*target, &embedded_draft_04(), &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Kept as written in draft 4, it reads `id` and the boolean bound again.
+    #[test]
+    fn an_embedded_draft_04_resource_is_written_in_draft_04s_shape_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft04.schema_uri(),
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft04.schema_uri(),
+                    "id": "https://example.com/d.json",
+                    "definitions": {
+                        "X": {"id": "#x", "minimum": 5, "exclusiveMinimum": true, "maximum": 9}
+                    },
+                    "properties": {"q": {"$ref": "#x"}}
+                }
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft04, &embedded_draft_04());
+        assert_eq!(expected, actual);
+    }
+
+    /// Converted to draft 7, it keeps the numeric bound and spells its identifiers `$id`.
+    #[test]
+    fn an_embedded_draft_04_resource_is_written_in_draft_07s_shape_in_draft_07() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft07.schema_uri(),
+            "properties": {
+                "p": {
+                    "$id": "https://example.com/d.json",
+                    "definitions": {
+                        "X": {"$id": "#x", "exclusiveMinimum": 5, "maximum": 9}
+                    },
+                    "properties": {"q": {"$ref": "#x"}}
+                }
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft07, &embedded_draft_04());
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 7 asserts the content keywords, which a draft-6 resource ignores.
+    #[test]
+    fn content_keywords_of_an_embedded_draft_06_resource_are_unrepresentable_in_draft_07() {
+        let body: Value = json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft06.schema_uri(),
+                    "$id": "https://example.com/c.json",
+                    "type": "string",
+                    "contentEncoding": "base64",
+                    "contentMediaType": "application/json"
+                }
+            }
+        });
+        let expected: Verdicts = Err(vec![
+            unrepresentable(TargetDialect::Draft07, "contentEncoding", "/properties/p"),
+            unrepresentable(TargetDialect::Draft07, "contentMediaType", "/properties/p"),
+        ]);
+        let actual: Verdicts = verdicts(TargetDialect::Draft07, &body, &[json!({"p": "!!!"})]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 2019-09 only annotates them, as draft 6 ignores them.
+    #[test]
+    fn content_keywords_of_an_embedded_draft_06_resource_read_the_same_in_2019_09() {
+        let body: Value = json!({
+            "properties": {
+                "p": {
+                    "$schema": SpecVersion::Draft06.schema_uri(),
+                    "$id": "https://example.com/c.json",
+                    "type": "string",
+                    "contentEncoding": "base64",
+                    "contentMediaType": "application/json"
+                }
+            }
+        });
+        let expected: Verdicts = Ok(([vec![true, false], vec![true, false]], true));
+        let actual: Verdicts = verdicts(
+            TargetDialect::Draft201909,
+            &body,
+            &[json!({"p": "!!!"}), json!({"p": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// An embedded draft-7 resource whose root is a `$ref` beside its `$id` and definitions,
+    /// and `extra` beside them.
+    fn embedded_ref_root(extra: &Value) -> Value {
+        let mut resource: Value = json!({
+            "$schema": SpecVersion::Draft07.schema_uri(),
+            "$id": "https://example.com/b.json",
+            "definitions": {"S": {"type": "integer"}},
+            "$ref": "#/definitions/S"
+        });
+        if let (Value::Object(resource), Value::Object(extra)) = (&mut resource, extra) {
+            resource.extend(extra.clone());
+        }
+        json!({"properties": {"p": resource}})
+    }
+
+    /// Before 2019-09 the `$ref` hides the `$id` beside it, so the ref would resolve against
+    /// the document; it is wrapped, and every target reads it as the model does.
+    #[test]
+    fn a_ref_beside_the_identifier_of_an_embedded_resource_resolves_in_every_target() {
+        let instances: [Value; 2] = [json!({"p": 5}), json!({"p": "x"})];
+        let expected: Vec<Verdicts> = CONVERTING
+            .iter()
+            .map(|_| Ok(([vec![true, false], vec![true, false]], true)))
+            .collect();
+        let actual: Vec<Verdicts> = CONVERTING
+            .iter()
+            .map(|target: &TargetDialect| {
+                verdicts(
+                    *target,
+                    &embedded_ref_root(&json!({"title": "b"})),
+                    &instances,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_beside_the_identifier_of_an_embedded_resource_is_wrapped_in_draft_06() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": SpecVersion::Draft06.schema_uri(),
+            "properties": {
+                "p": {
+                    "$id": "https://example.com/b.json",
+                    "definitions": {"S": {"type": "integer"}},
+                    "allOf": [{"$ref": "#/definitions/S"}]
+                }
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            document(TargetDialect::Draft06, &embedded_ref_root(&json!({})));
+        assert_eq!(expected, actual);
+    }
+
+    /// A keyword the draft-7 resource ignores beside its `$ref` would apply once the `$ref`
+    /// is wrapped.
+    #[test]
+    fn a_ref_beside_the_identifier_and_an_assertion_is_unrepresentable_in_drafts_6_and_7() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> =
+            [TargetDialect::Draft06, TargetDialect::Draft07]
+                .map(|target: TargetDialect| {
+                    Err(vec![unrepresentable(target, "$ref", "/properties/p")])
+                })
+                .to_vec();
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> =
+            [TargetDialect::Draft06, TargetDialect::Draft07]
+                .map(|target: TargetDialect| {
+                    document(target, &embedded_ref_root(&json!({"maximum": 3})))
+                })
+                .to_vec();
         assert_eq!(expected, actual);
     }
 }

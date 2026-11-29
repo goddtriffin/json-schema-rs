@@ -8,8 +8,8 @@
 //! `dependentSchemas` / `dependentRequired` entries into `dependencies` (draft 4 to 7, under an
 //! `allOf` when a property has several). A `$ref` whose JSON Pointer passes through one of them
 //! names the schema where the unconverted document holds it. Before the conversion, each such
-//! pointer is followed through that document, each embedded resource read in the draft its
-//! `$schema` names (one kept as written moves nothing), from the root of the resource it names: the
+//! pointer is followed through that document, each embedded resource (see [`Source::of`]) read
+//! in the draft its `$schema` names (one kept as written moves nothing), from the root of the resource it names: the
 //! ref's own schema resource for a fragment-only ref, else the resource of this document its
 //! base URI resolves to (a ref to another document is kept as written),
 //! and every token is mapped by what it is there: a keyword of the schema it is read in, an
@@ -200,12 +200,14 @@ impl<'d> Document<'d> {
             let Value::Object(map) = value else {
                 continue;
             };
-            let source: Source = if at == 0 && index.is_none() {
-                source
-            } else {
-                Source::of(self.target, map).unwrap_or(source)
+            let (source, enclosing): (Source, Option<Source>) = match (at != 0 || index.is_some())
+                .then(|| Source::of(self.target, map, source.dialect))
+                .flatten()
+            {
+                Some(own) => (own, Some(source)),
+                None => (source, None),
             };
-            let resource: usize = match self.resource_id(map, source) {
+            let resource: usize = match self.resource_id(map, source, enclosing) {
                 // The document root's own `$id` names the document: its refs still reach the
                 // generated definitions.
                 Some(id) if at == 0 && index.is_none() => {
@@ -347,14 +349,24 @@ impl<'d> Document<'d> {
     }
 
     /// The `$id` (or, in draft 4, `id`) with which the schema `map`, written in `source`,
-    /// starts a schema resource of its own in the target: one that is not fragment-only.
-    fn resource_id(&self, map: &'d Map<String, Value>, source: Source) -> Option<&'d str> {
-        let keywords: &[&str] =
-            if self.target == TargetDialect::Draft04 || source.dialect.id_keyword() == "id" {
-                &["$id", "id"]
-            } else {
-                &["$id"]
-            };
+    /// starts a schema resource of its own in the target: one that is not fragment-only. At
+    /// an embedded resource's root, `enclosing` (the source around it) reads the identifier,
+    /// as [`Source::of`] does.
+    fn resource_id(
+        &self,
+        map: &'d Map<String, Value>,
+        source: Source,
+        enclosing: Option<Source>,
+    ) -> Option<&'d str> {
+        // A draft-4 `$id` declares nothing (#357); the model names a resource by `$id`, which a
+        // draft-4 target reads as `id`.
+        let keywords: &[&str] = match enclosing {
+            Some(enclosing) if enclosing.dialect.id_keyword() == "id" => &["$id", "id"],
+            Some(_) => &["$id"],
+            None if source.is_model() && self.target == TargetDialect::Draft04 => &["$id", "id"],
+            None if source.is_model() => &["$id"],
+            None => &[source.dialect.id_keyword()],
+        };
         keywords.iter().find_map(|keyword: &&str| {
             map.get(*keyword)
                 .and_then(Value::as_str)
@@ -389,8 +401,8 @@ impl<'d> Document<'d> {
     }
 
     /// The tokens of the pointer `tokens`, read from `base` (written in `source`), as they read
-    /// after the conversion. A schema with a `$schema` of its own along the way is read in its
-    /// draft (see [`Source::of`]).
+    /// after the conversion. An embedded resource along the way is read in the draft its
+    /// `$schema` names (see [`Source::of`]).
     fn follow(&self, base: Base<'d>, mut source: Source, tokens: &[String]) -> Vec<String> {
         let mut mapped: Vec<String> = Vec::with_capacity(tokens.len() + 2);
         let (mut node, mut at, mut at_document_root): (Option<&'d Value>, usize, bool) = match base
@@ -420,7 +432,7 @@ impl<'d> Document<'d> {
             match (role, current) {
                 (Role::Schema, Value::Object(map)) => {
                     if !at_document_root {
-                        source = Source::of(self.target, map).unwrap_or(source);
+                        source = Source::of(self.target, map, source.dialect).unwrap_or(source);
                     }
                     let step: Mapped<'d> =
                         self.schema_step(map, source, &tokens[at..], at_document_root);
