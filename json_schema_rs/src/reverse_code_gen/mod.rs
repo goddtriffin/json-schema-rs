@@ -10343,14 +10343,27 @@ mod tests {
             "$id"
         );
 
+        /// Draft 7 has no `$anchor`: the resource reads it as an unknown keyword, in the model
+        /// and in the document alike, so it is kept as written.
         #[test]
-        fn an_anchor_in_an_embedded_draft_07_resource_is_not_written_as_a_fragment_id() {
+        fn an_anchor_in_an_embedded_draft_07_resource_is_kept_as_an_unknown_keyword() {
             let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
-                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-                    dialect: DIALECT,
-                    keyword: "$anchor".to_string(),
-                    pointer: "/definitions/E/properties/f".to_string(),
-                }]);
+                Ok(serde_json::json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "definitions": {
+                        "E": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "$id": "https://example.com/e.json",
+                            "properties": {
+                                "f": {"$id": "#f", "$anchor": "g", "type": "string"}
+                            }
+                        }
+                    },
+                    "properties": {
+                        "s": {"properties": {"y": {"$ref": "#/definitions/E"}}}
+                    }
+                }));
             let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
                 generated_result_with_inlined(
                     settings_for(DIALECT),

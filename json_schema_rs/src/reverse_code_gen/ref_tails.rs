@@ -7,8 +7,9 @@
 //! `prefixItems` into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and
 //! `dependentSchemas` / `dependentRequired` entries into `dependencies` (draft 4 to 7, under an
 //! `allOf` when a property has several). A `$ref` whose JSON Pointer passes through one of them
-//! names the schema where the 2020-12 document holds it. Before the conversion, each such
-//! pointer is followed through the 2020-12 document from the root of the resource it names: the
+//! names the schema where the unconverted document holds it. Before the conversion, each such
+//! pointer is followed through that document, each embedded resource read in the draft its
+//! `$schema` names (one kept as written moves nothing), from the root of the resource it names: the
 //! ref's own schema resource for a fragment-only ref, else the resource of this document its
 //! base URI resolves to (a ref to another document is kept as written),
 //! and every token is mapped by what it is there: a keyword of the schema it is read in, an
@@ -16,10 +17,11 @@
 //! is percent-decoded and split into tokens first, and written back with
 //! [`pointer_to_fragment`] only when a token changed. Tokens past the point where the pointer
 //! stops resolving are kept as written. A pointer through a keyword the target lacks is still
-//! mapped by its 2020-12 position: the conversion reports that keyword as
+//! mapped by its source position: the conversion reports that keyword as
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;
+use super::dialect::Source;
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
@@ -91,6 +93,8 @@ struct Resource<'d> {
     id: Option<&'d str>,
     /// Where a fragment of a ref to it is read.
     base: Base<'d>,
+    /// The dialect its root is written in.
+    source: Source,
 }
 
 /// A ref with a base URI, mapped once every resource of the document is known.
@@ -161,6 +165,7 @@ pub(super) fn convert_ref_tails(
                 parent: None,
                 id: None,
                 base: Base::Document,
+                source: Source::model(),
             }],
             pending: Vec::new(),
             rewrites: Vec::new(),
@@ -189,12 +194,18 @@ impl<'d> Document<'d> {
     /// with its new form, and every ref with a base URI whose pointer may move.
     fn collect(&self, index: Option<usize>, piece: &'d Value, walk: &mut Walk<'d>) {
         let mut steps: Vec<(usize, Step<'d>)> = vec![(0, Step::Index(0))];
-        let mut stack: Vec<(&'d Value, usize, usize)> = vec![(piece, 0, 0)];
-        while let Some((value, at, resource)) = stack.pop() {
+        let mut stack: Vec<(&'d Value, usize, usize, Source)> =
+            vec![(piece, 0, 0, Source::model())];
+        while let Some((value, at, resource, source)) = stack.pop() {
             let Value::Object(map) = value else {
                 continue;
             };
-            let resource: usize = match self.resource_id(map) {
+            let source: Source = if at == 0 && index.is_none() {
+                source
+            } else {
+                Source::of(self.target, map).unwrap_or(source)
+            };
+            let resource: usize = match self.resource_id(map, source) {
                 // The document root's own `$id` names the document: its refs still reach the
                 // generated definitions.
                 Some(id) if at == 0 && index.is_none() => {
@@ -206,6 +217,7 @@ impl<'d> Document<'d> {
                         parent: Some(resource),
                         id: Some(id),
                         base: Base::Resource(value),
+                        source,
                     });
                     walk.resources.len() - 1
                 }
@@ -217,9 +229,8 @@ impl<'d> Document<'d> {
                 };
                 match reference.split_once('#') {
                     Some(("", fragment)) => {
-                        if let Some(mapped) =
-                            self.map_fragment(walk.resources[resource].base, fragment)
-                        {
+                        let base: &Resource<'d> = &walk.resources[resource];
+                        if let Some(mapped) = self.map_fragment(base.base, base.source, fragment) {
                             walk.rewrites
                                 .push((index, location(&steps, at), keyword, mapped));
                         }
@@ -238,7 +249,7 @@ impl<'d> Document<'d> {
                 }
             }
             for (key, child) in map {
-                let Some(position) = self.position(key) else {
+                let Some(position) = position(source, self.target_table, key) else {
                     continue;
                 };
                 let here: usize = steps.len();
@@ -249,17 +260,17 @@ impl<'d> Document<'d> {
                     {
                         for (item_index, item) in items.iter().enumerate() {
                             steps.push((here, Step::Index(item_index)));
-                            stack.push((item, steps.len() - 1, resource));
+                            stack.push((item, steps.len() - 1, resource, source));
                         }
                     }
                     Value::Object(entries) if position == SubschemaPosition::Map => {
                         for (name, entry) in entries {
                             steps.push((here, Step::Key(name)));
-                            stack.push((entry, steps.len() - 1, resource));
+                            stack.push((entry, steps.len() - 1, resource, source));
                         }
                     }
                     Value::Object(_) if position != SubschemaPosition::Array => {
-                        stack.push((child, here, resource));
+                        stack.push((child, here, resource, source));
                     }
                     _ => {}
                 }
@@ -321,7 +332,10 @@ impl<'d> Document<'d> {
             let Some(&target) = by_uri.get(&[a.as_str(), b.as_str()]) else {
                 continue;
             };
-            if let Some(mapped) = self.map_fragment(walk.resources[target].base, pending.fragment) {
+            let resource: &Resource<'d> = &walk.resources[target];
+            if let Some(mapped) =
+                self.map_fragment(resource.base, resource.source, pending.fragment)
+            {
                 walk.rewrites.push((
                     pending.piece,
                     pending.location.clone(),
@@ -332,14 +346,15 @@ impl<'d> Document<'d> {
         }
     }
 
-    /// The `$id` (or, in draft 4, `id`) with which the schema `map` starts a schema resource of
-    /// its own in the target: one that is not fragment-only.
-    fn resource_id(&self, map: &'d Map<String, Value>) -> Option<&'d str> {
-        let keywords: &[&str] = if self.target == TargetDialect::Draft04 {
-            &["$id", "id"]
-        } else {
-            &["$id"]
-        };
+    /// The `$id` (or, in draft 4, `id`) with which the schema `map`, written in `source`,
+    /// starts a schema resource of its own in the target: one that is not fragment-only.
+    fn resource_id(&self, map: &'d Map<String, Value>, source: Source) -> Option<&'d str> {
+        let keywords: &[&str] =
+            if self.target == TargetDialect::Draft04 || source.dialect.id_keyword() == "id" {
+                &["$id", "id"]
+            } else {
+                &["$id"]
+            };
         keywords.iter().find_map(|keyword: &&str| {
             map.get(*keyword)
                 .and_then(Value::as_str)
@@ -347,21 +362,10 @@ impl<'d> Document<'d> {
         })
     }
 
-    /// Where `key` holds subschemas, per the 2020-12 keyword table, then the target's.
-    fn position(&self, key: &str) -> Option<SubschemaPosition> {
-        Dialect::default()
-            .keyword(key)
-            .and_then(|keyword| keyword.subschemas)
-            .or_else(|| {
-                self.target_table?
-                    .keyword(key)
-                    .and_then(|keyword| keyword.subschemas)
-            })
-    }
-
-    /// The fragment `fragment` of a ref to `base`, as it reads after the conversion, with its
-    /// `#`: `None` when it stays as written (it is not a JSON Pointer, or no token changes).
-    fn map_fragment(&self, base: Base<'d>, fragment: &str) -> Option<String> {
+    /// The fragment `fragment` of a ref to `base`, whose root is written in `source`, as it
+    /// reads after the conversion, with its `#`: `None` when it stays as written (it is not a
+    /// JSON Pointer, or no token changes).
+    fn map_fragment(&self, base: Base<'d>, source: Source, fragment: &str) -> Option<String> {
         if !may_move(fragment) {
             return None;
         }
@@ -372,7 +376,7 @@ impl<'d> Document<'d> {
             .map(decode_token)
             .collect::<Result<Vec<String>, _>>()
             .ok()?;
-        let mapped: Vec<String> = self.follow(base, &tokens);
+        let mapped: Vec<String> = self.follow(base, source, &tokens);
         if mapped == tokens {
             return None;
         }
@@ -384,8 +388,10 @@ impl<'d> Document<'d> {
         Some(format!("#{}", pointer_to_fragment(&converted)))
     }
 
-    /// The tokens of the pointer `tokens`, read from `base`, as they read after the conversion.
-    fn follow(&self, base: Base<'d>, tokens: &[String]) -> Vec<String> {
+    /// The tokens of the pointer `tokens`, read from `base` (written in `source`), as they read
+    /// after the conversion. A schema with a `$schema` of its own along the way is read in its
+    /// draft (see [`Source::of`]).
+    fn follow(&self, base: Base<'d>, mut source: Source, tokens: &[String]) -> Vec<String> {
         let mut mapped: Vec<String> = Vec::with_capacity(tokens.len() + 2);
         let (mut node, mut at, mut at_document_root): (Option<&'d Value>, usize, bool) = match base
         {
@@ -413,7 +419,11 @@ impl<'d> Document<'d> {
             let token: &String = &tokens[at];
             match (role, current) {
                 (Role::Schema, Value::Object(map)) => {
-                    let step: Mapped<'d> = self.schema_step(map, &tokens[at..], at_document_root);
+                    if !at_document_root {
+                        source = Source::of(self.target, map).unwrap_or(source);
+                    }
+                    let step: Mapped<'d> =
+                        self.schema_step(map, source, &tokens[at..], at_document_root);
                     mapped.extend(step.tokens);
                     at += step.consumed;
                     node = step.node;
@@ -442,32 +452,45 @@ impl<'d> Document<'d> {
         mapped
     }
 
-    /// The first tokens of `rest` (at least one), read in the schema `map`, as they read after
-    /// the conversion. `at_document_root` marks the document root, whose definitions container
-    /// also holds the generated definitions.
+    /// The first tokens of `rest` (at least one), read in the schema `map` (written in
+    /// `source`), as they read after the conversion. Only the keywords `source` defines move,
+    /// and none in a schema the target reads as written. `at_document_root` marks the document
+    /// root, whose definitions container also holds the generated definitions.
     fn schema_step(
         &self,
         map: &'d Map<String, Value>,
+        source: Source,
         rest: &[String],
         at_document_root: bool,
     ) -> Mapped<'d> {
         let token: &str = rest[0].as_str();
         let name: Option<&String> = rest.get(1);
+        let converts: bool = !source.as_written(self.target);
+        let moves =
+            |keyword: &str| -> bool { converts && source.dialect.keyword(keyword).is_some() };
         match token {
-            "$defs" | "definitions" => self.container_step(map, token, name, at_document_root),
-            // The converter always rewrites `prefixItems` for the targets this runs for.
-            "prefixItems" => Mapped::one("items", map.get(token), Role::List),
-            "items" if map.contains_key("prefixItems") => {
+            "$defs" | "definitions" if converts => {
+                let renames: bool = self.renames_containers && moves("$defs");
+                self.container_step(map, token, name, at_document_root, renames)
+            }
+            // The converter rewrites `prefixItems` for the targets this runs for (or reports
+            // it, and writes no document).
+            "prefixItems" if moves("prefixItems") => {
+                Mapped::one("items", map.get(token), Role::List)
+            }
+            "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
                 Mapped::one("additionalItems", map.get(token), Role::Schema)
             }
             "dependencies" | "dependentRequired" | "dependentSchemas"
-                if self.renames_containers && merges_dependencies(map) =>
+                if self.renames_containers
+                    && moves("dependentSchemas")
+                    && merges_dependencies(map) =>
             {
                 dependency_step(map, token, name)
             }
             _ => {
                 let child: Option<&'d Value> = map.get(token);
-                let role: Role = match self.position(token) {
+                let role: Role = match position(source, self.target_table, token) {
                     _ if matches!(child, Some(Value::Array(_))) && token == "items" => Role::List,
                     Some(SubschemaPosition::Single) => Role::Schema,
                     Some(SubschemaPosition::Map) => Role::Entries,
@@ -487,19 +510,21 @@ impl<'d> Document<'d> {
     }
 
     /// The step through the definitions container `token` (`$defs` or `definitions`) of `map`
-    /// and its entry `name`. Draft 4 to 7 call `$defs` `definitions`, whether or not `map`
-    /// holds it (unless the two containers collide, which the conversion reports), and the
-    /// document root's `definitions` also holds the generated definitions when they go there.
+    /// and its entry `name`. When `renames` (draft 4 to 7, from a source with `$defs`),
+    /// `$defs` is called `definitions`, whether or not `map` holds it (unless the two
+    /// containers collide, which the conversion reports), and the document root's
+    /// `definitions` also holds the generated definitions when they go there.
     fn container_step(
         &self,
         map: &'d Map<String, Value>,
         token: &str,
         name: Option<&String>,
         at_document_root: bool,
+        renames: bool,
     ) -> Mapped<'d> {
         let defs: Option<&'d Value> = map.get("$defs");
         let definitions: Option<&'d Value> = map.get("definitions");
-        let moved: bool = self.renames_containers
+        let moved: bool = renames
             && match (definitions, defs) {
                 (Some(Value::Object(existing)), Some(Value::Object(defs))) => {
                     defs.keys().all(|key: &String| !existing.contains_key(key))
@@ -556,6 +581,20 @@ impl<'d> Document<'d> {
             .ok()
             .map(|index: usize| &self.definitions[index].1)
     }
+}
+
+/// Where `key` holds subschemas, per the keyword table of `source`, then the target's (the
+/// conversion writes `additionalItems`, which 2020-12 lacks).
+fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<SubschemaPosition> {
+    source
+        .dialect
+        .keyword(key)
+        .and_then(|keyword| keyword.subschemas)
+        .or_else(|| {
+            target_table?
+                .keyword(key)
+                .and_then(|keyword| keyword.subschemas)
+        })
 }
 
 /// Whether the URI fragment `fragment` is a JSON Pointer holding a token the conversion may

@@ -1039,16 +1039,22 @@ struct HoldsHandWrittenWrappedAddress {
 }
 
 /// A derived schema returned by a hand-written impl is read in its own `$schema` (2020-12),
-/// where the `$id` beside its `$ref` starts a resource: on a draft 4-7 target that `$id` is
-/// kept, never dropped, and the embedded `$schema` is reported as unrepresentable.
+/// where the `$id` beside its `$ref` starts a resource: on a draft 4-7 target that resource is
+/// converted from 2020-12, its `$id` kept and its `$schema` dropped, since it now reads as the
+/// target's draft.
 #[test]
 fn a_derived_schema_returned_by_a_hand_written_impl_keeps_its_id_on_draft_07() {
-    let expected: Result<Value, Vec<ReverseCodeGenError>> =
-        Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
-            dialect: TargetDialect::Draft07,
-            keyword: "$schema".to_string(),
-            pointer: "/properties/w".to_string(),
-        }]);
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"w": {
+            "$id": "https://example.com/wrapped.json",
+            "allOf": [{"$ref": "#/definitions/Address"}],
+            "definitions": {"Address": address_schema()}
+        }},
+        "additionalProperties": false,
+        "required": ["w"]
+    }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<HoldsHandWrittenWrappedAddress>(TargetDialect::Draft07);
     assert_eq!(expected, actual);
