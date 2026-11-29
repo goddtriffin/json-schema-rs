@@ -2488,6 +2488,71 @@ fn format_assertion_setting_asserts_in_2020_12() {
     assert_eq!(expected, actual);
 }
 
+/// `{"format":"uri-template"}` verdicts for `instances` in `version`, with `format` asserted.
+fn uri_template_verdicts(version: SpecVersion, instances: &[&str]) -> Vec<bool> {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .default_spec_version(version)
+        .format_mode(FormatMode::Assertion)
+        .build();
+    let schema: JsonSchema = schema_with(r#"{"format":"uri-template"}"#, &settings);
+    instances
+        .iter()
+        .map(|instance| validate_usable(&schema, &json!(instance)).is_ok())
+        .collect()
+}
+
+/// RFC 6570 section 2.1 with Verified Errata 6937, in every draft that defines `uri-template`:
+/// `'` is a literal, `<` is not, and `'` is still not a variable-name character.
+#[test]
+fn uri_template_apostrophe_literal_in_every_draft_defining_it() {
+    let instances: [&str; 4] = ["a'b", "{x}'s", "a<b", "{a'b}"];
+    let versions: [SpecVersion; 4] = [
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+    let expected: Vec<(SpecVersion, Vec<bool>)> = versions
+        .iter()
+        .map(|&version| (version, vec![true, true, false, false]))
+        .collect();
+    let actual: Vec<(SpecVersion, Vec<bool>)> = versions
+        .iter()
+        .map(|&version| (version, uri_template_verdicts(version, &instances)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Draft 4 does not define `uri-template`, so it is an unknown format there and ignored.
+#[test]
+fn uri_template_is_unknown_format_in_draft_4() {
+    let expected: Vec<bool> = vec![true, true];
+    let actual: Vec<bool> = uri_template_verdicts(SpecVersion::Draft04, &["a'b", "a<b"]);
+    assert_eq!(expected, actual);
+}
+
+/// Drafts 6 and 7 assert `format` by default, so `'` is checked without any setting.
+#[test]
+fn uri_template_apostrophe_literal_asserted_by_default_in_draft_7() {
+    let schema: JsonSchema = schema_in(r#"{"format":"uri-template"}"#, SpecVersion::Draft07);
+    let actual: (ValidationResult, ValidationResult) = (
+        validate_usable(&schema, &json!("a'b")),
+        validate_usable(&schema, &json!("a<b")),
+    );
+    let expected: (ValidationResult, ValidationResult) = (
+        Ok(()),
+        Err(vec![ValidationError::new(
+            ValidationErrorKind::InvalidFormat {
+                format: "uri-template".to_string(),
+                value: Value::String("a<b".to_string()),
+            },
+            root(),
+            kl("/format"),
+        )]),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn format_annotation_setting_ignores_in_draft_7() {
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()

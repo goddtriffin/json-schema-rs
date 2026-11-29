@@ -14,11 +14,6 @@
         "non-canonical Punycode that does not re-encode to itself is invalid",
         "right-to-left label mixing both digit types is invalid"
       ]
-    },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
-      ]
     }
   },
   "draft2020-12": {
@@ -36,18 +31,6 @@
         "non-canonical Punycode that does not re-encode to itself is invalid",
         "right-to-left label mixing both digit types is invalid"
       ]
-    },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
-      ]
-    }
-  },
-  "draft6": {
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
-      ]
     }
   },
   "draft7": {
@@ -64,11 +47,6 @@
         "left-to-right label containing a right-to-left letter is invalid",
         "non-canonical Punycode that does not re-encode to itself is invalid",
         "right-to-left label mixing both digit types is invalid"
-      ]
-    },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
       ]
     }
   }

@@ -15,11 +15,6 @@
         "right-to-left label mixing both digit types is invalid"
       ]
     },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
-      ]
-    },
     "optional/bignum.json": {
       "const comparison with high precision": [
         "a slightly larger decimal is invalid",
@@ -59,11 +54,6 @@
         "left-to-right label containing a right-to-left letter is invalid",
         "non-canonical Punycode that does not re-encode to itself is invalid",
         "right-to-left label mixing both digit types is invalid"
-      ]
-    },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
       ]
     },
     "optional/bignum.json": {
@@ -118,11 +108,6 @@
     }
   },
   "draft6": {
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
-      ]
-    },
     "optional/bignum.json": {
       "const comparison with high precision": [
         "a slightly larger decimal is invalid",
@@ -162,11 +147,6 @@
         "left-to-right label containing a right-to-left letter is invalid",
         "non-canonical Punycode that does not re-encode to itself is invalid",
         "right-to-left label mixing both digit types is invalid"
-      ]
-    },
-    "format-uri-template.json": {
-      "validation of URI-Templates": [
-        "an apostrophe in a literal is valid"
       ]
     },
     "optional/bignum.json": {
