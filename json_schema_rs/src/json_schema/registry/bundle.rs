@@ -2102,6 +2102,54 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- A root id fragment that is not URI syntax: no registry, so no bundle ---
+
+    /// The verdicts and bundle of a 2020-12 root whose `items` reference `x.json`, where
+    /// `x.json` is [`string_document`] of draft `schema` with the root id `id`.
+    fn root_id_bundle_result(
+        schema: &str,
+        id_keyword: &str,
+        id: &str,
+    ) -> Result<(Vec<bool>, Value), RoundTripError> {
+        original_verdicts_and_bundle(
+            &json!({"items": {"$ref": "x.json"}}),
+            &[(
+                "https://example.com/schemas/x.json",
+                string_document(schema, id_keyword, id),
+            )],
+            &[json!(["s"])],
+        )
+    }
+
+    /// The build error for the document root id `value`.
+    fn invalid_root_id(value: &str, reason: &str) -> Result<(Vec<bool>, Value), RoundTripError> {
+        Err(RoundTripError::Build(vec![RegistryError::InvalidUri {
+            value: value.to_string(),
+            reason: reason.to_string(),
+        }]))
+    }
+
+    #[test]
+    fn draft4_root_id_fragment_with_a_space_is_not_bundled() {
+        let expected = invalid_root_id("x.json#a b", "unexpected character at index 8");
+        let actual = root_id_bundle_result(DRAFT4, "id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_root_id_fragment_with_a_bad_escape_is_not_bundled() {
+        let expected = invalid_root_id("#a%zz", "invalid percent-encoded octet at index 2");
+        let actual = root_id_bundle_result(DRAFT7, "$id", "#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_root_id_fragment_with_a_space_is_not_bundled() {
+        let expected = invalid_root_id("x.json#a b", "unexpected character at index 8");
+        let actual = root_id_bundle_result(DRAFT2020, "$id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn draft7_undecodable_fragment_only_root_id_declares_no_anchor_and_is_dropped() {
         let expected: Value = json!({

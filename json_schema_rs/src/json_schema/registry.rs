@@ -27,8 +27,9 @@
 //! does not stop at the first: it reports every problem, one [`RegistryError`] each, in the
 //! order found ([`RegistryErrors`]). After a problem it carries on with what does not depend on
 //! it: a duplicate `$id` keeps the first declaration under that URI, a duplicate anchor the
-//! first location, a `$id` that is not a URI leaves its subschema in the parent resource, and an
-//! unsupported vocabulary leaves the resource in its fallback dialect.
+//! first location, a `$id` that is not a URI reference leaves its subschema in the parent
+//! resource and declares no anchor, and an unsupported vocabulary leaves the resource in its
+//! fallback dialect.
 //!
 //! **Scopes.** A consumer walking a schema carries the [`Scope`] (resource) it is in. Before
 //! looking at a node it calls [`Registry::enter`], which moves into the node's own resource when
@@ -83,11 +84,17 @@ pub(crate) fn parse_uri(text: &str) -> Result<Uri, String> {
 /// `reference` is not a URI reference, or is a relative path against a base without a
 /// hierarchical path (a `urn:`; a fragment-only reference always resolves).
 pub(crate) fn resolve_uri(base: &Uri, reference: &str) -> Result<Uri, String> {
-    let reference: IriRef<&str> = IriRef::parse(reference).map_err(|e| e.to_string())?;
+    let reference: IriRef<&str> = parse_uri_reference(reference)?;
     reference
         .resolve_against(&base.strip_fragment())
         .map(|resolved| resolved.normalize())
         .map_err(|e| e.to_string())
+}
+
+/// Parses the URI reference `reference` (an IRI reference: non-ASCII characters are allowed,
+/// RFC 3987 §2.2), fragment included, or says why it is not one.
+fn parse_uri_reference(reference: &str) -> Result<IriRef<&str>, String> {
+    IriRef::parse(reference).map_err(|e| e.to_string())
 }
 
 /// `uri` without its fragment.
@@ -258,7 +265,7 @@ pub type RegistryErrors = ErrorList<RegistryError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryError {
     /// A URI is not valid: the builder's base URI or a document URI given to it is not an
-    /// absolute URI, or a `$id` is not a valid URI reference.
+    /// absolute URI, or a `$id` is not a valid URI reference, its fragment included (`#a b`).
     InvalidUri {
         /// The string as written.
         value: String,
@@ -623,32 +630,44 @@ fn reads_id_anchors(dialect: Dialect) -> bool {
 /// part before `#` is `resource_part`), declares in that draft, beside what the enclosing draft
 /// reads: the resource is processed with its own dialect (2020-12 core §9.3.2), so a draft 4–7
 /// resource inside a 2019-09 or later one is named `a` by the fragment of its own id keyword
-/// (`$id`, or draft 4's `id`) when that names the same resource.
+/// (`$id`, or draft 4's `id`) when that names the same resource. A draft-4 `id` read here that is
+/// not a URI reference is an error, as `id` is: [`RegistryError::InvalidUri`].
 fn own_draft_anchor<'r>(
     node: Node<'r>,
     id: &'r str,
     resource_part: &str,
     dialect: Dialect,
-) -> Option<&'r str> {
-    if !reads_id_anchors(dialect) {
-        return None;
-    }
+) -> Result<Option<&'r str>, RegistryError> {
     // A `$ref` beside the id makes it ignored in this draft, its fragment included.
-    node.effective_id(dialect)?;
+    if !reads_id_anchors(dialect) || node.effective_id(dialect).is_none() {
+        return Ok(None);
+    }
     let own: &'r str = match dialect.id_keyword() {
+        // `id` itself, which the caller checked.
         "$id" => id,
-        keyword => node.get_str(keyword)?,
+        keyword => match node.get_str(keyword) {
+            Some(own) => {
+                parse_uri_reference(own).map_err(|reason| RegistryError::InvalidUri {
+                    value: own.to_string(),
+                    reason,
+                })?;
+                own
+            }
+            None => return Ok(None),
+        },
     };
-    let (own_resource, fragment) = own.split_once('#')?;
-    (own_resource == resource_part).then_some(fragment)
+    Ok(own
+        .split_once('#')
+        .and_then(|(own_resource, fragment)| (own_resource == resource_part).then_some(fragment)))
 }
 
 /// The anchor name a plain-name id `fragment` declares: the fragment percent-decoded, as a
 /// `$ref` fragment is before its anchor is looked up, so `x.json#%C3%A4` and `x.json#ä` both
-/// declare `ä`. A fragment that does not decode (a stray `%`, or bytes that are not UTF-8, as in
-/// `#%FF`) declares no anchor: no `$ref` can name it (a `$ref` fragment that does not decode is
-/// rejected), and keeping it as written would make it collide with, and be reached by, the
-/// fragment that decodes to the same text (`#%25FF`, which names `%FF`).
+/// declare `ä`. A fragment that does not decode to UTF-8 (`#%FF`, valid URI syntax) declares no
+/// anchor: no `$ref` can name it (a `$ref` fragment that does not decode is rejected), and
+/// keeping it as written would make it collide with, and be reached by, the fragment that
+/// decodes to the same text (`#%25FF`, which names `%FF`). A malformed escape (`#a%zz`) never
+/// gets here: the id is not a URI reference ([`RegistryError::InvalidUri`]).
 fn id_anchor_name(fragment: &str) -> Option<Cow<'_, str>> {
     fragment_to_pointer(fragment)
 }
@@ -1384,25 +1403,30 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 };
                 let mut anchor: Option<&str> = fragment.filter(|_| reads_id_anchors(dialect));
                 let base: &Uri = &self.registry.resources[parent_scope.0].uri;
-                let resolved: Option<Uri> = if resource_part.is_empty() {
-                    None
+                // The whole id is a URI reference, its fragment included (`#a b` is not one), in
+                // every draft, whether or not the draft reads the fragment.
+                let resolved: Result<Option<Uri>, String> = if resource_part.is_empty() {
+                    parse_uri_reference(id).map(|_| None)
                 } else {
-                    match resolve_uri(base, resource_part) {
-                        Ok(uri) => Some(without_fragment(&uri)),
-                        Err(reason) => {
-                            // The subschema stays in its parent's resource.
-                            self.errors.push(RegistryError::InvalidUri {
-                                value: id.to_string(),
-                                reason,
-                            });
-                            None
-                        }
-                    }
+                    resolve_uri(base, id).map(|uri| Some(without_fragment(&uri)))
                 };
+                let resolved: Option<Uri> = resolved.unwrap_or_else(|reason| {
+                    // The subschema stays in its parent's resource, and declares no anchor.
+                    self.errors.push(RegistryError::InvalidUri {
+                        value: id.to_string(),
+                        reason,
+                    });
+                    anchor = None;
+                    None
+                });
                 if let Some(uri) = resolved {
                     let node_dialect: Dialect = self.resource_dialect(node, document, dialect);
                     if anchor.is_none() {
-                        anchor = own_draft_anchor(node, id, resource_part, node_dialect);
+                        anchor = own_draft_anchor(node, id, resource_part, node_dialect)
+                            .unwrap_or_else(|error| {
+                                self.errors.push(error);
+                                None
+                            });
                     }
                     let pointer: Vec<String> = materialise(&paths, path);
                     scope = match self.existing_at(&uri, document, &pointer) {
@@ -3952,20 +3976,401 @@ mod tests {
     }
 
     #[test]
-    fn draft7_stray_percent_id_declares_no_anchor() {
+    fn draft7_id_with_a_bad_resource_part_declares_no_anchor() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "#a"}],
+            "definitions": {"raw": {"$id": "x%zz.json#a", "type": "string"}}
+        });
+        let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![
+            RegistryError::InvalidUri {
+                value: "x%zz.json#a".to_string(),
+                reason: "invalid percent-encoded octet at index 1".to_string(),
+            },
+            RegistryError::UnresolvableRef {
+                ref_str: "#a".to_string(),
+                location: "/allOf/0".to_string(),
+                target: "json-schema:///#a".to_string(),
+                reason: "no anchor \"a\" in \"json-schema:///\"".to_string(),
+            },
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_stray_percent_id_is_invalid_and_declares_no_anchor() {
         let root: Value = json!({
             "$schema": DRAFT7,
             "allOf": [{"$ref": "#a%25zz"}],
             "definitions": {"raw": {"$id": "#a%zz", "type": "string"}}
         });
         let actual: Result<bool, Vec<RegistryError>> = is_valid_alone(&root, &json!(1));
-        let expected: Result<bool, Vec<RegistryError>> =
-            Err(vec![RegistryError::UnresolvableRef {
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![
+            RegistryError::InvalidUri {
+                value: "#a%zz".to_string(),
+                reason: BAD_ESCAPE_AT_2.to_string(),
+            },
+            RegistryError::UnresolvableRef {
                 ref_str: "#a%25zz".to_string(),
                 location: "/allOf/0".to_string(),
                 target: "json-schema:///#a%25zz".to_string(),
                 reason: "no anchor \"a%zz\" in \"json-schema:///\"".to_string(),
+            },
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    // --- An id fragment that is not URI syntax is an invalid URI ---
+
+    const DRAFT2019: &str = "https://json-schema.org/draft/2019-09/schema";
+    const DRAFT2020: &str = "https://json-schema.org/draft/2020-12/schema";
+    /// Why `#a%zz` (and `x.json#a%zz` at index 8) is not a URI reference.
+    const BAD_ESCAPE_AT_2: &str = "invalid percent-encoded octet at index 2";
+    const BAD_ESCAPE_AT_8: &str = "invalid percent-encoded octet at index 8";
+    /// Why `#a b` (and `x.json#a b` at index 8) is not a URI reference.
+    const SPACE_AT_2: &str = "unexpected character at index 2";
+    const SPACE_AT_8: &str = "unexpected character at index 8";
+
+    /// The `InvalidUri` error for the id `value`, on every build path.
+    fn invalid_id_on_every_build_path(
+        value: &str,
+        reason: &str,
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let error = || {
+            Err(vec![RegistryError::InvalidUri {
+                value: value.to_string(),
+                reason: reason.to_string(),
+            }])
+        };
+        [error(), error(), error()]
+    }
+
+    /// A root of draft `schema` with a string subschema whose `id_keyword` is `id`.
+    fn subschema_id_root(schema: &str, id_keyword: &str, id: &str) -> Value {
+        json!({
+            "$schema": schema,
+            "definitions": {"a": {id_keyword: id, "type": "string"}}
+        })
+    }
+
+    /// [`verdicts_on_every_build_path`] for [`subschema_id_root`], with the instance `1`.
+    fn subschema_id_verdicts(
+        schema: &str,
+        id_keyword: &str,
+        id: &str,
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        verdicts_on_every_build_path(&subschema_id_root(schema, id_keyword, id), &[json!(1)])
+    }
+
+    #[test]
+    fn draft4_id_fragment_with_a_bad_escape_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a%zz", BAD_ESCAPE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT4, "id", "#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_fragment_with_a_space_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("x.json#a b", SPACE_AT_8);
+        let actual = subschema_id_verdicts(DRAFT4, "id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_id_fragment_with_a_space_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a b", SPACE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT6, "$id", "#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_id_fragment_with_a_bad_escape_after_a_path_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("x.json#a%zz", BAD_ESCAPE_AT_8);
+        let actual = subschema_id_verdicts(DRAFT6, "$id", "x.json#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_fragment_with_a_bad_escape_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a%zz", BAD_ESCAPE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT7, "$id", "#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_fragment_with_a_space_after_a_path_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("x.json#a b", SPACE_AT_8);
+        let actual = subschema_id_verdicts(DRAFT7, "$id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_with_a_second_hash_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a#b", SPACE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT7, "$id", "#a#b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_id_fragment_with_a_bad_escape_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a%zz", BAD_ESCAPE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT2019, "$id", "#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_id_fragment_with_a_space_after_a_path_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("x.json#a b", SPACE_AT_8);
+        let actual = subschema_id_verdicts(DRAFT2019, "$id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_id_fragment_with_a_space_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("#a b", SPACE_AT_2);
+        let actual = subschema_id_verdicts(DRAFT2020, "$id", "#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_id_fragment_with_a_bad_escape_after_a_path_is_an_invalid_uri() {
+        let expected = invalid_id_on_every_build_path("x.json#a%zz", BAD_ESCAPE_AT_8);
+        let actual = subschema_id_verdicts(DRAFT2020, "$id", "x.json#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_root_id_fragment_with_a_space_is_an_invalid_uri() {
+        let root: Value = json!({"$schema": DRAFT2020, "$id": "https://example.com/r.json#a b"});
+        let expected = invalid_id_on_every_build_path(
+            "https://example.com/r.json#a b",
+            "unexpected character at index 28",
+        );
+        let actual = verdicts_on_every_build_path(&root, &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_entry_with_an_id_fragment_with_a_space_is_an_invalid_uri() {
+        let root: JsonSchema = parse(&subschema_id_root(DRAFT7, "$id", "#a b"));
+        let expected: Result<Vec<String>, Vec<RegistryError>> =
+            Err(vec![RegistryError::InvalidUri {
+                value: "#a b".to_string(),
+                reason: SPACE_AT_2.to_string(),
             }]);
+        let actual = entry_pointer(&root, "json-schema:///#/definitions/a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_entry_with_an_id_fragment_with_a_bad_escape_is_an_invalid_uri() {
+        let root: JsonSchema = parse(&subschema_id_root(DRAFT2020, "$id", "#a%zz"));
+        let expected: Result<Vec<String>, Vec<RegistryError>> =
+            Err(vec![RegistryError::InvalidUri {
+                value: "#a%zz".to_string(),
+                reason: BAD_ESCAPE_AT_2.to_string(),
+            }]);
+        let actual = entry_pointer(&root, "json-schema:///#/definitions/a");
+        assert_eq!(expected, actual);
+    }
+
+    // The opposites: a fragment that is URI (IRI) syntax builds.
+
+    #[test]
+    fn draft7_non_ascii_and_encoded_id_fragments_build() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "allOf": [{"$ref": "#ä"}, {"$ref": "#a%20b"}],
+            "definitions": {
+                "raw": {"$id": "#ä", "type": "string"},
+                "encoded": {"$id": "#a%20b", "minLength": 2}
+            }
+        });
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [
+            Ok(vec![false, true, false]),
+            Ok(vec![false, true, false]),
+            Ok(vec![false, true, false]),
+        ];
+        let actual = verdicts_on_every_build_path(&root, &[json!(1), json!("ab"), json!("a")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_non_ascii_and_undecodable_id_fragments_build() {
+        let root: Value = json!({
+            "$schema": DRAFT2020,
+            "$defs": {
+                "raw": {"$id": "#ä", "type": "string"},
+                "undecodable": {"$id": "x.json#%FF", "type": "string"}
+            }
+        });
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] =
+            [Ok(vec![true]), Ok(vec![true]), Ok(vec![true])];
+        let actual = verdicts_on_every_build_path(&root, &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    // An id beside `$ref` in drafts 4 to 7 is ignored, so it is not checked either.
+
+    /// A root of draft `schema` whose `allOf` holds a `$ref` to a string subschema beside the
+    /// `id_keyword` `id`.
+    fn id_beside_ref_root(schema: &str, id_keyword: &str, id: &str) -> Value {
+        json!({
+            "$schema": schema,
+            "allOf": [{id_keyword: id, "$ref": "#/definitions/s"}],
+            "definitions": {"s": {"type": "string"}}
+        })
+    }
+
+    #[test]
+    fn draft4_id_fragment_with_a_space_beside_ref_is_ignored() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] =
+            [Ok(vec![false]), Ok(vec![false]), Ok(vec![false])];
+        let actual =
+            verdicts_on_every_build_path(&id_beside_ref_root(DRAFT4, "id", "#a b"), &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_id_fragment_with_a_bad_escape_beside_ref_is_ignored() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] =
+            [Ok(vec![false]), Ok(vec![false]), Ok(vec![false])];
+        let actual = verdicts_on_every_build_path(
+            &id_beside_ref_root(DRAFT6, "$id", "x.json#a%zz"),
+            &[json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_fragment_with_a_space_beside_ref_is_ignored() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] =
+            [Ok(vec![false]), Ok(vec![false]), Ok(vec![false])];
+        let actual =
+            verdicts_on_every_build_path(&id_beside_ref_root(DRAFT7, "$id", "#a b"), &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_bad_resource_part_beside_ref_is_ignored() {
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] =
+            [Ok(vec![false]), Ok(vec![false]), Ok(vec![false])];
+        let actual = verdicts_on_every_build_path(
+            &id_beside_ref_root(DRAFT7, "$id", "x%zz.json#a"),
+            &[json!(1)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2020_id_fragment_with_a_space_beside_ref_is_an_invalid_uri() {
+        let root: Value = json!({
+            "$schema": DRAFT2020,
+            "allOf": [{"$id": "#a b", "$ref": "#/$defs/s"}],
+            "$defs": {"s": {"type": "string"}}
+        });
+        let expected = invalid_id_on_every_build_path("#a b", SPACE_AT_2);
+        let actual = verdicts_on_every_build_path(&root, &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    // A draft 4–7 resource inside a 2020-12 root.
+
+    /// Whether `1` is valid against a 2020-12 root that references `#/$defs/x`, a string
+    /// resource of draft `schema` with `"$id": "x.json"` and the `id_keyword` `id`, or the
+    /// build errors.
+    fn embedded_id_verdict(
+        schema: &str,
+        id_keyword: &str,
+        id: &str,
+    ) -> Result<bool, Vec<RegistryError>> {
+        is_valid_alone(
+            &encoded_anchor_root("#/$defs/x", schema, id_keyword, id),
+            &json!(1),
+        )
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_with_an_own_id_fragment_with_a_space_is_an_invalid_uri() {
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![RegistryError::InvalidUri {
+            value: "x.json#a b".to_string(),
+            reason: SPACE_AT_8.to_string(),
+        }]);
+        let actual = embedded_id_verdict(DRAFT4, "id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_with_an_own_id_of_another_resource_with_a_bad_escape_is_an_invalid_uri()
+     {
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![RegistryError::InvalidUri {
+            value: "y.json#a%zz".to_string(),
+            reason: BAD_ESCAPE_AT_8.to_string(),
+        }]);
+        let actual = embedded_id_verdict(DRAFT4, "id", "y.json#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_with_a_non_ascii_own_id_fragment_builds() {
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        let actual = embedded_id_verdict(DRAFT4, "id", "x.json#ä");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_resource_in_a_2020_root_with_an_id_fragment_with_a_bad_escape_is_an_invalid_uri() {
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![RegistryError::InvalidUri {
+            value: "x.json#a%zz".to_string(),
+            reason: BAD_ESCAPE_AT_8.to_string(),
+        }]);
+        let actual = embedded_id_verdict(DRAFT6, "$id", "x.json#a%zz");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_resource_in_a_2020_root_with_an_id_fragment_with_a_space_is_an_invalid_uri() {
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![RegistryError::InvalidUri {
+            value: "x.json#a b".to_string(),
+            reason: SPACE_AT_8.to_string(),
+        }]);
+        let actual = embedded_id_verdict(DRAFT7, "$id", "x.json#a b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_resource_in_a_2020_root_ignores_its_own_id_beside_ref() {
+        let root: Value = json!({
+            "$ref": "#/$defs/x",
+            "$defs": {"x": {
+                "$schema": DRAFT4,
+                "$id": "x.json",
+                "id": "x.json#a b",
+                "$ref": "#/definitions/s",
+                "definitions": {"s": {"type": "string"}}
+            }}
+        });
+        let expected: Result<bool, Vec<RegistryError>> = Ok(false);
+        let actual = is_valid_alone(&root, &json!(1));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_resource_in_a_2020_root_checks_its_id_beside_ref_as_the_root_reads_it() {
+        let root: Value = json!({
+            "$ref": "#/$defs/x",
+            "$defs": {"x": {
+                "$schema": DRAFT7,
+                "$id": "x.json#a b",
+                "$ref": "#/$defs/s"
+            }, "s": {"type": "string"}}
+        });
+        let expected: Result<bool, Vec<RegistryError>> = Err(vec![RegistryError::InvalidUri {
+            value: "x.json#a b".to_string(),
+            reason: SPACE_AT_8.to_string(),
+        }]);
+        let actual = is_valid_alone(&root, &json!(1));
         assert_eq!(expected, actual);
     }
 
