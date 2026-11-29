@@ -2,7 +2,7 @@
 
 use super::stderr::write_stderr_line;
 use json_schema_rs::sanitizers::{sanitize_output_relative, sanitize_path_component};
-use json_schema_rs::{DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
+use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -55,7 +55,11 @@ pub(crate) fn print_dialect_warnings(
     let known: BTreeSet<&str> = documents
         .iter()
         .flat_map(|(_, schema, uri)| {
-            let id: Option<&str> = schema.as_object().and_then(|o| o.id.as_deref());
+            // A document root is named in its own draft's id keyword (draft 4's `id`).
+            let id: Option<&str> = schema.as_object().and_then(|o| {
+                let dialect: Dialect = resolve_dialect(o, schema_settings).ok()?.dialect;
+                o.id_in(dialect)
+            });
             uri.iter().copied().chain(id)
         })
         .map(|uri| uri.trim_end_matches('#'))

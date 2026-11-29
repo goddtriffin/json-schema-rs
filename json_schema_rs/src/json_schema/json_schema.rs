@@ -1364,8 +1364,20 @@ impl JsonSchema {
     }
 
     /// The identifier this schema writes in `dialect`'s id keyword: [`id`](Self::id) (`$id`),
-    /// or draft 4's `id`, which the model keeps in [`extensions`](Self::extensions).
-    pub(crate) fn id_in(&self, dialect: Dialect) -> Option<&str> {
+    /// or draft 4's `id`, which the model keeps in [`extensions`](Self::extensions). A document
+    /// root is named in its own [`dialect`](Self::dialect)'s keyword: `id_in(schema.dialect())`.
+    ///
+    /// ```
+    /// use json_schema_rs::JsonSchema;
+    ///
+    /// let schema: JsonSchema = serde_json::from_str(
+    ///     r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"https://example.com/a","$id":"https://example.com/b"}"#,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(Some("https://example.com/a"), schema.id_in(schema.dialect()));
+    /// ```
+    #[must_use]
+    pub fn id_in(&self, dialect: Dialect) -> Option<&str> {
         match dialect.id_keyword() {
             "$id" => self.id.as_deref(),
             keyword => self.extensions.get(keyword).and_then(Value::as_str),

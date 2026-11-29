@@ -3917,6 +3917,111 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
+    /// The `id` arguments of the `#[json_schema(...)]` attributes generated for `json`, in order.
+    fn generated_id_attributes(json: &str) -> Vec<String> {
+        let schema: Schema = Schema::try_from(json).unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &default_settings()).unwrap();
+        let code: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        code.lines()
+            .filter(|line: &&str| line.starts_with("#[json_schema(") && line.contains("id = "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `{"o": <ref>}` under a root of `root_draft`, with the definition `x` (`definitions` in
+    /// draft 4, else `$defs`) an embedded resource of `child_draft` written with `ids` beside
+    /// `"type": "object"` and a property `p`.
+    fn embedded_resource_document(root_draft: &str, child_draft: &str, ids: &str) -> String {
+        let container: &str = if root_draft.contains("draft-04") {
+            "definitions"
+        } else {
+            "$defs"
+        };
+        format!(
+            r##"{{"$schema":"{root_draft}","type":"object","properties":{{"o":{{"$ref":"#/{container}/x"}}}},"{container}":{{"x":{{"$schema":"{child_draft}",{ids},"type":"object","properties":{{"p":{{"type":"string"}}}}}}}}}}"##
+        )
+    }
+
+    const D4: &str = "http://json-schema.org/draft-04/schema#";
+    const D7: &str = "http://json-schema.org/draft-07/schema#";
+    const D2020: &str = "https://json-schema.org/draft/2020-12/schema";
+
+    #[test]
+    fn an_embedded_resource_is_named_by_its_enclosing_drafts_id_keyword() {
+        let x: &str = r#"#[json_schema(id = "https://example.com/x.json")]"#;
+        let y: &str = r#"#[json_schema(id = "https://example.com/y.json")]"#;
+        let cases: [(&str, &str, &str); 12] = [
+            // A draft-4 resource in a 2020-12 document is named by `$id`, not `id`.
+            (D2020, D4, r#""$id":"https://example.com/x.json""#),
+            (D2020, D4, r#""id":"https://example.com/y.json""#),
+            (
+                D2020,
+                D4,
+                r#""$id":"https://example.com/x.json","id":"https://example.com/y.json""#,
+            ),
+            // A 2020-12 or draft-7 resource in a draft-4 document is named by `id`, not `$id`.
+            (D4, D2020, r#""id":"https://example.com/y.json""#),
+            (D4, D2020, r#""$id":"https://example.com/x.json""#),
+            (
+                D4,
+                D2020,
+                r#""$id":"https://example.com/x.json","id":"https://example.com/y.json""#,
+            ),
+            (D4, D7, r#""id":"https://example.com/y.json""#),
+            (D4, D7, r#""$id":"https://example.com/x.json""#),
+            // The same draft inside and out.
+            (D4, D4, r#""id":"https://example.com/y.json""#),
+            (D4, D4, r#""$id":"https://example.com/x.json""#),
+            (D2020, D2020, r#""$id":"https://example.com/x.json""#),
+            (D2020, D2020, r#""id":"https://example.com/y.json""#),
+        ];
+        let expected: Vec<Vec<String>> = [
+            vec![x],
+            vec![],
+            vec![x],
+            vec![y],
+            vec![],
+            vec![y],
+            vec![y],
+            vec![],
+            vec![y],
+            vec![],
+            vec![x],
+            vec![],
+        ]
+        .into_iter()
+        .map(|ids: Vec<&str>| ids.into_iter().map(str::to_string).collect())
+        .collect();
+        let actual: Vec<Vec<String>> = cases
+            .iter()
+            .map(|(root, child, ids)| {
+                generated_id_attributes(&embedded_resource_document(root, child, ids))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_embedded_draft_4_resource_reached_by_uri_is_named_by_its_dollar_id() {
+        let expected: Vec<String> =
+            vec![r#"#[json_schema(id = "https://example.com/x.json")]"#.to_string()];
+        let actual: Vec<String> = generated_id_attributes(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"o":{"$ref":"https://example.com/x.json"}},"$defs":{"x":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://example.com/x.json","type":"object","properties":{"p":{"type":"string"}}}}}"#,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_4_dollar_id_inside_an_embedded_draft_4_resource_names_nothing() {
+        let expected: Vec<String> =
+            vec![r#"#[json_schema(id = "https://example.com/x.json")]"#.to_string()];
+        let actual: Vec<String> = generated_id_attributes(
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"o":{"$ref":"#/$defs/x"}},"$defs":{"x":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://example.com/x.json","type":"object","properties":{"p":{"$ref":"#/definitions/n"}},"definitions":{"n":{"$id":"https://example.com/n.json","type":"object","properties":{"q":{"type":"string"}}}}}}}"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn additional_properties_false_emits_deny_unknown_fields() {
         let json = r#"{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}"#;

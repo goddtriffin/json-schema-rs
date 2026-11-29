@@ -910,7 +910,7 @@ impl<'r> Builder<'_, 'r> {
                     || (is_seed
                         && !had_ref
                         && !c.skips(skip::ANNOTATIONS)
-                        && has_annotations(s, self.registry.dialect(c.scope)))
+                        && has_annotations(s, id_annotation(&c, self.registry)))
                     || (self.settings.validates()
                         && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
                     || (self.rust_types && s.extensions.contains_key(RUST_TYPE)));
@@ -2057,13 +2057,24 @@ fn has_keyword_entries(s: &JsonSchema, keyword: &str, dialect: Dialect) -> bool 
         }
 }
 
-fn has_annotations(s: &JsonSchema, dialect: Dialect) -> bool {
+/// Whether `s` carries an annotation, `id` being its [`id_annotation`].
+fn has_annotations(s: &JsonSchema, id: Option<&str>) -> bool {
     s.title.is_some()
         || s.description.is_some()
         || s.comment.is_some()
         || s.examples.is_some()
         || s.deprecated.is_some()
-        || s.id_in(dialect).is_some()
+        || id.is_some()
+}
+
+/// The identifier `c`'s schema writes: the one that names the resource it is the root of, in
+/// the enclosing resource's id keyword (2020-12 core §9.3), so a draft-4 resource embedded in a
+/// 2020-12 document is named by its `$id`; otherwise (a fragment-only id, or an id a `$ref`
+/// beside it makes ignored) the one in its own dialect's id keyword.
+fn id_annotation<'a>(c: &'a Conjunct<'_>, registry: &'a Registry<'_>) -> Option<&'a str> {
+    registry
+        .resource_id(c.scope, &c.pointer)
+        .or_else(|| c.schema.id_in(registry.dialect(c.scope)))
 }
 
 /// Whether `s` contributes only `type` (given `skip_bits`).
@@ -2177,7 +2188,7 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
             a.deprecated = s.deprecated;
         }
         if a.id.is_none() {
-            a.id = s.id_in(registry.dialect(c.scope)).map(str::to_string);
+            a.id = id_annotation(c, registry).map(str::to_string);
         }
         if defaults && a.default.is_none() {
             a.default.clone_from(&s.default_value);

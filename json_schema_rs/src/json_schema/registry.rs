@@ -542,6 +542,9 @@ struct Resource {
     dynamic_anchors: HashMap<String, Vec<String>>,
     /// `$id` as written on a schema directly in this resource → the resource it declares.
     child_ids: HashMap<String, Scope>,
+    /// The identifier as written that names this resource, in the enclosing resource's id
+    /// keyword (2020-12 core §9.3): `None` for a document retrieved without one.
+    id: Option<Box<str>>,
     /// `$ref` as written in this resource → its target.
     refs: HashMap<String, Target>,
 }
@@ -1316,6 +1319,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             anchors: HashMap::new(),
             dynamic_anchors: HashMap::new(),
             child_ids: HashMap::new(),
+            id: None,
             refs: HashMap::new(),
         });
         if !duplicate {
@@ -1363,6 +1367,17 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         let own: Dialect = self.dialect_for_schema_uri(node.schema_uri(), dialect);
         settings.apply_overrides(own)
+    }
+
+    /// Records `id`, as written in the enclosing resource's id keyword, as the name of the
+    /// resource `scope` (the first such name wins) and as a child of `parent_scope`.
+    fn name_resource(&mut self, scope: Scope, parent_scope: Scope, id: &str) {
+        self.registry.resources[scope.0]
+            .id
+            .get_or_insert_with(|| id.into());
+        self.registry.resources[parent_scope.0]
+            .child_ids
+            .insert(id.to_string(), scope);
     }
 
     /// Walks every schema position under `node` (at `base_pointer` in `document`, whose parent
@@ -1435,9 +1450,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                         Some(existing) => existing,
                         None => self.add_resource(uri, document, pointer, node_dialect),
                     };
-                    self.registry.resources[parent_scope.0]
-                        .child_ids
-                        .insert(id.to_string(), scope);
+                    self.name_resource(scope, parent_scope, id);
                 }
                 // Named as a `$ref` fragment names it: percent-decoded (`%C3%A4` is `ä`).
                 if let Some(name) = anchor.and_then(id_anchor_name)
@@ -2289,6 +2302,19 @@ impl<'a> Registry<'a> {
             Some(id) => resource.child_ids.get(id).copied().unwrap_or(scope),
             None => scope,
         }
+    }
+
+    /// The identifier as written that names the resource `scope` is in, when the schema at
+    /// `pointer` (JSON Pointer within its document) is that resource's root: read in the
+    /// enclosing resource's id keyword, as the resource was opened (2020-12 core §9.3), so a
+    /// draft-4 resource inside a 2020-12 one is named by its `$id`, and a 2020-12 resource
+    /// inside a draft-4 one by its `id`.
+    pub(crate) fn resource_id(&self, scope: Scope, pointer: &str) -> Option<&str> {
+        let resource: &Resource = &self.resources[scope.0];
+        let id: &str = resource.id.as_deref()?;
+        (JsonPointer::from_segments(resource.pointer.iter().map(String::as_str)).as_str()
+            == pointer)
+            .then_some(id)
     }
 
     /// The dialect of the resource `scope` is in.

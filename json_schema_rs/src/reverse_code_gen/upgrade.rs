@@ -32,7 +32,9 @@
 //! [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read
-//! here: it follows the rules of embedded resources. Neither is a schema held under a key no
+//! here: it follows the rules of embedded resources. Only the keyword that names it is the
+//! enclosing draft's (2020-12 core §9.3), so in draft 4 its `id` becomes `$id`, as the `id` of
+//! a standalone draft-4 resource does. Neither is a schema held under a key no
 //! draft defines. The draft-level rules that are not keywords (draft-4 integers, asserted
 //! `format` and content keywords) are not converted, as the converter does not convert them
 //! either.
@@ -143,7 +145,8 @@ struct Changes {
 
 /// Rewrites `schema` into the 2020-12 shape that reads as its own `$schema` says, and drops that
 /// `$schema`, when it names a draft this crate knows and `schema` is not a schema resource (a
-/// resource keeps its `$schema` and is embedded whole). Otherwise `schema` is left as it is.
+/// resource keeps its `$schema` and is embedded whole, its draft-4 `id` moved into the model's
+/// `$id`). Otherwise `schema` is left as it is.
 ///
 /// Returns an [`ReverseCodeGenError::UnrepresentableKeyword`] for each ref to a dropped
 /// location that holds no schema, its pointer relative to `schema`, written for `target`.
@@ -159,11 +162,18 @@ pub(super) fn read_in_own_draft(
         return Vec::new();
     };
     let dialect: Dialect = Dialect::for_spec_version(source);
-    // A schema its draft's id keyword (draft-04 `id`) names a resource is left as written.
+    // A schema its draft's id keyword (draft-04 `id`) names a resource is left as written,
+    // except for that keyword: the enclosing document's draft names an embedded resource
+    // (2020-12 core §9.3), and the model's is `$id`.
     if schema
         .id_in(dialect)
         .is_some_and(resource_uri::starts_resource)
     {
+        if dialect.id_keyword() == "id"
+            && let Some(Value::String(id)) = schema.extensions.remove("id")
+        {
+            schema.id = Some(id);
+        }
         return Vec::new();
     }
     let mut original: Value = match serde_json::to_value(&*schema) {
@@ -315,6 +325,7 @@ fn walk(
         // A subschema with its own `$schema` is read by the rules of embedded resources, not
         // converted here.
         if !root_node && object.contains_key("$schema") {
+            name_embedded_resource_by_model_id(object, dialect);
             units[unit].moves.insert(old, Moved::To(new));
             continue;
         }
@@ -560,6 +571,25 @@ fn resource_id(object: &Map<String, Value>, dialect: Dialect) -> Option<String> 
         .and_then(Value::as_str)
         .filter(|id: &&str| resource_uri::starts_resource(id))
         .map(str::to_string)
+}
+
+/// Spells the identifier of `object`, a subschema with a `$schema` of its own left as written
+/// inside a schema read as `dialect`, with the model's `$id` when `dialect`'s id keyword (draft
+/// 4's `id`) names it a resource: the enclosing draft's keyword names an embedded resource
+/// (2020-12 core §9.3), so a `$id` beside a draft-4 `id` named nothing, and is dropped.
+fn name_embedded_resource_by_model_id(object: &mut Map<String, Value>, dialect: Dialect) {
+    let keyword: &str = dialect.id_keyword();
+    if keyword == "$id"
+        || !object
+            .get(keyword)
+            .and_then(Value::as_str)
+            .is_some_and(resource_uri::starts_resource)
+    {
+        return;
+    }
+    if let Some(id) = object.remove(keyword) {
+        object.insert("$id".to_string(), id);
+    }
 }
 
 /// Rewrites the keywords of the schema object `object`, read as `dialect`, into the 2020-12
@@ -1446,32 +1476,46 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_04_id_read_by_serde_is_kept_as_written() {
+    fn a_draft_04_id_read_by_serde_names_a_resource_kept_whole() {
         let standalone: JsonSchema = serde_json::from_value(json!({
             "$schema": DRAFT_04,
             "id": "https://example.com/s.json",
             "type": "integer"
         }))
         .expect("a schema");
-        let mut generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings {
-            dialect: Some(TargetDialect::Draft07),
-            ..ReverseCodeGenSettings::default()
-        });
-        let inlined: JsonSchema = generator.inline_subschema(standalone);
-        let root: JsonSchema = JsonSchema {
-            type_: Some(JsonType::Object.into()),
-            properties: [("s".to_string(), inlined.into())].into_iter().collect(),
-            ..JsonSchema::default()
+        let written = |target: TargetDialect| -> Result<Value, Vec<ReverseCodeGenError>> {
+            let mut generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings {
+                dialect: Some(target),
+                ..ReverseCodeGenSettings::default()
+            });
+            let inlined: JsonSchema = generator.inline_subschema(standalone.clone());
+            let root: JsonSchema = JsonSchema {
+                type_: Some(JsonType::Object.into()),
+                properties: [("s".to_string(), inlined.into())].into_iter().collect(),
+                ..JsonSchema::default()
+            };
+            generator
+                .into_root_schema(root)
+                .map(|generated: GeneratedSchema| generated.to_value())
         };
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
-            "$schema": DRAFT_07,
-            "type": "object",
-            "definitions": {"Inlined": {"id": "https://example.com/s.json", "type": "integer"}},
-            "properties": {"s": {"$ref": "#/definitions/Inlined"}}
-        }));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = generator
-            .into_root_schema(root)
-            .map(|generated: GeneratedSchema| generated.to_value());
+        let expected: [Result<Value, Vec<ReverseCodeGenError>>; 2] = [
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft07,
+                keyword: "$schema".to_string(),
+                pointer: "/properties/s".to_string(),
+            }]),
+            Ok(json!({
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "properties": {"s": {
+                    "$schema": DRAFT_04,
+                    "$id": "https://example.com/s.json",
+                    "type": "integer"
+                }}
+            })),
+        ];
+        let actual: [Result<Value, Vec<ReverseCodeGenError>>; 2] =
+            [TargetDialect::Draft07, TargetDialect::Draft202012].map(written);
         assert_eq!(expected, actual);
     }
 
@@ -2259,6 +2303,277 @@ mod tests {
         let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::OpenApi31,
             &draft_07_ref_to_an_ignored_sibling(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Every target, `OpenAPI` included.
+    const ALL_TARGETS: [TargetDialect; 7] = [
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+        TargetDialect::Draft202012,
+        TargetDialect::OpenApi30,
+        TargetDialect::OpenApi31,
+    ];
+
+    /// A draft-4 resource named by `id`, with a ref into its own `definitions`.
+    fn draft_04_resource(id: &str) -> Value {
+        json!({
+            "$schema": DRAFT_04,
+            "id": id,
+            "definitions": {"A": {"type": "integer"}},
+            "properties": {"x": {"$ref": "#/definitions/A"}}
+        })
+    }
+
+    /// The instances [`draft_04_resource`] tells apart: valid, valid, valid, invalid.
+    fn draft_04_resource_instances() -> [Value; 4] {
+        [json!(1), json!("s"), json!({"x": 1}), json!({"x": "s"})]
+    }
+
+    /// One target's outcome: the verdicts against the model and the document and their dangling
+    /// refs, or the errors.
+    type Outcome = Result<([Vec<bool>; 2], [Vec<String>; 2]), Vec<ReverseCodeGenError>>;
+
+    /// For each of [`ALL_TARGETS`], what `standalone` inlined as `s` gives: whether each
+    /// `{"s": instance}` is valid against the model and against the document, and the dangling
+    /// refs of each (none for `OpenAPI` 3.0, which is no JSON Schema document); or the errors.
+    fn outcomes(standalone: &Value, instances: &[Value]) -> Vec<Outcome> {
+        ALL_TARGETS
+            .iter()
+            .map(|target: &TargetDialect| {
+                let generated: GeneratedSchema = generated(*target, standalone)?;
+                let written: [Value; 2] = [
+                    serde_json::to_value(generated.schema()).expect("json"),
+                    generated.to_value(),
+                ];
+                let verdicts: [Vec<bool>; 2] = written.clone().map(|schema: Value| {
+                    let schema: Schema =
+                        Schema::try_from(schema.to_string().as_str()).expect("a schema");
+                    instances
+                        .iter()
+                        .map(|instance: &Value| {
+                            crate::validate(&schema, &json!({"s": instance})).is_ok()
+                        })
+                        .collect()
+                });
+                let dangling: [Vec<String>; 2] = written
+                    .map(|schema: Value| crate::reverse_code_gen::tests::dangling_refs(&schema));
+                Ok((verdicts, dangling))
+            })
+            .collect()
+    }
+
+    /// What [`outcomes`] gives for a draft-4 resource embedded at `pointer` (the standalone's
+    /// `s`, or a subschema in it) on each target: the verdicts of the resource itself where the
+    /// target can embed a draft-4 resource, else its `$schema` is unrepresentable.
+    fn embedded_draft_04_outcomes(pointer: &str, verdicts: &[bool]) -> Vec<Outcome> {
+        let unrepresentable = |dialect: TargetDialect, keywords: &[&str]| {
+            Err(keywords
+                .iter()
+                .map(
+                    |keyword: &&str| ReverseCodeGenError::UnrepresentableKeyword {
+                        dialect,
+                        keyword: (*keyword).to_string(),
+                        pointer: pointer.replace("{defs}", "/components/schemas"),
+                    },
+                )
+                .collect())
+        };
+        let definitions = |defs: &str| -> String { pointer.replace("{defs}", defs) };
+        let embeds = Ok((
+            [verdicts.to_vec(), verdicts.to_vec()],
+            [Vec::new(), Vec::new()],
+        ));
+        vec![
+            embeds.clone(),
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft06,
+                keyword: "$schema".to_string(),
+                pointer: definitions("/definitions"),
+            }]),
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft07,
+                keyword: "$schema".to_string(),
+                pointer: definitions("/definitions"),
+            }]),
+            embeds.clone(),
+            embeds.clone(),
+            unrepresentable(TargetDialect::OpenApi30, &["$schema", "$id", "definitions"]),
+            embeds,
+        ]
+    }
+
+    #[test]
+    fn a_standalone_draft_04_resource_named_by_id_reads_the_same_on_every_target() {
+        let standalone: Value = draft_04_resource("https://example.com/s.json");
+        let instances: [Value; 4] = draft_04_resource_instances();
+        let original: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
+        let own: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| crate::validate(&original, instance).is_ok())
+            .collect();
+        let expected = (
+            vec![true, true, true, false],
+            embedded_draft_04_outcomes("/properties/s", &[true, true, true, false]),
+        );
+        let actual = (own, outcomes(&standalone, &instances));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_draft_04_resource_named_by_id_reads_the_same_on_every_target() {
+        let standalone: Value = json!({
+            "$schema": DRAFT_04,
+            "properties": {"r": draft_04_resource("https://example.com/r.json")}
+        });
+        let instances: Vec<Value> = draft_04_resource_instances()
+            .into_iter()
+            .map(|instance: Value| json!({"r": instance}))
+            .collect();
+        let expected =
+            embedded_draft_04_outcomes("{defs}/Inlined/properties/r", &[true, true, true, false]);
+        let actual = outcomes(&standalone, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_resource_is_named_by_the_enclosing_drafts_id_keyword() {
+        let resource = |id_keyword: &str| -> Value {
+            json!({
+                "$schema": DRAFT_04,
+                id_keyword: "https://example.com/s.json",
+                "definitions": {"A": {"type": "integer"}},
+                "properties": {"x": {"$ref": "#/definitions/A"}}
+            })
+        };
+        let expected: [Result<Value, Vec<ReverseCodeGenError>>; 2] = [
+            Ok(json!({
+                "$schema": DRAFT_04,
+                "type": "object",
+                "properties": {"s": resource("id")}
+            })),
+            Ok(json!({
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "properties": {"s": resource("$id")}
+            })),
+        ];
+        let standalone: Value = draft_04_resource("https://example.com/s.json");
+        let actual: [Result<Value, Vec<ReverseCodeGenError>>; 2] =
+            [TargetDialect::Draft04, TargetDialect::Draft202012]
+                .map(|target: TargetDialect| document(target, &standalone));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_draft_04_resource_is_named_by_dollar_id_in_the_model_and_id_in_draft_04() {
+        let nested = |id_keyword: &str| -> Value {
+            json!({
+                "$schema": DRAFT_04,
+                id_keyword: "https://example.com/r.json",
+                "definitions": {"A": {"type": "integer"}},
+                "properties": {"x": {"$ref": "#/definitions/A"}}
+            })
+        };
+        let standalone: Value = json!({
+            "$schema": DRAFT_04,
+            "properties": {"r": {
+                "$schema": DRAFT_04,
+                "$id": "https://example.com/ignored.json",
+                "id": "https://example.com/r.json",
+                "definitions": {"A": {"type": "integer"}},
+                "properties": {"x": {"$ref": "#/definitions/A"}}
+            }}
+        });
+        let expected: [Value; 3] = [
+            json!({
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "$defs": {"Inlined": {"properties": {"r": nested("$id")}}},
+                "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+            }),
+            json!({
+                "$schema": DRAFT_04,
+                "type": "object",
+                "definitions": {"Inlined": {"properties": {"r": nested("id")}}},
+                "properties": {"s": {"$ref": "#/definitions/Inlined"}}
+            }),
+            json!({
+                "$schema": DRAFT_2020_12,
+                "type": "object",
+                "$defs": {"Inlined": {"properties": {"r": nested("$id")}}},
+                "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+            }),
+        ];
+        let actual: [Value; 3] = [
+            model(TargetDialect::Draft202012, &standalone),
+            document(TargetDialect::Draft04, &standalone).expect("a document"),
+            document(TargetDialect::Draft202012, &standalone).expect("a document"),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_draft_07_resource_in_a_draft_04_schema_is_named_by_its_id() {
+        let standalone: Value = json!({
+            "$schema": DRAFT_04,
+            "properties": {"r": {
+                "$schema": DRAFT_07,
+                "id": "https://example.com/r.json",
+                "$id": "https://example.com/ignored.json",
+                "items": [{"type": "integer"}]
+            }}
+        });
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": {
+                "$schema": DRAFT_07,
+                "$id": "https://example.com/r.json",
+                "items": [{"type": "integer"}]
+            }}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(TargetDialect::Draft202012, &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_draft_04_subschema_with_a_fragment_id_keeps_its_id() {
+        let nested: Value = json!({"$schema": DRAFT_04, "id": "#a", "type": "integer"});
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": nested.clone()}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({"$schema": DRAFT_04, "properties": {"r": nested}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_draft_04_resource_in_a_draft_07_schema_keeps_its_dollar_id_and_id() {
+        let nested: Value = json!({
+            "$schema": DRAFT_04,
+            "$id": "https://example.com/r.json",
+            "id": "https://example.com/other.json",
+            "items": [{"type": "integer"}]
+        });
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
+            "type": "object",
+            "$defs": {"Inlined": {"properties": {"r": nested.clone()}}},
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: Value = model(
+            TargetDialect::Draft202012,
+            &json!({"$schema": DRAFT_07, "properties": {"r": nested}}),
         );
         assert_eq!(expected, actual);
     }
