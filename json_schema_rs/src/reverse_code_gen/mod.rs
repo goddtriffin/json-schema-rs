@@ -14,6 +14,7 @@ mod recursive_refs;
 mod ref_tails;
 mod resource_uri;
 mod settings;
+mod unknown_keywords;
 mod upgrade;
 
 pub use error::{ReverseCodeGenError, ReverseCodeGenResult};
@@ -2632,15 +2633,16 @@ fn finish_document(
     ref_tails::convert_ref_tails(target, path, &mut body_json, &mut definitions_json);
     let mut pass: dialect::Converter<'_> =
         dialect::Converter::new(target, errors).with_root_siblings(root_siblings);
-    let mut target_json: serde_json::Value = pass.convert(body_json, "", true);
+    let mut target_json: serde_json::Value = pass.convert(body_json, None, "", true);
     let mut target_definitions: serde_json::Map<String, serde_json::Value> = definitions_json
         .into_iter()
         .map(|(name, schema)| {
             let pointer: String = format!("{path}/{}", escape_pointer_token(&name));
-            let converted: serde_json::Value = pass.convert(schema, &pointer, false);
+            let converted: serde_json::Value = pass.convert(schema, Some(&name), &pointer, false);
             (name, converted)
         })
         .collect();
+    pass.enter_unknown_keywords(&mut target_json, &mut target_definitions);
     let mut anchor_errors: Vec<ReverseCodeGenError> = Vec::new();
     anchors::report_converted_anchors(
         target,
@@ -19729,9 +19731,9 @@ mod tests {
     /// An `$id` under an unknown keyword a `$ref` walks into (here `a`'s) is one of the
     /// standalone's own resources, so a ref to it keeps the root's anchor, and the standalone,
     /// the model and the document agree on every target (off 2019-09 `$recursiveRef` is no
-    /// keyword, so `next` accepts anything). Draft 4 is left out: its `id` is not `$id`, and the
-    /// converter writes a schema under an unknown keyword as it is, so the document keeps a
-    /// `$id` that names nothing there while the model resolves it (a converter gap on `main`).
+    /// keyword, so `next` accepts anything). On draft 4 the standalone is read as the model
+    /// reads it (2020-12), since a draft-04 `$id` names nothing; the document names the
+    /// resource by `id`.
     #[test]
     fn an_anchored_root_beside_a_ref_to_its_resource_under_an_unknown_keyword_keeps_its_verdicts() {
         let mut standalone: serde_json::Value = anchored_root_beside_unknown_keyword(
@@ -19741,8 +19743,11 @@ mod tests {
         standalone["properties"]["a"] = serde_json::json!({"$ref": "#/x-defs/R"});
         let targets: Vec<(TargetDialect, &str)> =
             std::iter::once((TargetDialect::Draft201909, SCHEMA_2019_09))
-                .chain(TARGETS_OFF_2019_09.into_iter().filter(
-                    |(dialect, _): &(TargetDialect, &str)| *dialect != TargetDialect::Draft04,
+                .chain(TARGETS_OFF_2019_09.into_iter().map(
+                    |(dialect, schema_uri): (TargetDialect, &str)| match dialect {
+                        TargetDialect::Draft04 => (dialect, SCHEMA_2020_12),
+                        _ => (dialect, schema_uri),
+                    },
                 ))
                 .collect();
         let mut expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 3]];
@@ -19756,6 +19761,254 @@ mod tests {
                     &standalone,
                     &embedded_resource_instances(),
                 )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    // --- A schema under an unknown keyword a ref walks into is converted with the document,
+    // as the registry reads it there ---
+
+    /// Every target `OpenAPI` 3.0 aside, which reports the keywords these standalones use.
+    const UNKNOWN_KEYWORD_TARGETS: [TargetDialect; 6] = [
+        TargetDialect::Draft201909,
+        TargetDialect::Draft202012,
+        TargetDialect::OpenApi31,
+        TargetDialect::Draft07,
+        TargetDialect::Draft06,
+        TargetDialect::Draft04,
+    ];
+
+    /// The verdicts of a model and its document on each instance, then the refs of each that
+    /// dangle.
+    type UnknownKeywordOutcome = (Vec<Vec<bool>>, [Vec<String>; 2]);
+
+    /// For each of [`UNKNOWN_KEYWORD_TARGETS`]: the verdicts of the model and the document of
+    /// `standalone` inlined as the root property `s` on each of `instances` (as `s`), then the
+    /// refs of each that dangle.
+    fn unknown_keyword_outcomes(
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<UnknownKeywordOutcome> {
+        let wrapped: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|instance: &serde_json::Value| serde_json::json!({"s": instance}))
+            .collect();
+        UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let generated: GeneratedSchema =
+                    inlined_beside_root_property(*dialect, standalone.clone());
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                (
+                    model_and_document_verdicts(&generated, &wrapped),
+                    [dangling_refs(&model), dangling_refs(&generated.to_value())],
+                )
+            })
+            .collect()
+    }
+
+    /// The outcome on every one of [`UNKNOWN_KEYWORD_TARGETS`] when the model and the document
+    /// both give `verdicts` and no ref dangles.
+    fn agreeing_outcomes(verdicts: &[bool]) -> Vec<UnknownKeywordOutcome> {
+        vec![(vec![verdicts.to_vec(); 2], [Vec::new(), Vec::new()]); UNKNOWN_KEYWORD_TARGETS.len()]
+    }
+
+    /// A string schema under `x-defs` named `https://example.com/r`, which `a` refs by pointer
+    /// and `b` by its `$id` (after `a`, so the pointer has entered `x-defs` first).
+    fn resource_under_unknown_keyword() -> serde_json::Value {
+        serde_json::json!({
+            "x-defs": {"R": {"$id": "https://example.com/r", "type": "string"}},
+            "properties": {
+                "a": {"$ref": "#/x-defs/R"},
+                "b": {"$ref": "https://example.com/r"}
+            }
+        })
+    }
+
+    /// Instances of standalones whose `a` and `b` each name a string schema.
+    fn string_instances_of_a_and_b() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"a": "s"}),
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"b": "s"}),
+            serde_json::json!({"b": 1}),
+        ]
+    }
+
+    #[test]
+    fn a_ref_to_a_resource_under_an_unknown_keyword_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false, true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &resource_under_unknown_keyword(),
+            &string_instances_of_a_and_b(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_document_names_a_resource_under_an_unknown_keyword_by_id() {
+        let expected: serde_json::Value =
+            serde_json::json!({"R": {"id": "https://example.com/r", "type": "string"}});
+        let actual: serde_json::Value =
+            inlined_beside_root_property(TargetDialect::Draft04, resource_under_unknown_keyword())
+                .to_value()["definitions"]["Inlined"]["x-defs"]
+                .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_under_an_unknown_keyword_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false, true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "x-defs": {"R": {"$anchor": "r", "type": "string"}},
+                "properties": {"a": {"$ref": "#/x-defs/R"}, "b": {"$ref": "#r"}}
+            }),
+            &string_instances_of_a_and_b(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A tuple of one string and nothing more, under `x-defs` at `at` (`R`, or nested in a
+    /// container and a further unknown keyword), which `a` refs.
+    fn tuple_under_unknown_keyword(nested: bool) -> serde_json::Value {
+        let tuple: serde_json::Value =
+            serde_json::json!({"prefixItems": [{"type": "string"}], "items": false});
+        if nested {
+            serde_json::json!({
+                "x-defs": {"list": [{"x-more": {"S": tuple}}]},
+                "properties": {"a": {"$ref": "#/x-defs/list/0/x-more/S"}}
+            })
+        } else {
+            serde_json::json!({
+                "x-defs": {"R": tuple},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            })
+        }
+    }
+
+    /// Instances of [`tuple_under_unknown_keyword`]: one string, a string and more, a number.
+    fn tuple_instances() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"a": ["s"]}),
+            serde_json::json!({"a": ["s", 1]}),
+            serde_json::json!({"a": [1]}),
+        ]
+    }
+
+    #[test]
+    fn a_tuple_under_an_unknown_keyword_keeps_its_verdicts_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false, false]);
+        let actual: Vec<UnknownKeywordOutcome> =
+            unknown_keyword_outcomes(&tuple_under_unknown_keyword(false), &tuple_instances());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_tuple_nested_under_unknown_keywords_keeps_its_verdicts_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false, false]);
+        let actual: Vec<UnknownKeywordOutcome> =
+            unknown_keyword_outcomes(&tuple_under_unknown_keyword(true), &tuple_instances());
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref from a resource under an unknown keyword into that resource's own `$defs` names
+    /// the container the target reads (`definitions` on draft 4-7).
+    #[test]
+    fn a_ref_into_defs_under_an_unknown_keyword_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "x-defs": {"R": {
+                    "$id": "https://example.com/r",
+                    "$defs": {"S": {"type": "string"}},
+                    "properties": {"v": {"$ref": "#/$defs/S"}}
+                }},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &[
+                serde_json::json!({"a": {"v": "s"}}),
+                serde_json::json!({"a": {"v": 1}}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_false_schema_under_an_unknown_keyword_keeps_its_verdicts_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[false, true]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "x-defs": {"F": false},
+                "properties": {"a": {"$ref": "#/x-defs/F"}}
+            }),
+            &[serde_json::json!({"a": 1}), serde_json::json!({"b": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// No ref walks into `x-other`, so the registry reads none of it as a schema, and the
+    /// document keeps it as written.
+    #[test]
+    fn an_unknown_keyword_no_ref_walks_into_is_kept_on_draft_04() {
+        let other: serde_json::Value = serde_json::json!({
+            "R": {"$id": "https://example.com/r", "prefixItems": [{"type": "string"}]}
+        });
+        let expected: serde_json::Value = other.clone();
+        let actual: serde_json::Value = inlined_beside_root_property(
+            TargetDialect::Draft04,
+            serde_json::json!({"type": "object", "x-other": other}),
+        )
+        .to_value()["properties"]["s"]["x-other"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 has no `$id`, `$anchor` or `prefixItems`, under an unknown keyword a ref
+    /// walks into as anywhere else.
+    #[test]
+    fn a_schema_under_an_unknown_keyword_a_ref_walks_into_is_unrepresentable_in_openapi_30() {
+        let unrepresentable =
+            |keyword: &str, pointer: &str| ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::OpenApi30,
+                keyword: keyword.to_string(),
+                pointer: pointer.to_string(),
+            };
+        let expected: Vec<Vec<ReverseCodeGenError>> = vec![
+            vec![unrepresentable(
+                "$id",
+                "/components/schemas/Inlined/x-defs/R",
+            )],
+            vec![unrepresentable(
+                "$anchor",
+                "/components/schemas/Inlined/x-defs/R",
+            )],
+            vec![unrepresentable(
+                "prefixItems",
+                "/components/schemas/Inlined/x-defs/list/0/x-more/S",
+            )],
+        ];
+        let standalones: [serde_json::Value; 3] = [
+            resource_under_unknown_keyword(),
+            serde_json::json!({
+                "x-defs": {"R": {"$anchor": "r", "type": "string"}},
+                "properties": {"a": {"$ref": "#/x-defs/R"}, "b": {"$ref": "#r"}}
+            }),
+            tuple_under_unknown_keyword(true),
+        ];
+        let actual: Vec<Vec<ReverseCodeGenError>> = standalones
+            .into_iter()
+            .map(|standalone: serde_json::Value| {
+                let mut generator: SchemaGenerator =
+                    SchemaGenerator::new(settings_for(TargetDialect::OpenApi30));
+                let inlined: JsonSchema = generator
+                    .inline_subschema(serde_json::from_value(standalone).expect("a schema"));
+                generator
+                    .into_root_schema(object_schema(&[("s", inlined)]))
+                    .err()
+                    .unwrap_or_default()
             })
             .collect();
         assert_eq!(expected, actual);

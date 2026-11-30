@@ -12,7 +12,9 @@
 
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
+use super::unknown_keywords::{RefPointers, tokens_of};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition,
     embedded_spec_version,
@@ -219,6 +221,50 @@ struct Work<'a> {
     root: bool,
     /// The dialect of the schema the node sits in: its own `$schema` may switch it.
     source: Source,
+    /// Where the node lies: outside unknown keywords or inside an entered one, and there
+    /// whether it is still to be classified.
+    region: Region,
+}
+
+/// Where a [`Work`] node lies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Outside every entered unknown keyword.
+    Document,
+    /// A schema inside an entered unknown keyword, where the values of every unknown keyword
+    /// are classified as the registry reads them (see [`super::unknown_keywords`]).
+    Entered,
+    /// A value inside an entered unknown keyword, not yet known to be a schema: it is one when
+    /// its content says so ([`is_schema_content`]) or a ref names it, else its values are
+    /// classified the same way.
+    Unclassified,
+}
+
+impl Region {
+    /// The place of a schema, inside an entered unknown keyword or not.
+    fn of_schema(in_unknown: bool) -> Self {
+        if in_unknown {
+            Region::Entered
+        } else {
+            Region::Document
+        }
+    }
+}
+
+/// An unknown keyword the walk left, to enter once the document's refs are known (see
+/// [`Converter::enter_unknown_keywords`]).
+struct Deferred {
+    /// The definition the keyword sits in, none for the document body.
+    piece: Option<String>,
+    /// The JSON Pointer of the keyword's value within its piece.
+    inner: String,
+    /// The JSON Pointer of the keyword's value in the document.
+    absolute: String,
+    /// The JSON Pointer of the schema that holds the keyword, in the document.
+    location: String,
+    keyword: String,
+    /// The source dialect of the schema that holds the keyword.
+    source: Source,
 }
 
 /// The schema object [`Converter::convert_keywords`] converts: its entry in
@@ -248,6 +294,12 @@ pub(super) struct Converter<'a> {
     /// Whether the document root gets keywords beside it after the conversion (`$schema`,
     /// definitions), which a root `$ref` must not sit next to before 2019-09.
     root_siblings: bool,
+    /// The definition the walk converts, none for the document body.
+    piece: Option<String>,
+    /// The unknown keywords of schemas the walk left, to enter once every ref is known.
+    deferred: Vec<Deferred>,
+    /// The refs' pointer fragments, while unknown keywords are entered.
+    refs: Option<RefPointers>,
 }
 
 impl<'a> Converter<'a> {
@@ -258,6 +310,9 @@ impl<'a> Converter<'a> {
             errors,
             target_table: target.spec_version().map(Dialect::for_spec_version),
             root_siblings: false,
+            piece: None,
+            deferred: Vec::new(),
+            refs: None,
         }
     }
 
@@ -267,26 +322,95 @@ impl<'a> Converter<'a> {
         self
     }
 
-    /// Converts one schema, located at `pointer` in the generated document, to the target
-    /// dialect. `root` marks the document root. Its refs are already written as they read after
-    /// the conversion (see [`super::ref_tails`]).
-    pub(super) fn convert(&mut self, mut value: Value, pointer: &str, root: bool) -> Value {
+    /// Converts one schema, the definition `piece` (none: the document body) located at
+    /// `pointer` in the generated document, to the target dialect. `root` marks the document
+    /// root. Its refs are already written as they read after the conversion (see
+    /// [`super::ref_tails`]). The unknown keywords it holds wait for
+    /// [`Converter::enter_unknown_keywords`].
+    pub(super) fn convert(
+        &mut self,
+        mut value: Value,
+        piece: Option<&str>,
+        pointer: &str,
+        root: bool,
+    ) -> Value {
+        self.piece = piece.map(str::to_string);
         self.convert_value(&mut value, pointer, root);
         value
     }
 
     /// [`Converter::convert`] in place.
     fn convert_value(&mut self, value: &mut Value, pointer: &str, root: bool) {
-        self.pointers.clear();
-        self.pointers.push((0, pointer.to_string()));
-        let mut stack: Vec<Work<'_>> = vec![Work {
+        let start: Work<'_> = Work {
             node: value,
             at: 0,
             boolean_ok: false,
             converted: false,
             root,
             source: Source::model(),
-        }];
+            region: Region::Document,
+        };
+        self.walk(start, pointer);
+    }
+
+    /// Converts the schemas in the unknown keywords [`Converter::convert`] left in `body` and
+    /// `definitions` (the converted pieces) that a ref may reach (see
+    /// [`super::unknown_keywords`]), as the registry reads them: every object with a keyword
+    /// of the source dialect, and every value a ref names, is a schema.
+    pub(super) fn enter_unknown_keywords(
+        &mut self,
+        body: &mut Value,
+        definitions: &mut Map<String, Value>,
+    ) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let refs: RefPointers =
+            RefPointers::scan(std::iter::once(&*body).chain(definitions.values()));
+        let deferred: Vec<Deferred> = std::mem::take(&mut self.deferred);
+        let entered: Vec<Deferred> = deferred
+            .into_iter()
+            .filter(|deferred: &Deferred| {
+                refs.enters(&tokens_of(&deferred.location), &deferred.keyword)
+            })
+            .collect();
+        self.refs = Some(refs);
+        for deferred in entered {
+            let piece: Option<&mut Value> = match &deferred.piece {
+                None => Some(&mut *body),
+                Some(name) => definitions.get_mut(name),
+            };
+            let Some(value) =
+                piece.and_then(|piece: &mut Value| piece.pointer_mut(&deferred.inner))
+            else {
+                continue;
+            };
+            let start: Work<'_> = Work {
+                node: value,
+                at: 0,
+                boolean_ok: false,
+                converted: false,
+                root: false,
+                source: deferred.source,
+                region: Region::Unclassified,
+            };
+            self.walk(start, &deferred.absolute);
+        }
+        self.refs = None;
+    }
+
+    /// Whether a ref names the value at the pointer entry `at` (see [`RefPointers::names`]).
+    fn named(&self, at: usize) -> bool {
+        self.refs
+            .as_ref()
+            .is_some_and(|refs: &RefPointers| refs.names(&tokens_of(&self.pointer(at))))
+    }
+
+    /// Converts `start`, located at `pointer` in the generated document, and everything below it.
+    fn walk(&mut self, start: Work<'_>, pointer: &str) {
+        self.pointers.clear();
+        self.pointers.push((0, pointer.to_string()));
+        let mut stack: Vec<Work<'_>> = vec![start];
         while let Some(work) = stack.pop() {
             let Work {
                 node,
@@ -295,7 +419,20 @@ impl<'a> Converter<'a> {
                 converted,
                 root,
                 source,
+                region,
             } = work;
+            let in_unknown: bool = region != Region::Document;
+            if region == Region::Unclassified {
+                let schema: bool = match &*node {
+                    Value::Object(map) => is_schema_content(map, source.dialect) || self.named(at),
+                    Value::Bool(_) => self.named(at),
+                    _ => false,
+                };
+                if !schema {
+                    self.push_classified(node, at, source, &mut stack);
+                    continue;
+                }
+            }
             if let Value::Bool(value) = node {
                 // Draft 4 and OpenAPI 3.0 have no boolean schemas, except where a keyword takes
                 // a boolean in place of a schema.
@@ -343,6 +480,7 @@ impl<'a> Converter<'a> {
                             converted: true,
                             root: false,
                             source,
+                            region: Region::of_schema(in_unknown),
                         });
                     }
                 }
@@ -351,9 +489,70 @@ impl<'a> Converter<'a> {
                     at,
                     target_table: self.target_table,
                     source,
+                    in_unknown,
                 };
-                push_subschemas(map, parent, &mut self.pointers, &mut stack);
+                let mut unknown: Vec<usize> = Vec::new();
+                push_subschemas(map, parent, &mut self.pointers, &mut stack, &mut unknown);
+                for child in unknown {
+                    self.defer(at, child, source);
+                }
             }
+        }
+    }
+
+    /// Records the unknown keyword at the pointer entry `child`, of the schema at `at` written
+    /// in `source`, for [`Converter::enter_unknown_keywords`].
+    fn defer(&mut self, at: usize, child: usize, source: Source) {
+        let prefix: usize = self.pointers[0].1.len();
+        let absolute: String = self.pointer(child);
+        let keyword: String = tokens_of(&format!("/{}", self.pointers[child].1))
+            .pop()
+            .unwrap_or_default();
+        self.deferred.push(Deferred {
+            piece: self.piece.clone(),
+            inner: absolute[prefix..].to_string(),
+            location: self.pointer(at),
+            absolute,
+            keyword,
+            source,
+        });
+    }
+
+    /// Pushes the values of the container `node` (no schema, inside an entered unknown keyword,
+    /// at the pointer entry `at`) to be classified.
+    fn push_classified<'v>(
+        &mut self,
+        node: &'v mut Value,
+        at: usize,
+        source: Source,
+        stack: &mut Vec<Work<'v>>,
+    ) {
+        let children: Vec<(String, &'v mut Value)> = match node {
+            Value::Object(map) => map
+                .iter_mut()
+                .map(|(key, value)| (key.clone(), value))
+                .collect(),
+            Value::Array(items) => items
+                .iter_mut()
+                .enumerate()
+                .map(|(index, value)| (index.to_string(), value))
+                .collect(),
+            _ => return,
+        };
+        for (token, value) in children {
+            if !matches!(value, Value::Object(_) | Value::Array(_) | Value::Bool(_)) {
+                continue;
+            }
+            let child: usize = self.child(at, &token);
+            stack.push(Work {
+                node: value,
+                at: child,
+                boolean_ok: false,
+                converted: false,
+                root: false,
+                source,
+                region: Region::Unclassified,
+            });
         }
     }
 
@@ -907,21 +1106,27 @@ struct Parent {
     at: usize,
     target_table: Option<Dialect>,
     source: Source,
+    /// Whether the schema lies inside an entered unknown keyword ([`Region::Entered`]).
+    in_unknown: bool,
 }
 
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
 /// (the conversion writes `additionalItems`, which 2020-12 lacks). Each pushed schema gets an
-/// entry of its own in `pointers`, below `parent`'s.
+/// entry of its own in `pointers`, below `parent`'s. The value of a keyword neither table
+/// defines is pushed to be classified inside an entered unknown keyword, else its entry goes
+/// to `unknown` (an object or array only: nothing else holds a schema).
 fn push_subschemas<'a>(
     map: &'a mut Map<String, Value>,
     parent: Parent,
     pointers: &mut Vec<(usize, String)>,
     stack: &mut Vec<Work<'a>>,
+    unknown: &mut Vec<usize>,
 ) {
     let Parent {
         at,
         target_table,
         source,
+        in_unknown,
     } = parent;
     let table: Dialect = source.dialect;
     let mut child = |parent: usize, token: &str| -> usize {
@@ -938,6 +1143,24 @@ fn push_subschemas<'a>(
                     .and_then(|keyword| keyword.subschemas)
             })
         else {
+            let defined: bool = table.keyword(key).is_some()
+                || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some());
+            if !defined && matches!(value, Value::Object(_) | Value::Array(_)) {
+                let here: usize = child(at, key);
+                if in_unknown {
+                    stack.push(Work {
+                        node: value,
+                        at: here,
+                        boolean_ok: false,
+                        converted: false,
+                        root: false,
+                        source,
+                        region: Region::Unclassified,
+                    });
+                } else {
+                    unknown.push(here);
+                }
+            }
             continue;
         };
         let boolean_ok: bool = key == "additionalProperties" || key == "additionalItems";
@@ -962,6 +1185,7 @@ fn push_subschemas<'a>(
                         converted: false,
                         root: false,
                         source,
+                        region: Region::of_schema(in_unknown),
                     });
                 }
             }
@@ -977,6 +1201,7 @@ fn push_subschemas<'a>(
                             converted: false,
                             root: false,
                             source,
+                            region: Region::of_schema(in_unknown),
                         });
                     }
                 }
@@ -989,6 +1214,7 @@ fn push_subschemas<'a>(
                 converted: false,
                 root: false,
                 source,
+                region: Region::of_schema(in_unknown),
             });
         }
     }
@@ -1040,7 +1266,9 @@ mod tests {
             &mut value,
             &mut [],
         );
-        Converter::new(target, &mut errors).convert_value(&mut value, "", false);
+        let mut converter: Converter<'_> = Converter::new(target, &mut errors);
+        converter.convert_value(&mut value, "", false);
+        converter.enter_unknown_keywords(&mut value, &mut Map::new());
         if errors.is_empty() {
             Ok(value)
         } else {
@@ -1752,6 +1980,105 @@ mod tests {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"custom": 1}));
         let actual: Result<Value, Vec<ReverseCodeGenError>> =
             converted(TargetDialect::Draft07, json!({"custom": 1}));
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema under `x-defs` (an unknown keyword) with a draft-4 `id` and a `const`, beside
+    /// the property `a`, whose ref names it when `reached`.
+    fn under_unknown_keyword(reached: bool) -> Value {
+        let mut schema: Value = json!({
+            "x-defs": {"R": {"$id": "https://example.com/r", "const": 1}},
+            "properties": {"a": {"type": "string"}}
+        });
+        if reached {
+            schema["properties"]["a"] = json!({"$ref": "#/x-defs/R"});
+        }
+        schema
+    }
+
+    #[test]
+    fn a_schema_under_an_unknown_keyword_a_ref_enters_is_converted_to_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "x-defs": {"R": {"id": "https://example.com/r", "enum": [1]}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::Draft04, under_unknown_keyword(true));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_schema_under_an_unknown_keyword_no_ref_enters_is_kept_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(under_unknown_keyword(false));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::Draft04, under_unknown_keyword(false));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_schema_under_an_unknown_keyword_a_ref_enters_is_unrepresentable_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
+            TargetDialect::OpenApi30,
+            "$id",
+            "/x-defs/R",
+        )]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::OpenApi30, under_unknown_keyword(true));
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref from a nested schema enters the unknown keyword of the schema its pointer passes
+    /// through: the tokens before the keyword end that schema's location.
+    #[test]
+    fn a_ref_enters_an_unknown_keyword_of_the_schema_its_pointer_ends_at() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "properties": {
+                "p": {"x-defs": {"R": {"enum": [1]}}},
+                "q": {"x-defs": {"R": {"const": 1}}},
+                "r": {"$ref": "#/properties/p/x-defs/R"}
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({
+                "properties": {
+                    "p": {"x-defs": {"R": {"const": 1}}},
+                    "q": {"x-defs": {"R": {"const": 1}}},
+                    "r": {"$ref": "#/properties/p/x-defs/R"}
+                }
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Inside an entered unknown keyword, an object with no keyword of the dialect is a
+    /// container whose values are read the same way, data keywords are never entered, and a
+    /// value a ref names is a schema whatever it holds (`false` becomes `{"not": {}}`).
+    #[test]
+    fn an_entered_unknown_keyword_converts_only_its_schemas_on_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "x-defs": {
+                "list": [{"enum": [{"const": 1}]}, {"name": {"x-more": {"enum": [2]}}}],
+                "F": {"not": {}}
+            },
+            "properties": {
+                "a": {"$ref": "#/x-defs/list/0"},
+                "b": {"$ref": "#/x-defs/F"}
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({
+                "x-defs": {
+                    "list": [{"const": {"const": 1}}, {"name": {"x-more": {"const": 2}}}],
+                    "F": false
+                },
+                "properties": {
+                    "a": {"$ref": "#/x-defs/list/0"},
+                    "b": {"$ref": "#/x-defs/F"}
+                }
+            }),
+        );
         assert_eq!(expected, actual);
     }
 
