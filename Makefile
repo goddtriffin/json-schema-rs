@@ -1,6 +1,10 @@
 $(VERBOSE).SILENT:
 .DEFAULT_GOAL := help
 
+# `admit` (crate `stokehold`) throttles heavy jobs on shared machines. Optional: where it is not
+# installed (CI, other machines) ADMIT is empty and the commands run unchanged. Override with ADMIT=.
+ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
+
 .PHONY: help
 help: # Prints out help
 	@IFS=$$'\n' ; \
@@ -37,28 +41,28 @@ FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chron
 test: ## runs tests three times: default features, every feature but arbitrary-precision (64-bit numbers), then all features (exact big numbers)
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
-	cargo check
+	$(ADMIT) cargo check
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
-	cargo clippy --tests
-	cargo clippy --tests --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
-	cargo clippy --tests --all-features
-	CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features corvus
-	CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features jsonschema-macros
+	$(ADMIT) cargo clippy --tests
+	$(ADMIT) cargo clippy --tests --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
+	$(ADMIT) cargo clippy --tests --all-features
+	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features corvus
+	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features jsonschema-macros
 	# Fixture roots set to a directory without fixtures: only the built-in startup model is generated,
 	# so this lints the harness code, not the generated models (whose lint cleanliness is codegen's).
 	# Each model feature on its own and both together (the full run builds them together).
-	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen
-	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features generated-types
-	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen,generated-types
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features generated-types
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen,generated-types
 	# Default features too (a plain `cargo test --workspace`), where tests that assume a feature fail.
-	cargo test
-	cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
-	cargo test --all-features
+	$(ADMIT) cargo test
+	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
+	$(ADMIT) cargo test --all-features
 
 .PHONY: fix
 fix: ## fixes the codebase
-	cargo fix --allow-dirty --allow-staged
-	cargo clippy --fix --allow-dirty --allow-staged
+	$(ADMIT) cargo fix --allow-dirty --allow-staged
+	$(ADMIT) cargo clippy --fix --allow-dirty --allow-staged
 
 .PHONY: vendor_specs
 vendor_specs: ## download and vendor all JSON Schema specs from json-schema.org and IETF
@@ -66,12 +70,12 @@ vendor_specs: ## download and vendor all JSON Schema specs from json-schema.org 
 
 .PHONY: publish_dry_run
 publish_dry_run: ## dry run of publishing workspace crates to crates.io (order: library, macro, CLI)
-	cargo publish --package json-schema-rs --dry-run
-	cargo package --package json-schema-rs --list
-	cargo publish --package json-schema-rs-macro --dry-run
-	cargo package --package json-schema-rs-macro --list
-	cargo publish --package jsonschemars --dry-run
-	cargo package --package jsonschemars --list
+	$(ADMIT) cargo publish --package json-schema-rs --dry-run
+	$(ADMIT) cargo package --package json-schema-rs --list
+	$(ADMIT) cargo publish --package json-schema-rs-macro --dry-run
+	$(ADMIT) cargo package --package json-schema-rs-macro --list
+	$(ADMIT) cargo publish --package jsonschemars --dry-run
+	$(ADMIT) cargo package --package jsonschemars --list
 
 .PHONY: research_clone
 research_clone: ## clone or update competitor repos into research/repos/<lang>/<name>/ at their latest upstream version (includes BelfordZ crate, latest from crates.io); REFRESH=1 to force re-download BelfordZ
@@ -79,19 +83,19 @@ research_clone: ## clone or update competitor repos into research/repos/<lang>/<
 
 .PHONY: benchmark
 benchmark: ## quick benchmark for every PR that can change performance or generated output (~3-13 min): our lib + CLI on main vs the working tree, same session; prints the PR's Performance section
-	@./json_schema_rs_benchmark/scripts/quick_benchmark.sh
+	@$(ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
 
 .PHONY: benchmark_smoke
 benchmark_smoke: ## benchmark correctness check, no timing (~1 min): every cell of our lib + CLI probed once from a debug build
-	@./json_schema_rs_benchmark/scripts/smoke_benchmark.sh
+	@$(ADMIT) ./json_schema_rs_benchmark/scripts/smoke_benchmark.sh
 
 .PHONY: benchmark_full
 benchmark_full: ## full benchmark (~60 min): every tool and competitor; refreshes the committed results
-	@./json_schema_rs_benchmark/scripts/run_benchmark.sh
+	@$(ADMIT) ./json_schema_rs_benchmark/scripts/run_benchmark.sh
 
 .PHONY: differential
 differential: ## run the Bowtie differential-testing harness (our validator vs competitors on the official suite) and refresh committed results; needs uv + Docker + make vendor_test_suite
-	@./json_schema_rs_differential/scripts/run_differential.sh
+	@$(ADMIT) ./json_schema_rs_differential/scripts/run_differential.sh
 
 .PHONY: docker-clean
 docker-clean: ## remove this repo's Docker containers, images and volumes (label repo=json-schema-rs) and the Bowtie competitor images make differential pulled
@@ -108,10 +112,10 @@ vendor_test_suite: ## clone the JSON Schema Test Suite at its pinned commit into
 
 .PHONY: test_json_schema_suite
 test_json_schema_suite: ## run only the official JSON Schema Test Suite gate in both builds (also part of make test); run make vendor_test_suite first
-	cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
-	cargo test --all-features --test json_schema_test_suite
+	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
+	$(ADMIT) cargo test --all-features --test json_schema_test_suite
 
 .PHONY: update_suite_xfail
 update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail today
-	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
-	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 cargo test --all-features --test json_schema_test_suite
+	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
+	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --all-features --test json_schema_test_suite
