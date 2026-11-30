@@ -15,6 +15,9 @@
 //! outermost resource). A `$recursiveRef` to nothing in the document dangles as the
 //! `$ref` does. Any other one depends on the dynamic scope and stays as written.
 //!
+//! [`settle_standalone`] applies the same rule to a standalone schema before it is inlined, so
+//! an enclosing resource root with the anchor cannot capture what the standalone fixes.
+//!
 //! [`GeneratedSchema::schema`]: super::GeneratedSchema::schema
 //! [`GeneratedSchema::to_value`]: super::GeneratedSchema::to_value
 //! [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
@@ -46,17 +49,8 @@ pub(super) fn settle(
         let pointer: String = format!("{path}/{}", escape_pointer_token(name));
         (pointer, to_json(schema))
     }));
-    let fixed: Vec<String> = fixed_recursive_refs(&values);
-    let mut changed: BTreeSet<usize> = BTreeSet::new();
-    for pointer in fixed {
-        let (index, local): (usize, &str) = locate(&values, &pointer);
-        let local: String = local.to_string();
-        if let Some(Value::Object(object)) = values[index].1.pointer_mut(&local) {
-            recursive_ref_as_ref(object);
-            changed.insert(index);
-        }
-    }
-    for index in changed {
+    let (fixed, _): (Vec<String>, Vec<String>) = partition_recursive_refs(&values);
+    for index in write_as_refs(&mut values, fixed) {
         let value: Value = std::mem::take(&mut values[index].1);
         if index == 0 {
             if let Ok(schema) = serde_json::from_value::<JsonSchema>(value) {
@@ -66,6 +60,48 @@ pub(super) fn settle(
             definitions.insert(names[index - 1].clone(), schema);
         }
     }
+}
+
+/// Writes each `$recursiveRef` of the standalone schema `schema` (read in the 2020-12 model on
+/// a 2019-09 target) whose target the standalone, as a document of its own, fixes as a `$ref`
+/// (see the module docs), before [`SchemaGenerator::inline_subschema`] inlines it. Once
+/// inlined, a resource root of the enclosing document with `"$recursiveAnchor": true` is in
+/// every dynamic scope that reaches the standalone, so it would capture a `$recursiveRef` the
+/// standalone resolves to one of its own schemas; the `$ref` keeps that target wherever the
+/// standalone is written (#380).
+///
+/// Returns the JSON Pointer in `schema` of every `$recursiveRef` left as written, whose target
+/// depends on the path that reaches it (or is outside the standalone): an enclosing root with
+/// the anchor captures each of them, so none can keep the standalone's target there.
+///
+/// [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
+pub(super) fn settle_standalone(schema: &mut JsonSchema) -> Vec<String> {
+    if !holds_recursive_ref(schema, &BTreeMap::new()) {
+        return Vec::new();
+    }
+    let mut values: Vec<(String, Value)> = vec![(String::new(), to_json(&*schema))];
+    let (fixed, dynamic): (Vec<String>, Vec<String>) = partition_recursive_refs(&values);
+    if !write_as_refs(&mut values, fixed).is_empty()
+        && let Ok(settled) = serde_json::from_value::<JsonSchema>(std::mem::take(&mut values[0].1))
+    {
+        *schema = settled;
+    }
+    dynamic
+}
+
+/// Writes the `$recursiveRef` of each schema of `values` at a document pointer of `fixed` as a
+/// `$ref` ([`recursive_ref_as_ref`]). Returns the indices of the values it changed.
+fn write_as_refs(values: &mut [(String, Value)], fixed: Vec<String>) -> BTreeSet<usize> {
+    let mut changed: BTreeSet<usize> = BTreeSet::new();
+    for pointer in fixed {
+        let (index, local): (usize, &str) = locate(values, &pointer);
+        let local: String = local.to_string();
+        if let Some(Value::Object(object)) = values[index].1.pointer_mut(&local) {
+            recursive_ref_as_ref(object);
+            changed.insert(index);
+        }
+    }
+    changed
 }
 
 /// Whether `body` or one of `definitions` holds a `$recursiveRef` key in a schema's extensions
@@ -197,11 +233,12 @@ impl Scope<'_> {
 }
 
 /// The document pointers of the schemas in `values` whose `$recursiveRef` (a keyword where the
-/// schema is read as 2019-09) the document fixes to its initial target. None when an `$id`
-/// there is no URI reference: the resources, and so the targets, are then unknown.
-fn fixed_recursive_refs(values: &[(String, Value)]) -> Vec<String> {
+/// schema is read as 2019-09) the document fixes to its initial target, then those of the
+/// others, whose target depends on the dynamic scope. Both empty when an `$id` there is no URI
+/// reference: the resources, and so the targets, are then unknown.
+fn partition_recursive_refs(values: &[(String, Value)]) -> (Vec<String>, Vec<String>) {
     let Some(scope) = walk(values) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let root_anchored: bool = scope.anchored_roots.contains("");
     let Scope {
@@ -212,9 +249,9 @@ fn fixed_recursive_refs(values: &[(String, Value)]) -> Vec<String> {
         leaves,
         candidates,
     } = scope;
-    candidates
+    let (fixed, dynamic): (Vec<Candidate<'_>>, Vec<Candidate<'_>>) = candidates
         .into_iter()
-        .filter(|(_, reference, index, base): &Candidate<'_>| {
+        .partition(|(_, reference, index, base): &Candidate<'_>| {
             let target: String =
                 match initial_target(reference, *index, base, &resources, &anchors_by_name) {
                     Target::Unknown => return false,
@@ -236,9 +273,14 @@ fn fixed_recursive_refs(values: &[(String, Value)]) -> Vec<String> {
                 || !leaves
                     && !root_anchored
                     && anchored_roots.iter().all(|root: &String| *root == target)
-        })
-        .map(|(pointer, ..): Candidate<'_>| pointer)
-        .collect()
+        });
+    let pointers = |candidates: Vec<Candidate<'_>>| -> Vec<String> {
+        candidates
+            .into_iter()
+            .map(|(pointer, ..): Candidate<'_>| pointer)
+            .collect()
+    };
+    (pointers(fixed), pointers(dynamic))
 }
 
 /// Walks `values` read as the 2019-09 model, collecting its [`Scope`]; none when an `$id` is no
