@@ -97,6 +97,24 @@ pub trait ToJsonSchema {
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
         Self::json_schema_with(generator)
     }
+
+    /// The keys serde takes out of the parent's map when it reads this type under
+    /// `#[serde(flatten)]`, so that a later flattened field never sees them.
+    ///
+    /// A derived struct with no flattened field of its own takes every name and alias of the
+    /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
+    /// struct, a `from` type and a `Box` take what the type they read as takes (`visiting` holds
+    /// the newtypes on the way, so one that holds itself ends the walk). A derived externally
+    /// tagged enum takes every name and alias of the variants it reads (`deserialize_enum` takes
+    /// the entry of the variant it finds), and an adjacently tagged one its tag and content
+    /// (`deserialize_struct`). Everything else takes none, the default: a map, a struct that
+    /// flattens, an internally tagged or untagged enum and an enum with an untagged variant read
+    /// the map whole (`deserialize_map`, or a buffered copy), which takes nothing.
+    #[doc(hidden)]
+    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+        let _ = visiting;
+        &[]
+    }
 }
 
 /// Prefix of the provisional `$ref` the generator returns for a definition until
@@ -191,14 +209,19 @@ pub(super) type TwinKey = (usize, String, HiddenKeys);
 
 /// The keys a schema at a flattened position sees beside the ones serde hands the flattened
 /// field (the parent's own fields' and aliases', those of the flattened structs before it, an
-/// internal tag), and which of them every object the enclosing schema accepts holds (a required
-/// field without an alias, a tag), so that a count of keys can leave them out exactly.
+/// internal tag), and how many of them every object the enclosing schema accepts holds (a
+/// required field without an alias and a tag always, exactly one name of a required aliased
+/// field), so that a count of keys can leave them out exactly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct HiddenKeys {
     /// Every hidden key.
     pub(super) keys: BTreeSet<String>,
     /// The hidden keys always present, a subset of `keys`.
     pub(super) present: BTreeSet<String>,
+    /// Groups of hidden keys of which the object holds exactly one (a required aliased field's
+    /// name and aliases), each a subset of `keys`. A list, so that two fields sharing names stay
+    /// two groups and the count sees the overlap.
+    pub(super) exactly_one: Vec<BTreeSet<String>>,
 }
 
 impl HiddenKeys {
@@ -207,6 +230,7 @@ impl HiddenKeys {
         HiddenKeys {
             keys: BTreeSet::from([tag.to_string()]),
             present: BTreeSet::from([tag.to_string()]),
+            exactly_one: Vec::new(),
         }
     }
 
@@ -214,6 +238,7 @@ impl HiddenKeys {
     fn extend(&mut self, other: &HiddenKeys) {
         self.keys.extend(other.keys.iter().cloned());
         self.present.extend(other.present.iter().cloned());
+        self.exactly_one.extend(other.exactly_one.iter().cloned());
     }
 }
 
@@ -3833,6 +3858,10 @@ impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
 
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
         T::json_schema_flattened(generator)
+    }
+
+    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+        T::json_schema_flattened_keys(visiting)
     }
 }
 
@@ -13486,6 +13515,7 @@ mod tests {
 
     const FLATTEN_CLOSED_BODY: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
         schema: inlined_closed_body,
+        keys: derive_support::no_keys,
         optional: false,
     }];
 
@@ -13696,10 +13726,12 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 schema: inlined_closed_body,
+                keys: derive_support::no_keys,
                 optional: false,
             },
             derive_support::FlattenSpec {
                 schema: inlined_closed_body,
+                keys: derive_support::no_keys,
                 optional: true,
             },
         ];
@@ -13929,6 +13961,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_non_plain_body,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -13945,6 +13978,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_non_plain_body_with_an_anchor,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -13961,6 +13995,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_plain_body_with_an_anchor,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -14305,6 +14340,7 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
@@ -14313,6 +14349,7 @@ mod tests {
             fn $closed(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, true)
@@ -14327,6 +14364,7 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
@@ -14932,10 +14970,12 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 schema: untagged_enum_of_a_named_closed_object,
+                keys: derive_support::no_keys,
                 optional: false,
             },
             derive_support::FlattenSpec {
                 schema: untagged_enum_of_a_named_closed_object,
+                keys: derive_support::no_keys,
                 optional: true,
             },
         ];
@@ -15416,6 +15456,7 @@ mod tests {
         const Q_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("q")];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: named_parent_flattening_the_enum,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         derive_support::object_schema(
@@ -15456,6 +15497,7 @@ mod tests {
         ];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: untagged_enum_of_a_named_closed_object,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         derive_support::object_schema(
@@ -15551,6 +15593,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: untagged_enum_of_a_named_closed_object,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -15713,6 +15756,7 @@ mod tests {
         const R_FIELD: &[derive_support::FieldSpec] = &[optional_field("r", integer_field_schema)];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: untagged_enum_of_a_named_closed_object,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         generator.resource_subschema(
@@ -17407,6 +17451,7 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $body,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 derive_support::object_schema(
@@ -20762,6 +20807,7 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 derive_support::object_schema(
@@ -20774,6 +20820,32 @@ mod tests {
                 )
             }
         };
+    }
+
+    /// A `$ref` alone to the entry `N` in `$defs`, a plain object requiring a string `name`.
+    fn inlined_ref_to_a_required_name_entry_in_defs(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "$defs": {"N": {"properties": {"name": {"type": "string"}}, "required": ["name"]}},
+                "$ref": "#/$defs/N"
+            }),
+        )
+    }
+
+    /// [`inlined_ref_to_a_required_name_entry_in_defs`] in `definitions`.
+    fn inlined_ref_to_a_required_name_entry_in_definitions(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "definitions": {
+                    "N": {"properties": {"name": {"type": "string"}}, "required": ["name"]}
+                },
+                "$ref": "#/definitions/N"
+            }),
+        )
     }
 
     /// An object of at most one property.
@@ -20989,6 +21061,16 @@ mod tests {
         )
     }
 
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_a_required_name_entry_in_defs
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_a_required_name_entry_in_definitions
+    );
     parent_of_fields_flattening!(
         required_name_parent_flattening_at_most_one_property,
         REQUIRED_NAME_FIELD,
@@ -21342,6 +21424,38 @@ mod tests {
             &instances,
         );
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_plain_entry_requiring_a_parent_key_rejects_every_object() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[false, false, false]);
+        for build in [
+            required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+            required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        ] {
+            let actual: Vec<PlacedVerdicts> =
+                placed_verdicts(&JSON_SCHEMA_TARGETS, build, &instances);
+            assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_plain_entry_requiring_a_parent_key_leaves_no_bad_ref() {
+        let expected: Vec<PlacedBadRefs> =
+            vec![Ok([Vec::new(), Vec::new()]); JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()];
+        for build in [
+            required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+            required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        ] {
+            let actual: Vec<PlacedBadRefs> = placed_bad_refs(&JSON_SCHEMA_TARGETS, build);
+            assert_eq!(expected, actual);
+        }
     }
 
     #[test]

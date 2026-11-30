@@ -817,12 +817,16 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     };
     let container: ContainerExprs = container_exprs(attrs)?;
     let support: TokenStream2 = support();
+    let mut flattened_keys: Option<TokenStream2> = None;
     let schema_expr: TokenStream2 = match &data_struct.fields {
         Fields::Named(named) => {
+            let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
+            let keys: Vec<LitStr> = struct_taken_keys(named.named.iter(), rule)?;
+            flattened_keys = Some(quote! { &[#(#keys),*] });
             let spec: TokenStream2 = object_spec(
                 &name,
                 named.named.iter(),
-                rename_rule_from_attrs(attrs, "rename_all")?,
+                rule,
                 serde_has(attrs, "default")?,
             )?;
             quote! {
@@ -856,7 +860,39 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         },
     };
     let body: TokenStream2 = with_container(&container, &schema_expr);
-    Ok(named_type_impl(&name, container.id.as_deref(), &body, None))
+    Ok(named_type_impl(
+        &name,
+        container.id.as_deref(),
+        &body,
+        None,
+        flattened_keys.as_ref(),
+    ))
+}
+
+/// The keys serde takes out of its parent's map when it reads a struct of the named fields
+/// `fields` (keys named by `rule`) under `#[serde(flatten)]`: every name and alias of a field it
+/// reads, as `deserialize_struct` takes them, or none when a field is flattened itself, since
+/// serde then reads the struct with `deserialize_map`, which takes nothing.
+fn struct_taken_keys<'a>(
+    fields: impl Iterator<Item = &'a Field>,
+    rule: Option<RenameRule>,
+) -> SynResult<Vec<LitStr>> {
+    let mut keys: Vec<LitStr> = Vec::new();
+    for field in fields {
+        if serde_skipped(&field.attrs)? {
+            continue;
+        }
+        if serde_flag(&field.attrs, "flatten")? {
+            return Ok(Vec::new());
+        }
+        let span = field
+            .ident
+            .as_ref()
+            .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
+        keys.push(LitStr::new(&field_property_key(field, rule)?, span));
+        keys.extend(serde_aliases(&field.attrs, span)?);
+    }
+    Ok(keys)
 }
 
 /// `schema_expr` (statements ending in a `JsonSchema` expression) with the container's `$id`,
@@ -955,6 +991,12 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
                 <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened(generator)
             }
 
+            fn json_schema_flattened_keys(
+                visiting: &mut ::std::vec::Vec<&'static str>,
+            ) -> &'static [&'static str] {
+                <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
+            }
+
             fn schema_id() -> &'static str {
                 <#ty as __json_schema_rs::ToJsonSchema>::schema_id()
             }
@@ -994,6 +1036,7 @@ fn object_spec<'a>(
             flattens.push(quote! {
                 #support::FlattenSpec {
                     schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
+                    keys: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
                     optional: #optional,
                 }
             });
@@ -1207,7 +1250,23 @@ fn expand_newtype_to_json_schema(
         schema.pattern = #pattern_expr.or(schema.pattern);
         schema
     };
-    Ok(named_type_impl(name, id.as_deref(), &body, None))
+    // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field;
+    // one that holds itself ends the walk there.
+    let flattened_keys: TokenStream2 = quote! {
+        let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
+        if visiting.contains(&id) {
+            return &[];
+        }
+        visiting.push(id);
+        <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
+    };
+    Ok(named_type_impl(
+        name,
+        id.as_deref(),
+        &body,
+        None,
+        Some(&flattened_keys),
+    ))
 }
 
 /// Emits the `ToJsonSchema` impl for a named type (derived struct or enum) whose schema body
@@ -1219,7 +1278,8 @@ fn expand_newtype_to_json_schema(
 /// (without `$id`) for `#[serde(flatten)]`, or inlines `flattened_body` when the type reads differently
 /// there (an externally tagged enum's unit variants). The type's identity in the generator is
 /// its full path (`module_path!()` expands where the type is defined), so same-name types from
-/// different modules get separate `$defs` entries.
+/// different modules get separate `$defs` entries. `flattened_keys`, when given, is the
+/// `json_schema_flattened_keys` expression (the trait's default takes none).
 ///
 /// A type with `id` is its own schema resource, built through the generator's resource
 /// methods so it carries the `$defs` its refs need and refers to itself as `#`.
@@ -1228,6 +1288,7 @@ fn named_type_impl(
     id: Option<&str>,
     body: &TokenStream2,
     flattened_body: Option<&TokenStream2>,
+    flattened_keys: Option<&TokenStream2>,
 ) -> TokenStream2 {
     let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
     let (root_call, subschema_call): (TokenStream2, TokenStream2) = if let Some(id) = id {
@@ -1282,6 +1343,7 @@ fn named_type_impl(
         ),
         None => (quote! {}, quote! { Self::__json_schema_rs_body }),
     };
+    let keys_fn: TokenStream2 = flattened_keys_fn(flattened_keys);
     quote! {
         // A deprecated type is still described, as serde's derive reads and writes it.
         #[allow(deprecated)]
@@ -1328,11 +1390,28 @@ fn named_type_impl(
                 __json_schema_rs::JsonSchema { id: None, ..schema }
             }
 
+            #keys_fn
+
             fn schema_id() -> &'static str {
                 ::core::concat!(::core::module_path!(), "::", #name_lit)
             }
         }
     }
+}
+
+/// The `json_schema_flattened_keys` method returning `flattened_keys` (statements ending in the
+/// keys, which may use `visiting`), or nothing, leaving the trait's default, for `None`.
+fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
+    flattened_keys.map_or_else(TokenStream2::new, |keys| {
+        quote! {
+            fn json_schema_flattened_keys(
+                visiting: &mut ::std::vec::Vec<&'static str>,
+            ) -> &'static [&'static str] {
+                let _ = &visiting;
+                #keys
+            }
+        }
+    })
 }
 
 /// Expand `ToJsonSchema` for an enum, as serde deserializes it.
@@ -1369,6 +1448,14 @@ fn expand_enum_to_json_schema(
         (None, _, false) => quote! { #support::Tagging::External },
     };
     let internal: bool = tag.is_some() && content.is_none() && !untagged;
+    let keys: Vec<LitStr> = enum_taken_keys(
+        data_enum,
+        rule,
+        tag.as_deref(),
+        content.as_deref(),
+        untagged,
+    )?;
+    let flattened_keys: TokenStream2 = quote! { &[#(#keys),*] };
     let variants: Vec<&Variant> = data_enum
         .variants
         .iter()
@@ -1400,6 +1487,7 @@ fn expand_enum_to_json_schema(
             container.id.as_deref(),
             &body,
             Some(&with_container(&container, &flattened)),
+            Some(&flattened_keys),
         ));
     }
     for variant in &variants {
@@ -1433,7 +1521,46 @@ fn expand_enum_to_json_schema(
         container.id.as_deref(),
         &with_container(&container, &body),
         flattened.as_ref(),
+        Some(&flattened_keys),
     ))
+}
+
+/// The keys serde takes out of its parent's map when it reads the enum `data_enum` (variant
+/// names under `rule`) under `#[serde(flatten)]`. Externally tagged, `deserialize_enum` takes
+/// the entry of the variant it reads, which may be any name or alias of a variant it reads, so
+/// all of them; adjacently tagged, `deserialize_struct` takes the tag and the content. An
+/// internally tagged or untagged enum, or one with an untagged variant (even a skipped one,
+/// as serde splits the variants there), reads a buffered copy of the map and takes nothing.
+fn enum_taken_keys(
+    data_enum: &syn::DataEnum,
+    rule: Option<RenameRule>,
+    tag: Option<&str>,
+    content: Option<&str>,
+    untagged: bool,
+) -> SynResult<Vec<LitStr>> {
+    let span: proc_macro2::Span = proc_macro2::Span::call_site();
+    for variant in &data_enum.variants {
+        if serde_flag(&variant.attrs, "untagged")? {
+            return Ok(Vec::new());
+        }
+    }
+    match (tag, content) {
+        _ if untagged => Ok(Vec::new()),
+        (Some(tag), Some(content)) => Ok(vec![LitStr::new(tag, span), LitStr::new(content, span)]),
+        (Some(_), None) => Ok(Vec::new()),
+        (None, _) => {
+            let mut keys: Vec<LitStr> = Vec::new();
+            for variant in &data_enum.variants {
+                if serde_skipped(&variant.attrs)? {
+                    continue;
+                }
+                let span: proc_macro2::Span = variant.ident.span();
+                keys.push(LitStr::new(&variant_external_name(variant, rule)?, span));
+                keys.extend(serde_aliases(&variant.attrs, span)?);
+            }
+            Ok(keys)
+        }
+    }
 }
 
 /// Statements building the enum's schema through the library's `enum_schema` from a static
