@@ -20735,7 +20735,9 @@ mod tests {
     /// A keyword 2020-12 defines that an older target does not (`examples`, `readOnly` and
     /// `writeOnly` on draft 4, `readOnly` on draft 6) is unknown to the target's registry inside
     /// an entered keyword, so a `{"$ref": ...}` in it is a schema whose ref moves with the
-    /// standalone, and enters another unknown keyword. `const` (an `enum` on draft 4) agrees too.
+    /// standalone, and enters another unknown keyword. `const` holds data for both readers on
+    /// every target (as the `enum` it becomes on draft 4), so neither instance equals its list
+    /// (see [`a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target`]).
     #[test]
     fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_resolves_on_every_target() {
         let keywords: [(&str, [bool; 2]); 4] = [
@@ -20760,6 +20762,105 @@ mod tests {
                         ),
                         &string_instances_of_a(),
                     )
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `const` of `R` in `document`, the `R` under the first `x-defs` found (as the `enum`
+    /// it becomes on draft 4).
+    fn const_of_r(document: &serde_json::Value) -> Option<serde_json::Value> {
+        let mut stack: Vec<&serde_json::Value> = vec![document];
+        while let Some(value) = stack.pop() {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(r) = map.get("x-defs").and_then(|defs| defs.get("R")) {
+                        return r
+                            .get("const")
+                            .or_else(|| r.get("enum").and_then(|members| members.get(0)))
+                            .cloned();
+                    }
+                    stack.extend(map.values());
+                }
+                serde_json::Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The model and document verdicts, then the `const` of `R` in the model and the document.
+    type ConstOutcome = (Vec<Vec<bool>>, [Option<serde_json::Value>; 2]);
+
+    /// The `const` of `R` under `x-defs`, entered by `a`, holds data for both readers on every
+    /// target (as the `enum` it becomes on draft 4), so its `{"$ref": ...}` literal stays
+    /// verbatim, inlined or at the root, and the instance equal to it is valid against both the
+    /// model and the document.
+    #[test]
+    fn a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target() {
+        let literals: [serde_json::Value; 2] = [
+            serde_json::json!({"$ref": "#/x-defs/T"}),
+            serde_json::json!({"$ref": "#/$defs/T"}),
+        ];
+        let outcome = |literal: &serde_json::Value| -> ConstOutcome {
+            (
+                vec![vec![true, false]; 2],
+                [Some(literal.clone()), Some(literal.clone())],
+            )
+        };
+        let expected: Vec<Vec<ConstOutcome>> = literals
+            .iter()
+            .flat_map(|literal: &serde_json::Value| {
+                [false, true].map(|_| vec![outcome(literal); UNKNOWN_KEYWORD_TARGETS.len()])
+            })
+            .collect();
+        let actual: Vec<Vec<ConstOutcome>> = literals
+            .iter()
+            .flat_map(|literal: &serde_json::Value| {
+                let standalone: serde_json::Value = serde_json::json!({
+                    "$defs": {"T": {"type": "string"}},
+                    "x-defs": {"R": {"const": literal}, "T": {"type": "string"}},
+                    "properties": {"a": {"$ref": "#/x-defs/R"}}
+                });
+                let instances: [serde_json::Value; 2] = [
+                    serde_json::json!({"a": literal}),
+                    serde_json::json!({"a": "s"}),
+                ];
+                [false, true].map(|root: bool| {
+                    UNKNOWN_KEYWORD_TARGETS
+                        .iter()
+                        .map(|dialect: &TargetDialect| {
+                            let (generated, wrapped): (GeneratedSchema, Vec<serde_json::Value>) =
+                                if root {
+                                    (
+                                        SchemaGenerator::new(settings_for(*dialect))
+                                            .into_root_schema(
+                                                serde_json::from_value(standalone.clone())
+                                                    .expect("a schema"),
+                                            )
+                                            .expect("generated"),
+                                        instances.to_vec(),
+                                    )
+                                } else {
+                                    (
+                                        inlined_beside_root_property(*dialect, standalone.clone()),
+                                        instances
+                                            .iter()
+                                            .map(|instance: &serde_json::Value| {
+                                                serde_json::json!({"s": instance})
+                                            })
+                                            .collect(),
+                                    )
+                                };
+                            let model: serde_json::Value =
+                                serde_json::to_value(generated.schema()).expect("json");
+                            (
+                                model_and_document_verdicts(&generated, &wrapped),
+                                [const_of_r(&model), const_of_r(&generated.to_value())],
+                            )
+                        })
+                        .collect()
                 })
             })
             .collect();

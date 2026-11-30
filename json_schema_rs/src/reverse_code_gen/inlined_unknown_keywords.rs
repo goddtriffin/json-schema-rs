@@ -14,7 +14,7 @@
 //! whole.
 
 use super::REFERENCE_KEYWORDS;
-use super::dialect::{holds_list, subschema_position, table_defines};
+use super::dialect::{holds_list, subschema_position, table_defines, written_as};
 use super::resource_uri;
 use super::unknown_keywords::RefPointers;
 use crate::json_schema::registry::is_schema_content;
@@ -27,7 +27,8 @@ use std::collections::BTreeMap;
 /// model in 2020-12, and the document in the target's dialect, the way the converter reads it
 /// (subschema positions of 2020-12, else of the target's keyword table; `items` holds a list
 /// in the drafts before 2020-12). A value either reader may read as schemas is walked: a keyword
-/// that holds subschemas holds schemas, one that both define holds data, and any other (one
+/// that holds subschemas holds schemas, one that both define holds data (the target under the
+/// name the converter writes it as: `const` is a data `enum` on draft 4), and any other (one
 /// that the model or the target does not define, such as `examples` on draft 4) is unknown, its
 /// value a container read by content.
 #[derive(Clone, Copy)]
@@ -61,7 +62,9 @@ impl Reading {
         if let Some(position) = subschema_position(key, self.model, self.target_table) {
             return Held::Schemas(position, holds_list(key, position));
         }
-        if self.model.keyword(key).is_some() && table_defines(self.target, key) {
+        if self.model.keyword(key).is_some()
+            && table_defines(self.target, written_as(key, self.model, self.target))
+        {
             Held::Data
         } else {
             Held::Unknown

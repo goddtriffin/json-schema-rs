@@ -115,16 +115,41 @@ pub(super) fn table_defines(version: Option<SpecVersion>, keyword: &str) -> bool
     }
 }
 
+/// The keyword the conversion writes `key`, of a schema converted from `source`, as in the
+/// target whose keyword table is `version`'s (none: `OpenAPI` 3.0's): `const` is an `enum` on
+/// draft 4 and `OpenAPI` 3.0, `examples` an `example` on `OpenAPI` 3.0, and `dependentRequired`
+/// (from a draft with `dependentSchemas`) part of `dependencies` on drafts 4 to 7. Any other
+/// keyword keeps its name.
+pub(super) fn written_as(key: &str, source: Dialect, version: Option<SpecVersion>) -> &str {
+    match key {
+        "const" if matches!(version, None | Some(SpecVersion::Draft04)) => "enum",
+        "examples" if version.is_none() => "example",
+        "dependentRequired"
+            if matches!(
+                version,
+                Some(SpecVersion::Draft04 | SpecVersion::Draft06 | SpecVersion::Draft07)
+            ) && source.keyword("dependentSchemas").is_some() =>
+        {
+            "dependencies"
+        }
+        _ => key,
+    }
+}
+
 /// Whether the document written for `target` reads `key`, a keyword that holds no subschemas,
 /// as holding data in a schema of `source` inside an entered unknown keyword: the dialect the
 /// registry reads that schema in (the source's when the target keeps it as written, else the
-/// target's) defines it. Any other key is unknown there, and the registry reads its value by
-/// content, so a `{"$ref": ...}` in `examples` on draft 4 is a schema.
+/// target's) defines it, under the name the conversion writes it as ([`written_as`]: `const`
+/// is an `enum` on draft 4, data there). Any other key is unknown there, and the registry reads
+/// its value by content, so a `{"$ref": ...}` in `examples` on draft 4 is a schema.
 pub(super) fn entered_data(target: TargetDialect, source: Source, key: &str) -> bool {
     if source.as_written(target) {
         source.dialect.keyword(key).is_some()
     } else {
-        defines(target, key)
+        defines(
+            target,
+            written_as(key, source.dialect, target.spec_version()),
+        )
     }
 }
 
@@ -927,17 +952,21 @@ impl<'a> Converter<'a> {
             reported.insert("items".to_string());
         }
 
-        if target == TargetDialect::Draft04 || is_openapi_30 {
+        if written_as("const", dialect, target.spec_version()) == "enum" {
             Self::convert_const(map);
+        }
+        if target == TargetDialect::Draft04 || is_openapi_30 {
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
         }
 
-        if is_draft_4_to_7 && defines("dependentSchemas") {
+        if written_as("dependentRequired", dialect, target.spec_version()) == "dependencies" {
             self.convert_dependent(map, at, &mut reported);
         }
 
-        if is_openapi_30 && let Some(Value::Array(examples)) = map.get("examples") {
+        if written_as("examples", dialect, target.spec_version()) == "example"
+            && let Some(Value::Array(examples)) = map.get("examples")
+        {
             if examples.len() == 1 && !map.contains_key("example") {
                 if let Some(Value::Array(mut examples)) = map.remove("examples") {
                     let example: Value = examples.remove(0);
