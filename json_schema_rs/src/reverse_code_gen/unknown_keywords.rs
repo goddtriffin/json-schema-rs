@@ -10,11 +10,14 @@
 //! a keyword that only looks reached is extension data no ref evaluates, so converting it
 //! changes no verdict.
 //!
-//! Only refs the registry can follow count: those of schemas outside unknown keywords, and of
-//! schemas inside entered ones. A `$ref` in data (a `default`, an `x-` value no ref enters) is
-//! no ref, so it enters nothing. Entering a keyword can bring more refs, which can enter more
-//! keywords: [`RefPointers`] matches each ref and each keyword once, whichever comes first, so
-//! the whole fixpoint is linear in the refs' tokens and the keywords' locations.
+//! Only refs the registry can follow count: those of schemas outside unknown keywords, and of every
+//! schema inside an entered one. A ref that enters a keyword reaches its whole value, as the
+//! registry classifies it whole once any pointer passes through it: the keyword's other entries and
+//! the unknown keywords nested in it are read too, so their refs enter more keywords whether or not
+//! anything evaluates them. A `$ref` in data (a `default`, or an `x-` value outside every entered
+//! keyword) is no ref, so it enters nothing. Entering a keyword can bring more refs, which can
+//! enter more keywords: [`RefPointers`] matches each ref and each keyword once, whichever comes
+//! first, so the whole fixpoint is linear in the refs' tokens and the keywords' locations.
 //!
 //! [`is_schema_content`]: crate::json_schema::registry::is_schema_content
 
