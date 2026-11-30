@@ -96,6 +96,20 @@ pub enum ReverseCodeGenError {
         /// The hidden keys it would see: for a count, the ones an object may lack.
         keys: Vec<String>,
     },
+    /// A `#[serde(flatten)]` externally tagged enum may see two or more of its variants' keys
+    /// (names and aliases) and another flattened field of the same parent, or the parent's
+    /// unknown keys, may read some of them. serde gives the enum the first of its keys it finds
+    /// and leaves the rest to the other field, so whether it accepts an object holding two of
+    /// them depends on the order of the object's keys, which no schema can see.
+    FlattenKeyOrder {
+        /// The Rust name of the parent (`Name`, or `Enum::Variant` for a struct variant).
+        parent: String,
+        /// The parent's flattened field that is the enum, or the path of flattened fields down
+        /// to it through structs that flatten (`p.e`).
+        field: String,
+        /// The enum's keys the other field may read.
+        keys: Vec<String>,
+    },
     /// [`ReverseCodeGenSettings::definitions_path`](super::ReverseCodeGenSettings::definitions_path)
     /// is not a usable JSON Pointer for the target dialect.
     InvalidDefinitionsPath {
@@ -196,6 +210,18 @@ impl fmt::Display for ReverseCodeGenError {
                 f,
                 "`{keyword}` under #[serde(flatten)] sees the parent's keys {keys:?}, which serde \
                  never hands the flattened field, and cannot be written without them"
+            ),
+            ReverseCodeGenError::FlattenKeyOrder {
+                parent,
+                field,
+                keys,
+            } => write!(
+                f,
+                "`{parent}.{field}` is a #[serde(flatten)] externally tagged enum, which takes \
+                 the first of its variant keys serde finds, and another flattened field of \
+                 `{parent}` may read {keys:?}, so what serde accepts depends on the order of the \
+                 object's keys, which a schema cannot see; rename the variant or field, or use an \
+                 internally or adjacently tagged enum"
             ),
             ReverseCodeGenError::InvalidDefinitionsPath { path, reason } => {
                 write!(f, "definitions path {path:?} is not usable: {reason}")
@@ -318,6 +344,24 @@ mod tests {
         let actual: String = ReverseCodeGenError::UnflattenableKeyword {
             keyword: "maxProperties".to_string(),
             keys: vec!["name".to_string()],
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn flatten_key_order_display_names_the_parent_field_keys_and_a_next_step() {
+        let expected: String = "`Outer.p.e` is a #[serde(flatten)] externally tagged enum, which \
+                                takes the first of its variant keys serde finds, and another \
+                                flattened field of `Outer` may read [\"k\"], so what serde \
+                                accepts depends on the order of the object's keys, which a \
+                                schema cannot see; rename the variant or field, or use an \
+                                internally or adjacently tagged enum"
+            .to_string();
+        let actual: String = ReverseCodeGenError::FlattenKeyOrder {
+            parent: "Outer".to_string(),
+            field: "p.e".to_string(),
+            keys: vec!["k".to_string()],
         }
         .to_string();
         assert_eq!(expected, actual);
