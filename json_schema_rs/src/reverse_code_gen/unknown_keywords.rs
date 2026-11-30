@@ -1,0 +1,316 @@
+//! Which unknown keywords of a generated document hold schemas the conversion must reach.
+//!
+//! The registry reads the value of a keyword its dialect does not define only when a `$ref`'s
+//! JSON Pointer passes through it; inside, every object with a keyword of the dialect is a
+//! schema ([`is_schema_content`]), and the values of its own unknown keywords are read the same
+//! way. The conversion (see [`super::dialect`] and [`super::ref_tails`]) enters an unknown
+//! keyword by a rule that does not resolve URIs: some ref's pointer fragment names the keyword
+//! right after tokens that end the keyword's location. Every pointer the registry follows
+//! through the keyword meets it, since the resource it is read from holds the keyword's schema;
+//! a keyword that only looks reached is extension data no ref evaluates, so converting it
+//! changes no verdict.
+//!
+//! Only refs the registry can follow count: those of schemas outside unknown keywords, and of
+//! schemas inside entered ones. A `$ref` in data (a `default`, an `x-` value no ref enters) is
+//! no ref, so it enters nothing. Entering a keyword can bring more refs, which can enter more
+//! keywords: [`RefPointers`] matches each ref and each keyword once, whichever comes first, so
+//! the whole fixpoint is linear in the refs' tokens and the keywords' locations.
+//!
+//! [`is_schema_content`]: crate::json_schema::registry::is_schema_content
+
+use crate::json_pointer::{decode_token, fragment_to_pointer};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
+
+/// The multiplier of the rolling hash of a token sequence: `H(s + [t]) = H(s) * B + h(t)`.
+const BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// An unknown keyword waiting for a ref to enter it.
+struct Keyword {
+    /// The JSON Pointer tokens of the schema that holds it.
+    location: Vec<String>,
+    name: String,
+    entered: bool,
+}
+
+/// The decoded JSON Pointer fragments of the refs of a document, matched against its unknown
+/// keywords as either arrives. Lookups go through rolling hashes of token sequences and are
+/// confirmed by comparing the tokens, so a hash collision costs time, never a wrong answer.
+pub(super) struct RefPointers {
+    state: RandomState,
+    /// Each ref's tokens.
+    pointers: Vec<Vec<String>>,
+    /// `(ref, index)` for each token, by the hash of the tokens before it and of itself.
+    prefixes: HashMap<u64, Vec<(usize, usize)>>,
+    /// Each ref, by the hash of all its tokens.
+    wholes: HashMap<u64, Vec<usize>>,
+    keywords: Vec<Keyword>,
+    /// Each keyword not yet entered, by the hash of each suffix of its location and of its
+    /// name: the key a ref's token naming it looks up.
+    waiting: HashMap<u64, Vec<usize>>,
+    /// Keywords entered and not yet handed out by [`RefPointers::next_entered`].
+    entered: VecDeque<usize>,
+}
+
+impl RefPointers {
+    pub(super) fn new() -> Self {
+        RefPointers {
+            state: RandomState::new(),
+            pointers: Vec::new(),
+            prefixes: HashMap::new(),
+            wholes: HashMap::new(),
+            keywords: Vec::new(),
+            waiting: HashMap::new(),
+            entered: VecDeque::new(),
+        }
+    }
+
+    fn token_hash(&self, token: &str) -> u64 {
+        self.state.hash_one(token)
+    }
+
+    /// The key of a token named `keyword` after tokens hashing to `before`.
+    fn key(&self, before: u64, keyword: u64) -> u64 {
+        self.state.hash_one((before, keyword))
+    }
+
+    /// Adds the JSON Pointer fragment of `reference`, the value of a ref the registry can
+    /// follow (none when it has no such fragment). Each keyword it enters is queued for
+    /// [`RefPointers::next_entered`].
+    pub(super) fn add(&mut self, reference: &str) {
+        let Some(tokens) = pointer_tokens(reference) else {
+            return;
+        };
+        let pointer: usize = self.pointers.len();
+        let mut before: u64 = 0;
+        for (index, token) in tokens.iter().enumerate() {
+            let hash: u64 = self.token_hash(token);
+            let key: u64 = self.key(before, hash);
+            self.prefixes.entry(key).or_default().push((pointer, index));
+            if let Some(waiting) = self.waiting.get_mut(&key) {
+                let keywords: &mut Vec<Keyword> = &mut self.keywords;
+                let entered: &mut VecDeque<usize> = &mut self.entered;
+                waiting.retain(|&id: &usize| {
+                    let keyword: &mut Keyword = &mut keywords[id];
+                    if keyword.entered {
+                        return false;
+                    }
+                    if keyword.name == *token && keyword.location.ends_with(&tokens[..index]) {
+                        keyword.entered = true;
+                        entered.push_back(id);
+                        return false;
+                    }
+                    true
+                });
+            }
+            before = before.wrapping_mul(BASE).wrapping_add(hash);
+        }
+        self.wholes.entry(before).or_default().push(pointer);
+        self.pointers.push(tokens);
+    }
+
+    /// Adds the unknown keyword `keyword` of the schema at `location` (its JSON Pointer tokens
+    /// in the document), numbered by the order of these calls. It is entered once some ref's
+    /// pointer names `keyword` right after tokens that end `location`, then queued for
+    /// [`RefPointers::next_entered`].
+    pub(super) fn add_keyword(&mut self, location: Vec<String>, keyword: String) {
+        let id: usize = self.keywords.len();
+        let name: u64 = self.token_hash(&keyword);
+        let mut keys: Vec<u64> = Vec::with_capacity(location.len() + 1);
+        let mut entered: bool = false;
+        // The hash of `location[start..]`, from the empty suffix up.
+        let mut suffix: u64 = 0;
+        let mut power: u64 = 1;
+        for start in (0..=location.len()).rev() {
+            if start < location.len() {
+                suffix = suffix.wrapping_add(self.token_hash(&location[start]).wrapping_mul(power));
+                power = power.wrapping_mul(BASE);
+            }
+            let key: u64 = self.key(suffix, name);
+            entered = self.prefixes.get(&key).is_some_and(|places| {
+                places.iter().any(|&(pointer, index): &(usize, usize)| {
+                    let tokens: &[String] = &self.pointers[pointer];
+                    tokens[index] == keyword && location.ends_with(&tokens[..index])
+                })
+            });
+            if entered {
+                break;
+            }
+            keys.push(key);
+        }
+        if entered {
+            self.entered.push_back(id);
+        } else {
+            for key in keys {
+                self.waiting.entry(key).or_default().push(id);
+            }
+        }
+        self.keywords.push(Keyword {
+            location,
+            name: keyword,
+            entered,
+        });
+    }
+
+    /// The next keyword entered (by its number), each once.
+    pub(super) fn next_entered(&mut self) -> Option<usize> {
+        self.entered.pop_front()
+    }
+
+    /// Whether the keyword numbered `id` is entered.
+    pub(super) fn is_entered(&self, id: usize) -> bool {
+        self.keywords
+            .get(id)
+            .is_some_and(|keyword: &Keyword| keyword.entered)
+    }
+
+    /// Whether some ref's pointer ends at `location` (JSON Pointer tokens in the document): a
+    /// value it names inside an entered keyword is a schema whatever it holds.
+    pub(super) fn names(&self, location: &[String]) -> bool {
+        let mut suffix: u64 = 0;
+        let mut power: u64 = 1;
+        for start in (0..location.len()).rev() {
+            suffix = suffix.wrapping_add(self.token_hash(&location[start]).wrapping_mul(power));
+            power = power.wrapping_mul(BASE);
+            let tail: &[String] = &location[start..];
+            if self
+                .wholes
+                .get(&suffix)
+                .is_some_and(|pointers: &Vec<usize>| {
+                    pointers
+                        .iter()
+                        .any(|&pointer: &usize| self.pointers[pointer] == tail)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The decoded tokens of the JSON Pointer fragment of `reference`; none when it has no
+/// fragment, or one that is not a JSON Pointer.
+fn pointer_tokens(reference: &str) -> Option<Vec<String>> {
+    let (_, fragment) = reference.split_once('#')?;
+    let pointer = fragment_to_pointer(fragment)?;
+    let raw: &str = pointer.strip_prefix('/')?;
+    raw.split('/')
+        .map(decode_token)
+        .collect::<Result<Vec<String>, _>>()
+        .ok()
+}
+
+/// The decoded tokens of the JSON Pointer `pointer` (as the conversion writes it, each token
+/// escaped).
+pub(super) fn tokens_of(pointer: &str) -> Vec<String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|token: &str| decode_token(token).unwrap_or_else(|_| token.to_string()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RefPointers;
+
+    fn tokens(pointer: &[&str]) -> Vec<String> {
+        pointer
+            .iter()
+            .map(|token: &&str| (*token).to_string())
+            .collect()
+    }
+
+    /// Every keyword entered, in the order they were.
+    fn drain(refs: &mut RefPointers) -> Vec<usize> {
+        std::iter::from_fn(|| refs.next_entered()).collect()
+    }
+
+    #[test]
+    fn a_keyword_is_entered_whether_its_ref_comes_before_or_after_it() {
+        let expected: [Vec<usize>; 2] = [vec![0], vec![0]];
+        let mut before: RefPointers = RefPointers::new();
+        before.add("#/properties/p/x-k/S");
+        before.add_keyword(tokens(&["properties", "p"]), "x-k".to_string());
+        let mut after: RefPointers = RefPointers::new();
+        after.add_keyword(tokens(&["properties", "p"]), "x-k".to_string());
+        after.add("#/properties/p/x-k/S");
+        let actual: [Vec<usize>; 2] = [drain(&mut before), drain(&mut after)];
+        assert_eq!(expected, actual);
+    }
+
+    /// The tokens before the keyword must end its location: `q` is not `p`, and a location
+    /// with more tokens before them still ends with them.
+    #[test]
+    fn a_keyword_is_entered_only_where_the_tokens_before_it_end_its_location() {
+        let expected: (Vec<usize>, [bool; 3]) = (vec![1, 2], [false, true, true]);
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add("#/properties/p/x-k/S");
+        refs.add_keyword(tokens(&["properties", "q"]), "x-k".to_string());
+        refs.add_keyword(tokens(&["properties", "p"]), "x-k".to_string());
+        refs.add_keyword(
+            tokens(&["$defs", "D", "properties", "p"]),
+            "x-k".to_string(),
+        );
+        let actual: (Vec<usize>, [bool; 3]) = (
+            drain(&mut refs),
+            [0, 1, 2].map(|id: usize| refs.is_entered(id)),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A root-relative pointer may start in any resource, so its first token enters a keyword
+    /// of that name anywhere; a keyword of another name is not entered.
+    #[test]
+    fn a_pointers_first_token_enters_a_keyword_of_that_name_anywhere() {
+        let expected: Vec<usize> = vec![0, 1];
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add_keyword(Vec::new(), "x-k".to_string());
+        refs.add_keyword(tokens(&["properties", "p"]), "x-k".to_string());
+        refs.add_keyword(Vec::new(), "x-other".to_string());
+        refs.add("https://example.com/r#/x-k/S");
+        let actual: Vec<usize> = drain(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    /// Each keyword is handed out once, however many refs enter it.
+    #[test]
+    fn a_keyword_many_refs_enter_is_entered_once() {
+        let expected: Vec<usize> = vec![0];
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add("#/x-k/A");
+        refs.add_keyword(Vec::new(), "x-k".to_string());
+        refs.add("#/x-k/B");
+        refs.add("#/x-k");
+        let actual: Vec<usize> = drain(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    /// A fragment that is no JSON Pointer (an anchor, or none) enters nothing.
+    #[test]
+    fn a_ref_without_a_pointer_fragment_enters_nothing() {
+        let expected: Vec<usize> = Vec::new();
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add_keyword(Vec::new(), "x-k".to_string());
+        refs.add("#x-k");
+        refs.add("https://example.com/x-k");
+        refs.add("#");
+        let actual: Vec<usize> = drain(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn names_matches_a_location_a_whole_pointer_ends() {
+        let expected: [bool; 4] = [true, true, false, false];
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add("#/x-k/F");
+        let actual: [bool; 4] = [
+            refs.names(&tokens(&["x-k", "F"])),
+            refs.names(&tokens(&["properties", "p", "x-k", "F"])),
+            refs.names(&tokens(&["x-k"])),
+            refs.names(&tokens(&["x-k", "F", "G"])),
+        ];
+        assert_eq!(expected, actual);
+    }
+}
