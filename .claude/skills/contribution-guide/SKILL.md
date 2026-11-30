@@ -82,15 +82,11 @@ Always drive repo workflows through their **Makefile target** rather than a manu
 
 ### Run only the harnesses the PR needs
 
-Run only the harnesses a PR needs, once, as the final step after correctness is confirmed: which ones, and when, is AGENTS.md, requirement 3. See `json_schema_rs_differential/README.md` for the differential harness's prerequisites. To bump the official test suite, set `SUITE_REV` to its latest commit, run `make vendor_test_suite update_suite_xfail`, and file every new failure that is a validator bug.
+Run only the harnesses a PR needs, once, as the final step after correctness is confirmed: which ones, and when, is AGENTS.md, requirement 3. See `json_schema_rs_differential/README.md` for the differential harness's prerequisites. To bump the official test suite, see design.md, *Official JSON Schema Test Suite*.
 
 ### Documentation
 
-The rules live in [AGENTS.md](../../../AGENTS.md), *Documentation*: each file's job, the "document or not" test, and upkeep. In short:
-
-- Document only what the code cannot show (why, trade-offs, spec references and divergences, non-obvious constraints, setup); never what the code says, history or plans.
-- One home per fact: link to it, never copy it. Link spec sections instead of pasting them.
-- Every PR updates the docs it affects, in the same PR, and ticks the PR template's docs checkbox.
+The rules live in [AGENTS.md](../../../AGENTS.md), *Documentation*: each file's job, the "document or not" test, the rules and upkeep.
 
 ### Performance work
 

@@ -52,7 +52,7 @@ Backwards compatibility is **not** a priority and **never** a justification (req
      outside their tests), what they generate, their dependencies or features, or the
      benchmark harness. It measures our library and CLI from `main` and from the working tree
      side by side in the same session, so run-to-run drift cancels out, and prints the PR
-     body's *Performance* section. It is the **guiding star** for performance (see
+     body's *Performance* section. It changes no committed file. It is the **guiding star** for performance (see
      [json_schema_rs_benchmark/README.md](json_schema_rs_benchmark/README.md)).
      `make benchmark_smoke` checks every cell without timing, safe to run mid-work whenever a
      change could break a cell.
@@ -100,21 +100,20 @@ Every piece of knowledge has one home.
 - **Why something is the way it is** (a decision, a rejected alternative, a trade-off, a spec
   divergence) → **design.md**, written in the PR that decides it.
 - **How to work** (process, rules, checklists) → AGENTS.md and the skills. They hold only
-  advice that stays true, never findings, numbers or backlogs: those drift.
-- **What happened** (what changed, when, what it was before) → the issue and PR.
-- **What the code does** → the code itself.
+  advice that stays true, never findings, backlogs, or numbers that go stale or lack a source.
 
 ### Each file's job
 
 | File | Job | Goes in | Stays out |
 |---|---|---|---|
-| `README.md` | Landing page for consumers | What the library does, install, features, short usage examples, MSRV, license | Design reasoning, contributor process |
+| `README.md` | Landing page for consumers; it may describe what the code does, since consumers read it instead of the code | What the library does, install, features, short usage examples, compliance and performance numbers with their source, MSRV, license | Design reasoning, contributor process |
 | `design.md` | Why the code is the way it is | Decisions and their reasons, rejected alternatives, trade-offs, spec quirks and divergences (each linked to its spec section), constraints the code cannot show | Field lists, function walkthroughs, file maps, test matrices, settings tables that rustdoc already has |
 | `AGENTS.md` | Rules for agents and contributors | Priorities, hard requirements, process, these documentation rules | Findings, numbers, backlogs, design reasoning |
 | Skills (`.claude/skills/*/SKILL.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
 | Harness READMEs (`json_schema_rs_benchmark/`, `json_schema_rs_differential/`) | How to run a harness and read its output | Setup, prerequisites, methodology | Results (they are in its `results.md`) |
 | Generated files (`results.{json,md}` of each harness) | A harness's output | Whatever the harness writes, under a header naming the command that generates it | Hand edits |
-| Research (`research/reports/`, `research/synthesis.md`) | What competitors do | Findings about other libraries, with their code locations | Our own design (design.md) |
+| Research (`research/**`) | What competitors do | Findings about other libraries, with their code locations; scripts that fetch and analyse them | Our own design (design.md) |
+| `specs/README.md`, `.github/ISSUE_TEMPLATE/*` | How to fetch the specs; what an issue report needs | Setup steps; the fields a reporter fills in | Spec text, rules that belong in AGENTS.md |
 | Code comments | What the code cannot say at that spot | Why, spec links, invariants, safety, non-obvious performance reasons; a known failure's `// --- #N: ... ---` group comment | Restating the code, history |
 | Rustdoc | How a consumer uses a public item | Behaviour, errors, examples | Implementation details |
 | PR bodies | What this PR changes and its measured effect | Summary, Decisions, spec parity, performance (see *Pull request body*) | Lasting rules or reasons: those go in AGENTS.md or design.md |
@@ -122,11 +121,12 @@ Every piece of knowledge has one home.
 
 ### Document or not
 
-Can a reader learn it from the code? Then don't write it down.
+For design.md, comments and the other contributor docs: can a reader learn it from the code?
+Then don't write it down.
 
 - **Document** what the code cannot show: why, trade-offs, spec references and divergences,
   non-obvious constraints, setup.
-- **Don't document** what the code already says, history ("fixed in #N", "was X"), or plans
+- **Don't document** history ("fixed in #N", "was X"): it lives in issues and PRs. Nor plans
   and future work.
 
 ### Rules
@@ -135,13 +135,15 @@ Can a reader learn it from the code? Then don't write it down.
 - One home per fact: link to it, never copy it.
 - Link spec sections instead of pasting spec text (a short quote is fine).
 - Durable wording: describe what is, never "first pass", "not yet", "now", "in this release".
+- Numbers are today's, with their source. Compliance and benchmark numbers are current and name
+  the committed result and the command that produces it (`make differential`,
+  `make benchmark_full`). Quote a competitor's results only if they are stable across runs.
 - Generated files say which command generates them and are never edited by hand; rerun it.
-- History lives in issues and PRs, never in docs or comments.
 
 ### Upkeep
 
 Every PR updates the docs its change affects, per these rules, in the same PR, and ticks the
-PR template's docs checkbox.
+PR template's docs checkbox. Reviewers check it.
 
 ## Code standards
 
@@ -212,7 +214,7 @@ measured against `main`. Highlight what matters most and give counts for the res
 visible text; full detail goes only in collapsed `<details>` blocks (the Performance tables),
 and nothing the PR did not cause appears at all.
 
-- **JSON Schema spec parity:** official-suite tests that failed on `main` and pass now (and
+- **JSON Schema spec parity:** official-suite tests that failed on `main` and pass with this PR (and
   any that regressed). Sources: entries removed from (or added to)
   `json_schema_rs/tests/suite_xfail.json` (and `suite_xfail_arbitrary_precision.json` for the
   `arbitrary-precision` build), and the compliance/coverage change per draft in

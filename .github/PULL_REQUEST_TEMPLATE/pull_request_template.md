@@ -3,7 +3,7 @@
 Please include a summary of the change and which issue is fixed.
 Please also include relevant motivation and context.
 
-- [ ] Docs updated per `AGENTS.md`, or no doc change needed
+- [ ] Docs updated per [AGENTS.md, *Documentation*](https://github.com/goddtriffin/json-schema-rs/blob/main/AGENTS.md#documentation), or no doc change needed
 
 ## JSON Schema spec parity
 
