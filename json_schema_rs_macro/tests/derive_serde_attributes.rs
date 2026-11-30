@@ -581,7 +581,7 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
         "type": "object",
         "allOf": [{
             "oneOf": [
-                { "type": "object", "properties": { "A": { "type": "string" } }, "additionalProperties": false, "required": ["A"] },
+                { "type": "object", "properties": { "A": { "type": "string" }, "B": false, "C": false, "D": false, "e": false }, "required": ["A"] },
                 {
                     "type": "object",
                     "properties": {
@@ -590,11 +590,12 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                             "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
                             "additionalProperties": false,
                             "required": ["x"]
-                        }
+                        },
+                        "A": false, "C": false, "D": false, "e": false
                     },
-                    "additionalProperties": false, "required": ["B"]
+                    "required": ["B"]
                 },
-                { "type": "object", "properties": { "C": { "type": "null" } }, "additionalProperties": false, "required": ["C"] },
+                { "type": "object", "properties": { "C": { "type": "null" }, "A": false, "B": false, "D": false, "e": false }, "required": ["C"] },
                 {
                     "type": "object",
                     "properties": {
@@ -606,11 +607,12 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                             ],
                             "minItems": 2,
                             "maxItems": 2
-                        }
+                        },
+                        "A": false, "B": false, "C": false, "e": false
                     },
-                    "additionalProperties": false, "required": ["D"]
+                    "required": ["D"]
                 },
-                { "type": "object", "properties": { "e": { "type": "null" } }, "additionalProperties": false, "required": ["e"] }
+                { "type": "object", "properties": { "e": { "type": "null" }, "A": false, "B": false, "C": false, "D": false }, "required": ["e"] }
             ]
         }],
         "unevaluatedProperties": false
@@ -657,10 +659,10 @@ fn flattened_unit_enum_reads_each_variant_as_a_key_with_null() {
                 {
                     "type": "object",
                     "description": "The first.",
-                    "properties": { "A": { "type": "null" } },
-                    "additionalProperties": false, "required": ["A"]
+                    "properties": { "A": { "type": "null" }, "C": false },
+                    "required": ["A"]
                 },
-                { "type": "object", "properties": { "C": { "type": "null" } }, "additionalProperties": false, "required": ["C"] }
+                { "type": "object", "properties": { "A": false, "C": { "type": "null" } }, "required": ["C"] }
             ]
         }],
         "unevaluatedProperties": false
