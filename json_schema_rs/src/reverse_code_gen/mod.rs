@@ -114,8 +114,8 @@ pub trait ToJsonSchema {
     /// tagged one takes its tag and content (`deserialize_struct`). Everything else takes none,
     /// the default: a map, a struct that flattens, an internally tagged or untagged enum and an
     /// enum with an untagged variant read the map whole (`deserialize_map`, or a buffered copy),
-    /// which takes nothing. A derived struct that flattens still passes up the externally tagged
-    /// enums flattened inside it
+    /// which takes nothing. A derived struct that flattens, and a derived enum whose variants
+    /// read a buffered copy, still pass up the externally tagged enums flattened inside them
     /// ([`FlattenedKeys::nested`](derive_support::FlattenedKeys::nested)).
     #[doc(hidden)]
     fn json_schema_flattened_keys(

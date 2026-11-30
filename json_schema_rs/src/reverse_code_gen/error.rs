@@ -105,7 +105,8 @@ pub enum ReverseCodeGenError {
         /// The Rust name of the parent (`Name`, or `Enum::Variant` for a struct variant).
         parent: String,
         /// The parent's flattened field that is the enum, or the path of flattened fields down
-        /// to it through structs that flatten (`p.e`).
+        /// to it through structs that flatten (`p.e`) and the variants of internally tagged or
+        /// untagged enums (`t.V.e`, with the variant's Rust name).
         field: String,
         /// The enum's keys the other field may read.
         keys: Vec<String>,

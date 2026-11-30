@@ -263,9 +263,10 @@ pub struct FlattenedKeys {
     /// tagged enum's `deserialize_enum` takes one variant's entry, rather than each one present,
     /// as `deserialize_struct` does.
     pub first_only: bool,
-    /// The externally tagged enums flattened inside the type (a struct that flattens), at any
-    /// depth, that may see two or more of their keys. The type takes none of them from the
-    /// parent's map (it reads a copy), so the parent's other readers see every one of them.
+    /// The externally tagged enums flattened inside the type (a struct that flattens, or a
+    /// variant of an internally tagged or untagged enum), at any depth, that may see two or more
+    /// of their keys. The type takes none of them from the parent's map (it reads a copy), so
+    /// the parent's other readers see every one of them.
     pub nested: Vec<FirstOnlyKeys>,
 }
 
@@ -279,10 +280,11 @@ impl FlattenedKeys {
 }
 
 /// A flattened externally tagged enum, taking the first of its keys serde finds, inside a
-/// flattened struct ([`FlattenedKeys::nested`]).
+/// flattened struct or enum variant ([`FlattenedKeys::nested`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstOnlyKeys {
-    /// The flattened fields from the struct down to the enum, joined with `.` (`p.e`).
+    /// The flattened fields from the struct down to the enum, joined with `.` (`p.e`), with the
+    /// Rust name of each enum variant on the way (`t.V.e`).
     pub field: String,
     /// The two or more keys of the enum it may see: its names and aliases less the keys the
     /// structs on the way take first.
@@ -334,6 +336,17 @@ pub fn object_flattened_keys(
     }
     let depth: usize = visiting.len();
     visiting.push(id);
+    let nested: Vec<FirstOnlyKeys> = object_nested(visiting, spec);
+    visiting.truncate(depth);
+    FlattenedKeys {
+        nested,
+        ..FlattenedKeys::NONE
+    }
+}
+
+/// The [`FlattenedKeys::nested`] enums of the flattened fields of the object `spec`, less the
+/// keys its own fields and its earlier flattened fields take.
+fn object_nested(visiting: &mut Vec<&'static str>, spec: &ObjectSpec) -> Vec<FirstOnlyKeys> {
     let mut taken: BTreeSet<&'static str> = spec
         .fields
         .iter()
@@ -348,6 +361,69 @@ pub fn object_flattened_keys(
             taken.contains(key)
         }));
         taken.extend(keys.keys.iter().copied());
+    }
+    nested
+}
+
+/// A variant of a derived enum that serde reads from a buffered copy of the map (an internally
+/// tagged variant, or an untagged one), and may hold [`FlattenedKeys::nested`] enums.
+#[derive(Debug, Clone, Copy)]
+pub struct VariantKeys {
+    /// The variant's Rust name, the first step of the path to each enum (`V.e`).
+    pub variant: &'static str,
+    /// The internal tag, which serde takes out of the copy before the variant reads it, or
+    /// `None` for an untagged variant, which reads the copy whole.
+    pub tag: Option<&'static str>,
+    /// What the variant reads.
+    pub reads: VariantReads,
+}
+
+/// What a [`VariantKeys`] variant reads from the buffered map.
+#[derive(Debug, Clone, Copy)]
+pub enum VariantReads {
+    /// A struct variant with flattened fields: the object it reads.
+    Struct(ObjectSpec),
+    /// A newtype variant: its type's `ToJsonSchema::json_schema_flattened_keys`. Only the
+    /// type's nested enums count: serde reads the payload from the copy as a value, where an
+    /// externally tagged enum needs a map of exactly one key, so order never matters to it.
+    Newtype(fn(&mut Vec<&'static str>) -> FlattenedKeys),
+}
+
+/// The keys serde takes out of its parent's map when it reads, under `#[serde(flatten)]`, the
+/// derived enum with [`ToJsonSchema::schema_id`](super::ToJsonSchema::schema_id) `id` whose
+/// variants `variants` read a buffered copy of the map: none, but the [`FlattenedKeys::nested`]
+/// enums of each variant, by the path from the variant (`V.e`), less the internal tag (serde
+/// hides it from the variant) and the keys the variant's own fields and earlier flattened fields
+/// take. Each variant reads the whole copy, so the parent's other readers see every key such an
+/// enum may take. `visiting` holds the types on the way, so an enum that holds itself ends the
+/// walk.
+pub fn enum_flattened_keys(
+    visiting: &mut Vec<&'static str>,
+    id: &'static str,
+    variants: &[VariantKeys],
+) -> FlattenedKeys {
+    if visiting.contains(&id) {
+        return FlattenedKeys::NONE;
+    }
+    let depth: usize = visiting.len();
+    visiting.push(id);
+    let mut nested: Vec<FirstOnlyKeys> = Vec::new();
+    for variant in variants {
+        let inner: Vec<FirstOnlyKeys> = match variant.reads {
+            VariantReads::Struct(spec) => object_nested(visiting, &spec),
+            VariantReads::Newtype(keys) => keys(visiting).nested,
+        };
+        for mut seen in inner {
+            if let Some(tag) = variant.tag {
+                seen.keys.remove(tag);
+            }
+            if seen.keys.len() > 1 {
+                nested.push(FirstOnlyKeys {
+                    field: format!("{}.{}", variant.variant, seen.field),
+                    keys: seen.keys,
+                });
+            }
+        }
     }
     visiting.truncate(depth);
     FlattenedKeys {
@@ -1918,8 +1994,8 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys,
-        NumberLiteral, ObjectSpec, doc_description, no_keys, object_flattened_keys,
-        object_properties, object_schema, value_enum_keywords,
+        NumberLiteral, ObjectSpec, VariantKeys, VariantReads, doc_description, enum_flattened_keys,
+        no_keys, object_flattened_keys, object_properties, object_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::SchemaGenerator;
@@ -2576,6 +2652,66 @@ mod tests {
         ];
         let actual: Vec<crate::reverse_code_gen::ReverseCodeGenError> =
             key_order_errors(FLATTENS, true);
+        assert_eq!(expected, actual);
+    }
+
+    /// An enum `E` read from a buffered copy: an untagged struct variant `V` and newtype variant
+    /// `N` holding `P`, an internally tagged struct variant `W` (tag `a`) holding `P`, and a
+    /// newtype variant `R` holding `E` itself.
+    const E_VARIANTS: &[VariantKeys] = &[
+        VariantKeys {
+            variant: "V",
+            tag: None,
+            reads: VariantReads::Struct(P_SPEC),
+        },
+        VariantKeys {
+            variant: "N",
+            tag: None,
+            reads: VariantReads::Newtype(p_keys),
+        },
+        VariantKeys {
+            variant: "W",
+            tag: Some("a"),
+            reads: VariantReads::Struct(P_SPEC),
+        },
+        VariantKeys {
+            variant: "R",
+            tag: None,
+            reads: VariantReads::Newtype(e_keys),
+        },
+    ];
+
+    /// The keys of the enum of [`E_VARIANTS`].
+    fn e_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+        enum_flattened_keys(visiting, "E", E_VARIANTS)
+    }
+
+    // `W` never sees its tag `a`, so its enum sees only `b`; `R` ends the walk at `E`.
+    #[test]
+    fn enum_flattened_keys_passes_up_each_variants_nested_enum_without_the_tag() {
+        let mut visiting: Vec<&'static str> = vec!["outer"];
+        let expected: (FlattenedKeys, Vec<&'static str>) = (
+            FlattenedKeys {
+                nested: vec![a_and_b_at("V.e"), a_and_b_at("N.e")],
+                ..FlattenedKeys::NONE
+            },
+            vec!["outer"],
+        );
+        let actual: FlattenedKeys = e_keys(&mut visiting);
+        assert_eq!(expected, (actual, visiting));
+    }
+
+    // A newtype payload that is itself the enum: only its nested enums count, never its own
+    // first-only keys.
+    #[test]
+    fn enum_flattened_keys_of_a_newtype_payload_ignores_its_own_first_only_keys() {
+        const VARIANTS: &[VariantKeys] = &[VariantKeys {
+            variant: "N",
+            tag: None,
+            reads: VariantReads::Newtype(first_of_a_or_b),
+        }];
+        let expected: FlattenedKeys = FlattenedKeys::NONE;
+        let actual: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS);
         assert_eq!(expected, actual);
     }
 }
