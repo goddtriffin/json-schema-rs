@@ -737,3 +737,289 @@ fn a_map_before_a_single_variant_external_enum_is_no_error_on_any_target() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+// A struct whose own map is a check of its own, flattened into another struct: its checks move
+// up into the parent (with the parent's own keys hidden from the map, as serde hides them), so
+// it merges as a plain object and needs no `unevaluatedProperties` on drafts 4-7.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AU8 {
+    a: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct MapBeforeAU8 {
+    #[serde(flatten)]
+    m: BTreeMap<String, u8>,
+    #[serde(flatten)]
+    s: AU8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AU8BeforeMap {
+    #[serde(flatten)]
+    s: AU8,
+    #[serde(flatten)]
+    m: BTreeMap<String, u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct XBesideMapBeforeAU8 {
+    x: String,
+    #[serde(flatten)]
+    p: MapBeforeAU8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct XBesideAU8BeforeMap {
+    x: String,
+    #[serde(flatten)]
+    p: AU8BeforeMap,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct XBesideMapBeforeA {
+    x: String,
+    #[serde(flatten)]
+    p: MapBeforeStruct,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct XBesideABeforeMap {
+    x: String,
+    #[serde(flatten)]
+    p: StructBeforeMap,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct MapBeforeAU8BeforeNewtypeKU8 {
+    #[serde(flatten)]
+    p: MapBeforeAU8,
+    #[serde(flatten)]
+    e: NewtypeKU8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeKU8BeforeMapBeforeAU8 {
+    #[serde(flatten)]
+    e: NewtypeKU8,
+    #[serde(flatten)]
+    p: MapBeforeAU8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct MapBeforeABeforeNewtypeK {
+    #[serde(flatten)]
+    p: MapBeforeStruct,
+    #[serde(flatten)]
+    e: NewtypeK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeKBeforeMapBeforeA {
+    #[serde(flatten)]
+    e: NewtypeK,
+    #[serde(flatten)]
+    p: MapBeforeStruct,
+}
+
+// Every map beside a moved check is a check too: the moved check evaluates every key it sees,
+// so the parent's `additionalProperties` (or `unevaluatedProperties`) would judge none of them.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeKBeforeMapBeforeAU8BeforeStringMap {
+    #[serde(flatten)]
+    e: NewtypeK,
+    #[serde(flatten)]
+    p: MapBeforeAU8,
+    #[serde(flatten)]
+    m: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct U16MapBeforeMapBeforeAU8 {
+    #[serde(flatten)]
+    m: BTreeMap<String, u16>,
+    #[serde(flatten)]
+    p: MapBeforeAU8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedMapBeforeAU8 {
+    V(MapBeforeAU8),
+}
+
+/// Instances with the outer key `x` of either type beside the inner `a`, `y` and `K`.
+fn x_instances() -> [Value; 14] {
+    [
+        json!({"x": "s", "a": 1}),
+        json!({"x": "s", "a": "s"}),
+        json!({"x": "s", "a": 300}),
+        json!({"x": "s", "a": 1, "y": 2}),
+        json!({"x": "s", "a": 1, "y": "t"}),
+        json!({"x": "s", "a": "s", "y": 2}),
+        json!({"x": 1, "a": 1}),
+        json!({"a": 1}),
+        json!({"x": "s"}),
+        json!({"x": "s", "a": 1, "K": 1}),
+        json!({"x": "s", "a": 1, "K": "s"}),
+        json!({"a": 1, "K": 1}),
+        json!({"a": "s", "K": "s"}),
+        json!({"a": 1, "K": 1, "y": 2}),
+    ]
+}
+
+/// Whether serde and the schema agree on [`x_instances`] for `T`, on every target.
+fn agrees_on_x_instances<T: ToJsonSchema + for<'de> Deserialize<'de>>() {
+    let instances: [Value; 14] = x_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<T>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<T>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// The errors each target reports for `T`, none expected.
+fn errors_on_every_target<T: ToJsonSchema>() -> Vec<Vec<ReverseCodeGenError>> {
+    EVERY_TARGET
+        .into_iter()
+        .map(|target: TargetDialect| {
+            SchemaGenerator::new(ReverseCodeGenSettings {
+                dialect: Some(target),
+                ..ReverseCodeGenSettings::default()
+            })
+            .into_root_schema_for::<T>()
+            .err()
+            .unwrap_or_default()
+        })
+        .collect()
+}
+
+#[test]
+fn a_map_before_a_u8_struct_agrees_with_serde() {
+    agrees_on_x_instances::<MapBeforeAU8>();
+}
+
+#[test]
+fn a_u8_struct_before_a_map_agrees_with_serde() {
+    agrees_on_x_instances::<AU8BeforeMap>();
+}
+
+#[test]
+fn a_field_beside_a_struct_with_a_map_before_a_u8_struct_agrees_with_serde() {
+    agrees_on_x_instances::<XBesideMapBeforeAU8>();
+}
+
+#[test]
+fn a_field_beside_a_struct_with_a_u8_struct_before_a_map_agrees_with_serde() {
+    agrees_on_x_instances::<XBesideAU8BeforeMap>();
+}
+
+#[test]
+fn a_field_beside_a_struct_with_a_map_before_a_string_struct_agrees_with_serde() {
+    agrees_on_x_instances::<XBesideMapBeforeA>();
+}
+
+#[test]
+fn a_field_beside_a_struct_with_a_string_struct_before_a_map_agrees_with_serde() {
+    agrees_on_x_instances::<XBesideABeforeMap>();
+}
+
+#[test]
+fn a_struct_with_a_map_before_a_u8_struct_before_an_enum_agrees_with_serde() {
+    agrees_on_x_instances::<MapBeforeAU8BeforeNewtypeKU8>();
+}
+
+#[test]
+fn an_enum_before_a_struct_with_a_map_before_a_u8_struct_agrees_with_serde() {
+    agrees_on_x_instances::<NewtypeKU8BeforeMapBeforeAU8>();
+}
+
+#[test]
+fn a_struct_with_a_map_before_a_string_struct_before_an_enum_agrees_with_serde() {
+    agrees_on_x_instances::<MapBeforeABeforeNewtypeK>();
+}
+
+#[test]
+fn an_enum_before_a_struct_with_a_map_before_a_string_struct_agrees_with_serde() {
+    agrees_on_x_instances::<NewtypeKBeforeMapBeforeA>();
+}
+
+// The outer field `x` is taken before the inner map reads, so the map never judges it: the
+// parent's own key joins the moved-up check's `properties`.
+#[test]
+fn a_field_beside_a_struct_with_a_map_before_a_u8_struct_hides_the_field_from_the_map() {
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer", "minimum": 0, "maximum": 255},
+            "x": {"type": "string"}
+        },
+        "required": ["x", "a"],
+        "allOf": [{
+            "properties": {"x": true},
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 255}
+        }]
+    })));
+    let actual: ReverseCodeGenResult = XBesideMapBeforeAU8::json_schema();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_enum_a_struct_with_a_map_check_and_a_string_map_agree_with_serde() {
+    agrees_on_x_instances::<NewtypeKBeforeMapBeforeAU8BeforeStringMap>();
+}
+
+#[test]
+fn a_map_before_a_struct_with_a_map_check_agrees_with_serde() {
+    agrees_on_x_instances::<U16MapBeforeMapBeforeAU8>();
+}
+
+#[test]
+fn an_internally_tagged_struct_with_a_map_check_agrees_with_serde() {
+    let instances: [Value; 6] = [
+        json!({"t": "V", "a": 1}),
+        json!({"t": "V", "a": "s"}),
+        json!({"t": "V", "a": 1, "y": 2}),
+        json!({"t": "V", "a": 1, "y": "s"}),
+        json!({"t": "W", "a": 1}),
+        json!({"a": 1}),
+    ];
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<TaggedMapBeforeAU8>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<TaggedMapBeforeAU8>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_struct_with_a_map_check_flattened_into_another_is_no_error_on_any_target() {
+    let expected: Vec<Vec<Vec<ReverseCodeGenError>>> =
+        vec![vec![Vec::new(); EVERY_TARGET.len()]; 13];
+    let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
+        errors_on_every_target::<MapBeforeAU8>(),
+        errors_on_every_target::<AU8BeforeMap>(),
+        errors_on_every_target::<XBesideMapBeforeAU8>(),
+        errors_on_every_target::<XBesideAU8BeforeMap>(),
+        errors_on_every_target::<XBesideMapBeforeA>(),
+        errors_on_every_target::<XBesideABeforeMap>(),
+        errors_on_every_target::<MapBeforeAU8BeforeNewtypeKU8>(),
+        errors_on_every_target::<NewtypeKU8BeforeMapBeforeAU8>(),
+        errors_on_every_target::<MapBeforeABeforeNewtypeK>(),
+        errors_on_every_target::<NewtypeKBeforeMapBeforeA>(),
+        errors_on_every_target::<NewtypeKBeforeMapBeforeAU8BeforeStringMap>(),
+        errors_on_every_target::<U16MapBeforeMapBeforeAU8>(),
+        errors_on_every_target::<TaggedMapBeforeAU8>(),
+    ];
+    assert_eq!(expected, actual);
+}
