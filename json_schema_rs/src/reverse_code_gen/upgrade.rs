@@ -44,7 +44,9 @@ use super::resource_uri::{self, Placed, place, placeholder_bases, placeholder_de
 use super::settings::TargetDialect;
 use super::{REFERENCE_KEYWORDS, escape_pointer_token, same_document_pointer};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::{Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition};
+use crate::json_schema::{
+    Dialect, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition, embedded_spec_version,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
@@ -322,12 +324,17 @@ fn walk(
             units[unit].moves.insert(old, Moved::To(new));
             continue;
         };
-        // A subschema with its own `$schema` is read by the rules of embedded resources, not
-        // converted here.
+        // A subschema whose own `$schema` switches its dialect (an embedded resource) is read by
+        // the rules of embedded resources, not converted here. One whose `$schema` switches
+        // nothing (no `id` in draft 4, where a `$id` opens no resource) is read in this draft,
+        // which ignores that `$schema`, so it is dropped and the subschema converted.
         if !root_node && object.contains_key("$schema") {
-            name_embedded_resource_by_model_id(object, dialect);
-            units[unit].moves.insert(old, Moved::To(new));
-            continue;
+            if embedded_spec_version(object, dialect).is_some() {
+                name_embedded_resource_by_model_id(object, dialect);
+                units[unit].moves.insert(old, Moved::To(new));
+                continue;
+            }
+            object.remove("$schema");
         }
         let (unit, old, new): (usize, String, String) =
             match resource_id(object, dialect).filter(|_| !root_node) {
@@ -495,8 +502,8 @@ fn scan_dropped(
                     .entry(name.to_string())
                     .or_insert_with(|| lift.clone());
             }
-            // A subschema with its own `$schema` is not read in this draft.
-            if object.contains_key("$schema") {
+            // A subschema whose own `$schema` switches its dialect is not read in this draft.
+            if embedded_spec_version(object, dialect).is_some() {
                 continue;
             }
             for (key, child) in object {
@@ -2546,6 +2553,59 @@ mod tests {
             TargetDialect::Draft202012,
             &json!({"$schema": DRAFT_04, "properties": {"r": nested}}),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts of `standalone` itself on each of `instances`, and [`outcomes`].
+    fn own_and_outcomes(standalone: &Value, instances: &[Value]) -> (Vec<bool>, Vec<Outcome>) {
+        let original: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
+        let own: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| crate::validate(&original, instance).is_ok())
+            .collect();
+        (own, outcomes(standalone, instances))
+    }
+
+    #[test]
+    fn a_nested_dollar_id_with_a_schema_in_draft_04_starts_no_resource_on_every_target() {
+        for inner in [DRAFT_04, DRAFT_07] {
+            let standalone: Value = json!({
+                "$schema": DRAFT_04,
+                "definitions": {"A": {"type": "integer"}},
+                "properties": {"r": {
+                    "$schema": inner,
+                    "$id": "https://example.com/r.json",
+                    "properties": {"a": {"$ref": "#/definitions/A"}}
+                }}
+            });
+            let instances: [Value; 2] = [json!({"r": {"a": 1}}), json!({"r": {"a": "s"}})];
+            let reads = Ok((
+                [vec![true, false], vec![true, false]],
+                [Vec::new(), Vec::new()],
+            ));
+            let expected = (vec![true, false], vec![reads; ALL_TARGETS.len()]);
+            let actual = own_and_outcomes(&standalone, &instances);
+            assert_eq!(expected, actual, "inner $schema {inner}");
+        }
+    }
+
+    #[test]
+    fn a_nested_draft_07_keyword_beside_a_dollar_id_in_draft_04_is_ignored_on_every_target() {
+        let standalone: Value = json!({
+            "$schema": DRAFT_04,
+            "properties": {"r": {
+                "$schema": DRAFT_07,
+                "$id": "https://example.com/r.json",
+                "const": 1
+            }}
+        });
+        let instances: [Value; 2] = [json!({"r": 1}), json!({"r": 2})];
+        let reads = Ok((
+            [vec![true, true], vec![true, true]],
+            [Vec::new(), Vec::new()],
+        ));
+        let expected = (vec![true, true], vec![reads; ALL_TARGETS.len()]);
+        let actual = own_and_outcomes(&standalone, &instances);
         assert_eq!(expected, actual);
     }
 

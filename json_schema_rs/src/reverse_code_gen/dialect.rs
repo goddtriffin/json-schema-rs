@@ -15,6 +15,7 @@ use super::settings::TargetDialect;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition,
+    embedded_spec_version,
 };
 use crate::number::{cmp_num, json_equal};
 use serde_json::{Map, Number, Value};
@@ -147,15 +148,7 @@ impl Source {
         ) {
             return None;
         }
-        let version: SpecVersion = map
-            .get("$schema")
-            .and_then(Value::as_str)
-            .and_then(SpecVersion::from_schema_uri)?;
-        if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
-            return None;
-        }
-        map.get(parent.id_keyword())
-            .filter(|id: &&Value| id.is_string())?;
+        let version: SpecVersion = embedded_spec_version(map, parent)?;
         Some(Source {
             dialect: Dialect::for_spec_version(version),
             model: false,

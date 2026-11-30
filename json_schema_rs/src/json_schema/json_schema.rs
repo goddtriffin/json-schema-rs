@@ -1186,17 +1186,29 @@ fn embedded_dialect(
     if settings.forced_spec_version.is_some() {
         return None;
     }
+    let version: SpecVersion = embedded_spec_version(map, parent)?;
+    Some(
+        settings
+            .dialect_settings()
+            .apply_overrides(Dialect::for_spec_version(version)),
+    )
+}
+
+/// The draft that `map`, a schema object of `parent` below its document's root, is read in by
+/// its own `$schema` (see [`embedded_dialect`], before any settings): the `$schema` names a
+/// draft, `parent`'s id keyword (`$id`, or draft 4's `id`) is a string, and no draft-4–7 `$ref`
+/// beside it makes `parent` ignore that identifier. `None` when `map` is read in `parent`.
+pub(crate) fn embedded_spec_version(
+    map: &serde_json::Map<String, Value>,
+    parent: Dialect,
+) -> Option<SpecVersion> {
     let version: SpecVersion =
         SpecVersion::from_schema_uri(map.get("$schema").and_then(Value::as_str)?)?;
     if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
         return None;
     }
     map.get(parent.id_keyword()).filter(|id| id.is_string())?;
-    Some(
-        settings
-            .dialect_settings()
-            .apply_overrides(Dialect::for_spec_version(version)),
-    )
+    Some(version)
 }
 
 /// Whether `root`, a document of `dialect` whose root needs no draft-4 normalisation, embeds
