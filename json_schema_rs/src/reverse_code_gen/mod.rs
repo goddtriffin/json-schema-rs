@@ -22,7 +22,7 @@ pub use settings::{
 };
 
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
-use crate::json_schema::registry::parse_uri;
+use crate::json_schema::registry::{is_schema_content, parse_uri};
 use crate::json_schema::{
     Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition,
 };
@@ -1900,6 +1900,9 @@ fn has_recursive_anchor(schema: &serde_json::Value) -> bool {
 ///   target in that resource has the anchor, or is not one of its schemas), or a ref that leaves
 ///   the standalone: a generator resource ref, or one that, resolved against its resource's
 ///   base URI, names none of the standalone's own resources (its root or an embedded `$id`).
+///
+/// Schemas under unknown keywords count as the registry finds them
+/// ([`push_unknown_json_schemas`]).
 fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
     let document: serde_json::Value = to_json(schema);
     if !has_recursive_anchor(&document) {
@@ -2013,6 +2016,8 @@ type JsonEntry<'v> = (
 
 /// Pushes the subschemas `keyword: child` holds in the schema at `pointer` (read as `reading`,
 /// in `resource` with base URI `base`), per `reading`'s keyword tables, with their pointers.
+/// The value of a keyword `reading`'s dialect does not define is walked as
+/// [`push_unknown_json_schemas`] walks it.
 fn push_json_subschemas<'v>(
     reading: Reading,
     keyword: &str,
@@ -2020,10 +2025,16 @@ fn push_json_subschemas<'v>(
     (pointer, resource, base): (&str, Option<&'v serde_json::Value>, &Placed),
     stack: &mut Vec<JsonEntry<'v>>,
 ) {
+    let at: String = format!("{pointer}/{}", escape_pointer_token(keyword));
     let Some(position) = reading.tables.position(keyword) else {
+        if let Some(dialect) = reading
+            .dialect
+            .filter(|dialect: &Dialect| dialect.keyword(keyword).is_none())
+        {
+            push_unknown_json_schemas(dialect, reading, child, (at, resource, base), stack);
+        }
         return;
     };
-    let at: String = format!("{pointer}/{}", escape_pointer_token(keyword));
     match (position, child) {
         (
             SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
@@ -2054,6 +2065,42 @@ fn push_json_subschemas<'v>(
             stack.push((child, at, reading, resource, base.clone()));
         }
         _ => {}
+    }
+}
+
+/// Pushes the schemas in `child`, the value at `at` of a keyword `dialect` does not define, as
+/// the registry finds them once a `$ref` walks into it: an object with a keyword of `dialect`
+/// ([`is_schema_content`]) is a schema, read as `reading`; any other object, and any array, is
+/// a container whose values are classified in turn. A `$ref` or `$id` there can then decide
+/// the verdicts. Whether a `$ref` reaches the keyword is not checked: one that none reaches is
+/// never evaluated, so its refs can only make the result an error, never a wrong document.
+fn push_unknown_json_schemas<'v>(
+    dialect: Dialect,
+    reading: Reading,
+    child: &'v serde_json::Value,
+    (at, resource, base): (String, Option<&'v serde_json::Value>, &Placed),
+    stack: &mut Vec<JsonEntry<'v>>,
+) {
+    let mut containers: Vec<(&serde_json::Value, String)> = vec![(child, at)];
+    while let Some((value, at)) = containers.pop() {
+        match value {
+            serde_json::Value::Object(object) if is_schema_content(object, dialect) => {
+                stack.push((value, at, reading, resource, base.clone()));
+            }
+            serde_json::Value::Object(object) => {
+                containers.extend(object.iter().map(
+                    |(key, item): (&String, &serde_json::Value)| {
+                        (item, format!("{at}/{}", escape_pointer_token(key)))
+                    },
+                ));
+            }
+            serde_json::Value::Array(items) => {
+                containers.extend(items.iter().enumerate().map(
+                    |(index, item): (usize, &serde_json::Value)| (item, format!("{at}/{index}")),
+                ));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -19346,6 +19393,168 @@ mod tests {
             &anchored_root_beside_embedded_resources("https://example.com/r", Some("s")),
             &embedded_resource_instances(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// Every target but 2019-09, with the `$schema` its standalone is read in.
+    const TARGETS_OFF_2019_09: [(TargetDialect, &str); 5] = [
+        (TargetDialect::Draft202012, SCHEMA_2020_12),
+        (TargetDialect::OpenApi31, SCHEMA_2020_12),
+        (
+            TargetDialect::Draft07,
+            "http://json-schema.org/draft-07/schema#",
+        ),
+        (
+            TargetDialect::Draft06,
+            "http://json-schema.org/draft-06/schema#",
+        ),
+        (
+            TargetDialect::Draft04,
+            "http://json-schema.org/draft-04/schema#",
+        ),
+    ];
+
+    /// A standalone with an anchored root, a dynamic `next` and an `x` that refs `x_ref`,
+    /// beside the unknown keyword `x-defs` holding `defs`.
+    fn anchored_root_beside_unknown_keyword(
+        defs: &serde_json::Value,
+        x_ref: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "$recursiveAnchor": true,
+            "x-defs": defs,
+            "properties": {"x": {"$ref": x_ref}, "next": {"$recursiveRef": "#"}}
+        })
+    }
+
+    /// Standalones whose `x` refs a schema under an unknown keyword (in an object or an array)
+    /// that refs the classic meta-schema, which recurses to the root.
+    fn refs_out_of_the_document_under_an_unknown_keyword() -> [serde_json::Value; 2] {
+        let core: serde_json::Value =
+            serde_json::json!({"$ref": "https://json-schema.org/draft/2019-09/meta/core"});
+        [
+            anchored_root_beside_unknown_keyword(
+                &serde_json::json!({"R": core.clone()}),
+                "#/x-defs/R",
+            ),
+            anchored_root_beside_unknown_keyword(
+                &serde_json::json!({"list": [core]}),
+                "#/x-defs/list/0",
+            ),
+        ]
+    }
+
+    /// Instances of [`refs_out_of_the_document_under_an_unknown_keyword`]: an `x` whose `$defs`
+    /// entry has a string `x`, and one with an integer `x`. On 2019-09 the meta-schema's
+    /// `$recursiveRef` ends at the standalone's root, so both fail there.
+    fn meta_schema_instances() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"x": {"$defs": {"a": {"x": "s"}}}}),
+            serde_json::json!({"x": {"$defs": {"a": {"x": 1}}}}),
+        ]
+    }
+
+    /// The registry finds the schemas under an unknown keyword a `$ref` walks into, so a ref out
+    /// of the document there, or a `$recursiveRef` to an anchored schema there, is seen as one
+    /// under a known keyword is.
+    #[test]
+    fn a_dynamic_ref_under_an_unknown_keyword_is_unrepresentable() {
+        let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = vec![
+            Err(vec![unrepresentable_on_2019_09("$recursiveAnchor", "")]),
+            Err(vec![unrepresentable_on_2019_09("$recursiveAnchor", "")]),
+            Err(vec![unrepresentable_on_2019_09(
+                "$recursiveRef",
+                "/x-defs/R",
+            )]),
+        ];
+        let [object, array] = refs_out_of_the_document_under_an_unknown_keyword();
+        let recursive: serde_json::Value = anchored_root_beside_unknown_keyword(
+            &serde_json::json!({
+                "R": {"$recursiveRef": "#/x-defs/A"},
+                "A": {"$recursiveAnchor": true, "type": "string"}
+            }),
+            "#/x-defs/R",
+        );
+        let actual: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> =
+            [object, array, recursive]
+                .into_iter()
+                .map(inlined_for_2019_09)
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone fails both [`meta_schema_instances`] on 2019-09 (why the inlining is an
+    /// error there); elsewhere `$recursiveAnchor` is no keyword, and the standalone, the model
+    /// and the document accept both.
+    #[test]
+    fn a_ref_out_of_the_document_under_an_unknown_keyword_keeps_the_standalones_verdicts() {
+        let mut expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![false, false]]; 2];
+        expected.extend(vec![
+            vec![vec![true, true]; 3];
+            2 * TARGETS_OFF_2019_09.len()
+        ]);
+        let mut actual: Vec<Vec<Vec<bool>>> = refs_out_of_the_document_under_an_unknown_keyword()
+            .map(|mut standalone: serde_json::Value| {
+                standalone["$schema"] = serde_json::json!(SCHEMA_2019_09);
+                vec![
+                    meta_schema_instances()
+                        .iter()
+                        .map(|instance: &serde_json::Value| {
+                            instance_is_valid(&standalone, instance)
+                        })
+                        .collect(),
+                ]
+            })
+            .to_vec();
+        actual.extend(TARGETS_OFF_2019_09.iter().flat_map(
+            |(dialect, schema_uri): &(TargetDialect, &str)| {
+                refs_out_of_the_document_under_an_unknown_keyword().map(
+                    |standalone: serde_json::Value| {
+                        standalone_model_and_document_verdicts(
+                            *dialect,
+                            schema_uri,
+                            &standalone,
+                            &meta_schema_instances(),
+                        )
+                    },
+                )
+            },
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    /// An `$id` under an unknown keyword a `$ref` walks into (here `a`'s) is one of the
+    /// standalone's own resources, so a ref to it keeps the root's anchor, and the standalone,
+    /// the model and the document agree on every target (off 2019-09 `$recursiveRef` is no
+    /// keyword, so `next` accepts anything). Draft 4 is left out: its `id` is not `$id`, and the
+    /// converter writes a schema under an unknown keyword as it is, so the document keeps a
+    /// `$id` that names nothing there while the model resolves it (a converter gap on `main`).
+    #[test]
+    fn an_anchored_root_beside_a_ref_to_its_resource_under_an_unknown_keyword_keeps_its_verdicts() {
+        let mut standalone: serde_json::Value = anchored_root_beside_unknown_keyword(
+            &serde_json::json!({"R": {"$id": "https://example.com/r", "type": "string"}}),
+            "https://example.com/r",
+        );
+        standalone["properties"]["a"] = serde_json::json!({"$ref": "#/x-defs/R"});
+        let targets: Vec<(TargetDialect, &str)> =
+            std::iter::once((TargetDialect::Draft201909, SCHEMA_2019_09))
+                .chain(TARGETS_OFF_2019_09.into_iter().filter(
+                    |(dialect, _): &(TargetDialect, &str)| *dialect != TargetDialect::Draft04,
+                ))
+                .collect();
+        let mut expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 3]];
+        expected.extend(vec![vec![vec![true, false, true]; 3]; targets.len() - 1]);
+        let actual: Vec<Vec<Vec<bool>>> = targets
+            .iter()
+            .map(|(dialect, schema_uri): &(TargetDialect, &str)| {
+                standalone_model_and_document_verdicts(
+                    *dialect,
+                    schema_uri,
+                    &standalone,
+                    &embedded_resource_instances(),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
