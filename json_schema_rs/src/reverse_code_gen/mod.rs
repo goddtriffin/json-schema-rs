@@ -97,6 +97,21 @@ pub trait ToJsonSchema {
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
         Self::json_schema_with(generator)
     }
+
+    /// The keys serde takes out of the parent's map when it reads this type under
+    /// `#[serde(flatten)]`, so that a later flattened field never sees them.
+    ///
+    /// A derived struct with no flattened field of its own takes every name and alias of the
+    /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
+    /// struct, a `from` type and a `Box` take what the type they read as takes (`visiting` holds
+    /// the newtypes on the way, so one that holds itself ends the walk). Everything else takes
+    /// none, the default: a map or a struct that flattens is read with `deserialize_map`, which
+    /// takes nothing.
+    #[doc(hidden)]
+    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+        let _ = visiting;
+        &[]
+    }
 }
 
 /// Prefix of the provisional `$ref` the generator returns for a definition until
@@ -200,9 +215,10 @@ pub(super) struct HiddenKeys {
     pub(super) keys: BTreeSet<String>,
     /// The hidden keys always present, a subset of `keys`.
     pub(super) present: BTreeSet<String>,
-    /// Sets of hidden keys of which the object holds exactly one (a required aliased field's
-    /// name and aliases), each a subset of `keys`.
-    pub(super) exactly_one: BTreeSet<BTreeSet<String>>,
+    /// Groups of hidden keys of which the object holds exactly one (a required aliased field's
+    /// name and aliases), each a subset of `keys`. A list, so that two fields sharing names stay
+    /// two groups and the count sees the overlap.
+    pub(super) exactly_one: Vec<BTreeSet<String>>,
 }
 
 impl HiddenKeys {
@@ -211,7 +227,7 @@ impl HiddenKeys {
         HiddenKeys {
             keys: BTreeSet::from([tag.to_string()]),
             present: BTreeSet::from([tag.to_string()]),
-            exactly_one: BTreeSet::new(),
+            exactly_one: Vec::new(),
         }
     }
 
@@ -3839,6 +3855,10 @@ impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
 
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
         T::json_schema_flattened(generator)
+    }
+
+    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+        T::json_schema_flattened_keys(visiting)
     }
 }
 
@@ -13492,6 +13512,7 @@ mod tests {
 
     const FLATTEN_CLOSED_BODY: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
         schema: inlined_closed_body,
+        keys: derive_support::no_keys,
         optional: false,
     }];
 
@@ -13702,10 +13723,12 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 schema: inlined_closed_body,
+                keys: derive_support::no_keys,
                 optional: false,
             },
             derive_support::FlattenSpec {
                 schema: inlined_closed_body,
+                keys: derive_support::no_keys,
                 optional: true,
             },
         ];
@@ -13935,6 +13958,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_non_plain_body,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -13951,6 +13975,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_non_plain_body_with_an_anchor,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -13967,6 +13992,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: inlined_plain_body_with_an_anchor,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -14311,6 +14337,7 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
@@ -14319,6 +14346,7 @@ mod tests {
             fn $closed(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, true)
@@ -14333,6 +14361,7 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
@@ -14938,10 +14967,12 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 schema: untagged_enum_of_a_named_closed_object,
+                keys: derive_support::no_keys,
                 optional: false,
             },
             derive_support::FlattenSpec {
                 schema: untagged_enum_of_a_named_closed_object,
+                keys: derive_support::no_keys,
                 optional: true,
             },
         ];
@@ -15422,6 +15453,7 @@ mod tests {
         const Q_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("q")];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: named_parent_flattening_the_enum,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         derive_support::object_schema(
@@ -15462,6 +15494,7 @@ mod tests {
         ];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: untagged_enum_of_a_named_closed_object,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         derive_support::object_schema(
@@ -15557,6 +15590,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     schema: untagged_enum_of_a_named_closed_object,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }],
                 closed: false,
@@ -15719,6 +15753,7 @@ mod tests {
         const R_FIELD: &[derive_support::FieldSpec] = &[optional_field("r", integer_field_schema)];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             schema: untagged_enum_of_a_named_closed_object,
+            keys: derive_support::no_keys,
             optional: false,
         }];
         generator.resource_subschema(
@@ -17413,6 +17448,7 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $body,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 derive_support::object_schema(
@@ -20768,6 +20804,7 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     schema: $schema,
+                    keys: derive_support::no_keys,
                     optional: false,
                 }];
                 derive_support::object_schema(

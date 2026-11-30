@@ -258,6 +258,9 @@ pub fn value_enum_keywords(
 pub struct FlattenSpec {
     /// The field type's `ToJsonSchema::json_schema_flattened` (one `Option` stripped).
     pub schema: SchemaFn,
+    /// The field type's `ToJsonSchema::json_schema_flattened_keys`: the keys serde takes out
+    /// of the parent's map when it reads the field.
+    pub keys: fn(&mut Vec<&'static str>) -> &'static [&'static str],
     /// Whether the field is an `Option`: serde reads `None` when its keys do not match, so
     /// none of them is required.
     pub optional: bool,
@@ -295,7 +298,8 @@ enum Unnamed {
 /// `additionalProperties`.
 ///
 /// Such a part sees the whole object, but serde hands the flattened field only the keys no
-/// field and no earlier flattened struct took, so the part judges the object as if those keys
+/// field and no earlier flattened struct took (see [`FlattenSpec::keys`]: a struct that
+/// flattens takes none, whatever its schema), so the part judges the object as if those keys
 /// were not there (see [`allow_parent_keys`]); the required ones are always there, and so is
 /// exactly one name of each required aliased field.
 ///
@@ -306,7 +310,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
-    let exactly_one: BTreeSet<BTreeSet<String>> = required_alias_groups(spec.fields);
+    let exactly_one: Vec<BTreeSet<String>> = required_alias_groups(spec.fields);
     let mut never: bool = false;
     let mut unnamed: Unnamed = if spec.closed {
         Unnamed::Closed
@@ -318,6 +322,10 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     for flatten in spec.flattens {
         let inner: JsonSchema = (flatten.schema)(generator);
         let mut inner: JsonSchema = flattened_view(generator, inner);
+        // serde takes these keys out of the map as it reads the field, so later flattened
+        // fields never see them; a merged schema's properties alone do not say which they are
+        // (a struct that flattens takes none of its own).
+        let keys: &[&str] = (flatten.keys)(&mut Vec::new());
         if !is_plain_object(&inner) {
             let hidden: HiddenKeys = HiddenKeys {
                 present: required
@@ -337,6 +345,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             } else {
                 inner
             }));
+            taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
         if !flatten.optional {
@@ -348,11 +357,10 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                 }
             }
         }
-        // serde reads a flattened struct with the keys it names, so later fields never see them.
         for (key, schema) in inner.properties {
-            taken.insert(key.clone());
             properties.entry(key).or_insert(schema);
         }
+        taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
     }
     let unnamed: Option<Schema> = match unnamed {
@@ -391,7 +399,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
 
 /// The name and aliases of each required aliased field in `fields`: an object serde reads holds
 /// exactly one name of each.
-fn required_alias_groups(fields: &[FieldSpec]) -> BTreeSet<BTreeSet<String>> {
+fn required_alias_groups(fields: &[FieldSpec]) -> Vec<BTreeSet<String>> {
     fields
         .iter()
         .filter(|field: &&FieldSpec| field.required && !field.aliases.is_empty())
@@ -431,6 +439,12 @@ fn open_unless_typed(unnamed: Unnamed) -> Unnamed {
         Unnamed::Closed => Unnamed::Open,
         other => other,
     }
+}
+
+/// The `keys` of a [`FlattenSpec`] whose type serde takes no key for (a map).
+#[cfg(test)]
+pub(super) fn no_keys(_: &mut Vec<&'static str>) -> &'static [&'static str] {
+    &[]
 }
 
 /// The schema a flattened position (a `#[serde(flatten)]` field, an internally tagged newtype's
@@ -1701,7 +1715,7 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FlattenSpec, NumberLiteral, ObjectSpec,
-        doc_description, object_properties, object_schema, value_enum_keywords,
+        doc_description, no_keys, object_properties, object_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::SchemaGenerator;
@@ -2045,6 +2059,7 @@ mod tests {
         let expected: JsonSchema = closed_object(&mut SchemaGenerator::default());
         let actual: JsonSchema = flattened(&[FlattenSpec {
             schema: closed_object,
+            keys: no_keys,
             optional: false,
         }]);
         assert_eq!(expected, actual);
@@ -2055,6 +2070,7 @@ mod tests {
         let expected: JsonSchema = open_object(&mut SchemaGenerator::default());
         let actual: JsonSchema = flattened(&[FlattenSpec {
             schema: open_object,
+            keys: no_keys,
             optional: false,
         }]);
         assert_eq!(expected, actual);
@@ -2068,6 +2084,7 @@ mod tests {
         };
         let actual: JsonSchema = flattened(&[FlattenSpec {
             schema: closed_object,
+            keys: no_keys,
             optional: true,
         }]);
         assert_eq!(expected, actual);
@@ -2089,10 +2106,12 @@ mod tests {
         let actual: JsonSchema = flattened(&[
             FlattenSpec {
                 schema: string_map,
+                keys: no_keys,
                 optional: false,
             },
             FlattenSpec {
                 schema: integer_map,
+                keys: no_keys,
                 optional: false,
             },
         ]);

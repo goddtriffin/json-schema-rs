@@ -494,3 +494,394 @@ fn an_internally_tagged_struct_variant_flattening_the_tag_agrees_with_serde() {
     let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<TaggedFlattens>(&instances);
     assert_eq!(expected, actual);
 }
+
+/// The targets with `unevaluatedProperties`, which a closed parent of an `allOf` part needs.
+const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
+    TargetDialect::Draft201909,
+    TargetDialect::Draft202012,
+    TargetDialect::OpenApi31,
+];
+
+/// [`schema_verdicts`] on `targets` only.
+fn schema_verdicts_on<T: ToJsonSchema>(
+    targets: &[TargetDialect],
+    instances: &[Value],
+) -> Vec<[Vec<bool>; 2]> {
+    targets
+        .iter()
+        .map(|target: &TargetDialect| {
+            let generated: GeneratedSchema = generated::<T>(*target);
+            let model: Schema = Schema::from(generated.schema().clone());
+            let text: String = generated.to_value().to_string();
+            let document: Schema = Schema::try_from(text.as_str()).expect("parse");
+            [accepts(&model, instances), accepts(&document, instances)]
+        })
+        .collect()
+}
+
+/// [`serde_verdicts`] once per target in `targets`.
+fn serde_verdicts_on<T: for<'de> Deserialize<'de>>(
+    targets: &[TargetDialect],
+    instances: &[Value],
+) -> Vec<[Vec<bool>; 2]> {
+    let verdicts: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| T::deserialize(instance).is_ok())
+        .collect();
+    vec![[verdicts.clone(), verdicts]; targets.len()]
+}
+
+/// Instances with a `k`, without one and with a `k` of the wrong type.
+fn k_instances() -> [Value; 3] {
+    [json!({"k": 1}), json!({}), json!({"k": "s"})]
+}
+
+/// A struct that flattens [`FirstK`]: serde reads it with `deserialize_map`, which takes no key.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningK {
+    #[serde(flatten)]
+    first: FirstK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningKBesideSecondK {
+    #[serde(flatten)]
+    flattening: FlatteningK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_a_flattening_struct_reads_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<FlatteningKBesideSecondK>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<FlatteningKBesideSecondK>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_a_flattening_struct_reads_accepts_it() {
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"k": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "additionalProperties": false,
+        "required": ["k"]
+    })));
+    let actual: ReverseCodeGenResult = FlatteningKBesideSecondK::json_schema();
+    assert_eq!(expected, actual);
+}
+
+/// A `k` beside a flattened map: serde reads it with `deserialize_map`, which takes no key.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct KBesideMap {
+    k: u8,
+    #[serde(flatten)]
+    rest: BTreeMap<String, u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct KBesideMapBesideSecondK {
+    #[serde(flatten)]
+    flattening: KBesideMap,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_a_struct_beside_a_map_reads_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<KBesideMapBesideSecondK>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<KBesideMapBesideSecondK>(&instances);
+    assert_eq!(expected, actual);
+}
+
+// The parent's own `k` is never handed to the flattened fields, however deep.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct KBesideFlatteningK {
+    k: u8,
+    #[serde(flatten)]
+    flattening: FlatteningK,
+}
+
+#[test]
+fn a_flattening_struct_requiring_a_parent_key_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<KBesideFlatteningK>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<KBesideFlatteningK>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattening_struct_requiring_a_parent_key_rejects_every_object() {
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"k": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "additionalProperties": false,
+        "required": ["k"],
+        "allOf": [{"not": {}}]
+    })));
+    let actual: ReverseCodeGenResult = KBesideFlatteningK::json_schema();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedFlatteningPayload {
+    Requires {
+        #[serde(flatten)]
+        flattening: FlatteningTag,
+    },
+}
+
+/// A struct that flattens [`TagNamed`].
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningTag {
+    #[serde(flatten)]
+    named: TagNamed,
+}
+
+#[test]
+fn an_internally_tagged_variant_flattening_a_struct_requiring_the_tag_agrees_with_serde() {
+    let instances: [Value; 3] = [
+        json!({"t": "Requires"}),
+        json!({"t": "Requires", "k": 1}),
+        json!({}),
+    ];
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<TaggedFlatteningPayload>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<TaggedFlatteningPayload>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// A struct with an aliased `k`, so its schema is not a plain object and is not merged.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AliasedK {
+    #[serde(alias = "z")]
+    k: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AliasedKBesideSecondK {
+    #[serde(flatten)]
+    aliased: AliasedK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AliasedKBesideSecondKAndMap {
+    #[serde(flatten)]
+    aliased: AliasedK,
+    #[serde(flatten)]
+    second: SecondK,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+/// Instances with a `k`, a `z`, both and neither.
+fn aliased_k_instances() -> [Value; 5] {
+    [
+        json!({"k": 1}),
+        json!({"z": 1}),
+        json!({"z": 1, "k": 2}),
+        json!({}),
+        json!({"k": 1, "x": 2}),
+    ]
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_an_aliased_struct_takes_agrees_with_serde() {
+    let instances: [Value; 5] = aliased_k_instances();
+    let expected: Vec<[Vec<bool>; 2]> =
+        serde_verdicts_on::<AliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    let actual: Vec<[Vec<bool>; 2]> =
+        schema_verdicts_on::<AliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_an_aliased_struct_takes_beside_a_map_agrees_with_serde() {
+    let instances: [Value; 5] = aliased_k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<AliasedKBesideSecondKAndMap>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<AliasedKBesideSecondKAndMap>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// A struct whose alias `k` is the key a later flattened struct requires.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AliasK {
+    #[serde(alias = "k")]
+    z: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AliasKBesideSecondKAndMap {
+    #[serde(flatten)]
+    aliased: AliasK,
+    #[serde(flatten)]
+    second: SecondK,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn a_flattened_struct_requiring_an_alias_an_earlier_struct_takes_agrees_with_serde() {
+    let instances: [Value; 5] = aliased_k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<AliasKBesideSecondKAndMap>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<AliasKBesideSecondKAndMap>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// A newtype of [`FirstK`]: serde reads it under `#[serde(flatten)]` as `FirstK`.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewFirstK(FirstK);
+
+/// A transparent wrapper of [`FirstK`].
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentFirstK {
+    first: FirstK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct WrappedKBesideSecondK {
+    #[serde(flatten)]
+    newtype: NewFirstK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TransparentKBesideSecondK {
+    #[serde(flatten)]
+    transparent: TransparentFirstK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct BoxedKBesideSecondK {
+    #[serde(flatten)]
+    boxed: Box<FirstK>,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_a_wrapper_takes_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    // A newtype's flattened schema is a `$ref` part, which a closed parent closes with
+    // `unevaluatedProperties`.
+    assert_eq!(
+        serde_verdicts_on::<WrappedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances),
+        schema_verdicts_on::<WrappedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances)
+    );
+    assert_eq!(
+        serde_verdicts_on::<TransparentKBesideSecondK>(&UNEVALUATED_TARGETS, &instances),
+        schema_verdicts_on::<TransparentKBesideSecondK>(&UNEVALUATED_TARGETS, &instances)
+    );
+    assert_eq!(
+        serde_verdicts::<BoxedKBesideSecondK>(&instances),
+        schema_verdicts::<BoxedKBesideSecondK>(&instances)
+    );
+}
+
+// A count after a flattening struct sees the keys that struct reads, as serde hands them on.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningKBesideOneKey {
+    #[serde(flatten)]
+    flattening: FlatteningK,
+    #[serde(flatten)]
+    counted: Counted<1, 1, false>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn a_flattened_count_after_a_flattening_struct_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<FlatteningKBesideOneKey>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<FlatteningKBesideOneKey>(&instances);
+    assert_eq!(expected, actual);
+}
+
+// A count after a struct that takes `k`, so the count never sees it.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FirstKBesideOneKey {
+    #[serde(flatten)]
+    first: FirstK,
+    #[serde(flatten)]
+    counted: Counted<1, 1, false>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn a_flattened_count_after_a_struct_taking_a_key_agrees_with_serde() {
+    let instances: [Value; 5] = [
+        json!({"k": 1}),
+        json!({"k": 1, "a": 2}),
+        json!({"k": 1, "a": 2, "b": 3}),
+        json!({"a": 2}),
+        json!({}),
+    ];
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<FirstKBesideOneKey>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<FirstKBesideOneKey>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// Two required fields, each the other's alias, beside a count. serde's derive reads each name
+/// as the first field only, so its match has arms it never reaches.
+#[expect(unreachable_patterns)]
+mod cross_aliases {
+    use super::Counted;
+    use json_schema_rs_macro::ToJsonSchema;
+    use serde::Deserialize;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub(super) struct CrossAliasesBesideOneKey {
+        #[serde(alias = "b")]
+        a: String,
+        #[serde(alias = "a")]
+        b: String,
+        #[serde(flatten)]
+        counted: Counted<1, 1, false>,
+        #[serde(flatten)]
+        rest: BTreeMap<String, Value>,
+    }
+}
+
+#[test]
+fn a_flattened_count_beside_overlapping_required_aliases_is_an_unflattenable_keyword() {
+    let actual: ReverseCodeGenResult = cross_aliases::CrossAliasesBesideOneKey::json_schema();
+    let errors: Vec<ReverseCodeGenError> = actual.expect_err("unflattenable count");
+    assert!(
+        errors
+            .iter()
+            .all(|error| matches!(error, ReverseCodeGenError::UnflattenableKeyword { .. })),
+        "{errors:?}"
+    );
+}
