@@ -1412,6 +1412,35 @@ impl JsonSchema {
         }
     }
 
+    /// Returns this schema's direct subschema objects (boolean schemas have none) and its raw
+    /// `extensions`, as [`subschemas_mut`](Self::subschemas_mut) does, for reading only.
+    pub(crate) fn subschemas(&self) -> (Vec<&JsonSchema>, &BTreeMap<String, Value>) {
+        let mut children: Vec<&Schema> = Vec::new();
+        if let Some(defs) = self.defs.as_ref() {
+            children.extend(defs.values());
+        }
+        if let Some(definitions) = self.definitions.as_ref() {
+            children.extend(definitions.values());
+        }
+        children.extend(self.properties.values());
+        children.extend(self.additional_properties.as_ref());
+        children.extend(self.items.as_ref());
+        for list in [
+            self.all_of.as_ref(),
+            self.any_of.as_ref(),
+            self.one_of.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            children.extend(list.iter());
+        }
+        (
+            children.into_iter().filter_map(Schema::as_object).collect(),
+            &self.extensions,
+        )
+    }
+
     /// Returns mutable references to this schema's direct subschema objects (boolean schemas
     /// have none), in a fixed order: `$defs`, `definitions`, `properties`,
     /// `additionalProperties`, `items`, `allOf`, `anyOf`, `oneOf`. Walk the whole tree with an
@@ -3305,6 +3334,29 @@ mod tests {
             .into_iter()
             .map(|s| s.title.clone())
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn subschemas_gives_every_subschema_object_in_order_with_the_extensions() {
+        let schema: JsonSchema = Schema::try_from(
+            r#"{"$defs":{"a":{"title":"A"},"t":true},"definitions":{"b":{"title":"B"}},"properties":{"c":{"title":"C"},"f":false},"additionalProperties":{"title":"D"},"items":{"title":"E"},"allOf":[{"title":"F"}],"anyOf":[{"title":"G"}],"oneOf":[{"title":"H"}],"x-k":1}"#,
+        )
+        .expect("parse")
+        .into_object()
+        .expect("schema object");
+        let expected: (Vec<Option<String>>, Vec<String>) = (
+            ["A", "B", "C", "D", "E", "F", "G", "H"]
+                .map(|title: &str| Some(title.to_string()))
+                .to_vec(),
+            vec!["x-k".to_string()],
+        );
+        let (children, extensions): (Vec<&JsonSchema>, &BTreeMap<String, serde_json::Value>) =
+            schema.subschemas();
+        let actual: (Vec<Option<String>>, Vec<String>) = (
+            children.into_iter().map(|s| s.title.clone()).collect(),
+            extensions.keys().cloned().collect(),
+        );
         assert_eq!(expected, actual);
     }
 

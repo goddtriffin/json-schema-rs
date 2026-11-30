@@ -7,10 +7,12 @@
 //! document reads as a keyword, wherever it came from (a nested resource
 //! [`SchemaGenerator::inline_subschema`] keeps whole, a value it does not rewrite, a hand-written
 //! root), and writes it as a `$ref` when its target in the document is its initial target
-//! (2019-09 core §8.2.4.2): the initial target lacks `"$recursiveAnchor": true`, or no resource
-//! root with the anchor can be in the dynamic scope (none but the initial target has it, and no
-//! ref leaves the document), or the initial target is the document root and has the anchor
-//! (it is the outermost resource). A `$recursiveRef` to nothing in the document dangles as the
+//! (2019-09 core §8.2.4.2): the initial target lacks `"$recursiveAnchor": true` (or has it
+//! where its own resource's dialect does not define the keyword, as in an embedded draft-07
+//! resource), or no resource root with the anchor can be in the dynamic scope (no resource root
+//! anywhere in the document other than the initial target has it, and no ref leaves the
+//! document), or the initial target is the document root and has the anchor (it is the
+//! outermost resource). A `$recursiveRef` to nothing in the document dangles as the
 //! `$ref` does. Any other one depends on the dynamic scope and stays as written.
 //!
 //! [`GeneratedSchema::schema`]: super::GeneratedSchema::schema
@@ -35,6 +37,9 @@ pub(super) fn settle(
     body: &mut JsonSchema,
     definitions: &mut BTreeMap<String, Schema>,
 ) {
+    if !holds_recursive_ref(body, definitions) {
+        return;
+    }
     let names: Vec<String> = definitions.keys().cloned().collect();
     let mut values: Vec<(String, Value)> = vec![(String::new(), to_json(&*body))];
     values.extend(definitions.iter().map(|(name, schema)| {
@@ -61,6 +66,37 @@ pub(super) fn settle(
             definitions.insert(names[index - 1].clone(), schema);
         }
     }
+}
+
+/// Whether `body` or one of `definitions` holds a `$recursiveRef` key in a schema's extensions
+/// or in any object inside an extension's value: every place [`walk`] could find one. Reads the
+/// model in place, building no JSON, so a model without one skips [`settle`] cheaply.
+fn holds_recursive_ref(body: &JsonSchema, definitions: &BTreeMap<String, Schema>) -> bool {
+    let mut schemas: Vec<&JsonSchema> = vec![body];
+    schemas.extend(definitions.values().filter_map(Schema::as_object));
+    let mut raw: Vec<&Value> = Vec::new();
+    while let Some(schema) = schemas.pop() {
+        let (children, extensions): (Vec<&JsonSchema>, &BTreeMap<String, Value>) =
+            schema.subschemas();
+        if extensions.contains_key("$recursiveRef") {
+            return true;
+        }
+        raw.extend(extensions.values());
+        schemas.extend(children);
+    }
+    while let Some(value) = raw.pop() {
+        match value {
+            Value::Object(object) => {
+                if object.contains_key("$recursiveRef") {
+                    return true;
+                }
+                raw.extend(object.values());
+            }
+            Value::Array(items) => raw.extend(items),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The value of `values` (the document root at `""`, then each definition at its pointer) that
@@ -106,7 +142,11 @@ struct Scope<'v> {
     resources: Vec<(Placed, String)>,
     /// The document pointer of each plain-name anchor, by resource and name.
     anchors: BTreeMap<(usize, String), String>,
-    /// The document pointers of the resource roots with `"$recursiveAnchor": true`.
+    /// Whether each schema the walk read has `"$recursiveAnchor": true` where its dialect
+    /// defines the keyword (2019-09 only; elsewhere it is an unknown keyword), by document
+    /// pointer.
+    recursive_anchors: BTreeMap<String, bool>,
+    /// The document pointers of the resource roots anchored so.
     anchored_roots: BTreeSet<String>,
     /// Whether a ref can leave the document, so a resource outside it can be in the dynamic
     /// scope.
@@ -167,6 +207,7 @@ fn fixed_recursive_refs(values: &[(String, Value)]) -> Vec<String> {
     let Scope {
         resources,
         anchors: anchors_by_name,
+        recursive_anchors,
         anchored_roots,
         leaves,
         candidates,
@@ -181,10 +222,16 @@ fn fixed_recursive_refs(values: &[(String, Value)]) -> Vec<String> {
                     Target::Dangling => return true,
                     Target::At(target) => target,
                 };
-            let Some(value) = lookup(values, &target) else {
-                return true;
+            let anchored: bool = match recursive_anchors.get(&target) {
+                Some(anchored) => *anchored,
+                None => match lookup(values, &target) {
+                    // A value the walk did not read as a schema: the anchor as written, which
+                    // at worst keeps a fixed `$recursiveRef` as written.
+                    Some(value) => has_recursive_anchor(value),
+                    None => return true,
+                },
             };
-            !has_recursive_anchor(value)
+            !anchored
                 || target.is_empty() && root_anchored
                 || !leaves
                     && !root_anchored
@@ -203,8 +250,15 @@ fn walk(values: &[(String, Value)]) -> Option<Scope<'_>> {
         dialect: Some(Dialect::for_spec_version(SpecVersion::Draft201909)),
         tables: anchors::Tables::for_model(Some(SpecVersion::Draft201909)),
     };
+    // The definitions sit under the root, so the root's `$id` is their base URI too.
+    let root_base: Placed = match values[0].1.get("$id").and_then(Value::as_str) {
+        Some(id) if resource_uri::starts_resource(id) => {
+            resource_uri::place(&document_base, id).ok()?
+        }
+        _ => document_base,
+    };
     let mut scope: Scope<'_> = Scope {
-        resources: vec![(document_base.clone(), String::new())],
+        resources: vec![(root_base.clone(), String::new())],
         ..Scope::default()
     };
     let mut outgoing: Vec<Placed> = Vec::new();
@@ -212,7 +266,7 @@ fn walk(values: &[(String, Value)]) -> Option<Scope<'_>> {
         .iter()
         .rev()
         .map(|(pointer, value): &(String, Value)| {
-            (value, pointer.clone(), model, None, document_base.clone())
+            (value, pointer.clone(), model, None, root_base.clone())
         })
         .collect();
     while let Some((value, pointer, parent, resource, base)) = stack.pop() {
@@ -236,13 +290,11 @@ fn walk(values: &[(String, Value)]) -> Option<Scope<'_>> {
         let id: Option<&str> = object.get(id_keyword).and_then(Value::as_str);
         let (resource, base): (Option<&Value>, Placed) =
             match id.filter(|id: &&str| resource_uri::starts_resource(id)) {
+                // The root's base URI is already `root_base`.
+                Some(_) if top => (Some(value), base),
                 Some(id) => {
                     let placed: Placed = resource_uri::place(&base, id).ok()?;
-                    if top {
-                        scope.resources[0].0.clone_from(&placed);
-                    } else {
-                        scope.resources.push((placed.clone(), pointer.clone()));
-                    }
+                    scope.resources.push((placed.clone(), pointer.clone()));
                     (Some(value), placed)
                 }
                 None => (resource, base),
@@ -251,7 +303,12 @@ fn walk(values: &[(String, Value)]) -> Option<Scope<'_>> {
             .resources
             .iter()
             .rposition(|(placed, _): &(Placed, String)| *placed == base)?;
-        if (top || scope.resources[index].1 == pointer) && has_recursive_anchor(value) {
+        let anchored: bool = defines("$recursiveAnchor") && has_recursive_anchor(value);
+        scope
+            .recursive_anchors
+            .entry(pointer.clone())
+            .or_insert(anchored);
+        if (top || scope.resources[index].1 == pointer) && anchored {
             scope.anchored_roots.insert(pointer.clone());
         }
         scope.record(
@@ -321,4 +378,97 @@ fn initial_target(
     anchors_by_name
         .get(&(resource, name.into_owned()))
         .map_or(Target::Dangling, |at: &String| Target::At(at.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_recursive_ref;
+    use crate::json_schema::{JsonSchema, Schema};
+    use std::collections::BTreeMap;
+
+    /// Whether [`holds_recursive_ref`] finds a `$recursiveRef` in the model `body` with the
+    /// definitions `definitions`.
+    fn holds(body: serde_json::Value, definitions: serde_json::Value) -> bool {
+        let body: JsonSchema = serde_json::from_value(body).expect("a schema");
+        let definitions: BTreeMap<String, Schema> =
+            serde_json::from_value(definitions).expect("definitions");
+        holds_recursive_ref(&body, &definitions)
+    }
+
+    #[test]
+    fn holds_recursive_ref_finds_one_in_every_typed_and_raw_place() {
+        let places: [(serde_json::Value, serde_json::Value); 10] = [
+            (
+                serde_json::json!({"$recursiveRef": "#"}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"properties": {"a": {"$recursiveRef": "#"}}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"$defs": {"A": {"$recursiveRef": "#"}}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"items": {"allOf": [{"$recursiveRef": "#"}]}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"additionalProperties": {"$recursiveRef": "#"}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"anyOf": [true, {"oneOf": [{"$recursiveRef": "#"}]}]}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"prefixItems": [{"$recursiveRef": "#"}]}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"x-k": {"a": [{"$recursiveRef": "#"}]}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"A": {"$recursiveRef": "#"}}),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"A": {"definitions": {"B": {"$recursiveRef": "#"}}}}),
+            ),
+        ];
+        let expected: Vec<bool> = vec![true; places.len()];
+        let actual: Vec<bool> = places
+            .into_iter()
+            .map(|(body, definitions)| holds(body, definitions))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn holds_recursive_ref_finds_none_without_one_or_in_instance_data() {
+        let places: [(serde_json::Value, serde_json::Value); 4] = [
+            (serde_json::json!({}), serde_json::json!({})),
+            (
+                serde_json::json!({"properties": {"a": {"$ref": "#", "$recursiveAnchor": true}}}),
+                serde_json::json!({"A": true, "B": {"type": "string"}}),
+            ),
+            (
+                serde_json::json!({"const": {"$recursiveRef": "#"}}),
+                serde_json::json!({}),
+            ),
+            (
+                serde_json::json!({"enum": [{"$recursiveRef": "#"}], "default": {"$recursiveRef": "#"}}),
+                serde_json::json!({}),
+            ),
+        ];
+        let expected: Vec<bool> = vec![false; places.len()];
+        let actual: Vec<bool> = places
+            .into_iter()
+            .map(|(body, definitions)| holds(body, definitions))
+            .collect();
+        assert_eq!(expected, actual);
+    }
 }
