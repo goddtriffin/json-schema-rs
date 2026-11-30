@@ -941,6 +941,9 @@ struct Builder<'a, 'b> {
     /// Values of unknown keywords whose subtrees were classified and their schemas discovered,
     /// by `(document, pointer)`. See [`Builder::discover_unknown`].
     discovered_unknown: HashSet<(usize, Vec<String>)>,
+    /// [`is_schema_content`] verdicts for raw objects walked by [`Builder::locate`], by the
+    /// object's address and the dialect. See [`Builder::classify`].
+    schema_content: HashMap<(usize, Dialect), bool>,
     /// `$ref`s waiting to be resolved, in discovery order.
     pending: VecDeque<PendingRef>,
     /// `$ref`s to a URI no resource had when they were taken from `pending`, in that order.
@@ -1037,6 +1040,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             fetched: HashMap::new(),
             detached_at: HashMap::new(),
             discovered_unknown: HashSet::new(),
+            schema_content: HashMap::new(),
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
             parked: Vec::new(),
@@ -1881,15 +1885,24 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
 
     /// `step` read as a schema when it is a raw object inside an unknown keyword whose content
     /// shows it is one, in the dialect of `scope`.
-    fn classify<'r>(&self, step: Step<'r>, scope: Scope) -> Step<'r> {
-        match step {
-            Step::RawUnknown(value @ Value::Object(o))
-                if is_schema_content(o, self.registry.resources[scope.0].dialect) =>
-            {
-                Step::RawSchema(value)
-            }
-            _ => step,
-        }
+    ///
+    /// Each verdict is kept by the object's address and the dialect, so `$ref`s walking through
+    /// the same large container do not rescan its keys each time (#420). The documents are
+    /// never moved or dropped while the registry is built, so an address names one object.
+    fn classify<'r>(&mut self, step: Step<'r>, scope: Scope) -> Step<'r> {
+        let Step::RawUnknown(value @ Value::Object(o)) = step else {
+            return step;
+        };
+        let dialect: Dialect = self.registry.resources[scope.0].dialect;
+        let schema: bool = *self
+            .schema_content
+            .entry((std::ptr::from_ref(o).addr(), dialect))
+            .or_insert_with(|| {
+                #[cfg(test)]
+                CLASSIFIED_KEYS.with(|keys| keys.set(keys.get() + o.len()));
+                is_schema_content(o, dialect)
+            });
+        if schema { Step::RawSchema(value) } else { step }
     }
 
     /// Classifies, once, the subtree of the unknown keyword value `value` at `pointer` (of a
@@ -1998,6 +2011,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         Ok(index)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys of the objects [`Builder::classify`] has classified on this thread, so a test
+    /// can check its work grows linearly (#420).
+    static CLASSIFIED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A discovery work stack: a node, its path-arena entry, and the scope of its parent.
@@ -2600,8 +2620,8 @@ mod tests {
         crate::json_pointer::JsonPointer::try_from(pointer).expect("valid JSON Pointer")
     }
     use super::{
-        DEFAULT_BASE_URI, Registry, RegistryDocumentKind, RegistryError, RegistryErrors, Resolved,
-        Scope, UnknownRef, parse_uri, strict_spelling,
+        CLASSIFIED_KEYS, DEFAULT_BASE_URI, Registry, RegistryDocumentKind, RegistryError,
+        RegistryErrors, Resolved, Scope, UnknownRef, parse_uri, strict_spelling,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::{Dialect, FormatMode, VocabularyKind, VocabularySet};
@@ -2609,7 +2629,7 @@ mod tests {
     use crate::json_schema::settings::{JsonSchemaSettings, MetaschemaCheck};
     use crate::json_schema::spec_version::SpecVersion;
     use crate::validator::{CompiledSchema, ValidationError, ValidationResult};
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use std::collections::HashMap;
 
     /// Parses `value` with default settings.
@@ -3337,6 +3357,82 @@ mod tests {
             Err(vec![not_retrieved("https://example.com/s", "/allOf/1")]),
         ];
         assert_eq!(expected, actual);
+    }
+
+    /// `n` properties `a{i}` each referencing `https://example.com/r{i}` by `$id` (`id` in draft
+    /// 4), declared on entry `R{i}` of the unknown keyword `x-defs` (inside its entry `group` when
+    /// `nested`). Pointer `$ref`s enter it: one to the first entry, or one `b{i}` per entry when
+    /// `pointer_each`.
+    fn many_refs_by_id(
+        schema_uri: Option<&str>,
+        id_keyword: &str,
+        n: usize,
+        nested: bool,
+        pointer_each: bool,
+    ) -> Value {
+        let prefix: &str = if nested { "#/x-defs/group" } else { "#/x-defs" };
+        let mut entries: Map<String, Value> = Map::new();
+        let mut properties: Map<String, Value> = Map::new();
+        for i in 0..n {
+            let id: String = format!("https://example.com/r{i}");
+            entries.insert(format!("R{i}"), json!({id_keyword: id, "type": "string"}));
+            properties.insert(format!("a{i}"), json!({"$ref": id}));
+            if pointer_each || i == 0 {
+                properties.insert(format!("b{i}"), json!({"$ref": format!("{prefix}/R{i}")}));
+            }
+        }
+        let defs: Value = if nested {
+            json!({"group": entries})
+        } else {
+            Value::Object(entries)
+        };
+        let mut schema: Value = json!({"x-defs": defs, "properties": properties});
+        if let (Some(uri), Value::Object(o)) = (schema_uri, &mut schema) {
+            o.insert("$schema".to_string(), json!(uri));
+        }
+        schema
+    }
+
+    #[test]
+    fn many_refs_by_id_into_an_unknown_keyword_classify_its_keys_linearly_in_every_dialect() {
+        let dialects: [(Option<&str>, &str); 5] = [
+            (None, "$id"),
+            (Some("https://json-schema.org/draft/2019-09/schema"), "$id"),
+            (Some("http://json-schema.org/draft-07/schema#"), "$id"),
+            (Some("http://json-schema.org/draft-06/schema#"), "$id"),
+            (Some("http://json-schema.org/draft-04/schema#"), "id"),
+        ];
+        let n: usize = 250;
+        for (schema_uri, id_keyword) in dialects {
+            for nested in [false, true] {
+                for pointer_each in [false, true] {
+                    let case: String =
+                        format!("{schema_uri:?} nested={nested} each={pointer_each}");
+                    // Keys classified for `n` and `4n` refs: 4 times as many when linear, 16
+                    // times when every `$ref` rescans the container (#420).
+                    let mut keys: Vec<usize> = Vec::new();
+                    for size in [n, 4 * n] {
+                        let value: Value =
+                            many_refs_by_id(schema_uri, id_keyword, size, nested, pointer_each);
+                        let schema: JsonSchema = parse(&value);
+                        CLASSIFIED_KEYS.with(|keys| keys.set(0));
+                        let registry: Registry<'_> = Registry::new(&schema).expect(&case);
+                        keys.push(CLASSIFIED_KEYS.with(std::cell::Cell::get));
+                        let compiled: CompiledSchema =
+                            CompiledSchema::new(&registry).expect("compile schema");
+                        let last: String = format!("a{}", size - 1);
+                        let verdicts: [bool; 3] = [
+                            compiled.is_valid(&json!({"a0": "s", last.as_str(): "t"})),
+                            compiled.is_valid(&json!({"a0": 1})),
+                            compiled.is_valid(&json!({last.as_str(): 1})),
+                        ];
+                        assert_eq!([true, false, false], verdicts, "{case} size={size}");
+                    }
+                    assert!(keys[0] > 0, "{case}: {keys:?}");
+                    assert!(keys[1] <= 4 * keys[0], "{case}: {keys:?}");
+                }
+            }
+        }
     }
 
     /// The verdict on each of `instances` of `schema`, built with `given` documents and a
