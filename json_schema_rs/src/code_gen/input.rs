@@ -105,7 +105,8 @@ impl<'a> CodeGenInput<'a> {
 
     /// A registry builder for input schema `index`: its retrieval URI as the base, every other
     /// input schema as a parsed document (under its URI and, through the registry, its root
-    /// `$id`; one without a URI only under an absolute root `$id`), and `retriever`.
+    /// id, `$id` or draft 4's `id`; one without a URI only under an absolute root id), and
+    /// `retriever`.
     pub(crate) fn registry_builder<'r>(
         &'r self,
         index: usize,
@@ -128,7 +129,9 @@ impl<'a> CodeGenInput<'a> {
             // error carries its index; the other registries leave it out.
             let key: Option<&str> = uri
                 .as_deref()
-                .or(schema.as_object().and_then(|object| object.id.as_deref()))
+                .or(schema
+                    .as_object()
+                    .and_then(|object| object.id_in(object.dialect())))
                 .filter(|key| parse_uri(key).is_ok());
             if let Some(key) = key {
                 builder = builder.parsed_document(key, *schema);

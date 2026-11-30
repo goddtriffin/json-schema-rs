@@ -4861,6 +4861,79 @@ fn cli_generate_rust_embeds_a_custom_metaschema_given_as_an_input() {
     assert_eq!(expected, actual);
 }
 
+/// The exit code and stderr (paths relative to the inputs' directory) of `jsonschemars generate
+/// rust` on `s.json`, whose `$schema` is `https://example.com/meta`, beside `meta.json` (`meta`).
+fn cli_generate_with_meta_input(meta: &str) -> (Option<i32>, String) {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"$schema":"https://example.com/meta","type":"string"}"#,
+        ),
+        ("meta.json", meta),
+    ]);
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    let output = Command::new(jsonschemars_bin())
+        .current_dir(&path)
+        .args([
+            "generate",
+            "rust",
+            "-o",
+            out_dir.path().to_str().unwrap(),
+            "s.json",
+            "meta.json",
+        ])
+        .output()
+        .expect("run jsonschemars");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).replace(&format!("{}/", path.display()), ""),
+    )
+}
+
+#[test]
+fn cli_generate_draft_4_metaschema_named_by_id_is_no_unknown_schema() {
+    let expected: (Option<i32>, String) = (Some(0), String::new());
+    let actual: (Option<i32>, String) = cli_generate_with_meta_input(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"https://example.com/meta"}"#,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_draft_4_dollar_id_names_no_metaschema() {
+    let expected: (Option<i32>, String) = (
+        Some(0),
+        "warning: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\n"
+            .to_string(),
+    );
+    let actual: (Option<i32>, String) = cli_generate_with_meta_input(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://example.com/meta"}"#,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_draft_7_metaschema_named_by_dollar_id_is_no_unknown_schema() {
+    let expected: (Option<i32>, String) = (Some(0), String::new());
+    let actual: (Option<i32>, String) = cli_generate_with_meta_input(
+        r#"{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.com/meta"}"#,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_draft_7_id_names_no_metaschema() {
+    let expected: (Option<i32>, String) = (
+        Some(0),
+        "warning: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\n"
+            .to_string(),
+    );
+    let actual: (Option<i32>, String) = cli_generate_with_meta_input(
+        r#"{"$schema":"http://json-schema.org/draft-07/schema#","id":"https://example.com/meta"}"#,
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_resource_is_reached_by_its_root_id() {
     let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[

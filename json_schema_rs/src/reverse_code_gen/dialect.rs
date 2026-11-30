@@ -15,6 +15,7 @@ use super::settings::TargetDialect;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition,
+    embedded_spec_version,
 };
 use crate::number::{cmp_num, json_equal};
 use serde_json::{Map, Number, Value};
@@ -147,29 +148,19 @@ impl Source {
         ) {
             return None;
         }
-        let version: SpecVersion = map
-            .get("$schema")
-            .and_then(Value::as_str)
-            .and_then(SpecVersion::from_schema_uri)?;
-        if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
-            return None;
-        }
-        // PR #371 (#357) reads only `parent`'s id keyword here.
-        map.get("$id")
-            .or_else(|| map.get(parent.id_keyword()))
-            .filter(|id: &&Value| id.is_string())?;
+        let version: SpecVersion = embedded_spec_version(map, parent)?;
         Some(Source {
             dialect: Dialect::for_spec_version(version),
             model: false,
         })
     }
 
-    /// The identifier keywords of a schema of this source that is no resource root, in the
-    /// model's shape: the parser reads a draft-4 `id` into `$id` (on main, until #371), so a
-    /// draft-4 schema may hold either.
+    /// The identifier keywords of a schema of this source that is no resource root: its own
+    /// draft's id keyword (draft 4's `id`; a draft-4 `$id` names nothing, and is any other
+    /// keyword draft 4 does not define).
     fn ids(self) -> &'static [&'static str] {
         if self.dialect.id_keyword() == "id" {
-            &["$id", "id"]
+            &["id"]
         } else {
             &["$id"]
         }
@@ -2176,8 +2167,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// 2020-12 writes the model as it is, in its shape: the parser reads a draft-4 `id` into
-    /// `$id`.
+    /// 2020-12 writes the model as it is, in its shape: the resource is named by the model's
+    /// `$id`, and a draft-4 `id` inside it stays `id`.
     #[test]
     fn an_embedded_draft_04_resource_is_kept_in_2020_12() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
@@ -2190,7 +2181,7 @@ mod tests {
                     },
                     "definitions": {
                         "A": {
-                            "$id": "#a",
+                            "id": "#a",
                             "type": "string"
                         },
                         "D": {
@@ -3538,15 +3529,18 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The parser reads a draft-4 `id` into `$id` unless one is there: the `$id` identifies
-    /// the schema, and the `id` beside it has no place in draft 7.
+    /// A draft-4 `$id` names nothing, but draft 7 would read it as the identifier, so it has
+    /// no place there; and the `id` beside it cannot become a `$id` that is already there.
     #[test]
     fn a_draft_04_schema_with_both_identifiers_is_unrepresentable_in_draft_07() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![unrepresentable(
-            TargetDialect::Draft07,
-            "id",
-            "/definitions/R/definitions/S",
-        )]);
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![
+            unrepresentable(TargetDialect::Draft07, "id", "/definitions/R/definitions/S"),
+            unrepresentable(
+                TargetDialect::Draft07,
+                "$id",
+                "/definitions/R/definitions/S",
+            ),
+        ]);
         let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
             TargetDialect::Draft07,
             &embedded(
@@ -3963,11 +3957,10 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The parser reads the nested draft-4 `id` into `$id`, so the ref inside `N` resolves from
-    /// `N`'s root and its `$defs` token is renamed with the 2020-12 resource it crosses.
-    #[test]
-    fn a_ref_inside_a_nested_draft_04_resource_follows_the_conversion_in_drafts_6_and_7() {
-        let body: Value = json!({
+    /// A draft-4 schema `p` holding a resource `N` (named by `id`), and in it a 2020-12 schema `z`
+    /// whose identifier is spelled `z_id_keyword`.
+    fn nested_draft_04_resource_body(z_id_keyword: &str) -> Value {
+        json!({
             "properties": {
                 "p": {
                     "$schema": SpecVersion::Draft04.schema_uri(),
@@ -3982,7 +3975,7 @@ mod tests {
                             "properties": {
                                 "z": {
                                     "$schema": SpecVersion::Draft202012.schema_uri(),
-                                    "$id": "https://example.com/z.json",
+                                    z_id_keyword: "https://example.com/z.json",
                                     "$defs": {"Y": {"type": "integer"}}
                                 },
                                 "r": {"$ref": "#/properties/z/$defs/Y"}
@@ -3991,7 +3984,14 @@ mod tests {
                     }
                 }
             }
-        });
+        })
+    }
+
+    /// The ref inside `N` resolves from `N`'s root, and its `$defs` token is renamed with the
+    /// 2020-12 resource `z` it crosses, which the enclosing draft 4 names by `id`.
+    #[test]
+    fn a_ref_inside_a_nested_draft_04_resource_follows_the_conversion_in_drafts_6_and_7() {
+        let body: Value = nested_draft_04_resource_body("id");
         let targets: [TargetDialect; 2] = [TargetDialect::Draft06, TargetDialect::Draft07];
         let instances: [Value; 2] = [
             json!({"p": {"n": {"r": 1}}}),
@@ -4004,6 +4004,29 @@ mod tests {
         let actual: Vec<Verdicts> = targets
             .iter()
             .map(|target: &TargetDialect| verdicts(*target, &body, &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$id` in draft 4 names nothing, so `z` opens no resource: its `$schema` is read in draft
+    /// 4, and drafts 6 and 7 can write neither it nor the `$id`, which they would read.
+    #[test]
+    fn a_dollar_id_inside_a_nested_draft_04_resource_opens_no_resource_in_drafts_6_and_7() {
+        let body: Value = nested_draft_04_resource_body("$id");
+        let targets: [TargetDialect; 2] = [TargetDialect::Draft06, TargetDialect::Draft07];
+        let pointer: &str = "/properties/p/definitions/N/properties/z";
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .map(|target: &TargetDialect| {
+                Err(vec![
+                    unrepresentable(*target, "$schema", pointer),
+                    unrepresentable(*target, "$id", pointer),
+                ])
+            })
+            .collect();
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .map(|target: &TargetDialect| document(*target, &body))
             .collect();
         assert_eq!(expected, actual);
     }

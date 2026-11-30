@@ -459,7 +459,7 @@ impl Registry<'_> {
                 SchemaRef::Bool(b) => Value::Bool(b),
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
-            super::bundle::restore_draft4_shapes(&mut value, dialect);
+            super::bundle::restore_draft4_bounds(&mut value, dialect);
             documents[index] = Some(value);
         }
         Ok(documents[index].as_ref().expect("serialized above"))

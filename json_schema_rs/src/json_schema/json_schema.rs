@@ -393,7 +393,10 @@ pub struct JsonSchema {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
 
-    /// Unique identifier for the schema (typically a URI). Stored and round-tripped as `$id`. In a draft-4 document, `id` is read into this field at parse time. Reserved for future use as base URI when `$ref` resolution is implemented.
+    /// The `$id` keyword, as written. Draft 4 names a schema resource with `id` instead, which
+    /// stays in [`extensions`](Self::extensions); a `$id` there is an unknown keyword that
+    /// declares nothing. The [`Registry`](super::Registry) reads the keyword of each resource's
+    /// draft.
     #[serde(rename = "$id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
@@ -861,7 +864,7 @@ fn resolve_dialect_for_value(
 /// Checks the document's keywords (unknown keys when strict, count keywords' written form under
 /// [`IntegerSemantics::Lexical`]), normalises its draft-4 shapes for `resolved`'s dialect and
 /// builds the model. Keywords are checked before normalising, so a draft-4 document is held to
-/// draft 4's keywords as written (`id`, not `$id`).
+/// draft 4's keywords as written (`exclusiveMinimum: true`).
 fn parse_value_in_dialect(
     mut value: Cow<'_, Value>,
     resolved: &ResolvedDialect,
@@ -1113,14 +1116,10 @@ fn finish_parse(
     schema
 }
 
-/// Whether `dialect` has draft-4 shapes that [`normalize_draft4_shapes`] rewrites.
+/// Whether `dialect` follows draft 4's rules (its `id`, its boolean bounds): a resource of it has
+/// shapes [`normalize_draft4_shapes`] rewrites and counts checked lexically.
 fn needs_draft4_normalization(dialect: Dialect) -> bool {
-    uses_legacy_id(dialect) || dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
-}
-
-/// Whether the dialect names a schema's URI with draft 4's `id` rather than `$id`.
-fn uses_legacy_id(dialect: Dialect) -> bool {
-    dialect.id_keyword() == "id"
+    dialect.id_keyword() == "id" || dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier
 }
 
 /// Whether raw JSON text can contain `needle` (a quoted key or key prefix): it is either written
@@ -1136,20 +1135,18 @@ fn may_contain_key(raw: RawSchema<'_>, needle: &str) -> bool {
 }
 
 /// Whether a lenient parse that succeeded directly must be redone through a [`Value`]: the
-/// dialect reads draft 4's `id` and the text can contain an `id` key, or the dialect has
-/// [`IntegerSemantics::Lexical`] and the text can contain a count keyword (the model stores
-/// `2.0` as `2`, so only the `Value` still has the written form). A `\u` escape could spell
-/// either key, so it always answers `true`; text that is not UTF-8 also answers `true` and is
+/// dialect has [`IntegerSemantics::Lexical`] and the text can contain a count keyword (the model
+/// stores `2.0` as `2`, so only the `Value` still has the written form). A `\u` escape could
+/// spell one, so it always answers `true`; text that is not UTF-8 also answers `true` and is
 /// left to the parser. Unless a draft is forced, a document of a later draft is also redone
 /// when its text can name a draft-4 metaschema (an embedded resource of draft 4 has draft-4
 /// shapes to normalise): a `\u` escape could spell one, so it answers `true` too. The text is
-/// scanned at most four times.
+/// scanned at most three times.
 fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaSettings) -> bool {
-    let legacy_id: bool = uses_legacy_id(dialect);
     let lexical_counts: bool = dialect.integer_semantics == IntegerSemantics::Lexical;
     let embedded: bool =
         settings.forced_spec_version.is_none() && !needs_draft4_normalization(dialect);
-    if !legacy_id && !lexical_counts && !embedded {
+    if !lexical_counts && !embedded {
         return false;
     }
     let text: &str = match raw {
@@ -1161,7 +1158,6 @@ fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaS
     };
     let bytes: &[u8] = text.as_bytes();
     memmem::find(bytes, b"\\u").is_some()
-        || (legacy_id && memmem::find(bytes, b"\"id\"").is_some())
         || (lexical_counts && contains_count_key(text))
         || (embedded && may_name_draft4_metaschema(bytes))
 }
@@ -1179,8 +1175,9 @@ fn may_name_draft4_metaschema(bytes: &[u8]) -> bool {
 /// The dialect of a schema object of `parent` that is an embedded schema resource with a
 /// `$schema` naming a standard metaschema (2020-12 core §8.1.1: a resource may name its own
 /// dialect), with `settings`' overrides applied; `None` for any other object, and always
-/// `None` when `settings` forces a draft. Mirrors the registry: the resource is the one its
-/// `$id` (or draft 4's `id`) opens, unless a draft-4–7 `$ref` beside it makes the id ignored.
+/// `None` when `settings` forces a draft. Mirrors the registry: the resource is the one the
+/// enclosing draft's id keyword (`$id`, or draft 4's `id`) opens, unless a draft-4–7 `$ref`
+/// beside it makes the id ignored.
 fn embedded_dialect(
     map: &serde_json::Map<String, Value>,
     parent: Dialect,
@@ -1189,19 +1186,29 @@ fn embedded_dialect(
     if settings.forced_spec_version.is_some() {
         return None;
     }
-    let version: SpecVersion =
-        SpecVersion::from_schema_uri(map.get("$schema").and_then(Value::as_str)?)?;
-    if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
-        return None;
-    }
-    map.get("$id")
-        .or_else(|| map.get(parent.id_keyword()))
-        .filter(|id| id.is_string())?;
+    let version: SpecVersion = embedded_spec_version(map, parent)?;
     Some(
         settings
             .dialect_settings()
             .apply_overrides(Dialect::for_spec_version(version)),
     )
+}
+
+/// The draft that `map`, a schema object of `parent` below its document's root, is read in by
+/// its own `$schema` (see [`embedded_dialect`], before any settings): the `$schema` names a
+/// draft, `parent`'s id keyword (`$id`, or draft 4's `id`) is a string, and no draft-4–7 `$ref`
+/// beside it makes `parent` ignore that identifier. `None` when `map` is read in `parent`.
+pub(crate) fn embedded_spec_version(
+    map: &serde_json::Map<String, Value>,
+    parent: Dialect,
+) -> Option<SpecVersion> {
+    let version: SpecVersion =
+        SpecVersion::from_schema_uri(map.get("$schema").and_then(Value::as_str)?)?;
+    if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
+        return None;
+    }
+    map.get(parent.id_keyword()).filter(|id| id.is_string())?;
+    Some(version)
 }
 
 /// Whether `root`, a document of `dialect` whose root needs no draft-4 normalisation, embeds
@@ -1296,18 +1303,15 @@ fn contains_count_key(text: &str) -> bool {
     })
 }
 
-/// Rewrites draft-4 shapes in every schema object of `root` into the one shape the model holds,
-/// as `dialect` says:
-///
-/// - when the id keyword is `id`, a string `id` becomes `$id` (an object that already has `$id`
-///   keeps both keys as written);
-/// - under [`ExclusiveBounds::BooleanModifier`], `exclusiveMinimum: true` next to `minimum`
-///   becomes `exclusiveMinimum: <minimum>` with `minimum` removed, and `exclusiveMinimum: false`
-///   (or `true` without `minimum`, which has no effect) is removed; likewise for
-///   `exclusiveMaximum` / `maximum`. A numeric `exclusiveMinimum` is kept as the bound it states.
+/// Rewrites draft 4's boolean bounds in every schema object of `root` into the numeric shape the
+/// model holds, as `dialect` says: under [`ExclusiveBounds::BooleanModifier`],
+/// `exclusiveMinimum: true` next to `minimum` becomes `exclusiveMinimum: <minimum>` with
+/// `minimum` removed, and `exclusiveMinimum: false` (or `true` without `minimum`, which has no
+/// effect) is removed; likewise for `exclusiveMaximum` / `maximum`. A numeric `exclusiveMinimum`
+/// is kept as the bound it states.
 ///
 /// Only schema positions are visited (from the dialect's keyword table), so a property named
-/// `id` is left alone. An embedded schema resource with its own `$schema` is normalised by its
+/// `exclusiveMinimum` is left alone. An embedded schema resource with its own `$schema` is normalised by its
 /// own draft's rules (see [`embedded_dialect`]). Iterative.
 fn normalize_draft4_shapes(root: &mut Value, dialect: Dialect, settings: &JsonSchemaSettings) {
     let mut stack: Vec<(&mut Value, Dialect)> = vec![(root, dialect)];
@@ -1321,18 +1325,7 @@ fn normalize_draft4_shapes(root: &mut Value, dialect: Dialect, settings: &JsonSc
         } else {
             embedded_dialect(map, parent, settings).unwrap_or(parent)
         };
-        // The id that opens a resource is read by the enclosing draft; everything else by the
-        // node's own.
-        let legacy_id: bool = uses_legacy_id(parent);
-        let boolean_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
-        if legacy_id
-            && !map.contains_key("$id")
-            && map.get("id").is_some_and(Value::is_string)
-            && let Some(id) = map.remove("id")
-        {
-            map.insert("$id".to_string(), id);
-        }
-        if boolean_bounds {
+        if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
             for (modifier, bound) in [
                 ("exclusiveMinimum", "minimum"),
                 ("exclusiveMaximum", "maximum"),
@@ -1380,6 +1373,27 @@ impl JsonSchema {
             JsonSchemaSettings::from_dialect_settings(self.dialect_settings.unwrap_or_default());
         resolve_dialect_for_uri(self.schema.as_deref(), &settings)
             .map_or_default(|resolved| resolved.dialect)
+    }
+
+    /// The identifier this schema writes in `dialect`'s id keyword: [`id`](Self::id) (`$id`),
+    /// or draft 4's `id`, which the model keeps in [`extensions`](Self::extensions). A document
+    /// root is named in its own [`dialect`](Self::dialect)'s keyword: `id_in(schema.dialect())`.
+    ///
+    /// ```
+    /// use json_schema_rs::JsonSchema;
+    ///
+    /// let schema: JsonSchema = serde_json::from_str(
+    ///     r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"https://example.com/a","$id":"https://example.com/b"}"#,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(Some("https://example.com/a"), schema.id_in(schema.dialect()));
+    /// ```
+    #[must_use]
+    pub fn id_in(&self, dialect: Dialect) -> Option<&str> {
+        match dialect.id_keyword() {
+            "$id" => self.id.as_deref(),
+            keyword => self.extensions.get(keyword).and_then(Value::as_str),
+        }
     }
 
     /// Returns mutable references to this schema's direct subschema objects (boolean schemas
@@ -3940,7 +3954,7 @@ mod tests {
         ));
     }
 
-    // --- Draft-4 `id` is normalised to `$id` ---
+    // --- Draft 4 names a resource with `id`; its `$id` is an unknown keyword ---
 
     const DRAFT4_WITH_IDS: &str = r##"{
         "$schema": "http://json-schema.org/draft-04/schema#",
@@ -3955,21 +3969,20 @@ mod tests {
     const DRAFT4_RAW: &str = r##"{
         "id": "http://example.com/root.json",
         "properties": {"id": {"type": "string", "id": "#name"}},
-        "items": [{"id": "#first"}],
+        "items": [{"id": "#first", "$id": "#dollar"}],
         "dependencies": {"b": ["c"], "d": {"id": "#d"}}
     }"##;
 
+    /// The identifiers draft 4 reads on the root, on property `id` and on definition `a`.
     fn ids(schema: &JsonSchema) -> Vec<Option<String>> {
-        let definition: Option<String> = schema
-            .definitions
-            .as_ref()
-            .and_then(|d| d.get("a"))
-            .and_then(|a| a.as_object()?.id.clone());
-        let property: Option<String> = schema
-            .properties
-            .get("id")
-            .and_then(|p| p.as_object()?.id.clone());
-        vec![schema.id.clone(), property, definition]
+        let draft4: Dialect = Dialect::for_spec_version(SpecVersion::Draft04);
+        let id = |schema: Option<&Schema>| -> Option<String> {
+            schema?.as_object()?.id_in(draft4).map(str::to_string)
+        };
+        let definition: Option<String> = id(schema.definitions.as_ref().and_then(|d| d.get("a")));
+        let property: Option<String> = id(schema.properties.get("id"));
+        let root: Option<String> = schema.id_in(draft4).map(str::to_string);
+        vec![root, property, definition]
     }
 
     fn draft4_expected_ids() -> Vec<Option<String>> {
@@ -3981,7 +3994,7 @@ mod tests {
     }
 
     #[test]
-    fn draft4_id_normalized_from_str() {
+    fn draft4_id_read_from_str() {
         let expected: Vec<Option<String>> = draft4_expected_ids();
         let schema: JsonSchema = Schema::try_from(DRAFT4_WITH_IDS)
             .expect("parse")
@@ -3992,7 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn draft4_id_normalized_from_slice() {
+    fn draft4_id_read_from_slice() {
         let expected: Vec<Option<String>> = draft4_expected_ids();
         let schema: JsonSchema = Schema::try_from(DRAFT4_WITH_IDS.as_bytes())
             .expect("parse")
@@ -4003,7 +4016,7 @@ mod tests {
     }
 
     #[test]
-    fn draft4_id_normalized_from_serde_value() {
+    fn draft4_id_read_from_serde_value() {
         let expected: Vec<Option<String>> = draft4_expected_ids();
         let value: serde_json::Value = serde_json::from_str(DRAFT4_WITH_IDS).expect("json");
         let schema: JsonSchema = Schema::try_from(&value)
@@ -4015,7 +4028,7 @@ mod tests {
     }
 
     #[test]
-    fn draft4_id_normalized_when_strict() {
+    fn draft4_id_read_when_strict() {
         let json = r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"http://example.com/s.json","type":"string"}"#;
         let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -4024,73 +4037,69 @@ mod tests {
             .expect("parse")
             .into_object()
             .expect("schema object");
-        let expected: Option<String> = Some("http://example.com/s.json".to_string());
-        let actual: Option<String> = schema.id;
+        let expected: Option<&str> = Some("http://example.com/s.json");
+        let actual: Option<&str> = schema.id_in(schema.dialect());
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn draft4_id_normalized_inside_items_array() {
+    fn draft4_dollar_id_is_not_the_identifier() {
+        let json = r#"{"$schema":"http://json-schema.org/draft-04/schema#","$id":"http://example.com/s.json"}"#;
+        let schema: JsonSchema = Schema::try_from(json)
+            .expect("parse")
+            .into_object()
+            .expect("schema object");
+        let expected: Option<&str> = None;
+        let actual: Option<&str> = schema.id_in(schema.dialect());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_id_is_the_identifier_beside_a_dollar_id() {
+        let json = r#"{"$schema":"http://json-schema.org/draft-04/schema#","$id":"http://example.com/dollar.json","id":"http://example.com/plain.json"}"#;
+        let schema: JsonSchema = Schema::try_from(json)
+            .expect("parse")
+            .into_object()
+            .expect("schema object");
+        let expected: Option<&str> = Some("http://example.com/plain.json");
+        let actual: Option<&str> = schema.id_in(schema.dialect());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_dollar_id_is_the_identifier_beside_an_id() {
+        let json = r#"{"$schema":"http://json-schema.org/draft-06/schema#","$id":"http://example.com/dollar.json","id":"http://example.com/plain.json"}"#;
+        let schema: JsonSchema = Schema::try_from(json)
+            .expect("parse")
+            .into_object()
+            .expect("schema object");
+        let expected: Option<&str> = Some("http://example.com/dollar.json");
+        let actual: Option<&str> = schema.id_in(schema.dialect());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_ids_round_trip_as_written() {
+        let raw: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "$id": "http://example.com/dollar.json",
+            "id": "http://example.com/plain.json",
+            "definitions": {"a": {"id": "#a"}, "b": {"$id": "#b"}}
+        });
+        let expected: serde_json::Value = raw.clone();
+        let actual: serde_json::Value = reparsed(&raw, &JsonSchemaSettings::default());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_normalisation_leaves_ids_as_written() {
         let mut raw: serde_json::Value = serde_json::from_str(DRAFT4_RAW).expect("json");
+        let expected: serde_json::Value = raw.clone();
         super::normalize_draft4_shapes(
             &mut raw,
             Dialect::for_spec_version(SpecVersion::Draft04),
             &JsonSchemaSettings::default(),
         );
-        let expected: serde_json::Value = serde_json::json!([{"$id": "#first"}]);
-        let actual: serde_json::Value = raw["items"].clone();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn draft4_id_normalization_leaves_property_named_id() {
-        let mut raw: serde_json::Value = serde_json::from_str(DRAFT4_RAW).expect("json");
-        super::normalize_draft4_shapes(
-            &mut raw,
-            Dialect::for_spec_version(SpecVersion::Draft04),
-            &JsonSchemaSettings::default(),
-        );
-        let expected: serde_json::Value =
-            serde_json::json!({"id": {"type": "string", "$id": "#name"}});
-        let actual: serde_json::Value = raw["properties"].clone();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn draft4_id_normalized_in_dependencies_leaving_string_arrays() {
-        let mut raw: serde_json::Value = serde_json::from_str(DRAFT4_RAW).expect("json");
-        super::normalize_draft4_shapes(
-            &mut raw,
-            Dialect::for_spec_version(SpecVersion::Draft04),
-            &JsonSchemaSettings::default(),
-        );
-        let expected: serde_json::Value = serde_json::json!({"b": ["c"], "d": {"$id": "#d"}});
-        let actual: serde_json::Value = raw["dependencies"].clone();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn draft4_id_normalization_keeps_existing_dollar_id() {
-        let mut raw: serde_json::Value = serde_json::json!({"$id": "http://example.com/dollar", "id": "http://example.com/plain"});
-        super::normalize_draft4_shapes(
-            &mut raw,
-            Dialect::for_spec_version(SpecVersion::Draft04),
-            &JsonSchemaSettings::default(),
-        );
-        let expected: serde_json::Value = serde_json::json!({"$id": "http://example.com/dollar", "id": "http://example.com/plain"});
-        let actual: serde_json::Value = raw;
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn draft4_id_normalization_leaves_non_string_id() {
-        let mut raw: serde_json::Value = serde_json::json!({"id": 5});
-        super::normalize_draft4_shapes(
-            &mut raw,
-            Dialect::for_spec_version(SpecVersion::Draft04),
-            &JsonSchemaSettings::default(),
-        );
-        let expected: serde_json::Value = serde_json::json!({"id": 5});
         let actual: serde_json::Value = raw;
         assert_eq!(expected, actual);
     }
@@ -4116,7 +4125,7 @@ mod tests {
         let expected: serde_json::Value = serde_json::json!({"$defs": {"old": {
             "$schema": DRAFT4,
             "$id": "old.json",
-            "properties": {"n": {"$id": "#n", "exclusiveMinimum": 0}}
+            "properties": {"n": {"id": "#n", "exclusiveMinimum": 0}}
         }}});
         let actual: serde_json::Value = reparsed(&raw, &JsonSchemaSettings::default());
         assert_eq!(expected, actual);
@@ -4185,7 +4194,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_2020_12_resource_in_draft4_reads_only_its_own_id_by_draft4() {
+    fn embedded_2020_12_resource_in_draft4_keeps_its_ids_as_written() {
         let raw: serde_json::Value = serde_json::json!({
             "$schema": DRAFT4,
             "id": "http://example.com/root.json",
@@ -4195,15 +4204,7 @@ mod tests {
                 "properties": {"a": {"id": "#a"}}
             }}
         });
-        let expected: serde_json::Value = serde_json::json!({
-            "$schema": DRAFT4,
-            "$id": "http://example.com/root.json",
-            "definitions": {"new": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "new.json",
-                "properties": {"a": {"id": "#a"}}
-            }}
-        });
+        let expected: serde_json::Value = raw.clone();
         let actual: serde_json::Value = reparsed(&raw, &JsonSchemaSettings::default());
         assert_eq!(expected, actual);
     }
@@ -4302,19 +4303,19 @@ mod tests {
     }
 
     #[test]
-    fn draft4_escaped_id_key_normalized() {
+    fn draft4_escaped_id_key_read() {
         let json = r#"{"$schema":"http://json-schema.org/draft-04/schema#","\u0069d":"http://example.com/e.json"}"#;
         let schema: JsonSchema = Schema::try_from(json)
             .expect("parse")
             .into_object()
             .expect("schema object");
-        let expected: Option<String> = Some("http://example.com/e.json".to_string());
-        let actual: Option<String> = schema.id;
+        let expected: Option<&str> = Some("http://example.com/e.json");
+        let actual: Option<&str> = schema.id_in(schema.dialect());
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn pinned_draft4_normalizes_id_without_schema_uri() {
+    fn pinned_draft4_reads_id_without_schema_uri() {
         let json = r#"{"id":"http://example.com/p.json"}"#;
         let schema: JsonSchema = Schema::new_from_str(
             json,
@@ -4325,20 +4326,20 @@ mod tests {
         .expect("parse")
         .into_object()
         .expect("schema object");
-        let expected: Option<String> = Some("http://example.com/p.json".to_string());
-        let actual: Option<String> = schema.id;
+        let expected: Option<&str> = Some("http://example.com/p.json");
+        let actual: Option<&str> = schema.id_in(schema.dialect());
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn draft6_id_is_not_normalized() {
+    fn draft6_id_is_not_the_identifier() {
         let json = r#"{"$schema":"http://json-schema.org/draft-06/schema#","id":"http://example.com/x.json"}"#;
         let schema: JsonSchema = Schema::try_from(json)
             .expect("parse")
             .into_object()
             .expect("schema object");
-        let expected: Option<String> = None;
-        let actual: Option<String> = schema.id;
+        let expected: Option<&str> = None;
+        let actual: Option<&str> = schema.id_in(schema.dialect());
         assert_eq!(expected, actual);
     }
 
