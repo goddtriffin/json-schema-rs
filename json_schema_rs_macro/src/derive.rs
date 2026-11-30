@@ -1753,16 +1753,7 @@ fn enum_spec_body(
         let shape: TokenStream2 = match &variant.fields {
             Fields::Unit => quote! { #support::VariantShape::Unit },
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                // serde reads an `Option` payload from the copy as `Some` of its inner type
-                // (`deserialize_option` on a map), and its error is the variant's.
-                let field: &Field = &unnamed.unnamed[0];
-                let mut ty: Type = schema_type(field)?;
-                if field_str_attr(field, "with")?.is_none() {
-                    while is_option_type(&ty) {
-                        ty = optional_inner_type(&ty).clone();
-                    }
-                }
-                let ty: Type = replace_self(&ty, name);
+                let ty: Type = replace_self(&schema_type(&unnamed.unnamed[0])?, name);
                 quote! {
                     #support::VariantShape::Newtype {
                         schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with,

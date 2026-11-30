@@ -2440,3 +2440,107 @@ fn an_untagged_fallback_reading_any_map_is_conservatively_a_key_order_error() {
     );
     assert_eq!(expected, actual);
 }
+
+// A newtype variant's `Option` payload keeps `null` in the variant's schema, in every tagging
+// mode: serde reads a `null` payload as `None`. Only the key-order walk strips the `Option`.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExtOpt {
+    N(Option<u8>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntOpt {
+    N(Option<u8>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "c")]
+#[expect(dead_code)]
+enum AdjOpt {
+    N(Option<u8>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsExtOpt {
+    x: ExtOpt,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptPayload {
+    a: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum IntOpt {
+    N(Option<OptPayload>),
+}
+
+/// Whether `T::json_schema()` and then `T`'s generated document on every target accept each
+/// instance, beside serde's verdicts.
+fn optional_newtype_verdicts<T: ToJsonSchema + for<'de> Deserialize<'de>>(
+    instances: &[Value],
+) -> [Vec<Vec<bool>>; 2] {
+    let model: Schema = Schema::from(T::json_schema().expect("schema"));
+    let mut actual: Vec<Vec<bool>> = vec![accepts(&model, instances)];
+    actual.extend(schema_verdicts::<T>(instances).into_iter().flatten());
+    let verdicts: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| T::deserialize(instance).is_ok())
+        .collect();
+    [vec![verdicts; actual.len()], actual]
+}
+
+#[test]
+fn serde_reads_a_null_optional_newtype_payload_in_every_tagging_mode() {
+    let expected: [bool; 6] = [true; 6];
+    let actual: [bool; 6] = [
+        ExtOpt::deserialize(&json!({"N": null})).is_ok(),
+        UntOpt::deserialize(&json!(null)).is_ok(),
+        AdjOpt::deserialize(&json!({"t": "N", "c": null})).is_ok(),
+        HoldsExtOpt::deserialize(&json!({"x": {"N": null}})).is_ok(),
+        IntOpt::deserialize(&json!({"t": "N", "a": 1})).is_ok(),
+        IntOpt::deserialize(&json!({"t": "N"})).is_err(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_optional_newtype_payload_keeps_null_in_the_variant_schema() {
+    let rows: Vec<[Vec<Vec<bool>>; 2]> = vec![
+        optional_newtype_verdicts::<ExtOpt>(&[
+            json!({"N": null}),
+            json!({"N": 1}),
+            json!({"N": "s"}),
+        ]),
+        optional_newtype_verdicts::<UntOpt>(&[json!(null), json!(1), json!("s")]),
+        optional_newtype_verdicts::<AdjOpt>(&[
+            json!({"t": "N", "c": null}),
+            json!({"t": "N", "c": 1}),
+            json!({"t": "N", "c": "s"}),
+        ]),
+        optional_newtype_verdicts::<HoldsExtOpt>(&[
+            json!({"x": {"N": null}}),
+            json!({"x": {"N": 1}}),
+            json!({"x": {"N": "s"}}),
+        ]),
+        optional_newtype_verdicts::<IntOpt>(&[
+            json!({"t": "N"}),
+            json!({"t": "N", "a": 1}),
+            json!({"t": "N", "a": "s"}),
+        ]),
+    ];
+    let expected: Vec<[Vec<Vec<bool>>; 2]> = rows
+        .iter()
+        .map(|[serde, _]: &[Vec<Vec<bool>>; 2]| [serde.clone(), serde.clone()])
+        .collect();
+    assert_eq!(expected, rows);
+    let null_accepted: Vec<bool> = rows[..4].iter().map(|[serde, _]| serde[0][0]).collect();
+    assert_eq!(vec![true; 4], null_accepted);
+}
