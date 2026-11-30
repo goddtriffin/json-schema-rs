@@ -106,15 +106,19 @@ pub trait ToJsonSchema {
     /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
     /// struct, a `from` type and a `Box` take what the type they read as takes (`visiting` holds
     /// the newtypes on the way, so one that holds itself ends the walk). A derived externally
-    /// tagged enum takes every name and alias of the variants it reads (`deserialize_enum` takes
-    /// the entry of the variant it finds), and an adjacently tagged one its tag and content
-    /// (`deserialize_struct`). Everything else takes none, the default: a map, a struct that
-    /// flattens, an internally tagged or untagged enum and an enum with an untagged variant read
-    /// the map whole (`deserialize_map`, or a buffered copy), which takes nothing.
+    /// tagged enum may take any name or alias of the variants it reads, but only one of them:
+    /// `deserialize_enum` takes the entry of the first variant key it finds in map order
+    /// ([`FlattenedKeys::first_only`](derive_support::FlattenedKeys::first_only)). An adjacently
+    /// tagged one takes its tag and content (`deserialize_struct`). Everything else takes none,
+    /// the default: a map, a struct that flattens, an internally tagged or untagged enum and an
+    /// enum with an untagged variant read the map whole (`deserialize_map`, or a buffered copy),
+    /// which takes nothing.
     #[doc(hidden)]
-    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+    fn json_schema_flattened_keys(
+        visiting: &mut Vec<&'static str>,
+    ) -> derive_support::FlattenedKeys {
         let _ = visiting;
-        &[]
+        derive_support::FlattenedKeys::NONE
     }
 }
 
@@ -3909,7 +3913,9 @@ impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
         T::json_schema_flattened(generator)
     }
 
-    fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
+    fn json_schema_flattened_keys(
+        visiting: &mut Vec<&'static str>,
+    ) -> derive_support::FlattenedKeys {
         T::json_schema_flattened_keys(visiting)
     }
 }

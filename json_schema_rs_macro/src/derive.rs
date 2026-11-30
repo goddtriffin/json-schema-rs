@@ -822,7 +822,9 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         Fields::Named(named) => {
             let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
             let keys: Vec<LitStr> = struct_taken_keys(named.named.iter(), rule)?;
-            flattened_keys = Some(quote! { &[#(#keys),*] });
+            flattened_keys = Some(quote! {
+                #support::FlattenedKeys { keys: &[#(#keys),*], first_only: false }
+            });
             let spec: TokenStream2 = object_spec(
                 &name,
                 named.named.iter(),
@@ -993,7 +995,7 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
 
             fn json_schema_flattened_keys(
                 visiting: &mut ::std::vec::Vec<&'static str>,
-            ) -> &'static [&'static str] {
+            ) -> __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys {
                 <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
             }
 
@@ -1255,7 +1257,7 @@ fn expand_newtype_to_json_schema(
     let flattened_keys: TokenStream2 = quote! {
         let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
         if visiting.contains(&id) {
-            return &[];
+            return __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys::NONE;
         }
         visiting.push(id);
         <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
@@ -1406,7 +1408,7 @@ fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
         quote! {
             fn json_schema_flattened_keys(
                 visiting: &mut ::std::vec::Vec<&'static str>,
-            ) -> &'static [&'static str] {
+            ) -> __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys {
                 let _ = &visiting;
                 #keys
             }
@@ -1448,14 +1450,16 @@ fn expand_enum_to_json_schema(
         (None, _, false) => quote! { #support::Tagging::External },
     };
     let internal: bool = tag.is_some() && content.is_none() && !untagged;
-    let keys: Vec<LitStr> = enum_taken_keys(
+    let (keys, first_only): (Vec<LitStr>, bool) = enum_taken_keys(
         data_enum,
         rule,
         tag.as_deref(),
         content.as_deref(),
         untagged,
     )?;
-    let flattened_keys: TokenStream2 = quote! { &[#(#keys),*] };
+    let flattened_keys: TokenStream2 = quote! {
+        #support::FlattenedKeys { keys: &[#(#keys),*], first_only: #first_only }
+    };
     let variants: Vec<&Variant> = data_enum
         .variants
         .iter()
@@ -1526,28 +1530,32 @@ fn expand_enum_to_json_schema(
 }
 
 /// The keys serde takes out of its parent's map when it reads the enum `data_enum` (variant
-/// names under `rule`) under `#[serde(flatten)]`. Externally tagged, `deserialize_enum` takes
-/// the entry of the variant it reads, which may be any name or alias of a variant it reads, so
-/// all of them; adjacently tagged, `deserialize_struct` takes the tag and the content. An
-/// internally tagged or untagged enum, or one with an untagged variant (even a skipped one,
-/// as serde splits the variants there), reads a buffered copy of the map and takes nothing.
+/// names under `rule`) under `#[serde(flatten)]`, and whether it takes only the first of them
+/// it finds. Externally tagged, `deserialize_enum` takes the entry of the first key in map
+/// order that is any name or alias of a variant it reads, so any one of them; adjacently
+/// tagged, `deserialize_struct` takes the tag and the content. An internally tagged or untagged
+/// enum, or one with an untagged variant (even a skipped one, as serde splits the variants
+/// there), reads a buffered copy of the map and takes nothing.
 fn enum_taken_keys(
     data_enum: &syn::DataEnum,
     rule: Option<RenameRule>,
     tag: Option<&str>,
     content: Option<&str>,
     untagged: bool,
-) -> SynResult<Vec<LitStr>> {
+) -> SynResult<(Vec<LitStr>, bool)> {
     let span: proc_macro2::Span = proc_macro2::Span::call_site();
     for variant in &data_enum.variants {
         if serde_flag(&variant.attrs, "untagged")? {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
     }
     match (tag, content) {
-        _ if untagged => Ok(Vec::new()),
-        (Some(tag), Some(content)) => Ok(vec![LitStr::new(tag, span), LitStr::new(content, span)]),
-        (Some(_), None) => Ok(Vec::new()),
+        _ if untagged => Ok((Vec::new(), false)),
+        (Some(tag), Some(content)) => Ok((
+            vec![LitStr::new(tag, span), LitStr::new(content, span)],
+            false,
+        )),
+        (Some(_), None) => Ok((Vec::new(), false)),
         (None, _) => {
             let mut keys: Vec<LitStr> = Vec::new();
             for variant in &data_enum.variants {
@@ -1558,7 +1566,7 @@ fn enum_taken_keys(
                 keys.push(LitStr::new(&variant_external_name(variant, rule)?, span));
                 keys.extend(serde_aliases(&variant.attrs, span)?);
             }
-            Ok(keys)
+            Ok((keys, true))
         }
     }
 }
