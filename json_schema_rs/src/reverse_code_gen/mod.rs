@@ -1829,10 +1829,14 @@ impl Scope {
             Some(format!("{body_ref}{}", pointer_to_fragment(&pointer)))
         };
         let document: std::cell::OnceCell<serde_json::Value> = std::cell::OnceCell::new();
-        let entered: Vec<Vec<String>> = inlined_unknown_keywords::entered_keywords(&standalone);
+        let reading: inlined_unknown_keywords::Reading =
+            inlined_unknown_keywords::Reading::new(target);
+        let entered: Vec<Vec<String>> =
+            inlined_unknown_keywords::entered_keywords(&standalone, reading);
         let rewrite = |schema: &mut JsonSchema, location: &[String]| {
             let inlined: Inlined<'_> = Inlined {
                 keywords,
+                reading,
                 standalone: &standalone,
                 document: &document,
                 entered: &entered,
@@ -1953,6 +1957,8 @@ struct Inlined<'a> {
     document: &'a std::cell::OnceCell<serde_json::Value>,
     /// The locations of its unknown keywords a ref enters (see [`inlined_unknown_keywords`]).
     entered: &'a [Vec<String>],
+    /// How the model and the target read the keywords inside them.
+    reading: inlined_unknown_keywords::Reading,
 }
 
 /// Rewrites the refs (those of `inlined.keywords`) in `schema`, the part of the inlined
@@ -2000,6 +2006,7 @@ fn rewrite_inlined_refs(
         };
         inlined_unknown_keywords::for_each_entered_schema(
             value,
+            inlined.reading,
             &mut |object: &mut serde_json::Map<String, serde_json::Value>| {
                 if recursive
                     && object
@@ -20639,6 +20646,159 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A standalone whose `x-defs/R`, entered by `a`, holds a ref to `T` under `keyword` (in a
+    /// list), where `T` sits in `x-defs`, or in `x-more` when `elsewhere` (entered by that ref
+    /// alone).
+    fn ref_under_keyword_in_an_entered_keyword(
+        keyword: &str,
+        schema: &serde_json::Value,
+        elsewhere: bool,
+    ) -> serde_json::Value {
+        let container: &str = if elsewhere { "x-more" } else { "x-defs" };
+        let mut standalone: serde_json::Value = serde_json::json!({
+            "x-defs": {"R": schema.clone()},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        });
+        standalone["x-defs"]["R"][keyword] =
+            serde_json::json!([{"$ref": format!("#/{container}/T")}]);
+        standalone[container]["T"] = serde_json::json!({"type": "string"});
+        standalone
+    }
+
+    /// The refs of a model and its document that dangle, then the document's verdicts.
+    type DanglingAndVerdicts = ([Vec<String>; 2], Vec<bool>);
+
+    /// For each of [`UNKNOWN_KEYWORD_TARGETS`], the refs of the model and the document of
+    /// `standalone` inlined as `s` that dangle, then the document's verdicts on `instances` (as
+    /// `s`) on a target before 2020-12.
+    fn dangling_refs_and_draft_verdicts(
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<DanglingAndVerdicts> {
+        UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let generated: GeneratedSchema =
+                    inlined_beside_root_property(*dialect, standalone.clone());
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let document: serde_json::Value = generated.to_value();
+                let verdicts: Vec<bool> =
+                    if dialect.spec_version() == Some(SpecVersion::Draft202012) {
+                        Vec::new()
+                    } else {
+                        instances
+                            .iter()
+                            .map(|instance: &serde_json::Value| {
+                                instance_is_valid(&document, &serde_json::json!({"s": instance}))
+                            })
+                            .collect()
+                    };
+                ([dangling_refs(&model), dangling_refs(&document)], verdicts)
+            })
+            .collect()
+    }
+
+    /// An array `items` inside an entered keyword is a list of schemas before 2020-12, as the
+    /// converter and the registry read it there, so its refs move with the standalone, and a ref
+    /// there enters another unknown keyword.
+    #[test]
+    fn a_ref_in_an_items_list_inside_an_entered_keyword_resolves_on_every_target() {
+        let draft: DanglingAndVerdicts = ([Vec::new(), Vec::new()], vec![true, false]);
+        let later: DanglingAndVerdicts = ([Vec::new(), Vec::new()], Vec::new());
+        let outcomes: Vec<DanglingAndVerdicts> = vec![
+            draft.clone(),
+            later.clone(),
+            later,
+            draft.clone(),
+            draft.clone(),
+            draft,
+        ];
+        let expected: [Vec<DanglingAndVerdicts>; 2] = [outcomes.clone(), outcomes];
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"a": ["s"]}),
+            serde_json::json!({"a": [1]}),
+        ];
+        let actual: [Vec<DanglingAndVerdicts>; 2] = [false, true].map(|elsewhere| {
+            dangling_refs_and_draft_verdicts(
+                &ref_under_keyword_in_an_entered_keyword(
+                    "items",
+                    &serde_json::json!({"type": "array"}),
+                    elsewhere,
+                ),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// A keyword 2020-12 defines that an older target does not (`examples`, `readOnly` and
+    /// `writeOnly` on draft 4, `readOnly` on draft 6) is unknown to the target's registry inside
+    /// an entered keyword, so a `{"$ref": ...}` in it is a schema whose ref moves with the
+    /// standalone, and enters another unknown keyword. `const` (an `enum` on draft 4) agrees too.
+    #[test]
+    fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_resolves_on_every_target() {
+        let keywords: [(&str, [bool; 2]); 4] = [
+            ("examples", [true, false]),
+            ("readOnly", [true, false]),
+            ("writeOnly", [true, false]),
+            ("const", [false, false]),
+        ];
+        let expected: Vec<Vec<UnknownKeywordOutcome>> = keywords
+            .iter()
+            .flat_map(|(_, verdicts)| [agreeing_outcomes(verdicts), agreeing_outcomes(verdicts)])
+            .collect();
+        let actual: Vec<Vec<UnknownKeywordOutcome>> = keywords
+            .iter()
+            .flat_map(|(keyword, _)| {
+                [false, true].map(|elsewhere| {
+                    unknown_keyword_outcomes(
+                        &ref_under_keyword_in_an_entered_keyword(
+                            keyword,
+                            &serde_json::json!({"type": "string"}),
+                            elsewhere,
+                        ),
+                        &string_instances_of_a(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 reads `example` as data, but the 2020-12 model reads it as an unknown
+    /// keyword's container, so its `$ref` moves with the standalone: no ref of either dangles.
+    #[test]
+    fn a_ref_in_example_inside_an_entered_keyword_moves_in_openapi_30() {
+        let expected: ([Vec<String>; 2], serde_json::Value, Vec<Vec<bool>>) = (
+            [Vec::new(), Vec::new()],
+            serde_json::json!({"$ref": "#/components/schemas/Inlined/x-defs/T"}),
+            vec![vec![true, false]; 2],
+        );
+        let generated: GeneratedSchema = inlined_beside_root_property(
+            TargetDialect::OpenApi30,
+            serde_json::json!({
+                "x-defs": {
+                    "R": {"type": "string", "example": {"$ref": "#/x-defs/T"}},
+                    "T": {"type": "string"}
+                },
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+        );
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: serde_json::Value = generated.to_value();
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"s": {"a": "s"}}),
+            serde_json::json!({"s": {"a": 1}}),
+        ];
+        let actual: ([Vec<String>; 2], serde_json::Value, Vec<Vec<bool>>) = (
+            [dangling_refs(&model), dangling_refs(&document)],
+            document["components"]["schemas"]["Inlined"]["x-defs"]["R"]["example"].clone(),
+            model_and_document_verdicts(&generated, &instances),
+        );
+        assert_eq!(expected, actual);
+    }
+
     /// The document of `standalone` as the root on `dialect`, or the errors.
     fn root_document(
         dialect: TargetDialect,
@@ -20668,6 +20828,30 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The converter reads `examples` inside an entered keyword as the target's registry does:
+    /// unknown on draft 4, so the ref in it is a schema's, mapped to `definitions` with the
+    /// `$defs` it names, and it enters `x-more`, whose `$defs` is converted too.
+    #[test]
+    fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_is_mapped_at_the_root() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = root_outcomes(
+            &serde_json::json!({
+                "x-defs": {"R": {
+                    "type": "string",
+                    "$defs": {"U": {"type": "string"}},
+                    "examples": [
+                        {"$ref": "#/x-defs/R/$defs/U"},
+                        {"$ref": "#/x-more/M/$defs/V"}
+                    ]
+                }},
+                "x-more": {"M": {"$defs": {"V": {"type": "string"}}}},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &string_instances_of_a(),
+        );
+        assert_eq!(expected, actual);
     }
 
     /// `a` refs `x-a/A`, which refs the tuple `x-b/B`: a ref inside an entered keyword enters

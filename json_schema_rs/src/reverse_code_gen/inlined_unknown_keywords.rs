@@ -8,11 +8,13 @@
 //! like the refs of its typed subschemas. A `$ref` in a keyword no ref enters is data, and is
 //! left as written.
 //!
-//! The standalone is read in the 2020-12 model, as the rest of the inline step reads it. Refs
-//! and keywords inside nested resources are skipped: their pointers name places in the nested
-//! resource, which moves as a whole.
+//! The standalone has two readers, the 2020-12 model and the document in the target's dialect,
+//! and a `$ref` either one follows is rewritten ([`Reading`]). Refs and keywords inside nested
+//! resources are skipped: their pointers name places in the nested resource, which moves as a
+//! whole.
 
 use super::REFERENCE_KEYWORDS;
+use super::dialect::{holds_list, subschema_position, table_defines};
 use super::resource_uri;
 use super::unknown_keywords::RefPointers;
 use crate::json_schema::registry::is_schema_content;
@@ -20,6 +22,52 @@ use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosi
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+/// How the two readers of an inlined standalone read a keyword of one of its schemas: the
+/// model in 2020-12, and the document in the target's dialect, the way the converter reads it
+/// (subschema positions of 2020-12, else of the target's keyword table; `items` holds a list
+/// in the drafts before 2020-12). A value either reader may read as schemas is walked: a keyword
+/// that holds subschemas holds schemas, one that both define holds data, and any other (one
+/// that the model or the target does not define, such as `examples` on draft 4) is unknown, its
+/// value a container read by content.
+#[derive(Clone, Copy)]
+pub(super) struct Reading {
+    model: Dialect,
+    /// The target's keyword table, none for `OpenAPI` 3.0.
+    target: Option<SpecVersion>,
+    target_table: Option<Dialect>,
+}
+
+/// What a keyword holds, as [`Reading::held`] reads it.
+enum Held {
+    /// Subschemas at the position, and whether an array value is a list of them.
+    Schemas(SubschemaPosition, bool),
+    Data,
+    Unknown,
+}
+
+impl Reading {
+    /// The reading for the target whose keyword table is `target`'s (none: `OpenAPI` 3.0's).
+    pub(super) fn new(target: Option<SpecVersion>) -> Self {
+        Reading {
+            model: Dialect::for_spec_version(SpecVersion::Draft202012),
+            target,
+            target_table: target.map(Dialect::for_spec_version),
+        }
+    }
+
+    /// What `key` holds.
+    fn held(self, key: &str) -> Held {
+        if let Some(position) = subschema_position(key, self.model, self.target_table) {
+            return Held::Schemas(position, holds_list(key, position));
+        }
+        if self.model.keyword(key).is_some() && table_defines(self.target, key) {
+            Held::Data
+        } else {
+            Held::Unknown
+        }
+    }
+}
 
 /// A node [`entered_keywords`] still has to read.
 enum Node<'a> {
@@ -29,7 +77,7 @@ enum Node<'a> {
 
 /// The state of the walk of [`entered_keywords`].
 struct Walk<'a> {
-    dialect: Dialect,
+    reading: Reading,
     /// Each location as its parent's index (none for the root) and its last token.
     locations: Vec<(usize, Cow<'a, str>)>,
     /// The nodes still to read, each with the index of its location.
@@ -110,22 +158,24 @@ impl<'a> Walk<'a> {
     }
 
     /// Reads the raw keyword `key: value` of the schema at `at`: a ref is noted, the subschemas
-    /// of a keyword of 2020-12 are queued, and an unknown keyword is noted with its value.
+    /// of a keyword that holds them are queued, and an unknown keyword ([`Reading::held`]) is
+    /// noted with its value.
     fn keyword(&mut self, key: &'a str, value: &'a Value, at: usize) {
         if REFERENCE_KEYWORDS.contains(&key) {
             self.references.extend(value.as_str());
             return;
         }
-        let Some(keyword) = self.dialect.keyword(key) else {
-            self.keywords.push((at, key, value));
-            return;
-        };
-        let Some(position) = keyword.subschemas else {
-            return;
+        let (position, list): (SubschemaPosition, bool) = match self.reading.held(key) {
+            Held::Unknown => {
+                self.keywords.push((at, key, value));
+                return;
+            }
+            Held::Data => return,
+            Held::Schemas(position, list) => (position, list),
         };
         let container: usize = self.child(at, Cow::Borrowed(key));
         match (position, value) {
-            (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+            (_, Value::Array(items)) if list => {
                 for (index, item) in items.iter().enumerate() {
                     let place: usize = self.child(container, Cow::Owned(index.to_string()));
                     self.stack.push((Node::Raw(item), place));
@@ -158,12 +208,12 @@ impl<'a> Walk<'a> {
 }
 
 /// The locations (JSON Pointer tokens, the keyword's name last) of the unknown keywords of
-/// `standalone` that a ref enters, outside nested resources. None are nested in another: the
-/// walk does not look for keywords inside an unknown keyword's value, since
+/// `standalone` that a ref enters, outside nested resources, read by `reading`. None are nested
+/// in another: the walk does not look for keywords inside an unknown keyword's value, since
 /// [`for_each_entered_schema`] reads all of it.
-pub(super) fn entered_keywords(standalone: &JsonSchema) -> Vec<Vec<String>> {
+pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec<Vec<String>> {
     let mut walk: Walk<'_> = Walk {
-        dialect: Dialect::for_spec_version(SpecVersion::Draft202012),
+        reading,
         locations: Vec::new(),
         stack: vec![(Node::Typed(standalone), ROOT)],
         references: Vec::new(),
@@ -192,7 +242,10 @@ pub(super) fn entered_keywords(standalone: &JsonSchema) -> Vec<Vec<String>> {
     }
     while let Some(id) = refs.next_entered() {
         let mut value: Value = walk.keywords[id].2.clone();
-        for_each_entered_schema(&mut value, &mut |schema: &mut Map<String, Value>| {
+        for_each_entered_schema(&mut value, reading, &mut |schema: &mut Map<
+            String,
+            Value,
+        >| {
             for keyword in REFERENCE_KEYWORDS {
                 if let Some(Value::String(reference)) = schema.get(keyword) {
                     refs.add(reference);
@@ -223,13 +276,14 @@ fn starts_resource(object: &Map<String, Value>) -> bool {
 /// Calls `visit` on each schema in `value`, the value of an entered unknown keyword, outside
 /// nested resources, read as the conversion reads it (see [`super::unknown_keywords`]): an
 /// object with a keyword of 2020-12 is a schema, any other object or array a container whose
-/// values are read the same way; inside a schema, the subschema keywords hold schemas, other
-/// keywords of 2020-12 hold none, and unknown keywords are containers.
+/// values are read the same way; inside a schema, a keyword is read by `reading`
+/// ([`Reading::held`]): subschemas, data, or an unknown keyword's container.
 pub(super) fn for_each_entered_schema(
     value: &mut Value,
+    reading: Reading,
     visit: &mut impl FnMut(&mut Map<String, Value>),
 ) {
-    let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+    let dialect: Dialect = reading.model;
     // Each value, and whether it is a schema position (else to classify).
     let mut stack: Vec<(&mut Value, bool)> = vec![(value, false)];
     while let Some((value, schema)) = stack.pop() {
@@ -257,25 +311,30 @@ pub(super) fn for_each_entered_schema(
         }
         visit(map);
         for (key, child) in map.iter_mut() {
-            let Some(keyword) = dialect.keyword(key) else {
-                stack.push((child, false));
-                continue;
+            let (position, list): (SubschemaPosition, bool) = match reading.held(key) {
+                Held::Unknown => {
+                    stack.push((child, false));
+                    continue;
+                }
+                Held::Data => continue,
+                Held::Schemas(position, list) => (position, list),
             };
-            match (keyword.subschemas, child) {
-                (
-                    Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
-                    Value::Array(items),
-                ) => {
+            let single: bool = matches!(
+                position,
+                SubschemaPosition::Single | SubschemaPosition::SingleOrArray
+            );
+            if child.is_object() && position != SubschemaPosition::Map {
+                if single {
+                    stack.push((child, true));
+                }
+                continue;
+            }
+            match child {
+                Value::Array(items) if list => {
                     stack.extend(items.iter_mut().map(|item: &mut Value| (item, true)));
                 }
-                (Some(SubschemaPosition::Map), Value::Object(entries)) => {
+                Value::Object(entries) => {
                     stack.extend(entries.values_mut().map(|entry: &mut Value| (entry, true)));
-                }
-                (
-                    Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray),
-                    child @ Value::Object(_),
-                ) => {
-                    stack.push((child, true));
                 }
                 _ => {}
             }
