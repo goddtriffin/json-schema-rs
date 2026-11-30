@@ -100,7 +100,7 @@ Every piece of knowledge has one home.
 - **Why something is the way it is** (a decision, a rejected alternative, a trade-off, a spec
   divergence) → **design.md**, written in the PR that decides it.
 - **How to work** (process, rules, checklists) → AGENTS.md and the skills. They hold only
-  advice that stays true, never findings, backlogs, or numbers that go stale or lack a source.
+  advice that stays true, never findings, backlogs, or numbers (numbers live in the README and results files).
 
 ### Each file's job
 
