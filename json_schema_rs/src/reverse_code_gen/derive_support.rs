@@ -543,6 +543,10 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     // keys may take (see `report_key_order`).
     let mut reads: Vec<Reads> = Vec::new();
     let mut first_only: Vec<(usize, FirstOnlyKeys)> = Vec::new();
+    // Each flattened map, and whether a part may evaluate a key one of them reads (see
+    // `MapReader`).
+    let mut maps: Vec<MapReader> = Vec::new();
+    let mut part_hides_map_keys: bool = false;
     for flatten in spec.flattens {
         let inner: JsonSchema = (flatten.schema)(generator);
         let mut inner: JsonSchema = flattened_view(generator, inner);
@@ -558,6 +562,9 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                 .map(|seen: FirstOnlyKeys| (index, seen)),
         );
         if !is_plain_object(&inner) {
+            // A part after a map evaluates keys the map read too; a part that takes no key
+            // leaves every key it evaluates to the maps, wherever they are.
+            part_hides_map_keys |= !maps.is_empty() || keys.is_empty();
             reads.push(Reads::of_part(keys));
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
@@ -582,6 +589,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             }
         }
         reads.push(Reads::of_merged(&inner));
+        maps.extend(MapReader::of(&taken, &inner));
         for (key, schema) in inner.properties {
             properties.entry(key).or_insert(schema);
         }
@@ -592,6 +600,13 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         reads.push(Reads::Any);
     }
     report_key_order(generator, spec.name, &first_only, &reads);
+    // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
+    let mut checks: Vec<Schema> = aliases;
+    if let Some(map_checks) = map_checks(maps, part_hides_map_keys, &properties) {
+        // With a map no key is left unknown: each map judges the keys it reads.
+        checks.extend(map_checks);
+        unnamed = Unnamed::Open;
+    }
     let unnamed: Option<Schema> = match unnamed {
         Unnamed::Closed => Some(Schema::Bool(false)),
         Unnamed::Open => None,
@@ -603,8 +618,6 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         required: (!required.is_empty()).then_some(required),
         ..JsonSchema::default()
     };
-    // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
-    let mut checks: Vec<Schema> = aliases;
     if never {
         checks.push(never_schema());
     }
@@ -624,6 +637,75 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         }
     }
     schema
+}
+
+/// A flattened map (or a struct flattening one) of a derived object: serde hands it every key
+/// that no field and no earlier flattened field took, whichever later flattened field reads
+/// the key too, so its value schema must hold for each of them.
+///
+/// The parent's `additionalProperties` (or `unevaluatedProperties`) carries the value schema
+/// when that is exact: every key the parent names, and every key a part may evaluate, is one
+/// the map never sees. Otherwise (a flattened struct or enum after the map, or one that takes
+/// no key, as an internally tagged or untagged enum) the map is an `allOf` check of its own.
+struct MapReader {
+    /// The map's value schema.
+    value: Schema,
+    /// The keys serde takes before the map reads (the parent's fields and aliases, the keys
+    /// earlier flattened fields take), and the properties of the flattened type itself (a
+    /// struct with a flattened map reads its own fields first).
+    hidden: BTreeSet<String>,
+}
+
+impl MapReader {
+    /// The map the merged plain object `inner` is, read after serde took the keys `taken`, or
+    /// `None` when its `additionalProperties` constrains no key.
+    fn of(taken: &BTreeSet<String>, inner: &JsonSchema) -> Option<MapReader> {
+        let value: Schema = match inner.additional_properties.as_ref()? {
+            Schema::Bool(_) => return None,
+            Schema::Object(value) if **value == JsonSchema::default() => return None,
+            value @ Schema::Object(_) => value.clone(),
+        };
+        Some(MapReader {
+            value,
+            hidden: taken
+                .iter()
+                .chain(inner.properties.keys())
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// The `allOf` check: every key outside [`MapReader::hidden`] holds a value of the map's.
+    fn check(self) -> Schema {
+        Schema::from(JsonSchema {
+            properties: self
+                .hidden
+                .into_iter()
+                .map(|key: String| (key, Schema::Bool(true)))
+                .collect(),
+            additional_properties: Some(self.value),
+            ..JsonSchema::default()
+        })
+    }
+}
+
+/// The `allOf` check of each map in `maps` (see [`MapReader::check`]) when the parent's
+/// `additionalProperties` (or `unevaluatedProperties`) would let a key one of them reads escape
+/// its value schema: the parent names the key (`properties`), or a part may evaluate it
+/// (`part_hides_map_keys`). `None` when the parent's keyword is exact.
+fn map_checks(
+    maps: Vec<MapReader>,
+    part_hides_map_keys: bool,
+    properties: &BTreeMap<String, Schema>,
+) -> Option<Vec<Schema>> {
+    let exact: bool = maps.is_empty()
+        || !part_hides_map_keys
+            && maps.iter().all(|map: &MapReader| {
+                properties
+                    .keys()
+                    .all(|key: &String| map.hidden.contains(key))
+            });
+    (!exact).then(|| maps.into_iter().map(MapReader::check).collect())
 }
 
 /// The keys a flattened field of a derived object may read from the map serde hands it.
