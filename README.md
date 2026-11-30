@@ -195,7 +195,7 @@ Selected results against the Rust libraries in the benchmark, on 12 real and gen
 | Validate (valid), in-process | Lowest peak heap on 11 of 12 fixtures (0.00 KiB). Fastest is jsonschema-macros (10 of 12). The jsonschema runtime is faster than ours on 11 of 12 (`small/config`: 99.6 ns vs 135.0 ns); ours is fastest on `generated/wide-object` (52.7 µs). |
 | Schema compile, in-process | jsonschema-valid is fastest on 11 of 12. Ours is fastest on `medium/package-json` (5.55 ms), which jsonschema-valid cannot load. |
 | Codegen, in-process | schemafy is fastest on 8 of 11. Ours is the only codegen that passes all 12 fixtures. |
-| Schema generation, in-process | Ours is fastest on 7 of 11 fixtures; schemars uses less heap on 6 of 11. |
+| Schema generation, in-process | Ours is faster than schemars on 7 of 11 fixtures; schemars has lower peak heap on 8 of 11. |
 | CLI | Validate: fastest and lowest peak RSS on 11 of 12 fixtures. Codegen: fastest and lowest peak RSS on all 11 that another tool also passes. Startup, from the validate (valid) table: 2.5 ms (jsonschema-cli 3.5 ms, boon 5.3 ms). |
 
 Source: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md), made by
