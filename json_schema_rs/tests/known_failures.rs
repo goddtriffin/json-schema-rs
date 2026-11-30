@@ -14,9 +14,8 @@
 //! Official-suite failures are tracked separately in `suite_xfail.json`.
 
 use json_schema_rs::{
-    CodeGenSettings, GenerateRustOutput, GeneratedSchema, JsonPointer, JsonSchema,
-    JsonSchemaSettings, ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect,
-    ValidateError, ValidationError, ValidationErrorKind, generate_rust, validate,
+    CodeGenSettings, GenerateRustOutput, JsonPointer, JsonSchemaSettings, Schema, ValidateError,
+    ValidationError, ValidationErrorKind, generate_rust, validate,
 };
 use serde_json::json;
 use std::io::Read;
@@ -50,6 +49,10 @@ fn unexpected_pass_message(issue: u32) -> String {
 }
 
 /// Runs `body`, which asserts the correct behaviour for `issue`; passes while `body` panics.
+#[expect(
+    dead_code,
+    reason = "no open bug has an in-process test here; remove this when adding one"
+)]
 fn known_failure(issue: u32, body: impl FnOnce()) {
     let expected: Outcome = Outcome::Failed;
     let actual: Outcome = match catch_unwind(AssertUnwindSafe(body)) {
@@ -494,49 +497,4 @@ fn idn_hostname_rejects_left_to_right_label_with_right_to_left_letter() {
     let expected: bool = false;
     let actual: bool = is_valid(IDN_HOSTNAME_SCHEMA, r#""a\u05d0""#);
     assert_eq!(expected, actual);
-}
-
-// --- #362: a dynamic $recursiveRef inlined on 2019-09 is unknown in the 2020-12 model ---
-
-/// Inlining a dynamic `$recursiveRef` on a 2019-09 target: the model (`schema()`, 2020-12) and
-/// the document (`to_value()`, 2019-09) give the same verdict for each instance.
-#[test]
-fn inlined_dynamic_recursive_ref_agrees_in_model_and_document_on_2019_09() {
-    known_failure(362, || {
-        let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
-            dialect: Some(TargetDialect::Draft201909),
-            ..ReverseCodeGenSettings::default()
-        };
-        let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
-        let inlined: JsonSchema = generator.inline_subschema(
-            serde_json::from_value(json!({
-                "$recursiveAnchor": true,
-                "properties": {"v": {"type": "string"}, "next": {"$recursiveRef": "#"}}
-            }))
-            .expect("standalone parses"),
-        );
-        let mut root: JsonSchema = serde_json::from_value(json!({
-            "type": "object",
-            "properties": {"a": {"type": "integer"}}
-        }))
-        .expect("root parses");
-        root.properties.insert("s".to_string(), inlined.into());
-        let generated: GeneratedSchema = generator.into_root_schema(root).expect("generated");
-        let verdicts = |document: &serde_json::Value| -> Vec<bool> {
-            let schema: Schema = Schema::try_from(document).expect("document parses");
-            [
-                json!({"s": {"next": {"v": "x"}}}),
-                json!({"s": {"next": {"v": 1}}}),
-                json!({"s": {"next": {"next": {"v": 1}}}}),
-            ]
-            .iter()
-            .map(|instance: &serde_json::Value| validate(&schema, instance).is_ok())
-            .collect()
-        };
-        let model: serde_json::Value =
-            serde_json::to_value(generated.schema()).expect("model serializes");
-        let expected: Vec<bool> = verdicts(&generated.to_value());
-        let actual: Vec<bool> = verdicts(&model);
-        assert_eq!(expected, actual);
-    });
 }

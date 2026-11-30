@@ -2199,7 +2199,7 @@ fn push_entries<'v>(
 /// Whether the raw object `o` inside an unknown keyword is a schema of `dialect`, from its
 /// content alone: it has at least one keyword the dialect defines. The dialect's identifier
 /// (`$id`, or `id` in draft 4), `$anchor` and `$dynamicAnchor` are among them where it has them.
-fn is_schema_content(o: &Map<String, Value>, dialect: Dialect) -> bool {
+pub(crate) fn is_schema_content(o: &Map<String, Value>, dialect: Dialect) -> bool {
     o.keys().any(|key| dialect.keyword(key).is_some())
 }
 
