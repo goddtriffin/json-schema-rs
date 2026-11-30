@@ -20422,6 +20422,92 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    // --- A ref that enters an unknown keyword reaches its whole value, as the registry reads
+    // it: nested unknown keywords and sibling entries included ---
+
+    /// `a` refs `x-a/A`; nothing evaluates the ref to the resource `x-m/note`, which sits in
+    /// `A`'s own unknown keyword `x-inner` or, `sibling`, in the entry `Z` beside `A`. The
+    /// registry classifies `x-a` whole and resolves that ref too, so it enters `x-m`.
+    fn unevaluated_ref_in_an_entered_keyword(sibling: bool) -> serde_json::Value {
+        let x_a: serde_json::Value = if sibling {
+            serde_json::json!({
+                "A": {"type": "integer"},
+                "Z": {"$ref": "#/x-m/note"}
+            })
+        } else {
+            serde_json::json!({"A": {
+                "type": "integer",
+                "x-inner": {"$ref": "#/x-m/note"}
+            }})
+        };
+        serde_json::json!({
+            "x-a": x_a,
+            "x-m": {"note": {"$id": "urn:x:note", "type": "string"}},
+            "properties": {"a": {"$ref": "#/x-a/A"}}
+        })
+    }
+
+    #[test]
+    fn an_unevaluated_ref_in_an_entered_keyword_enters_another_in_openapi_30() {
+        let errors: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::OpenApi30,
+                keyword: "$id".to_string(),
+                pointer: "/x-m/note".to_string(),
+            }]);
+        let expected: [Result<serde_json::Value, Vec<ReverseCodeGenError>>; 2] =
+            [errors.clone(), errors];
+        let actual: [Result<serde_json::Value, Vec<ReverseCodeGenError>>; 2] =
+            [false, true].map(|sibling: bool| {
+                root_document(
+                    TargetDialect::OpenApi30,
+                    &unevaluated_ref_in_an_entered_keyword(sibling),
+                )
+            });
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4 names the resource the registry reads by `id`; every other target keeps `$id`.
+    #[test]
+    fn an_unevaluated_ref_in_an_entered_keyword_enters_another_on_every_target() {
+        let expected_for = |dialect: &TargetDialect| -> Option<serde_json::Value> {
+            let id: &str = if *dialect == TargetDialect::Draft04 {
+                "id"
+            } else {
+                "$id"
+            };
+            Some(serde_json::json!({"note": {id: "urn:x:note", "type": "string"}}))
+        };
+        let expected: [Vec<Option<serde_json::Value>>; 2] =
+            [0, 1].map(|_: usize| UNKNOWN_KEYWORD_TARGETS.iter().map(expected_for).collect());
+        let actual: [Vec<Option<serde_json::Value>>; 2] = [false, true].map(|sibling: bool| {
+            UNKNOWN_KEYWORD_TARGETS
+                .iter()
+                .map(|dialect: &TargetDialect| {
+                    root_document(*dialect, &unevaluated_ref_in_an_entered_keyword(sibling))
+                        .ok()
+                        .and_then(|document: serde_json::Value| document.get("x-m").cloned())
+                })
+                .collect()
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unevaluated_ref_in_an_entered_keyword_keeps_the_verdicts_on_every_target() {
+        let expected: [Vec<UnknownKeywordOutcome>; 2] = [
+            agreeing_outcomes(&[true, false]),
+            agreeing_outcomes(&[true, false]),
+        ];
+        let actual: [Vec<UnknownKeywordOutcome>; 2] = [false, true].map(|sibling: bool| {
+            root_outcomes(
+                &unevaluated_ref_in_an_entered_keyword(sibling),
+                &[serde_json::json!({"a": 1}), serde_json::json!({"a": "s"})],
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
     /// `g` enters `x-b`; the ref naming `x-b/F` sits in `x-a`, entered by `a`, so it is known
     /// only once `x-a` is read, whichever keyword comes first.
     fn boolean_named_from_an_entered_keyword(x_b_first: bool) -> serde_json::Value {
