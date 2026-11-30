@@ -54,6 +54,9 @@ test: ## runs tests three times: default features, every feature but arbitrary-p
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features generated-types
 	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen,generated-types
+	# The model generator's own tests (the schemars copy's translation).
+	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) -p model-gen
+	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo test --manifest-path $(BENCHMARK_ISOLATED) -p model-gen
 	# Default features too (a plain `cargo test --workspace`), where tests that assume a feature fail.
 	$(ADMIT) cargo test
 	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
