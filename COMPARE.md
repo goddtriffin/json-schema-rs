@@ -1,0 +1,229 @@
+# Comparison with other Rust JSON Schema libraries
+
+How json-schema-rs compares with the other Rust libraries for validation, codegen (schema to Rust)
+and schema generation (Rust to schema). Each section says what the other library does that we
+don't, what we do that it doesn't, how it measures, and when to pick it.
+
+The numbers come from two committed, generated files. Each number is for the version that file
+lists; jsonschema is 0.47.0 in the compliance run and 0.60.2 in the benchmark.
+
+- **Compliance**: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md)
+  (`make differential`). It runs the official JSON Schema Test Suite through
+  [Bowtie](https://bowtie.report). Bowtie runs json-schema-rs 0.0.6, jsonschema 0.47.0 and
+  boon 0.6.1; it has no other Rust library.
+- **Speed and memory**: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md)
+  (`make benchmark_full`). It times 12 real and generated fixtures in-process (library calls) and
+  through each CLI, and records peak heap and peak RSS. A tool is measured on a fixture only when it
+  gets the fixture right. Its *Compatibility* section lists every failure with the reason.
+
+"Faster on N of M" below compares the two libraries' medians fixture by fixture, over the M
+fixtures both pass. "Wins" are the benchmark's own *Category winners*, which also require a lead
+beyond 3% and the measurement noise.
+
+Features of the other libraries come from the reports in [`research/reports/rust/`](research/reports/rust/)
+where one exists, and from the benchmark otherwise.
+
+Our side, in one paragraph: json-schema-rs validates drafts 4, 6, 7, 2019-09 and 2020-12, generates
+self-validating Rust types from a schema (library, CLI and macro), and generates schemas from Rust
+types (drafts 4 to 2020-12 and OpenAPI 3.0 and 3.1). It passes every required suite test on all five
+drafts and 92.71% of the optional ones. It needs Rust 1.100 or newer and is MIT licensed.
+
+## Validators
+
+### jsonschema (with jsonschema-macros)
+
+[jsonschema](https://github.com/Stranger6667/jsonschema) is a validator with a CLI. Its
+`jsonschema-macros` crate generates a validator at compile time.
+
+**What it does that we don't**
+
+- Its compile-time macro is the fastest validator in the benchmark: it wins valid instances on 10
+  of 12 fixtures and invalid ones on 7 of 12.
+- Its runtime validator is faster than ours on 11 of 12 fixtures, for valid instances
+  (`small/config`: 99.6 ns vs our 135.0 ns) and invalid ones. On invalid instances it also has
+  lower peak heap on all 12.
+- Python, Ruby and WebAssembly bindings around the same core.
+- Builds on older compilers (MSRV 1.85; ours is 1.100).
+
+**What we do that it doesn't**
+
+- Codegen and schema generation. jsonschema is a validator only.
+- Fewer default dependencies: HTTP retrieval and TLS are opt-in features here (`http`) and on by
+  default there.
+- Faster schema compile with lower peak heap, on all 12 fixtures.
+- Lower peak heap when validating valid instances: 0.00 KiB on 11 of 12 fixtures.
+- In the CLI tier, faster than `jsonschema-cli` on 10 of 11 validate fixtures (valid and invalid)
+  with lower peak RSS on all 11, and we load the `medium/package-json` resources that
+  `jsonschema-cli` cannot take.
+
+Both libraries have custom keywords and formats, annotations, the standard output formats, async
+retrieval, a choice of regex engine and an instance representation trait.
+
+**Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
+91.69% (ours 92.71%).
+
+**When to pick it**: you only validate, you want the fastest validator, or you need bindings for
+another language.
+
+### boon
+
+[boon](https://github.com/santhosh-tekuri/boon) is a validator with a CLI.
+
+**What it does that we don't**
+
+- Faster on invalid instances in-process, with lower peak heap, on 8 of 12 fixtures.
+- A dual MIT or Apache-2.0 licence.
+
+**What we do that it doesn't**
+
+- Codegen and schema generation. boon is a validator only.
+- Exact big numbers with the `arbitrary-precision` feature; boon compares through `f64`.
+- Custom keywords, and annotation output (boon discards `default` and `title`).
+- A depth limit on evaluation; boon's recursion has none.
+- Faster schema compile and valid validation in-process, with lower peak heap, on all 12 fixtures.
+- In the CLI tier, faster on all 12 validate fixtures (valid and invalid), with lower peak RSS on
+  11 of 12.
+
+**Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
+89.21% (ours 92.71%).
+
+**When to pick it**: you want a small, focused validator, mostly reject invalid input, or need the
+Apache-2.0 licence option.
+
+### jsonschema-valid
+
+[jsonschema-valid](https://github.com/mdboom/jsonschema-valid) is a validator. This repo has no
+research report on it, so this section covers only the benchmark.
+
+- **Speed and memory**: it wins schema compile, time and peak heap, on all 11 fixtures it loads.
+  Validation is slower than ours on all 11, valid and invalid (`small/config`: 8.59 µs vs 135.0 ns).
+- **Compatibility**: it cannot take the extra documents `medium/package-json` references.
+- **Compliance**: not measured; Bowtie does not run it.
+- **When to pick it**: you compile many schemas and validate each only a few times.
+
+### valico
+
+[valico](https://github.com/s-panferov/valico) is a validator. This repo has no research report on
+it, so this section covers only the benchmark.
+
+- **Speed and memory**: slower than ours on every fixture in every in-process operation. Its peak
+  heap on valid instances grows with the instance (39.97 MiB on `generated/large-array`; ours
+  0.00 KiB); on invalid instances it is lower than ours on 8 of 12.
+- **Compatibility**: it passes every fixture it is given.
+- **Compliance**: not measured; Bowtie does not run it.
+- **When to pick it**: you already use it. json-schema-rs is faster on every fixture.
+
+### corvus-json-schema
+
+[corvus-json-schema](https://github.com/corvus-dotnet/Corvus.JsonSchema) is a Rust validator from the
+Corvus.JsonSchema project. This repo has no research report on the Rust crate, so this section
+covers only the benchmark.
+
+- **Speed and memory**: slower than ours on all 12 fixtures in schema compile and in validation,
+  valid and invalid.
+- **Compatibility**: it passes every fixture it is given, `medium/package-json` included. It turns on
+  `serde_json`'s `preserve_order` feature for the whole build.
+- **Compliance**: not measured; Bowtie does not run it.
+- **When to pick it**: you share schemas with a .NET service that uses Corvus.JsonSchema.
+
+## Codegen
+
+### typify
+
+[typify](https://github.com/oxidecomputer/typify) generates Rust types from a schema, through a
+CLI (`cargo typify`), the `import_types!` macro or a builder.
+
+**What it does that we don't**
+
+- Takes schemars 0.8's `RootSchema` as input, so a schema built with schemars 0.8 goes straight in.
+- Licensed Apache-2.0, for projects that need it.
+
+**What we do that it doesn't**
+
+- Every draft from 4 to 2020-12. typify reads draft-07-style schemas through schemars 0.8.
+- External `$ref`s. typify resolves fragment references only.
+- `if`/`then`/`else`, `unevaluated*` and the content keywords.
+- Types that enforce the whole schema. typify's constrained newtypes cover string constraints only;
+  numeric and array bounds are not enforced.
+- Faster codegen with lower peak heap on 8 of 9 shared fixtures in-process, and faster with lower
+  peak RSS on all 9 in the CLI tier.
+
+Both have constrained newtypes, builders, a configurable map type, `x-rust-type`, and type
+replacement and patching (`--cgs-replace`, `--cgs-convert`, `--cgs-patch` here).
+
+**Compatibility**: typify fails `large/circleci` (`if`/`then`/`else` not supported),
+`small/prettierrc` and `medium/package-json` (external documents). json-schema-rs passes all 12.
+
+**Compliance**: not measured; codegen has no suite in Bowtie.
+
+**When to pick it**: draft-07-style schemas without external references, where typify's output
+style matters more than enforcing the schema.
+
+### schemafy
+
+[schemafy](https://github.com/Marwes/schemafy) generates serde types from a draft 4 schema, through a
+macro or a build step.
+
+**What it does that we don't**
+
+- The fastest codegen in the benchmark: it wins 8 of 11 fixtures, and is faster than ours on all 10
+  it passes, with lower peak heap on 8.
+- Tiny: about 850 lines of core logic.
+
+**What we do that it doesn't**
+
+- Drafts 6 to 2020-12. schemafy reads draft 4 only.
+- Validation: schemafy's types do not enforce `minLength`, `minimum` and other assertions, and most
+  `anyOf`s become `serde_json::Value`.
+- Maintained: schemafy's last commit is from October 2022.
+
+**Compatibility**: schemafy fails `massive/data-warehouse` (`$defs`) and `medium/package-json`
+(external documents). json-schema-rs passes all 12.
+
+**Compliance**: not measured.
+
+**When to pick it**: small draft 4 schemas where speed of generation matters and the types need only
+the right shape.
+
+### jsonschema_code_generator
+
+[jsonschema_code_generator](https://github.com/tim-hellhake/jsonschema_code_generator) generates Rust
+types from a schema. This repo has no research report on it, so this section covers only the
+benchmark.
+
+- **Speed and memory**: faster codegen than ours on every fixture it passes, with lower peak heap on
+  every fixture it passes.
+- **Compatibility**: it fails to parse `large/circleci` and `massive/k8s-deployment`, and cannot take
+  the extra documents of `medium/package-json`. json-schema-rs passes all 12.
+- **Compliance**: not measured.
+- **When to pick it**: simple schemas that it parses, where only the shape matters.
+
+## Schema generation
+
+### schemars
+
+[schemars](https://github.com/GREsau/schemars) generates a schema from Rust types with
+`#[derive(JsonSchema)]`.
+
+**What it does that we don't**
+
+- Integrations: it implements its trait for many third-party types (chrono, uuid, url, jiff,
+  bigdecimal and more) behind features.
+- Reads `validator` and `garde` attributes for validation keywords.
+- `no_std`, and builds on older compilers (MSRV 1.74; ours is 1.100).
+- Lower peak heap in-process on 8 of 11 shared fixtures and lower peak RSS in the CLI tier on 9 of
+  11.
+
+**What we do that it doesn't**
+
+- Draft 4 and draft 6 output, and OpenAPI 3.1 (schemars emits 2020-12, 2019-09, draft-07 and
+  OpenAPI 3.0).
+- The other direction: codegen from a schema and validation, so a generated schema can be checked
+  and turned back into types with one library.
+- Faster on 7 of 11 shared fixtures, both in-process and in the CLI tier.
+- `medium/package-json` passes; schemars emits a schema with `$ref`s that do not resolve.
+
+**Compliance**: not measured; schema generation has no suite in Bowtie.
+
+**When to pick it**: you need its third-party trait implementations, `validator` or `garde`
+attributes, or `no_std`.
