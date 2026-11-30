@@ -1,8 +1,5 @@
 # json-schema-rs
 
-[![Version](https://img.shields.io/crates/v/json-schema-rs)](https://crates.io/crates/json-schema-rs)
-[![Docs](https://docs.rs/json-schema-rs/badge.svg)](https://docs.rs/json-schema-rs)
-
 JSON Schema for Rust: a validator, Rust codegen from a schema, schema generation from Rust types, and
 a CLI. It passes every required test of the official
 [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on drafts 4, 6,
@@ -19,14 +16,18 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 
 ## Install
 
+Install from git. The examples below need the `main` branch; the release on crates.io predates them.
+
 ```sh
-cargo add json-schema-rs                    # validator, codegen and schema generation
-cargo add json-schema-rs-macro serde serde_json  # json_schema_to_rust! and #[derive(ToJsonSchema)]
+cargo add --git https://github.com/goddtriffin/json-schema-rs json-schema-rs json-schema-rs-macro
+cargo add serde --features derive
+cargo add serde_json
 cargo install --locked --git https://github.com/goddtriffin/json-schema-rs jsonschemars  # CLI
 ```
 
-Generated code uses `serde`, `serde_json` and `json-schema-rs-macro`, so a crate that compiles it
-depends on all three.
+`json-schema-rs` is the validator, codegen and schema generation; `json-schema-rs-macro` has
+`json_schema_to_rust!` and `#[derive(ToJsonSchema)]`. Generated code uses `json-schema-rs`,
+`json-schema-rs-macro`, `serde` and `serde_json`, so a crate that compiles it depends on all four.
 
 ### Cargo features
 
@@ -170,7 +171,7 @@ jsonschema-cli's `--output list` and boon's `--output basic` are `--output basic
 Pass rate on the official JSON Schema Test Suite, run through [Bowtie](https://bowtie.report),
 next to the other Rust validators Bowtie runs:
 
-| Draft | Tests | json-schema-rs 0.0.6 | jsonschema 0.47.0 | boon 0.6.1 |
+| Draft | Tests | json-schema-rs (`main`) | jsonschema 0.47.0 | boon 0.6.1 |
 |---|---|---|---|---|
 | 4 | 666 | 100.00% | 100.00% | 100.00% |
 | 6 | 869 | 100.00% | 100.00% | 100.00% |
@@ -195,7 +196,7 @@ Selected results against the Rust libraries in the benchmark, on 12 real and gen
 | Schema compile, in-process | jsonschema-valid is fastest on 11 of 12. Ours is fastest on `medium/package-json` (5.55 ms), which jsonschema-valid cannot load. |
 | Codegen, in-process | schemafy is fastest on 8 of 11. Ours is the only codegen that passes all 12 fixtures. |
 | Schema generation, in-process | Ours is fastest on 7 of 11 fixtures; schemars uses less heap on 6 of 11. |
-| CLI | Validate: fastest and lowest peak RSS on 11 of 12 fixtures. Codegen: fastest and lowest peak RSS on all 11 that another tool also passes. Startup: 2.5 ms (jsonschema-cli 3.5 ms, boon 5.3 ms). |
+| CLI | Validate: fastest and lowest peak RSS on 11 of 12 fixtures. Codegen: fastest and lowest peak RSS on all 11 that another tool also passes. Startup, from the validate (valid) table: 2.5 ms (jsonschema-cli 3.5 ms, boon 5.3 ms). |
 
 Source: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md), made by
 `make benchmark_full`. It has every number, the methodology and the non-Rust tools.
@@ -203,8 +204,8 @@ Source: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results
 ## Why this library
 
 One crate covers validation, codegen and schema generation on the same compliant core, and its
-generated types enforce the whole schema. If you only need a validator, the jsonschema runtime validates
-valid instances faster on 11 of 12 benchmark fixtures and has more integrations. [COMPARE.md](COMPARE.md) compares each Rust library.
+generated types enforce the whole schema. If you only need a validator, jsonschema is faster (see
+[Performance](#performance)) and has more integrations. [COMPARE.md](COMPARE.md) compares each Rust library.
 
 ## Status
 
