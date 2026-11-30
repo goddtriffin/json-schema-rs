@@ -148,6 +148,9 @@ struct Walk<'d> {
     pending: Vec<Pending<'d>>,
     rewrites: Vec<Rewrite>,
     deferred: Vec<Deferred<'d>>,
+    /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
+    /// of those inside the ones entered.
+    refs: RefPointers,
 }
 
 /// A reference to write: `(piece, location, keyword, new reference)`.
@@ -200,6 +203,7 @@ pub(super) fn convert_ref_tails(
             pending: Vec::new(),
             rewrites: Vec::new(),
             deferred: Vec::new(),
+            refs: RefPointers::new(),
         };
         document.collect(None, root, &mut walk);
         for (index, (_, schema)) in definitions.iter().enumerate() {
@@ -243,27 +247,26 @@ impl<'d> Document<'d> {
         if walk.deferred.is_empty() {
             return;
         }
-        let refs: RefPointers = RefPointers::scan(
-            std::iter::once(self.root).chain(self.definitions.iter().map(|(_, schema)| schema)),
-        );
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
-        for deferred in deferred {
-            if !refs.enters(
-                &self.model_tokens(deferred.piece, &deferred.holder),
-                deferred.keyword,
-            ) {
-                continue;
-            }
+        for keyword in &deferred {
+            walk.refs.add_keyword(
+                self.model_tokens(keyword.piece, &keyword.holder),
+                keyword.keyword.to_string(),
+            );
+        }
+        // Walking an entered keyword adds its refs, which may enter more.
+        while let Some(id) = walk.refs.next_entered() {
+            let keyword: &Deferred<'d> = &deferred[id];
             let start: Start<'d> = Start {
-                piece: deferred.piece,
-                value: deferred.value,
+                piece: keyword.piece,
+                value: keyword.value,
                 location: format!(
                     "{}/{}",
-                    deferred.holder,
-                    super::escape_pointer_token(deferred.keyword)
+                    keyword.holder,
+                    super::escape_pointer_token(keyword.keyword)
                 ),
-                resource: deferred.resource,
-                source: deferred.source,
+                resource: keyword.resource,
+                source: keyword.source,
                 in_unknown: true,
             };
             self.collect_from(start, walk);
@@ -390,6 +393,7 @@ impl<'d> Document<'d> {
             let Some(Value::String(reference)) = map.get(keyword) else {
                 continue;
             };
+            walk.refs.add(reference);
             match reference.split_once('#') {
                 Some(("", fragment)) => {
                     let base: &Resource<'d> = &walk.resources[resource];

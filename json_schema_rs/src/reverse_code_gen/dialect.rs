@@ -10,6 +10,7 @@
 //! there), so hand-written schemas that reach the generator are converted too. The result is JSON: the typed model holds the
 //! 2020-12 form, and the converted document is kept beside it (see `GeneratedSchema`).
 
+use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
@@ -298,8 +299,11 @@ pub(super) struct Converter<'a> {
     piece: Option<String>,
     /// The unknown keywords of schemas the walk left, to enter once every ref is known.
     deferred: Vec<Deferred>,
-    /// The refs' pointer fragments, while unknown keywords are entered.
-    refs: Option<RefPointers>,
+    /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
+    /// of those inside the ones entered.
+    refs: RefPointers,
+    /// Whether the walk is inside entered unknown keywords, every ref known.
+    entering: bool,
 }
 
 impl<'a> Converter<'a> {
@@ -312,7 +316,8 @@ impl<'a> Converter<'a> {
             root_siblings: false,
             piece: None,
             deferred: Vec::new(),
-            refs: None,
+            refs: RefPointers::new(),
+            entering: false,
         }
     }
 
@@ -365,17 +370,33 @@ impl<'a> Converter<'a> {
         if self.deferred.is_empty() {
             return;
         }
-        let refs: RefPointers =
-            RefPointers::scan(std::iter::once(&*body).chain(definitions.values()));
         let deferred: Vec<Deferred> = std::mem::take(&mut self.deferred);
-        let entered: Vec<Deferred> = deferred
-            .into_iter()
-            .filter(|deferred: &Deferred| {
-                refs.enters(&tokens_of(&deferred.location), &deferred.keyword)
-            })
-            .collect();
-        self.refs = Some(refs);
-        for deferred in entered {
+        for keyword in &deferred {
+            self.refs
+                .add_keyword(tokens_of(&keyword.location), keyword.keyword.clone());
+        }
+        // The refs inside an entered keyword may enter more: read every entered one for its
+        // refs first, so each value a ref names is known before any is converted.
+        while let Some(id) = self.refs.next_entered() {
+            let keyword: &Deferred = &deferred[id];
+            let piece: Option<&Value> = match &keyword.piece {
+                None => Some(&*body),
+                Some(name) => definitions.get(name),
+            };
+            if let Some(value) = piece.and_then(|piece: &Value| piece.pointer(&keyword.inner)) {
+                entered_refs(
+                    value,
+                    keyword.source,
+                    (self.target, self.target_table),
+                    &mut self.refs,
+                );
+            }
+        }
+        self.entering = true;
+        for (id, deferred) in deferred.into_iter().enumerate() {
+            if !self.refs.is_entered(id) {
+                continue;
+            }
             let piece: Option<&mut Value> = match &deferred.piece {
                 None => Some(&mut *body),
                 Some(name) => definitions.get_mut(name),
@@ -396,14 +417,12 @@ impl<'a> Converter<'a> {
             };
             self.walk(start, &deferred.absolute);
         }
-        self.refs = None;
+        self.entering = false;
     }
 
     /// Whether a ref names the value at the pointer entry `at` (see [`RefPointers::names`]).
     fn named(&self, at: usize) -> bool {
-        self.refs
-            .as_ref()
-            .is_some_and(|refs: &RefPointers| refs.names(&tokens_of(&self.pointer(at))))
+        self.refs.names(&tokens_of(&self.pointer(at)))
     }
 
     /// Converts `start`, located at `pointer` in the generated document, and everything below it.
@@ -450,6 +469,9 @@ impl<'a> Converter<'a> {
             let Value::Object(map) = node else {
                 continue;
             };
+            if !self.entering && !converted {
+                record_refs(map, &mut self.refs);
+            }
             // An embedded resource reads its keywords by its own `$schema`; its identifier is
             // still read by the schema it sits in.
             let (source, enclosing): (Source, Option<Source>) = match (!root && !converted)
@@ -1114,7 +1136,7 @@ struct Parent {
 /// (the conversion writes `additionalItems`, which 2020-12 lacks). Each pushed schema gets an
 /// entry of its own in `pointers`, below `parent`'s. The value of a keyword neither table
 /// defines is pushed to be classified inside an entered unknown keyword, else its entry goes
-/// to `unknown` (an object or array only: nothing else holds a schema).
+/// to `unknown` (an object, an array, or a boolean a ref may name: nothing else is a schema).
 fn push_subschemas<'a>(
     map: &'a mut Map<String, Value>,
     parent: Parent,
@@ -1145,7 +1167,7 @@ fn push_subschemas<'a>(
         else {
             let defined: bool = table.keyword(key).is_some()
                 || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some());
-            if !defined && matches!(value, Value::Object(_) | Value::Array(_)) {
+            if !defined && matches!(value, Value::Object(_) | Value::Array(_) | Value::Bool(_)) {
                 let here: usize = child(at, key);
                 if in_unknown {
                     stack.push(Work {
@@ -1216,6 +1238,88 @@ fn push_subschemas<'a>(
                 source,
                 region: Region::of_schema(in_unknown),
             });
+        }
+    }
+}
+
+/// Adds the refs ([`REFERENCE_KEYWORDS`]) of the schema `map` to `refs`.
+fn record_refs(map: &Map<String, Value>, refs: &mut RefPointers) {
+    for keyword in REFERENCE_KEYWORDS {
+        if let Some(Value::String(reference)) = map.get(keyword) {
+            refs.add(reference);
+        }
+    }
+}
+
+/// Adds to `refs` the refs of the schemas in `value`, the value of an entered unknown keyword
+/// of a schema written in `source`, found as [`Converter::walk`] finds them there (for the
+/// target and its keyword table, `target`). A value is read as a schema by its content alone:
+/// one that only a ref names is read as a container, which reaches every ref its reading as a
+/// schema would (its keywords are all unknown, or `$ref` would make it content), and the refs
+/// are known only once every one is read.
+fn entered_refs(
+    value: &Value,
+    source: Source,
+    target: (TargetDialect, Option<Dialect>),
+    refs: &mut RefPointers,
+) {
+    let (target, target_table): (TargetDialect, Option<Dialect>) = target;
+    // Each value with its source, and whether it is a schema position (else to classify).
+    let mut stack: Vec<(&Value, Source, bool)> = vec![(value, source, false)];
+    while let Some((value, source, schema)) = stack.pop() {
+        let map: &Map<String, Value> = match value {
+            Value::Object(map) if schema || is_schema_content(map, source.dialect) => map,
+            Value::Object(map) if !schema => {
+                stack.extend(map.values().map(|child: &Value| (child, source, false)));
+                continue;
+            }
+            Value::Array(items) if !schema => {
+                stack.extend(items.iter().map(|child: &Value| (child, source, false)));
+                continue;
+            }
+            _ => continue,
+        };
+        let source: Source = Source::of(target, map, source.dialect).unwrap_or(source);
+        record_refs(map, refs);
+        for (key, child) in map {
+            let Some(position) = source
+                .dialect
+                .keyword(key)
+                .and_then(|keyword| keyword.subschemas)
+                .or_else(|| {
+                    target_table?
+                        .keyword(key)
+                        .and_then(|keyword| keyword.subschemas)
+                })
+            else {
+                let defined: bool = source.dialect.keyword(key).is_some()
+                    || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some());
+                if !defined {
+                    stack.push((child, source, false));
+                }
+                continue;
+            };
+            let holds_list: bool = matches!(
+                position,
+                SubschemaPosition::Array | SubschemaPosition::SingleOrArray
+            ) || key == "items";
+            match child {
+                Value::Array(items) if holds_list => {
+                    stack.extend(items.iter().map(|item: &Value| (item, source, true)));
+                }
+                Value::Object(entries) if position == SubschemaPosition::Map => {
+                    stack.extend(entries.values().map(|entry: &Value| (entry, source, true)));
+                }
+                Value::Object(_)
+                    if matches!(
+                        position,
+                        SubschemaPosition::Single | SubschemaPosition::SingleOrArray
+                    ) =>
+                {
+                    stack.push((child, source, true));
+                }
+                _ => {}
+            }
         }
     }
 }
