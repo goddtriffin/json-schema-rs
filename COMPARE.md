@@ -9,7 +9,7 @@ lists; jsonschema is 0.47.0 in the compliance run and 0.60.2 in the benchmark.
 
 - **Compliance**: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md)
   (`make differential`). It runs the official JSON Schema Test Suite through
-  [Bowtie](https://bowtie.report). Bowtie runs json-schema-rs 0.0.6, jsonschema 0.47.0 and
+  [Bowtie](https://bowtie.report). Bowtie runs json-schema-rs from `main`, jsonschema 0.47.0 and
   boon 0.6.1; it has no other Rust library.
 - **Speed and memory**: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md)
   (`make benchmark_full`). It times 12 real and generated fixtures in-process (library calls) and
@@ -23,10 +23,7 @@ beyond 3% and the measurement noise.
 Features of the other libraries come from the reports in [`research/reports/rust/`](research/reports/rust/)
 where one exists, and from the benchmark otherwise.
 
-Our side, in one paragraph: json-schema-rs validates drafts 4, 6, 7, 2019-09 and 2020-12, generates
-self-validating Rust types from a schema (library, CLI and macro), and generates schemas from Rust
-types (drafts 4 to 2020-12 and OpenAPI 3.0 and 3.1). It passes every required suite test on all five
-drafts and 92.71% of the optional ones. It needs Rust 1.100 or newer and is MIT licensed.
+For what json-schema-rs itself does, see the [README](README.md).
 
 ## Validators
 
@@ -71,7 +68,8 @@ another language.
 
 **What it does that we don't**
 
-- Faster on invalid instances in-process, with lower peak heap, on 8 of 12 fixtures.
+- On invalid instances in-process, faster than ours on 8 of 12 fixtures, and lower peak heap on 8 of 12
+  (a different set of fixtures).
 - A dual MIT or Apache-2.0 licence.
 
 **What we do that it doesn't**
@@ -111,7 +109,7 @@ it, so this section covers only the benchmark.
   0.00 KiB); on invalid instances it is lower than ours on 8 of 12.
 - **Compatibility**: it passes every fixture it is given.
 - **Compliance**: not measured; Bowtie does not run it.
-- **When to pick it**: you already use it. json-schema-rs is faster on every fixture.
+- **When to pick it**: your code already uses its API.
 
 ### corvus-json-schema
 
@@ -124,7 +122,9 @@ covers only the benchmark.
 - **Compatibility**: it passes every fixture it is given, `medium/package-json` included. It turns on
   `serde_json`'s `preserve_order` feature for the whole build.
 - **Compliance**: not measured; Bowtie does not run it.
-- **When to pick it**: you share schemas with a .NET service that uses Corvus.JsonSchema.
+- **When to pick it**: you want one evaluator across languages. The Rust crate is one of the
+  Corvus.JsonSchema evaluator's ports to about 17 languages
+  ([research report](research/reports/csharp/corvus-dotnet-Corvus.JsonSchema.md)).
 
 ## Codegen
 
@@ -152,7 +152,8 @@ Both have constrained newtypes, builders, a configurable map type, `x-rust-type`
 replacement and patching (`--cgs-replace`, `--cgs-convert`, `--cgs-patch` here).
 
 **Compatibility**: typify fails `large/circleci` (`if`/`then`/`else` not supported),
-`small/prettierrc` and `medium/package-json` (external documents). json-schema-rs passes all 12.
+`small/prettierrc` (codegen error: value does not conform to the given schema) and
+`medium/package-json` (external documents). json-schema-rs passes all 12.
 
 **Compliance**: not measured; codegen has no suite in Bowtie.
 
