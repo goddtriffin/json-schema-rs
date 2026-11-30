@@ -296,11 +296,18 @@ enum Unnamed {
 ///
 /// Such a part sees the whole object, but serde hands the flattened field only the keys no
 /// field and no earlier flattened struct took, so the part judges the object as if those keys
-/// were not there (see [`allow_parent_keys`]); the required ones are always there.
+/// were not there (see [`allow_parent_keys`]); the required ones are always there, and so is
+/// exactly one name of each required aliased field.
+///
+/// A merged struct that is not an `Option` and requires a key the parent or an earlier
+/// flattened struct takes can never be read, since serde never hands it that key: the object
+/// then rejects everything (`{"not": {}}` joins its `allOf`).
 pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
+    let exactly_one: BTreeSet<BTreeSet<String>> = required_alias_groups(spec.fields);
+    let mut never: bool = false;
     let mut unnamed: Unnamed = if spec.closed {
         Unnamed::Closed
     } else {
@@ -319,6 +326,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                     .cloned()
                     .collect(),
                 keys: taken.clone(),
+                exactly_one: exactly_one.clone(),
             };
             allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(Schema::from(if flatten.optional {
@@ -331,42 +339,21 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             }));
             continue;
         }
+        if !flatten.optional {
+            for key in inner.required.take().unwrap_or_default() {
+                if taken.contains(&key) {
+                    never = true;
+                } else if !required.contains(&key) {
+                    required.push(key);
+                }
+            }
+        }
         // serde reads a flattened struct with the keys it names, so later fields never see them.
         for (key, schema) in inner.properties {
             taken.insert(key.clone());
             properties.entry(key).or_insert(schema);
         }
-        if !flatten.optional {
-            for key in inner.required.unwrap_or_default() {
-                if !required.contains(&key) {
-                    required.push(key);
-                }
-            }
-        }
-        match inner.additional_properties {
-            // A closed inner object claims only its own properties.
-            Some(Schema::Bool(false)) => {}
-            None | Some(Schema::Bool(true)) => {
-                if matches!(unnamed, Unnamed::Closed) {
-                    unnamed = Unnamed::Open;
-                }
-            }
-            Some(Schema::Object(value)) if *value == JsonSchema::default() => {
-                if matches!(unnamed, Unnamed::Closed) {
-                    unnamed = Unnamed::Open;
-                }
-            }
-            Some(value) => {
-                // Every flattened map sees every key no field claims: the values match all.
-                unnamed = match unnamed {
-                    Unnamed::Closed | Unnamed::Open => Unnamed::Schema(value),
-                    Unnamed::Schema(previous) => Unnamed::Schema(Schema::from(JsonSchema {
-                        all_of: Some(vec![previous, value]),
-                        ..JsonSchema::default()
-                    })),
-                };
-            }
-        }
+        unnamed = merge_unnamed(unnamed, inner.additional_properties);
     }
     let unnamed: Option<Schema> = match unnamed {
         Unnamed::Closed => Some(Schema::Bool(false)),
@@ -379,13 +366,18 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         required: (!required.is_empty()).then_some(required),
         ..JsonSchema::default()
     };
+    // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
+    let mut checks: Vec<Schema> = aliases;
+    if never {
+        checks.push(never_schema());
+    }
     if parts.is_empty() {
         schema.additional_properties = unnamed;
-        if !aliases.is_empty() {
-            schema.all_of = Some(aliases);
+        if !checks.is_empty() {
+            schema.all_of = Some(checks);
         }
     } else {
-        parts.extend(aliases);
+        parts.extend(checks);
         schema.all_of = Some(parts);
         if let Some(unnamed) = unnamed {
             schema.extensions.insert(
@@ -395,6 +387,50 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         }
     }
     schema
+}
+
+/// The name and aliases of each required aliased field in `fields`: an object serde reads holds
+/// exactly one name of each.
+fn required_alias_groups(fields: &[FieldSpec]) -> BTreeSet<BTreeSet<String>> {
+    fields
+        .iter()
+        .filter(|field: &&FieldSpec| field.required && !field.aliases.is_empty())
+        .map(|field: &FieldSpec| {
+            std::iter::once(field.key)
+                .chain(field.aliases.iter().copied())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+/// What the parent does with the keys no field names, `unnamed` so far, once a merged plain
+/// object whose `additionalProperties` is `additional` joins it.
+fn merge_unnamed(unnamed: Unnamed, additional: Option<Schema>) -> Unnamed {
+    match additional {
+        // A closed inner object claims only its own properties.
+        Some(Schema::Bool(false)) => unnamed,
+        None | Some(Schema::Bool(true)) => open_unless_typed(unnamed),
+        Some(Schema::Object(value)) if *value == JsonSchema::default() => {
+            open_unless_typed(unnamed)
+        }
+        // Every flattened map sees every key no field claims: the values match all.
+        Some(value) => match unnamed {
+            Unnamed::Closed | Unnamed::Open => Unnamed::Schema(value),
+            Unnamed::Schema(previous) => Unnamed::Schema(Schema::from(JsonSchema {
+                all_of: Some(vec![previous, value]),
+                ..JsonSchema::default()
+            })),
+        },
+    }
+}
+
+/// `unnamed`, opened when it was closed.
+fn open_unless_typed(unnamed: Unnamed) -> Unnamed {
+    match unnamed {
+        Unnamed::Closed => Unnamed::Open,
+        other => other,
+    }
 }
 
 /// The schema a flattened position (a `#[serde(flatten)]` field, an internally tagged newtype's
@@ -695,6 +731,16 @@ fn rejects_all() -> serde_json::Value {
     serde_json::json!({"not": {}})
 }
 
+/// [`rejects_all`] as a schema.
+fn never_schema() -> Schema {
+    let mut never: JsonSchema = JsonSchema::default();
+    never.extensions.insert(
+        "not".to_string(),
+        serde_json::Value::Object(serde_json::Map::new()),
+    );
+    Schema::from(never)
+}
+
 /// Whether `object` closes itself to keys it does not name: an `additionalProperties` or
 /// `unevaluatedProperties` other than `true` or `{}`.
 fn closes(object: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -807,7 +853,7 @@ fn sees_keys_itself(
         || object.get("maxProperties").is_some()
         || object
             .get("minProperties")
-            .is_some_and(|minimum| minimum.as_u64() != Some(0))
+            .is_some_and(|minimum| count_value(minimum) != Some(0))
         || ["const", "enum"].iter().any(|keyword: &&str| {
             object
                 .get(*keyword)
@@ -989,25 +1035,25 @@ fn hide_keys_in_dependencies(
     }
 }
 
-/// Adds the hidden keys to `minProperties` and `maxProperties` when all are always present,
-/// and reports a count or an object `const`/`enum` that cannot be written without them.
+/// Adds the number of hidden keys every object holds to `minProperties` and `maxProperties`
+/// when that number is fixed, and reports a count or an object `const`/`enum` that cannot be
+/// written without them.
 fn hide_keys_in_counts(
     generator: &mut SchemaGenerator,
     object: &mut serde_json::Map<String, serde_json::Value>,
     hidden: &HiddenKeys,
 ) {
-    let all_present: bool = hidden.present.len() == hidden.keys.len();
-    let absent: Vec<String> = hidden.keys.difference(&hidden.present).cloned().collect();
+    let (hidden_count, absent): (Option<u64>, Vec<String>) = hidden_key_count(hidden);
     for keyword in ["minProperties", "maxProperties"] {
         let Some(count) = object.get_mut(keyword) else {
             continue;
         };
-        if keyword == "minProperties" && count.as_u64() == Some(0) {
+        let limit: Option<u64> = count_value(count);
+        if keyword == "minProperties" && limit == Some(0) {
             continue;
         }
-        match count.as_u64() {
-            Some(limit) if all_present => {
-                let hidden_count: u64 = u64::try_from(hidden.keys.len()).unwrap_or(u64::MAX);
+        match (limit, hidden_count) {
+            (Some(limit), Some(hidden_count)) => {
                 *count = serde_json::Value::from(limit.saturating_add(hidden_count));
             }
             _ => report_once(
@@ -1033,6 +1079,43 @@ fn hide_keys_in_counts(
             );
         }
     }
+}
+
+/// The value of a `minProperties` or `maxProperties` count, an integer written as an integer
+/// or as a float with no fraction (`1.0`).
+fn count_value(count: &serde_json::Value) -> Option<u64> {
+    count
+        .as_number()
+        .and_then(crate::number::non_negative_integer)
+}
+
+/// How many of the hidden keys every object holds, when that number is fixed, and the hidden
+/// keys an object may lack otherwise. The number is fixed when every hidden key is always
+/// present or is a name of one required aliased field, of which exactly one is present, and the
+/// names of different fields do not overlap.
+fn hidden_key_count(hidden: &HiddenKeys) -> (Option<u64>, Vec<String>) {
+    let mut grouped: BTreeSet<&String> = BTreeSet::new();
+    let mut disjoint: bool = true;
+    for group in &hidden.exactly_one {
+        for key in group {
+            disjoint &= !hidden.present.contains(key) && grouped.insert(key);
+        }
+    }
+    let absent: Vec<String> = hidden
+        .keys
+        .iter()
+        .filter(|key: &&String| {
+            !(hidden.present.contains(*key) || disjoint && grouped.contains(key))
+        })
+        .cloned()
+        .collect();
+    let exact: bool =
+        disjoint && absent.is_empty() && grouped.iter().all(|key| hidden.keys.contains(*key));
+    let count: usize = hidden.present.len() + hidden.exactly_one.len();
+    (
+        exact.then(|| u64::try_from(count).unwrap_or(u64::MAX)),
+        absent,
+    )
 }
 
 /// Whether `object` is the root of a schema resource of its own.
@@ -1495,7 +1578,10 @@ fn tag_schema(variant: &VariantSpec, other_names: &[serde_json::Value]) -> JsonS
 /// An internally tagged variant's branch: its fields' object with the tag key added.
 ///
 /// A newtype's payload is read from the same object, so its flattened schema takes the tag
-/// when it is a plain object, and is an `allOf` part beside the tag otherwise.
+/// when it is a plain object, and is an `allOf` part beside the tag otherwise. serde takes the
+/// tag out before it reads the fields, so a plain payload or a merged flattened struct that
+/// requires the tag key can never be read, and the branch rejects everything (`{"not": {}}`
+/// joins its `allOf`).
 fn internal_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
@@ -1546,6 +1632,18 @@ fn internal_branch(
             }
         }
     };
+    // Own fields cannot be named like the tag (serde refuses that), so a required tag key comes
+    // from a merged flattened struct or a plain payload, which never sees it.
+    if object
+        .required
+        .as_ref()
+        .is_some_and(|required: &Vec<String>| required.iter().any(|key| key == tag))
+    {
+        object
+            .all_of
+            .get_or_insert_with(Vec::new)
+            .push(never_schema());
+    }
     object.properties.insert(tag.to_string(), tag_value);
     let mut required: Vec<String> = vec![tag.to_string()];
     required.extend(

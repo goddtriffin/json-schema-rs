@@ -191,14 +191,18 @@ pub(super) type TwinKey = (usize, String, HiddenKeys);
 
 /// The keys a schema at a flattened position sees beside the ones serde hands the flattened
 /// field (the parent's own fields' and aliases', those of the flattened structs before it, an
-/// internal tag), and which of them every object the enclosing schema accepts holds (a required
-/// field without an alias, a tag), so that a count of keys can leave them out exactly.
+/// internal tag), and how many of them every object the enclosing schema accepts holds (a
+/// required field without an alias and a tag always, exactly one name of a required aliased
+/// field), so that a count of keys can leave them out exactly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct HiddenKeys {
     /// Every hidden key.
     pub(super) keys: BTreeSet<String>,
     /// The hidden keys always present, a subset of `keys`.
     pub(super) present: BTreeSet<String>,
+    /// Sets of hidden keys of which the object holds exactly one (a required aliased field's
+    /// name and aliases), each a subset of `keys`.
+    pub(super) exactly_one: BTreeSet<BTreeSet<String>>,
 }
 
 impl HiddenKeys {
@@ -207,6 +211,7 @@ impl HiddenKeys {
         HiddenKeys {
             keys: BTreeSet::from([tag.to_string()]),
             present: BTreeSet::from([tag.to_string()]),
+            exactly_one: BTreeSet::new(),
         }
     }
 
@@ -214,6 +219,7 @@ impl HiddenKeys {
     fn extend(&mut self, other: &HiddenKeys) {
         self.keys.extend(other.keys.iter().cloned());
         self.present.extend(other.present.iter().cloned());
+        self.exactly_one.extend(other.exactly_one.iter().cloned());
     }
 }
 
@@ -20776,6 +20782,32 @@ mod tests {
         };
     }
 
+    /// A `$ref` alone to the entry `N` in `$defs`, a plain object requiring a string `name`.
+    fn inlined_ref_to_a_required_name_entry_in_defs(generator: &mut SchemaGenerator) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "$defs": {"N": {"properties": {"name": {"type": "string"}}, "required": ["name"]}},
+                "$ref": "#/$defs/N"
+            }),
+        )
+    }
+
+    /// [`inlined_ref_to_a_required_name_entry_in_defs`] in `definitions`.
+    fn inlined_ref_to_a_required_name_entry_in_definitions(
+        generator: &mut SchemaGenerator,
+    ) -> JsonSchema {
+        inline_json(
+            generator,
+            serde_json::json!({
+                "definitions": {
+                    "N": {"properties": {"name": {"type": "string"}}, "required": ["name"]}
+                },
+                "$ref": "#/definitions/N"
+            }),
+        )
+    }
+
     /// An object of at most one property.
     fn inlined_object_of_at_most_one_property(generator: &mut SchemaGenerator) -> JsonSchema {
         inline_json(
@@ -20989,6 +21021,16 @@ mod tests {
         )
     }
 
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_a_required_name_entry_in_defs
+    );
+    parent_of_fields_flattening!(
+        required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        REQUIRED_NAME_FIELD,
+        inlined_ref_to_a_required_name_entry_in_definitions
+    );
     parent_of_fields_flattening!(
         required_name_parent_flattening_at_most_one_property,
         REQUIRED_NAME_FIELD,
@@ -21342,6 +21384,38 @@ mod tests {
             &instances,
         );
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_plain_entry_requiring_a_parent_key_rejects_every_object() {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"name": "n"}),
+            serde_json::json!({"name": "n", "a": 1}),
+            serde_json::json!({}),
+        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[false, false, false]);
+        for build in [
+            required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+            required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        ] {
+            let actual: Vec<PlacedVerdicts> =
+                placed_verdicts(&JSON_SCHEMA_TARGETS, build, &instances);
+            assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn a_flattened_ref_to_a_plain_entry_requiring_a_parent_key_leaves_no_bad_ref() {
+        let expected: Vec<PlacedBadRefs> =
+            vec![Ok([Vec::new(), Vec::new()]); JSON_SCHEMA_TARGETS.len() * PLACEMENTS.len()];
+        for build in [
+            required_name_parent_flattening_a_ref_to_a_required_name_in_defs,
+            required_name_parent_flattening_a_ref_to_a_required_name_in_definitions,
+        ] {
+            let actual: Vec<PlacedBadRefs> = placed_bad_refs(&JSON_SCHEMA_TARGETS, build);
+            assert_eq!(expected, actual);
+        }
     }
 
     #[test]
