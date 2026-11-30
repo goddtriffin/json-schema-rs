@@ -2544,3 +2544,172 @@ fn an_optional_newtype_payload_keeps_null_in_the_variant_schema() {
     let null_accepted: Vec<bool> = rows[..4].iter().map(|[serde, _]| serde[0][0]).collect();
     assert_eq!(vec![true; 4], null_accepted);
 }
+
+// #396: a flattened externally or adjacently tagged enum reads only its own keys, so it allows
+// every key a later flattened field reads (and the parent's `unevaluatedProperties` judges them).
+
+/// Whether serde reads `T` from the text of each instance, with its keys in sorted order and
+/// then in reverse order.
+fn serde_text_verdicts<T: for<'de> Deserialize<'de>>(instances: &[Value]) -> [Vec<bool>; 2] {
+    let text = |instance: &Value, reverse: bool| -> String {
+        let object: &serde_json::Map<String, Value> = instance.as_object().expect("an object");
+        let mut entries: Vec<String> = object
+            .iter()
+            .map(|(key, value): (&String, &Value)| format!("{}:{value}", Value::from(key.as_str())))
+            .collect();
+        if reverse {
+            entries.reverse();
+        }
+        format!("{{{}}}", entries.join(","))
+    };
+    [false, true].map(|reverse: bool| {
+        instances
+            .iter()
+            .map(|instance: &Value| serde_json::from_str::<T>(&text(instance, reverse)).is_ok())
+            .collect()
+    })
+}
+
+/// Asserts that serde reads `T` from each instance in both key orders exactly when the
+/// schema of `T` accepts it, on every target with `unevaluatedProperties`, and that the model
+/// of `json_schema()` is the one `into_root_schema_for` writes.
+fn assert_agrees_in_both_orders<T: ToJsonSchema + for<'de> Deserialize<'de>>(instances: &[Value]) {
+    let [sorted, reversed]: [Vec<bool>; 2] = serde_text_verdicts::<T>(instances);
+    assert_eq!(sorted, reversed, "serde depends on the key order");
+    assert_eq!(
+        serde_verdicts_on::<T>(&UNEVALUATED_TARGETS, instances),
+        schema_verdicts_on::<T>(&UNEVALUATED_TARGETS, instances)
+    );
+    assert_eq!(
+        vec![sorted.clone(), sorted.clone()],
+        schema_verdicts_on::<T>(&[TargetDialect::Draft202012], instances)[0].to_vec()
+    );
+    let model: JsonSchema = T::json_schema().expect("a model");
+    assert_eq!(&model, generated::<T>(TargetDialect::Draft202012).schema());
+}
+
+#[test]
+fn a_multi_variant_external_enum_allows_a_later_flattened_structs_key() {
+    assert_agrees_in_both_orders::<ExternalKOrJBesideSecondX>(&[
+        json!({"J": 1, "x": 1}),
+        json!({"k": 1, "x": 1}),
+        json!({"J": 1}),
+        json!({"x": 1}),
+        json!({"J": 1, "x": "s"}),
+        json!({"J": "s", "x": 1}),
+    ]);
+}
+
+#[test]
+fn a_multi_variant_external_enum_beside_a_later_flattened_struct_writes_branches_of_its_own_keys() {
+    let byte: Value = json!({"type": "integer", "minimum": 0, "maximum": 255});
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "allOf": [{"oneOf": [
+            {"type": "object", "properties": {"k": byte, "J": false}, "required": ["k"]},
+            {"type": "object", "properties": {"J": byte, "k": false}, "required": ["J"]}
+        ]}],
+        "properties": {"x": byte},
+        "required": ["x"],
+        "unevaluatedProperties": false
+    });
+    let actual: Value =
+        generated::<ExternalKOrJBesideSecondX>(TargetDialect::Draft202012).to_value();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_multi_variant_external_enum_allows_a_later_flattened_enums_key() {
+    assert_agrees_in_both_orders::<ExternalKOrJBesideExternalIOrH>(&[
+        json!({"J": 1, "I": 1}),
+        json!({"k": 1, "H": 1}),
+        json!({"J": 1}),
+        json!({"I": 1}),
+        json!({"J": 1, "I": "s"}),
+    ]);
+}
+
+#[test]
+fn a_multi_variant_external_enum_allows_a_later_flattened_maps_keys() {
+    let instances: [Value; 6] = [
+        json!({"k": 1, "J": 1, "y": 2}),
+        json!({"k": 1, "J": 1, "y": 2, "z": 3}),
+        json!({"k": 1, "J": 1, "y": "s"}),
+        json!({"k": 1, "y": 2}),
+        json!({"k": 1, "J": "s", "y": 2}),
+        json!({"J": 1, "y": 2}),
+    ];
+    assert_agrees_in_both_orders::<KBesideExternalKOrJBesideMap>(&instances);
+    assert_agrees_in_both_orders::<FirstKBesideExternalKOrJBesideMap>(&instances);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AdjacentBesideSecondX {
+    #[serde(flatten)]
+    adjacent: Adjacent,
+    #[serde(flatten)]
+    second: SecondX,
+}
+
+#[test]
+fn an_adjacent_enum_allows_a_later_flattened_structs_key() {
+    assert_agrees_in_both_orders::<AdjacentBesideSecondX>(&[
+        json!({"t": "A", "c": 1, "x": 1}),
+        json!({"t": "A", "c": 1}),
+        json!({"x": 1}),
+        json!({"t": "A", "c": "s", "x": 1}),
+        json!({"t": "A", "c": 1, "x": "s"}),
+    ]);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalExternalKOrJBesideSecondX {
+    #[serde(flatten)]
+    external: Option<ExternalKOrJ>,
+    #[serde(flatten)]
+    second: SecondX,
+}
+
+#[test]
+fn an_optional_multi_variant_external_enum_allows_a_later_flattened_structs_key() {
+    assert_agrees_in_both_orders::<OptionalExternalKOrJBesideSecondX>(&[
+        json!({"J": 1, "x": 1}),
+        json!({"k": 1, "x": 1}),
+        json!({"x": 1}),
+        json!({"J": 1}),
+    ]);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct YBesideExternalKOrJBesideSecondX {
+    y: u8,
+    #[serde(flatten)]
+    external: ExternalKOrJ,
+    #[serde(flatten)]
+    second: SecondX,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct YBesideFlattenedExternalKOrJBesideSecondX {
+    y: u8,
+    #[serde(flatten)]
+    inner: ExternalKOrJBesideSecondX,
+}
+
+#[test]
+fn a_multi_variant_external_enum_allows_the_parents_own_key_and_a_later_key() {
+    let instances: [Value; 5] = [
+        json!({"y": 1, "J": 1, "x": 1}),
+        json!({"y": 1, "k": 1, "x": 1}),
+        json!({"J": 1, "x": 1}),
+        json!({"y": 1, "J": 1}),
+        json!({"y": "s", "J": 1, "x": 1}),
+    ];
+    assert_agrees_in_both_orders::<YBesideExternalKOrJBesideSecondX>(&instances);
+    assert_agrees_in_both_orders::<YBesideFlattenedExternalKOrJBesideSecondX>(&instances);
+}

@@ -480,6 +480,33 @@ enum Unnamed {
     Schema(Schema),
 }
 
+/// What the `allOf` part of a flattened field reading `keys` sees: the keys `taken` before it
+/// are hidden, and when it reads keys of its own it sees only those it can still find (it
+/// reads those keys only, so every other key is the parent's or a later flattened field's
+/// business, #396).
+fn part_hidden_keys(
+    required: &[String],
+    taken: &BTreeSet<String>,
+    exactly_one: &[BTreeSet<String>],
+    keys: &[&str],
+) -> HiddenKeys {
+    HiddenKeys {
+        present: required
+            .iter()
+            .filter(|key: &&String| taken.contains(*key))
+            .cloned()
+            .collect(),
+        keys: taken.clone(),
+        exactly_one: exactly_one.to_vec(),
+        visible: (!keys.is_empty()).then(|| {
+            keys.iter()
+                .filter(|key: &&&str| !taken.contains(**key))
+                .map(|key: &&str| (*key).to_string())
+                .collect()
+        }),
+    }
+}
+
 /// The schema of the object `spec` describes.
 ///
 /// A flattened field whose schema is a plain object (a derived struct's body, a map) is
@@ -532,15 +559,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         );
         if !is_plain_object(&inner) {
             reads.push(Reads::of_part(keys));
-            let hidden: HiddenKeys = HiddenKeys {
-                present: required
-                    .iter()
-                    .filter(|key: &&String| taken.contains(*key))
-                    .cloned()
-                    .collect(),
-                keys: taken.clone(),
-                exactly_one: exactly_one.clone(),
-            };
+            let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(Schema::from(if flatten.optional {
                 JsonSchema {
@@ -976,7 +995,7 @@ fn allow_parent_keys(
     schema: &mut JsonSchema,
     hidden: &HiddenKeys,
 ) {
-    if hidden.keys.is_empty() {
+    if hidden.keys.is_empty() && hidden.visible.is_none() {
         return;
     }
     let target: Option<SpecVersion> = generator.settings.target().spec_version();
@@ -1060,12 +1079,16 @@ fn closes(object: &serde_json::Map<String, serde_json::Value>) -> bool {
 /// Unicode semantics, as the validator reads it); none for a pattern that does not compile,
 /// which no validator can apply.
 fn matched_keys<'a>(pattern: &str, hidden: &'a HiddenKeys) -> Vec<&'a str> {
+    keys_matching(pattern, &hidden.keys)
+}
+
+/// The keys of `keys` the `patternProperties` pattern `pattern` matches, as [`matched_keys`]
+/// reads it.
+fn keys_matching<'a>(pattern: &str, keys: &'a BTreeSet<String>) -> Vec<&'a str> {
     let Ok(regex) = ecma_regex::compile(pattern) else {
         return Vec::new();
     };
-    hidden
-        .keys
-        .iter()
+    keys.iter()
         .map(String::as_str)
         .filter(|key: &&str| regex.find(key).is_some())
         .collect()
@@ -1096,7 +1119,7 @@ fn pattern_without(pattern: &str, keys: &[&str]) -> String {
 fn names_hidden(required: &serde_json::Value, hidden: &HiddenKeys) -> bool {
     required.as_array().is_some_and(|keys| {
         keys.iter()
-            .any(|key| key.as_str().is_some_and(|key| hidden.keys.contains(key)))
+            .any(|key| key.as_str().is_some_and(|key| hidden.hides(key)))
     })
 }
 
@@ -1122,9 +1145,19 @@ fn sees_keys_itself(
         object
             .get(keyword)
             .and_then(serde_json::Value::as_object)
-            .is_some_and(|map| hidden.keys.iter().any(|key| map.contains_key(key)))
+            .is_some_and(|map| map.keys().any(|key: &String| hidden.hides(key)))
     };
-    closes(object)
+    // With only some keys visible, every other key is hidden: any closure, open or not (an
+    // open one evaluates them), and any pattern may see one.
+    let shows_only: bool = hidden.visible.is_some()
+        && (object.contains_key("additionalProperties")
+            || object.contains_key("unevaluatedProperties")
+            || object
+                .get("patternProperties")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|patterns| !patterns.is_empty()));
+    shows_only
+        || closes(object)
         || object
             .get("propertyNames")
             .is_some_and(|names| !accepts_all(names))
@@ -1196,8 +1229,12 @@ fn hide_keys_in_object(
     let never: bool = object
         .get("required")
         .is_some_and(|required| names_hidden(required, hidden));
-    hide_keys_in_properties(object, hidden);
-    hide_keys_in_patterns(object, hidden);
+    if let Some(visible) = &hidden.visible {
+        show_only_visible_keys(generator, object, hidden, visible);
+    } else {
+        hide_keys_in_properties(object, hidden);
+        hide_keys_in_patterns(object, hidden);
+    }
     hide_keys_in_dependencies(object, hidden);
     hide_keys_in_counts(generator, object, hidden);
     if never {
@@ -1272,6 +1309,113 @@ fn hide_keys_in_patterns(
     }
 }
 
+/// The keywords whose subschemas, or the schemas they refer to, may evaluate properties of the
+/// same object, which `unevaluatedProperties` then skips.
+const EVALUATING_APPLICATORS: [&str; 12] = [
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "dependencies",
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+];
+
+/// [`hide_keys_in_properties`] and [`hide_keys_in_patterns`] for a field that reads only the
+/// keys `visible` (see [`HiddenKeys::visible`]): the object is judged on those keys alone, and
+/// every other key is left unevaluated, for the parent's `unevaluatedProperties` (a later
+/// flattened map's value schema, or its closure) to judge.
+///
+/// - `properties` keeps only the visible keys' entries;
+/// - each `patternProperties` pattern goes, and each visible key it matches gets its schema in
+///   `properties` (under `allOf` with one already there);
+/// - `additionalProperties` `A` goes, and each visible key no entry or pattern named gets `A`
+///   in `properties`; `unevaluatedProperties` goes with it (every key was evaluated here), or,
+///   without `additionalProperties`, is rewritten the same way when nothing else at the object
+///   evaluates properties, and is a [`ReverseCodeGenError::UnflattenableKeyword`] otherwise;
+/// - `propertyNames` `X` becomes `{"anyOf": [{"not": {"enum": [visible...]}}, X]}` (and goes
+///   when no key is visible).
+fn show_only_visible_keys(
+    generator: &mut SchemaGenerator,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &HiddenKeys,
+    visible: &BTreeSet<String>,
+) {
+    let mut properties: serde_json::Map<String, serde_json::Value> =
+        match object.remove("properties") {
+            Some(serde_json::Value::Object(properties)) => properties,
+            Some(other) => {
+                object.insert("properties".to_string(), other);
+                serde_json::Map::new()
+            }
+            None => serde_json::Map::new(),
+        };
+    properties.retain(|key: &String, _| visible.contains(key));
+    let mut named: BTreeSet<String> = properties.keys().cloned().collect();
+    if let Some(serde_json::Value::Object(patterns)) = object.remove("patternProperties") {
+        for (pattern, schema) in patterns {
+            for key in keys_matching(&pattern, visible) {
+                named.insert(key.to_string());
+                let combined: serde_json::Value = match properties.remove(key) {
+                    Some(previous) => serde_json::json!({"allOf": [previous, schema.clone()]}),
+                    None => schema.clone(),
+                };
+                properties.insert(key.to_string(), combined);
+            }
+        }
+    }
+    let additional: Option<serde_json::Value> = object.remove("additionalProperties");
+    let rest: Option<serde_json::Value> = if additional.is_some() {
+        object.remove("unevaluatedProperties");
+        additional
+    } else if object.contains_key("unevaluatedProperties")
+        && EVALUATING_APPLICATORS
+            .iter()
+            .any(|keyword: &&str| object.contains_key(*keyword))
+    {
+        report_once(
+            generator,
+            ReverseCodeGenError::UnflattenableKeyword {
+                keyword: "unevaluatedProperties".to_string(),
+                keys: hidden.keys.iter().cloned().collect(),
+            },
+        );
+        None
+    } else {
+        object.remove("unevaluatedProperties")
+    };
+    if let Some(rest) = rest {
+        for key in visible.difference(&named) {
+            properties.insert(key.clone(), rest.clone());
+        }
+    }
+    if !properties.is_empty() {
+        object.insert(
+            "properties".to_string(),
+            serde_json::Value::Object(properties),
+        );
+    }
+    if let Some(names) = object.remove("propertyNames") {
+        if accepts_all(&names) {
+            object.insert("propertyNames".to_string(), names);
+        } else if !visible.is_empty() {
+            let keys: Vec<serde_json::Value> = visible
+                .iter()
+                .map(|key: &String| serde_json::Value::String(key.clone()))
+                .collect();
+            object.insert(
+                "propertyNames".to_string(),
+                serde_json::json!({"anyOf": [{"not": {"enum": keys}}, names]}),
+            );
+        }
+    }
+}
+
 /// Drops dependency entries triggered by hidden keys, turns entries requiring one into
 /// `{"not": {}}`, and removes a dependency map the rewrite emptied.
 fn hide_keys_in_dependencies(
@@ -1293,7 +1437,7 @@ fn hide_keys_in_dependencies(
         let Some(serde_json::Value::Object(entries)) = object.get_mut(keyword) else {
             continue;
         };
-        entries.retain(|trigger, _| !hidden.keys.contains(trigger));
+        entries.retain(|trigger, _| !hidden.hides(trigger));
         for (trigger, entry) in entries.iter_mut() {
             if names_hidden(entry, hidden) {
                 if keyword == "dependencies" {
@@ -1312,7 +1456,7 @@ fn hide_keys_in_dependencies(
         });
     }
     if let Some(serde_json::Value::Object(entries)) = object.get_mut("dependentSchemas") {
-        entries.retain(|trigger, _| !hidden.keys.contains(trigger));
+        entries.retain(|trigger, _| !hidden.hides(trigger));
     }
     for (keyword, trigger) in forbidden {
         let entries: &mut serde_json::Value = object
@@ -1397,6 +1541,9 @@ fn count_value(count: &serde_json::Value) -> Option<u64> {
 /// present or is a name of one required aliased field, of which exactly one is present, and the
 /// names of different fields do not overlap.
 fn hidden_key_count(hidden: &HiddenKeys) -> (Option<u64>, Vec<String>) {
+    if hidden.visible.is_some() {
+        return (None, hidden.keys.iter().cloned().collect());
+    }
     let mut grouped: BTreeSet<&String> = BTreeSet::new();
     let mut disjoint: bool = true;
     for group in &hidden.exactly_one {

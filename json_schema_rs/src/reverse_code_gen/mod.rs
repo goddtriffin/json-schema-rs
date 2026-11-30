@@ -237,6 +237,12 @@ pub(super) struct HiddenKeys {
     /// name and aliases), each a subset of `keys`. A list, so that two fields sharing names stay
     /// two groups and the count sees the overlap.
     pub(super) exactly_one: Vec<BTreeSet<String>>,
+    /// When set, the only keys not hidden: the flattened field reads these keys and looks at
+    /// no other (a struct serde reads with `deserialize_struct`, an externally or adjacently
+    /// tagged enum), so every other key, the ones of `keys` and the ones later flattened fields
+    /// read included, is hidden too, and an object may hold any number of them. Disjoint from
+    /// `keys`.
+    pub(super) visible: Option<BTreeSet<String>>,
 }
 
 impl HiddenKeys {
@@ -246,7 +252,17 @@ impl HiddenKeys {
             keys: BTreeSet::from([tag.to_string()]),
             present: BTreeSet::from([tag.to_string()]),
             exactly_one: Vec::new(),
+            visible: None,
         }
+    }
+
+    /// Whether `key` is hidden.
+    pub(super) fn hides(&self, key: &str) -> bool {
+        self.keys.contains(key)
+            || self
+                .visible
+                .as_ref()
+                .is_some_and(|visible: &BTreeSet<String>| !visible.contains(key))
     }
 
     /// Adds the keys of `other`, which are hidden too (an enclosing flatten's).
@@ -254,6 +270,15 @@ impl HiddenKeys {
         self.keys.extend(other.keys.iter().cloned());
         self.present.extend(other.present.iter().cloned());
         self.exactly_one.extend(other.exactly_one.iter().cloned());
+        self.visible = match (self.visible.take(), &other.visible) {
+            (None, None) => None,
+            (Some(visible), None) => Some(visible),
+            (None, Some(visible)) => Some(visible.clone()),
+            (Some(visible), Some(other)) => Some(&visible & other),
+        };
+        if let Some(visible) = &mut self.visible {
+            visible.retain(|key: &String| !self.keys.contains(key));
+        }
     }
 }
 
