@@ -17,6 +17,11 @@ syn = { workspace = true, features = ["full", "visit-mut"] }
 prettyplease.workspace = true
 quote.workspace = true
 
+[dev-dependencies]
+# The tests compile a translated `schemars` model and check the schema it derives.
+schemars.workspace = true
+serde.workspace = true
+
 [lints.rust]
 unsafe_code = { level = "forbid", priority = 0 }
 unfulfilled_lint_expectations = { level = "forbid", priority = 1 }

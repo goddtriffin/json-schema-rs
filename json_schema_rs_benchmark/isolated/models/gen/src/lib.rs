@@ -13,7 +13,8 @@
 //!   attribute a schemars user would write (`length`, `range`, `regex`, `title`, `description`,
 //!   `required`, an enum's literal values through a `transform`, and every other keyword through
 //!   `extend`), so both derives describe the same schema. A one-of union keeps schemars' own
-//!   `anyOf` for an untagged enum.
+//!   `anyOf` for an untagged enum, and a `json_schema_rs::Nullable<T>` field is described as
+//!   `Option<T>` (`#[schemars(with = ...)]`).
 //! * `jsonschemars-no-newtypes` (`generated-types`): our codegen with
 //!   `constrained_newtypes(false)`, for the `*_no_newtypes` operations.
 //!
@@ -616,11 +617,46 @@ impl VisitMut for Translator {
     }
 }
 
-/// Translate one field's `#[json_schema(...)]` into `#[schemars(...)]`.
+/// Translate a field's `#[json_schema(...)]` to `#[schemars(...)]` (design.md, *Reverse codegen*).
 fn translate_field(field: &mut syn::Field) -> Result<(), String> {
-    let constraints: Constraints = take_constraints(&mut field.attrs)?;
+    let mut constraints: Constraints = take_constraints(&mut field.attrs)?;
+    if let Some(inner) = nullable_inner(&field.ty) {
+        let option: String = format!("Option<{}>", type_text(inner));
+        constraints.schemars.push(format!("with = {option:?}"));
+    }
     push_schemars(&mut field.attrs, &constraints);
     Ok(())
+}
+
+/// A type as source text, without the spaces token printing puts around `<`, `>`, `,` and
+/// `::` (`BTreeMap<String, i64>`).
+fn type_text(ty: &syn::Type) -> String {
+    use quote::ToTokens as _;
+    one_line(&ty.to_token_stream().to_string())
+        .replace(" :: ", "::")
+        .replace(" <", "<")
+        .replace("< ", "<")
+        .replace(" >", ">")
+        .replace(" ,", ",")
+}
+
+/// `T` when `ty` is a path whose last segment is `Nullable<T>` (`json_schema_rs::Nullable<T>`,
+/// `Nullable<T>`), as the derive's `last_segment_is` matches it.
+fn nullable_inner(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let segment: &syn::PathSegment = path.path.segments.last()?;
+    if segment.ident != "Nullable" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    match arguments.args.first() {
+        Some(syn::GenericArgument::Type(inner)) if arguments.args.len() == 1 => Some(inner),
+        _ => None,
+    }
 }
 
 /// The name serde gives a variant: its `#[serde(rename = "...")]`, else its identifier.
@@ -875,4 +911,157 @@ fn camel_case(snake: &str) -> String {
 /// Collapse whitespace runs to single spaces.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, generate, schemars_source};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    /// The items as written, and `SOURCE`, their text: the test compiles exactly the source it
+    /// compares the translation with.
+    macro_rules! compiled {
+        ($($item:item)*) => {
+            $($item)*
+            const SOURCE: &str = stringify!($($item)*);
+        };
+    }
+
+    // The schemars copy of a model with `Nullable` fields, as `schemars_source` writes it.
+    compiled! {
+        #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+        #[schemars(title = "Pet")]
+        pub struct Pet {
+            #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+            #[schemars(length(min = 1), with = "Option<String>")]
+            pub owner: json_schema_rs::Nullable<String>,
+            #[serde(
+                default,
+                deserialize_with = "json_schema_rs::integer::deserialize",
+                skip_serializing_if = "json_schema_rs::Nullable::is_absent"
+            )]
+            #[schemars(with = "Option<BTreeMap<String, i64>>")]
+            pub scores: json_schema_rs::Nullable<BTreeMap<String, i64>>,
+            pub name: String,
+        }
+    }
+
+    /// `text` parsed and printed, so layout differences do not count.
+    fn normalized(text: &str) -> String {
+        prettyplease::unparse(&syn::parse_file(text).expect("valid Rust"))
+    }
+
+    #[test]
+    fn nullable_fields_become_schemars_option_with() {
+        let ours: &str = r#"
+            #[derive(serde::Deserialize, serde::Serialize, json_schema_rs_macro::ToJsonSchema)]
+            #[json_schema(title = "Pet")]
+            pub struct Pet {
+                #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+                #[json_schema(min_length = 1)]
+                pub owner: json_schema_rs::Nullable<String>,
+                #[serde(
+                    default,
+                    deserialize_with = "json_schema_rs::integer::deserialize",
+                    skip_serializing_if = "json_schema_rs::Nullable::is_absent"
+                )]
+                pub scores: json_schema_rs::Nullable<BTreeMap<String, i64>>,
+                pub name: String,
+            }
+        "#;
+        let translated: String = schemars_source(ours).expect("translates");
+        assert_eq!(normalized(&translated), normalized(SOURCE));
+    }
+
+    #[test]
+    fn schemars_option_with_schema_for_nullable_fields() {
+        // Optional (not required) and `null` allowed, the bound on the value, `name` required.
+        let schema: Value = serde_json::to_value(schemars::schema_for!(Pet)).expect("serializes");
+        assert_eq!(
+            schema,
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Pet",
+                "type": "object",
+                "properties": {
+                    "owner": {"type": ["string", "null"], "minLength": 1},
+                    "scores": {
+                        "type": ["object", "null"],
+                        "additionalProperties": {"type": "integer", "format": "int64"}
+                    },
+                    "name": {"type": "string"}
+                },
+                "required": ["name"]
+            })
+        );
+    }
+
+    #[test]
+    fn codegen_nullable_fields_get_with_in_the_schemars_copy() {
+        let input: Input = Input {
+            id: "test/nullable".to_owned(),
+            schema_text: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Pet",
+                "type": "object",
+                "properties": {
+                    "owner": {"type": ["string", "null"]},
+                    "scores": {"type": ["object", "null"], "additionalProperties": {"type": "integer"}},
+                    "required_null": {"type": ["string", "null"]}
+                },
+                "required": ["required_null"]
+            })
+            .to_string(),
+            resources: BTreeMap::new(),
+        };
+        let (generated, _root): (String, String) = generate(&input, true).expect("generates");
+        let actual: String = schemars_source(&generated).expect("translates");
+        // A required nullable property is `Option<T>`, which schemars knows: no `with`.
+        let expected: &str = r##"
+            //! Generated by json-schema-rs. Do not edit manually.
+            use serde::Serialize;
+            use std::collections::BTreeMap;
+            #[derive(
+                Debug,
+                Clone,
+                PartialEq,
+                Eq,
+                Serialize,
+                json_schema_rs_macro::Deserialize,
+                schemars::JsonSchema
+            )]
+            #[schemars(title = "Pet")]
+            pub struct Pet {
+                #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+                #[schemars(with = "Option<String>")]
+                pub owner: json_schema_rs::Nullable<String>,
+                #[serde(deserialize_with = "Option::deserialize")]
+                #[schemars(required)]
+                pub required_null: Option<String>,
+                #[serde(
+                    default,
+                    deserialize_with = "json_schema_rs::integer::deserialize",
+                    skip_serializing_if = "json_schema_rs::Nullable::is_absent"
+                )]
+                #[schemars(with = "Option<BTreeMap<String, i64>>")]
+                pub scores: json_schema_rs::Nullable<BTreeMap<String, i64>>,
+                #[serde(flatten)]
+                pub additional: BTreeMap<String, serde_json::Value>,
+            }
+            json_schema_rs::self_validating!(Pet, TYPE_VALIDATORS, 0);
+            static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
+                None,
+                &[
+                    json_schema_rs::EmbeddedDocument {
+                        uri: "json-schema:///",
+                        json: r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"owner":{"type":["null","string"]},"required_null":{"type":["null","string"]},"scores":{"additionalProperties":{"type":"integer"},"type":["null","object"]}},"required":["required_null"],"type":"object"}"#,
+                        kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
+                    },
+                ],
+                &[&["#"]],
+            );
+        "##;
+        assert_eq!(normalized(expected), normalized(&actual));
+    }
 }
