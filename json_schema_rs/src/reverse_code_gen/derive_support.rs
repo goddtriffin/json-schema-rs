@@ -291,15 +291,21 @@ pub struct FirstOnlyKeys {
     pub keys: BTreeSet<&'static str>,
 }
 
-/// The [`FirstOnlyKeys`] of the flattened field `field`, whose type takes `keys`, beside the
+/// The [`FirstOnlyKeys`] of the flattened field `flatten`, whose type takes `keys`, beside the
 /// keys `taken` before it: the field itself when it is an externally tagged enum, and the enums
-/// nested inside it, each left with the keys not `taken`, and dropped when fewer than two
-/// remain (one key leaves no choice to the order).
+/// nested inside it unless the field is an `Option`, each left with the keys not `taken`, and
+/// dropped when fewer than two remain (one key leaves no choice to the order).
+///
+/// A nested enum takes its key from the type's own copy of the map, so the order decides only
+/// whether the type reads; serde gives an `Option` field `None` when it does not, and the
+/// parent reads either order. The field's own enum takes its key from this map, which changes
+/// what the other readers see, `Option` or not.
 fn first_only_within(
-    field: &str,
+    flatten: &FlattenSpec,
     keys: &FlattenedKeys,
     taken: impl Fn(&str) -> bool,
 ) -> Vec<FirstOnlyKeys> {
+    let field: &str = flatten.field;
     let left = |candidates: &mut dyn Iterator<Item = &'static str>| -> BTreeSet<&'static str> {
         candidates.filter(|key: &&str| !taken(key)).collect()
     };
@@ -310,7 +316,7 @@ fn first_only_within(
             keys: left(&mut keys.keys.iter().copied()),
         });
     }
-    for inner in &keys.nested {
+    for inner in keys.nested.iter().filter(|_| !flatten.optional) {
         found.push(FirstOnlyKeys {
             field: format!("{field}.{}", inner.field),
             keys: left(&mut inner.keys.iter().copied()),
@@ -345,7 +351,9 @@ pub fn object_flattened_keys(
 }
 
 /// The [`FlattenedKeys::nested`] enums of the flattened fields of the object `spec`, less the
-/// keys its own fields and its earlier flattened fields take.
+/// keys its own fields and its earlier flattened fields take. An `Option` field passes up none:
+/// each of its enums, its own included, takes its key from the object's copy of the map, where
+/// the order decides only whether the field reads, and serde gives it `None` when it does not.
 fn object_nested(visiting: &mut Vec<&'static str>, spec: &ObjectSpec) -> Vec<FirstOnlyKeys> {
     let mut taken: BTreeSet<&'static str> = spec
         .fields
@@ -357,9 +365,11 @@ fn object_nested(visiting: &mut Vec<&'static str>, spec: &ObjectSpec) -> Vec<Fir
     let mut nested: Vec<FirstOnlyKeys> = Vec::new();
     for flatten in spec.flattens {
         let keys: FlattenedKeys = (flatten.keys)(visiting);
-        nested.extend(first_only_within(flatten.field, &keys, |key: &str| {
-            taken.contains(key)
-        }));
+        if !flatten.optional {
+            nested.extend(first_only_within(flatten, &keys, |key: &str| {
+                taken.contains(key)
+            }));
+        }
         taken.extend(keys.keys.iter().copied());
     }
     nested
@@ -516,7 +526,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         let keys: &[&str] = taken_keys.keys;
         let index: usize = reads.len();
         first_only.extend(
-            first_only_within(flatten.field, &taken_keys, |key: &str| taken.contains(key))
+            first_only_within(flatten, &taken_keys, |key: &str| taken.contains(key))
                 .into_iter()
                 .map(|seen: FirstOnlyKeys| (index, seen)),
         );

@@ -2182,3 +2182,261 @@ fn an_adjacent_or_external_variant_or_an_untagged_newtype_beside_a_map_has_no_ke
     ];
     assert_eq!(expected, actual);
 }
+
+// A newtype variant's `Option` payload: serde reads it from the copy with `deserialize_option`,
+// which reads a map as `Some` of the inner type, so the inner type's nested enum decides the
+// variant by key order, as without the `Option`.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum InternalOptionalNewtypeFlatteningKOrJ {
+    N(Option<FlatteningKOrJ>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct InternalOptionalNewtypeFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    t: InternalOptionalNewtypeFlatteningKOrJ,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+#[expect(
+    clippy::option_option,
+    reason = "every level of Option is stripped, as serde reads each as Some"
+)]
+enum UntaggedOptionalNewtypeFlatteningKOrJ {
+    N(Option<Option<FlatteningKOrJ>>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct UntaggedOptionalNewtypeFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    u: UntaggedOptionalNewtypeFlatteningKOrJ,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn serde_reads_an_optional_newtype_payload_flattening_an_external_enum_by_key_order() {
+    let expected: [bool; 4] = [true, false, true, false];
+    let actual: [bool; 4] = [
+        serde_json::from_str::<InternalOptionalNewtypeFlatteningKOrJBesideMap>(
+            r#"{"t": "N", "J": 1, "k": "s"}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<InternalOptionalNewtypeFlatteningKOrJBesideMap>(
+            r#"{"t": "N", "k": "s", "J": 1}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<UntaggedOptionalNewtypeFlatteningKOrJBesideMap>(
+            r#"{"J": 1, "k": "s"}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<UntaggedOptionalNewtypeFlatteningKOrJBesideMap>(
+            r#"{"k": "s", "J": 1}"#,
+        )
+        .is_ok(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_optional_newtype_payload_flattening_an_external_enum_beside_a_map_is_a_key_order_error() {
+    let expected: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
+        key_order_on_every_target(
+            "InternalOptionalNewtypeFlatteningKOrJBesideMap",
+            "t.N.external",
+            &["J", "k"],
+        ),
+        key_order_on_every_target(
+            "UntaggedOptionalNewtypeFlatteningKOrJBesideMap",
+            "u.N.external",
+            &["J", "k"],
+        ),
+    ];
+    let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
+        errors_on_every_target::<InternalOptionalNewtypeFlatteningKOrJBesideMap>(),
+        errors_on_every_target::<UntaggedOptionalNewtypeFlatteningKOrJBesideMap>(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+// An `Option` flattened field whose enum is nested (in a struct that flattens, in a buffering
+// enum's variant, or flattened straight into a struct that is itself flattened): the enum takes
+// its key from the field's own copy, so the order decides only whether the field reads, and
+// serde gives a flattened `Option` `None` when it does not. The parent reads either order.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    inner: Option<FlatteningKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalInternalFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    t: Option<InternalFlatteningKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalUntaggedFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    u: Option<UntaggedFlatteningKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum InternalOptionalFlatteningKOrJ {
+    V {
+        #[serde(flatten)]
+        p: Option<FlatteningKOrJ>,
+    },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct InternalOptionalFlatteningKOrJBesideMap {
+    #[serde(flatten)]
+    t: InternalOptionalFlatteningKOrJ,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalKOrJ {
+    #[serde(flatten)]
+    external: Option<ExternalKOrJ>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalKOrJBesideMap {
+    #[serde(flatten)]
+    inner: OptionalKOrJ,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn serde_reads_an_enum_nested_in_an_optional_flattened_field_in_any_order() {
+    let expected: [bool; 10] = [true; 10];
+    let actual: [bool; 10] = [
+        serde_json::from_str::<OptionalFlatteningKOrJBesideMap>(r#"{"J": 1, "k": "s"}"#).is_ok(),
+        serde_json::from_str::<OptionalFlatteningKOrJBesideMap>(r#"{"k": "s", "J": 1}"#).is_ok(),
+        serde_json::from_str::<OptionalInternalFlatteningKOrJBesideMap>(
+            r#"{"t": "V", "J": 1, "k": "s"}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<OptionalInternalFlatteningKOrJBesideMap>(
+            r#"{"t": "V", "k": "s", "J": 1}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<OptionalUntaggedFlatteningKOrJBesideMap>(r#"{"J": 1, "k": "s"}"#)
+            .is_ok(),
+        serde_json::from_str::<OptionalUntaggedFlatteningKOrJBesideMap>(r#"{"k": "s", "J": 1}"#)
+            .is_ok(),
+        serde_json::from_str::<InternalOptionalFlatteningKOrJBesideMap>(
+            r#"{"t": "V", "J": 1, "k": "s"}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<InternalOptionalFlatteningKOrJBesideMap>(
+            r#"{"t": "V", "k": "s", "J": 1}"#,
+        )
+        .is_ok(),
+        serde_json::from_str::<OptionalKOrJBesideMap>(r#"{"J": 1, "k": "s"}"#).is_ok(),
+        serde_json::from_str::<OptionalKOrJBesideMap>(r#"{"k": "s", "J": 1}"#).is_ok(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_enum_nested_in_an_optional_flattened_field_beside_a_map_has_no_key_order_error() {
+    let expected: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![vec![Vec::new(); 6]; 5];
+    let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
+        errors_on_every_target::<OptionalFlatteningKOrJBesideMap>(),
+        errors_on_every_target::<OptionalInternalFlatteningKOrJBesideMap>(),
+        errors_on_every_target::<OptionalUntaggedFlatteningKOrJBesideMap>(),
+        errors_on_every_target::<InternalOptionalFlatteningKOrJBesideMap>(),
+        errors_on_every_target::<OptionalKOrJBesideMap>(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+// The opposite: the same enum flattened straight into the parent, as an `Option`, still takes
+// its key from the parent's map, so the order still decides what the map reads (pinned beside a
+// reader of `k` above); beside a map of `Value` serde reads either order, and the derive reports
+// it all the same (conservative, as for any first-only enum beside a map).
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalExternalKOrJBesideMap {
+    #[serde(flatten)]
+    external: Option<ExternalKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn an_optional_external_enum_flattened_straight_beside_a_map_is_still_a_key_order_error() {
+    let expected: Vec<Vec<ReverseCodeGenError>> =
+        key_order_on_every_target("OptionalExternalKOrJBesideMap", "external", &["J", "k"]);
+    let actual: Vec<Vec<ReverseCodeGenError>> =
+        errors_on_every_target::<OptionalExternalKOrJBesideMap>();
+    assert_eq!(expected, actual);
+}
+
+// Conservative: an untagged enum whose later variant reads any map falls back to it when the
+// nested enum's variant fails, so serde reads either order, but the derive reports the nested
+// enum all the same.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntaggedFlatteningKOrJOrAny {
+    V {
+        #[serde(flatten)]
+        e: ExternalKOrJ,
+    },
+    W {},
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct UntaggedFlatteningKOrJOrAnyBesideMap {
+    #[serde(flatten)]
+    u: UntaggedFlatteningKOrJOrAny,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn an_untagged_fallback_reading_any_map_is_conservatively_a_key_order_error() {
+    let expected: ([bool; 2], Vec<Vec<ReverseCodeGenError>>) = (
+        [true, true],
+        key_order_on_every_target("UntaggedFlatteningKOrJOrAnyBesideMap", "u.V.e", &["J", "k"]),
+    );
+    let actual: ([bool; 2], Vec<Vec<ReverseCodeGenError>>) = (
+        [
+            serde_json::from_str::<UntaggedFlatteningKOrJOrAnyBesideMap>(r#"{"J": 1, "k": "s"}"#)
+                .is_ok(),
+            serde_json::from_str::<UntaggedFlatteningKOrJOrAnyBesideMap>(r#"{"k": "s", "J": 1}"#)
+                .is_ok(),
+        ],
+        errors_on_every_target::<UntaggedFlatteningKOrJOrAnyBesideMap>(),
+    );
+    assert_eq!(expected, actual);
+}

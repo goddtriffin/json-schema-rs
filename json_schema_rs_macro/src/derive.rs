@@ -1640,8 +1640,8 @@ fn enum_flattened_keys_expr(
 
 /// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
 /// the map under `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a
-/// struct variant with a flattened field, or a newtype variant (its payload may flatten one).
-/// serde buffers the map for an internally tagged enum (`internal_tag`), an untagged one, or
+/// struct variant with a flattened field, or a newtype variant (its payload, `Option`s stripped,
+/// may flatten one). serde buffers the map for an internally tagged enum (`internal_tag`), an untagged one, or
 /// one with an untagged variant (even a skipped one); an internally tagged variant reads the
 /// copy without the tag, an untagged one reads it whole, and an externally or adjacently tagged
 /// variant reads its payload from under its own key, so it holds none. Empty when no variant
@@ -1685,7 +1685,16 @@ fn buffered_variant_keys(
                 quote! { #support::VariantReads::Struct(#spec) }
             }
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                let ty: Type = replace_self(&schema_type(&unnamed.unnamed[0])?, name);
+                // serde reads an `Option` payload from the copy as `Some` of its inner type
+                // (`deserialize_option` on a map), and its error is the variant's.
+                let field: &Field = &unnamed.unnamed[0];
+                let mut ty: Type = schema_type(field)?;
+                if field_str_attr(field, "with")?.is_none() {
+                    while is_option_type(&ty) {
+                        ty = optional_inner_type(&ty).clone();
+                    }
+                }
+                let ty: Type = replace_self(&ty, name);
                 quote! {
                     #support::VariantReads::Newtype(
                         <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
@@ -1744,7 +1753,16 @@ fn enum_spec_body(
         let shape: TokenStream2 = match &variant.fields {
             Fields::Unit => quote! { #support::VariantShape::Unit },
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                let ty: Type = replace_self(&schema_type(&unnamed.unnamed[0])?, name);
+                // serde reads an `Option` payload from the copy as `Some` of its inner type
+                // (`deserialize_option` on a map), and its error is the variant's.
+                let field: &Field = &unnamed.unnamed[0];
+                let mut ty: Type = schema_type(field)?;
+                if field_str_attr(field, "with")?.is_none() {
+                    while is_option_type(&ty) {
+                        ty = optional_inner_type(&ty).clone();
+                    }
+                }
+                let ty: Type = replace_self(&ty, name);
                 quote! {
                     #support::VariantShape::Newtype {
                         schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with,
