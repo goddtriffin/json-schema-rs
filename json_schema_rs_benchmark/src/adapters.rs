@@ -401,12 +401,15 @@ fn codegen_typify(schema_text: &str) -> Result<String, AdapterError> {
     let schema: schemars::schema::RootSchema = serde_json::from_str(schema_text)
         .map_err(|e: serde_json::Error| AdapterError::SchemaParse(e.to_string()))?;
     let mut settings: typify::TypeSpaceSettings = typify::TypeSpaceSettings::default();
-    settings.with_struct_builder(true);
+    settings.map_typespace_settings(|typespace| typespace.with_struct_builder(true));
     let mut type_space: typify::TypeSpace = typify::TypeSpace::new(&settings);
     type_space
         .add_root_schema(schema)
         .map_err(|e: typify::Error| AdapterError::Codegen(e.to_string()))?;
-    pretty_print(type_space.to_stream())
+    let tokens: proc_macro2::TokenStream = type_space
+        .to_stream()
+        .map_err(|e: typify::Error| AdapterError::Codegen(e.to_string()))?;
+    pretty_print(tokens)
 }
 
 /// schemafy codegen as `schemafy_lib::Generator::generate` performs it, from the schema text

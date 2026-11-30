@@ -242,7 +242,7 @@ _cli_time() {
 # instance is a compat failure and is not timed.
 _cli_reverse() {
     local raw_dir="$1" work="$2" tool="$3" fid="$4" fdir="$5"
-    local model_dir gen cmd emitted rc=0 err instance checked=0 out
+    local model_dir gen cmd run_dir emitted rc=0 err instance checked=0 out
     shift 5
     model_dir="$(reverse_model_dir "${tool}" "${fid}")"
     gen=""
@@ -265,9 +265,11 @@ _cli_reverse() {
     fi
 
     cmd="$(reverse_codegen_cmd "${tool}" "${fid}" "${model_dir}")"
+    run_dir="$(reverse_codegen_dir "${tool}")"
+    run_dir="${run_dir:-${PWD}}"
     emitted="${work}/${tool}__${fid//\//__}__reverse_codegen.json"
     rc=0
-    run_cmd_offline "${cmd}" > "${emitted}" 2> "${emitted}.err" || rc=$?
+    (cd "${run_dir}" && run_cmd_offline "${cmd}") > "${emitted}" 2> "${emitted}.err" || rc=$?
     if [[ "${rc}" -ne 0 ]]; then
         _cli_fail "${raw_dir}" "${tool}" "${fid}" reverse_codegen \
             "exit ${rc}: $(_failure_summary < "${emitted}.err")"
@@ -295,7 +297,7 @@ _cli_reverse() {
             "not measured: the fixture has no valid instance to check the emitted schema against"
         return 0
     fi
-    _cli_time "${raw_dir}" "${tool}" "${fid}" reverse_codegen zero "${cmd}"
+    (cd "${run_dir}" && _cli_time "${raw_dir}" "${tool}" "${fid}" reverse_codegen zero "${cmd}")
 }
 
 # _write_startup_fixture <work dir>: write the startup-baseline fixture (a draft-07 object schema
@@ -430,13 +432,20 @@ ${fixtures}"
     trap - EXIT
 }
 
-# _locked_version <crate> [lock file]: the version a lock file (default: the workspace's
-# Cargo.lock) resolved for <crate> ("unknown" if absent; the first entry when several versions are
-# locked).
+# _locked_version <crate> [lock file]: the version of <crate> the benchmark crate links, as a lock
+# file (default: the workspace's Cargo.lock) resolved it ("unknown" if absent). When several
+# versions are locked (a competitor's own dependency can link an older one, e.g. typify's typespace
+# links an older jsonschema), it is the one the benchmark crate (json-schema-rs-benchmark or
+# json-schema-rs-benchmark-isolated) depends on, which Cargo.lock names as "<crate> <version>".
 _locked_version() {
     awk -v name="$1" '
-        $0 == "name = \"" name "\"" { getline; gsub(/version = |"/, ""); print; found = 1; exit }
-        END { if (!found) print "unknown" }' "${2:-${REPO_ROOT}/Cargo.lock}"
+        /^name = / { in_bench = ($0 ~ /^name = "json-schema-rs-benchmark(-isolated)?"$/) }
+        in_bench && $0 ~ "^ \"" name " [^ ]+\",$" {
+            direct = $2; gsub(/[",]/, "", direct)
+        }
+        $0 == "name = \"" name "\"" && !found { getline; gsub(/version = |"/, ""); first = $0; found = 1 }
+        END { if (direct != "") print direct; else if (found) print first; else print "unknown" }' \
+        "${2:-${REPO_ROOT}/Cargo.lock}"
 }
 
 # _profile_cargo <subcommand> [cargo args...]: run a cargo build or bench with the benchmark

@@ -52,7 +52,7 @@ models-shard-5 = { path = "models/shard_5" }
 models-shard-6 = { path = "models/shard_6" }
 models-shard-7 = { path = "models/shard_7" }
 corvus-json-schema = "0.2.2"
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.63.2", default-features = false }
 peak_alloc = "0.3.0"
 prettyplease = "0.3.0"
 quote = "1.0.47"

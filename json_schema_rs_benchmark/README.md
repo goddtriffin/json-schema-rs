@@ -193,7 +193,9 @@ when a linked crate (`jsonschema`, `typify`, `boon`, `valico`, `jsonschema-valid
 `isolated/Cargo.lock`) is behind crates.io, or when an npm (`@sourcemeta/jsonschema`, `ajv`,
 `ajv-draft-04`, `quicktype`, `json-schema-to-typescript`, `zod`, `ts-json-schema-generator`) or PyPI
 (`jsonschema`, `fastjsonschema`, `datamodel-code-generator`, `pydantic`) competitor's pin is behind
-the registry. For a crate, bump the version in its `Cargo.toml` and run `cargo update -p <crate>` (with
+the registry. A crate's version is the one the benchmark crate itself links; a competitor's own
+dependency may lock an older copy (typify's `typespace` links an older `jsonschema`), which is not
+checked. For a crate, bump the version in its `Cargo.toml` and run `cargo update -p <crate>` (with
 `--manifest-path isolated/Cargo.toml` for the isolated crates); the driver installs the matching CLI
 on the next run. For npm, `npm install --save-exact <package>@<version>` in
 `competitors/node/`; for PyPI, `uv add <package>==<version>` in `competitors/python/`.
