@@ -821,16 +821,27 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     let schema_expr: TokenStream2 = match &data_struct.fields {
         Fields::Named(named) => {
             let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
-            let keys: Vec<LitStr> = struct_taken_keys(named.named.iter(), rule)?;
-            flattened_keys = Some(quote! {
-                #support::FlattenedKeys { keys: &[#(#keys),*], first_only: false }
-            });
             let spec: TokenStream2 = object_spec(
                 &name,
+                &name.to_string(),
                 named.named.iter(),
                 rule,
                 serde_has(attrs, "default")?,
             )?;
+            flattened_keys = Some(
+                if let Some(keys) = struct_taken_keys(named.named.iter(), rule)? {
+                    flattened_keys_literal(&keys, false)
+                } else {
+                    quote! {
+                        static SPEC: #support::ObjectSpec = #spec;
+                        #support::object_flattened_keys(
+                            visiting,
+                            <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                            &SPEC,
+                        )
+                    }
+                },
+            );
             quote! {
                 static SPEC: #support::ObjectSpec = #spec;
                 #support::object_schema(generator, &SPEC)
@@ -871,21 +882,35 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     ))
 }
 
+/// A constant `FlattenedKeys` of `keys`, taking only the first found when `first_only`, with no
+/// nested enum.
+fn flattened_keys_literal(keys: &[LitStr], first_only: bool) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    quote! {
+        #support::FlattenedKeys {
+            keys: &[#(#keys),*],
+            first_only: #first_only,
+            nested: ::std::vec::Vec::new(),
+        }
+    }
+}
+
 /// The keys serde takes out of its parent's map when it reads a struct of the named fields
 /// `fields` (keys named by `rule`) under `#[serde(flatten)]`: every name and alias of a field it
-/// reads, as `deserialize_struct` takes them, or none when a field is flattened itself, since
-/// serde then reads the struct with `deserialize_map`, which takes nothing.
+/// reads, as `deserialize_struct` takes them, or `None` when a field is flattened itself, since
+/// serde then reads the struct with `deserialize_map`, which takes nothing (its keys are then
+/// `object_flattened_keys`, which reports the enums flattened inside it).
 fn struct_taken_keys<'a>(
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<RenameRule>,
-) -> SynResult<Vec<LitStr>> {
+) -> SynResult<Option<Vec<LitStr>>> {
     let mut keys: Vec<LitStr> = Vec::new();
     for field in fields {
         if serde_skipped(&field.attrs)? {
             continue;
         }
         if serde_flag(&field.attrs, "flatten")? {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let span = field
             .ident
@@ -894,7 +919,7 @@ fn struct_taken_keys<'a>(
         keys.push(LitStr::new(&field_property_key(field, rule)?, span));
         keys.extend(serde_aliases(&field.attrs, span)?);
     }
-    Ok(keys)
+    Ok(Some(keys))
 }
 
 /// `schema_expr` (statements ending in a `JsonSchema` expression) with the container's `$id`,
@@ -1014,6 +1039,7 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
 /// fields become flatten entries, merged into the object by the library.
 fn object_spec<'a>(
     name: &Ident,
+    label: &str,
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<RenameRule>,
     container_default: bool,
@@ -1035,8 +1061,13 @@ fn object_spec<'a>(
                 field.ty.clone()
             };
             let ty: Type = replace_self(&ty, name);
+            let field_name: String = field
+                .ident
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string);
             flattens.push(quote! {
                 #support::FlattenSpec {
+                    field: #field_name,
                     schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
                     keys: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
                     optional: #optional,
@@ -1048,6 +1079,7 @@ fn object_spec<'a>(
     }
     Ok(quote! {
         #support::ObjectSpec {
+            name: #label,
             fields: &[#(#field_specs),*],
             flattens: &[#(#flattens),*],
             closed: true,
@@ -1457,9 +1489,7 @@ fn expand_enum_to_json_schema(
         content.as_deref(),
         untagged,
     )?;
-    let flattened_keys: TokenStream2 = quote! {
-        #support::FlattenedKeys { keys: &[#(#keys),*], first_only: #first_only }
-    };
+    let flattened_keys: TokenStream2 = flattened_keys_literal(&keys, first_only);
     let variants: Vec<&Variant> = data_enum
         .variants
         .iter()
@@ -1615,6 +1645,7 @@ fn enum_spec_body(
                     rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rule);
                 let spec: TokenStream2 = object_spec(
                     name,
+                    &format!("{name}::{}", variant.ident),
                     named.named.iter(),
                     variant_rule,
                     serde_has(&variant.attrs, "default")?,
