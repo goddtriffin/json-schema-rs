@@ -2540,13 +2540,16 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A fragment-only `id` opens no resource (#375), so the nested `$schema` names nothing:
+    /// the subschema is read as the draft-4 root reads it, where `#a` is the anchor `a`.
     #[test]
-    fn a_nested_draft_04_subschema_with_a_fragment_id_keeps_its_id() {
+    fn a_nested_draft_04_subschema_with_a_fragment_id_is_read_as_its_parent_and_becomes_an_anchor()
+    {
         let nested: Value = json!({"$schema": DRAFT_04, "id": "#a", "type": "integer"});
         let expected: Value = json!({
             "$schema": DRAFT_2020_12,
             "type": "object",
-            "$defs": {"Inlined": {"properties": {"r": nested.clone()}}},
+            "$defs": {"Inlined": {"properties": {"r": {"$anchor": "a", "type": "integer"}}}},
             "properties": {"s": {"$ref": "#/$defs/Inlined"}}
         });
         let actual: Value = model(

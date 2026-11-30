@@ -1175,9 +1175,8 @@ fn may_name_draft4_metaschema(bytes: &[u8]) -> bool {
 /// The dialect of a schema object of `parent` that is an embedded schema resource with a
 /// `$schema` naming a standard metaschema (2020-12 core §8.1.1: a resource may name its own
 /// dialect), with `settings`' overrides applied; `None` for any other object, and always
-/// `None` when `settings` forces a draft. Mirrors the registry: the resource is the one the
-/// enclosing draft's id keyword (`$id`, or draft 4's `id`) opens, unless a draft-4–7 `$ref`
-/// beside it makes the id ignored.
+/// `None` when `settings` forces a draft. The resource is the one [`embedded_spec_version`]
+/// says.
 fn embedded_dialect(
     map: &serde_json::Map<String, Value>,
     parent: Dialect,
@@ -1194,21 +1193,38 @@ fn embedded_dialect(
     )
 }
 
+/// Whether a schema object of `parent`, below its document's root, is the root of an embedded
+/// schema resource, the one place its own `$schema` may name its dialect (2020-12 core §8.1.1).
+/// Mirrors the registry: `id_of` gives the string a key holds, and `parent`'s id keyword
+/// (`$id`, or draft 4's `id`; a `$id` names nothing in draft 4) opens a resource when the part
+/// of that id before `#` is not empty (a fragment-only id such as `#a`, `#` or `""` changes no
+/// base URI), unless a `$ref` beside it makes `parent` ignore that identifier (drafts 4 to 7).
+/// The parser, the registry's reading of `$schema` and reverse codegen switch dialects exactly
+/// here.
+pub(crate) fn opens_embedded_resource<'a>(
+    parent: Dialect,
+    has_ref: bool,
+    id_of: impl FnOnce(&'static str) -> Option<&'a str>,
+) -> bool {
+    !(parent.ref_siblings == RefSiblings::Ignored && has_ref)
+        && id_of(parent.id_keyword())
+            .is_some_and(|id: &str| !id.split_once('#').map_or(id, |(uri, _)| uri).is_empty())
+}
+
 /// The draft that `map`, a schema object of `parent` below its document's root, is read in by
 /// its own `$schema` (see [`embedded_dialect`], before any settings): the `$schema` names a
-/// draft, `parent`'s id keyword (`$id`, or draft 4's `id`) is a string, and no draft-4–7 `$ref`
-/// beside it makes `parent` ignore that identifier. `None` when `map` is read in `parent`.
+/// draft and `map` opens an embedded resource ([`opens_embedded_resource`]). `None` when `map`
+/// is read in `parent`.
 pub(crate) fn embedded_spec_version(
     map: &serde_json::Map<String, Value>,
     parent: Dialect,
 ) -> Option<SpecVersion> {
     let version: SpecVersion =
         SpecVersion::from_schema_uri(map.get("$schema").and_then(Value::as_str)?)?;
-    if parent.ref_siblings == RefSiblings::Ignored && map.contains_key("$ref") {
-        return None;
-    }
-    map.get(parent.id_keyword()).filter(|id| id.is_string())?;
-    Some(version)
+    opens_embedded_resource(parent, map.contains_key("$ref"), |key: &str| {
+        map.get(key).and_then(Value::as_str)
+    })
+    .then_some(version)
 }
 
 /// Whether `root`, a document of `dialect` whose root needs no draft-4 normalisation, embeds
@@ -4146,6 +4162,22 @@ mod tests {
         }});
         let schema: Schema = Schema::try_from(&raw).expect("parse schema");
         let actual: serde_json::Value = serde_json::to_value(&schema).expect("serialize");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_schema_with_a_fragment_only_id_is_not_a_resource_of_its_own() {
+        let ids: [&str; 3] = ["#a", "#", ""];
+        let expected: [bool; 3] = [true; 3];
+        let actual: [bool; 3] = ids.map(|id: &str| {
+            let raw: serde_json::Value = serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "items": {"$schema": DRAFT4, "$id": id, "minimum": 0, "exclusiveMinimum": true}
+            });
+            // A fragment-only `$id` opens no resource, so the subschema stays draft 7, where a
+            // boolean `exclusiveMinimum` is invalid.
+            Schema::try_from(&raw).is_err()
+        });
         assert_eq!(expected, actual);
     }
 
