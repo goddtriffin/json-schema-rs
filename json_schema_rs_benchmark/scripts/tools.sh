@@ -47,6 +47,8 @@
 #   reverse_model_check <tool> <model_dir>   -> 0 if the generated models are usable (define the
 #                                       root model; TypeScript type-checks), else print why
 #   reverse_codegen_cmd <tool> <fixture id> <model_dir>   -> ECHO the reverse-codegen command line
+#   reverse_codegen_dir <tool>       -> directory the reverse-codegen command runs from, or nothing
+#                                       (the caller's)
 #   run_cmd <command_line>           -> execute a command line produced by the functions above
 #   run_cmd_offline <command_line>   -> same, with network access denied where supported
 #   offline_supported                -> true when run_cmd_offline can deny network access
@@ -572,6 +574,16 @@ reverse_model_check() {
             echo "unknown reverse-codegen tool '$1'" ;;
     esac
     return 1
+}
+
+# reverse_codegen_dir <tool>: echo the directory <tool>'s reverse-codegen command runs from, or
+# nothing for the caller's. ts-json-schema-generator's default `types: ["node"]` resolves
+# @types/node from the working directory, so it runs from competitors/node, which declares
+# @types/node as that environment: as from the project of a user who has it installed.
+reverse_codegen_dir() {
+    case "$1" in
+        ts-json-schema-generator) _node_dir ;;
+    esac
 }
 
 # reverse_codegen_cmd <tool> <fixture id> <model_dir>: echo the command line printing the JSON
