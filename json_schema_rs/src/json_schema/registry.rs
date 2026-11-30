@@ -13,10 +13,13 @@
 //!    an unknown keyword is not a schema position, so an `$id` inside it is not an identifier.
 //! 2. **Resolution.** Each `$ref` is resolved against its resource's base URI (RFC 3986,
 //!    [`Uri::resolve`]); the fragment is a JSON Pointer from the target resource's root or an
-//!    anchor name. A URI that no loaded document defines is loaded: an embedded standard
-//!    metaschema, a document given to the [`RegistryBuilder`], or one the [`Retrieve`]r
-//!    returns; the loaded document is discovered in turn, and the loop repeats until every
-//!    `$ref` is resolved.
+//!    anchor name. A URI that no loaded document defines waits until every `$ref` of the
+//!    documents loaded so far is resolved (a pointer `$ref` there into an unknown keyword may
+//!    still declare it), then is loaded: an embedded standard metaschema, a document given to
+//!    the [`RegistryBuilder`], or one the [`Retrieve`]r returns; the loaded document is
+//!    discovered in turn, and the loop repeats until every `$ref` is resolved. A pointer `$ref`
+//!    in a document loaded later comes too late for a `$ref` already taken back, so that case
+//!    still depends on order (#412).
 //! 3. **Targets outside the typed model.** A `$ref` may point into a value the typed model
 //!    keeps as raw JSON (an unknown keyword, `examples`, a keyword the model does not hold).
 //!    That value is parsed into a [`Schema`] once, at build time, and kept by the registry.
@@ -928,6 +931,9 @@ struct Builder<'a, 'b> {
     discovered_unknown: HashSet<(usize, Vec<String>)>,
     /// `$ref`s waiting to be resolved, in discovery order.
     pending: VecDeque<PendingRef>,
+    /// `$ref`s to a URI no resource had when they were taken from `pending`, in that order.
+    /// See [`Builder::build`].
+    deferred: VecDeque<PendingRef>,
     /// Documents that could not be fetched, by URI, so each is tried once.
     fetch_failed: HashMap<Uri, RegistryError>,
     /// Every problem found so far, in the order found.
@@ -1014,6 +1020,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             detached_at: HashMap::new(),
             discovered_unknown: HashSet::new(),
             pending: VecDeque::new(),
+            deferred: VecDeque::new(),
             fetch_failed: HashMap::new(),
             errors: Vec::new(),
             walks: Vec::new(),
@@ -1038,14 +1045,25 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         // Failed `$ref`s whose location is still to be found: (error index, walk, visit).
         let mut unlocated: Vec<(usize, usize, usize)> = Vec::new();
-        while let Some(pending) = self.pending.pop_front() {
+        // A `$ref` to a URI no resource has yet is deferred; one is taken back, loading what it
+        // names, only once every `$ref` of the documents at hand is resolved, so a pointer `$ref`
+        // in them entering an unknown keyword declares its ids first whatever the order (#388).
+        // One in a document loaded later can come too late (#412).
+        loop {
+            let (pending, may_load): (PendingRef, bool) = match self.pending.pop_front() {
+                Some(pending) => (pending, false),
+                None => match self.deferred.pop_front() {
+                    Some(pending) => (pending, true),
+                    None => break,
+                },
+            };
             let walk_visit: Option<(usize, usize)> = match pending.origin {
                 RefOrigin::Walk { walk, visit } => Some((walk, visit)),
                 RefOrigin::Located(_) => None,
             };
             // Resolving may record other problems first (a document it loads), so the error's
             // index is taken after.
-            if let Err(error) = self.resolve_pending(pending) {
+            if let Err(error) = self.resolve_pending(pending, may_load) {
                 if let Some((walk, visit)) = walk_visit {
                     unlocated.push((self.errors.len(), walk, visit));
                 }
@@ -1571,23 +1589,45 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .unwrap_or_default()
     }
 
-    /// Resolves one queued `$ref` (once per resource and `$ref` string), loading the document
-    /// it names when no resource has that URI yet.
-    fn resolve_pending(&mut self, pending: PendingRef) -> Result<(), RegistryError> {
+    /// Resolves one queued `$ref` (once per resource and `$ref` string). When no resource has
+    /// its URI yet, it is deferred unless `may_load`, in which case the document it names is
+    /// loaded.
+    fn resolve_pending(
+        &mut self,
+        pending: PendingRef,
+        may_load: bool,
+    ) -> Result<(), RegistryError> {
         if self.registry.resources[pending.scope.0]
             .refs
             .contains_key(&pending.ref_str)
         {
             return Ok(());
         }
+        let target_uri: Result<Uri, String> = resolve_uri(
+            &self.registry.resources[pending.scope.0].uri,
+            &pending.ref_str,
+        );
+        let known: Option<Scope> = match &target_uri {
+            Ok(target_uri) => {
+                let known: Option<Scope> = self.by_uri.get(&without_fragment(target_uri)).copied();
+                // No resource has the URI yet: wait until the documents at hand have no `$ref`
+                // left, as a pointer `$ref` resolved later may still enter the unknown keyword
+                // that declares it.
+                if known.is_none() && !may_load {
+                    self.deferred.push_back(pending);
+                    return Ok(());
+                }
+                known
+            }
+            Err(_) => None,
+        };
         let ref_str: &str = &pending.ref_str;
         // A walk's `$ref` gets its location only if it fails (see `Builder::replay`).
         let location: String = match pending.origin {
             RefOrigin::Located(location) => location,
             RefOrigin::Walk { .. } => String::new(),
         };
-        let target_uri: Uri = resolve_uri(&self.registry.resources[pending.scope.0].uri, ref_str)
-            .map_err(|reason| RegistryError::UnresolvableRef {
+        let target_uri: Uri = target_uri.map_err(|reason| RegistryError::UnresolvableRef {
             ref_str: ref_str.to_string(),
             location: location.clone(),
             target: ref_str.to_string(),
@@ -1600,48 +1640,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             target: target_uri.to_string(),
             reason,
         };
-        let known: Option<Scope> = self.by_uri.get(&resource_uri).copied();
         let resource: Scope = if let Some(scope) = known {
             scope
         } else {
             let referrer: Dialect = self.registry.resources[pending.scope.0].dialect;
-            let parsed: Option<usize> = self.parsed_by_uri.get(&resource_uri).copied();
-            match parsed {
-                Some(index) if !self.parsed_added[index] => {
-                    // Added under its retrieval URI; discovery registers its root `$id`.
-                    self.parsed_added[index] = true;
-                    let (uri, document): (Uri, SchemaRef<'a>) =
-                        self.parsed_documents[index].clone();
-                    self.add_document(
-                        uri,
-                        DocumentRoot::Borrowed(document),
-                        Some(referrer),
-                        Some(RegistryDocumentKind::Parsed),
-                    );
-                }
-                // Added already, yet not under this URI: its `$id` was a duplicate.
-                Some(_) => {}
-                None => {
-                    let schema: Arc<Schema> = self
-                        .fetch(&resource_uri, Some(referrer.spec_version))
-                        .map_err(|e| unresolvable(e.to_string()))?;
-                    let metaschema: bool = METASCHEMAS
-                        .iter()
-                        .any(|(known, _)| *known == resource_uri.as_str());
-                    let kind: Option<RegistryDocumentKind> =
-                        (!metaschema).then_some(RegistryDocumentKind::Loaded);
-                    self.add_document(
-                        resource_uri.clone(),
-                        DocumentRoot::Owned(schema),
-                        Some(referrer),
-                        kind,
-                    );
-                }
-            }
-            self.by_uri
-                .get(&resource_uri)
-                .copied()
-                .ok_or_else(|| unresolvable("no schema resource has this URI".to_string()))?
+            self.load(&resource_uri, referrer).map_err(unresolvable)?
         };
         let fragment: String = match target_uri.fragment() {
             Some(fragment) => fragment
@@ -1675,6 +1678,48 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .refs
             .insert(pending.ref_str, target);
         Ok(())
+    }
+
+    /// Loads the document `resource_uri` names (a parsed document given to the builder, an
+    /// embedded metaschema, or a given or retrieved one) for a `$ref` in a resource of
+    /// `referrer`, and returns the resource with that URI; the error is why there is none.
+    fn load(&mut self, resource_uri: &Uri, referrer: Dialect) -> Result<Scope, String> {
+        let parsed: Option<usize> = self.parsed_by_uri.get(resource_uri).copied();
+        match parsed {
+            Some(index) if !self.parsed_added[index] => {
+                // Added under its retrieval URI; discovery registers its root `$id`.
+                self.parsed_added[index] = true;
+                let (uri, document): (Uri, SchemaRef<'a>) = self.parsed_documents[index].clone();
+                self.add_document(
+                    uri,
+                    DocumentRoot::Borrowed(document),
+                    Some(referrer),
+                    Some(RegistryDocumentKind::Parsed),
+                );
+            }
+            // Added already, yet not under this URI: its `$id` was a duplicate.
+            Some(_) => {}
+            None => {
+                let schema: Arc<Schema> = self
+                    .fetch(resource_uri, Some(referrer.spec_version))
+                    .map_err(|e| e.to_string())?;
+                let metaschema: bool = METASCHEMAS
+                    .iter()
+                    .any(|(known, _)| *known == resource_uri.as_str());
+                let kind: Option<RegistryDocumentKind> =
+                    (!metaschema).then_some(RegistryDocumentKind::Loaded);
+                self.add_document(
+                    resource_uri.clone(),
+                    DocumentRoot::Owned(schema),
+                    Some(referrer),
+                    kind,
+                );
+            }
+        }
+        self.by_uri
+            .get(resource_uri)
+            .copied()
+            .ok_or_else(|| "no schema resource has this URI".to_string())
     }
 
     /// Walks `pointer` from `document`'s root, tracking the scope, and returns the target of
@@ -3046,14 +3091,294 @@ mod tests {
     }
 
     #[test]
-    fn ref_by_id_resolved_before_any_pointer_reaches_the_container_is_unresolvable() {
+    fn ref_by_id_resolved_before_any_pointer_reaches_the_container_finds_the_entry() {
         let schema: Value = json!({
             "x": {"S": {"$id": "https://example.com/s", "type": "string"}, "T": {}},
             "allOf": [{"$ref": "https://example.com/s"}, {"$ref": "#/x/T"}]
         });
-        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
-        let expected: Result<Vec<bool>, Vec<RegistryError>> =
-            Err(vec![not_retrieved("https://example.com/s", "/allOf/0")]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The schema of #388 in the dialect `schema_uri` (none: 2020-12), declaring the entry's id
+    /// with `id_keyword`: property `a` refs `refs[0]`, `b` refs `refs[1]`.
+    fn id_and_pointer_refs(schema_uri: Option<&str>, id_keyword: &str, refs: [&str; 2]) -> Value {
+        let mut schema: Value = json!({
+            "x-defs": {"R": {id_keyword: "https://example.com/r", "type": "string"}},
+            "properties": {"a": {"$ref": refs[0]}, "b": {"$ref": refs[1]}}
+        });
+        if let (Some(uri), Value::Object(o)) = (schema_uri, &mut schema) {
+            o.insert("$schema".to_string(), json!(uri));
+        }
+        schema
+    }
+
+    #[test]
+    fn ref_by_id_into_an_unknown_keyword_resolves_in_either_order_in_every_dialect() {
+        let dialects: [(Option<&str>, &str); 5] = [
+            (None, "$id"),
+            (Some("https://json-schema.org/draft/2019-09/schema"), "$id"),
+            (Some("http://json-schema.org/draft-07/schema#"), "$id"),
+            (Some("http://json-schema.org/draft-06/schema#"), "$id"),
+            (Some("http://json-schema.org/draft-04/schema#"), "id"),
+        ];
+        let instances: [Value; 4] = [
+            json!({"a": "s", "b": "t"}),
+            json!({"a": 1}),
+            json!({"b": 1}),
+            json!({}),
+        ];
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/r", "#/x-defs/R"],
+            ["#/x-defs/R", "https://example.com/r"],
+        ];
+        let mut actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = Vec::new();
+        for (schema_uri, id_keyword) in dialects {
+            for refs in orders {
+                let schema: Value = id_and_pointer_refs(schema_uri, id_keyword, refs);
+                actual.push(unknown_keyword_verdicts(&schema, &instances));
+            }
+        }
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            vec![Ok(vec![true, false, false, true]); 10];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_into_an_unknown_keyword_wins_over_a_given_document_in_either_order() {
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/r", "#/x-defs/R"],
+            ["#/x-defs/R", "https://example.com/r"],
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let schema: JsonSchema = parse(&id_and_pointer_refs(None, "$id", *refs));
+                let registry: Registry<'_> = Registry::builder()
+                    .document("https://example.com/r", json!({"type": "integer"}))
+                    .build(&schema)
+                    .map_err(RegistryErrors::into_vec)?;
+                let compiled: CompiledSchema =
+                    CompiledSchema::new(&registry).expect("compile schema");
+                Ok(vec![
+                    compiled.is_valid(&json!({"a": "s", "b": "t"})),
+                    compiled.is_valid(&json!({"a": 1})),
+                ])
+            })
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![Ok(vec![true, false]); 2];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_to_a_nested_resource_or_anchor_in_an_unknown_keyword_resolves_in_every_order() {
+        let orders: Vec<Vec<&'static str>> = every_order(
+            &[
+                "https://example.com/n",
+                "https://example.com/r#s",
+                "https://example.com/r#/$defs/M",
+            ],
+            "#/x-defs/R",
+        );
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let all_of: Vec<Value> = refs.iter().map(|r| json!({"$ref": r})).collect();
+                let schema: Value = json!({
+                    "x-defs": {"R": {
+                        "$id": "https://example.com/r",
+                        "$defs": {
+                            "N": {"$id": "n", "minLength": 1},
+                            "S": {"$anchor": "s", "type": "string"},
+                            "M": {"maxLength": 2}
+                        }
+                    }},
+                    "allOf": all_of
+                });
+                unknown_keyword_verdicts(&schema, &[json!("ab"), json!(""), json!("abc"), json!(1)])
+            })
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            vec![Ok(vec![true, false, false, false]); 6];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_fragment_id_in_an_unknown_keyword_resolves_before_the_pointer() {
+        let schema: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "x-defs": {"R": {
+                "$id": "https://example.com/r",
+                "definitions": {"S": {"$id": "#s", "type": "string"}}
+            }},
+            "allOf": [{"$ref": "https://example.com/r#s"}, {"$ref": "#/x-defs/R"}]
+        });
+        let actual: Result<Vec<bool>, Vec<RegistryError>> =
+            unknown_keyword_verdicts(&schema, &[json!("s"), json!(1)]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Ok(vec![true, false]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_entered_only_through_another_unknown_keyword_resolves_in_every_order() {
+        // `x-b` is entered only by the `$ref` inside `A`, which `x-a` declares once the pointer
+        // enters it: `https://example.com/b` needs both rounds.
+        let orders: Vec<Vec<&'static str>> = every_order(
+            &["https://example.com/b", "https://example.com/a", "#/x-a/A"],
+            "#/$defs/any",
+        );
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let all_of: Vec<Value> = refs.iter().map(|r| json!({"$ref": r})).collect();
+                let schema: Value = json!({
+                    "x-a": {"A": {
+                        "$id": "https://example.com/a",
+                        "properties": {"q": {"$ref": "json-schema:///#/x-b/B"}}
+                    }},
+                    "x-b": {"B": {"$id": "https://example.com/b", "minimum": 2}},
+                    "$defs": {"any": {}},
+                    "allOf": all_of
+                });
+                unknown_keyword_verdicts(
+                    &schema,
+                    &[json!(3), json!(1), json!({"q": 3}), json!({"q": 1})],
+                )
+            })
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            vec![Ok(vec![true, false, true, false]); 6];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_by_id_into_an_unknown_keyword_no_pointer_enters_is_unresolvable_in_either_order() {
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/s", "#/y/T"],
+            ["#/y/T", "https://example.com/s"],
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let schema: Value = json!({
+                    "x": {"S": {"$id": "https://example.com/s", "type": "string"}},
+                    "y": {"T": {}},
+                    "allOf": [{"$ref": refs[0]}, {"$ref": refs[1]}]
+                });
+                unknown_keyword_verdicts(&schema, &[])
+            })
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![
+            Err(vec![not_retrieved("https://example.com/s", "/allOf/0")]),
+            Err(vec![not_retrieved("https://example.com/s", "/allOf/1")]),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Known limit (#412): the pointer `$ref` entering the unknown keyword sits in a document
+    /// loaded later (`https://example.com/e`). When the `$ref` by `$id` is taken back first, no
+    /// pointer has entered `x-defs` yet, so it is loaded and fails. Whoever fixes #412 flips the
+    /// second expectation to `Ok`.
+    #[test]
+    fn ref_by_id_entered_only_from_a_loaded_document_is_still_order_dependent() {
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/e", "https://example.com/r"],
+            ["https://example.com/r", "https://example.com/e"],
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = orders
+            .iter()
+            .map(|refs| {
+                let schema: JsonSchema = parse(&json!({
+                    "$id": "https://example.com/root",
+                    "x-defs": {"R": {"$id": "https://example.com/r", "type": "string"}},
+                    "properties": {"a": {"$ref": refs[0]}, "b": {"$ref": refs[1]}}
+                }));
+                let documents: HashMap<String, Value> = HashMap::from([(
+                    "https://example.com/e".to_string(),
+                    json!({"$ref": "https://example.com/root#/x-defs/R"}),
+                )]);
+                let registry: Registry<'_> = Registry::builder()
+                    .retriever(documents)
+                    .build(&schema)
+                    .map_err(RegistryErrors::into_vec)?;
+                let compiled: CompiledSchema =
+                    CompiledSchema::new(&registry).expect("compile schema");
+                Ok(vec![
+                    compiled.is_valid(&json!({"a": "s", "b": "t"})),
+                    compiled.is_valid(&json!({"a": 1})),
+                    compiled.is_valid(&json!({"b": 1})),
+                ])
+            })
+            .collect();
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![
+            Ok(vec![true, false, false]),
+            Err(vec![RegistryError::UnresolvableRef {
+                ref_str: "https://example.com/r".to_string(),
+                location: "/properties/a".to_string(),
+                target: "https://example.com/r".to_string(),
+                reason: "could not retrieve \"https://example.com/r\": no in-memory document for \"https://example.com/r\""
+                    .to_string(),
+            }]),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn stray_id_beside_an_entered_entry_wins_over_a_given_document_in_either_order() {
+        let orders: [[&str; 2]; 2] = [
+            ["https://example.com/r", "#/x-meta/Other"],
+            ["#/x-meta/Other", "https://example.com/r"],
+        ];
+        let verdicts = |refs: [&str; 2]| -> Result<Vec<bool>, Vec<RegistryError>> {
+            let schema: JsonSchema = parse(&json!({
+                "x-meta": {
+                    "stray": {"$id": "https://example.com/r", "type": "string"},
+                    "Other": {}
+                },
+                "x-other": {"Other": {}},
+                "properties": {"a": {"$ref": refs[0]}, "b": {"$ref": refs[1]}}
+            }));
+            let registry: Registry<'_> = Registry::builder()
+                .document("https://example.com/r", json!({"type": "integer"}))
+                .build(&schema)
+                .map_err(RegistryErrors::into_vec)?;
+            let compiled: CompiledSchema = CompiledSchema::new(&registry).expect("compile schema");
+            Ok(vec![
+                compiled.is_valid(&json!({"a": "s", "b": "s"})),
+                compiled.is_valid(&json!({"a": 1, "b": 1})),
+            ])
+        };
+        // No pointer enters `x-meta` (only `x-other`): the stray `$id` declares nothing and the
+        // document wins.
+        let unentered: Result<Vec<bool>, Vec<RegistryError>> =
+            verdicts(["https://example.com/r", "#/x-other/Other"]);
+        let mut actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            orders.iter().map(|refs| verdicts(*refs)).collect();
+        actual.push(unentered);
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+            Ok(vec![false, true]),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deferred_ref_error_is_reported_after_the_errors_of_the_documents_at_hand() {
+        let schema: JsonSchema = parse(&json!({
+            "properties": {"a": {"$ref": "https://nowhere/x"}, "b": {"$ref": "#/nope"}}
+        }));
+        let actual: Result<(), Vec<RegistryError>> = build_error(&schema);
+        let expected: Result<(), Vec<RegistryError>> = Err(vec![
+            RegistryError::RefTargetNotSchema {
+                ref_str: "#/nope".to_string(),
+                location: "/properties/b".to_string(),
+                target: "json-schema:///#/nope".to_string(),
+            },
+            not_retrieved("https://nowhere/x", "/properties/a"),
+        ]);
         assert_eq!(expected, actual);
     }
 
