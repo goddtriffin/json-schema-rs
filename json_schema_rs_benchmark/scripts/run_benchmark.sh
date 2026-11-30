@@ -510,7 +510,7 @@ check_competitor_versions() {
     # Non-Rust competitors: the lock file's pin must equal the registry's latest release.
     local package
     for package in @sourcemeta/jsonschema ajv ajv-draft-04 quicktype json-schema-to-typescript zod \
-        ts-json-schema-generator; do
+        ts-json-schema-generator @types/node; do
         locked="$(npm_locked_version "${package}")"
         latest="$(npm view "${package}" version 2>/dev/null || true)"
         if [[ -z "${latest}" ]]; then

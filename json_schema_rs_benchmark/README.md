@@ -240,7 +240,8 @@ emits pydantic, and json-schema-to-typescript, which emits TypeScript), `schema_
 (in-process only; not for `jsonschema-macros`, whose schemas compile when the benchmark is built),
 `validate_valid`, `validate_invalid`, `reverse_codegen` (language-native models → JSON Schema:
 `#[derive(ToJsonSchema)]`'s `T::json_schema()`, schemars' `schema_for!`, pydantic's
-`model_json_schema()`, zod v4's `z.toJSONSchema`, ts-json-schema-generator's CLI), and the
+`model_json_schema()`, zod v4's `z.toJSONSchema`, ts-json-schema-generator's CLI, which runs from
+`competitors/node`, so its timing includes resolving `@types/node`), and the
 generated-types operations (ours only, in-process): the fixture's instance deserialized into the
 types our codegen generates for its schema, `deserialize_valid` (plain `serde_json::from_str` of
 the root type), `try_from_valid` and `try_from_invalid` (the root type's

@@ -577,10 +577,9 @@ reverse_model_check() {
 }
 
 # reverse_codegen_dir <tool>: echo the directory <tool>'s reverse-codegen command runs from, or
-# nothing for the caller's. ts-json-schema-generator type-checks its input with
-# `types: ["node"]` by default, and TypeScript resolves that from the working directory, so it
-# runs from competitors/node, where @types/node is installed: as from the project of a user who
-# has it installed.
+# nothing for the caller's. ts-json-schema-generator's default `types: ["node"]` resolves
+# @types/node from the working directory, so it runs from competitors/node, which declares
+# @types/node as that environment: as from the project of a user who has it installed.
 reverse_codegen_dir() {
     case "$1" in
         ts-json-schema-generator) _node_dir ;;
