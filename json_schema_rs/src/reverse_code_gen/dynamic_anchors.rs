@@ -357,7 +357,7 @@ fn subschemas<'a>(
 }
 
 /// The placeholder document bases deep enough for every `$id` in `roots`.
-fn bases(roots: &[&Value]) -> resource_uri::Placed {
+pub(super) fn bases(roots: &[&Value]) -> resource_uri::Placed {
     let mut ids: Vec<&str> = Vec::new();
     let mut objects: usize = 0;
     let mut stack: Vec<&Value> = roots.to_vec();
