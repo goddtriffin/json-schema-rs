@@ -1448,6 +1448,14 @@ fn expand_enum_to_json_schema(
         (None, _, false) => quote! { #support::Tagging::External },
     };
     let internal: bool = tag.is_some() && content.is_none() && !untagged;
+    let keys: Vec<LitStr> = enum_taken_keys(
+        data_enum,
+        rule,
+        tag.as_deref(),
+        content.as_deref(),
+        untagged,
+    )?;
+    let flattened_keys: TokenStream2 = quote! { &[#(#keys),*] };
     let variants: Vec<&Variant> = data_enum
         .variants
         .iter()
@@ -1479,7 +1487,7 @@ fn expand_enum_to_json_schema(
             container.id.as_deref(),
             &body,
             Some(&with_container(&container, &flattened)),
-            None,
+            Some(&flattened_keys),
         ));
     }
     for variant in &variants {
@@ -1513,8 +1521,46 @@ fn expand_enum_to_json_schema(
         container.id.as_deref(),
         &with_container(&container, &body),
         flattened.as_ref(),
-        None,
+        Some(&flattened_keys),
     ))
+}
+
+/// The keys serde takes out of its parent's map when it reads the enum `data_enum` (variant
+/// names under `rule`) under `#[serde(flatten)]`. Externally tagged, `deserialize_enum` takes
+/// the entry of the variant it reads, which may be any name or alias of a variant it reads, so
+/// all of them; adjacently tagged, `deserialize_struct` takes the tag and the content. An
+/// internally tagged or untagged enum, or one with an untagged variant (even a skipped one,
+/// as serde splits the variants there), reads a buffered copy of the map and takes nothing.
+fn enum_taken_keys(
+    data_enum: &syn::DataEnum,
+    rule: Option<RenameRule>,
+    tag: Option<&str>,
+    content: Option<&str>,
+    untagged: bool,
+) -> SynResult<Vec<LitStr>> {
+    let span: proc_macro2::Span = proc_macro2::Span::call_site();
+    for variant in &data_enum.variants {
+        if serde_flag(&variant.attrs, "untagged")? {
+            return Ok(Vec::new());
+        }
+    }
+    match (tag, content) {
+        _ if untagged => Ok(Vec::new()),
+        (Some(tag), Some(content)) => Ok(vec![LitStr::new(tag, span), LitStr::new(content, span)]),
+        (Some(_), None) => Ok(Vec::new()),
+        (None, _) => {
+            let mut keys: Vec<LitStr> = Vec::new();
+            for variant in &data_enum.variants {
+                if serde_skipped(&variant.attrs)? {
+                    continue;
+                }
+                let span: proc_macro2::Span = variant.ident.span();
+                keys.push(LitStr::new(&variant_external_name(variant, rule)?, span));
+                keys.extend(serde_aliases(&variant.attrs, span)?);
+            }
+            Ok(keys)
+        }
+    }
 }
 
 /// Statements building the enum's schema through the library's `enum_schema` from a static

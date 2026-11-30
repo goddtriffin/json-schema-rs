@@ -885,3 +885,203 @@ fn a_flattened_count_beside_overlapping_required_aliases_is_an_unflattenable_key
         "{errors:?}"
     );
 }
+
+// An externally tagged enum takes the key of the variant it reads (any name or alias of a
+// variant serde reads), an adjacently tagged one its tag and content.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalK {
+    #[serde(rename = "k")]
+    K(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalKBesideSecondK {
+    #[serde(flatten)]
+    external: ExternalK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_an_external_variant_key_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<ExternalKBesideSecondK>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<ExternalKBesideSecondK>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalKOrJ {
+    #[serde(rename = "k")]
+    K(u8),
+    J(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalKOrJBesideSecondK {
+    #[serde(flatten)]
+    external: ExternalKOrJ,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_of_a_multi_variant_external_enum_agrees_with_serde() {
+    let instances: [Value; 4] = [
+        json!({"k": 1}),
+        json!({"J": 1}),
+        json!({}),
+        json!({"k": "s"}),
+    ];
+    let expected: Vec<[Vec<bool>; 2]> =
+        serde_verdicts_on::<ExternalKOrJBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    let actual: Vec<[Vec<bool>; 2]> =
+        schema_verdicts_on::<ExternalKOrJBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(dead_code)]
+enum ExternalAliasedK {
+    #[serde(alias = "k")]
+    J(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalAliasedKBesideSecondK {
+    #[serde(flatten)]
+    external: ExternalAliasedK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_an_external_variant_alias_agrees_with_serde() {
+    let instances: [Value; 3] = [json!({"k": 1}), json!({"j": 1}), json!({})];
+    let expected: Vec<[Vec<bool>; 2]> =
+        serde_verdicts_on::<ExternalAliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    let actual: Vec<[Vec<bool>; 2]> =
+        schema_verdicts_on::<ExternalAliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    assert_eq!(expected, actual);
+}
+
+// A variant serde never reads takes no key.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalSkippedK {
+    #[serde(rename = "k", skip_deserializing)]
+    K(u8),
+    J(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalSkippedKBesideSecondK {
+    #[serde(flatten)]
+    external: ExternalSkippedK,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_skipped_variant_key_agrees_with_serde() {
+    let instances: [Value; 4] = [
+        json!({"J": 1, "k": 1}),
+        json!({"k": 1}),
+        json!({"J": 1}),
+        json!({}),
+    ];
+    let expected: Vec<[Vec<bool>; 2]> = serde_verdicts::<ExternalSkippedKBesideSecondK>(&instances);
+    let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<ExternalSkippedKBesideSecondK>(&instances);
+    assert_eq!(expected, actual);
+}
+
+// An enum with an untagged variant reads a buffered copy of the map and takes no key.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalKOrUntagged {
+    #[serde(rename = "k")]
+    K(u8),
+    #[serde(untagged)]
+    U(String),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalKOrUntaggedBesideSecondK {
+    #[serde(flatten)]
+    external: ExternalKOrUntagged,
+    #[serde(flatten)]
+    second: SecondK,
+}
+
+#[test]
+fn a_flattened_struct_requiring_a_key_an_enum_with_an_untagged_variant_reads_agrees_with_serde() {
+    let instances: [Value; 3] = k_instances();
+    let expected: Vec<[Vec<bool>; 2]> =
+        serde_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    let actual: Vec<[Vec<bool>; 2]> =
+        schema_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "c")]
+#[expect(dead_code)]
+enum Adjacent {
+    A(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct SecondT {
+    t: String,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct SecondC {
+    c: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AdjacentBesideSecondT {
+    #[serde(flatten)]
+    adjacent: Adjacent,
+    #[serde(flatten)]
+    second: SecondT,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AdjacentBesideSecondC {
+    #[serde(flatten)]
+    adjacent: Adjacent,
+    #[serde(flatten)]
+    second: SecondC,
+}
+
+#[test]
+fn a_flattened_struct_requiring_an_adjacent_tag_or_content_agrees_with_serde() {
+    let instances: [Value; 4] = [
+        json!({"t": "A", "c": 1}),
+        json!({"t": "A"}),
+        json!({"c": 1}),
+        json!({}),
+    ];
+    assert_eq!(
+        serde_verdicts_on::<AdjacentBesideSecondT>(&UNEVALUATED_TARGETS, &instances),
+        schema_verdicts_on::<AdjacentBesideSecondT>(&UNEVALUATED_TARGETS, &instances)
+    );
+    assert_eq!(
+        serde_verdicts_on::<AdjacentBesideSecondC>(&UNEVALUATED_TARGETS, &instances),
+        schema_verdicts_on::<AdjacentBesideSecondC>(&UNEVALUATED_TARGETS, &instances)
+    );
+}

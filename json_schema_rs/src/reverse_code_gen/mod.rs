@@ -104,9 +104,12 @@ pub trait ToJsonSchema {
     /// A derived struct with no flattened field of its own takes every name and alias of the
     /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
     /// struct, a `from` type and a `Box` take what the type they read as takes (`visiting` holds
-    /// the newtypes on the way, so one that holds itself ends the walk). Everything else takes
-    /// none, the default: a map or a struct that flattens is read with `deserialize_map`, which
-    /// takes nothing.
+    /// the newtypes on the way, so one that holds itself ends the walk). A derived externally
+    /// tagged enum takes every name and alias of the variants it reads (`deserialize_enum` takes
+    /// the entry of the variant it finds), and an adjacently tagged one its tag and content
+    /// (`deserialize_struct`). Everything else takes none, the default: a map, a struct that
+    /// flattens, an internally tagged or untagged enum and an enum with an untagged variant read
+    /// the map whole (`deserialize_map`, or a buffered copy), which takes nothing.
     #[doc(hidden)]
     fn json_schema_flattened_keys(visiting: &mut Vec<&'static str>) -> &'static [&'static str] {
         let _ = visiting;
