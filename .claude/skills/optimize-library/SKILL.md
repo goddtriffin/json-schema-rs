@@ -7,13 +7,13 @@ description: Use when asked to optimize json-schema-rs ("optimize the library", 
 
 Each run ships **one measured improvement as one PR**, then waits for the maintainer to merge it before starting the next. Targets are found by measuring `main` every time, never from a stored list: recorded findings drift.
 
-Follow the `contribution-guide` skill and CLAUDE.md as for any change. This skill adds what is specific to performance work.
+Follow the `contribution-guide` skill and AGENTS.md as for any change. This skill adds what is specific to performance work.
 
 ## Priorities
 
 1. **Correctness is a constraint, not a trade-off.** Same verdicts, same errors, same generated behaviour, same suite and differential results. A faster wrong answer is a bug.
 2. **Speed**, then **memory**, then **generated code size**. When two conflict, the earlier one wins: a much faster design is worth somewhat more memory.
-3. **Valid instances first.** When a design speeds one path at the other's cost, the valid instance wins (CLAUDE.md, *Priorities*). Branches that `anyOf` / `oneOf` / `if` / `not` / `contains` reject inside a valid instance count as the valid path. An invalid instance may cost more, but only by a bounded factor: check that the extra work is proportional (no super-linear blow-up), and that `is_valid` still stops at the first failure. A PR that trades this way says so in its *Performance* section.
+3. **Valid instances first.** When a design speeds one path at the other's cost, the valid instance wins (AGENTS.md, *Priorities*). Branches that `anyOf` / `oneOf` / `if` / `not` / `contains` reject inside a valid instance count as the valid path. An invalid instance may cost more, but only by a bounded factor: check that the extra work is proportional (no super-linear blow-up), and that `is_valid` still stops at the first failure. A PR that trades this way says so in its *Performance* section.
 4. **No lost functionality.** A trade against a higher priority needs the benchmark to show its cost is negligible.
 
 ## Workflow
@@ -28,12 +28,12 @@ Follow the `contribution-guide` skill and CLAUDE.md as for any change. This skil
 4. **Verify**, in this order:
    - `make lint test`;
    - `make benchmark_smoke`, if a benchmark cell could break;
-   - `make benchmark`, once, last; `make differential` too unless the change cannot affect correctness (CLAUDE.md, requirement 3).
-5. **Open the PR** with the *Performance* section from `target/benchmark-quick/report.md` (CLAUDE.md, *Pull request body*), then stop until it is merged.
+   - `make benchmark`, once, last; `make differential` too unless the change cannot affect correctness (AGENTS.md, requirement 3).
+5. **Open the PR** with the *Performance* section from `target/benchmark-quick/report.md` (AGENTS.md, *Pull request body*), then stop until it is merged.
 
 **When an idea does not pan out, try hard before abandoning it.** Find out why it failed (measure where the cost actually went), then try alternatives: the same idea in another layer, another data layout, the lenses below. Often the first attempt targets the wrong layer or carries one fixable mistake. Abandon the effort only when no alternative moves the needles; then close its issue with the measurements and record in design.md why the idea was rejected.
 
-Where what you learn goes (CLAUDE.md, *Where knowledge goes*):
+Where what you learn goes (AGENTS.md, *Where knowledge goes*):
 - **A finding that will not land in this PR** (it needs a design decision, is too big, or is another target): a GitHub issue with its numbers. Never tracker issues.
 - **Why the PR chose its design, or why an idea was rejected:** design.md, in the same PR.
 - **This skill:** only advice that stays true (a rule, a lens, a place to look). Never findings or numbers.

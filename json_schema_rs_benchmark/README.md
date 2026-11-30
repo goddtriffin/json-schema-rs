@@ -5,7 +5,7 @@ libraries on the same fixtures and marks a per-category winner. This crate is a 
 member and is **not published** (`publish = false`).
 
 > Running `make benchmark` and putting its report in the PR body is a **hard requirement** for
-> every PR that can change performance or generated output. See the repository [CLAUDE.md](../CLAUDE.md).
+> every PR that can change performance or generated output. See the repository [AGENTS.md](../AGENTS.md).
 
 ## Run it
 
@@ -149,7 +149,7 @@ with the 1.5% gate it found every A/B cell in three of four. A process costs abo
 its warm-up and measurement time (`--nresamples 1` saves about 0.015 s of it: `compare` reads only
 the raw samples, so criterion's bootstrap is unused). A cell that moved
 but runs only code the PR did not touch is still noise; the PR body counts only cells on changed
-code paths (see CLAUDE.md).
+code paths (see AGENTS.md).
 
 The generated-types cells (see *What it measures*) come from each side's own build of
 `isolated/`'s `generated-types` feature: that side's codegen generates the types, which link that

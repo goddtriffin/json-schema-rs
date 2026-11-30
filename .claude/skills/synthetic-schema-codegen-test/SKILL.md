@@ -1,17 +1,17 @@
 ---
 name: synthetic-schema-codegen-test
-description: Sets up synthetic tests for jsonschemars codegen by creating a dummy Rust crate, generating Rust from JSON Schema definitions, analyzing compilation issues, and documenting findings in todo.txt with minimal viable examples. Use when running codegen analysis on external schemas, setting up regression test harnesses, or adding new bug entries to todo.txt.
+description: Sets up synthetic tests for jsonschemars codegen by creating a dummy Rust crate, generating Rust from JSON Schema definitions, analyzing compilation issues, and filing each finding as a GitHub issue with a minimal viable example. Use when running codegen analysis on external schemas or setting up regression test harnesses.
 ---
 
 # Synthetic Schema Codegen Test
 
 Automates setup of a synthetic test harness: dummy crate,
-`jsonschemars generate rust`, build analysis, and todo.txt updates. Use this
+`jsonschemars generate rust`, build analysis, and one GitHub issue per finding. Use this
 when analyzing codegen issues from external JSON Schema sources.
 
 ## Synthetic Data Only
 
-**For every issue added to todo.txt, create synthetic minimal viable bug data.**
+**For every issue filed, create synthetic minimal viable bug data.**
 Do not use real schemas from external sources (e.g. user-provided files). Use
 placeholder schemas that reproduce the same error type. Example:
 `{"type":"object","properties":{"x":{"type":"string"}}}` instead of referencing
@@ -26,7 +26,7 @@ Create a lib crate at the desired location (e.g. `schema_models/`):
 - **Cargo.toml**: Use the latest Rust edition and rust-version (match the
   json-schema-rs workspace), path deps to json-schema-rs workspace
 - **Lints**: Copy strict Rust and Clippy settings from workspace root
-  [Cargo.toml](Cargo.toml)
+  [Cargo.toml](../../../Cargo.toml)
 - **lib.rs**: `pub mod generated;`
 
 ### 2. Run jsonschemars CLI
@@ -48,15 +48,15 @@ categorized by tool:
 - `cargo fmt --check` — formatting deviations
 
 Capture and group errors by kind and tool. Cross-reference with
-[design.md](design.md).
+[design.md](../../../design.md).
 
-### 4. Update todo.txt
+### 4. File GitHub issues
 
-For each issue category, append an entry with a **minimal viable example
-(MVE)**:
+For each issue category, file one GitHub issue (AGENTS.md, *Where knowledge
+goes*) with a **minimal viable example (MVE)**:
 
 ```
-- [Codegen bug] <Category>: <brief description>.
+Codegen bug: <Category>: <brief description>.
   MVE:
     Input: <minimal synthetic JSON Schema - not real data>
     Current: <what codegen emits today>
@@ -74,8 +74,7 @@ For each issue category, append an entry with a **minimal viable example
 
 ## Key Files
 
-- CLI: [jsonschemars/src/cli/generate.rs](jsonschemars/src/cli/generate.rs)
+- CLI: [jsonschemars/src/cli/generate.rs](../../../jsonschemars/src/cli/generate.rs)
 - Rust backend:
-  [json_schema_rs/src/code_gen/rust_backend.rs](json_schema_rs/src/code_gen/rust_backend.rs)
-- Design: [design.md](design.md)
-- Todo list: [todo.txt](todo.txt)
+  [json_schema_rs/src/code_gen/rust_backend.rs](../../../json_schema_rs/src/code_gen/rust_backend.rs)
+- Design: [design.md](../../../design.md)

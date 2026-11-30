@@ -3,6 +3,8 @@
 Please include a summary of the change and which issue is fixed.
 Please also include relevant motivation and context.
 
+- [ ] Docs updated per [AGENTS.md, *Documentation*](https://github.com/goddtriffin/json-schema-rs/blob/main/AGENTS.md#documentation), or no doc change needed
+
 ## JSON Schema spec parity
 
 Official-suite tests that failed on `main` and pass with this PR (most relevant groups by keyword and draft, with counts; compliance/coverage change per draft from `json_schema_rs_differential/results.md`). `n/a` if nothing changed.
