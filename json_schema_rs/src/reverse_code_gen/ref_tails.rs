@@ -21,7 +21,7 @@
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;
-use super::dialect::Source;
+use super::dialect::{Source, entered_data, holds_list, subschema_position};
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
@@ -334,9 +334,12 @@ impl<'d> Document<'d> {
             self.collect_refs(map, index, resource, walk, || here(&steps, at));
             for (key, child) in map {
                 let Some(position) = position(source, self.target_table, key) else {
-                    if !self.defines(source, key)
-                        && matches!(child, Value::Object(_) | Value::Array(_))
-                    {
+                    let data: bool = if in_unknown {
+                        entered_data(self.target, source, key)
+                    } else {
+                        self.defines(source, key)
+                    };
+                    if !data && matches!(child, Value::Object(_) | Value::Array(_)) {
                         if in_unknown {
                             steps.push((at, Step::Key(key)));
                             stack.push((child, steps.len() - 1, resource, source, true));
@@ -356,9 +359,7 @@ impl<'d> Document<'d> {
                 let here: usize = steps.len();
                 steps.push((at, Step::Key(key)));
                 match child {
-                    Value::Array(items)
-                        if position != SubschemaPosition::Single || key == "items" =>
-                    {
+                    Value::Array(items) if holds_list(key, position) => {
                         for (item_index, item) in items.iter().enumerate() {
                             steps.push((here, Step::Index(item_index)));
                             stack.push((item, steps.len() - 1, resource, source, false));
@@ -776,15 +777,7 @@ impl<'d> Document<'d> {
 /// Where `key` holds subschemas, per the keyword table of `source`, then the target's (the
 /// conversion writes `additionalItems`, which 2020-12 lacks).
 fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<SubschemaPosition> {
-    source
-        .dialect
-        .keyword(key)
-        .and_then(|keyword| keyword.subschemas)
-        .or_else(|| {
-            target_table?
-                .keyword(key)
-                .and_then(|keyword| keyword.subschemas)
-        })
+    subschema_position(key, source.dialect, target_table)
 }
 
 /// Whether the URI fragment `fragment` is a JSON Pointer holding a token the conversion may

@@ -10,6 +10,7 @@ mod dialect;
 mod dynamic_anchors;
 mod error;
 mod generated;
+mod inlined_unknown_keywords;
 mod recursive_refs;
 mod ref_tails;
 mod resource_uri;
@@ -1828,14 +1829,27 @@ impl Scope {
             Some(format!("{body_ref}{}", pointer_to_fragment(&pointer)))
         };
         let document: std::cell::OnceCell<serde_json::Value> = std::cell::OnceCell::new();
-        let rewrite = |schema: &mut JsonSchema| {
-            rewrite_inlined_refs(schema, keywords, &standalone, &document, &resolve);
+        let reading: inlined_unknown_keywords::Reading =
+            inlined_unknown_keywords::Reading::new(target);
+        let entered: Vec<Vec<String>> =
+            inlined_unknown_keywords::entered_keywords(&standalone, reading);
+        let rewrite = |schema: &mut JsonSchema, location: &[String]| {
+            let inlined: Inlined<'_> = Inlined {
+                keywords,
+                reading,
+                standalone: &standalone,
+                document: &document,
+                entered: &entered,
+            };
+            rewrite_inlined_refs(schema, location, &inlined, &resolve);
         };
-        rewrite(&mut flat);
+        rewrite(&mut flat, &[]);
         for (definition, index) in hoisted.into_iter().zip(indices.iter().copied()) {
             let mut body: Schema = definition.body;
             if let Some(object) = body.as_object_mut() {
-                rewrite(object);
+                let location: Vec<String> =
+                    unknown_keywords::tokens_of(definition.pointer.trim_start_matches('#'));
+                rewrite(object, &location);
                 dynamic_anchors::moved_anchors(RefNode::Typed(object), target, &mut kept);
                 self.definitions[index].declares_identifier = declares_identifier(object, target);
             }
@@ -1933,9 +1947,24 @@ fn refers_to_own_body(schema: &mut JsonSchema, keywords: &[&str]) -> bool {
     found
 }
 
-/// Rewrites the refs (those of `keywords`) in `schema`, part of the inlined `standalone` (as
-/// JSON in `document`, once read), outside nested resources, for which `resolve` returns a new
-/// value.
+/// The standalone schema [`SchemaGenerator::inline_subschema`] inlines, as
+/// [`rewrite_inlined_refs`] reads it.
+struct Inlined<'a> {
+    /// The reference keywords to rewrite (see [`inlined_reference_keywords`]).
+    keywords: &'a [&'a str],
+    standalone: &'a JsonSchema,
+    /// `standalone` as JSON, once read.
+    document: &'a std::cell::OnceCell<serde_json::Value>,
+    /// The locations of its unknown keywords a ref enters (see [`inlined_unknown_keywords`]).
+    entered: &'a [Vec<String>],
+    /// How the model and the target read the keywords inside them.
+    reading: inlined_unknown_keywords::Reading,
+}
+
+/// Rewrites the refs (those of `inlined.keywords`) in `schema`, the part of the inlined
+/// standalone at `location` (JSON Pointer tokens), outside nested resources, for which `resolve`
+/// returns a new value. The refs of the schemas inside the unknown keywords a ref enters are
+/// refs too (see [`inlined_unknown_keywords`]), so they are rewritten the same way.
 ///
 /// A rewritten `$recursiveRef` no longer reads `#`, the one value 2019-09 defines it for, and
 /// the inlined body is no resource root, so it is written as the `$ref` it acts as in the
@@ -1948,28 +1977,56 @@ fn refers_to_own_body(schema: &mut JsonSchema, keywords: &[&str]) -> bool {
 /// [`recursive_anchor_errors`] and is left as written.
 fn rewrite_inlined_refs(
     schema: &mut JsonSchema,
-    keywords: &[&str],
-    standalone: &JsonSchema,
-    document: &std::cell::OnceCell<serde_json::Value>,
+    location: &[String],
+    inlined: &Inlined<'_>,
     resolve: &impl Fn(&str) -> Option<String>,
 ) {
-    if keywords.contains(&"$recursiveRef") {
-        let is_static = |reference: &str| -> bool {
-            if resolve(reference).is_none() {
-                return false;
-            }
-            let Some(pointer) = same_document_pointer(reference) else {
-                return false;
-            };
-            let document: &serde_json::Value = document.get_or_init(|| to_json(standalone));
-            document
-                .pointer(&pointer)
-                .is_some_and(|target: &serde_json::Value| {
-                    pointer.is_empty()
-                        || !has_recursive_anchor(document)
-                        || !has_recursive_anchor(target)
-                })
+    let keywords: &[&str] = inlined.keywords;
+    let recursive: bool = keywords.contains(&"$recursiveRef");
+    let is_static = |reference: &str| -> bool {
+        if resolve(reference).is_none() {
+            return false;
+        }
+        let Some(pointer) = same_document_pointer(reference) else {
+            return false;
         };
+        let document: &serde_json::Value =
+            inlined.document.get_or_init(|| to_json(inlined.standalone));
+        document
+            .pointer(&pointer)
+            .is_some_and(|target: &serde_json::Value| {
+                pointer.is_empty()
+                    || !has_recursive_anchor(document)
+                    || !has_recursive_anchor(target)
+            })
+    };
+    for entered in inlined.entered {
+        let Some(value) = inlined_unknown_keywords::value_at(schema, location, entered) else {
+            continue;
+        };
+        inlined_unknown_keywords::for_each_entered_schema(
+            value,
+            inlined.reading,
+            &mut |object: &mut serde_json::Map<String, serde_json::Value>| {
+                if recursive
+                    && object
+                        .get("$recursiveRef")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(is_static)
+                {
+                    recursive_ref_as_ref(object);
+                }
+                for keyword in keywords {
+                    if let Some(serde_json::Value::String(reference)) = object.get_mut(*keyword)
+                        && let Some(resolved) = resolve(reference)
+                    {
+                        *reference = resolved;
+                    }
+                }
+            },
+        );
+    }
+    if recursive {
         static_recursive_refs_as_refs(schema, &is_static);
     }
     for_each_ref_of(schema, true, keywords, &mut |reference: &mut String| {
@@ -3439,6 +3496,12 @@ fn for_each_ref(
 }
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
+///
+/// The value of an unknown keyword (one 2020-12 does not define) is read only for the
+/// generator's own refs (provisional and resource refs): [`SchemaGenerator::inline_subschema`]
+/// writes them into the schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so
+/// they resolve and keep their definitions alive like any other. A ref a user wrote there may
+/// be data, so it is not visited.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     skip_resources: bool,
@@ -3447,6 +3510,7 @@ fn for_each_ref_of(
 ) {
     let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
     let mut stack: Vec<RefNode<'_>> = vec![RefNode::Typed(schema)];
+    let mut unknown: Vec<&mut serde_json::Value> = Vec::new();
     while let Some(node) = stack.pop() {
         match node {
             RefNode::Typed(current) => {
@@ -3462,6 +3526,8 @@ fn for_each_ref_of(
                         if let serde_json::Value::String(reference) = value {
                             visit(reference);
                         }
+                    } else if dialect.keyword(keyword).is_none() {
+                        unknown.push(value);
                     } else {
                         push_raw_subschemas(dialect, keyword, value, &mut stack);
                     }
@@ -3485,11 +3551,44 @@ fn for_each_ref_of(
                         if let serde_json::Value::String(reference) = value {
                             visit(reference);
                         }
+                    } else if dialect.keyword(keyword).is_none() {
+                        unknown.push(value);
                     } else {
                         push_raw_subschemas(dialect, keyword, value, &mut stack);
                     }
                 }
             }
+        }
+    }
+    while let Some(value) = unknown.pop() {
+        match value {
+            serde_json::Value::Object(object) => {
+                if skip_resources
+                    && object
+                        .get("$id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(resource_uri::starts_resource)
+                {
+                    continue;
+                }
+                for (keyword, value) in object.iter_mut() {
+                    match value {
+                        serde_json::Value::String(reference)
+                            if keywords.contains(&keyword.as_str())
+                                && (reference.starts_with(PROVISIONAL_REF_PREFIX)
+                                    || reference.starts_with(RESOURCE_REF_PREFIX)) =>
+                        {
+                            visit(reference);
+                        }
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                            unknown.push(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => unknown.extend(items.iter_mut()),
+            _ => {}
         }
     }
 }
@@ -20325,9 +20424,483 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The document of `standalone` as the root on `dialect`, or the errors. A ref inside an
-    /// unknown keyword is no schema position `inline_subschema` rewrites, so a standalone whose
-    /// refs chain through unknown keywords is generated as the root, where they read the same.
+    // --- The refs inside an entered unknown keyword move with the inlined standalone ---
+
+    /// `a` enters `x-defs`, whose `R` refs a string schema in its own `$defs` by a pointer from
+    /// the standalone's root.
+    fn ref_into_an_entered_keywords_own_defs() -> serde_json::Value {
+        serde_json::json!({
+            "x-defs": {"R": {
+                "$defs": {"S": {"type": "string"}},
+                "properties": {"v": {"$ref": "#/x-defs/R/$defs/S"}}
+            }},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        })
+    }
+
+    /// Instances whose `a.v` is a string, then an integer.
+    fn string_instances_of_a_v() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"a": {"v": "s"}}),
+            serde_json::json!({"a": {"v": 1}}),
+        ]
+    }
+
+    #[test]
+    fn a_ref_inside_an_entered_keyword_into_the_keyword_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &ref_into_an_entered_keywords_own_defs(),
+            &string_instances_of_a_v(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_inside_an_entered_keyword_into_the_keyword_points_into_the_inlined_body() {
+        let expected: serde_json::Value =
+            serde_json::json!({"$ref": "#/$defs/Inlined/x-defs/R/$defs/S"});
+        let actual: serde_json::Value = serde_json::to_value(
+            inlined_beside_root_property(
+                TargetDialect::Draft202012,
+                ref_into_an_entered_keywords_own_defs(),
+            )
+            .schema(),
+        )
+        .expect("json")["$defs"]["Inlined"]["x-defs"]["R"]["properties"]["v"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// `a` enters `x-defs`, whose `R` refs the string definition `S` of the standalone's
+    /// `container` (`$defs` or `definitions`).
+    fn ref_from_an_entered_keyword_into_a_definition(container: &str) -> serde_json::Value {
+        serde_json::json!({
+            container: {"S": {"type": "string"}},
+            "x-defs": {"R": {"$ref": format!("#/{container}/S")}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        })
+    }
+
+    /// Instances whose `a` is a string, then an integer.
+    fn string_instances_of_a() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({"a": "s"}), serde_json::json!({"a": 1})]
+    }
+
+    #[test]
+    fn a_ref_inside_an_entered_keyword_into_a_hoisted_definition_resolves_on_every_target() {
+        let expected: [Vec<UnknownKeywordOutcome>; 2] = [
+            agreeing_outcomes(&[true, false]),
+            agreeing_outcomes(&[true, false]),
+        ];
+        let actual: [Vec<UnknownKeywordOutcome>; 2] = ["$defs", "definitions"].map(|container| {
+            unknown_keyword_outcomes(
+                &ref_from_an_entered_keyword_into_a_definition(container),
+                &string_instances_of_a(),
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_inside_an_entered_keyword_into_a_hoisted_definition_resolves_in_openapi_30() {
+        let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        let generated: GeneratedSchema = inlined_beside_root_property(
+            TargetDialect::OpenApi30,
+            ref_from_an_entered_keyword_into_a_definition("$defs"),
+        );
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let actual: [Vec<String>; 2] =
+            [dangling_refs(&model), dangling_refs(&generated.to_value())];
+        assert_eq!(expected, actual);
+    }
+
+    /// The hoisted `S` (a string) shares its name with the generated integer definition `S`,
+    /// so it is written under another name, and the ref inside `x-defs` follows it.
+    #[test]
+    fn a_ref_inside_an_entered_keyword_follows_a_hoisted_definition_renamed_for_a_collision() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false, true, false]);
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!({"s": {"a": "s"}}),
+            serde_json::json!({"s": {"a": 1}}),
+            serde_json::json!({"b": 1}),
+            serde_json::json!({"b": "s"}),
+        ];
+        let actual: Vec<UnknownKeywordOutcome> = UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(*dialect));
+                let b: JsonSchema = generator.named_subschema("x::S", "S", |_| integer_schema());
+                let inlined: JsonSchema = generator.inline_subschema(
+                    serde_json::from_value(ref_from_an_entered_keyword_into_a_definition("$defs"))
+                        .expect("a schema"),
+                );
+                let generated: GeneratedSchema = generator
+                    .into_root_schema(object_schema(&[("b", b), ("s", inlined)]))
+                    .expect("generated");
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                (
+                    model_and_document_verdicts(&generated, &instances),
+                    [dangling_refs(&model), dangling_refs(&generated.to_value())],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `a` refs the definition `A`, whose `w` enters the `x-defs` of `A` itself, whose `R` refs a
+    /// string schema in its own `$defs` through `A`.
+    #[test]
+    fn a_ref_inside_an_entered_keyword_of_a_hoisted_definition_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "$defs": {"A": {
+                    "x-defs": {"R": {
+                        "$defs": {"S": {"type": "string"}},
+                        "properties": {"v": {"$ref": "#/$defs/A/x-defs/R/$defs/S"}}
+                    }},
+                    "properties": {"w": {"$ref": "#/$defs/A/x-defs/R"}}
+                }},
+                "properties": {"a": {"$ref": "#/$defs/A"}}
+            }),
+            &[
+                serde_json::json!({"a": {"w": {"v": "s"}}}),
+                serde_json::json!({"a": {"w": {"v": 1}}}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// `R`, entered by `a`, refs `S` in its own unknown keyword `x-more`, which refs the
+    /// definition `T`.
+    #[test]
+    fn a_ref_inside_an_unknown_keyword_nested_in_an_entered_one_resolves_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "$defs": {"T": {"type": "string"}},
+                "x-defs": {"R": {
+                    "x-more": {"S": {"$ref": "#/$defs/T"}},
+                    "properties": {"v": {"$ref": "#/x-defs/R/x-more/S"}}
+                }},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &string_instances_of_a_v(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_in_data_inside_an_entered_keyword_is_kept_as_written() {
+        let expected: serde_json::Value = serde_json::json!({"$ref": "#/x-m/note"});
+        let actual: serde_json::Value = serde_json::to_value(
+            inlined_beside_root_property(
+                TargetDialect::Draft202012,
+                data_ref_inside_an_entered_keyword(),
+            )
+            .schema(),
+        )
+        .expect("json")["$defs"]["Inlined"]["x-a"]["A"]["default"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// `R` under `x-defs` is a resource of its own, so its ref names its own `$defs`.
+    #[test]
+    fn a_ref_inside_a_resource_under_an_entered_keyword_is_kept_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "x-defs": {"R": {
+                    "$id": "https://example.com/r",
+                    "$defs": {"S": {"type": "string"}},
+                    "properties": {"v": {"$ref": "#/$defs/S"}}
+                }},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &string_instances_of_a_v(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// On 2019-09 the `$recursiveRef` to the root inside `x-defs` applies the standalone, so
+    /// `a.v.n` must be an integer; the standalone, the model and the document agree.
+    #[test]
+    fn a_recursive_ref_to_the_root_inside_an_entered_keyword_keeps_its_2019_09_verdicts() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 3];
+        let standalone: serde_json::Value = serde_json::json!({
+            "x-defs": {"R": {"properties": {"v": {"$recursiveRef": "#"}}}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}, "n": {"type": "integer"}}
+        });
+        let actual: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+            TargetDialect::Draft201909,
+            SCHEMA_2019_09,
+            &standalone,
+            &[
+                serde_json::json!({"a": {"v": {"n": 1}}}),
+                serde_json::json!({"a": {"v": {"n": "s"}}}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A standalone whose `x-defs/R`, entered by `a`, holds a ref to `T` under `keyword` (in a
+    /// list), where `T` sits in `x-defs`, or in `x-more` when `elsewhere` (entered by that ref
+    /// alone).
+    fn ref_under_keyword_in_an_entered_keyword(
+        keyword: &str,
+        schema: &serde_json::Value,
+        elsewhere: bool,
+    ) -> serde_json::Value {
+        let container: &str = if elsewhere { "x-more" } else { "x-defs" };
+        let mut standalone: serde_json::Value = serde_json::json!({
+            "x-defs": {"R": schema.clone()},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        });
+        standalone["x-defs"]["R"][keyword] =
+            serde_json::json!([{"$ref": format!("#/{container}/T")}]);
+        standalone[container]["T"] = serde_json::json!({"type": "string"});
+        standalone
+    }
+
+    /// The refs of a model and its document that dangle, then the document's verdicts.
+    type DanglingAndVerdicts = ([Vec<String>; 2], Vec<bool>);
+
+    /// For each of [`UNKNOWN_KEYWORD_TARGETS`], the refs of the model and the document of
+    /// `standalone` inlined as `s` that dangle, then the document's verdicts on `instances` (as
+    /// `s`) on a target before 2020-12.
+    fn dangling_refs_and_draft_verdicts(
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<DanglingAndVerdicts> {
+        UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let generated: GeneratedSchema =
+                    inlined_beside_root_property(*dialect, standalone.clone());
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let document: serde_json::Value = generated.to_value();
+                let verdicts: Vec<bool> =
+                    if dialect.spec_version() == Some(SpecVersion::Draft202012) {
+                        Vec::new()
+                    } else {
+                        instances
+                            .iter()
+                            .map(|instance: &serde_json::Value| {
+                                instance_is_valid(&document, &serde_json::json!({"s": instance}))
+                            })
+                            .collect()
+                    };
+                ([dangling_refs(&model), dangling_refs(&document)], verdicts)
+            })
+            .collect()
+    }
+
+    /// An array `items` inside an entered keyword is a list of schemas before 2020-12, as the
+    /// converter and the registry read it there, so its refs move with the standalone, and a ref
+    /// there enters another unknown keyword.
+    #[test]
+    fn a_ref_in_an_items_list_inside_an_entered_keyword_resolves_on_every_target() {
+        let draft: DanglingAndVerdicts = ([Vec::new(), Vec::new()], vec![true, false]);
+        let later: DanglingAndVerdicts = ([Vec::new(), Vec::new()], Vec::new());
+        let outcomes: Vec<DanglingAndVerdicts> = vec![
+            draft.clone(),
+            later.clone(),
+            later,
+            draft.clone(),
+            draft.clone(),
+            draft,
+        ];
+        let expected: [Vec<DanglingAndVerdicts>; 2] = [outcomes.clone(), outcomes];
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"a": ["s"]}),
+            serde_json::json!({"a": [1]}),
+        ];
+        let actual: [Vec<DanglingAndVerdicts>; 2] = [false, true].map(|elsewhere| {
+            dangling_refs_and_draft_verdicts(
+                &ref_under_keyword_in_an_entered_keyword(
+                    "items",
+                    &serde_json::json!({"type": "array"}),
+                    elsewhere,
+                ),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// A keyword 2020-12 defines that an older target does not (`examples`, `readOnly` and
+    /// `writeOnly` on draft 4, `readOnly` on draft 6) is unknown to the target's registry inside
+    /// an entered keyword, so a `{"$ref": ...}` in it is a schema whose ref moves with the
+    /// standalone, and enters another unknown keyword. `const` holds data for both readers on
+    /// every target (as the `enum` it becomes on draft 4), so neither instance equals its list
+    /// (see [`a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target`]).
+    #[test]
+    fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_resolves_on_every_target() {
+        let keywords: [(&str, [bool; 2]); 4] = [
+            ("examples", [true, false]),
+            ("readOnly", [true, false]),
+            ("writeOnly", [true, false]),
+            ("const", [false, false]),
+        ];
+        let expected: Vec<Vec<UnknownKeywordOutcome>> = keywords
+            .iter()
+            .flat_map(|(_, verdicts)| [agreeing_outcomes(verdicts), agreeing_outcomes(verdicts)])
+            .collect();
+        let actual: Vec<Vec<UnknownKeywordOutcome>> = keywords
+            .iter()
+            .flat_map(|(keyword, _)| {
+                [false, true].map(|elsewhere| {
+                    unknown_keyword_outcomes(
+                        &ref_under_keyword_in_an_entered_keyword(
+                            keyword,
+                            &serde_json::json!({"type": "string"}),
+                            elsewhere,
+                        ),
+                        &string_instances_of_a(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `const` of `R` in `document`, the `R` under the first `x-defs` found (as the `enum`
+    /// it becomes on draft 4).
+    fn const_of_r(document: &serde_json::Value) -> Option<serde_json::Value> {
+        let mut stack: Vec<&serde_json::Value> = vec![document];
+        while let Some(value) = stack.pop() {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(r) = map.get("x-defs").and_then(|defs| defs.get("R")) {
+                        return r
+                            .get("const")
+                            .or_else(|| r.get("enum").and_then(|members| members.get(0)))
+                            .cloned();
+                    }
+                    stack.extend(map.values());
+                }
+                serde_json::Value::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The model and document verdicts, then the `const` of `R` in the model and the document.
+    type ConstOutcome = (Vec<Vec<bool>>, [Option<serde_json::Value>; 2]);
+
+    /// The `const` of `R` under `x-defs`, entered by `a`, holds data for both readers on every
+    /// target (as the `enum` it becomes on draft 4), so its `{"$ref": ...}` literal stays
+    /// verbatim, inlined or at the root, and the instance equal to it is valid against both the
+    /// model and the document.
+    #[test]
+    fn a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target() {
+        let literals: [serde_json::Value; 2] = [
+            serde_json::json!({"$ref": "#/x-defs/T"}),
+            serde_json::json!({"$ref": "#/$defs/T"}),
+        ];
+        let outcome = |literal: &serde_json::Value| -> ConstOutcome {
+            (
+                vec![vec![true, false]; 2],
+                [Some(literal.clone()), Some(literal.clone())],
+            )
+        };
+        let expected: Vec<Vec<ConstOutcome>> = literals
+            .iter()
+            .flat_map(|literal: &serde_json::Value| {
+                [false, true].map(|_| vec![outcome(literal); UNKNOWN_KEYWORD_TARGETS.len()])
+            })
+            .collect();
+        let actual: Vec<Vec<ConstOutcome>> = literals
+            .iter()
+            .flat_map(|literal: &serde_json::Value| {
+                let standalone: serde_json::Value = serde_json::json!({
+                    "$defs": {"T": {"type": "string"}},
+                    "x-defs": {"R": {"const": literal}, "T": {"type": "string"}},
+                    "properties": {"a": {"$ref": "#/x-defs/R"}}
+                });
+                let instances: [serde_json::Value; 2] = [
+                    serde_json::json!({"a": literal}),
+                    serde_json::json!({"a": "s"}),
+                ];
+                [false, true].map(|root: bool| {
+                    UNKNOWN_KEYWORD_TARGETS
+                        .iter()
+                        .map(|dialect: &TargetDialect| {
+                            let (generated, wrapped): (GeneratedSchema, Vec<serde_json::Value>) =
+                                if root {
+                                    (
+                                        SchemaGenerator::new(settings_for(*dialect))
+                                            .into_root_schema(
+                                                serde_json::from_value(standalone.clone())
+                                                    .expect("a schema"),
+                                            )
+                                            .expect("generated"),
+                                        instances.to_vec(),
+                                    )
+                                } else {
+                                    (
+                                        inlined_beside_root_property(*dialect, standalone.clone()),
+                                        instances
+                                            .iter()
+                                            .map(|instance: &serde_json::Value| {
+                                                serde_json::json!({"s": instance})
+                                            })
+                                            .collect(),
+                                    )
+                                };
+                            let model: serde_json::Value =
+                                serde_json::to_value(generated.schema()).expect("json");
+                            (
+                                model_and_document_verdicts(&generated, &wrapped),
+                                [const_of_r(&model), const_of_r(&generated.to_value())],
+                            )
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 reads `example` as data, but the 2020-12 model reads it as an unknown
+    /// keyword's container, so its `$ref` moves with the standalone: no ref of either dangles.
+    #[test]
+    fn a_ref_in_example_inside_an_entered_keyword_moves_in_openapi_30() {
+        let expected: ([Vec<String>; 2], serde_json::Value, Vec<Vec<bool>>) = (
+            [Vec::new(), Vec::new()],
+            serde_json::json!({"$ref": "#/components/schemas/Inlined/x-defs/T"}),
+            vec![vec![true, false]; 2],
+        );
+        let generated: GeneratedSchema = inlined_beside_root_property(
+            TargetDialect::OpenApi30,
+            serde_json::json!({
+                "x-defs": {
+                    "R": {"type": "string", "example": {"$ref": "#/x-defs/T"}},
+                    "T": {"type": "string"}
+                },
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+        );
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: serde_json::Value = generated.to_value();
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"s": {"a": "s"}}),
+            serde_json::json!({"s": {"a": 1}}),
+        ];
+        let actual: ([Vec<String>; 2], serde_json::Value, Vec<Vec<bool>>) = (
+            [dangling_refs(&model), dangling_refs(&document)],
+            document["components"]["schemas"]["Inlined"]["x-defs"]["R"]["example"].clone(),
+            model_and_document_verdicts(&generated, &instances),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The document of `standalone` as the root on `dialect`, or the errors.
     fn root_document(
         dialect: TargetDialect,
         standalone: &serde_json::Value,
@@ -20356,6 +20929,30 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The converter reads `examples` inside an entered keyword as the target's registry does:
+    /// unknown on draft 4, so the ref in it is a schema's, mapped to `definitions` with the
+    /// `$defs` it names, and it enters `x-more`, whose `$defs` is converted too.
+    #[test]
+    fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_is_mapped_at_the_root() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = root_outcomes(
+            &serde_json::json!({
+                "x-defs": {"R": {
+                    "type": "string",
+                    "$defs": {"U": {"type": "string"}},
+                    "examples": [
+                        {"$ref": "#/x-defs/R/$defs/U"},
+                        {"$ref": "#/x-more/M/$defs/V"}
+                    ]
+                }},
+                "x-more": {"M": {"$defs": {"V": {"type": "string"}}}},
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &string_instances_of_a(),
+        );
+        assert_eq!(expected, actual);
     }
 
     /// `a` refs `x-a/A`, which refs the tuple `x-b/B`: a ref inside an entered keyword enters
@@ -20559,6 +21156,26 @@ mod tests {
         ];
         let actual: [Vec<UnknownKeywordOutcome>; 2] = [true, false].map(|x_b_first: bool| {
             root_outcomes(
+                &boolean_named_from_an_entered_keyword(x_b_first),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_inlined_boolean_named_from_an_entered_keyword_keeps_its_verdicts_on_every_target() {
+        let expected: [Vec<UnknownKeywordOutcome>; 2] = [
+            agreeing_outcomes(&[false, true, false]),
+            agreeing_outcomes(&[false, true, false]),
+        ];
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"g": "s"}),
+            serde_json::json!({"g": 1}),
+        ];
+        let actual: [Vec<UnknownKeywordOutcome>; 2] = [true, false].map(|x_b_first: bool| {
+            unknown_keyword_outcomes(
                 &boolean_named_from_an_entered_keyword(x_b_first),
                 &instances,
             )

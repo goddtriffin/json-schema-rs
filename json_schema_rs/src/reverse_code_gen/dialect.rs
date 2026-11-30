@@ -102,12 +102,81 @@ const ASSERT_NOTHING: &[&str] = &[
 /// Whether `target` defines `keyword`: it is in the target draft's keyword table, or in the
 /// `OpenAPI` 3.0 Schema Object's.
 pub(super) fn defines(target: TargetDialect, keyword: &str) -> bool {
-    match target.spec_version() {
+    table_defines(target.spec_version(), keyword)
+}
+
+/// [`defines`] for the target whose keyword table is `version`'s (none: `OpenAPI` 3.0's).
+pub(super) fn table_defines(version: Option<SpecVersion>, keyword: &str) -> bool {
+    match version {
         Some(version) => Dialect::for_spec_version(version)
             .keyword(keyword)
             .is_some(),
         None => OPENAPI_30_KEYWORDS.contains(&keyword),
     }
+}
+
+/// The keyword the conversion writes `key`, of a schema converted from `source`, as in the
+/// target whose keyword table is `version`'s (none: `OpenAPI` 3.0's): `const` is an `enum` on
+/// draft 4 and `OpenAPI` 3.0, `examples` an `example` on `OpenAPI` 3.0, and `dependentRequired`
+/// (from a draft with `dependentSchemas`) part of `dependencies` on drafts 4 to 7. Any other
+/// keyword keeps its name.
+pub(super) fn written_as(key: &str, source: Dialect, version: Option<SpecVersion>) -> &str {
+    match key {
+        "const" if matches!(version, None | Some(SpecVersion::Draft04)) => "enum",
+        "examples" if version.is_none() => "example",
+        "dependentRequired"
+            if matches!(
+                version,
+                Some(SpecVersion::Draft04 | SpecVersion::Draft06 | SpecVersion::Draft07)
+            ) && source.keyword("dependentSchemas").is_some() =>
+        {
+            "dependencies"
+        }
+        _ => key,
+    }
+}
+
+/// Whether the document written for `target` reads `key`, a keyword that holds no subschemas,
+/// as holding data in a schema of `source` inside an entered unknown keyword: the dialect the
+/// registry reads that schema in (the source's when the target keeps it as written, else the
+/// target's) defines it, under the name the conversion writes it as ([`written_as`]: `const`
+/// is an `enum` on draft 4, data there). Any other key is unknown there, and the registry reads
+/// its value by content, so a `{"$ref": ...}` in `examples` on draft 4 is a schema.
+pub(super) fn entered_data(target: TargetDialect, source: Source, key: &str) -> bool {
+    if source.as_written(target) {
+        source.dialect.keyword(key).is_some()
+    } else {
+        defines(
+            target,
+            written_as(key, source.dialect, target.spec_version()),
+        )
+    }
+}
+
+/// Where `key` holds subschemas in a schema written in `source`, else in the target's keyword
+/// table `target_table` (the conversion writes `additionalItems`, which 2020-12 lacks).
+pub(super) fn subschema_position(
+    key: &str,
+    source: Dialect,
+    target_table: Option<Dialect>,
+) -> Option<SubschemaPosition> {
+    source
+        .keyword(key)
+        .and_then(|keyword| keyword.subschemas)
+        .or_else(|| {
+            target_table?
+                .keyword(key)
+                .and_then(|keyword| keyword.subschemas)
+        })
+}
+
+/// Whether `key`, holding subschemas at `position`, holds a list of them when its value is an
+/// array: `items` does in every draft before 2020-12, which the target may be.
+pub(super) fn holds_list(key: &str, position: SubschemaPosition) -> bool {
+    matches!(
+        position,
+        SubschemaPosition::Array | SubschemaPosition::SingleOrArray
+    ) || key == "items"
 }
 
 /// The dialect a schema's keywords are written in, before the conversion: the 2020-12 model, or
@@ -509,6 +578,7 @@ impl<'a> Converter<'a> {
             } else {
                 let parent: Parent = Parent {
                     at,
+                    target: self.target,
                     target_table: self.target_table,
                     source,
                     in_unknown,
@@ -882,17 +952,21 @@ impl<'a> Converter<'a> {
             reported.insert("items".to_string());
         }
 
-        if target == TargetDialect::Draft04 || is_openapi_30 {
+        if written_as("const", dialect, target.spec_version()) == "enum" {
             Self::convert_const(map);
+        }
+        if target == TargetDialect::Draft04 || is_openapi_30 {
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
         }
 
-        if is_draft_4_to_7 && defines("dependentSchemas") {
+        if written_as("dependentRequired", dialect, target.spec_version()) == "dependencies" {
             self.convert_dependent(map, at, &mut reported);
         }
 
-        if is_openapi_30 && let Some(Value::Array(examples)) = map.get("examples") {
+        if written_as("examples", dialect, target.spec_version()) == "example"
+            && let Some(Value::Array(examples)) = map.get("examples")
+        {
             if examples.len() == 1 && !map.contains_key("example") {
                 if let Some(Value::Array(mut examples)) = map.remove("examples") {
                     let example: Value = examples.remove(0);
@@ -1126,6 +1200,7 @@ fn as_schema(entry: Value) -> Value {
 #[derive(Clone, Copy)]
 struct Parent {
     at: usize,
+    target: TargetDialect,
     target_table: Option<Dialect>,
     source: Source,
     /// Whether the schema lies inside an entered unknown keyword ([`Region::Entered`]).
@@ -1135,8 +1210,9 @@ struct Parent {
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
 /// (the conversion writes `additionalItems`, which 2020-12 lacks). Each pushed schema gets an
 /// entry of its own in `pointers`, below `parent`'s. The value of a keyword neither table
-/// defines is pushed to be classified inside an entered unknown keyword, else its entry goes
-/// to `unknown` (an object, an array, or a boolean a ref may name: nothing else is a schema).
+/// defines goes to `unknown` (an object, an array, or a boolean a ref may name: nothing else
+/// is a schema); inside an entered unknown keyword, that of every keyword the registry reads as
+/// unknown there ([`entered_data`]) is pushed to be classified instead.
 fn push_subschemas<'a>(
     map: &'a mut Map<String, Value>,
     parent: Parent,
@@ -1146,6 +1222,7 @@ fn push_subschemas<'a>(
 ) {
     let Parent {
         at,
+        target,
         target_table,
         source,
         in_unknown,
@@ -1156,17 +1233,13 @@ fn push_subschemas<'a>(
         pointers.len() - 1
     };
     for (key, value) in map.iter_mut() {
-        let Some(position) = table
-            .keyword(key)
-            .and_then(|keyword| keyword.subschemas)
-            .or_else(|| {
-                target_table?
-                    .keyword(key)
-                    .and_then(|keyword| keyword.subschemas)
-            })
-        else {
-            let defined: bool = table.keyword(key).is_some()
-                || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some());
+        let Some(position) = subschema_position(key, table, target_table) else {
+            let defined: bool = if in_unknown {
+                entered_data(target, source, key)
+            } else {
+                table.keyword(key).is_some()
+                    || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some())
+            };
             if !defined && matches!(value, Value::Object(_) | Value::Array(_) | Value::Bool(_)) {
                 let here: usize = child(at, key);
                 if in_unknown {
@@ -1186,10 +1259,7 @@ fn push_subschemas<'a>(
             continue;
         };
         let boolean_ok: bool = key == "additionalProperties" || key == "additionalItems";
-        let holds_list: bool = matches!(
-            position,
-            SubschemaPosition::Array | SubschemaPosition::SingleOrArray
-        ) || key == "items";
+        let holds_list: bool = holds_list(key, position);
         let single: bool = matches!(
             position,
             SubschemaPosition::Single | SubschemaPosition::SingleOrArray
@@ -1282,27 +1352,13 @@ fn entered_refs(
         let source: Source = Source::of(target, map, source.dialect).unwrap_or(source);
         record_refs(map, refs);
         for (key, child) in map {
-            let Some(position) = source
-                .dialect
-                .keyword(key)
-                .and_then(|keyword| keyword.subschemas)
-                .or_else(|| {
-                    target_table?
-                        .keyword(key)
-                        .and_then(|keyword| keyword.subschemas)
-                })
-            else {
-                let defined: bool = source.dialect.keyword(key).is_some()
-                    || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some());
-                if !defined {
+            let Some(position) = subschema_position(key, source.dialect, target_table) else {
+                if !entered_data(target, source, key) {
                     stack.push((child, source, false));
                 }
                 continue;
             };
-            let holds_list: bool = matches!(
-                position,
-                SubschemaPosition::Array | SubschemaPosition::SingleOrArray
-            ) || key == "items";
+            let holds_list: bool = holds_list(key, position);
             match child {
                 Value::Array(items) if holds_list => {
                     stack.extend(items.iter().map(|item: &Value| (item, source, true)));
