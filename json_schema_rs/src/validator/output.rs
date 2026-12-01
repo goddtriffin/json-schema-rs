@@ -2,13 +2,13 @@
 //! and `verbose`, and the annotations of a valid instance.
 //!
 //! The errors of `basic` and `detailed` are rendered from the error list: every error already
-//! carries what an output unit needs (its keyword locations and instance location). `basic` lists every error
-//! and, after each `anyOf` / `oneOf` failure, its causes. `detailed` nests the errors by where
-//! the schema applied a subschema: each applicator a path goes through (`properties/<name>`,
-//! `items`, `allOf/<i>`, `$ref`, ...) is a node at its keyword location and the instance location
-//! it applied to, a node with a single child is replaced by that child (§12.4.3), and the causes
-//! of an `anyOf` / `oneOf` failure nest under its own unit. Rendering is iterative, so no depth of
-//! errors or causes can overflow the stack.
+//! carries what an output unit needs (its keyword locations and instance location). `basic`
+//! lists every error and, after each `anyOf` / `oneOf` failure, its causes. `detailed` nests the
+//! errors by where the schema applied a subschema: each applicator a path goes through
+//! (`properties/<name>`, `items`, `allOf/<i>`, `$ref`, ...) is a node at its keyword location and
+//! the instance location it applied to, a node with a single child is replaced by that child
+//! (§12.4.3), and the causes of an `anyOf` / `oneOf` failure nest under its own unit. Rendering
+//! is iterative, so no depth of errors or causes can overflow the stack.
 //!
 //! Annotations and `verbose` come from the evaluator's trace (see [`CompiledSchema::trace`]),
 //! which records every subschema evaluated, with its errors and annotations, as a tree in

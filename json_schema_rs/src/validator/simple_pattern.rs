@@ -389,7 +389,7 @@ const MAX_DFA_STATES: usize = 256;
 
 /// The state before the first byte.
 const START: u8 = 0;
-/// The state no match can come out of any more.
+/// The state from which no match can be reached.
 const DEAD: u8 = 1;
 /// The state reached once a match has been found.
 const MATCHED: u8 = 2;

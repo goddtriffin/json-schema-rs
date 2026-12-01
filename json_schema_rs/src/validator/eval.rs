@@ -37,12 +37,12 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
-/// child instance, is one level). A crash guard, not a policy limit, sized per build profile
-/// from a measurement on a 2 MiB thread stack (the default for spawned threads): the costliest
-/// recursion shapes (an `unevaluatedProperties` node re-entered through `allOf` and `$ref`, an
-/// `items` / `$ref` chain collecting errors) overflow after about 4,600 levels in a release build
-/// and 1,200 in a debug build, so 2,048 and 512 keep a margin of more than two.
-/// `depth_guard_fits_two_mib_thread` checks the guard fires first on such a thread.
+/// child instance, is one level). A crash guard, not a policy limit, sized per build profile to
+/// keep a margin of more than two below the depth at which the costliest recursion shapes (an
+/// `unevaluatedProperties` node re-entered through `allOf` and `$ref`, an `items` / `$ref` chain
+/// collecting errors) overflow a 2 MiB thread stack, the default for spawned threads (DESIGN.md,
+/// *Recursion and in-place loops*). `depth_guard_fits_two_mib_thread` checks the guard fires
+/// first on such a thread.
 pub(crate) const DEPTH_LIMIT: usize = if cfg!(debug_assertions) { 512 } else { 2048 };
 
 /// Where evaluation is: a linked list on the native stack, one frame per subschema entered, read
@@ -77,8 +77,8 @@ enum Step<'a> {
 /// The schema path from a node to the subschema a [`Step`] enters.
 #[derive(Clone, Copy)]
 enum Via<'a> {
-    /// No subschema: a member named by an error (a property `additionalProperties: false` rejects), whose keyword
-    /// location is the parent's.
+    /// No subschema: a member named by an error (a property `additionalProperties: false`
+    /// rejects), whose keyword location is the parent's.
     None,
     /// The keyword alone (`additionalProperties`, a single `items`, `not`).
     Keyword(Kw),
@@ -191,8 +191,8 @@ impl Evaluated {
 
 /// The branch each `anyOf` / `oneOf` chose for an object or array, keyed by the value's address
 /// and the union's: recorded under [`CompiledSchema::validate_recording_at`] so the trusted
-/// deserialization of generated types reads each union's variant without evaluating it again
-/// (#128). An entry is the union's own verdict, true wherever the union was evaluated.
+/// deserialization of generated types reads each union's variant without evaluating it again.
+/// An entry is the union's own verdict, true wherever the union was evaluated.
 #[derive(Debug, Default)]
 pub(crate) struct UnionChoices(Vec<((usize, usize), u32)>);
 
@@ -363,7 +363,7 @@ pub struct ErrorIter<'a, I> {
 /// How far an [`ErrorIter`] has gone.
 #[derive(Debug)]
 enum ErrorIterState {
-    /// Nothing evaluated yet.
+    /// Nothing evaluated.
     Start,
     /// The first error was given; `depth` is whether it was the depth guard's.
     First { depth: bool },
@@ -704,10 +704,6 @@ impl CompiledSchema {
         }
     }
 
-    /// Validates `instance` against every node of `nodes` (entry points from
-    /// [`CompiledSchema::with_entries`]): the errors of each node in order, each with keyword
-    /// locations relative to its node, exactly as when it is the root. When the depth guard fires, the result is that
-    /// one error.
     /// [`CompiledSchema::validate_at`], also giving the branch each `anyOf` / `oneOf` chose for
     /// each value it was evaluated on. Nothing is recorded when a dynamic reference is in play:
     /// the same union at the same value can then decide differently in different scopes.
@@ -738,6 +734,10 @@ impl CompiledSchema {
         }
     }
 
+    /// Validates `instance` against every node of `nodes` (entry points from
+    /// [`CompiledSchema::with_entries`]): the errors of each node in order, each with keyword
+    /// locations relative to its node, exactly as when it is the root. When the depth guard
+    /// fires, the result is that one error.
     pub(crate) fn validate_at<I: Instance>(
         &self,
         nodes: &[NodeId],
@@ -1735,7 +1735,7 @@ impl CompiledSchema {
         // through in-place steps: the step that entered the location (a key, an index, the
         // root) ends them.
         // Re-entering under a dynamic scope with more anchor-declaring resources is not a
-        // loop: a dynamic reference inside may now resolve elsewhere. That count only grows
+        // loop: a dynamic reference inside may resolve elsewhere. That count only grows
         // along a path and is bounded by the number of resources, so the guard still ends
         // every loop.
         let anchors: usize = self.anchor_resources(cx);
@@ -2314,8 +2314,8 @@ impl CompiledSchema {
     /// keywords in turn: in collect mode the errors of the unknown members come first; in the
     /// verdict mode, where `additionalProperties` would have failed before `properties` evaluated
     /// any member, what evaluating them left behind (the depth guard's error, recorded union
-    /// choices) is undone. An unknown member is only noted, not a reason to stop: a branch out of
-    /// the per-member loop cost the valid path as much as the second lookup did.
+    /// choices) is undone. An unknown member is only noted, not a reason to stop (DESIGN.md,
+    /// *Fast paths*).
     fn closed_properties<M: Mode, I: Instance>(
         &self,
         table: &PropertyTable,

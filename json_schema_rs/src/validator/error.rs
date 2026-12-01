@@ -4,6 +4,7 @@ use crate::json_schema::{RegistryErrors, TypeSet};
 use serde_json::{Number, Value};
 use std::fmt;
 
+/// The result of validating an instance: `Ok`, or every error found.
 pub type ValidationResult = Result<(), Vec<ValidationError>>;
 
 /// Why [`validate`](crate::validate) did not accept an instance: the schema cannot be used, or
@@ -119,8 +120,8 @@ pub struct ValidationError {
 }
 
 impl ValidationError {
-    /// An error of `kind` at `instance_location`, found by the keyword at `keyword_location`, with no
-    /// absolute location.
+    /// An error of `kind` at `instance_location`, found by the keyword at `keyword_location`,
+    /// with no absolute location.
     #[must_use]
     pub fn new(
         kind: ValidationErrorKind,
@@ -185,10 +186,11 @@ impl fmt::Display for MaskedValidationError<'_> {
 }
 
 impl ValidationErrorKind {
-    /// The message displayed without the instance's values: the value that failed `minimum`,
-    /// `enum`, `const`, `multipleOf`, `pattern`, `format`, `uniqueItems` or a content keyword
-    /// is left out, and a custom keyword's message (which may quote it) is replaced by the
-    /// keyword's name. Every other message is the same as [`Display`](fmt::Display)'s.
+    /// The message displayed without the instance's values: the value that failed a numeric
+    /// bound (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `multipleOf`,
+    /// `enum`, `const`, `pattern`, `format`, `uniqueItems` or a content keyword is left out, and
+    /// a custom keyword's message (which may quote it) is replaced by the keyword's name. Every
+    /// other message is the same as [`Display`](fmt::Display)'s.
     #[must_use]
     pub fn masked(&self) -> MaskedValidationErrorKind<'_> {
         MaskedValidationErrorKind(self)
@@ -262,12 +264,13 @@ pub enum ValidationErrorKind {
         /// JSON type of the instance (for user-facing context).
         got: String,
     },
-    /// Schema had `type: "integer"` but the instance was not an integer (e.g. float, string, or non-number).
+    /// Schema had `type: "integer"` but the instance was not an integer (a number with a
+    /// fractional part, or not a number).
     ExpectedInteger {
         /// JSON type of the instance (for user-facing context).
         got: String,
     },
-    /// Schema had `type: "number"` but the instance was not a number (e.g. string, null, or non-number).
+    /// Schema had `type: "number"` but the instance was not a number.
     ExpectedNumber {
         /// JSON type of the instance (for user-facing context).
         got: String,
@@ -320,7 +323,8 @@ pub enum ValidationErrorKind {
         /// The required property name that was missing.
         property: String,
     },
-    /// Schema had `additionalProperties: false` but the instance contained a property not in `properties`.
+    /// Schema had `additionalProperties: false` but the instance contained a property that
+    /// neither `properties` nor `patternProperties` covers.
     DisallowedAdditionalProperty {
         /// The property name that is not allowed.
         property: String,

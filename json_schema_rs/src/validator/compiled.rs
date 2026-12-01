@@ -706,9 +706,8 @@ pub(crate) enum Keyword {
     },
     UnevaluatedProperties(NodeId),
     UnevaluatedItems(NodeId),
-    /// A keyword the user defined. Last, so every built-in keyword keeps its discriminant:
-    /// placed among the leaf keywords, it renumbered the rest and the evaluator's dispatch
-    /// compiled differently (the `generated/deep-nesting` validation ran 3-4% slower).
+    /// A keyword the user defined. Last, so every built-in keyword keeps its discriminant and
+    /// the evaluator's dispatch over them compiles as it would without this variant.
     Custom(CustomKeywordId),
 }
 
@@ -1160,7 +1159,9 @@ impl CompiledSchemaBuilder {
     ///
     /// # Errors
     ///
-    /// Returns every [`CompileError`] found (see [`CompiledSchema::new`]).
+    /// Returns every [`CompileError`] found: those of [`CompiledSchema::new`], and a custom
+    /// keyword whose factory refuses its value or whose name a draft defines (see
+    /// [`keyword`](Self::keyword)).
     pub fn build(&self, registry: &Registry<'_>) -> Result<CompiledSchema, CompileErrors> {
         let mut compiler: Compiler<'_, '_> = Compiler::new(registry);
         compiler.user_formats.clone_from(&self.formats);
@@ -1210,7 +1211,8 @@ impl CompiledSchema {
     /// # Errors
     ///
     /// Returns every [`CompileError`] found: an invalid regular expression, a keyword the model
-    /// keeps raw with a value of the wrong shape, or a `$ref` the registry does not know.
+    /// keeps raw with a value of the wrong shape, an asserted `format` that is unknown where
+    /// unknown formats are rejected, or a `$ref` the registry does not know.
     pub fn new(registry: &Registry<'_>) -> Result<CompiledSchema, CompileErrors> {
         Compiler::new(registry).compile()
     }
@@ -1283,9 +1285,9 @@ impl CompiledSchema {
     /// Whether `self` and `other` validate every instance identically, with the same errors,
     /// judged by their compiled form: the same nodes in the same order (resources matched one
     /// to one), keywords, patterns, `enum` and `properties` lists, dynamic targets and user
-    /// formats, custom keywords, and target URIs equal after `map_uri` maps each of `self`'s. Two compilations of
-    /// one schema whose documents differ only in what no compiled node reads (and in URIs
-    /// `map_uri` accounts for) compare equal.
+    /// formats, custom keywords, and target URIs equal after `map_uri` maps each of `self`'s.
+    /// Two compilations of one schema whose documents differ only in what no compiled node
+    /// reads (and in URIs `map_uri` accounts for) compare equal.
     pub(crate) fn same_validation(
         &self,
         other: &CompiledSchema,
@@ -1344,7 +1346,7 @@ impl CompiledSchema {
             })
     }
 
-    /// Options for compiling a schema (user-defined formats).
+    /// Options for compiling a schema (see [`CompiledSchemaBuilder`]).
     #[must_use]
     pub fn builder() -> CompiledSchemaBuilder {
         CompiledSchemaBuilder::default()
@@ -2208,8 +2210,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
     }
 
     /// The annotations of the schema object `source` in `dialect`, in key order: the annotation
-    /// keywords the draft defines (see [`CompiledSchemaBuilder::annotations`]) and, from 2019-09,
-    /// the keywords it does not know (other than custom keywords, which assert).
+    /// keywords (see [`CompiledSchemaBuilder::annotations`]) and the keywords the dialect does
+    /// not know (other than custom keywords, which assert).
     fn node_annotations(&self, source: Source<'r>, dialect: Dialect) -> Vec<NodeAnnotation> {
         let typed: Value;
         let object: &Map<String, Value> = match source {
