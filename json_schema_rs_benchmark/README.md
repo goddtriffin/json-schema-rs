@@ -15,6 +15,10 @@ make benchmark          # quick, every PR that can change performance or output:
 make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min)
 ```
 
+Where [admit](https://crates.io/crates/stokehold) is installed, the two timed modes run under it
+with the Makefile's `BENCHMARK_ADMIT_FLAGS` (a long timeout and a memory reservation), so a full
+run finishes and a run never starts short of memory.
+
 ### Smoke mode (`make benchmark_smoke`)
 
 Checks that every cell still works, without timing anything, so it can run as often as a test

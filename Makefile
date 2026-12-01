@@ -4,6 +4,11 @@ $(VERBOSE).SILENT:
 # `admit` (crate `stokehold`) throttles heavy jobs on shared machines. Optional: where it is not
 # installed, ADMIT is empty and the commands run unchanged. Override with ADMIT=.
 ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
+# `benchmark_full` outlasts admit's 1 h default timeout (it takes about an hour), and both timed
+# benchmarks need a lot of memory, so they add these flags to ADMIT: a run starts only with 16G free.
+# Override with BENCHMARK_ADMIT_FLAGS= (replaces both flags); with ADMIT= they run without admit.
+BENCHMARK_ADMIT_FLAGS ?= --timeout 4h --force-mem 16G
+BENCHMARK_ADMIT := $(if $(strip $(ADMIT)),$(ADMIT) $(BENCHMARK_ADMIT_FLAGS))
 
 .PHONY: help
 help: # Prints out help
@@ -86,7 +91,7 @@ research_clone: ## clone or update competitor repos into research/repos/<lang>/<
 
 .PHONY: benchmark
 benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section
-	@$(ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
+	@$(BENCHMARK_ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
 
 .PHONY: benchmark_smoke
 benchmark_smoke: ## benchmark correctness check, no timing; every cell of our library and CLI probed once from a debug build
@@ -94,7 +99,7 @@ benchmark_smoke: ## benchmark correctness check, no timing; every cell of our li
 
 .PHONY: benchmark_full
 benchmark_full: ## full benchmark of every tool, ours and the competitors'; refreshes the committed results.{json,md}
-	@$(ADMIT) ./json_schema_rs_benchmark/scripts/run_benchmark.sh
+	@$(BENCHMARK_ADMIT) ./json_schema_rs_benchmark/scripts/run_benchmark.sh
 
 .PHONY: differential
 differential: ## run the Bowtie differential-testing harness (our validator vs competitors on the official suite) and refresh committed results; needs uv + Docker + make vendor_test_suite
