@@ -1,9 +1,10 @@
 //! Which drafts a JSON Schema Test Suite case applies to: its `compatibility` property.
 //!
 //! Shared by every reader of the suite (the validation and annotation suite gates, codegen's
-//! merge check, the differential report), each including this file with `#[path]` or `mod`. Its unit tests live in the differential
-//! crate (`json_schema_rs_differential/src/suite.rs`): the suite gates run without the test harness.
-//! The suite numbers drafts by release: `4`, `6`, `7`, `2019` (2019-09) and `2020` (2020-12).
+//! merge check, the differential report), each including this file with `#[path]` or `mod`. Its
+//! unit tests live in the differential crate (`json_schema_rs_differential/src/suite.rs`): the
+//! suite gates run without the test harness. The suite numbers drafts by release: `4`, `6`, `7`,
+//! `2019` (2019-09) and `2020` (2020-12).
 
 /// Whether `compatibility` admits `release`, by the suite's own algorithm
 /// (`validation/README.md`, *Compatibility matching*): constraints are comma-separated `N`

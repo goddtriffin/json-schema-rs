@@ -1,11 +1,12 @@
-//! The runtime of generated struct builders ([`CodeGenSettings::builders`](crate::CodeGenSettings::builders)):
-//! each builder field is a [`BuilderField`], and building reports a [`BuilderError`].
+//! The runtime of generated struct builders
+//! ([`CodeGenSettings::builders`](crate::CodeGenSettings::builders)): each builder field is a
+//! [`BuilderField`], and building reports a [`BuilderError`].
 
 use crate::TypeValidationError;
 use std::fmt;
 
-/// A builder's value for one field: not set yet, set, or given a value that did not convert into
-/// the field's type.
+/// A builder's value for one field: unset, set, or given a value that did not convert into the
+/// field's type.
 #[derive(Debug, Clone, Default)]
 pub enum BuilderField<T> {
     /// No value was supplied.
@@ -176,8 +177,9 @@ impl std::error::Error for BuilderError {
 /// [`CodeGenSettings::builders`](crate::CodeGenSettings::builders)), invoked in the generated
 /// module's `builder` submodule: the builder struct `Name` (a [`BuilderField`] per field), a
 /// setter per field taking any value that converts (`TryInto`) into the field's type, `TryFrom`
-/// the builder for the struct `super::Name` (every field error at once, then the schema's
-/// validation with `@validated`), `From` the struct for its builder, and `super::Name::builder()`.
+/// the builder for the struct `super::Name` (every field error at once, then, with `@validated`
+/// before the name, the schema's validation), `From` the struct for its builder, and
+/// `super::Name::builder()`.
 ///
 /// Each field is `required name: Type` (no value is an error), `optional name: Type` (the
 /// struct's field is `Option<Type>`, the setter takes a `Type`, and no value is `None`), or

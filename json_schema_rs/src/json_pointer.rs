@@ -1,9 +1,7 @@
 //! JSON Pointer (RFC 6901): type and helpers for building and parsing pointer strings.
 //!
-//! A pointer is either the empty string (whole document) or a sequence of
-//! reference tokens separated by `/`. In each token, `~0` represents `~` and
-//! `~1` represents `/`. A pointer keeps its encoded string, and its decoded segments
-//! next to it only when some segment needed escaping.
+//! A pointer is either the empty string (whole document) or a sequence of reference tokens, each
+//! after a `/`. In each token, `~0` represents `~` and `~1` represents `/`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -164,7 +162,8 @@ pub(crate) fn fragment_to_pointer(fragment: &str) -> Option<Cow<'_, str>> {
     String::from_utf8(decoded).ok().map(Cow::Owned)
 }
 
-/// Decode one reference token: first `~1` → `/`, then `~0` → `~`.
+/// Decodes one reference token in a single pass (`~0` → `~`, `~1` → `/`), so `~01` is `~1`,
+/// never `/` (RFC 6901 §4).
 pub(crate) fn decode_token(token: &str) -> Result<String, JsonPointerError> {
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars().peekable();
@@ -277,8 +276,7 @@ impl JsonPointer {
         *self = Self::from_segments(segments);
     }
 
-    /// Returns a new pointer with one more segment. The segment is stored
-    /// decoded; encoding is applied when producing the pointer string.
+    /// Returns a new pointer with `segment` (decoded) appended.
     #[must_use]
     pub fn push(&self, segment: &str) -> Self {
         let mut pointer: JsonPointer = self.clone();
@@ -292,7 +290,7 @@ impl JsonPointer {
         self.truncate(self.len().saturating_sub(1))
     }
 
-    /// Returns a new pointer with only the first `len` segments.
+    /// Returns a new pointer with only the first `len` segments (unchanged when it has no more).
     #[must_use]
     pub fn truncate(&self, len: usize) -> Self {
         if len >= self.len() {
@@ -341,7 +339,7 @@ impl JsonPointer {
         (index < self.len()).then(|| self.segment(index))
     }
 
-    /// Returns a new pointer with the segment at `index` removed.
+    /// Returns a new pointer with the segment at `index` removed (unchanged when out of bounds).
     #[must_use]
     pub fn remove(&self, index: usize) -> Self {
         if index >= self.len() {
@@ -379,7 +377,8 @@ impl fmt::Display for JsonPointer {
     }
 }
 
-/// Parse a non-empty pointer: must start with `/`; split by `/`, decode each token.
+/// Parses a pointer string: empty is the root; otherwise it starts with `/`, and each token after
+/// a `/` is decoded.
 fn try_parse(s: &str) -> Result<JsonPointer, JsonPointerError> {
     if s.is_empty() {
         return Ok(JsonPointer::root());

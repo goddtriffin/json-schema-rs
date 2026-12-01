@@ -28,8 +28,8 @@ const EXPONENT_LIMIT: i128 = 1 << 62;
 /// Room for the digits of any `i128` magnitude (at most 39).
 const INT_DIGITS: usize = 40;
 
-/// Integer bounds at or beyond 2^120 in magnitude are `None` (no Rust integer type reaches
-/// them), as in the default build.
+/// Integer bounds at or beyond 2^120 in magnitude are `None` (beyond every 64-bit integer type),
+/// as in the default build.
 const INTEGER_BOUND_LIMIT: u128 = 1 << 120;
 
 /// A JSON number lowered for arithmetic: an integer within `i128`, or any other decimal.
@@ -312,7 +312,7 @@ fn within_bound_limit(bound: i128) -> Option<i128> {
 
 /// The least integer that satisfies the lower bound `n`: `⌈n⌉` when inclusive (`minimum`),
 /// `⌊n⌋ + 1` when exclusive (`exclusiveMinimum`), exactly. `None` when it is 2^120 or more in
-/// magnitude (no Rust integer type reaches it).
+/// magnitude (beyond every 64-bit integer type).
 #[must_use]
 pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
     let bound: i128 = match Num::of(n) {
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn multiple_of_divisor_beyond_u64_with_huge_shift() {
-        // 2^64 + 1 divides 10^k exactly never (it is odd and not a power of 5), so
+        // 2^64 + 1 never divides 10^k (it is odd and not a power of 5), so
         // 1e100000000 / 18446744073709551617 is not an integer.
         let expected: bool = false;
         let actual: bool = is_multiple_of(&num("1e100000000"), &num("18446744073709551617.0"));
