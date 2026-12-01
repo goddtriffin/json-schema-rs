@@ -113,7 +113,8 @@
 #       python fastjsonschema_validate.py -s <schema> [-r <resource>]... -p <payload>
 #
 #   quicktype (https://github.com/glideapps/quicktype, TypeScript on Node.js; npm package):
-#       quicktype --src-lang schema --lang rust --out <out_dir>/<base>.rs <schema> [-S <resource>]...
+#       quicktype --src-lang schema --lang rust --out <out_dir>/<base>.rs <schema> \
+#           [-S <resource>]...
 #
 #   datamodel-code-generator (https://github.com/koxudaxi/datamodel-code-generator, Python; emits
 #        pydantic models):
