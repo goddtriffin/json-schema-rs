@@ -1,5 +1,5 @@
-//! Integration test: `json_schema_to_rust!` boxes struct fields whose type is large by value
-//! (#120). Every definition here holds three copies of the next, nine deep, so unboxed the root
+//! Integration test: `json_schema_to_rust!` boxes struct fields whose type is large by value.
+//! Every definition here holds three copies of the next, nine deep, so unboxed the root
 //! would be about 2 MB by value and deserializing it would overflow a small thread stack; boxed,
 //! each struct is small and an instance nested to the bottom reads on a 256 KB stack.
 

@@ -94,13 +94,13 @@ fn editing_input_or_referenced_schema_file_rebuilds() {
     write(&child, CHILD_STRING);
 
     let mut actual: Vec<String> = vec![cargo_run(dir)];
-    // The `$ref`'d file changes: `x` must now be an integer.
+    // The `$ref`'d file changes so that `x` must be an integer.
     write(&child, CHILD_INTEGER);
     actual.push(cargo_run(dir));
     // And changes back.
     write(&child, CHILD_STRING);
     actual.push(cargo_run(dir));
-    // The input file changes: `b` is now required.
+    // The input file changes to require `b`.
     write(&root, ROOT_REQUIRES_B);
     actual.push(cargo_run(dir));
 

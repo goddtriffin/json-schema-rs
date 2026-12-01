@@ -1,18 +1,8 @@
-//! Derive macro for `serde::Deserialize` on the structs codegen emits.
-//!
-//! The expansion is a map visitor in which every field is read by one call to the shared
-//! generic `json_schema_rs::generated_serde::__private::read_field`, so its code grows
-//! linearly with the struct's fields. serde's derive writes each field's read into one
-//! `visit_map`, which LLVM optimizes in superlinear time: an optimized build of a struct with
-//! hundreds of fields takes minutes with serde's derive and seconds with this one. Keys are
-//! matched once, by the non-generic `__field_index` it emits, and a wide struct is built from
-//! values taken out of never-moved slots, so no step grows faster than the field count.
-//!
-//! It accepts the serde attributes codegen emits and rejects every other one at its span:
-//! container `deny_unknown_fields` and `rename_all = "..."` (serde's case rules, for the fields
-//! without a `rename`); field `rename = "..."`, `default`, `deserialize_with =
-//! "path"`, `flatten` (the map of additional properties; with `deserialize_with`, each of its
-//! values reads through the path) and `skip_serializing_if` (serialization only, ignored).
+//! Derive macro for `serde::Deserialize` on the structs codegen emits. The expansion is a map
+//! visitor whose code grows linearly with the struct's fields: every field reads through one
+//! call to the shared generic `json_schema_rs::generated_serde::__private::read_field`, and keys
+//! are matched once, by the non-generic `__field_index` it emits. Why: DESIGN.md, *Struct
+//! `Deserialize`*. The attributes it accepts: [`macro@crate::Deserialize`].
 
 use crate::rename_rule::rename_rule_from_lit;
 use json_schema_rs::sanitizers::RenameRule;
@@ -220,21 +210,17 @@ struct FieldTokens {
 }
 
 /// The field count above which a struct is built from values taken out of its slots (see
-/// `field_tokens`).
+/// [`field_tokens`]).
 const WIDE_STRUCT_FIELDS: usize = 64;
 
 /// The tokens of the field at `index` of the struct `name`, `last` when it is the last field
 /// and `wide` when the struct has more than [`WIDE_STRUCT_FIELDS`] fields (adding its
 /// `deserialize_with` wrapper, if any, to `wrappers`).
 ///
-/// A struct is built in one of two ways. A narrow one moves each slot into the struct
-/// expression, the fastest code: small structs read 3% slower the other way
-/// (`generated/many-defs`). But then each field's `?` drops a different set of slots, which an
-/// optimized build compiles in time quadratic in the field count (a 2,000-field struct took
-/// 10 min). A wide one instead takes each value out of its slot through `&mut`
-/// (`Slot::take`) into a `let` of its own before the struct expression, so slots are never
-/// moved, every early return drops the same slots plus the values bound so far, and the
-/// cleanup code stays linear.
+/// A narrow struct moves each slot into the struct expression. A wide one takes each value out
+/// of its slot through `&mut` (`Slot::take`) into a `let` of its own before the struct
+/// expression, so slots are never moved and every early return drops the same slots. Why:
+/// DESIGN.md, *Struct `Deserialize`*.
 fn field_tokens(
     private: &TokenStream2,
     name: &Ident,
@@ -285,8 +271,8 @@ fn field_tokens(
         let read: TokenStream2 = read(quote! { #private::Slot::take(&mut #slot) });
         (quote! { let #bound = #read; }, quote! { #ident: #bound, })
     } else {
-        // The slot's field, matched in place: through a call returning the `Option`, many-defs
-        // read 2% slower.
+        // The slot's field, matched in place: a call returning the `Option` reads small structs
+        // slower.
         let read: TokenStream2 = read(quote! { #slot.0 });
         (TokenStream2::new(), quote! { #ident: #read, })
     };

@@ -1,4 +1,5 @@
-//! Derive macro for `ToJsonSchema`: builds JSON Schema from struct type and attributes.
+//! Derive macro for `ToJsonSchema`: the JSON Schema of a struct or enum as serde deserializes
+//! it, from its shape and its `serde` and `json_schema` attributes.
 
 use crate::rename_rule::rename_rule_from_attrs;
 use json_schema_rs::sanitizers::RenameRule;
@@ -64,7 +65,6 @@ fn replace_self(ty: &Type, name: &Ident) -> Type {
     ty
 }
 
-/// Extracts `title = "..."` from `#[json_schema(...)]` container attribute.
 fn container_title(attrs: &[Attribute]) -> SynResult<Option<String>> {
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
@@ -91,7 +91,6 @@ fn container_title(attrs: &[Attribute]) -> SynResult<Option<String>> {
     Ok(None)
 }
 
-/// Extracts `id = "..."` from `#[json_schema(...)]` container attribute.
 fn container_id(attrs: &[Attribute]) -> SynResult<Option<String>> {
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
@@ -148,7 +147,6 @@ fn container_description(attrs: &[Attribute]) -> SynResult<TokenStream2> {
     Ok(doc_description_expr(&doc_exprs(attrs)))
 }
 
-/// Extracts `comment = "..."` from `#[json_schema(...)]` container attribute.
 fn container_comment(attrs: &[Attribute]) -> SynResult<Option<String>> {
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
@@ -351,22 +349,18 @@ fn field_u64_attr(field: &Field, key: &str) -> SynResult<Option<u64>> {
     Ok(None)
 }
 
-/// Extracts `min_items = N` from a field's `#[json_schema(...)]` attribute.
 fn field_min_items(field: &Field) -> SynResult<Option<u64>> {
     field_u64_attr(field, "min_items")
 }
 
-/// Extracts `max_items = N` from a field's `#[json_schema(...)]` attribute.
 fn field_max_items(field: &Field) -> SynResult<Option<u64>> {
     field_u64_attr(field, "max_items")
 }
 
-/// Extracts `min_length = N` from a field's `#[json_schema(...)]` attribute.
 fn field_min_length(field: &Field) -> SynResult<Option<u64>> {
     field_u64_attr(field, "min_length")
 }
 
-/// Extracts `max_length = N` from a field's `#[json_schema(...)]` attribute.
 fn field_max_length(field: &Field) -> SynResult<Option<u64>> {
     field_u64_attr(field, "max_length")
 }
@@ -409,12 +403,10 @@ fn field_str_attr(field: &Field, key: &str) -> SynResult<Option<String>> {
     Ok(None)
 }
 
-/// Extracts `pattern = "..."` from a field's `#[json_schema(...)]` attribute.
 fn field_pattern(field: &Field) -> SynResult<Option<String>> {
     field_str_attr(field, "pattern")
 }
 
-/// Extracts `deprecated = true` from a field's `#[json_schema(...)]` attribute.
 fn field_deprecated(field: &Field) -> SynResult<Option<bool>> {
     for attr in &field.attrs {
         if !attr.path().is_ident("json_schema") {
@@ -622,7 +614,7 @@ fn field_property_key(field: &Field, rule: Option<RenameRule>) -> SynResult<Stri
     Ok(rule.map_or(name.clone(), |rule: RenameRule| rule.apply_to_field(&name)))
 }
 
-/// Returns true if the type is `Option<T>` (path is `Option` or `std::option::Option`).
+/// Whether `ty` is a path whose last segment is `Option` (`Option<T>`, `std::option::Option<T>`).
 fn is_option_type(ty: &Type) -> bool {
     last_segment_is(ty, "Option")
 }
@@ -694,7 +686,8 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
     Ok(found)
 }
 
-/// Inner type of `Option<T>` if this is Option, otherwise the type itself.
+/// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of a type
+/// [`is_option_type`] accepts.
 fn optional_inner_type(ty: &Type) -> &Type {
     let Type::Path(type_path) = ty else {
         return ty;

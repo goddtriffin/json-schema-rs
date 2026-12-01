@@ -946,11 +946,11 @@ fn schemars_number_formats_are_written_on_number_fields() {
     assert_eq!(expected, actual);
 }
 
-// --- the migration example in the README ---
+// --- schemars settings and their equivalents ---
 
 #[test]
 fn the_readme_migration_example_writes_a_draft_07_schema() {
-    // README, "Reverse codegen": the schemars `SchemaSettings::draft07()` generator.
+    // The equivalent of schemars' `SchemaSettings::draft07()` generator.
     let schema: json_schema_rs::GeneratedSchemaResult =
         SchemaGenerator::new(ReverseCodeGenSettings {
             dialect: Some(TargetDialect::Draft07),
@@ -971,7 +971,7 @@ fn the_readme_migration_example_writes_a_draft_07_schema() {
 
 #[test]
 fn the_readme_schemars_options_map_one_to_one() {
-    // `definitions_path = "/components/schemas/"`, `inline_subschemas = true`,
+    // schemars' `definitions_path = "/components/schemas/"`, `inline_subschemas = true` and
     // `meta_schema = None`.
     let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
         definitions_path: Some("/components/schemas/".to_string()),
@@ -1040,8 +1040,8 @@ struct HoldsHandWrittenWrappedAddress {
 
 /// A derived schema returned by a hand-written impl is read in its own `$schema` (2020-12),
 /// where the `$id` beside its `$ref` starts a resource: on a draft 4-7 target that resource is
-/// converted from 2020-12, its `$id` kept and its `$schema` dropped, since it now reads as the
-/// target's draft.
+/// converted from 2020-12, its `$id` kept and its `$schema` dropped, since it reads as the
+/// target's draft there.
 #[test]
 fn a_derived_schema_returned_by_a_hand_written_impl_keeps_its_id_on_draft_07() {
     let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
