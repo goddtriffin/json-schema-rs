@@ -1970,7 +1970,8 @@ pub struct EnumSpec {
 /// The schema of a derived enum: one branch per variant.
 ///
 /// The tagged variants' branches sit under one `oneOf` (a single branch stands alone), and
-/// externally tagged unit variants share one `{"type": "string", "enum": [...]}` branch, first.
+/// externally tagged unit variants share one `{"type": "string", "enum": [...]}` branch
+/// (`const` when there is only one), first.
 /// The `#[serde(untagged)]` variants, which serde tries after the tagged ones, follow that group
 /// under an `anyOf`. An untagged enum's branches sit under `anyOf`, or `oneOf` with
 /// `#[json_schema(one_of)]`; with `#[json_schema(flatten_single_entry)]`, a single branch that

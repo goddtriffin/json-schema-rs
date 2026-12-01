@@ -4430,8 +4430,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The model only annotates them, so they pass through (see DESIGN.md *Target dialect and
-    /// document layout*).
+    /// The model only annotates them, so they pass through (see DESIGN.md *Errors, never
+    /// approximations*).
     #[test]
     fn content_keywords_of_the_model_pass_through_in_draft_06() {
         let expected: Verdicts = Ok(([vec![true, true], vec![true, true]], true));

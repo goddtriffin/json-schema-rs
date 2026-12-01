@@ -149,7 +149,9 @@ struct Changes {
 /// `$id`). Otherwise `schema` is left as it is.
 ///
 /// Returns an [`ReverseCodeGenError::UnrepresentableKeyword`] for each ref to a dropped
-/// location that holds no schema, its pointer relative to `schema`, written for `target`.
+/// location that holds no schema, its pointer relative to `schema`, written for `target`, and an
+/// [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert into the
+/// model.
 pub(super) fn read_in_own_draft(
     schema: &mut JsonSchema,
     target: TargetDialect,
