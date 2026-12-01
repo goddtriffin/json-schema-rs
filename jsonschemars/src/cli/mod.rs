@@ -1,5 +1,3 @@
-//! CLI entry and subcommand dispatch for jsonschemars.
-
 mod documents;
 mod generate;
 mod retrieval;
@@ -27,7 +25,6 @@ struct CliFailure {
     exit_code: i32,
 }
 
-/// Any failure reported as a message alone exits with `1`.
 impl From<String> for CliFailure {
     fn from(message: String) -> Self {
         CliFailure {
@@ -113,7 +110,6 @@ fn jss_args() -> [Arg; 11] {
     ]
 }
 
-/// Builds [`JsonSchemaSettings`] from the arguments added by [`jss_args`].
 fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     let mut builder = JsonSchemaSettings::builder()
         .disallow_unknown_fields(matches.get_flag("jss-disallow-unknown-fields"));
@@ -182,7 +178,8 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     builder.build()
 }
 
-/// The `bundle` / `dereference` subcommand: a schema and its resources in, one document out.
+/// A `bundle`, `dereference` or `canonicalize` subcommand: a schema and its resources in, one
+/// document out.
 fn transform_command(
     name: &'static str,
     about: &'static str,

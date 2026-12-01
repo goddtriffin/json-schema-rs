@@ -1,4 +1,4 @@
-//! `jsonschemars generate` subcommand: generate Rust from JSON Schema files.
+//! `jsonschemars generate`. The output layout and its reasons: DESIGN.md, *Entry points*.
 
 use super::retrieval::{CliRetriever, RefRetrieval};
 use super::stderr::write_stderr_line;
@@ -38,7 +38,7 @@ pub(crate) fn run_generate(
         return Err("no JSON Schema files found (look for .json in directories)".to_string());
     }
 
-    // Standalone ingestion step: try every file, log each failure to stderr, do not short-circuit.
+    // Every input is read before failing (DESIGN.md, *Entry points*).
     let retriever: CliRetriever = CliRetriever::new(retrieval)?;
     let mut successful: Vec<(Schema, PathBuf)> = Vec::with_capacity(entries.len());
     let mut had_errors = false;
@@ -46,7 +46,6 @@ pub(crate) fn run_generate(
         match read_schema_from_path(input_path, schema_settings) {
             Ok(schema) => successful.push((schema, output_relative.clone())),
             Err(e) => {
-                // One line per problem the schema has, each naming the file.
                 for line in e.lines() {
                     write_stderr_line(format_args!(
                         "error: {}: {line}",
@@ -181,8 +180,6 @@ fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
     Ok(patches)
 }
 
-/// The `--cgs-map-type` value's [`MapType`]; `index-map` fails when `jsonschemars` is built
-/// without the `indexmap` feature.
 #[cfg_attr(
     feature = "indexmap",
     expect(
@@ -204,8 +201,6 @@ fn map_type(kind: &str) -> Result<MapType, String> {
     }
 }
 
-/// Applies the `--cgs-patch`, `--cgs-convert`, `--cgs-replace`, `--cgs-crate` and
-/// `--cgs-unknown-crates` flags to `b`.
 fn type_customizations(
     mut b: CodeGenSettingsBuilder,
     matches: &ArgMatches,
@@ -250,10 +245,6 @@ fn type_customizations(
     Ok(b)
 }
 
-/// Codegen settings from the `--cgs-*` flags. Fails when the `--cgs-patch` file cannot be read
-/// or is malformed, when a `--cgs-convert` or `--cgs-replace` is not `X=Y` (or its schema is not
-/// JSON), when a `--cgs-crate` is not `[rename=]crate@version`, for `--cgs-unique-items index-set` when
-/// `jsonschemars` is built without the `indexmap` feature, and as [`map_type`] does.
 pub(crate) fn code_gen_settings(matches: &ArgMatches) -> Result<CodeGenSettings, String> {
     let flag = |name: &str| matches.get_one::<String>(name).map(String::as_str);
     let mut b = CodeGenSettings::builder()

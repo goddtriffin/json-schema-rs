@@ -1,5 +1,3 @@
-//! CLI helpers: schema/payload I/O, schema file discovery, mod.rs emission.
-
 use super::stderr::write_stderr_line;
 use json_schema_rs::sanitizers::{sanitize_output_relative, sanitize_path_component};
 use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
@@ -20,8 +18,8 @@ pub(crate) fn read_schema_from_reader<R: Read>(
     Schema::new_from_slice(&buf, schema_settings).map_err(|e| e.to_string())
 }
 
-/// Reads and parses a schema document (`-` is stdin), which may be a boolean schema. Its dialect
-/// warnings are printed once every document is read ([`print_dialect_warnings`]).
+/// Reads and parses a schema document (`-` is stdin). Its dialect warnings wait for
+/// [`print_dialect_warnings`], once every document is read.
 pub(crate) fn read_schema_from_path(
     path: &Path,
     schema_settings: &JsonSchemaSettings,
@@ -47,7 +45,7 @@ pub(crate) fn read_schema_from_path(
 /// Prints each document's dialect warnings to stderr (`warning: <path>: ...`). Documents are
 /// (path, schema, the `file:` URI it was read from). An unknown `$schema` that names one of the
 /// documents (by that URI or its root `$id`) is no warning: the registry reads that document as a
-/// custom metaschema.
+/// custom metaschema (DESIGN.md, *Custom metaschemas and `$vocabulary`*).
 pub(crate) fn print_dialect_warnings(
     documents: &[(&Path, &Schema, Option<&str>)],
     schema_settings: &JsonSchemaSettings,
@@ -85,7 +83,6 @@ pub(crate) fn print_dialect_warnings(
     }
 }
 
-/// How a schema path is shown in messages (`stdin` for `-`).
 pub(crate) fn display_schema_path(path: &Path) -> String {
     if path.as_os_str() == "-" {
         "stdin".to_string()
@@ -101,7 +98,6 @@ pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::
     serde_json::from_slice(&buf).map_err(|e| format!("invalid JSON payload: {e}"))
 }
 
-/// Reads a payload file: YAML when its extension is `.yaml` or `.yml` ([`is_yaml`]), else JSON.
 pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, String> {
     let bytes: Vec<u8> = fs::read(path).map_err(|e| format!("failed to open payload file: {e}"))?;
     if is_yaml(path) {
@@ -111,17 +107,16 @@ pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, S
     }
 }
 
-/// Whether a document file is read as YAML: its extension is `.yaml` or `.yml`, in any case.
-/// Every other file, and stdin, is JSON.
+/// Whether a file is read as YAML. Stdin and retrieved documents stay JSON (DESIGN.md,
+/// *CLI `validate`*).
 pub(crate) fn is_yaml(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
 }
 
-/// Recursively find all `.json` files under `dir`. Returns (`input_path`, `output_relative`) for each,
-/// where `output_relative` is the path under the output dir with `.rs` extension (e.g. `a/b/c.json` -> `a/b/c.rs`).
-/// Uses an explicit stack to avoid recursion.
+/// Every `.json` file under `dir`, with its sanitized path under the output directory
+/// (`a/b/c.json` → `a/b/c.rs`).
 fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
@@ -145,8 +140,8 @@ fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String
     Ok(out)
 }
 
-/// Expand INPUTs (file paths, dir paths, or "-") into a deduplicated list of (`input_path`, `output_relative`).
-/// For "-", `input_path` is `PathBuf::from("-")` and `output_relative` is `STDIN_OUTPUT_NAME`.
+/// The INPUTs (files, directories or `-`) as (input path, output path relative to the output
+/// directory), each file once by its canonical path.
 pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut entries: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -188,8 +183,8 @@ pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, 
     Ok(entries)
 }
 
-/// Builds a map: directory path (relative to `output_dir`) -> set of module names (direct
-/// children: file stems and subdirectory names). Root is `""`. Any depth; iterative.
+/// Each output directory (relative; the root is empty) → the modules its `mod.rs` declares:
+/// its files' stems and its subdirectories.
 pub(crate) fn mod_rs_content_by_dir(
     output_relatives: &[PathBuf],
 ) -> BTreeMap<PathBuf, BTreeSet<String>> {
@@ -217,9 +212,9 @@ pub(crate) fn mod_rs_content_by_dir(
     by_dir
 }
 
-/// Writes a `mod.rs` in `output_dir` and in every subdirectory, declaring its modules. When
-/// `has_shared`, each subdirectory's `mod.rs` also re-exports its parent's `shared` module, so
-/// generated files at any depth reach the shared items as `super::shared::Name`.
+/// Writes a `mod.rs` in `output_dir` and in every subdirectory, declaring its modules. With
+/// `has_shared`, each subdirectory's `mod.rs` re-exports its parent's `shared` (DESIGN.md,
+/// *Entry points*).
 pub(crate) fn write_mod_rs_files(
     output_dir: &Path,
     output_relatives: &[PathBuf],

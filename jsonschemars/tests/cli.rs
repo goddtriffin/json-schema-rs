@@ -3783,7 +3783,7 @@ fn cli_validate_apply_defaults_conflicts_with_output() {
 
 /// A payload larger than any OS pipe buffer, on an argument error the CLI reports before reading
 /// stdin: writing it to a pipe always fails with `BrokenPipe` once the child exits. The run must
-/// still report the conflict (#313).
+/// still report the conflict.
 #[test]
 fn cli_validate_argument_error_leaves_a_large_payload_unread() {
     let payload: String = format!("[{}0]", "0,".repeat(1 << 20));
@@ -4212,7 +4212,7 @@ fn cli_validate_lists_every_registry_problem_as_schema_error() {
         &[],
     );
     // The schema is read from its file: URI, which is the base of its references. The temporary
-    // file is gone by now, so canonicalize its directory.
+    // file has been deleted, so canonicalize its directory.
     let schema_path: &Path = Path::new(&path);
     let file: String = schema_path
         .parent()

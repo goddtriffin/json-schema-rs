@@ -27,7 +27,7 @@ pub(crate) struct Document {
     pub(crate) uri: Option<String>,
 }
 
-/// Reads one schema document, which is retrieved from the `file:` URI of its canonical path.
+/// Reads one schema document, with the `file:` URI of its canonical path as its base URI.
 fn read_document(path: &Path, settings: &JsonSchemaSettings) -> Result<Document, String> {
     let schema: Schema = read_schema_from_path(path, settings)?;
     let uri: Option<String> = if path.as_os_str() == "-" {
