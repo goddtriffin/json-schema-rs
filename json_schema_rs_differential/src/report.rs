@@ -271,6 +271,29 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
     object.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// The implementation id with Bowtie's connection parameters dropped: Bowtie names an
+/// implementation in a report by its connectable without the connector, but keeps a trailing
+/// `key=value[,key=value...]` parameter list after the last `:`, behind an image tag if there is
+/// one (`js-ajv:read_timeout_sec=0` for `image:js-ajv:read_timeout_sec=0`,
+/// `foo/bar:latest,read_timeout_sec=0` for `image:foo/bar:latest,read_timeout_sec=0`). The
+/// parameters say how the run reached it, not which implementation it is, so ids stay the same
+/// whatever parameters the driver passes.
+#[must_use]
+pub fn implementation_id(report_id: &str) -> &str {
+    let Some((id, last)) = report_id.rsplit_once(':') else {
+        return report_id;
+    };
+    let Some(equals) = last.find('=') else {
+        return report_id;
+    };
+    // The parameters start at the comma-separated item holding the first `=`; a tag before
+    // them stays.
+    match last[..equals].rfind(',') {
+        Some(comma) => &report_id[..id.len() + 1 + comma],
+        None => id,
+    }
+}
+
 fn parse_header(
     object: &Map<String, Value>,
 ) -> Result<(String, BTreeMap<String, ImplementationInfo>), String> {
@@ -282,17 +305,20 @@ fn parse_header(
     let dialect: String = string_field(object, "dialect")
         .ok_or_else(|| "report header has no \"dialect\" string".to_string())?;
     let mut implementations: BTreeMap<String, ImplementationInfo> = BTreeMap::new();
-    for (id, info) in raw_implementations {
+    for (report_id, info) in raw_implementations {
+        let id: String = implementation_id(report_id).to_string();
         let empty: Map<String, Value> = Map::new();
         let info: &Map<String, Value> = info.as_object().unwrap_or(&empty);
-        implementations.insert(
-            id.clone(),
-            ImplementationInfo {
-                name: string_field(info, "name").unwrap_or_else(|| id.clone()),
-                language: string_field(info, "language").unwrap_or_default(),
-                version: string_field(info, "version"),
-            },
-        );
+        let info: ImplementationInfo = ImplementationInfo {
+            name: string_field(info, "name").unwrap_or_else(|| id.clone()),
+            language: string_field(info, "language").unwrap_or_default(),
+            version: string_field(info, "version"),
+        };
+        if implementations.insert(id.clone(), info).is_some() {
+            return Err(format!(
+                "report header lists implementation {id} more than once (ids compared without connection parameters)"
+            ));
+        }
     }
     Ok((dialect, implementations))
 }
@@ -337,7 +363,10 @@ fn parse_result(object: &Map<String, Value>) -> Result<RawResult, String> {
         .get("seq")
         .map(seq_key)
         .ok_or_else(|| "result line has no \"seq\"".to_string())?;
-    let implementation: String = string_field(object, "implementation")
+    let implementation: String = object
+        .get("implementation")
+        .and_then(Value::as_str)
+        .map(|report_id: &str| implementation_id(report_id).to_string())
         .ok_or_else(|| "result line \"implementation\" is not a string".to_string())?;
     let expected: Vec<Option<bool>> = match object.get("expected") {
         Some(Value::Array(items)) => items.iter().map(Value::as_bool).collect(),
@@ -499,7 +528,8 @@ fn expand_verdicts(
 #[cfg(test)]
 mod tests {
     use super::{
-        BowtieReport, Case, CaseTest, ImplementationInfo, ReportError, Verdict, parse_report,
+        BowtieReport, Case, CaseTest, ImplementationInfo, ReportError, Verdict, implementation_id,
+        parse_report,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -581,6 +611,61 @@ mod tests {
                 ),
             ]),
             did_fail_fast: false,
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn connection_parameters_are_dropped_from_ids() {
+        let header: &str = r#"{"implementations": {"a:read_timeout_sec=0": {"name": "alpha", "language": "rust", "version": "1.0"}, "b:read_timeout_sec=0,x=y": {"name": "beta", "language": "python"}}, "bowtie_version": "x", "metadata": {}, "dialect": "https://json-schema.org/draft/2020-12/schema", "started": "2026-01-01T00:00:00+00:00"}"#;
+        let text: String = [
+            header,
+            CASE,
+            r#"{"seq": 1, "implementation": "a:read_timeout_sec=0", "expected": [true, false], "results": [{"valid": true}, {"valid": false}]}"#,
+            r#"{"seq": 1, "implementation": "b:read_timeout_sec=0,x=y", "expected": [true, false], "results": [{"valid": true}, {"valid": true}]}"#,
+            FOOTER,
+        ]
+        .join("\n");
+        let actual: Result<BowtieReport, ReportError> = parse_report(&text);
+        let expected: Result<BowtieReport, ReportError> = report_with(&[
+            r#"{"seq": 1, "implementation": "a", "expected": [true, false], "results": [{"valid": true}, {"valid": false}]}"#,
+            r#"{"seq": 1, "implementation": "b", "expected": [true, false], "results": [{"valid": true}, {"valid": true}]}"#,
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn implementation_id_drops_only_a_parameter_list() {
+        let expected: Vec<&str> = vec![
+            "js-ajv",
+            "localhost/json-schema-rs",
+            "js-ajv",
+            "localhost/json-schema-rs",
+            "foo/bar:latest",
+            "foo/bar:latest",
+        ];
+        let actual: Vec<&str> = [
+            "js-ajv",
+            "localhost/json-schema-rs",
+            "js-ajv:read_timeout_sec=0",
+            "localhost/json-schema-rs:read_timeout_sec=0",
+            "foo/bar:latest",
+            "foo/bar:latest,read_timeout_sec=5",
+        ]
+        .into_iter()
+        .map(implementation_id)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ids_equal_without_parameters_are_an_error() {
+        let header: &str = r#"{"implementations": {"a": {"name": "alpha"}, "a:read_timeout_sec=0": {"name": "alpha"}}, "dialect": "D"}"#;
+        let actual: Result<BowtieReport, ReportError> =
+            parse_report(&[header, CASE, FOOTER].join("\n"));
+        let expected: Result<BowtieReport, ReportError> = Err(ReportError {
+            line: 1,
+            message: "report header lists implementation a more than once (ids compared without connection parameters)".to_string(),
         });
         assert_eq!(expected, actual);
     }
