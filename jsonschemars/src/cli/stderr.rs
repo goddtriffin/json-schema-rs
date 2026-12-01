@@ -9,11 +9,8 @@ static STDERR_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Writes `line` and a newline to stderr in one write.
 ///
-/// A reader that went away (`jsonschemars validate ... 2>&1 | head`) fails the write with
-/// `BrokenPipe`, like a closed stdout (see `write_stdout`): nobody is left to read the rest, so
-/// this message and every later one are dropped. Any other error is dropped the same way,
-/// since stderr is where it would be reported. Either way the subcommand ends with the exit
-/// code it would have had with every message read.
+/// The first write that fails (any error, not only `BrokenPipe`) drops that message and every
+/// later one, and the exit code is unchanged. Why: DESIGN.md, *CLI `validate`*.
 pub(crate) fn write_stderr_line(line: fmt::Arguments<'_>) {
     if STDERR_FAILED.load(Ordering::Relaxed) {
         return;

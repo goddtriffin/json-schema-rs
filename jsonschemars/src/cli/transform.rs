@@ -1,20 +1,11 @@
-//! `jsonschemars bundle`, `jsonschemars dereference` and `jsonschemars canonicalize`: one
-//! schema document made from the schema. `bundle` embeds every document it references
-//! (2020-12 core §9.3, see `Registry::bundle`); `dereference` replaces every reference by its
-//! target (see `Registry::dereference`); `canonicalize` rewrites the schema into one normal
-//! form (see `Registry::canonicalize`).
+//! `jsonschemars bundle`, `dereference` and `canonicalize`: one schema document made from the
+//! schema by `Registry::bundle`, `Registry::dereference` or `Registry::canonicalize` (DESIGN.md,
+//! *Bundling*, *Dereferencing* and *Canonicalisation*). Documents are read and retrieved as
+//! `validate` reads them (DESIGN.md, *CLI `validate`*).
 //!
-//! The schema and its `--resource`s are read as `validate` reads them; any other document a
-//! `$ref` names is retrieved from inside `--file-root` (or over HTTP with
-//! `--allow-remote-refs`). The result is written as pretty-printed JSON to `--output`, or to
-//! stdout.
-//!
-//! Exit codes: `0` the result was written; `1` it could not be written; `2` there is no
-//! result: a document could not be read or parsed (one `error:` line per problem), the schema
-//! cannot be used (one `schema error:` line per problem), or it cannot be transformed.
-//! A reader of stdout that stops early (`| head`) is not a write failure: the rest is dropped
-//! and the exit code is `0`. A stderr that cannot be written (`2>&1 | head`) does not change
-//! the exit code either: the messages are dropped.
+//! Exit codes: `0` the result was written; `1` it could not be written; `2` there is no result
+//! (a document unreadable or unparseable, an unusable retrieval option, an unusable schema, or a
+//! failed transform).
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder, schema_problems};

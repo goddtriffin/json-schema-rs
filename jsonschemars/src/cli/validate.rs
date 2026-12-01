@@ -1,23 +1,5 @@
-//! `jsonschemars validate` subcommand: validate JSON instances against a JSON Schema.
-//!
-//! The schema file is read from its `file:` URI, so its relative `$ref`s reach the files beside
-//! it. Without `--schema`, each payload's `$schema` property names its schema, resolved against
-//! the payload's `file:` URI and retrieved like any other referenced document. Each `--resource`
-//! document is registered under its own `file:` URI and its root `$id`; any other document a
-//! `$ref` names is retrieved from inside `--file-root` (or over HTTP with `--allow-remote-refs`).
-//! Files ending in `.yaml` or `.yml` are read as YAML.
-//!
-//! With `--output FORMAT`, the result is printed to stdout as JSON in that standard output
-//! format (2020-12 core §12), annotations included for `basic`, `detailed` and `verbose`;
-//! otherwise each error is one line on stderr. With several payloads, each error line starts with
-//! the payload's path, and `--output` prints a JSON array of `{"instance", "output"}` records.
-//!
-//! Exit codes: `0` every payload conforms; `1` a payload does not conform;
-//! `2` no verdict could be reached for a payload: a schema document or the payload could not be
-//! read or parsed (one `error:` line per problem), the schema cannot be used (one
-//! `schema error:` line per problem), or the result could not be written to stdout. A reader
-//! of stdout or stderr that stops early (`| head`, `2>&1 | head`) changes nothing: the rest of
-//! the output is dropped and the exit code is the verdict's.
+//! `jsonschemars validate`. Exit codes, base URIs, several payloads and why: DESIGN.md,
+//! *CLI `validate`*.
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder};
@@ -41,9 +23,10 @@ use std::path::{Path, PathBuf};
 
 /// Exit code when the payload does not conform to the schema.
 const EXIT_INVALID: i32 = 1;
-/// The compile options from `--regex-engine`, `--regex-size-limit`, `--max-depth` and
-/// `--max-errors`. The
-/// first two need the `linear-regex` feature; without it, using them is a no-verdict failure.
+
+/// The compile options from `--regex-engine`, `--regex-size-limit`, `--max-depth`,
+/// `--max-errors` and `--output`. The regex options need the `linear-regex` feature; without
+/// it, using them is a no-verdict failure.
 #[cfg_attr(
     feature = "linear-regex",
     expect(
