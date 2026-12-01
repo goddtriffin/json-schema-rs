@@ -4,7 +4,8 @@
 //! `validate` reads them (DESIGN.md, *CLI `validate`*).
 //!
 //! Exit codes: `0` the result was written; `1` it could not be written; `2` there is no result
-//! (a document unreadable or unparseable, an unusable schema, or a failed transform).
+//! (a document unreadable or unparseable, an unusable retrieval option, an unusable schema, or a
+//! failed transform).
 
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder, schema_problems};
