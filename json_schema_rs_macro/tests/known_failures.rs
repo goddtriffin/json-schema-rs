@@ -2,7 +2,8 @@
 //! bug issue, grouped under a `// --- #N: ... ---` comment. Test names describe the behaviour
 //! checked, never the issue number; the issue is the wrapper's first argument.
 //!
-//! How the wrapper works and when to remove it: DESIGN.md, *Known failures*. [`known_failure`]
+//! How the wrapper works: DESIGN.md, *Known failures*; when to remove it: the contribution guide,
+//! *Official suite gate and known failures*. [`known_failure`]
 //! mirrors the helper in `json_schema_rs/tests/known_failures.rs` (a separate crate, so it
 //! cannot be shared); a bug that aborts the process needs that file's
 //! `known_failure_in_child_process`.

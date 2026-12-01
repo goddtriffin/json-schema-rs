@@ -6,8 +6,8 @@
 //! `json_schema_to_rust!(r#"{"type":"object", ...}"#)`. A literal that starts with `{`, or is
 //! `true` or `false` (a boolean schema), is inline JSON; any other literal is a path, relative to
 //! `CARGO_MANIFEST_DIR` unless it is absolute. Each schema's types go in a module of their own
-//! (`schema_<index>` for inline JSON, the file stem for a path), and types several schemas share
-//! go in a module `shared`.
+//! (`schema_<index>` for inline JSON, the sanitized file stem for a path), and types several
+//! schemas share go in a module `shared`.
 //!
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
 //! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
