@@ -43,7 +43,7 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace and tests its model generator
+test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace and tests its adapters and model generator
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	$(ADMIT) cargo check
@@ -62,6 +62,10 @@ test: ## checks formatting, runs clippy and the tests in three builds (default f
 	# The model generator's own tests (the schemars copy's translation).
 	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) -p model-gen
 	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo test --manifest-path $(BENCHMARK_ISOLATED) -p model-gen
+	# Each build's adapters against its tools' declared operations (no fixtures needed).
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo test --lib --manifest-path $(BENCHMARK_ISOLATED) --features corvus
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo test --lib --manifest-path $(BENCHMARK_ISOLATED) --features jsonschema-macros
+	BENCH_FIXTURE_ROOTS=$(CURDIR)/target/no-benchmark-fixtures CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo test --lib --manifest-path $(BENCHMARK_ISOLATED) --features reverse-codegen,generated-types
 	# Default features too (a plain `cargo test --workspace`), where tests that assume a feature fail.
 	$(ADMIT) cargo test
 	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)

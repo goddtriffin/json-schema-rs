@@ -622,7 +622,7 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 ## Compatibility
 
-712 of 752 attempted cells pass. Rows with at least one failure (N/A: the tool does not offer the operation in that tier, so the cell is neither attempted nor counted):
+712 of 752 attempted cells pass. Rows with at least one failure (N/A: no entry, because the tool does not offer the operation in that tier or has no case for it; neither attempted nor counted):
 
 | Tier | Operation | Fixture | ajv | blaze | boon | corvus-json-schema | datamodel-code-generator | fastjsonschema | json-schema-to-typescript | jsonschema | jsonschema-cli | jsonschema-macros | jsonschema-valid | jsonschema_code_generator | jsonschemars | pydantic | python-jsonschema | quicktype | schemafy | schemars | ts-json-schema-generator | typify | valico | zod |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

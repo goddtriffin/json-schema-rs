@@ -466,17 +466,22 @@ impl fmt::Display for CheckError {
 
 impl std::error::Error for CheckError {}
 
-/// The [`CheckError`] of an adapter call made for `tool`'s `operation` cell. An
-/// [`AdapterError::Unsupported`] from any adapter method means the tool does not offer the
-/// operation (whatever operation the method itself names), so the cell is not applicable and the
-/// reason names the cell's own operation.
+/// The [`CheckError`] of an adapter call made for `tool`'s declared `operation` cell. An
+/// [`AdapterError::Unsupported`] here means the tool declares the operation but its adapter does
+/// not offer it: a mismatch between `supports` and the adapter, so the cell fails.
 fn cell_error<A: Adapter>(tool: A, operation: Operation) -> impl Fn(AdapterError) -> CheckError {
     move |error: AdapterError| match error {
-        AdapterError::Unsupported { .. } => {
-            CheckError::NotApplicable(unsupported(tool, operation).to_string())
-        }
+        AdapterError::Unsupported { .. } => undelivered(tool, operation),
         other => CheckError::Failed(other.to_string()),
     }
+}
+
+/// The failure of a cell whose operation `tool` declares but its adapter does not offer.
+fn undelivered<A: Adapter>(tool: A, operation: Operation) -> CheckError {
+    CheckError::Failed(format!(
+        "{} declares {operation} but its adapter does not offer it",
+        tool.id()
+    ))
 }
 
 /// Verify `tool` is correct on `fixture` for `operation`: codegen succeeds with Rust source,
@@ -485,10 +490,10 @@ fn cell_error<A: Adapter>(tool: A, operation: Operation) -> impl Fn(AdapterError
 ///
 /// # Errors
 ///
-/// Returns [`CheckError::NotApplicable`] when the tool does not offer the operation (it does not
-/// declare it, or its adapter answers [`AdapterError::Unsupported`]), and
+/// Returns [`CheckError::NotApplicable`] when the tool does not declare the operation, and
 /// [`CheckError::Failed`] with a short one-line reason when the fixture lacks the needed
-/// instance, the tool fails or panics, or the verdict is wrong.
+/// instance, the tool fails or panics, the verdict is wrong, or the tool declares the operation
+/// but its adapter answers [`AdapterError::Unsupported`].
 pub fn check<A: Adapter>(
     tool: A,
     fixture: &Fixture,
@@ -517,7 +522,9 @@ fn check_inner<A: Adapter>(
 ) -> Result<(), CheckError> {
     let error = cell_error(tool, operation);
     if !tool.supports(operation) {
-        return Err(error(unsupported(tool, operation)));
+        return Err(CheckError::NotApplicable(
+            unsupported(tool, operation).to_string(),
+        ));
     }
     if !fixture.unresolved_refs().is_empty() {
         return Err(CheckError::Failed(OFFLINE_SKIP.to_owned()));
@@ -592,7 +599,7 @@ fn check_generated_types<A: Adapter>(
 ) -> Result<(), CheckError> {
     let error = cell_error(tool, operation);
     let Some((variant, call)) = operation.generated_types() else {
-        return Err(error(unsupported(tool, operation)));
+        return Err(undelivered(tool, operation));
     };
     let text: &str = operation
         .instance(fixture)
@@ -1482,25 +1489,29 @@ mod tests {
     }
 
     #[test]
-    fn an_adapter_answering_unsupported_is_not_applicable_naming_the_cells_operation() {
+    fn an_adapter_answering_unsupported_for_a_declared_operation_fails_naming_the_cells_operation()
+    {
         let expected: Vec<Result<(), CheckError>> = vec![
-            Err(CheckError::NotApplicable(
-                "types does not support deserialize_valid".to_owned(),
+            Err(CheckError::Failed(
+                "types declares deserialize_valid but its adapter does not offer it".to_owned(),
             )),
-            Err(CheckError::NotApplicable(
-                "types does not support try_from_valid".to_owned(),
+            Err(CheckError::Failed(
+                "types declares try_from_valid but its adapter does not offer it".to_owned(),
             )),
-            Err(CheckError::NotApplicable(
-                "types does not support try_from_invalid".to_owned(),
+            Err(CheckError::Failed(
+                "types declares try_from_invalid but its adapter does not offer it".to_owned(),
             )),
-            Err(CheckError::NotApplicable(
-                "types does not support deserialize_valid_no_newtypes".to_owned(),
+            Err(CheckError::Failed(
+                "types declares deserialize_valid_no_newtypes but its adapter does not offer it"
+                    .to_owned(),
             )),
-            Err(CheckError::NotApplicable(
-                "types does not support try_from_valid_no_newtypes".to_owned(),
+            Err(CheckError::Failed(
+                "types declares try_from_valid_no_newtypes but its adapter does not offer it"
+                    .to_owned(),
             )),
-            Err(CheckError::NotApplicable(
-                "types does not support try_from_invalid_no_newtypes".to_owned(),
+            Err(CheckError::Failed(
+                "types declares try_from_invalid_no_newtypes but its adapter does not offer it"
+                    .to_owned(),
             )),
         ];
         let actual: Vec<Result<(), CheckError>> = Operation::ALL

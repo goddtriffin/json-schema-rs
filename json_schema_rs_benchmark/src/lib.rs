@@ -54,8 +54,9 @@ const MARKDOWN_TITLE: &str = "# Benchmark results\n\n\
 /// Rendered in a table cell that has no measurement.
 const MISSING_CELL: &str = "—";
 
-/// Rendered in a compatibility cell the tool does not attempt: it does not offer the operation
-/// (in that tier), so the cell does not apply and is not counted.
+/// Rendered in a compatibility cell with no entry: the tool does not offer the operation in that
+/// tier, or has no case for it (e.g. no valid instance, or a crashed run), so the cell is neither
+/// attempted nor counted.
 const NOT_APPLICABLE_CELL: &str = "N/A";
 
 /// Bytes in one KiB.
@@ -773,8 +774,8 @@ impl BenchmarkResults {
     /// The compatibility matrix: rows are (tier, operation, fixture), columns are tools. Only
     /// rows with at least one failure are listed; a summary line counts the passing cells, so
     /// the report does not repeat dozens of all-`pass` rows. Only cells a tool attempts have an
-    /// entry, so the totals count only those; a tool without an entry in a listed row does not
-    /// offer that operation there, and its cell reads `N/A`.
+    /// entry, so the totals count only those; a tool without an entry in a listed row (it does
+    /// not offer the operation in that tier, or has no case for it) reads `N/A`.
     fn render_compat(&self) -> String {
         if self.compat.is_empty() {
             return "No compatibility entries.\n".to_owned();
@@ -807,8 +808,8 @@ impl BenchmarkResults {
 
         let mut out: String = format!(
             "{passed} of {attempted} attempted cells pass. Rows with at least one failure \
-             ({NOT_APPLICABLE_CELL}: the tool does not offer the operation in that tier, so the \
-             cell is neither attempted nor counted):\n\n"
+             ({NOT_APPLICABLE_CELL}: no entry, because the tool does not offer the operation in \
+             that tier or has no case for it; neither attempted nor counted):\n\n"
         );
         out.push_str("| Tier | Operation | Fixture |");
         for tool in &tools {
@@ -1529,8 +1530,8 @@ mod tests {
             ..BenchmarkResults::default()
         };
         let expected: String = "2 of 3 attempted cells pass. Rows with at least one failure \
-            (N/A: the tool does not offer the operation in that tier, so the cell is neither \
-            attempted nor counted):\n\n\
+            (N/A: no entry, because the tool does not offer the operation in that tier or has no \
+            case for it; neither attempted nor counted):\n\n\
             | Tier | Operation | Fixture | boon | typify |\n\
             |---|---|---|---|---|\n\
             | in-process | validate (valid) | small/b | pass | FAIL: panic |\n"
@@ -1567,8 +1568,8 @@ mod tests {
             ..BenchmarkResults::default()
         };
         let expected: String = "2 of 3 attempted cells pass. Rows with at least one failure \
-            (N/A: the tool does not offer the operation in that tier, so the cell is neither \
-            attempted nor counted):\n\n\
+            (N/A: no entry, because the tool does not offer the operation in that tier or has no \
+            case for it; neither attempted nor counted):\n\n\
             | Tier | Operation | Fixture | corvus-json-schema | jsonschemars |\n\
             |---|---|---|---|---|\n\
             | in-process | generated types TryFrom (valid) | small/b | N/A | FAIL: wrong verdict |\n"
@@ -2655,7 +2656,7 @@ mod tests {
 
 ## Compatibility
 
-2 of 3 attempted cells pass. Rows with at least one failure (N/A: the tool does not offer the operation in that tier, so the cell is neither attempted nor counted):
+2 of 3 attempted cells pass. Rows with at least one failure (N/A: no entry, because the tool does not offer the operation in that tier or has no case for it; neither attempted nor counted):
 
 | Tier | Operation | Fixture | boon | jsonschemars | typify |
 |---|---|---|---|---|---|

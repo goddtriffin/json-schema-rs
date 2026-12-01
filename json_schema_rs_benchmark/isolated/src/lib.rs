@@ -503,3 +503,60 @@ pub mod reverse {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::IsolatedTool;
+    use json_schema_rs_benchmark::fixtures::Fixture;
+    use json_schema_rs_benchmark::harness::{Adapter, CheckError, Operation, check};
+    use std::path::PathBuf;
+
+    /// A fixture the build did not discover, so no tool has a model or validator for it.
+    fn undiscovered_fixture() -> Fixture {
+        Fixture {
+            id: "small/undiscovered".to_owned(),
+            dir: PathBuf::new(),
+            schema_text: "{}".to_owned(),
+            valid_instance: Some("{}".to_owned()),
+            invalid_instance: Some("{}".to_owned()),
+            resources: Vec::new(),
+        }
+    }
+
+    /// Every cell of this build's tools whose check contradicts the tool's `supports`: a declared
+    /// operation the adapter does not offer, or an undeclared one that is not not-applicable.
+    #[test]
+    fn every_declared_operation_is_offered_and_every_other_is_not_applicable() {
+        let fixture: Fixture = undiscovered_fixture();
+        let expected: Vec<(&str, Operation, Result<(), CheckError>)> = Vec::new();
+        let actual: Vec<(&str, Operation, Result<(), CheckError>)> = IsolatedTool::ALL
+            .iter()
+            .flat_map(|tool: &IsolatedTool| {
+                Operation::ALL
+                    .iter()
+                    .map(move |operation: &Operation| (*tool, *operation))
+            })
+            .map(|(tool, operation): (IsolatedTool, Operation)| {
+                (tool, operation, check(tool, &fixture, operation))
+            })
+            .filter(
+                |(tool, operation, result): &(IsolatedTool, Operation, Result<(), CheckError>)| {
+                    if tool.supports(*operation) {
+                        *result
+                            == Err(CheckError::Failed(format!(
+                                "{tool} declares {operation} but its adapter does not offer it"
+                            )))
+                    } else {
+                        !matches!(result, Err(CheckError::NotApplicable(_)))
+                    }
+                },
+            )
+            .map(
+                |(tool, operation, result): (IsolatedTool, Operation, Result<(), CheckError>)| {
+                    (tool.id(), operation, result)
+                },
+            )
+            .collect();
+        assert_eq!(expected, actual);
+    }
+}
