@@ -95,7 +95,7 @@ type Identity = (usize, Vec<String>, Vec<Scope>);
 
 enum Step {
     Visit(Visit),
-    /// Leaving a schema: it is no longer an ancestor.
+    /// Leaving a schema: it stops being an ancestor.
     Leave(Identity),
 }
 
@@ -113,7 +113,7 @@ impl Registry<'_> {
     ///   becomes a JSON Pointer reference to where that schema is in the output
     ///   (`{"$ref": "#/properties/children/items"}`). Dereferencing a recursive schema
     ///   therefore keeps those references; every other reference is gone.
-    /// - `$defs` / `definitions` are dropped (nothing references them any more), and so are
+    /// - `$defs` / `definitions` are dropped (nothing in the output references them), and so are
     ///   every `$id` but the root's, `$anchor`, `$dynamicAnchor` and `$recursiveAnchor`: the
     ///   output is one schema resource.
     /// - A `$dynamicRef` or `$recursiveRef` is resolved in the dynamic scope that reaches it
@@ -127,8 +127,8 @@ impl Registry<'_> {
     /// reference and needs no copies.
     ///
     /// A registry built from the output gives every instance the verdict the original gives
-    /// it; error and annotation locations change, as their keyword paths now run through the
-    /// inlined schemas.
+    /// it; error and annotation locations change, as their keyword paths run through the inlined
+    /// schemas.
     ///
     /// ```
     /// use json_schema_rs::{JsonSchemaSettings, Registry, Schema};
@@ -156,8 +156,8 @@ impl Registry<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`DereferenceError`] when a reference cannot be resolved, when a reached schema is of another dialect than the root, or when a document cannot be
-    /// serialized to JSON.
+    /// Returns [`DereferenceError`] when a reference cannot be resolved, when a reached schema is
+    /// of another dialect than the root, or when a document cannot be serialized to JSON.
     #[expect(
         clippy::too_many_lines,
         reason = "one walk: splitting it would thread its whole state through helpers"
@@ -467,8 +467,8 @@ impl Registry<'_> {
 }
 
 /// Removes what names a resource or a location inside one, which the single-resource output
-/// no longer needs: `$id` (kept on the root, with `$schema`), the anchors, and
-/// `$defs` / `definitions`.
+/// does not need: `$id` (kept on the root, with `$schema`), the anchors, and `$defs` /
+/// `definitions`.
 fn strip_identifiers(object: &mut Map<String, Value>, dialect: Dialect, root: bool) {
     if !root {
         object.remove("$schema");

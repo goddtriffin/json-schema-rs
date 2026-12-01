@@ -2,8 +2,8 @@
 //!
 //! The build itself stays synchronous. It runs in rounds: each round builds the registry with a
 //! retriever that serves the documents fetched so far and records every URI it is asked for
-//! that it does not have yet. When a round asked for nothing new, its result is the registry
-//! (or the build errors). Otherwise every new URI is fetched concurrently and the next round
+//! that it does not have. When a round asked for nothing new, its result is the registry (or
+//! the build errors). Otherwise every new URI is fetched concurrently and the next round
 //! starts. Each URI is fetched at most once, and a fetch that failed is served as that failure,
 //! so the last round is exactly the synchronous build with those documents (see DESIGN.md,
 //! *Asynchronous retrieval*).

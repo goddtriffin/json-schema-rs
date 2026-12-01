@@ -11,8 +11,8 @@ use super::spec_version::SpecVersion;
 /// What to do when `$schema` names a metaschema this library does not recognise.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UnknownSchemaUri {
-    /// Use the default dialect (Draft 2020-12) and report a
-    /// [`DialectWarning::UnknownSchemaUri`].
+    /// Use the fallback draft ([`JsonSchemaSettings::default_spec_version`], Draft 2020-12 when
+    /// unset) and report a [`DialectWarning::UnknownSchemaUri`].
     #[default]
     Fallback,
     /// Refuse the schema with [`JsonSchemaParseError::UnknownSchemaUri`].
@@ -41,11 +41,11 @@ pub enum MetaschemaCheck {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsonSchemaSettings {
     /// When `true` (strict), schema ingestion fails with
-    /// [`JsonSchemaParseError::UnknownField`](super::JsonSchemaParseError::UnknownField) if any
-    /// schema object has a key that the document's draft does not define as a keyword (its
-    /// keyword table, [`Dialect::keywords`]): `$defs` is unknown in draft 7, `id` is known only in
-    /// draft 4. Keywords the draft defines are accepted even when this library does not act on
-    /// them. When `false` (the default), unknown keys are ignored.
+    /// [`JsonSchemaParseError::UnknownField`] if any schema object has a key that the document's
+    /// draft does not define as a keyword (its keyword table, [`Dialect::keywords`]): `$defs` is
+    /// unknown in draft 7, `id` is known only in draft 4. Keywords the draft defines are accepted
+    /// even when this library does not act on them. When `false` (the default), unknown keys are
+    /// ignored.
     pub disallow_unknown_fields: bool,
 
     /// The draft every schema resource of the document is processed with, whatever its
@@ -53,10 +53,11 @@ pub struct JsonSchemaSettings {
     /// affected: they follow their own `$schema`. `None` (default): no override.
     pub forced_spec_version: Option<SpecVersion>,
 
-    /// The draft for a document whose root has no `$schema`, or whose `$schema` names a
-    /// metaschema that cannot be loaded. `None` (default): **Draft 2020-12**. An explicit
-    /// recognised `$schema` always wins, and an embedded resource without `$schema` takes its
-    /// enclosing resource's draft, as the specification requires.
+    /// The draft for a document whose root has no `$schema`, or whose `$schema` is not a
+    /// standard metaschema URI and names no custom metaschema that can be loaded (see
+    /// [`JsonSchemaSettings::unknown_schema_uri`]). `None` (default): **Draft 2020-12**. An
+    /// explicit recognised `$schema` always wins, and an embedded resource without `$schema`
+    /// takes its enclosing resource's draft, as the specification requires.
     pub default_spec_version: Option<SpecVersion>,
 
     /// Whether `format` is checked. `None` follows the draft: drafts 4, 6 and 7 check it,
@@ -128,8 +129,9 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
-    /// Use `value`'s rules when the root has no `$schema` (or an unloadable one), instead of
-    /// Draft 2020-12 (see [`JsonSchemaSettings::default_spec_version`]).
+    /// Use `value`'s rules instead of Draft 2020-12 when the root has no `$schema`, or one that is
+    /// neither a standard metaschema nor a loadable custom one (see
+    /// [`JsonSchemaSettings::default_spec_version`]).
     #[must_use]
     pub fn default_spec_version(mut self, value: SpecVersion) -> Self {
         self.default_spec_version = Some(value);
@@ -306,7 +308,8 @@ impl JsonSchemaSettings {
         }
     }
 
-    /// Start a builder with all options unset (per-option defaults will be used on [`build`](JsonSchemaSettingsBuilder::build)).
+    /// Start a builder with all options unset (each option's default applies on
+    /// [`build`](JsonSchemaSettingsBuilder::build)).
     #[must_use]
     pub fn builder() -> JsonSchemaSettingsBuilder {
         JsonSchemaSettingsBuilder::default()

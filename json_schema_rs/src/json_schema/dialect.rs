@@ -603,8 +603,9 @@ impl Default for Dialect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialectWarning {
     /// `$schema` names a metaschema this library does not recognise; the schema uses the
-    /// fallback draft instead ([`JsonSchemaSettings::default_spec_version`](super::JsonSchemaSettings::default_spec_version),
-    /// Draft 2020-12 by default).
+    /// fallback draft instead
+    /// ([`default_spec_version`](super::JsonSchemaSettings::default_spec_version), Draft 2020-12
+    /// by default).
     UnknownSchemaUri {
         /// The unrecognised `$schema` value.
         uri: String,
