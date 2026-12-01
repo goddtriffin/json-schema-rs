@@ -1,7 +1,7 @@
-//! Generate Rust structs from JSON Schema.
+//! JSON Schema for Rust: validate JSON against a schema, generate Rust types from a schema, and
+//! generate a schema from Rust types.
 //!
-//! Accepts a JSON Schema, parses it into an in-memory model, and emits Rust source
-//! to a writer. Supported keywords and types are documented in the README.
+//! The README has an overview and usage examples.
 
 mod builder;
 pub mod code_gen;

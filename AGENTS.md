@@ -1,8 +1,8 @@
 # AGENTS.md — json-schema-rs
 
 Rules for agents and contributors. They are **hard requirements**, not suggestions.
-Consumers start at [README.md](README.md); the reasons behind the design are in
-[design.md](design.md).
+Consumers start at [README.md](README.md), with [COMPARE.md](COMPARE.md) for the
+alternatives; the reasons behind the design are in [design.md](design.md).
 
 ## Priorities, in order
 
@@ -100,13 +100,14 @@ Every piece of knowledge has one home.
 - **Why something is the way it is** (a decision, a rejected alternative, a trade-off, a spec
   divergence) → **design.md**, written in the PR that decides it.
 - **How to work** (process, rules, checklists) → AGENTS.md and the skills. They hold only
-  advice that stays true, never findings, backlogs, or numbers (numbers live in the README and results files).
+  advice that stays true, never findings, backlogs, or numbers (numbers live in the README, COMPARE.md and results files).
 
 ### Each file's job
 
 | File | Job | Goes in | Stays out |
 |---|---|---|---|
 | `README.md` | Landing page for consumers; it may describe what the code does, since consumers read it instead of the code | What the library does, install, features, short usage examples, compliance and performance numbers with their source, MSRV, license | Design reasoning, contributor process |
+| `COMPARE.md` | How json-schema-rs compares with each other Rust JSON Schema library | Per library: what it does that we don't and the reverse, compliance, speed and memory from the committed results, when to pick it | Design reasoning, numbers not in a committed results file, unstable competitor figures |
 | `design.md` | Why the code is the way it is | Decisions and their reasons, rejected alternatives, trade-offs, spec quirks and divergences (each linked to its spec section), constraints the code cannot show | Field lists, function walkthroughs, file maps, test matrices, settings tables that rustdoc already has |
 | `AGENTS.md` | Rules for agents and contributors | Priorities, hard requirements, process, these documentation rules | Findings, numbers, backlogs, design reasoning |
 | Skills (`.claude/skills/*/SKILL.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
