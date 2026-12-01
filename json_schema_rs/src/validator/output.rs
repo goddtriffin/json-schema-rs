@@ -156,17 +156,19 @@ impl Output {
 impl CompiledSchema {
     /// Validates `instance` and renders the result in `format` (2020-12 core §12). `flag`
     /// stops at the first failure, like [`CompiledSchema::is_valid`]; `basic` and `detailed`
-    /// collect every error, like [`CompiledSchema::validate`], and for a valid instance list its
-    /// annotations when the schema keeps them (see
+    /// collect every error, like [`CompiledSchema::validate`] without
+    /// [`CompiledSchemaBuilder::max_errors`](crate::CompiledSchemaBuilder::max_errors), and for
+    /// a valid instance list its annotations when the schema keeps them (see
     /// [`CompiledSchemaBuilder::annotations`](crate::CompiledSchemaBuilder::annotations));
-    /// `verbose` evaluates every subschema and reports each one.
+    /// `verbose` evaluates every subschema and reports each one. No format is cut short by
+    /// `max_errors`.
     #[must_use]
     pub fn evaluate<I: Instance>(&self, instance: &I, format: OutputFormat) -> Output {
         match format {
             OutputFormat::Flag => Output::Flag(FlagOutput {
                 valid: self.is_valid(instance),
             }),
-            OutputFormat::Basic => match self.validate(instance) {
+            OutputFormat::Basic => match self.validate_unlimited(instance) {
                 Err(errors) => Output::Basic(BasicOutput {
                     valid: false,
                     errors: basic(&errors),
@@ -183,7 +185,7 @@ impl CompiledSchema {
                     }),
                 }),
             },
-            OutputFormat::Detailed => match self.validate(instance) {
+            OutputFormat::Detailed => match self.validate_unlimited(instance) {
                 Err(errors) => Output::Detailed(detailed(&errors)),
                 Ok(()) => Output::Detailed(self.kept_trace(instance).map_or_else(
                     || OutputUnit {
@@ -219,14 +221,16 @@ impl CompiledSchema {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`CompiledSchema::validate`] when the instance is invalid: an
+    /// Returns every error of the instance when it is invalid (those of
+    /// [`CompiledSchema::validate`], never cut short by
+    /// [`CompiledSchemaBuilder::max_errors`](crate::CompiledSchemaBuilder::max_errors)): an
     /// invalid instance has no annotations.
     pub fn annotations<I: Instance>(
         &self,
         instance: &I,
     ) -> Result<Vec<Annotation>, Vec<ValidationError>> {
         if self.annotations.is_empty() {
-            return self.validate(instance).map(|()| Vec::new());
+            return self.validate_unlimited(instance).map(|()| Vec::new());
         }
         let (valid, trace, depth_exceeded): (bool, TraceRecord, Option<ValidationError>) =
             self.trace(instance);
@@ -234,7 +238,7 @@ impl CompiledSchema {
             return Err(vec![error]);
         }
         if !valid {
-            return self.validate(instance).map(|()| Vec::new());
+            return self.validate_unlimited(instance).map(|()| Vec::new());
         }
         Ok(kept_annotations(&trace)
             .into_iter()
@@ -632,7 +636,9 @@ mod tests {
     use super::{Output, OutputFormat};
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{Registry, Schema};
-    use crate::validator::{CompiledSchema, ValidationError, ValidationErrorKind};
+    use crate::validator::{
+        CompiledSchema, ValidationError, ValidationErrorKind, ValidationResult,
+    };
     use serde_json::{Value, json};
 
     fn compile(schema: &Value) -> CompiledSchema {
@@ -2167,6 +2173,245 @@ mod tests {
             &json!("e30="),
             OutputFormat::Verbose,
         );
+        assert_eq!(expected, actual);
+    }
+
+    // --- `max_errors` leaves the outputs whole ---
+
+    /// Errors nested under `allOf`, `properties`, `items` and both reference forms, with
+    /// annotations for the annotating variants.
+    fn nested_errors() -> Value {
+        json!({
+            "$id": "https://example.com/order",
+            "title": "Order",
+            "allOf": [
+                {"properties": {"id": {"type": "integer"}}},
+                {"$ref": "#/$defs/named"}
+            ],
+            "properties": {"items": {"items": {"$ref": "#/definitions/item"}}},
+            "$defs": {
+                "named": {"properties": {"name": {"type": "string"}}, "required": ["name"]}
+            },
+            "definitions": {
+                "item": {"title": "Item", "properties": {"qty": {"minimum": 1}}, "required": ["qty"]}
+            }
+        })
+    }
+
+    /// An instance with four errors against [`nested_errors`].
+    fn nested_errors_instance() -> Value {
+        json!({"id": "x", "name": 5, "items": [{"qty": 0}, {}]})
+    }
+
+    /// An instance valid against [`nested_errors`].
+    fn nested_errors_valid_instance() -> Value {
+        json!({"id": 1, "name": "n", "items": [{"qty": 1}]})
+    }
+
+    /// `schema` compiled with `max_errors` set to `limit`, keeping annotations when `annotating`.
+    fn compile_limited(schema: &Value, limit: Option<usize>, annotating: bool) -> CompiledSchema {
+        let schema: Schema = serde_json::from_value(schema.clone()).expect("test schema parses");
+        let registry: Registry<'static> = Registry::builder()
+            .build_owned(schema)
+            .expect("test registry builds");
+        CompiledSchema::builder()
+            .max_errors(limit.and_then(std::num::NonZeroUsize::new))
+            .annotations(annotating)
+            .build(&registry)
+            .expect("test schema compiles")
+    }
+
+    /// `instance`'s output in `format` under `max_errors(Some(1))` and without a limit.
+    fn limited_and_unlimited(
+        instance: &Value,
+        format: OutputFormat,
+        annotating: bool,
+    ) -> (Value, Value) {
+        let render = |limit: Option<usize>| -> Value {
+            let output: Output =
+                compile_limited(&nested_errors(), limit, annotating).evaluate(instance, format);
+            serde_json::to_value(&output).expect("output serializes")
+        };
+        (render(Some(1)), render(None))
+    }
+
+    /// `instance`'s errors from `validate` under `max_errors` set to `limit`.
+    fn validate_limited(instance: &Value, limit: Option<usize>) -> ValidationResult {
+        compile_limited(&nested_errors(), limit, false).validate(instance)
+    }
+
+    #[test]
+    fn max_errors_leaves_basic_whole() {
+        let expected: Value = json!({
+            "valid": false,
+            "errors": [
+                {
+                    "valid": false,
+                    "keywordLocation": "/properties/items/items/$ref/properties/qty/minimum",
+                    "absoluteKeywordLocation":
+                        "https://example.com/order#/definitions/item/properties/qty/minimum",
+                    "instanceLocation": "/items/0/qty",
+                    "error": "value 0 is below minimum 1"
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/properties/items/items/$ref/required",
+                    "absoluteKeywordLocation": "https://example.com/order#/definitions/item/required",
+                    "instanceLocation": "/items/1",
+                    "error": "missing required property \"qty\""
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/allOf/0/properties/id/type",
+                    "instanceLocation": "/id",
+                    "error": "expected integer, got string"
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/allOf/1/$ref/properties/name/type",
+                    "absoluteKeywordLocation":
+                        "https://example.com/order#/$defs/named/properties/name/type",
+                    "instanceLocation": "/name",
+                    "error": "expected string, got number"
+                }
+            ]
+        });
+        let (actual, _): (Value, Value) =
+            limited_and_unlimited(&nested_errors_instance(), OutputFormat::Basic, false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn max_errors_leaves_detailed_whole() {
+        let expected: Value = json!({
+            "valid": false,
+            "keywordLocation": "",
+            "instanceLocation": "",
+            "errors": [
+                {
+                    "valid": false,
+                    "keywordLocation": "/properties/items",
+                    "instanceLocation": "/items",
+                    "errors": [
+                        {
+                            "valid": false,
+                            "keywordLocation": "/properties/items/items/$ref/properties/qty/minimum",
+                            "absoluteKeywordLocation":
+                                "https://example.com/order#/definitions/item/properties/qty/minimum",
+                            "instanceLocation": "/items/0/qty",
+                            "error": "value 0 is below minimum 1"
+                        },
+                        {
+                            "valid": false,
+                            "keywordLocation": "/properties/items/items/$ref/required",
+                            "absoluteKeywordLocation": "https://example.com/order#/definitions/item/required",
+                            "instanceLocation": "/items/1",
+                            "error": "missing required property \"qty\""
+                        }
+                    ]
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/allOf/0/properties/id/type",
+                    "instanceLocation": "/id",
+                    "error": "expected integer, got string"
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/allOf/1/$ref/properties/name/type",
+                    "absoluteKeywordLocation":
+                        "https://example.com/order#/$defs/named/properties/name/type",
+                    "instanceLocation": "/name",
+                    "error": "expected string, got number"
+                }
+            ]
+        });
+        let (actual, _): (Value, Value) =
+            limited_and_unlimited(&nested_errors_instance(), OutputFormat::Detailed, false);
+        assert_eq!(expected, actual);
+    }
+
+    /// Each format, with and without kept annotations, on an invalid and a valid instance.
+    fn assert_limit_leaves_output_unchanged(format: OutputFormat) {
+        let instances: [Value; 2] = [nested_errors_instance(), nested_errors_valid_instance()];
+        for annotating in [false, true] {
+            for instance in &instances {
+                let (actual, expected): (Value, Value) =
+                    limited_and_unlimited(instance, format, annotating);
+                assert_eq!(
+                    expected, actual,
+                    "{format:?}, annotating {annotating}, {instance}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn max_errors_leaves_flag_unchanged() {
+        assert_limit_leaves_output_unchanged(OutputFormat::Flag);
+    }
+
+    #[test]
+    fn max_errors_leaves_basic_unchanged() {
+        assert_limit_leaves_output_unchanged(OutputFormat::Basic);
+    }
+
+    #[test]
+    fn max_errors_leaves_detailed_unchanged() {
+        assert_limit_leaves_output_unchanged(OutputFormat::Detailed);
+    }
+
+    #[test]
+    fn max_errors_leaves_verbose_unchanged() {
+        assert_limit_leaves_output_unchanged(OutputFormat::Verbose);
+    }
+
+    /// `instance`'s annotations under `max_errors(Some(1))` and without a limit.
+    fn annotations_limited_and_unlimited(
+        instance: &Value,
+        annotating: bool,
+    ) -> (AnnotationsResult, AnnotationsResult) {
+        let annotations = |limit: Option<usize>| -> AnnotationsResult {
+            compile_limited(&nested_errors(), limit, annotating).annotations(instance)
+        };
+        (annotations(Some(1)), annotations(None))
+    }
+
+    type AnnotationsResult = Result<Vec<Annotation>, Vec<ValidationError>>;
+
+    #[test]
+    fn max_errors_leaves_annotation_errors_whole() {
+        let expected: AnnotationsResult =
+            validate_limited(&nested_errors_instance(), None).map(|()| Vec::new());
+        let (actual, _): (AnnotationsResult, AnnotationsResult) =
+            annotations_limited_and_unlimited(&nested_errors_instance(), true);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn max_errors_leaves_annotation_errors_whole_without_the_setting() {
+        let expected: AnnotationsResult =
+            validate_limited(&nested_errors_instance(), None).map(|()| Vec::new());
+        let (actual, _): (AnnotationsResult, AnnotationsResult) =
+            annotations_limited_and_unlimited(&nested_errors_instance(), false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn max_errors_leaves_annotations_of_a_valid_instance_unchanged() {
+        let (actual, expected): (AnnotationsResult, AnnotationsResult) =
+            annotations_limited_and_unlimited(&nested_errors_valid_instance(), true);
+        assert_eq!(expected, actual);
+    }
+
+    /// The opposite of the outputs: `validate` stops at the limit.
+    #[test]
+    fn max_errors_still_truncates_validate() {
+        let mut errors: Vec<ValidationError> =
+            validate_limited(&nested_errors_instance(), None).expect_err("instance is invalid");
+        errors.truncate(1);
+        let expected: ValidationResult = Err(errors);
+        let actual: ValidationResult = validate_limited(&nested_errors_instance(), Some(1));
         assert_eq!(expected, actual);
     }
 }

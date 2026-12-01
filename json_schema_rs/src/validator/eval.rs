@@ -639,6 +639,8 @@ impl CompiledSchema {
         if let Some(limit) = self.max_errors {
             return self.validate_limited(instance, limit.get());
         }
+        // `validate_unlimited`'s body, written out: calling it measured up to 10% slower on
+        // valid instances (`make benchmark`).
         let mut cx: Context = self.context();
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
@@ -650,6 +652,17 @@ impl CompiledSchema {
         } else {
             Err(cx.errors)
         }
+    }
+
+    /// [`CompiledSchema::validate`] without [`CompiledSchemaBuilder::max_errors`]: every error,
+    /// for the outputs that report every error whatever the limit.
+    ///
+    /// [`CompiledSchemaBuilder::max_errors`]: super::CompiledSchemaBuilder::max_errors
+    pub(crate) fn validate_unlimited<I: Instance>(&self, instance: &I) -> ValidationResult {
+        let mut cx: Context = self.context();
+        let valid: bool =
+            self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
+        Self::collected(valid, cx)
     }
 
     /// [`CompiledSchema::validate`] ending at the `limit`-th error.

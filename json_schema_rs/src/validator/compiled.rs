@@ -1121,10 +1121,12 @@ impl CompiledSchemaBuilder {
     /// The most errors [`CompiledSchema::validate`] reports (`None`, the default: every error).
     /// Evaluation ends at the limit's error, so a large invalid instance costs about as much as
     /// finding that many errors, and the result is the first errors in `validate`'s order. For
-    /// logs of untrusted input, where one error per payload is enough. [`CompiledSchema::is_valid`]
-    /// and the output formats of [`CompiledSchema::evaluate`] are unaffected.
+    /// logs of untrusted input, where one error per payload is enough. [`CompiledSchema::is_valid`],
+    /// every output format of [`CompiledSchema::evaluate`] and [`CompiledSchema::annotations`]
+    /// are unaffected; the outputs and `annotations` report every error.
     ///
     /// [`CompiledSchema::evaluate`]: crate::CompiledSchema::evaluate
+    /// [`CompiledSchema::annotations`]: crate::CompiledSchema::annotations
     #[must_use]
     pub fn max_errors(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.max_errors = limit;
