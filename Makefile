@@ -38,7 +38,7 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace
+test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace and tests its model generator
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	$(ADMIT) cargo check
@@ -119,6 +119,6 @@ test_json_schema_suite: ## run only the official JSON Schema Test Suite gate in 
 	$(ADMIT) cargo test --all-features --test json_schema_test_suite
 
 .PHONY: update_suite_xfail
-update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that currently fail
+update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --all-features --test json_schema_test_suite

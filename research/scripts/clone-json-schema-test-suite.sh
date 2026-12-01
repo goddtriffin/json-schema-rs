@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Clone the JSON Schema Test Suite into research/json-schema-test-suite/ at SUITE_REV (`make
-# vendor_test_suite`). Runs from any directory. Idempotent: safe to run repeatedly.
+# Clone the JSON Schema Test Suite into research/json-schema-test-suite/ at SUITE_REV
+# (`make vendor_test_suite`). Runs from any directory. Idempotent: safe to run repeatedly.
 #
 # Why the suite is pinned, and how to bump SUITE_REV: DESIGN.md, *Official JSON Schema Test Suite*.
 set -e
