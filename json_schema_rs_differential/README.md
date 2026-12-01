@@ -5,7 +5,7 @@ Schema implementations on the official
 [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) and on the
 benchmark fixtures, using [Bowtie](https://github.com/bowtie-json-schema/bowtie). It reports how
 often each implementation passes, where our verdicts differ from the majority, which keywords we
-do not support yet, and how our error messages compare with competitors'. This crate is a
+do not support, and how our error messages compare with competitors'. This crate is a
 workspace member and is **not published** (`publish = false`).
 
 ## Run it
@@ -49,17 +49,17 @@ Settings (environment variables):
 
 | Piece | Role |
 |---|---|
-| `src/bin/bowtie_harness.rs` | Our Bowtie harness. It reads Bowtie's protocol on stdin and validates with `json-schema-rs` using the default settings. When it can't handle a schema it returns a skip with the reason, not a verdict. |
+| `src/bin/bowtie_harness.rs` | Our Bowtie harness. It reads Bowtie's protocol on stdin and validates with `json-schema-rs` using the default settings, with Bowtie's current dialect as the default draft. When it can't handle a schema it returns a skip with the reason, not a verdict. |
 | `Dockerfile` (+ `Dockerfile.dockerignore`) | Builds the harness into `localhost/json-schema-rs:latest` from the repo root. Bowtie runs it as `-i image:localhost/json-schema-rs`. |
 | `scripts/run_differential.sh` | The driver (Linux, macOS, Windows via Git Bash or WSL): prerequisite checks, image build, `bowtie suite -D <draft>` per draft (main and optional tests), and `bowtie run` per fixture (its resource documents in the case registry). The competitor list is `COMPETITORS` here. |
 | `scripts/docker_clean.sh` | `make docker-clean`. |
 | `src/bin/differential_report.rs` + `src/*.rs` | Parse the Bowtie reports and work out compliance, coverage and correctness, and the majority vote. Also compare error messages in-process against the `jsonschema` and `boon` crates (Bowtie only reports valid/invalid, not messages). Writes `results.{json,md}`. |
 
-- **Error messages:** compared on a fixed set, the first invalid test we support in each 2020-12 suite
-  file plus every invalid fixture instance, so the comparison is the same on every run.
+- **Error messages:** compared on a fixed set, so the comparison is the same on every run: in each
+  required 2020-12 suite file, the first invalid test whose schema we parse and whose instance we
+  reject, plus every invalid fixture instance.
 - **Portable driver:** the driver avoids GNU-only flags (macOS ships bash 3.2 and BSD tools), makes
-  temporary files with `mktemp`, runs timeouts in Python (no GNU `timeout`), copies instead of symlinking,
-  strips `\r` from native tools' output, and `.gitattributes` keeps `*.sh` at LF on Windows checkouts.
+  temporary files with `mktemp`, runs timeouts in Python (no GNU `timeout`), strips `\r` from
+  native tools' output, and `.gitattributes` keeps `*.sh` at LF on Windows checkouts.
 
-The design and its reasoning are in [DESIGN.md](../DESIGN.md) under
-"Differential-testing harness".
+The design and its reasoning are in [DESIGN.md](../DESIGN.md), *Differential-testing harness*.

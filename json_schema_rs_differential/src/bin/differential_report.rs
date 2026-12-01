@@ -7,11 +7,9 @@
 //!     --fixtures-dir <benchmark fixtures> --ours <implementation id> --out-dir <dir>
 //! ```
 //!
-//! Reads `<reports-dir>/suite/<draft>.jsonl` and `<reports-dir>/suite/<draft>__optional.jsonl`
-//! (the optional suite) for every draft and
-//! `<reports-dir>/fixtures/<fixture id, / as __>__{valid,invalid}.jsonl` for every manifest
-//! fixture, runs the in-process error-message comparison, and writes
-//! `<out-dir>/results.json` and `<out-dir>/results.md`.
+//! Reads every Bowtie report under `--reports-dir` (the layout is in the `load` module docs),
+//! the suite files and the fixture manifest, runs the in-process error-message comparison, and
+//! writes `<out-dir>/results.json` and `<out-dir>/results.md`.
 
 use json_schema_rs_differential::DifferentialReport;
 use json_schema_rs_differential::load::{Config, run, write_outputs};

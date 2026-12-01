@@ -142,7 +142,7 @@ struct SuiteDocumentCase {
     tags: Vec<String>,
 }
 
-/// The suite directory of draft proposals not (yet) in any draft; Bowtie's runs leave it out.
+/// The suite directory of proposals outside every released draft; Bowtie's runs leave it out.
 const PROPOSALS_DIR: &str = "proposals";
 
 /// Load every `.json` file under `<suite_dir>/validation/tests/` (`optional/` included,
