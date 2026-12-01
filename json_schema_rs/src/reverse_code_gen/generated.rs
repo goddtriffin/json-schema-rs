@@ -12,14 +12,14 @@ pub type GeneratedSchemaResult = Result<GeneratedSchema, Vec<ReverseCodeGenError
 /// A generated JSON Schema document.
 ///
 /// The generator builds every document as 2020-12, so [`GeneratedSchema::schema`] is the exact
-/// 2020-12 model: validating an instance against it in memory gives the verdict the derived
-/// types define. For a target dialect other than 2020-12 (and `OpenAPI` 3.1), the document is
-/// converted once, when it is generated (a keyword the target cannot express is reported as a
-/// [`ReverseCodeGenError`](super::ReverseCodeGenError) then), and kept beside the model: the
-/// converted form is what [`GeneratedSchema::to_value`] and the [`Serialize`] impl write. The
-/// two differ where the dialects spell a keyword differently (draft-04's boolean
-/// `exclusiveMinimum`, `id`, `definitions`, ...), which the typed model cannot hold, so the
-/// converted document is JSON, not a second model.
+/// 2020-12 model: validating an instance against it in memory gives the verdict the derived types
+/// define. For a target dialect other than 2020-12 (and `OpenAPI` 3.1), the document is converted
+/// once, when it is generated (a keyword the target cannot express is reported as a
+/// [`ReverseCodeGenError`] then), and kept beside the model: the converted form is what
+/// [`GeneratedSchema::to_value`] and the [`Serialize`] impl write. The two differ where the
+/// dialects spell a keyword differently (draft-04's boolean `exclusiveMinimum`, `id`,
+/// `definitions`, ...), which the typed model cannot hold, so the converted document is JSON, not a
+/// second model.
 ///
 /// ```
 /// use json_schema_rs::{ReverseCodeGenSettings, SchemaGenerator, TargetDialect};

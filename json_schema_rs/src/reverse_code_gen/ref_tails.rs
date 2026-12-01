@@ -3,21 +3,20 @@
 //! `$dynamicRef` and `$recursiveRef` first resolve like `$ref`, so "`$ref`" here means all
 //! three ([`REFERENCE_KEYWORDS`]).
 //!
-//! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7),
-//! `prefixItems` into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and
-//! `dependentSchemas` / `dependentRequired` entries into `dependencies` (draft 4 to 7, under an
-//! `allOf` when a property has several). A `$ref` whose JSON Pointer passes through one of them
-//! names the schema where the unconverted document holds it. Before the conversion, each such
-//! pointer is followed through that document, each embedded resource (see [`Source::of`]) read
-//! in the draft its `$schema` names (one kept as written moves nothing), from the root of the resource it names: the
-//! ref's own schema resource for a fragment-only ref, else the resource of this document its
-//! base URI resolves to (a ref to another document is kept as written),
-//! and every token is mapped by what it is there: a keyword of the schema it is read in, an
-//! entry name or an index. So a property named `$defs` or `items` is never renamed. The pointer
-//! is percent-decoded and split into tokens first, and written back with
-//! [`pointer_to_fragment`] only when a token changed. Tokens past the point where the pointer
-//! stops resolving are kept as written. A pointer through a keyword the target lacks is still
-//! mapped by its source position: the conversion reports that keyword as
+//! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
+//! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
+//! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
+//! has several). A `$ref` whose JSON Pointer passes through one of them names the schema where the
+//! unconverted document holds it. Before the conversion, each such pointer is followed through that
+//! document, each embedded resource (see [`Source::of`]) read in the draft its `$schema` names (one
+//! kept as written moves nothing), from the root of the resource it names: the ref's own schema
+//! resource for a fragment-only ref, else the resource of this document its base URI resolves to (a
+//! ref to another document is kept as written), and every token is mapped by what it is there: a
+//! keyword of the schema it is read in, an entry name or an index. So a property named `$defs` or
+//! `items` is never renamed. The pointer is percent-decoded and split into tokens first, and
+//! written back with [`pointer_to_fragment`] only when a token changed. Tokens past the point where
+//! the pointer stops resolving are kept as written. A pointer through a keyword the target lacks is
+//! still mapped by its source position: the conversion reports that keyword as
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;

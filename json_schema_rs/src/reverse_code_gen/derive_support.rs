@@ -76,7 +76,8 @@ pub struct FieldSpec {
     pub aliases: &'static [&'static str],
     /// The schema of the field's type (one `Option` stripped for an optional field).
     pub schema: SchemaFn,
-    /// Whether the key is in `required`.
+    /// Whether the field is required: its key is in `required`, or, for an aliased field,
+    /// exactly one of its names is present.
     pub required: bool,
     /// The field's `///` doc lines, as written (see [`doc_description`]).
     pub doc: &'static [&'static str],
@@ -112,7 +113,9 @@ pub struct FieldSpec {
 /// The `properties` and `required` of a derived struct, from its fields in declaration order.
 ///
 /// Each field's schema is `(field.schema)(generator)` with the field's attributes applied on
-/// top. `required` lists the required keys in field order, and is `None` when there are none.
+/// top, under its key and each of its aliases. `required` lists the keys of the required fields
+/// without aliases in field order, and is `None` when there are none; what an aliased field's
+/// names require is a separate constraint.
 pub fn object_properties(
     generator: &mut SchemaGenerator,
     fields: &[FieldSpec],
@@ -494,7 +497,7 @@ impl Unnamed {
 /// What the `allOf` part of a flattened field reading `keys` sees: the keys `taken` before it
 /// are hidden, and when it reads keys of its own it sees only those it can still find (it
 /// reads those keys only, so every other key is the parent's or a later flattened field's
-/// business, #396).
+/// business).
 fn part_hidden_keys(
     required: &[String],
     taken: &BTreeSet<String>,
@@ -520,19 +523,18 @@ fn part_hidden_keys(
 
 /// The schema of the object `spec` describes.
 ///
-/// A flattened field whose schema is a plain object (a derived struct's body, a map) is
-/// merged in: its properties join the parent's (the parent's own field wins a shared key,
-/// as serde gives the key to it), its required keys too unless the field is an `Option`, and
-/// a map's value schema types the keys no field names. Any other flattened schema (an enum,
-/// a `$ref`) is an `allOf` part, and the parent then closes itself with
-/// `unevaluatedProperties` (which sees the keys the parts evaluate) instead of
-/// `additionalProperties`.
+/// A flattened field whose schema is a plain object (a derived struct's body, a map) is merged in:
+/// its properties join the parent's (the parent's own field wins a shared key, as serde gives the
+/// key to it), its required keys too unless the field is an `Option`, and a map's value schema
+/// types the keys no field names. Any other flattened schema (an enum, a `$ref`) is an `allOf`
+/// part, and the parent then closes itself with `unevaluatedProperties` (which sees the keys the
+/// parts evaluate) instead of `additionalProperties`.
 ///
 /// Such a part sees the whole object, but serde hands the flattened field only the keys no
 /// field and no earlier flattened struct took (see [`FlattenSpec::keys`]: a struct that
 /// flattens takes none, whatever its schema), so the part judges the object as if those keys
-/// were not there (see [`allow_parent_keys`]); the required ones are always there, and so is
-/// exactly one name of each required aliased field.
+/// were not there; the required ones are always there, and so is exactly one name of each
+/// required aliased field.
 ///
 /// A merged struct that is not an `Option` and requires a key the parent or an earlier
 /// flattened struct takes can never be read, since serde never hands it that key: the object
@@ -737,8 +739,9 @@ fn map_checks(
 /// (see [`hide_from_map_check`]); returns none and leaves `inner` as is otherwise.
 ///
 /// A struct whose map judges keys a later flattened field reads too carries its map as such a
-/// check, which holds of the same object wherever it stands. Moved up into the parent, it lets the struct merge as a plain object instead of becoming an
-/// `allOf` part, which would call for `unevaluatedProperties` (absent before draft 2019-09).
+/// check, which holds of the same object wherever it stands. Moved up into the parent, it lets
+/// the struct merge as a plain object instead of becoming an `allOf` part, which would call for
+/// `unevaluatedProperties` (absent before draft 2019-09).
 fn take_map_checks(inner: &mut JsonSchema, taken: &BTreeSet<String>) -> Vec<Schema> {
     let Some(branches) = inner.all_of.take() else {
         return Vec::new();
@@ -818,17 +821,16 @@ impl Reads {
 /// flattened field it is, or is nested in, and the keys it may see) whose keys another
 /// flattened field, or the parent's unnamed keys, may read too.
 ///
-/// With two of those keys in the object, serde gives the enum whichever comes first and leaves
-/// the other to the other reader, so whether serde accepts the object depends on the order of
-/// its keys (the text's, or the map's: sorted in `serde_json::Value`, as inserted with
-/// `preserve_order`). A schema cannot see that order, so the keys are a
-/// [`ReverseCodeGenError::FlattenKeyOrder`]. This is conservative: when the other reader accepts
-/// whatever value each variant does (a map of the variants' payload type), serde accepts either
-/// order, but the derive does not compare schemas. Without another reader the order cannot
-/// matter: the enum's keys left over are unknown keys, which the closed parent rejects. An enum
-/// nested in a struct that flattens is the struct's field: the struct's own readers are checked
-/// where it is built, and every reader of this parent sees the enum's keys, since the struct
-/// takes none of them.
+/// With two of those keys in the object, serde gives the enum whichever comes first and leaves the
+/// other to the other reader, so whether serde accepts the object depends on the order of its keys
+/// (the text's, or the map's: sorted in `serde_json::Value`, as inserted with `preserve_order`). A
+/// schema cannot see that order, so the keys are a [`ReverseCodeGenError::FlattenKeyOrder`]. This
+/// is conservative: when the other reader accepts whatever value each variant does (a map of the
+/// variants' payload type), serde accepts either order, but the derive does not compare schemas.
+/// Without another reader the order cannot matter: the enum's keys left over are unknown keys,
+/// which the closed parent rejects. An enum nested in a struct that flattens is the struct's field:
+/// the struct's own readers are checked where it is built, and every reader of this parent sees the
+/// enum's keys, since the struct takes none of them.
 fn report_key_order(
     generator: &mut SchemaGenerator,
     parent: &str,
@@ -916,11 +918,11 @@ pub(super) fn no_keys(_: &mut Vec<&'static str>) -> FlattenedKeys {
 /// The schema a flattened position (a `#[serde(flatten)]` field, an internally tagged newtype's
 /// payload) merges: `schema` itself, except for a `$ref` alone to a schema of a definition (see
 /// [`SchemaGenerator::ref_target`]: a standalone schema's body that
-/// [`SchemaGenerator::inline_subschema`] made a definition, an entry it hoisted, a named type,
-/// a schema inside one by pointer or anchor), which is read as a copy of that schema so it
-/// merges as it would in place (a `$ref` to a closed body would reject the parent's keys). A
-/// copy that is itself such a `$ref` is read the same way, until a schema repeats. The copy's
-/// refs already point into the definitions, which stay.
+/// [`SchemaGenerator::inline_subschema`] made a definition, an entry it hoisted, a named type, a
+/// schema inside one by pointer or anchor), which is read as a copy of that schema so it merges as
+/// it would in place (a `$ref` to a closed body would reject the parent's keys). A copy that is
+/// itself such a `$ref` is read the same way, until a schema repeats. The copy's refs already point
+/// into the definitions, which stay.
 ///
 /// A body that is a plain object (see [`is_plain_object`]) or declares an identifier (see
 /// [`declares_identifier`]) is copied by [`refer_to_body`], so that no `$id` or anchor in it is
@@ -1965,11 +1967,14 @@ pub struct EnumSpec {
     pub flattened: bool,
 }
 
-/// The schema of a derived enum: one branch per variant under `oneOf` (`anyOf` when
-/// untagged), the tagged ones before any `#[serde(untagged)]` variant.
+/// The schema of a derived enum: one branch per variant.
 ///
-/// Externally tagged unit variants share one `{"type": "string", "enum": [...]}` branch,
-/// first.
+/// The tagged variants' branches sit under one `oneOf` (a single branch stands alone), and
+/// externally tagged unit variants share one `{"type": "string", "enum": [...]}` branch, first.
+/// The `#[serde(untagged)]` variants, which serde tries after the tagged ones, follow that group
+/// under an `anyOf`. An untagged enum's branches sit under `anyOf`, or `oneOf` with
+/// `#[json_schema(one_of)]`; with `#[json_schema(flatten_single_entry)]`, a single branch that
+/// is no schema resource is the schema itself.
 pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSchema {
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
     let mut tagged: Vec<Schema> = Vec::new();

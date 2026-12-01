@@ -290,11 +290,10 @@ type Declared = HashMap<(usize, String), String>;
 /// fragment ids are its anchors. A fragment is percent-decoded before it is checked
 /// (`#%61` becomes the `$anchor` `a`), as the registry decodes a `$ref`'s fragment.
 ///
-/// A fragment that cannot become an `$anchor` is a
-/// [`ReverseCodeGenError::UnrepresentableKeyword`] for `$id` and stays as written: one that is
-/// no anchor name of the draft (a JSON Pointer fragment `#/a`, `#1a`, or `#a:b` in 2020-12), or
-/// one beside an `$anchor` of another name (a schema declares one `$anchor`). Beside an
-/// `$anchor` of the same name only the fragment goes.
+/// A fragment that cannot become an `$anchor` is a [`ReverseCodeGenError::UnrepresentableKeyword`]
+/// for `$id` and stays as written: one that is no anchor name of the draft (a JSON Pointer fragment
+/// `#/a`, `#1a`, or `#a:b` in 2020-12), or one beside an `$anchor` of another name (a schema
+/// declares one `$anchor`). Beside an `$anchor` of the same name only the fragment goes.
 ///
 /// An anchor (`$anchor`, and `$dynamicAnchor` in 2020-12) that an earlier schema of the same
 /// resource already declares is a [`ReverseCodeGenError::DuplicateAnchor`]. On a draft 4-7

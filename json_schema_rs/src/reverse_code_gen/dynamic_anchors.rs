@@ -1,5 +1,5 @@
 //! Keeps a `$dynamicAnchor` that [`SchemaGenerator::inline_subschema`] moves into the enclosing
-//! resource from changing how another resource's `$dynamicRef` resolves (#334).
+//! resource from changing how another resource's `$dynamicRef` resolves.
 //!
 //! A `$dynamicRef` whose initial target is a `$dynamicAnchor` of its name resolves to the
 //! outermost resource in the dynamic scope that declares that name (2020-12 core §8.2.3.2). An

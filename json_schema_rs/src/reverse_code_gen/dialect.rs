@@ -7,8 +7,9 @@
 //! An embedded resource whose `$schema` names another draft is read, and converted, in that
 //! draft ([`Source`]). Subschemas are found through the source draft's keyword table and the
 //! target's own (draft 4 to 2019-09 keep `additionalItems`, `dependencies` and `definitions`
-//! there), so hand-written schemas that reach the generator are converted too. The result is JSON: the typed model holds the
-//! 2020-12 form, and the converted document is kept beside it (see `GeneratedSchema`).
+//! there), so hand-written schemas that reach the generator are converted too. The result is
+//! JSON: the typed model holds the 2020-12 form, and the converted document is kept beside it
+//! (see `GeneratedSchema`).
 
 use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
@@ -396,11 +397,10 @@ impl<'a> Converter<'a> {
         self
     }
 
-    /// Converts one schema, the definition `piece` (none: the document body) located at
-    /// `pointer` in the generated document, to the target dialect. `root` marks the document
-    /// root. Its refs are already written as they read after the conversion (see
-    /// [`super::ref_tails`]). The unknown keywords it holds wait for
-    /// [`Converter::enter_unknown_keywords`].
+    /// Converts one schema, the definition `piece` (none: the document body) located at `pointer`
+    /// in the generated document, to the target dialect. `root` marks the document root. Its refs
+    /// are already written as they read after the conversion (see [`super::ref_tails`]). The
+    /// unknown keywords it holds wait for [`Converter::enter_unknown_keywords`].
     pub(super) fn convert(
         &mut self,
         mut value: Value,
@@ -428,9 +428,9 @@ impl<'a> Converter<'a> {
     }
 
     /// Converts the schemas in the unknown keywords [`Converter::convert`] left in `body` and
-    /// `definitions` (the converted pieces) that a ref may reach (see
-    /// [`super::unknown_keywords`]), as the registry reads them: every object with a keyword
-    /// of the source dialect, and every value a ref names, is a schema.
+    /// `definitions` (the converted pieces) that a ref may reach (see [`super::unknown_keywords`]),
+    /// as the registry reads them: every object with a keyword of the source dialect, and every
+    /// value a ref names, is a schema.
     pub(super) fn enter_unknown_keywords(
         &mut self,
         body: &mut Value,
@@ -784,9 +784,8 @@ impl<'a> Converter<'a> {
         // `$schema` below the root names the dialect of an embedded resource. 2019-09 reads
         // it, and any target reads its own draft; a resource converted from another draft
         // reads as the target's, so it drops its `$schema`. A `$schema` that opens no resource
-        // is read in the enclosing dialect, as before: 2019-09 keeps it, and an older target
-        // keeps one naming its own draft and reports any other (drafts 6 and 7 forbid it in a
-        // subschema).
+        // is read in the enclosing dialect: 2019-09 keeps it, and an older target keeps one
+        // naming its own draft and reports any other (drafts 6 and 7 forbid it in a subschema).
         if !root && let Some(value) = map.get("$schema") {
             let allowed: bool = enclosing.is_some()
                 || match target {
@@ -4431,7 +4430,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The model only annotates them, so they pass through (see `DESIGN.md`).
+    /// The model only annotates them, so they pass through (see DESIGN.md *Target dialect and
+    /// document layout*).
     #[test]
     fn content_keywords_of_the_model_pass_through_in_draft_06() {
         let expected: Verdicts = Ok(([vec![true, true], vec![true, true]], true));
