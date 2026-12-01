@@ -1123,7 +1123,7 @@ impl CompiledSchemaBuilder {
     /// finding that many errors, and the result is the first errors in `validate`'s order. For
     /// logs of untrusted input, where one error per payload is enough. [`CompiledSchema::is_valid`],
     /// every output format of [`CompiledSchema::evaluate`] and [`CompiledSchema::annotations`]
-    /// are unaffected: the outputs report every error.
+    /// are unaffected; the outputs and `annotations` report every error.
     ///
     /// [`CompiledSchema::evaluate`]: crate::CompiledSchema::evaluate
     /// [`CompiledSchema::annotations`]: crate::CompiledSchema::annotations

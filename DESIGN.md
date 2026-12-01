@@ -2024,9 +2024,8 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
   - **The depth guard differs on purpose:** under a limit evaluation ends early anyway, so the guard's error
     follows the errors found before it, a prefix the user can trust, instead of replacing them.
   - **Only `validate` (and `iter_errors`, `validate_with_defaults`, which return its errors) is limited.**
-    `evaluate`'s output formats and `annotations()` call the unlimited collect mode directly, without a
-    second evaluation: the specification's output lists every error, and the CLI already refuses
-    `--max-errors` with `--output`.
+    `evaluate`'s output formats and `annotations()` use the unlimited collect mode: the specification's
+    output lists every error.
 - **`iter_errors`** (jsonschema `iter_errors`, jsonschema-valid's lazy errors): the first `next()` runs the
   limited mode with a limit of 1, so the usual "is it valid, and why not" costs about one error; the second
   runs `validate` and skips the error already given. Rejected: a true generator, which would need the
