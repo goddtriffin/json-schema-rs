@@ -1,14 +1,25 @@
-//! Procedural macro `json_schema_to_rust!` and derive `ToJsonSchema` for json-schema-rs.
+//! Procedural macro `json_schema_to_rust!` and derives `ToJsonSchema` and `Deserialize` for
+//! json-schema-rs.
 //!
 //! Add `json-schema-rs` and `json-schema-rs-macro`, then invoke
 //! `json_schema_to_rust!("path/to/schema.json")` or
 //! `json_schema_to_rust!(r#"{"type":"object", ...}"#)`. A literal that starts with `{`, or is
-//! `true` or `false` (a boolean schema), is inline JSON; any other literal is a path relative to
-//! `CARGO_MANIFEST_DIR`.
+//! `true` or `false` (a boolean schema), is inline JSON; any other literal is a path, relative to
+//! `CARGO_MANIFEST_DIR` unless it is absolute. Each schema's types go in a module of their own
+//! (`schema_<index>` for inline JSON, the file stem for a path), and types several schemas share
+//! go in a module `shared`.
 //!
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
-//! `JsonSchemaSettings` field, named like the builder methods; a flag takes `true` / `false` and
-//! an enum its variant name:
+//! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
+//! (`crates` for `external_crate`). A flag takes `true` / `false`, an enum its variant name and
+//! `root_name`, `crate_path` and `macro_crate_path` a string. The others take:
+//!
+//! - `extra_derives`: a list of derive paths, `[Hash, schemars::JsonSchema]`;
+//! - `extra_attrs`: a list of attributes, each the text inside `#[...]`, `[non_exhaustive]`;
+//! - `patch`: a map of type names, `{ Name = { rename = "New", derives = [..], attrs = [..] } }`;
+//! - `convert`: `{ schema => path, .. }`, each schema JSON or a string of JSON;
+//! - `replace`: `{ Name = path, .. }`;
+//! - `crates`: `["[rename=]crate@version", ..]`.
 //!
 //! ```ignore
 //! json_schema_to_rust!(
@@ -19,9 +30,9 @@
 //! );
 //! ```
 //!
-//! A setting left out keeps the builder's default. An unknown setting, an unknown value, a
-//! repeated setting, and `unique_items = IndexSet` or `map_type = IndexMap` without this crate's `indexmap` feature are
-//! compile errors at their span.
+//! A setting left out keeps the builder's default. An unknown setting, an unknown or ill-typed
+//! value, a repeated setting, and `unique_items = IndexSet` or `map_type = IndexMap` without this
+//! crate's `indexmap` feature are compile errors at their span.
 //!
 //! Cargo rebuilds the invoking crate when any schema file the macro read changes: every path
 //! input and every file a schema `$ref`s.
@@ -29,10 +40,12 @@
 //! Generated structs derive this crate's `Deserialize`, which reads wide structs in code that
 //! grows linearly with their fields (see [`macro@Deserialize`]).
 //!
-//! For reverse codegen (Rust → JSON Schema), use `#[derive(ToJsonSchema)]` with optional
-//! `#[json_schema(title = "...")]` on the struct, and names properties and enum values as serde does
-//! (`#[serde(rename = "...")]` on a field or variant, else its name under the container's
-//! `#[serde(rename_all = "...")]`).
+//! For reverse codegen (Rust → JSON Schema), use `#[derive(ToJsonSchema)]` on a struct or enum.
+//! It describes the type as serde deserializes it, naming properties and enum values as serde
+//! does (`#[serde(rename = "...")]` on a field or variant, else its name under the container's
+//! `#[serde(rename_all = "...")]`). `#[json_schema(...)]` on the container sets its `title`,
+//! `description` (else the doc comments), `comment` and `id`, and `crate`, the library's path
+//! (default `::json_schema_rs`).
 
 mod derive;
 mod deserialize;
@@ -158,7 +171,8 @@ fn load_schemas(
     let mut schemas: Vec<(Schema, Option<String>)> = Vec::with_capacity(literals.len());
     let mut mod_names: Vec<(String, proc_macro2::Span)> = Vec::with_capacity(literals.len());
 
-    // Every literal is read and parsed, so each problem in each schema is reported at once.
+    // Every literal is read and parsed, so one build reports every problem (DESIGN.md, *Entry
+    // points*).
     let mut errors: Option<syn::Error> = None;
     for (index, lit) in literals.iter().enumerate() {
         let s = lit.value();
@@ -189,8 +203,7 @@ fn load_schemas(
             (contents, name, uri)
         };
 
-        // One error per problem, at the literal: the span says which schema it is about, as the
-        // CLI's `<file>: ` prefix does, so the library's message needs no prefix of its own.
+        // One error per problem, at the literal and with no prefix (DESIGN.md, *Entry points*).
         match Schema::new_from_str(&json_str, json_schema_settings) {
             Ok(schema) => {
                 schemas.push((schema, uri));
@@ -216,6 +229,7 @@ fn load_schemas(
     }
 }
 
+/// Implements `json_schema_rs::ToJsonSchema` for a struct or enum: see the [crate docs](crate).
 #[proc_macro_derive(ToJsonSchema, attributes(json_schema))]
 pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
     let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
@@ -225,13 +239,21 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
     }
 }
 
-/// `serde::Deserialize` for a struct with named fields, as generated code derives it: each field
-/// reads through one call to a shared generic reader, so an optimized build of a struct with hundreds
-/// of fields takes seconds where serde's derive takes minutes. It reads a JSON object (a map,
-/// expecting `struct Name`) with serde's derive semantics for the serde attributes codegen emits
-/// (container `deny_unknown_fields` and `rename_all`; field `rename`, `default`, `deserialize_with`, `flatten` for
-/// the map of additional properties, and `skip_serializing_if`, which it ignores); any other
-/// serde attribute, a generic struct, an enum or a tuple struct is a compile error.
+/// `serde::Deserialize` for a struct with named fields, as generated code derives it. Each field
+/// reads through one call to a shared generic reader, so an optimized build of a wide struct
+/// stays fast where serde's derive takes time superlinear in the field count.
+///
+/// It reads a JSON object (a map, expecting `struct Name`) with serde's derive semantics and
+/// error messages for the serde attributes codegen emits:
+///
+/// - container: `deny_unknown_fields`, `rename_all`;
+/// - field: `rename`, bare `default`, `deserialize_with`, `skip_serializing_if` (ignored), and
+///   `flatten` for the map of additional properties (at most one field, with no `rename` or
+///   `default`, not beside `deny_unknown_fields`; its `deserialize_with` reads each value).
+///
+/// Any other serde attribute, a generic struct, an enum, a tuple or unit struct, or two fields
+/// with one key is a compile error. `#[json_schema(crate = "path")]` names the library's path
+/// (default `::json_schema_rs`).
 #[proc_macro_derive(Deserialize, attributes(serde, json_schema))]
 pub fn derive_deserialize(input: TokenStream) -> TokenStream {
     let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
@@ -241,6 +263,7 @@ pub fn derive_deserialize(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Generates Rust types from JSON Schema literals and settings: see the [crate docs](crate).
 #[proc_macro]
 pub fn json_schema_to_rust(input: TokenStream) -> TokenStream {
     let result = json_schema_to_rust_impl(input.into());
@@ -258,9 +281,8 @@ fn json_schema_to_rust_impl(
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map_err(|_| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR not set"))?;
 
-    // Cargo reruns a proc macro only when the invoking crate changes, so every file read here is
-    // also `include_bytes!`ed into an unused constant: the compiler then lists it in the crate's
-    // dep-info and Cargo rebuilds when it changes.
+    // Every file read here is also `include_bytes!`ed into an unused constant, so Cargo rebuilds
+    // the crate when it changes (DESIGN.md, *Entry points*).
     let mut tracked: Vec<proc_macro2::TokenStream> = Vec::new();
 
     let LoadedSchemas {

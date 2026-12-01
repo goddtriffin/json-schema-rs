@@ -1,10 +1,4 @@
-//! Settings arguments of `json_schema_to_rust!`: `name = value` after the schema literals, one
-//! per [`CodeGenSettings`] field and [`JsonSchemaSettings`] field, named like the builder
-//! methods. A value is `true` / `false` for a flag and the variant name for an enum
-//! (`dedupe_mode = Disabled`, `forced_spec_version = Draft07`), a bracketed list for
-//! `extra_derives` (paths) and `extra_attrs` (the text inside `#[...]`), and a braced map of type
-//! names to `{ rename = "Name", derives = [..], attrs = [..] }` for `patch`. A setting left out
-//! keeps its builder default.
+//! The settings arguments of `json_schema_to_rust!`. Their syntax: the crate docs.
 
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, ExclusiveBounds, FormatMode, FormatTypes,
@@ -379,8 +373,7 @@ pub(crate) struct MacroSettings {
 }
 
 impl Overrides {
-    /// Build both settings. Each struct is written out field by field (no `..`), so a field added
-    /// to either fails to compile here until the macro accepts it.
+    /// Build both settings, field by field with no `..` (DESIGN.md, *Entry points*).
     fn build(self) -> MacroSettings {
         let code_gen_default: CodeGenSettings = CodeGenSettings::builder().build();
         let json_schema_default: JsonSchemaSettings = JsonSchemaSettings::builder().build();
@@ -425,8 +418,7 @@ impl Overrides {
                 visibility: self.visibility.unwrap_or(code_gen_default.visibility),
                 crate_path: self.crate_path.or(code_gen_default.crate_path),
                 macro_crate_path: self.macro_crate_path.or(code_gen_default.macro_crate_path),
-                // The macro lays out its own modules (`shared` beside each schema's) and its
-                // output carries no comments, so these two keep their defaults.
+                // Not settings of the macro (DESIGN.md, *Entry points*).
                 shared_path: code_gen_default.shared_path,
                 header: code_gen_default.header,
             },

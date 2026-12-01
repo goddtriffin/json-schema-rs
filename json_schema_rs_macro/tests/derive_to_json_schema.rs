@@ -477,8 +477,7 @@ fn derive_id_attribute_emits_id_in_schema() {
 
 // A type with `id` is its own schema resource: inside it, `#/$defs/...` resolves against its
 // `$id` (2020-12 core §9.2.1), so it carries the `$defs` its refs name and refers to itself as
-// `#`. Each expected schema was checked with jsonschema-cli 0.60.2 (it accepts a valid instance
-// and rejects an invalid one).
+// `#`.
 
 #[derive(ToJsonSchema)]
 #[expect(dead_code)]
@@ -805,9 +804,7 @@ fn mutually_referencing_id_resource_as_root_embeds_the_other_in_its_defs() {
 
 // Relative `$id`s resolve against the base of the enclosing resource (2020-12 core §8.2.1), so
 // a cross-resource `$ref` is written to resolve from the referrer's base: the target's `$id` as
-// written when that works, else a relative path, else its absolute URI. Each expected schema
-// was checked with jsonschema-cli 0.60.2 and `json_schema_rs::validate` (both accept a valid
-// instance and reject one invalid at the recursive depth).
+// written when that works, else a relative path, else its absolute URI.
 
 #[derive(ToJsonSchema)]
 #[json_schema(id = "a.json")]
@@ -2134,7 +2131,7 @@ fn derive_deprecated_round_trip() {
     assert_eq!(expected, actual);
 }
 
-// --- Recursion through the generator context (#4) ---
+// --- Recursion through the generator context ---
 
 #[derive(ToJsonSchema)]
 #[expect(dead_code)]
@@ -2387,7 +2384,7 @@ fn derive_struct_without_fields_json_schema() {
     assert_eq!(expected, actual);
 }
 
-// --- $defs keyed by type identity (#24) ---
+// --- $defs keyed by type identity ---
 
 mod first {
     use json_schema_rs_macro::ToJsonSchema;

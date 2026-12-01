@@ -1,6 +1,6 @@
 //! Integration test: `json_schema_to_rust!` `format_types` setting. By default `format: "uuid"`
-//! is a `Uuid` even where the dialect only annotates formats (2019-09 and 2020-12, a deliberate
-//! divergence from those drafts); `format_types = FollowDialect` keeps such a field a `String`
+//! is a `Uuid` even where the dialect only annotates formats (2019-09 and 2020-12; why:
+//! DESIGN.md, *Typed formats (codegen)*); `format_types = FollowDialect` keeps such a field a `String`
 //! unless the dialect asserts formats, where it is a newtype checked against the format before
 //! it is parsed. Only compiled with the `uuid` feature.
 #![cfg(feature = "uuid")]

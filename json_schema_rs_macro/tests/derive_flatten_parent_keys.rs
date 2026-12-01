@@ -2545,7 +2545,7 @@ fn an_optional_newtype_payload_keeps_null_in_the_variant_schema() {
     assert_eq!(vec![true; 4], null_accepted);
 }
 
-// #396: a flattened externally or adjacently tagged enum reads only its own keys, so it allows
+// A flattened externally or adjacently tagged enum reads only its own keys, so it allows
 // every key a later flattened field reads (and the parent's `unevaluatedProperties` judges them).
 
 /// Whether serde reads `T` from the text of each instance, with its keys in sorted order and
