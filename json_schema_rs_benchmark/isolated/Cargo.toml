@@ -1,5 +1,5 @@
 # Benchmark competitors that must be built apart from the main benchmark crate, each in a build
-# of its own (see design.md, *Benchmark harness*):
+# of its own (see DESIGN.md, *Benchmark harness*):
 #
 # - `corvus`: corvus-json-schema turns on serde_json's `preserve_order`, which Cargo would also
 #   turn on for json-schema-rs and every other tool if they shared a build.

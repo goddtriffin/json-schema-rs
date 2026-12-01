@@ -48,7 +48,7 @@ categorized by tool:
 - `cargo fmt --check` — formatting deviations
 
 Capture and group errors by kind and tool. Cross-reference with
-[design.md](../../../design.md).
+[DESIGN.md](../../../DESIGN.md).
 
 ### 4. File GitHub issues
 
@@ -77,4 +77,4 @@ Codegen bug: <Category>: <brief description>.
 - CLI: [jsonschemars/src/cli/generate.rs](../../../jsonschemars/src/cli/generate.rs)
 - Rust backend:
   [json_schema_rs/src/code_gen/rust_backend.rs](../../../json_schema_rs/src/code_gen/rust_backend.rs)
-- Design: [design.md](../../../design.md)
+- Design: [DESIGN.md](../../../DESIGN.md)

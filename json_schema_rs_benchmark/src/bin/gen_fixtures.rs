@@ -308,7 +308,7 @@ fn large_array_record(rng: &mut SplitMix64, id: usize) -> Value {
 /// to a record def; the invalid instance gives the last record an out-of-range `priority`.
 ///
 /// The array sits under an object root rather than at the root because `jsonschemars` codegen
-/// requires a root schema of `type: "object"` with properties (see design.md, `type: "array"`).
+/// requires a root schema of `type: "object"` with properties (see DESIGN.md, `type: "array"`).
 fn large_array(rng: &mut SplitMix64, record_count: usize) -> Fixture {
     let record_schema: Value = json!({
         "type": "object",

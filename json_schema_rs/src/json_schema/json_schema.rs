@@ -366,7 +366,7 @@ impl<'de> DeserializeSeed<'de> for MultipleOf {
 /// these are non-negative integers by value, so any number with a zero fractional part that fits
 /// a `u64` is accepted (`2`, `2.0`, `2e0`); a negative, fractional or out-of-range value makes
 /// the schema invalid. Draft 4 asks for an integer too; its value-based reading is accepted in
-/// every draft (design.md, *minLength / maxLength*).
+/// every draft (DESIGN.md, *minLength / maxLength*).
 struct NonNegativeInteger;
 
 impl<'de> DeserializeSeed<'de> for NonNegativeInteger {
@@ -494,7 +494,7 @@ pub struct JsonSchema {
     pub exclusive_maximum: Option<serde_json::Number>,
 
     /// A numeric instance must be an integer multiple of this value (decided exactly; see
-    /// design.md, *multipleOf*). Parsing rejects zero and negative values, which every draft
+    /// DESIGN.md, *multipleOf*). Parsing rejects zero and negative values, which every draft
     /// forbids. Used for validation.
     #[serde(rename = "multipleOf", skip_serializing_if = "Option::is_none")]
     pub multiple_of: Option<serde_json::Number>,

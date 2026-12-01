@@ -760,7 +760,7 @@ impl<'a> Converter<'a> {
     /// Returns whether it was split into an `anyOf` of single-type branches (`OpenAPI` 3.0).
     #[expect(
         clippy::too_many_lines,
-        reason = "one block per construct, in the order the table in design.md lists them"
+        reason = "one block per construct, in the order the table in DESIGN.md lists them"
     )]
     fn convert_keywords(&mut self, map: &mut Map<String, Value>, place: Place) -> bool {
         let Place {
@@ -4431,7 +4431,7 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The model only annotates them, so they pass through (see `design.md`).
+    /// The model only annotates them, so they pass through (see `DESIGN.md`).
     #[test]
     fn content_keywords_of_the_model_pass_through_in_draft_06() {
         let expected: Verdicts = Ok(([vec![true, true], vec![true, true]], true));

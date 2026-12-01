@@ -1,4 +1,4 @@
-//! Variant names that pass `clippy::enum_variant_names` (see design.md, *Lint-clean output*).
+//! Variant names that pass `clippy::enum_variant_names` (see DESIGN.md, *Lint-clean output*).
 //!
 //! The lint (default `enum-variant-name-threshold` = 3, so only enums of three or more variants)
 //! fires when every variant shares a leading or a trailing camel-case word (`OptOne`, `OptTwo`,

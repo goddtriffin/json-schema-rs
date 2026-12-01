@@ -1,6 +1,6 @@
 //! Which nodes of several compiled schemas validate identically: what lets codegen merge two
 //! self-validating types whose schemas sit at different locations, or in different documents,
-//! but validate every instance the same, errors included (see design.md, *Self-validating
+//! but validate every instance the same, errors included (see DESIGN.md, *Self-validating
 //! types*).
 //!
 //! Two nodes are equivalent when their own content is equal (keywords and their payloads, with

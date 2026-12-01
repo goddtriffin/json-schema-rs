@@ -3,7 +3,7 @@
 //!
 //! Neither is used unless a caller passes it to a registry or to codegen: the default retriever
 //! is [`OfflineRetriever`](super::OfflineRetriever). The CLI and the `json_schema_to_rust!` macro
-//! use a [`FileRetriever`] (see design.md, *Schema registry*).
+//! use a [`FileRetriever`] (see DESIGN.md, *Schema registry*).
 
 use super::registry::{Retrieve, RetrieveError};
 use fluent_uri::Iri;

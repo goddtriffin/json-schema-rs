@@ -31,11 +31,11 @@ Follow the `contribution-guide` skill and AGENTS.md as for any change. This skil
    - `make benchmark`, once, last; `make differential` too unless the change cannot affect correctness (AGENTS.md, requirement 3).
 5. **Open the PR** with the *Performance* section from `target/benchmark-quick/report.md` (AGENTS.md, *Pull request body*), then stop until it is merged.
 
-**When an idea does not pan out, try hard before abandoning it.** Find out why it failed (measure where the cost actually went), then try alternatives: the same idea in another layer, another data layout, the lenses below. Often the first attempt targets the wrong layer or carries one fixable mistake. Abandon the effort only when no alternative moves the needles; then close its issue with the measurements and record in design.md why the idea was rejected.
+**When an idea does not pan out, try hard before abandoning it.** Find out why it failed (measure where the cost actually went), then try alternatives: the same idea in another layer, another data layout, the lenses below. Often the first attempt targets the wrong layer or carries one fixable mistake. Abandon the effort only when no alternative moves the needles; then close its issue with the measurements and record in DESIGN.md why the idea was rejected.
 
 Where what you learn goes (AGENTS.md, *Where knowledge goes*):
 - **A finding that will not land in this PR** (it needs a design decision, is too big, or is another target): a GitHub issue with its numbers. Never tracker issues.
-- **Why the PR chose its design, or why an idea was rejected:** design.md, in the same PR.
+- **Why the PR chose its design, or why an idea was rejected:** DESIGN.md, in the same PR.
 - **This skill:** only advice that stays true (a rule, a lens, a place to look). Never findings or numbers.
 
 ## Correctness rules for fast paths

@@ -61,5 +61,5 @@ Settings (environment variables):
   temporary files with `mktemp`, runs timeouts in Python (no GNU `timeout`), copies instead of symlinking,
   strips `\r` from native tools' output, and `.gitattributes` keeps `*.sh` at LF on Windows checkouts.
 
-The design and its reasoning are in [design.md](../design.md) under
+The design and its reasoning are in [DESIGN.md](../DESIGN.md) under
 "Differential-testing harness".

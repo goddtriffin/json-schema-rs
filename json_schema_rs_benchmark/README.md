@@ -281,7 +281,7 @@ and Python start slowly, so every CLI table opens with a *startup* row (each too
 draft-07 object schema with one optional string property) that shows each tool's fixed per-process cost and never
 counts toward a winner. The report's Tools table lists every tool's version and language/runtime.
 ajv, python-jsonschema, fastjsonschema, pydantic and zod have no usable CLI, so thin wrappers in
-`competitors/` call them the way `boon_validate` calls boon (see design.md for why each exists and
+`competitors/` call them the way `boon_validate` calls boon (see DESIGN.md for why each exists and
 the options they set).
 
 ### Generated code
@@ -342,7 +342,7 @@ code*), so the trend is visible in the history.
 - If **our** library fails a valid schema, that is filed as a GitHub issue (we aim to support
   100% of valid JSON Schema).
 
-See [design.md](../design.md#benchmark-harness) for the full methodology.
+See [DESIGN.md](../DESIGN.md#benchmark-harness) for the full methodology.
 
 ## Considered, not benchmarked
 

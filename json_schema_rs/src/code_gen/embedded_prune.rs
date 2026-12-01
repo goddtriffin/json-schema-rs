@@ -1,4 +1,4 @@
-//! Pruning an embedded schema document to what validation reads (see design.md,
+//! Pruning an embedded schema document to what validation reads (see DESIGN.md,
 //! *Self-validating types*).
 //!
 //! The compiler reports every position its nodes were built from (each subschema, `$ref` target

@@ -13,7 +13,7 @@
 //!   integer within `i128` as an integer, anything else as a normalised sign, digit string and
 //!   power-of-ten exponent (see that module for the exponent range).
 //!
-//! Both builds share [`json_equal`], [`json_hash`] and [`JsonEqKey`] (see design.md,
+//! Both builds share [`json_equal`], [`json_hash`] and [`JsonEqKey`] (see DESIGN.md,
 //! *Numbers*).
 
 #[cfg(feature = "arbitrary-precision")]
