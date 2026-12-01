@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 mod basket {
     json_schema_rs_macro::json_schema_to_rust!(
         r##"{"title":"Basket","type":"object","properties":{"veg":{"$ref":"#/$defs/Veg"},"code":{"type":"string","minLength":2}},"required":["veg"],"$defs":{"Veg":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}}"##,
-        extra_derives = [schemars::JsonSchema],
+        extra_derives = [::core::default::Default],
         extra_attrs = [must_use],
         patch = { Veg = { rename = "Vegetable", derives = [Hash], attrs = [non_exhaustive] } }
     );
@@ -39,18 +39,20 @@ fn patch_derives_reach_the_patched_type() {
     assert_eq!(expected, actual);
 }
 
-/// schemars names a `serde(transparent)` newtype after the type it wraps.
+/// The extra derive, given as a full path, reaches the root, the newtype and the patched
+/// definition. A derived `Default` is the user's choice and bypasses the schema, so the newtype's
+/// default is the empty string despite `minLength: 2`.
 #[test]
 fn extra_derives_reach_every_type() {
-    let expected: Vec<String> = vec![
-        "Basket".to_string(),
-        "String".to_string(),
-        "Vegetable".to_string(),
+    let expected: Vec<serde_json::Value> = vec![
+        serde_json::json!({"veg": {"name": ""}}),
+        serde_json::json!(""),
+        serde_json::json!({"name": ""}),
     ];
-    let actual: Vec<String> = vec![
-        <basket::schema_0::Basket as schemars::JsonSchema>::schema_name(),
-        <basket::schema_0::Code as schemars::JsonSchema>::schema_name(),
-        <basket::schema_0::Vegetable as schemars::JsonSchema>::schema_name(),
+    let actual: Vec<serde_json::Value> = vec![
+        serde_json::to_value(basket::schema_0::Basket::default()).expect("serialize"),
+        serde_json::to_value(basket::schema_0::Code::default()).expect("serialize"),
+        serde_json::to_value(basket::schema_0::Vegetable::default()).expect("serialize"),
     ];
     assert_eq!(expected, actual);
 }

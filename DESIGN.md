@@ -3240,9 +3240,9 @@ for the validators it compares against) and under `research/`. A consumer of the
 pay for, or be changed by, another library's code: Cargo unifies a shared dependency's features across a
 build, so a competitor that turns on, say, `serde_json/arbitrary_precision` would change our number
 handling. For the same reason the benchmark's `isolated/` directory is its own workspace, so its
-competitors' dependency features never reach ours. The macro crate's tests still dev-depend on `schemars`
-to check that generated types interoperate with it; that is open in
-[#435](https://github.com/goddtriffin/json-schema-rs/issues/435).
+competitors' dependency features never reach ours. The rule covers dev-dependencies too: the library
+crates' tests check our output against our own expected values or the official test suite's, never
+against a competitor's.
 
 ### Schema model: struct, not enum
 
