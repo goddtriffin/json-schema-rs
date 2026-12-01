@@ -281,7 +281,7 @@ pub struct TypeConversion {
 pub struct CodeGenSettings {
     /// Which source to prefer for struct/type names: title or property key.
     pub model_name_source: ModelNameSource,
-    /// Whether and how to deduplicate identical object schemas (Disabled, Functional, Full).
+    /// Whether and how to deduplicate identical types (Disabled, Functional, Full).
     pub dedupe_mode: DedupeMode,
     /// Override for unknown object keys; `None` follows each schema's `additionalProperties`.
     pub unknown_properties: Option<UnknownProperties>,

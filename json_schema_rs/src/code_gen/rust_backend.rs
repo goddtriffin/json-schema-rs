@@ -140,8 +140,9 @@ pub(crate) fn prepare_graph(
 ///
 /// - [`CodeGenError::Batch`] with the schema's index when one schema fails: its registry cannot
 ///   be built (a document that cannot be retrieved, a duplicate `$id`, ...), a `$ref` does not
-///   resolve, a `then` / `else` subschema does not parse, or (with self-validating types) the
-///   schema cannot be embedded.
+///   resolve, or (with self-validating types) the schema cannot be embedded.
+/// - [`CodeGenError::InvalidSubschema`] when a `then` / `else`, `patternProperties` or
+///   `x-rust-type` `parameters` subschema does not parse.
 /// - [`CodeGenError::Customization`] when the settings cannot be applied.
 /// - [`CodeGenError::Io`] when a schema document cannot be serialized for embedding.
 pub fn generate_rust<'a>(

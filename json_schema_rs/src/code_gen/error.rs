@@ -12,9 +12,9 @@ pub type CodeGenResult<T> = Result<T, CodeGenError>;
 ///
 /// Every schema the registry accepts gets a type: an unsatisfiable one (conflicting `allOf`
 /// branches, an empty `anyOf`, `"type": []`) becomes a type with no values. The errors are
-/// references that do not resolve, `then` / `else` subschemas that do not parse, schemas that
-/// cannot be embedded for self-validating types, settings that cannot be applied, and I/O
-/// failures.
+/// `$ref` registries that cannot be built (an unresolved reference, a duplicate `$id`, ...),
+/// subschemas kept raw by the schema model that do not parse, schemas that cannot be embedded
+/// for self-validating types, settings that cannot be applied, and I/O failures.
 #[derive(Debug)]
 pub enum CodeGenError {
     /// I/O error while writing output, or a schema document that cannot be serialized for
@@ -27,7 +27,8 @@ pub enum CodeGenError {
     },
     /// `$ref` could not be resolved.
     RefResolution { ref_str: String, reason: String },
-    /// A `then` / `else` subschema (kept raw by the schema model) does not parse as a schema.
+    /// A subschema kept raw by the schema model (`then` / `else`, a `patternProperties` value or
+    /// an `x-rust-type` `parameters` entry) does not parse as a schema.
     InvalidSubschema { reason: String },
     /// The schema's `$ref` registry could not be built: every problem found (a `$ref` that does
     /// not resolve, a duplicate `$id` or anchor, an unsupported vocabulary, ...), one per line
