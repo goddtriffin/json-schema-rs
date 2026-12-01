@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Print all JSON Schema keywords from vendored draft 2020-12 meta-schemas.
-# Run from repo root. Used by the competitor analysis Skill for the keyword table.
-# Usage: ./research/scripts/list_keywords.sh   or   make -C research/scripts (if wired)
+# Print the keywords of draft 2020-12 (the `properties` keys of its vendored meta-schemas), one per
+# line, sorted. Used by the competitor-json-schema-codegen-analysis skill for the keyword table.
+# Needs `make vendor_specs` and jq. Runs from any directory.
+# Usage: ./research/scripts/list_keywords.sh
 
 set -e
 

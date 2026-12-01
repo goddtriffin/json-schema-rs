@@ -95,7 +95,7 @@ Copy-paste this structure when writing a competitor research report. Fill every 
 
 ## Testability
 
-[How the project is tested (unit, integration, fixtures); how to run its tests; notes on running our generator against their test schemas later.]
+[How the project is tested (unit, integration, fixtures); how to run its tests; which of its test schemas our generator could run against.]
 
 ## Performance
 

@@ -17,4 +17,4 @@ A clear and concise description of what you want to happen.
 A clear and concise description of any alternative solutions or features you've considered.
 
 **Additional context**
-Add any other context of screenshots about the feature request here.
+Add any other context, such as example schemas, about the feature request here.

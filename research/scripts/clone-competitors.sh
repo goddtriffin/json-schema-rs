@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Clone or update competitor repos into research/repos/<lang>/<name>/.
-# Run from repository root. Idempotent: safe to run repeatedly.
+# Clone or update competitor repos into research/repos/<lang>/<name>/ (`make research_clone`).
+# Runs from any directory. Idempotent: safe to run repeatedly.
 # Every competitor tracks its latest upstream version; nothing is pinned. A failure on one
 # competitor does not stop the rest; failures are listed at the end and the script exits 1.
 set -e
@@ -10,10 +10,10 @@ cd "$REPO_ROOT"
 
 FAILURES=""
 
-# Git competitors: clone, or hard-reset an existing clone to the latest commit of the remote's
-# default branch (lang, dir, url). Clones are read-only research copies, so local state is discarded.
-# Clones are shallow (only the latest commit): the research reads the current source, and full
-# histories cost gigabytes (one competitor's alone is several).
+# git_clone_or_pull <lang> <dir> <url>: clone, or hard-reset an existing clone to the latest
+# commit of the remote's default branch. Clones are read-only research copies, so local state is
+# discarded. Clones are shallow (only the latest commit): the research reads the current source,
+# and full histories cost gigabytes (one competitor's alone is several).
 git_clone_or_pull() {
 	lang="$1"
 	dir="$2"
@@ -97,7 +97,7 @@ git_clone_or_pull "java" "networknt-json-schema-validator" "https://github.com/n
 git_clone_or_pull "java" "joelittlejohn-jsonschema2pojo" "https://github.com/joelittlejohn/jsonschema2pojo"
 git_clone_or_pull "java" "java-json-tools-json-schema-validator" "https://github.com/java-json-tools/json-schema-validator"
 
-# TypeScript (quicktype is shared multi-language generator)
+# TypeScript (quicktype is a multi-language generator)
 git_clone_or_pull "typescript" "ajv-validator-ajv" "https://github.com/ajv-validator/ajv"
 git_clone_or_pull "typescript" "bcherny-json-schema-to-typescript" "https://github.com/bcherny/json-schema-to-typescript"
 git_clone_or_pull "typescript" "glideapps-quicktype" "https://github.com/glideapps/quicktype"

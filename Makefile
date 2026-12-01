@@ -2,7 +2,7 @@ $(VERBOSE).SILENT:
 .DEFAULT_GOAL := help
 
 # `admit` (crate `stokehold`) throttles heavy jobs on shared machines. Optional: where it is not
-# installed (CI, other machines) ADMIT is empty and the commands run unchanged. Override with ADMIT=.
+# installed, ADMIT is empty and the commands run unchanged. Override with ADMIT=.
 ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
 
 .PHONY: help
@@ -24,13 +24,13 @@ help: # Prints out help
 	@echo
 
 .PHONY: lint
-lint: ## lints the codebase
+lint: ## formats the code with cargo fmt (the workspace and the isolated benchmark workspace)
 	cargo fmt
 	cargo fmt --manifest-path $(BENCHMARK_ISOLATED)
 
-# The benchmark competitors built apart from the workspace (their own workspace; see its Cargo.toml).
-# `make test` lints it in each of its builds; `make benchmark` runs its generated-types build,
-# `make benchmark_full` every build.
+# The benchmark competitors built apart from the workspace (their own workspace; see its
+# Cargo.toml). `make test` lints it in each of its builds; `make benchmark` runs its
+# generated-types build, `make benchmark_full` every build.
 BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 
 # Every feature except `arbitrary-precision`, which changes how every number is parsed and
@@ -38,7 +38,7 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: ## runs tests three times: default features, every feature but arbitrary-precision (64-bit numbers), then all features (exact big numbers)
+test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace and tests its model generator
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	$(ADMIT) cargo check
@@ -63,7 +63,7 @@ test: ## runs tests three times: default features, every feature but arbitrary-p
 	$(ADMIT) cargo test --all-features
 
 .PHONY: fix
-fix: ## fixes the codebase
+fix: ## applies cargo fix and clippy --fix to the workspace, even with uncommitted changes
 	$(ADMIT) cargo fix --allow-dirty --allow-staged
 	$(ADMIT) cargo clippy --fix --allow-dirty --allow-staged
 
@@ -72,7 +72,7 @@ vendor_specs: ## download and vendor all JSON Schema specs from json-schema.org 
 	./specs/download.sh
 
 .PHONY: publish_dry_run
-publish_dry_run: ## dry run of publishing workspace crates to crates.io (order: library, macro, CLI)
+publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in order library, macro, CLI, listing each package's files
 	$(ADMIT) cargo publish --package json-schema-rs --dry-run
 	$(ADMIT) cargo package --package json-schema-rs --list
 	$(ADMIT) cargo publish --package json-schema-rs-macro --dry-run
@@ -85,15 +85,15 @@ research_clone: ## clone or update competitor repos into research/repos/<lang>/<
 	@./research/scripts/clone-competitors.sh
 
 .PHONY: benchmark
-benchmark: ## quick benchmark for every PR that can change performance or generated output (~3-13 min): our lib + CLI on main vs the working tree, same session; prints the PR's Performance section
+benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section
 	@$(ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
 
 .PHONY: benchmark_smoke
-benchmark_smoke: ## benchmark correctness check, no timing (~1 min): every cell of our lib + CLI probed once from a debug build
+benchmark_smoke: ## benchmark correctness check, no timing; every cell of our library and CLI probed once from a debug build
 	@$(ADMIT) ./json_schema_rs_benchmark/scripts/smoke_benchmark.sh
 
 .PHONY: benchmark_full
-benchmark_full: ## full benchmark (~60 min): every tool and competitor; refreshes the committed results
+benchmark_full: ## full benchmark of every tool, ours and the competitors'; refreshes the committed results.{json,md}
 	@$(ADMIT) ./json_schema_rs_benchmark/scripts/run_benchmark.sh
 
 .PHONY: differential
@@ -105,12 +105,12 @@ docker-clean: ## remove this repo's Docker containers, images and volumes (label
 	@./json_schema_rs_differential/scripts/docker_clean.sh
 
 .PHONY: research_harvest_tests
-research_harvest_tests: ## (stub) harvest test schemas from competitor repos; not yet implemented
+research_harvest_tests: ## stub for harvesting test schemas from competitor repos; prints a notice and exits 1
 	@echo "Not implemented. See research/test-harvest/README.md for the plan."
 	@exit 1
 
 .PHONY: vendor_test_suite
-vendor_test_suite: ## clone the JSON Schema Test Suite at its pinned commit into research/json-schema-test-suite/
+vendor_test_suite: ## clone the JSON Schema Test Suite at its pinned commit (SUITE_REV) into research/json-schema-test-suite/
 	@./research/scripts/clone-json-schema-test-suite.sh
 
 .PHONY: test_json_schema_suite
@@ -119,6 +119,6 @@ test_json_schema_suite: ## run only the official JSON Schema Test Suite gate in 
 	$(ADMIT) cargo test --all-features --test json_schema_test_suite
 
 .PHONY: update_suite_xfail
-update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail today
+update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --all-features --test json_schema_test_suite
