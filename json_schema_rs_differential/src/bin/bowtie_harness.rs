@@ -77,21 +77,50 @@ thread_local! {
 }
 
 /// One command sent by Bowtie.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "lowercase")]
+#[derive(Debug)]
 enum Command {
     /// Bowtie also sends the protocol version it speaks; only version 1 exists, so it is not read.
     Start,
-    Dialect {
-        dialect: String,
-    },
-    Run {
-        seq: Value,
-        case: Case,
-        #[serde(default)]
-        output: OutputFormat,
-    },
+    Dialect(DialectCommand),
+    Run(RunCommand),
     Stop,
+}
+
+/// The body of a `dialect` command.
+#[derive(Debug, Deserialize)]
+struct DialectCommand {
+    dialect: String,
+}
+
+/// The body of a `run` command.
+#[derive(Debug, Deserialize)]
+struct RunCommand {
+    seq: Value,
+    case: Case,
+    #[serde(default)]
+    output: OutputFormat,
+}
+
+impl Command {
+    /// Reads a command from one parsed protocol line.
+    ///
+    /// Dispatches on `cmd` by hand rather than through `#[serde(tag = "cmd")]`: an internally
+    /// tagged enum buffers its input through serde's `Content`, which has no 128-bit integers,
+    /// so under the image's `arbitrary-precision` build a number beyond 64 bits fails to
+    /// deserialize (DESIGN.md, *Arbitrary precision*).
+    fn from_value(raw: &Value) -> Result<Self, serde_json::Error> {
+        match raw.get("cmd").and_then(Value::as_str) {
+            Some("start") => Ok(Self::Start),
+            Some("dialect") => DialectCommand::deserialize(raw).map(Self::Dialect),
+            Some("run") => RunCommand::deserialize(raw).map(Self::Run),
+            Some("stop") => Ok(Self::Stop),
+            Some(other) => Err(serde::de::Error::unknown_variant(
+                other,
+                &["start", "dialect", "run", "stop"],
+            )),
+            None => Err(serde::de::Error::missing_field("cmd")),
+        }
+    }
 }
 
 /// The output format Bowtie requests for a `run` command.
@@ -161,14 +190,14 @@ impl Harness {
     fn handle(&mut self, command: Command) -> Option<Value> {
         match command {
             Command::Start => Some(start_response()),
-            Command::Dialect { dialect } => {
+            Command::Dialect(DialectCommand { dialect }) => {
                 let spec_version: Option<SpecVersion> = dialect_spec_version(&dialect);
                 if let Some(v) = spec_version {
                     self.dialect = v;
                 }
                 Some(json!({ "ok": spec_version.is_some() }))
             }
-            Command::Run { seq, case, output } => {
+            Command::Run(RunCommand { seq, case, output }) => {
                 let outcome: CaseOutcome = run_case(&case, self.dialect, output);
                 Some(run_response(&seq, outcome))
             }
@@ -350,7 +379,7 @@ fn main() -> io::Result<()> {
             continue;
         }
         let raw: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
-        let response: Value = match Command::deserialize(&raw) {
+        let response: Value = match Command::from_value(&raw) {
             Ok(command) => match harness.handle(command) {
                 Some(response) => response,
                 None => return Ok(()),
@@ -367,8 +396,8 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Case, CaseOutcome, Command, Harness, OutputFormat, SpecVersion, TestOutcome, catch_panic,
-        dialect_spec_version, run_case, run_response,
+        Case, CaseOutcome, Command, Harness, OutputFormat, RunCommand, SpecVersion, TestOutcome,
+        catch_panic, dialect_spec_version, run_case, run_response,
     };
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -436,7 +465,7 @@ mod tests {
     #[test]
     fn dialect_command_sets_harness_dialect() {
         let mut harness: Harness = Harness::default();
-        let command: Command = Command::deserialize(
+        let command: Command = Command::from_value(
             &json!({"cmd": "dialect", "dialect": "http://json-schema.org/draft-07/schema#"}),
         )
         .expect("dialect command should deserialize");
@@ -450,7 +479,7 @@ mod tests {
 
     #[test]
     fn dialect_command_responds_ok() {
-        let command: Command = Command::deserialize(
+        let command: Command = Command::from_value(
             &json!({"cmd": "dialect", "dialect": "http://json-schema.org/draft-04/schema#"}),
         )
         .expect("dialect command should deserialize");
@@ -461,7 +490,7 @@ mod tests {
 
     #[test]
     fn dialect_command_responds_not_ok_for_undeclared_dialect() {
-        let command: Command = Command::deserialize(
+        let command: Command = Command::from_value(
             &json!({"cmd": "dialect", "dialect": "http://json-schema.org/draft-03/schema#"}),
         )
         .expect("dialect command should deserialize");
@@ -473,10 +502,50 @@ mod tests {
     #[test]
     fn stop_command_ends_session() {
         let command: Command =
-            Command::deserialize(&json!({"cmd": "stop"})).expect("stop command should deserialize");
+            Command::from_value(&json!({"cmd": "stop"})).expect("stop command should deserialize");
         let expected: Option<Value> = None;
         let actual: Option<Value> = Harness::default().handle(command);
         assert_eq!(expected, actual);
+    }
+
+    /// Under `arbitrary-precision` (the Bowtie image's build, and `make test`'s all-features run)
+    /// a big integer or long decimal must reach the validator exactly as written.
+    #[test]
+    fn run_command_keeps_numbers_as_written() {
+        let raw: Value = serde_json::from_str(
+            r#"{"cmd": "run", "seq": 1, "case": {
+                "schema": {"maximum": 18446744073709551615, "multipleOf": 0.123456789012345678901},
+                "tests": [{"instance": 18446744073709551616},
+                          {"instance": 972783798187987123879878123.188781371}]
+            }}"#,
+        )
+        .expect("run command should parse");
+        let Ok(Command::Run(RunCommand { case, .. })) = Command::from_value(&raw) else {
+            panic!("run command should deserialize");
+        };
+        let expected: (&Value, &Value, &Value) = (
+            &raw["case"]["schema"],
+            &raw["case"]["tests"][0]["instance"],
+            &raw["case"]["tests"][1]["instance"],
+        );
+        let actual: (&Value, &Value, &Value) = (
+            &case.schema,
+            &case.tests[0].instance,
+            &case.tests[1].instance,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_command_is_rejected() {
+        let actual: bool = Command::from_value(&json!({"cmd": "frobnicate"})).is_err();
+        assert!(actual);
+    }
+
+    #[test]
+    fn command_without_cmd_is_rejected() {
+        let actual: bool = Command::from_value(&json!({"seq": 1})).is_err();
+        assert!(actual);
     }
 
     #[test]

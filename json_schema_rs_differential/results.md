@@ -54,7 +54,7 @@ _Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and 
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 92.71% | 636 | 50 | 0 | 0 | 686 |
+| `localhost/json-schema-rs` (ours) | 93.73% | 643 | 43 | 0 | 0 | 686 |
 | `dotnet-jsonschema-net` | 78.76% | 456 | 112 | 0 | 11 | 579 |
 | `go-jsonschema` | 81.92% | 562 | 99 | 0 | 25 | 686 |
 | `java-networknt-json-schema-validator` | 86.44% | 593 | 88 | 0 | 5 | 686 |
@@ -108,7 +108,7 @@ Optional suite:
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 90.65% | 97 | 10 | 0 | 0 | 107 |
+| `localhost/json-schema-rs` (ours) | 93.46% | 100 | 7 | 0 | 0 | 107 |
 | `go-jsonschema` | 78.50% | 84 | 18 | 0 | 5 | 107 |
 | `java-networknt-json-schema-validator` | 84.11% | 90 | 16 | 0 | 1 | 107 |
 | `js-ajv` | 87.85% | 94 | 12 | 0 | 1 | 107 |
@@ -117,28 +117,28 @@ Optional suite:
 | `rust-boon` | 87.85% | 94 | 12 | 0 | 1 | 107 |
 | `rust-jsonschema` | 89.72% | 96 | 10 | 0 | 1 | 107 |
 
-**Disagreements with the competitor majority: 3**
+**Disagreements with the competitor majority: 2**
 
-<details><summary>Disagreements with the competitor majority (3)</summary>
+<details><summary>Disagreements with the competitor majority (2)</summary>
 
 One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
 
 | File | Case | Tests (expected) | Majority | Triage |
 |---|---|---|---|---|
-| `optional/bignum.json` | integer | a bignum is an integer (valid); a negative bignum is an integer (valid) | 6/7 | likely our bug |
+| `optional/bignum.json` | minimum integer comparison | just below the minimum is invalid (invalid) | 4/7 | competitors differ from expected |
 | `optional/zero-terminated-floats.json` | some languages do not distinguish between different types of numeric value | a float is not an integer even without fractional part (invalid) | 4/7 | competitors differ from expected |
 
 </details>
 
 **Wrong vs. expected with no competitor consensus: 0**
 
-**Wrong vs. expected but agreeing with the competitor majority: 8**
+**Wrong vs. expected but agreeing with the competitor majority: 7**
 
 <details><summary>Wrong vs. expected, majority agrees with us (aggregated per file)</summary>
 
 | File | Tests | Majority (agreeing/voters: tests) |
 |---|---|---|
-| `optional/bignum.json` | 8 | 4/7: 1, 7/7: 7 |
+| `optional/bignum.json` | 7 | 7/7: 7 |
 
 </details>
 
@@ -167,7 +167,7 @@ Optional suite:
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 91.07% | 102 | 10 | 0 | 0 | 112 |
+| `localhost/json-schema-rs` (ours) | 91.96% | 103 | 9 | 0 | 0 | 112 |
 | `dotnet-jsonschema-net` | 81.25% | 91 | 20 | 0 | 1 | 112 |
 | `go-jsonschema` | 78.57% | 88 | 19 | 0 | 5 | 112 |
 | `java-networknt-json-schema-validator` | 83.04% | 93 | 18 | 0 | 1 | 112 |
@@ -179,17 +179,7 @@ Optional suite:
 
 **Disagreements with the competitor majority: 0**
 
-**Wrong vs. expected with no competitor consensus: 1**
-
-<details><summary>Wrong vs. expected with no competitor consensus (1)</summary>
-
-One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
-
-| File | Case | Tests (expected) | Majority | Triage |
-|---|---|---|---|---|
-| `optional/bignum.json` | minimum integer comparison | just below the minimum is invalid (invalid) | 4/8 | no consensus |
-
-</details>
+**Wrong vs. expected with no competitor consensus: 0**
 
 **Wrong vs. expected but agreeing with the competitor majority: 9**
 
@@ -226,7 +216,7 @@ Optional suite:
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 92.06% | 116 | 10 | 0 | 0 | 126 |
+| `localhost/json-schema-rs` (ours) | 92.86% | 117 | 9 | 0 | 0 | 126 |
 | `dotnet-jsonschema-net` | 80.16% | 101 | 24 | 0 | 1 | 126 |
 | `go-jsonschema` | 77.78% | 98 | 23 | 0 | 5 | 126 |
 | `java-networknt-json-schema-validator` | 84.92% | 107 | 18 | 0 | 1 | 126 |
@@ -250,17 +240,7 @@ One row per case; each test lists its expected verdict. Majority is `agreeing/vo
 
 </details>
 
-**Wrong vs. expected with no competitor consensus: 1**
-
-<details><summary>Wrong vs. expected with no competitor consensus (1)</summary>
-
-One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
-
-| File | Case | Tests (expected) | Majority | Triage |
-|---|---|---|---|---|
-| `optional/bignum.json` | minimum integer comparison | just below the minimum is invalid (invalid) | 4/8 | no consensus |
-
-</details>
+**Wrong vs. expected with no competitor consensus: 0**
 
 **Wrong vs. expected but agreeing with the competitor majority: 9**
 
@@ -297,7 +277,7 @@ Optional suite:
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 93.79% | 151 | 10 | 0 | 0 | 161 |
+| `localhost/json-schema-rs` (ours) | 94.41% | 152 | 9 | 0 | 0 | 161 |
 | `dotnet-jsonschema-net` | 78.26% | 126 | 34 | 0 | 1 | 161 |
 | `go-jsonschema` | 85.09% | 137 | 19 | 0 | 5 | 161 |
 | `java-networknt-json-schema-validator` | 88.20% | 142 | 18 | 0 | 1 | 161 |
@@ -309,17 +289,7 @@ Optional suite:
 
 **Disagreements with the competitor majority: 0**
 
-**Wrong vs. expected with no competitor consensus: 1**
-
-<details><summary>Wrong vs. expected with no competitor consensus (1)</summary>
-
-One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
-
-| File | Case | Tests (expected) | Majority | Triage |
-|---|---|---|---|---|
-| `optional/bignum.json` | minimum integer comparison | just below the minimum is invalid (invalid) | 4/8 | no consensus |
-
-</details>
+**Wrong vs. expected with no competitor consensus: 0**
 
 **Wrong vs. expected but agreeing with the competitor majority: 9**
 
@@ -356,7 +326,7 @@ Optional suite:
 
 | Implementation | Compliance | Passed | Failed | Skipped | Errored | Total |
 |---|---|---|---|---|---|---|
-| `localhost/json-schema-rs` (ours) | 94.44% | 170 | 10 | 0 | 0 | 180 |
+| `localhost/json-schema-rs` (ours) | 95.00% | 171 | 9 | 0 | 0 | 180 |
 | `dotnet-jsonschema-net` | 76.67% | 138 | 34 | 0 | 8 | 180 |
 | `go-jsonschema` | 86.11% | 155 | 20 | 0 | 5 | 180 |
 | `java-networknt-json-schema-validator` | 89.44% | 161 | 18 | 0 | 1 | 180 |
@@ -378,17 +348,7 @@ One row per case; each test lists its expected verdict. Majority is `agreeing/vo
 
 </details>
 
-**Wrong vs. expected with no competitor consensus: 1**
-
-<details><summary>Wrong vs. expected with no competitor consensus (1)</summary>
-
-One row per case; each test lists its expected verdict. Majority is `agreeing/voters`.
-
-| File | Case | Tests (expected) | Majority | Triage |
-|---|---|---|---|---|
-| `optional/bignum.json` | minimum integer comparison | just below the minimum is invalid (invalid) | 4/8 | no consensus |
-
-</details>
+**Wrong vs. expected with no competitor consensus: 0**
 
 **Wrong vs. expected but agreeing with the competitor majority: 9**
 

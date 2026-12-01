@@ -10,6 +10,10 @@
 # Run it through Bowtie with `-i image:localhost/json-schema-rs`. The context is trimmed by
 # json_schema_rs_differential/Dockerfile.dockerignore.
 #
+# Only this binary is built with our `arbitrary-precision` feature (why: DESIGN.md,
+# *Differential-testing harness*); the report builder and its in-process error-message comparison
+# keep the default build.
+#
 # Builder and runtime are both Alpine: the harness is a static musl binary, so the runtime image
 # needs nothing beyond a base filesystem.
 
@@ -24,6 +28,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     BOWTIE_HARNESS_RUSTC_VERSION="$(rustc --version | cut -d ' ' -f 2)" \
     cargo build --release -p json-schema-rs-differential --bin bowtie_harness \
+      --features json-schema-rs/arbitrary-precision \
     && cp target/release/bowtie_harness /usr/local/bin/bowtie_harness
 
 FROM alpine:3.22
