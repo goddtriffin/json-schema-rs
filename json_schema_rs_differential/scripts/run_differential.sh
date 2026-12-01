@@ -55,12 +55,8 @@ OUR_LABEL="repo=json-schema-rs"
 OUR_CONNECTABLE="image:localhost/json-schema-rs"
 OUR_REPORT_ID="localhost/json-schema-rs"
 
-# Connection parameters for every implementation: wait for each response however long it takes
-# (read_timeout_sec=0). Bowtie's default gives up on a response after a few seconds and then
-# reads that late response as the next case's answer, so a slow moment under machine load turned
-# a varying tail of the run into errors. A truly hung harness still fails the run through
-# DIFF_BOWTIE_TIMEOUT. Bowtie keeps the parameters in the report's implementation ids; the report
-# builder drops them. Why: DESIGN.md, *Differential-testing harness*.
+# Connection parameters for every implementation (no per-response timeout).
+# Why: DESIGN.md, *Differential-testing harness*.
 CONNECTION_PARAMS="read_timeout_sec=0"
 
 # Competitor implementations (Bowtie connectable ids, images under ghcr.io/bowtie-json-schema).

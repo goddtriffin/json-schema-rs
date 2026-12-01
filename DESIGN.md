@@ -3410,8 +3410,7 @@ Setup, prerequisites, output files and the competitor list are in
   machine load turns every later case of that implementation's run into an error, a different tail on
   every run. The driver therefore passes `read_timeout_sec=0` to every implementation, and the counts
   depend only on the inputs. A harness that truly hangs still fails the whole run through
-  `DIFF_BOWTIE_TIMEOUT` rather than being counted. Bowtie keeps connection parameters in a report's
-  implementation ids; the report builder drops them.
+  `DIFF_BOWTIE_TIMEOUT` rather than being counted.
 - **Blaze runs on the required suite only**: its harness sends a malformed response when a schema has a
   `$ref` it cannot resolve, which crashes or hangs Bowtie.
 - **Coverage vs correctness.** Our harness parses with default settings, as the gate does. A schema we

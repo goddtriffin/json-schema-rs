@@ -273,14 +273,24 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
 
 /// The implementation id with Bowtie's connection parameters dropped: Bowtie names an
 /// implementation in a report by its connectable without the connector, but keeps a trailing
-/// `:key=value[,key=value...]` parameter list (`js-ajv:read_timeout_sec=0` for
-/// `image:js-ajv:read_timeout_sec=0`). The parameters say how the run reached it, not which
-/// implementation it is, so ids stay the same whatever parameters the driver passes.
+/// `key=value[,key=value...]` parameter list after the last `:`, behind an image tag if there is
+/// one (`js-ajv:read_timeout_sec=0` for `image:js-ajv:read_timeout_sec=0`,
+/// `foo/bar:latest,read_timeout_sec=0` for `image:foo/bar:latest,read_timeout_sec=0`). The
+/// parameters say how the run reached it, not which implementation it is, so ids stay the same
+/// whatever parameters the driver passes.
 #[must_use]
 pub fn implementation_id(report_id: &str) -> &str {
-    match report_id.rsplit_once(':') {
-        Some((id, params)) if params.contains('=') => id,
-        _ => report_id,
+    let Some((id, last)) = report_id.rsplit_once(':') else {
+        return report_id;
+    };
+    let Some(equals) = last.find('=') else {
+        return report_id;
+    };
+    // The parameters start at the comma-separated item holding the first `=`; a tag before
+    // them stays.
+    match last[..equals].rfind(',') {
+        Some(comma) => &report_id[..id.len() + 1 + comma],
+        None => id,
     }
 }
 
@@ -640,7 +650,7 @@ mod tests {
             "js-ajv:read_timeout_sec=0",
             "localhost/json-schema-rs:read_timeout_sec=0",
             "foo/bar:latest",
-            "foo/bar:latest:read_timeout_sec=5",
+            "foo/bar:latest,read_timeout_sec=5",
         ]
         .into_iter()
         .map(implementation_id)
