@@ -1423,7 +1423,7 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        // Each arm views the instance only for the type it needs (design.md, "Instances other
+        // Each arm views the instance only for the type it needs (DESIGN.md, "Instances other
         // than `serde_json::Value`").
         let instance: &I = at.instance;
         match keyword {

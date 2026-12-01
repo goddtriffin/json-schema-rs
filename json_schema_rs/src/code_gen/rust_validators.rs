@@ -1,6 +1,6 @@
 //! Self-validating generated types ([`CodeGenSettings::self_validating`]): the embedded
 //! documents, the `TypeValidators` statics and the per-type validation code the Rust backend
-//! emits (see design.md, *Self-validating types*).
+//! emits (see DESIGN.md, *Self-validating types*).
 //!
 //! Each output buffer gets one `TypeValidators` static per input schema whose registry its
 //! types validate through: the documents of that registry (the input, the inputs and documents
@@ -179,7 +179,7 @@ fn non_default(settings: DialectSettings) -> Option<DialectSettings> {
     (settings != DialectSettings::default()).then_some(settings)
 }
 
-/// Per type-graph node, what deduplication compares its validation by (see design.md,
+/// Per type-graph node, what deduplication compares its validation by (see DESIGN.md,
 /// *Self-validating types*, *Identity*): two nodes with equal keys validate every instance
 /// identically, errors included, wherever their schemas sit. Each input's targets are compiled
 /// once, from the schema objects the walk found them at (`sources`), and a target's key is the

@@ -7,7 +7,7 @@ only when a report lacks depth).
 
 Unlike the per-library reports, this document **does** compare against json-schema-rs: its purpose
 is design input for our implementation (notably the validator compiled IR, issue #8, and the
-codegen `RustItem` IR, issue #9). Rank approaches by the values in [design.md](../design.md).
+codegen `RustItem` IR, issue #9). Rank approaches by the values in [DESIGN.md](../DESIGN.md).
 
 **Primary libraries.** All 43 reports in [reports/](reports/) are deep-analyzed. These ten are the most relevant to our design and anchor every section; the other 33 are cited where they add a distinct mechanism, independently confirm a recommendation, or show a pitfall to avoid.
 

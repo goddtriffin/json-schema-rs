@@ -2,7 +2,7 @@
 
 Rules for agents and contributors. They are **hard requirements**, not suggestions.
 Consumers start at [README.md](README.md), with [COMPARE.md](COMPARE.md) for the
-alternatives; the reasons behind the design are in [design.md](design.md).
+alternatives; the reasons behind the design are in [DESIGN.md](DESIGN.md).
 
 ## Priorities, in order
 
@@ -25,7 +25,7 @@ the work and the rules every issue follows. These priorities decide every trade-
    CLI, generated code). Keep the spec-faithful default; offer a setting where users
    reasonably differ. One deliberate exception, chosen by the maintainer: codegen maps
    `format: "uuid"` to `Uuid` by default even where 2019-09 / 2020-12 only annotate formats
-   (`FormatTypes::Typed`; `FollowDialect` is the spec-exact setting; see design.md, *format*).
+   (`FormatTypes::Typed`; `FollowDialect` is the spec-exact setting; see DESIGN.md, *format*).
 
 **Tests adapt to the library, never the reverse.** Never shape the API, defaults or output to
 make testing easier, deterministic or idempotent. When the best behaviour is hard to test, the
@@ -38,7 +38,7 @@ Backwards compatibility is **not** a priority and **never** a justification (req
 1. **Invoke the `contribution-guide` skill before writing or changing any code.** It defines
    the implementation workflow, testing standards and repository conventions.
 
-2. **Read the relevant parts of [design.md](design.md) before implementing**, and record the
+2. **Read the relevant parts of [DESIGN.md](DESIGN.md) before implementing**, and record the
    decisions your change makes there (see *Documentation*).
 
 3. **Run only the harnesses the PR needs, once, at the end.** Skip every step that is not
@@ -67,7 +67,7 @@ Backwards compatibility is **not** a priority and **never** a justification (req
      the change in the diff. It needs [uv](https://docs.astral.sh/uv/) (it runs the latest
      Bowtie through `uvx`) and Docker; `make docker-clean` removes its images afterwards. The
      repository tracks the latest Bowtie and test suite: when either changes how it works,
-     adapt our readers and bump the suite (design.md, *Official JSON Schema Test Suite*),
+     adapt our readers and bump the suite (DESIGN.md, *Official JSON Schema Test Suite*),
      never pin an old release.
    - **`make benchmark_full`**: every tool, ours and the competitors', and it refreshes the
      committed `json_schema_rs_benchmark/results.{json,md}`. It takes about an hour: run it
@@ -98,7 +98,7 @@ Every piece of knowledge has one home.
 - **Something to do** (a bug, a finding, a measured opportunity, a follow-up that cannot land
   in the current PR) → a **GitHub issue**, with its evidence and numbers.
 - **Why something is the way it is** (a decision, a rejected alternative, a trade-off, a spec
-  divergence) → **design.md**, written in the PR that decides it.
+  divergence) → **DESIGN.md**, written in the PR that decides it.
 - **How to work** (process, rules, checklists) → AGENTS.md and the skills. They hold only
   advice that stays true, never findings, backlogs, or numbers (numbers live in the README, COMPARE.md and results files).
 
@@ -108,21 +108,21 @@ Every piece of knowledge has one home.
 |---|---|---|---|
 | `README.md` | Landing page for consumers; it may describe what the code does, since consumers read it instead of the code | What the library does, install, features, short usage examples, compliance and performance numbers with their source, MSRV, license | Design reasoning, contributor process |
 | `COMPARE.md` | How json-schema-rs compares with each other Rust JSON Schema library | Per library: what it does that we don't and the reverse, compliance, speed and memory from the committed results, when to pick it | Design reasoning, numbers not in a committed results file, unstable competitor figures |
-| `design.md` | Why the code is the way it is | Decisions and their reasons, rejected alternatives, trade-offs, spec quirks and divergences (each linked to its spec section), constraints the code cannot show | Field lists, function walkthroughs, file maps, test matrices, settings tables that rustdoc already has |
+| `DESIGN.md` | Why the code is the way it is | Decisions and their reasons, rejected alternatives, trade-offs, spec quirks and divergences (each linked to its spec section), constraints the code cannot show | Field lists, function walkthroughs, file maps, test matrices, settings tables that rustdoc already has |
 | `AGENTS.md` | Rules for agents and contributors | Priorities, hard requirements, process, these documentation rules | Findings, numbers, backlogs, design reasoning |
 | Skills (`.claude/skills/*/SKILL.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
 | Harness READMEs (`json_schema_rs_benchmark/`, `json_schema_rs_differential/`) | How to run a harness and read its output | Setup, prerequisites, methodology | Results (they are in its `results.md`) |
 | Generated files (`results.{json,md}` of each harness) | A harness's output | Whatever the harness writes, under a header naming the command that generates it | Hand edits |
-| Research (`research/**`) | What competitors do | Findings about other libraries, with their code locations; scripts that fetch and analyse them | Our own design (design.md) |
+| Research (`research/**`) | What competitors do | Findings about other libraries, with their code locations; scripts that fetch and analyse them | Our own design (DESIGN.md) |
 | `specs/README.md`, `.github/ISSUE_TEMPLATE/*` | How to fetch the specs; what an issue report needs | Setup steps; the fields a reporter fills in | Spec text, rules that belong in AGENTS.md |
 | Code comments | What the code cannot say at that spot | Why, spec links, invariants, safety, non-obvious performance reasons; a known failure's `// --- #N: ... ---` group comment | Restating the code, history |
 | Rustdoc | How a consumer uses a public item | Behaviour, errors, examples | Implementation details |
-| PR bodies | What this PR changes and its measured effect | Summary, Decisions, spec parity, performance (see *Pull request body*) | Lasting rules or reasons: those go in AGENTS.md or design.md |
+| PR bodies | What this PR changes and its measured effect | Summary, Decisions, spec parity, performance (see *Pull request body*) | Lasting rules or reasons: those go in AGENTS.md or DESIGN.md |
 | Issues | Work to do, and the story | Bugs, findings with evidence, plans, discussion, history | — |
 
 ### Document or not
 
-For design.md, comments and the other contributor docs: can a reader learn it from the code?
+For DESIGN.md, comments and the other contributor docs: can a reader learn it from the code?
 Then don't write it down.
 
 - **Document** what the code cannot show: why, trade-offs, spec references and divergences,
@@ -155,7 +155,7 @@ Testing and code conventions live in the `contribution-guide` skill. These hold 
 - No *unbounded* recursion. Graph algorithms and tree walks (reference crawling, cycle
   detection, dedup, emission order, `Drop`, rendering) use an explicit stack or queue so deep
   inputs cannot overflow. The one exception is the validator's evaluator, which recurses with a
-  depth limit that returns a typed error before the native stack can overflow (see design.md).
+  depth limit that returns a typed error before the native stack can overflow (see DESIGN.md).
 
 ## Version control
 
@@ -185,7 +185,7 @@ Every change goes through a pull request that a human reviews and merges.
 - **Our crates only.** Upgrades never touch the vendored competitor clones under `research/repos`.
 - **Toolchain bumps re-check generated code against the strictest lints.** Every new Rust,
   clippy and rustdoc release adds lints, and generated code must stay clean under the strictest
-  set a consumer turns on (design.md, *Lint-clean output*). A PR that bumps `rust-version` or the
+  set a consumer turns on (DESIGN.md, *Lint-clean output*). A PR that bumps `rust-version` or the
   toolchain runs `make test`, whose generated-code workspace test lints every scenario with that
   set and rustdoc's `-D warnings`, and fixes the codegen for any new finding (never by adding a
   lint attribute to the output). It also reads the release's new lints: a new clippy group lint

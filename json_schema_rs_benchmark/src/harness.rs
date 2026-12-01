@@ -5,7 +5,7 @@
 //! ([`check`]), profiles every cell's peak heap ([`heap_profile_main`]) and times every cell with
 //! criterion ([`cross_tool_main`]). The main benchmark crate implements [`Adapter`] for the tools
 //! it links ([`crate::adapters::Tool`]); `isolated/` implements it for the tools that must be
-//! built apart from them (see design.md, *Benchmark harness*), and both write the same raw
+//! built apart from them (see DESIGN.md, *Benchmark harness*), and both write the same raw
 //! captures, which the aggregator merges.
 
 use crate::fixtures::{self, Fixture};

@@ -1,5 +1,5 @@
 //! Rust codegen backend: lowers the [`TypeGraph`] to serde-compatible Rust items and renders
-//! them (see design.md, *Codegen backends*).
+//! them (see DESIGN.md, *Codegen backends*).
 //!
 //! Pipeline: one `$ref` registry per input schema → [`type_graph::build`] → passes (variant
 //! order, dedup, cycle breaking) → placement (shared vs per-schema output) → name allocation →

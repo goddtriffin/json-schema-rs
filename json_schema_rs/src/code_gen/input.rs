@@ -18,7 +18,7 @@ use std::fmt;
 /// root `$id`. A `$ref` to any other document goes to the [`Retrieve`]r (default:
 /// [`OfflineRetriever`], so it is an error naming the URI), and the types of a retrieved document
 /// are generated in the buffer of the schema that reaches it (or the shared buffer, when several
-/// do). See design.md, *$ref*.
+/// do). See DESIGN.md, *$ref*.
 ///
 /// A slice of schemas converts into an input with no URIs and no retrieval:
 ///

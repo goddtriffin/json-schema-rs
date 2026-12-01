@@ -44,7 +44,7 @@ enum Outcome {
 fn unexpected_pass_message(issue: u32) -> String {
     format!(
         "#{issue} now behaves correctly: remove the known-failure wrapper so this runs as a \
-         normal test (see design.md, Known failures)"
+         normal test (see DESIGN.md, Known failures)"
     )
 }
 

@@ -1,5 +1,5 @@
 //! The language-neutral type graph codegen builds from JSON Schema, before lowering to a target
-//! language (see design.md, *Codegen intermediate representation*).
+//! language (see DESIGN.md, *Codegen intermediate representation*).
 //!
 //! A [`TypeGraph`] is an arena of [`TypeNode`]s addressed by [`TypeId`]. Children are ids, never
 //! pointers, so a recursive schema is a graph with a cycle and needs no special shape. The graph is

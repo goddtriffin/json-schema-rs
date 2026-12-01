@@ -55,5 +55,11 @@ Settings (environment variables):
 | `scripts/docker_clean.sh` | `make docker-clean`. |
 | `src/bin/differential_report.rs` + `src/*.rs` | Parse the Bowtie reports and work out compliance, coverage and correctness, and the majority vote. Also compare error messages in-process against the `jsonschema` and `boon` crates (Bowtie only reports valid/invalid, not messages). Writes `results.{json,md}`. |
 
-The design and its reasoning are in [design.md](../design.md) under
+- **Error messages:** compared on a fixed set, the first invalid test we support in each 2020-12 suite
+  file plus every invalid fixture instance, so the comparison is the same on every run.
+- **Portable driver:** the driver avoids GNU-only flags (macOS ships bash 3.2 and BSD tools), makes
+  temporary files with `mktemp`, runs timeouts in Python (no GNU `timeout`), copies instead of symlinking,
+  strips `\r` from native tools' output, and `.gitattributes` keeps `*.sh` at LF on Windows checkouts.
+
+The design and its reasoning are in [DESIGN.md](../DESIGN.md) under
 "Differential-testing harness".

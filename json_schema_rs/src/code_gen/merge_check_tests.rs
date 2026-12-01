@@ -1,6 +1,6 @@
 //! Checks that merging self-validating types never changes what they validate.
 //!
-//! Deduplication merges two types when their targets validate the same (design.md,
+//! Deduplication merges two types when their targets validate the same (DESIGN.md,
 //! *Self-validating types*, *Identity*). These tests check the merges against the validator
 //! itself, independently of how the equivalence is computed: for every pair of nodes deduplication
 //! merged, each with its own target, every instance and every value nested in it is validated at

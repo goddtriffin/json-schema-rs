@@ -617,7 +617,8 @@ impl VisitMut for Translator {
     }
 }
 
-/// Translate a field's `#[json_schema(...)]` to `#[schemars(...)]` (design.md, *Reverse codegen*).
+/// Translate a field's `#[json_schema(...)]` to `#[schemars(...)]` (DESIGN.md, *Reverse codegen and
+/// generated types*).
 fn translate_field(field: &mut syn::Field) -> Result<(), String> {
     let mut constraints: Constraints = take_constraints(&mut field.attrs)?;
     if let Some(inner) = nullable_inner(&field.ty) {
