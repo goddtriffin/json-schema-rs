@@ -71,8 +71,7 @@ include!(concat!(env!("OUT_DIR"), "/macro_validators.rs"));
 // static initialized from another crate's static by value gets its own copy of the data, and every
 // function pointer in it is a generic instance (each model's entry points) that this crate then
 // compiles again: one copy in this library and one in each binary, built one after another with
-// one codegen unit each. With copies, the generated-types build took 17 min per side; with
-// references, 5 min, the shards' parallel builds plus linking.
+// one codegen unit each. With references, the build is the shards' parallel builds plus linking.
 
 /// One shard's table of our derive's models (fixture id to model).
 #[cfg(feature = "reverse-codegen")]

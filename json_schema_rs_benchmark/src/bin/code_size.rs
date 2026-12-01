@@ -1,4 +1,4 @@
-//! Measures our codegen's generated code for every fixture (#113; see
+//! Measures our codegen's generated code for every fixture (see
 //! `json_schema_rs_benchmark::code_size`) and writes `code_size.tsv`
 //! (`fixture\tsettings\tmetric\tvalue`, sorted).
 //!

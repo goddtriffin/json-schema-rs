@@ -3,7 +3,7 @@
 //!
 //! The models: for every measurable fixture (and the CLI tier's startup baseline), the Rust types
 //! our codegen generates for its schema (its resources reachable through an in-memory retriever,
-//! as in the codegen benchmark), in the copies the shard's features ask for ([`ModelCopy`]):
+//! as in the codegen benchmark), in the copies the shard's features ask for (`ModelCopy`):
 //!
 //! * `jsonschemars` (both features): the generated source as is, default settings. It derives our
 //!   `ToJsonSchema` (`reverse-codegen`) and is the type every generated-types operation of the
@@ -24,8 +24,7 @@
 //! with the same benchmark profile and features. Every shard's build script generates every
 //! fixture's models (our codegen is fast) and assigns the (copy, fixture) models to shards the
 //! same way: largest first, each to the shard with the fewest lines so far. A shard then writes
-//! only its own models. The build then takes about as long as its slowest model (the reverse
-//! codegen models took 43 minutes in one crate).
+//! only its own models. The build then takes about as long as its slowest shard.
 //!
 //! Each copy is a module of its own (`$OUT_DIR/models/<copy>/<fixture>/model.rs`), so a
 //! model that does not compile fails only that model. The driver turns such a build failure

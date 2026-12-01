@@ -155,7 +155,8 @@ impl std::error::Error for FixtureError {
 /// `CARGO_MANIFEST_DIR` is read when the process runs (cargo sets it for `cargo bench`, `run`,
 /// `test` and build scripts), never compiled in: an absolute path compiled into the bench makes
 /// two builds of the same source differ in layout when their checkouts' paths differ in length,
-/// which moved a cell by 5% in the quick benchmark's A/A runs (#100).
+/// enough to move cells in the quick benchmark's A/A runs (README,
+/// *Quick mode (`make benchmark`)*).
 #[must_use]
 pub fn default_roots() -> Vec<PathBuf> {
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
@@ -324,7 +325,7 @@ impl Fixture {
 /// Every `$ref` in `documents` whose target document is none of `documents` (nor a schema
 /// resource embedded in one), as written, sorted and deduplicated.
 ///
-/// Each document's base URI is its root `$id` (or [`DEFAULT_BASE_URI`] without one), and a
+/// Each document's base URI is its root `$id` (or `DEFAULT_BASE_URI` without one), and a
 /// nested `$id` sets the base for its subschema (RFC 3986 §5.2 resolution, §6.2.2
 /// normalisation). A `$ref` resolves when its target URI, without fragment, is one of those
 /// bases. A `$ref` that is not a URI reference never resolves. Draft-4 `id` is not read: no

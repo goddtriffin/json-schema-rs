@@ -1,16 +1,16 @@
-//! Executable variants for the quick mode's CLI tier (#123).
+//! Executable variants for the quick mode's CLI tier.
 //!
 //! On macOS, a process's peak RSS depends on the identity of the executable it runs, not only
 //! on its code: copies of one `jsonschemars` build that differ only in their Mach-O UUID (and so
-//! in their code signature) peaked anywhere from 21.6 to 22.4 MiB on `generated/many-defs`
-//! codegen, each copy consistently, and a copy differing in one byte of header padding moved as
-//! much. Two builds of the same commit (the base and head of an A/A run) are two such identities,
-//! so their RSS differed by 3.2–3.4% in every round, and the quick mode reported it as a move.
-//! In-process time showed no such effect.
+//! in their code signature) peak at different RSS, each copy consistently, and a copy differing
+//! in one byte of header padding moves as much. Two builds of the same commit (the base and head
+//! of an A/A run) are two such identities, so their RSS differs in every round, and the quick
+//! mode would report it as a move. In-process time shows no such effect. The README
+//! (*Quick mode (`make benchmark`)*) has the measurements.
 //!
 //! The quick mode therefore runs each CLI round on its own variant of each side's executable
 //! ([`rewrite_mach_o_uuid`], then re-signed), so the effect of a build's identity varies from
-//! round to round and lands in the spread, like the per-process layout effect of #100.
+//! round to round and lands in the spread, like the per-process layout effect.
 
 /// The Mach-O 64-bit magic number, as stored little-endian (`MH_MAGIC_64`).
 const MH_MAGIC_64: u32 = 0xfeed_facf;
