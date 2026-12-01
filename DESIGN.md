@@ -3241,7 +3241,8 @@ pay for, or be changed by, another library's code: Cargo unifies a shared depend
 build, so a competitor that turns on, say, `serde_json/arbitrary_precision` would change our number
 handling. For the same reason the benchmark's `isolated/` directory is its own workspace, so its
 competitors' dependency features never reach ours. The rule covers dev-dependencies too: the library
-crates' tests check our output against hand-written expected values, never against a competitor's.
+crates' tests check our output against our own expected values or the official test suite's, never
+against a competitor's.
 
 ### Schema model: struct, not enum
 
