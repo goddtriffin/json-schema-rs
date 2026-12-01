@@ -4,7 +4,7 @@ use crate::json_schema::{RegistryErrors, TypeSet};
 use serde_json::{Number, Value};
 use std::fmt;
 
-/// The result of validating an instance: `Ok`, or every error found.
+/// The result of validating an instance: `Ok`, or the errors found.
 pub type ValidationResult = Result<(), Vec<ValidationError>>;
 
 /// Why [`validate`](crate::validate) did not accept an instance: the schema cannot be used, or
@@ -264,8 +264,9 @@ pub enum ValidationErrorKind {
         /// JSON type of the instance (for user-facing context).
         got: String,
     },
-    /// Schema had `type: "integer"` but the instance was not an integer (a number with a
-    /// fractional part, or not a number).
+    /// Schema had `type: "integer"` but the instance was not an integer under the draft's
+    /// [`IntegerSemantics`](crate::IntegerSemantics): a number with a fractional part (in
+    /// draft 4, also one written with a fraction or exponent, such as `1.0`), or not a number.
     ExpectedInteger {
         /// JSON type of the instance (for user-facing context).
         got: String,

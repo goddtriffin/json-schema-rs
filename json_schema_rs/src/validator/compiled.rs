@@ -1160,8 +1160,8 @@ impl CompiledSchemaBuilder {
     /// # Errors
     ///
     /// Returns every [`CompileError`] found: those of [`CompiledSchema::new`], and a custom
-    /// keyword whose factory refuses its value or whose name a draft defines (see
-    /// [`keyword`](Self::keyword)).
+    /// keyword whose factory refuses its value (see [`keyword`](Self::keyword)). A custom
+    /// keyword whose name a draft defines is reported alone, before compiling.
     pub fn build(&self, registry: &Registry<'_>) -> Result<CompiledSchema, CompileErrors> {
         let mut compiler: Compiler<'_, '_> = Compiler::new(registry);
         compiler.user_formats.clone_from(&self.formats);
