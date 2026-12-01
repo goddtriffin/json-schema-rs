@@ -8,7 +8,7 @@
 #   2. Build our Bowtie harness image (localhost/json-schema-rs:latest, labelled
 #      repo=json-schema-rs so `make docker-clean` finds it) from the repo root.
 #   3. Run the official test suite (validation/tests/) through Bowtie, once per draft, for our
-#      harness plus every competitor implementation in COMPETITORS
+#      harness plus every competitor in COMPETITORS that supports the draft
 #      -> reports/suite/<draft>.jsonl, plus its optional tests (validation/tests/optional/)
 #      -> reports/suite/<draft>__optional.jsonl.
 #   4. Run every benchmark fixture in the manifest (real-world / massive schemas) through
@@ -90,11 +90,8 @@ fi
 # Fetch the latest Bowtie once up front, so the first timed run does not include the download.
 echo "==> $("${BOWTIE[@]}" --version)"
 
-# Competitors run on the REQUIRED suite only, and left out of the optional-suite and fixture
-# runs. cpp-blaze's harness answers a case without a `seq` whenever a schema has a `$ref` it
-# cannot resolve (optional cross-draft.json, refOfUnknownKeyword.json, format-assertion.json,
-# and the package-json fixture's external refs), which crashes (alone) or hangs (alongside
-# others) Bowtie's whole run.
+# Competitors that run on the required suite only, left out of the optional-suite and fixture
+# runs. Why: DESIGN.md, *Differential-testing harness*.
 REQUIRED_SUITE_ONLY_COMPETITORS=(cpp-blaze)
 
 # select_implementations <dialect>: set IMPLEMENTATIONS to our harness plus every competitor that
@@ -220,10 +217,8 @@ else
     run_bowtie "${REPORTS_DIR}/suite/${draft}.jsonl" \
       suite -D "${draft}" $(implementation_args) "${SUITE_DIR}/validation/tests"
     # `bowtie suite <dir>` reads only the directory's own files, not its subdirectories, so
-    # optional/ is its own run. The format tests are the top-level format-*.json files, in the
-    # first run, but Bowtie keeps only the cases whose tags it expects for the dialect: it drops
-    # every `format-assertion` case for drafts 4 to 2020-12 (and every `format-annotation` case
-    # before 2019-09). `make test` runs all of them (json_schema_rs/tests/json_schema_test_suite.rs).
+    # optional/ is its own run. Which format cases Bowtie runs: DESIGN.md,
+    # *Differential-testing harness*.
     drop_required_suite_only_competitors
     echo "==> bowtie suite ${draft} (optional, ${#IMPLEMENTATIONS[@]} implementations)"
     run_bowtie "${REPORTS_DIR}/suite/${draft}__optional.jsonl" \

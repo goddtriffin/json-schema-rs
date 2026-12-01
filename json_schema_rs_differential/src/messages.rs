@@ -2,8 +2,8 @@
 //!
 //! Bowtie reports only validity flags, so message quality is compared by linking every tool
 //! directly: our [`json_schema_rs::validate`], the `jsonschema` crate, and the `boon` crate.
-//! Each tool's messages are captured verbatim (one entry per error, or per line of boon's
-//! error tree) so they can be read side by side.
+//! Each tool's messages are captured as its `Display` renders them (one entry per error, or per
+//! line of boon's error tree) so they can be read side by side.
 
 use crate::suite::{SuiteFile, SuiteFileCase, SuiteFileTest, is_optional_path};
 use json_schema_rs::{

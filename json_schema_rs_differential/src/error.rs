@@ -24,7 +24,7 @@ pub enum DifferentialError {
     Report {
         /// The report file involved.
         path: PathBuf,
-        /// The parse error (carries the 1-based line number).
+        /// The parse error, with its line number.
         source: crate::report::ReportError,
     },
     /// A report file the driver was supposed to produce does not exist.
@@ -41,8 +41,8 @@ pub enum DifferentialError {
         /// The implementation ids the report does contain.
         available: Vec<String>,
     },
-    /// A suite file says something the loader cannot follow (a malformed `compatibility`), or
-    /// the suite was asked for a draft it does not number.
+    /// A suite file has a malformed `compatibility`, or the draft is not one of
+    /// [`crate::DRAFTS`].
     Suite {
         /// The suite file or directory involved.
         path: PathBuf,

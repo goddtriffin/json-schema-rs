@@ -628,7 +628,6 @@ pub fn skip_reason(message: &str) -> String {
         return format!("schema: {detail}");
     }
     if let Some(detail) = message.strip_prefix("unsupported $ref: ") {
-        // `"<ref>": <reason>` groups by reason; the specific reference is dropped.
         if detail.starts_with('"')
             && let Some(end) = detail.find("\": ")
         {
@@ -1059,7 +1058,7 @@ mod tests {
 
     fn findings_records() -> Vec<TestRecord> {
         vec![
-            // 1: we are wrong, majority agrees with expected -> both lists.
+            // 1: we are wrong, majority agrees with expected -> majority list (likely our bug).
             record(
                 "draft7",
                 "1",
@@ -1077,7 +1076,7 @@ mod tests {
                 Some(true),
                 &[(OURS, Verdict::Valid), ("a", Verdict::Invalid)],
             ),
-            // 3: we are wrong, no consensus -> expected list only.
+            // 3: we are wrong, no consensus -> no-consensus list.
             record(
                 "draft7",
                 "3",
