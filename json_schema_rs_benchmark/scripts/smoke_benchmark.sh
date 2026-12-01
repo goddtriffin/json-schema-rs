@@ -3,7 +3,8 @@
 # smoke_benchmark.sh — the benchmark's correctness check without timing (`make benchmark_smoke`):
 # every cell of our library and CLI (`jsonschemars`) is probed once, as the timed modes probe it
 # before measuring, from a quick debug build of the working tree. It answers "does every cell
-# still work?", where `make benchmark` answers "how fast?" (README, *Cost*).
+# still work?", where `make benchmark` answers "how fast?" (timings: README, *Smoke mode
+# (`make benchmark_smoke`)* and *Cost*).
 #
 # What it checks, for `jsonschemars` only (BENCH_TOOLS restricts the harness to it):
 #   - every in-process cell (codegen, schema_compile, both validations, and the generated-types

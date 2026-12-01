@@ -8,8 +8,7 @@
 //! *Performance* section.
 //!
 //! Each side of a cell is summarized by an [`Estimate`] built in two steps, one per kind of
-//! noise on a shared machine (measured in the README,
-//! *Quick mode (`make benchmark`)*):
+//! noise on a shared machine (measurements: README, *Quick mode (`make benchmark`)*):
 //!
 //! - **Within a round, the lowest sample.** Load from other processes (builds, benchmarks,
 //!   sessions) only ever adds time or memory, and it arrives in bursts of seconds, so between two
@@ -23,9 +22,9 @@
 //! base's **and** by more than the sum of both spreads.
 //!
 //! In-process cells are measured in two stages (DESIGN.md, *Quick mode*). **Screening** times
-//! every cell in short rounds and passes on each cell whose estimates differ by more than [`SCREEN_THRESHOLD`]
-//! ([`screened_cells`]). **Confirmation** times only those cells again, in more and longer
-//! rounds, and their confirmation rounds replace their screening rounds
+//! every cell in short rounds and passes on each cell whose estimates differ by more than
+//! [`SCREEN_THRESHOLD`] ([`screened_cells`]). **Confirmation** times only those cells again, in
+//! more and longer rounds, and their confirmation rounds replace their screening rounds
 //! ([`with_screening`]), so a cell is reported as moved only on full-length measurement. A
 //! cell that screening did not pass on stays within the threshold, so it is steady.
 //! Confirmation stops a cell early ([`settled_cell`]) once its first three rounds per side

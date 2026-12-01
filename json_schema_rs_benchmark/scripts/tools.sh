@@ -2,8 +2,9 @@
 #
 # tools.sh — per-tool CLI invocation definitions for the benchmark harness's CLI tier.
 #
-# This file is a library: run_benchmark.sh, quick_benchmark.sh and smoke_benchmark.sh `source` it. It does not run standalone and
-# has no `set -e` or top-level side effects. The sourcing script must set `REPO_ROOT` (repo root).
+# This file is a library: run_benchmark.sh, quick_benchmark.sh and smoke_benchmark.sh `source` it.
+# It does not run standalone and has no `set -e` or top-level side effects. The sourcing script
+# must set `REPO_ROOT` (repo root).
 # Every Rust tool is built with the benchmark profile (json_schema_rs_benchmark/profile.toml): our
 # own binaries live at "$REPO_ROOT/target/benchmark/{jsonschemars,boon_validate,reverse_schema}",
 # the Rust competitor CLIs at "$REPO_ROOT/target/benchmark-tools/bin/" (see

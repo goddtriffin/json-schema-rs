@@ -18,9 +18,9 @@ make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min
 ### Smoke mode (`make benchmark_smoke`)
 
 Checks that every cell still works, without timing anything, so it can run as often as a test
-(why: DESIGN.md, *Smoke mode*). It builds the working tree in debug (`target/benchmark-smoke`, no debug info, kept between
-runs), builds every fixture's generated types, and probes every cell of our library and CLI once,
-as the timed modes do before measuring:
+(why: DESIGN.md, *Smoke mode*). It builds the working tree in debug (`target/benchmark-smoke`, no
+debug info, kept between runs), builds every fixture's generated types, and probes every cell of
+our library and CLI once, as the timed modes do before measuring:
 - every in-process cell, through the heap profilers' correctness checks;
 - every CLI cell on every fixture, for every valid and invalid instance (stricter than the timed
   modes, which run each fixture's first).
@@ -111,8 +111,9 @@ first rounds (before confirmation), with injected slowdowns:
 | **3** | **0.1 s / 0.3 s** | **386 s** | **3 (0)** | **89% / 96% / 99%** |
 
 Two stages (why: DESIGN.md, *Quick mode*), with a 1.5% screening gate. Measured on one evening's
-captures of all 120 in-process cells, every scheme replayed on the same rounds: A/A (one binary against a copy of itself) with injected slowdowns, and A/B (two `main`
-commits 19 cells apart on five full-length rounds):
+captures of all 120 in-process cells, every scheme replayed on the same rounds: A/A (one binary
+against a copy of itself) with injected slowdowns, and A/B (two `main` commits between which 19
+cells moved, on five full-length rounds):
 
 | Scheme | In-process time: A/A / A/B | False moves (A/A) | Caught at +4% / +5% / +10% | A/B moves found |
 |---|---|---|---|---|
