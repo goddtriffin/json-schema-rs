@@ -349,7 +349,7 @@ One `Registry` resolves every reference, for the validator, codegen, bundling, d
 canonicalisation alike, so they cannot disagree on what a `$ref` means. Schema generation reuses its URI
 parsing and resolution to place schema resources (see [Schema generation (reverse
 codegen)](#schema-generation-reverse-codegen)). Competitor behaviour cited below comes from `research/`; the
-library crates depend on no competitor code.
+library crates depend on no competitor code ([Crates](#crates)).
 
 - **Built once, immutable.** Building loops: discover a document, resolve its `$ref`s, load a document a
   `$ref` names that is not known yet, repeat. Nothing is fetched after the build, so validation never does I/O
@@ -3224,8 +3224,8 @@ flags.
 
 **Library crates never touch competitor code.** `json_schema_rs`, `json_schema_rs_macro` and
 `jsonschemars` never depend on, emit, derive or implement a competitor's code. Competitors live only in
-the harnesses (`json_schema_rs_benchmark`, and `json_schema_rs_differential` for the validators it
-compares against, each behind its own feature) and under `research/`. A consumer of the library must not
+the harnesses (`json_schema_rs_benchmark`, behind its own features, and `json_schema_rs_differential`
+for the validators it compares against) and under `research/`. A consumer of the library must not
 pay for, or be changed by, another library's code: Cargo unifies a shared dependency's features across a
 build, so a competitor that turns on, say, `serde_json/arbitrary_precision` would change our number
 handling. For the same reason the benchmark's `isolated/` directory is its own workspace, so its
