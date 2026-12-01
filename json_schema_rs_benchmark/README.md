@@ -16,8 +16,8 @@ make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min
 ```
 
 Where [admit](https://crates.io/crates/stokehold) is installed, the two timed modes run under it
-with a 4 h timeout and 16 GB of memory reserved, so a full run finishes and a run never starts
-short of memory (the Makefile's `BENCHMARK_ADMIT_FLAGS`).
+with the Makefile's `BENCHMARK_ADMIT_FLAGS` (a long timeout and a memory reservation), so a full
+run finishes and a run never starts short of memory.
 
 ### Smoke mode (`make benchmark_smoke`)
 

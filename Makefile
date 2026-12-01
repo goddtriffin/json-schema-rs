@@ -6,7 +6,7 @@ $(VERBOSE).SILENT:
 ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
 # `benchmark_full` outlasts admit's 1 h default timeout (it takes about an hour), and both timed
 # benchmarks need a lot of memory, so they add these flags to ADMIT: a run starts only with 16G free.
-# Override with BENCHMARK_ADMIT_FLAGS=; with ADMIT= they run without admit.
+# Override with BENCHMARK_ADMIT_FLAGS= (replaces both flags); with ADMIT= they run without admit.
 BENCHMARK_ADMIT_FLAGS ?= --timeout 4h --force-mem 16G
 BENCHMARK_ADMIT := $(if $(strip $(ADMIT)),$(ADMIT) $(BENCHMARK_ADMIT_FLAGS))
 
