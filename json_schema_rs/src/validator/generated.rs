@@ -1125,12 +1125,18 @@ macro_rules! constrained_newtype {
         }
 
         #[allow(deprecated)]
+        impl $crate::generated_serde::__private::Newtype for $name {
+            type Raw = String;
+
+            fn check(raw: Self::Raw) -> Result<Self, $crate::generated_serde::__private::NewtypeError> {
+                Ok(Self($validators.read_newtype($index, raw)?))
+            }
+        }
+
+        #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                $validators
-                    .read_newtype($index, <String as ::serde::Deserialize>::deserialize(deserializer)?)
-                    .map(Self)
-                    .map_err(::serde::de::Error::custom)
+                $crate::generated_serde::__private::deserialize_newtype(deserializer)
             }
         }
 
@@ -1148,12 +1154,18 @@ macro_rules! constrained_newtype {
         }
 
         #[allow(deprecated)]
+        impl $crate::generated_serde::__private::Newtype for $name {
+            type Raw = $inner;
+
+            fn check(raw: Self::Raw) -> Result<Self, $crate::generated_serde::__private::NewtypeError> {
+                Ok(Self($validators.read_newtype($index, raw)?))
+            }
+        }
+
+        #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                $validators
-                    .read_newtype($index, <$inner as ::serde::Deserialize>::deserialize(deserializer)?)
-                    .map(Self)
-                    .map_err(::serde::de::Error::custom)
+                $crate::generated_serde::__private::deserialize_newtype(deserializer)
             }
         }
 
@@ -1172,12 +1184,18 @@ macro_rules! constrained_newtype {
         }
 
         #[allow(deprecated)]
+        impl $crate::generated_serde::__private::Newtype for $name {
+            type Raw = $crate::integer::Integer<$inner>;
+
+            fn check(raw: Self::Raw) -> Result<Self, $crate::generated_serde::__private::NewtypeError> {
+                Ok(Self($validators.read_newtype($index, raw.0)?))
+            }
+        }
+
+        #[allow(deprecated)]
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                $validators
-                    .read_newtype($index, <$inner as $crate::integer::DeserializeInteger>::deserialize_integer(deserializer)?)
-                    .map(Self)
-                    .map_err(::serde::de::Error::custom)
+                $crate::generated_serde::__private::deserialize_newtype(deserializer)
             }
         }
 
@@ -1198,17 +1216,24 @@ macro_rules! constrained_newtype {
         }
 
         #[allow(deprecated)]
-        impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        impl $crate::generated_serde::__private::Newtype for $name {
+            type Raw = String;
+
+            fn check(raw: Self::Raw) -> Result<Self, $crate::generated_serde::__private::NewtypeError> {
                 // The string as read, validated before it is parsed.
-                let text: String = $validators
-                    .read_newtype($index, <String as ::serde::Deserialize>::deserialize(deserializer)?)
-                    .map_err(::serde::de::Error::custom)?;
+                let text: String = $validators.read_newtype($index, raw)?;
                 <$inner as ::serde::Deserialize>::deserialize(
                     ::serde::de::IntoDeserializer::<::serde::de::value::Error>::into_deserializer(text),
                 )
                 .map(Self)
-                .map_err(::serde::de::Error::custom)
+                .map_err($crate::generated_serde::__private::NewtypeError::Parse)
+            }
+        }
+
+        #[allow(deprecated)]
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                $crate::generated_serde::__private::deserialize_newtype(deserializer)
             }
         }
 
