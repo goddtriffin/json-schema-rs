@@ -345,10 +345,10 @@ pub(super) fn for_each_entered_schema(
     }
 }
 
-/// The value at `location` (JSON Pointer tokens, as [`entered_keywords`] gives them) in `piece`,
-/// a part of the flattened standalone located at `piece_location`. None when `location` is
-/// not under `piece_location`, or its place is no longer in `piece` (a hoisted definition,
-/// moved to a piece of its own).
+/// The value at `location` (JSON Pointer tokens, as [`entered_keywords`] gives them) in `piece`, a
+/// part of the flattened standalone located at `piece_location`. None when `location` is not under
+/// `piece_location`, or its place is not in `piece` (a hoisted definition, moved to a piece of its
+/// own).
 pub(super) fn value_at<'a>(
     piece: &'a mut JsonSchema,
     piece_location: &[String],

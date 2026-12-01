@@ -1,16 +1,16 @@
 //! Keeps a `$dynamicAnchor` that [`SchemaGenerator::inline_subschema`] moves into the enclosing
-//! resource from changing how another resource's `$dynamicRef` resolves (#334).
+//! resource from changing how another resource's `$dynamicRef` resolves.
 //!
 //! A `$dynamicRef` whose initial target is a `$dynamicAnchor` of its name resolves to the
 //! outermost resource in the dynamic scope that declares that name (2020-12 core §8.2.3.2). An
 //! inlined body joins the resource it is written in, so a `$dynamicAnchor` it moves there can
 //! **capture** the `$dynamicRef` of another resource whose dynamic scope the landing resource
 //! can be in. Such an anchor stays dynamic by default, so a schema that `$ref`s the inlined one
-//! can still extend it. [`settle`] rewrites only an anchor that something in the finished
-//! document captures: as an `$anchor` of its name, dropped beside one, or wrapped in an `allOf`
-//! beside an anchor of another name. When the inlined schema needs the anchor dynamic itself
-//! (something it reaches resolves through it, or it refers outside the document), no rewrite
-//! keeps both meanings, and that is a [`ReverseCodeGenError::DynamicAnchorClash`].
+//! can still extend it. [`settle`] rewrites only an anchor that captures a reference somewhere
+//! in the finished document: as an `$anchor` of its name, dropped beside one, or wrapped in an
+//! `allOf` beside an anchor of another name. When the inlined schema needs the anchor dynamic
+//! itself (something it reaches resolves through it, or it refers outside the document), no
+//! rewrite keeps both meanings, and that is a [`ReverseCodeGenError::DynamicAnchorClash`].
 //!
 //! What belongs to the inlined schema is told by position: [`Scope::finish`] marks the
 //! definitions it moved ([`mark`]), and [`settle`] reads the marks and strips them.
@@ -50,8 +50,8 @@ pub(super) fn claims(
         .collect()
 }
 
-/// A `$dynamicAnchor` an inlined schema moves into a resource, which [`settle`] keeps unless
-/// something captures it.
+/// A `$dynamicAnchor` an inlined schema moves into a resource, which [`settle`] keeps unless it
+/// captures a reference.
 #[derive(Debug, Clone)]
 pub(super) struct KeptDynamicAnchor {
     anchor: String,

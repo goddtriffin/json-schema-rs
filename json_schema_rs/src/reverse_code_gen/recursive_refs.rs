@@ -1,18 +1,17 @@
 //! Writes each 2019-09 `$recursiveRef` of a finished document whose target the document fixes
 //! as the `$ref` it acts as, so the 2020-12 model applies it as the 2019-09 document does.
 //!
-//! In the 2020-12 model `$recursiveRef` is an unknown keyword, while the 2019-09 document
-//! applies it, so a `$recursiveRef` left in the finished model gives [`GeneratedSchema::schema`]
-//! and [`GeneratedSchema::to_value`] different verdicts. [`settle`] finds every one the
-//! document reads as a keyword, wherever it came from (a nested resource
-//! [`SchemaGenerator::inline_subschema`] keeps whole, a value it does not rewrite, a hand-written
-//! root), and writes it as a `$ref` when its target in the document is its initial target
-//! (2019-09 core §8.2.4.2): the initial target lacks `"$recursiveAnchor": true` (or has it
-//! where its own resource's dialect does not define the keyword, as in an embedded draft-07
-//! resource), or no resource root with the anchor can be in the dynamic scope (no resource root
-//! anywhere in the document other than the initial target has it, and no ref leaves the
-//! document), or the initial target is the document root and has the anchor (it is the
-//! outermost resource). A `$recursiveRef` to nothing in the document dangles as the
+//! In the 2020-12 model `$recursiveRef` is an unknown keyword, while the 2019-09 document applies
+//! it, so a `$recursiveRef` left in the finished model gives [`GeneratedSchema::schema`] and
+//! [`GeneratedSchema::to_value`] different verdicts. [`settle`] finds every one the document reads
+//! as a keyword, wherever it came from (a nested resource [`SchemaGenerator::inline_subschema`]
+//! keeps whole, a value it does not rewrite, a hand-written root), and writes it as a `$ref` when
+//! its target in the document is its initial target (2019-09 core §8.2.4.2): the initial target
+//! lacks `"$recursiveAnchor": true` (or has it where its own resource's dialect does not define the
+//! keyword, as in an embedded draft-07 resource), or no resource root with the anchor can be in the
+//! dynamic scope (no resource root anywhere in the document other than the initial target has it,
+//! and no ref leaves the document), or the initial target is the document root and has the anchor
+//! (it is the outermost resource). A `$recursiveRef` to nothing in the document dangles as the
 //! `$ref` does. Any other one depends on the dynamic scope and stays as written.
 //!
 //! [`settle_standalone`] applies the same rule to a standalone schema before it is inlined, so
@@ -62,13 +61,12 @@ pub(super) fn settle(
     }
 }
 
-/// Writes each `$recursiveRef` of the standalone schema `schema` (read in the 2020-12 model on
-/// a 2019-09 target) whose target the standalone, as a document of its own, fixes as a `$ref`
-/// (see the module docs), before [`SchemaGenerator::inline_subschema`] inlines it. Once
-/// inlined, a resource root of the enclosing document with `"$recursiveAnchor": true` is in
-/// every dynamic scope that reaches the standalone, so it would capture a `$recursiveRef` the
-/// standalone resolves to one of its own schemas; the `$ref` keeps that target wherever the
-/// standalone is written (#380).
+/// Writes each `$recursiveRef` of the standalone schema `schema` (read in the 2020-12 model on a
+/// 2019-09 target) whose target the standalone, as a document of its own, fixes as a `$ref` (see
+/// the module docs), before [`SchemaGenerator::inline_subschema`] inlines it. Once inlined, a
+/// resource root of the enclosing document with `"$recursiveAnchor": true` is in every dynamic
+/// scope that reaches the standalone, so it would capture a `$recursiveRef` the standalone resolves
+/// to one of its own schemas; the `$ref` keeps that target wherever the standalone is written.
 ///
 /// Returns the JSON Pointer in `schema` of every `$recursiveRef` left as written, whose target
 /// depends on the path that reaches it (or is outside the standalone): an enclosing root with

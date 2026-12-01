@@ -25,16 +25,14 @@ pub enum ReverseCodeGenError {
     },
     /// Two schemas in one schema resource declare the same plain-name anchor: with a
     /// fragment-only `$id` (`#a`) in draft 4-7, with `$anchor` (which such an `$id` is written
-    /// as) from 2019-09. A resource may not hold one anchor at two locations (the registry's
-    /// `DuplicateAnchor`); equal entries of one name are merged instead.
+    /// as) from 2019-09, or with `$dynamicAnchor` in 2020-12. A resource may not hold one anchor
+    /// at two locations (the registry's `DuplicateAnchor`); equal entries of one name are merged
+    /// instead.
     DuplicateAnchor {
-        /// Where it is declared first: a JSON Pointer (as a `#` fragment, relative to the
-        /// resource), or in draft 4-7 also the [`super::ToJsonSchema::schema_id`] of an earlier
-        /// type (or hoisted definition) whose `$id` is the same fragment.
+        /// Where it is declared first: a JSON Pointer in the generated document, as a `#`
+        /// fragment (`#/$defs/A`).
         first: String,
-        /// Where it is declared again: in draft 4-7 the
-        /// [`super::ToJsonSchema::schema_id`] of the type (or the hoisted definition), from
-        /// 2019-09 a JSON Pointer like `first`.
+        /// Where it is declared again: a JSON Pointer like `first`.
         second: String,
         /// The anchor name, without `#`.
         anchor: String,
@@ -48,9 +46,12 @@ pub enum ReverseCodeGenError {
         /// Why it is not a URI reference.
         reason: String,
     },
-    /// A schema written out as JSON ([`super::schema_from_json`]) is not a JSON Schema object.
+    /// A schema written out as JSON ([`super::schema_from_json`]) is not a JSON Schema object,
+    /// or a standalone schema that
+    /// [`SchemaGenerator::inline_subschema`](super::SchemaGenerator::inline_subschema) upgrades
+    /// from the draft its `$schema` names does not convert into the 2020-12 model.
     InvalidSchema {
-        /// The JSON as written.
+        /// The JSON: as written, or the standalone schema's.
         json: String,
         /// Why it is not a schema object.
         reason: String,
@@ -71,12 +72,12 @@ pub enum ReverseCodeGenError {
         /// 2019-09 `items: [..]` entry is `/prefixItems/..`).
         pointer: String,
     },
-    /// The schema of a `#[serde(flatten)]` field holds a reference whose target may reject keys
-    /// it does not name. serde never hands the field the parent's own keys, so the schema must
-    /// accept them there, but no copy that accepts them can stand in for the target: the schema
-    /// a dynamic reference resolves to depends on where evaluation starts, a schema resource
-    /// still being built cannot be read yet, and a copy of a schema inside a resource cannot
-    /// carry what resolves against the resource's base URI (an anchor, a relative URI, an `$id`).
+    /// The schema of a `#[serde(flatten)]` field holds a reference whose target may reject keys it
+    /// does not name. serde never hands the field the parent's own keys, so the schema must accept
+    /// them there, but no copy that accepts them can stand in for the target: the schema a dynamic
+    /// reference resolves to depends on where evaluation starts, a schema resource still being
+    /// built cannot be read, and a copy of a schema inside a resource cannot carry what resolves
+    /// against the resource's base URI (an anchor, a relative URI, an `$id`).
     UnflattenableReference {
         /// `$ref`, `$dynamicRef` or `$recursiveRef`.
         keyword: String,
@@ -143,13 +144,13 @@ pub enum ReverseCodeGenError {
     },
     /// A standalone schema passed to
     /// [`SchemaGenerator::inline_subschema`](super::SchemaGenerator::inline_subschema) keeps a
-    /// `$dynamicAnchor` its own references may resolve through dynamically (a nested resource of
-    /// it resolves a `$dynamicRef` through that name, or it refers outside the document), and a
-    /// reference elsewhere in the document would now resolve to it too: a `$dynamicRef` of
-    /// another resource whose dynamic scope the anchor's resource can be in, or a reference
-    /// outside the document, which may lead to one. A `$dynamicRef` resolves to the outermost
-    /// resource in the dynamic scope that declares its anchor (2020-12 core §8.2.3.2), so the
-    /// anchor must stay dynamic for the one and must not for the other.
+    /// `$dynamicAnchor` its own references may resolve through dynamically (a nested resource of it
+    /// resolves a `$dynamicRef` through that name, or it refers outside the document), and a
+    /// reference elsewhere in the document would resolve to it too: a `$dynamicRef` of another
+    /// resource whose dynamic scope the anchor's resource can be in, or a reference outside the
+    /// document, which may lead to one. A `$dynamicRef` resolves to the outermost resource in the
+    /// dynamic scope that declares its anchor (2020-12 core §8.2.3.2), so the anchor must stay
+    /// dynamic for the one and must not for the other.
     DynamicAnchorClash {
         /// The anchor name, without `#`.
         anchor: String,

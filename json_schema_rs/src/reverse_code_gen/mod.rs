@@ -487,12 +487,11 @@ impl SchemaGenerator {
     /// URI.
     ///
     /// A fragment-only or empty `id` (`#a`, `#`, `""`) starts no resource: it does not change
-    /// the base URI, so `$ref`s inside the body resolve against the enclosing resource (see
-    /// [`resource_uri::starts_resource`]). Such a type is a named type
-    /// ([`SchemaGenerator::named_subschema`]) whose body keeps the `$id`, a plain-name anchor of
-    /// the enclosing resource (`$anchor` from 2019-09). It is never written in place, even with
-    /// [`ReverseCodeGenSettings::inline_subschemas`]: an anchor names one schema, and a second
-    /// copy would declare it twice.
+    /// the base URI, so `$ref`s inside the body resolve against the enclosing resource. Such a
+    /// type is a named type ([`SchemaGenerator::named_subschema`]) whose body keeps the `$id`, a
+    /// plain-name anchor of the enclosing resource (`$anchor` from 2019-09). It is never written
+    /// in place, even with [`ReverseCodeGenSettings::inline_subschemas`]: an anchor names one
+    /// schema, and a second copy would declare it twice.
     pub fn resource_subschema(
         &mut self,
         schema_id: &str,
@@ -604,10 +603,29 @@ impl SchemaGenerator {
     ///
     /// # Errors
     ///
-    /// Every problem found, one per instance: each error reported with
-    /// [`SchemaGenerator::report_errors`], a [`ReverseCodeGenError::InvalidResourceId`] per type
-    /// whose `$id` is not a URI reference, and a [`ReverseCodeGenError::DuplicateResourceId`]
-    /// per type whose `$id` resolves to the URI of an earlier one with a different schema.
+    /// Every problem found, one per instance:
+    ///
+    /// - each error reported while building: with [`SchemaGenerator::report_errors`], by the
+    ///   derive ([`ReverseCodeGenError::UnflattenableReference`],
+    ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
+    ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
+    ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
+    /// - a [`ReverseCodeGenError::InvalidResourceId`] per type whose `$id` is not a URI
+    ///   reference, and a [`ReverseCodeGenError::DuplicateResourceId`] per type whose `$id`
+    ///   resolves to the URI of an earlier one with a different schema;
+    /// - a [`ReverseCodeGenError::InvalidDefinitionsPath`] for a definitions path the target
+    ///   cannot use, a [`ReverseCodeGenError::DefinitionsPathOccupied`] when writing the
+    ///   definitions there would overwrite a value, and a
+    ///   [`ReverseCodeGenError::ResourceOutsideDefinitions`] per resource when the path is not
+    ///   the target's default;
+    /// - a [`ReverseCodeGenError::DuplicateAnchor`] per anchor one resource declares twice;
+    /// - a [`ReverseCodeGenError::UnrepresentableKeyword`] per construct the target dialect
+    ///   cannot express, `$id` fragments and `$recursiveRef`s an enclosing resource would
+    ///   capture included;
+    /// - a [`ReverseCodeGenError::DynamicAnchorClash`] per kept `$dynamicAnchor` that would
+    ///   change how another reference resolves (2020-12 and `OpenAPI` 3.1);
+    /// - a [`ReverseCodeGenError::InvalidMetaSchemaUri`] for a `$schema` URI that is not
+    ///   absolute.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         self.resolve_self_refs(&mut body);
         let mut errors: Vec<ReverseCodeGenError> = std::mem::take(&mut self.errors);
@@ -1966,15 +1984,14 @@ struct Inlined<'a> {
 /// returns a new value. The refs of the schemas inside the unknown keywords a ref enters are
 /// refs too (see [`inlined_unknown_keywords`]), so they are rewritten the same way.
 ///
-/// A rewritten `$recursiveRef` no longer reads `#`, the one value 2019-09 defines it for, and
-/// the inlined body is no resource root, so it is written as the `$ref` it acts as in the
-/// standalone schema (see [`static_recursive_refs_as_refs`]) whenever the standalone fixes its
-/// target: when its initial target lacks `"$recursiveAnchor": true` (it is static), when the
-/// standalone's root lacks it (the dynamic scope holds no other resource of the standalone, so
-/// the initial target is final), and when it names the root (`#`: the standalone is the
-/// outermost resource with the anchor, so the root is final). The one other case, a ref to
-/// another schema with the anchor under a root with it, is an error of
-/// [`recursive_anchor_errors`] and is left as written.
+/// A rewritten `$recursiveRef` does not read `#`, the one value 2019-09 defines it for, and the
+/// inlined body is no resource root, so it is written as the `$ref` it acts as in the standalone
+/// schema (see [`static_recursive_refs_as_refs`]) whenever the standalone fixes its target: when
+/// its initial target lacks `"$recursiveAnchor": true` (it is static), when the standalone's root
+/// lacks it (the dynamic scope holds no other resource of the standalone, so the initial target is
+/// final), and when it names the root (`#`: the standalone is the outermost resource with the
+/// anchor, so the root is final). The one other case, a ref to another schema with the anchor under
+/// a root with it, is an error of [`recursive_anchor_errors`] and is left as written.
 fn rewrite_inlined_refs(
     schema: &mut JsonSchema,
     location: &[String],
@@ -2132,9 +2149,9 @@ fn has_recursive_anchor(schema: &serde_json::Value) -> bool {
 
 /// The errors for a standalone schema (`schema`, read in the 2020-12 model on a 2019-09 target)
 /// whose `$recursiveRef` final targets depend on `"$recursiveAnchor": true` on its root, which
-/// [`SchemaGenerator::inline_subschema`] cannot keep: the inlined body is no resource root, so
-/// the anchor no longer ends the dynamic scope there (2019-09 §8.2.4.2.2). Without that anchor
-/// there are none.
+/// [`SchemaGenerator::inline_subschema`] cannot keep: the inlined body is no resource root, so the
+/// anchor does not end the dynamic scope there (2019-09 §8.2.4.2.2). Without that anchor there are
+/// none.
 ///
 /// - A `$recursiveRef` outside nested resources whose initial target is another schema with
 ///   the anchor (or is not a schema of the standalone) is an
@@ -2646,8 +2663,8 @@ fn ref_targets(
 /// document would hold two resources with one URI (2020-12 core §8.2.1).
 ///
 /// A fragment-only `$id` (`#a`) declares an anchor, not a resource, so it is skipped here:
-/// [`anchors::ids_to_anchors`] walks the finished document and reports an anchor that one
-/// resource declares twice, at any depth and on every target.
+/// [`anchors::ids_to_anchors`] walks the finished document and reports an anchor that one resource
+/// declares twice, at any depth and on every target with anchors.
 fn report_duplicate_ids(
     definitions: &[Definition],
     canonical: &[usize],
@@ -4038,7 +4055,9 @@ fn nullable(schema: JsonSchema) -> JsonSchema {
     }
 }
 
-/// A nullable `T`: `T`'s schema widened to accept `null` (see [`nullable`]).
+/// A nullable `T`: `T`'s schema widened to accept `null`. A schema with `type` and no `$ref`,
+/// `enum`, `const`, `allOf`, `anyOf` or `oneOf` gets `null` added to its type set, the empty
+/// schema stays as it is, and any other schema becomes `{"anyOf": [schema, {"type": "null"}]}`.
 ///
 /// The derive strips one `Option` from a struct field to mean "not required", so this impl is
 /// reached where `Option` means `null` is allowed: nested (`Vec<Option<T>>`, an
@@ -4211,7 +4230,7 @@ pub fn schema_from_json(json: &str) -> ReverseCodeGenResult {
 
 /// A unit type whose [`ToJsonSchema`] is the schema written out as JSON: generated code names
 /// it in `#[json_schema(with = "...")]` for a field of a type converted from that schema
-/// (`CodeGenSettings::convert`), which has no impl of the crate's trait of its own.
+/// (`CodeGenSettings::conversions`), which has no impl of the crate's trait of its own.
 ///
 /// ```
 /// use json_schema_rs::ToJsonSchema;
@@ -7102,7 +7121,7 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    // --- Review round: converted targets, recursion, container paths, resources, ids ---
+    // --- Converted targets, recursion, container paths, resources, ids ---
 
     fn path_settings(dialect: Option<TargetDialect>, path: &str) -> ReverseCodeGenSettings {
         ReverseCodeGenSettings {
@@ -15759,7 +15778,7 @@ mod tests {
     }
 
     /// A `$recursiveRef: "#"` to the standalone's anchored root is written as the `$ref` it acts
-    /// as (#362), so under `#[serde(flatten)]` it is flattened exactly as that `$ref` is.
+    /// as, so under `#[serde(flatten)]` it is flattened exactly as that `$ref` is.
     #[test]
     fn a_flattened_recursive_ref_to_a_closed_root_is_flattened_as_a_ref() {
         let placed = |build: fn(&mut SchemaGenerator) -> JsonSchema| -> Vec<GeneratedSchemaResult> {
@@ -15785,7 +15804,8 @@ mod tests {
         )
     }
 
-    /// An open object of an optional string `q` and a flattened [`named_parent_flattening_the_enum`].
+    /// An open object of an optional string `q` and a flattened
+    /// [`named_parent_flattening_the_enum`].
     fn outer_parent_flattening_a_parent(generator: &mut SchemaGenerator) -> JsonSchema {
         const Q_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("q")];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
@@ -18064,8 +18084,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The targets whose model resolves a ref to a fragment id. On draft 4-7 the model keeps
-    /// the fragment-only `$id` (#315), so there only the document is checked.
+    /// The targets whose model resolves a ref to a fragment id. On draft 4-7 the model keeps the
+    /// fragment-only `$id`, so there only the document is checked.
     const ANCHOR_TARGETS: [TargetDialect; 2] =
         [TargetDialect::Draft201909, TargetDialect::Draft202012];
     const DRAFT_4_TO_7_TARGETS: [TargetDialect; 3] = [
@@ -18984,8 +19004,8 @@ mod tests {
     }
 
     /// A `$recursiveRef: "#"` resolves to the standalone's root whether the root has
-    /// `"$recursiveAnchor": true` (the standalone is the outermost resource with it) or not
-    /// (it is static), so the 2020-12 model and the 2019-09 document both apply the body (#362).
+    /// `"$recursiveAnchor": true` (the standalone is the outermost resource with it) or not (it is
+    /// static), so the 2020-12 model and the 2019-09 document both apply the body.
     #[test]
     fn an_inlined_recursive_ref_to_the_root_keeps_its_target() {
         let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false, false]; 2]; 3];
@@ -19260,8 +19280,9 @@ mod tests {
     }
 
     /// Standalones with a static `$recursiveRef: "#"` beside a `$ref` to `A` (an object that
-    /// requires `w`) at `next`, whose body types `v` as an integer: in a typed subschema, beside
-    /// an `allOf`, and in a raw subschema (`not` inside `not`, a keyword of every draft), without and with an `allOf`.
+    /// requires `w`) at `next`, whose body types `v` as an integer: in a typed subschema, beside an
+    /// `allOf`, and in a raw subschema (`not` inside `not`, a keyword of every draft), without and
+    /// with an `allOf`.
     fn static_recursive_refs_beside_refs() -> [serde_json::Value; 4] {
         let a: serde_json::Value = serde_json::json!({"type": "object", "required": ["w"]});
         let next: serde_json::Value =
@@ -19436,10 +19457,10 @@ mod tests {
         ),
     ];
 
-    /// On 2019-09 the dynamic `$recursiveRef: "#"` resolves to the standalone's root (the
-    /// outermost resource with the anchor), so it applies the body; elsewhere it is no keyword,
-    /// so only `A` applies. The standalone, the model and the document agree on every target,
-    /// in typed and raw subschemas, with and without an `allOf` beside it (#362).
+    /// On 2019-09 the dynamic `$recursiveRef: "#"` resolves to the standalone's root (the outermost
+    /// resource with the anchor), so it applies the body; elsewhere it is no keyword, so only `A`
+    /// applies. The standalone, the model and the document agree on every target, in typed and raw
+    /// subschemas, with and without an `allOf` beside it.
     #[test]
     fn an_inlined_dynamic_recursive_ref_beside_a_ref_keeps_the_standalones_verdicts() {
         let expected: Vec<Vec<Vec<bool>>> = VERDICT_TARGETS
@@ -19486,7 +19507,7 @@ mod tests {
     }
 
     /// A standalone whose `$recursiveRef: "#"` is dynamic, with a string `v` and a recursive
-    /// `next`, as the issue (#362) gives it.
+    /// `next`.
     fn dynamic_recursive_standalone() -> serde_json::Value {
         serde_json::json!({
             "$recursiveAnchor": true,
@@ -19702,8 +19723,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// A nested resource's dynamic `$recursiveRef` ends at the outermost resource with the
-    /// anchor, the standalone's root, which the inlined body no longer is.
+    /// A nested resource's dynamic `$recursiveRef` ends at the outermost resource with the anchor,
+    /// the standalone's root, which the inlined body is not.
     #[test]
     fn an_anchored_root_a_nested_resource_recurses_to_is_unrepresentable() {
         let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
@@ -21644,9 +21665,9 @@ mod tests {
             .collect()
     }
 
-    /// Review of #379: a root `$id` is the base URI of the definitions too, so a definition
-    /// without `$id` is in the root's resource and its `$recursiveRef` is still settled, under
-    /// an absolute and a relative root `$id`, to a plain name and to a pointer.
+    /// A root `$id` is the base URI of the definitions too, so a definition without `$id` is in the
+    /// root's resource and its `$recursiveRef` is still settled, under an absolute and a relative
+    /// root `$id`, to a plain name and to a pointer.
     #[test]
     fn an_inlined_recursive_ref_under_a_root_with_an_id_keeps_the_standalones_verdicts() {
         let roots: [serde_json::Value; 2] = [
@@ -21682,8 +21703,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Review of #379: a hand-written root with an absolute or a relative `$id` and a
-    /// `$recursiveRef` in a definition without `$id`.
+    /// A hand-written root with an absolute or a relative `$id` and a `$recursiveRef` in a
+    /// definition without `$id`.
     #[test]
     fn a_hand_written_root_with_an_id_and_a_recursive_ref_in_a_definition_keeps_its_verdicts() {
         let roots: Vec<serde_json::Value> = ["https://example.com/root", "root.json"]
@@ -21711,9 +21732,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Review of #379: `$recursiveAnchor` is no keyword in an embedded draft-07 resource, so a
-    /// `$recursiveRef` to it is static, whether the root has the anchor or not, and the model
-    /// writes it as a `$ref`.
+    /// `$recursiveAnchor` is no keyword in an embedded draft-07 resource, so a `$recursiveRef` to
+    /// it is static, whether the root has the anchor or not, and the model writes it as a `$ref`.
     #[test]
     fn a_recursive_ref_to_an_embedded_draft_07_resource_with_the_anchor_keeps_its_verdicts() {
         let resource: serde_json::Value = serde_json::json!({
@@ -21751,9 +21771,9 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Review of #379: an embedded draft-07 resource root with `"$recursiveAnchor": true` is
-    /// no anchored resource root, so it leaves the anchored nested resource the only one that
-    /// can end the dynamic scope, and the `$recursiveRef` to it is still settled.
+    /// An embedded draft-07 resource root with `"$recursiveAnchor": true` is no anchored resource
+    /// root, so it leaves the anchored nested resource the only one that can end the dynamic scope,
+    /// and the `$recursiveRef` to it is still settled.
     #[test]
     fn an_embedded_draft_07_resource_with_the_anchor_leaves_a_recursive_ref_settled() {
         let root: serde_json::Value = serde_json::json!({
@@ -21994,7 +22014,7 @@ mod tests {
 
     /// Under a root with `"$recursiveAnchor": true`, which the 2019-09 document would make the
     /// target of a dynamic `$recursiveRef` left as written, the standalone, the model and the
-    /// document agree on every target (#380).
+    /// document agree on every target.
     #[test]
     fn an_inlined_anchored_resource_under_an_anchored_root_keeps_the_standalones_verdicts() {
         let expected: Vec<Vec<Vec<Vec<bool>>>> =
@@ -22220,9 +22240,9 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    // --- review of #380: any anchored resource root that reaches the inlined standalone through
-    // the refs between resources captures its path-dependent `$recursiveRef`, not only the root
-    // of the resource it is inlined into ---
+    // --- Any anchored resource root that reaches the inlined standalone through the refs
+    // between resources captures its path-dependent `$recursiveRef`, not only the root of the
+    // resource it is inlined into ---
 
     /// A standalone whose `$recursiveRef` in `R` depends on the path (`S` reaches `R` too), while
     /// its root reaches `R` directly, so it rejects `{"next": {"v": 1}}`.
@@ -22324,7 +22344,7 @@ mod tests {
     /// Whether each of `instances` is valid against the document of `generated`
     /// ([`GeneratedSchema::to_value`]). The 2020-12 model ([`GeneratedSchema::schema`]) reads a
     /// `$recursiveRef` left as written as an unknown keyword, so it accepts what the document
-    /// rejects there: that is #392, so only the document is compared to the standalone.
+    /// rejects there, so only the document is compared to the standalone.
     fn document_verdicts(
         generated: &GeneratedSchema,
         instances: &[serde_json::Value],
@@ -23501,8 +23521,8 @@ mod tests {
     /// The parent's own field: an optional string `a.b`, whose key holds a regex metacharacter.
     const DOTTED_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("a.b")];
 
-    /// The inner parent's own field in [`required_name_parent_flattening_a_parent_of_one_property`]:
-    /// a required string `b`.
+    /// The inner parent's own field in
+    /// [`required_name_parent_flattening_a_parent_of_one_property`]: a required string `b`.
     const REQUIRED_B_FIELD: &[derive_support::FieldSpec] = &[derive_support::FieldSpec {
         required: true,
         ..optional_string_field("b")
@@ -23572,7 +23592,7 @@ mod tests {
         )
     }
 
-    /// An object of at most one property, which may be `a` (the issue's schema).
+    /// An object of at most one property, which may be `a`.
     fn inlined_at_most_one_property_beside_a(generator: &mut SchemaGenerator) -> JsonSchema {
         inline_json(
             generator,
@@ -24574,7 +24594,7 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Every target, in the order the end-to-end tests of #375 list their outcomes.
+    /// Every target, in the order the tests below list their outcomes.
     const EVERY_TARGET: [TargetDialect; 7] = [
         TargetDialect::Draft04,
         TargetDialect::Draft06,
@@ -24624,9 +24644,9 @@ mod tests {
             .collect()
     }
 
-    /// Issue #375, repro 1: an `$anchor` under a `$schema`-only draft-07 subschema is the
-    /// model's anchor, so draft 7 writes it as a fragment `$id`, and every target that can
-    /// write the `$schema` keeps the ref to it resolving.
+    /// An `$anchor` under a `$schema`-only draft-07 subschema is the model's anchor, so draft 7
+    /// writes it as a fragment `$id`, and every target that can write the `$schema` keeps the ref
+    /// to it resolving.
     #[test]
     fn a_schema_only_draft_07_anchor_keeps_its_verdicts_on_every_target() {
         let standalone: serde_json::Value = serde_json::json!({"properties": {
@@ -24813,9 +24833,9 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Issue #387: a `$schema`-only 2019-09 subschema under a draft-07 or draft-04 standalone
-    /// root names nothing there, so its `dependentRequired` (unknown in those drafts) is read as
-    /// an unknown keyword and no target makes it assert.
+    /// A `$schema`-only 2019-09 subschema under a draft-07 or draft-04 standalone root names
+    /// nothing there, so its `dependentRequired` (unknown in those drafts) is read as an unknown
+    /// keyword and no target makes it assert.
     #[test]
     fn a_schema_only_2019_09_subschema_under_an_older_standalone_root_asserts_nothing() {
         let instances: [serde_json::Value; 2] = [
@@ -24846,9 +24866,9 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Issue #375, repro 2: a `$recursiveAnchor` under a `$schema`-only 2019-09 `not` is read
-    /// in the dialect around it, so 2020-12 and `OpenAPI` 3.1 write it in place (an unknown
-    /// keyword there) and 2019-09 hoists it as the anchor it declares.
+    /// A `$recursiveAnchor` under a `$schema`-only 2019-09 `not` is read in the dialect around it,
+    /// so 2020-12 and `OpenAPI` 3.1 write it in place (an unknown keyword there) and 2019-09 hoists
+    /// it as the anchor it declares.
     #[test]
     fn a_schema_only_2019_09_recursive_anchor_keeps_its_verdicts_on_every_target() {
         let standalone: serde_json::Value = serde_json::json!({"not": {
@@ -24889,8 +24909,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Issue #375, repro 3: a `$dynamicAnchor` under a `$schema`-only draft-07 `not` is the
-    /// model's dynamic anchor, which no target before 2020-12 can write.
+    /// A `$dynamicAnchor` under a `$schema`-only draft-07 `not` is the model's dynamic anchor,
+    /// which no target before 2020-12 can write.
     #[test]
     fn a_schema_only_draft_07_dynamic_anchor_is_unrepresentable_before_2020_12() {
         let standalone: serde_json::Value = serde_json::json!({"not": {

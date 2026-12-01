@@ -19,25 +19,23 @@
 //! - in draft 4, a string `id` becomes `$id`, and a `$id` is dropped (it is not a keyword there).
 //!
 //! A dropped location that a ref still names is moved into the `$defs` of its schema resource
-//! instead (and read in the same draft), so the ref keeps naming the schema it named. Every
-//! ref to a moved location is rewritten to its new place: a fragment-only ref against its own
-//! schema resource (a nested `$id` starts one), and a ref with a URI part against the resource
-//! of the standalone it resolves to; a JSON Pointer that crosses into a nested resource
-//! continues in that resource. A dropped value can hold resources (nested `$id`s) and anchors
-//! of its own: a ref that names one, by URI, by anchor, or by a pointer that crosses such a
-//! nested `$id`, moves the outermost resource root of that value that holds it (else the
-//! anchored subschema) into `$defs` whole, `$id` included, so the rest of the ref still
-//! resolves in that resource. A ref that names no schema of the standalone is left as
-//! written, and one to a dropped location that holds no schema is a
-//! [`ReverseCodeGenError::UnrepresentableKeyword`].
+//! instead (and read in the same draft), so the ref keeps naming the schema it named. Every ref to
+//! a moved location is rewritten to its new place: a fragment-only ref against its own schema
+//! resource (a nested `$id` starts one), and a ref with a URI part against the resource of the
+//! standalone it resolves to; a JSON Pointer that crosses into a nested resource continues in that
+//! resource. A dropped value can hold resources (nested `$id`s) and anchors of its own: a ref that
+//! names one, by URI, by anchor, or by a pointer that crosses such a nested `$id`, moves the
+//! outermost resource root of that value that holds it (else the anchored subschema) into `$defs`
+//! whole, `$id` included, so the rest of the ref still resolves in that resource. A ref that names
+//! no schema of the standalone is left as written, and one to a dropped location that holds no
+//! schema is a [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
-//! A subschema with a `$schema` of its own is left as written, and nothing inside it is read
-//! here: it follows the rules of embedded resources. Only the keyword that names it is the
-//! enclosing draft's (2020-12 core §9.3), so in draft 4 its `id` becomes `$id`, as the `id` of
-//! a standalone draft-4 resource does. Neither is a schema held under a key no
-//! draft defines. The draft-level rules that are not keywords (draft-4 integers, asserted
-//! `format` and content keywords) are not converted, as the converter does not convert them
-//! either.
+//! A subschema with a `$schema` of its own is left as written, and nothing inside it is read here:
+//! it follows the rules of embedded resources. Only the keyword that names it is the enclosing
+//! draft's (2020-12 core §9.3), so in draft 4 its `id` becomes `$id`, as the `id` of a standalone
+//! draft-4 resource does. Neither is a schema held under a key no draft defines. The draft-level
+//! rules that are not keywords (draft-4 integers, asserted `format` and content keywords) are not
+//! converted, as the converter does not convert them either.
 
 use super::error::ReverseCodeGenError;
 use super::resource_uri::{self, Placed, place, placeholder_bases, placeholder_depth};
@@ -151,7 +149,9 @@ struct Changes {
 /// `$id`). Otherwise `schema` is left as it is.
 ///
 /// Returns an [`ReverseCodeGenError::UnrepresentableKeyword`] for each ref to a dropped
-/// location that holds no schema, its pointer relative to `schema`, written for `target`.
+/// location that holds no schema, its pointer relative to `schema`, written for `target`, and an
+/// [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert into the
+/// model.
 pub(super) fn read_in_own_draft(
     schema: &mut JsonSchema,
     target: TargetDialect,
@@ -2540,8 +2540,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// A fragment-only `id` opens no resource (#375), so the nested `$schema` names nothing:
-    /// the subschema is read as the draft-4 root reads it, where `#a` is the anchor `a`.
+    /// A fragment-only `id` opens no resource, so the nested `$schema` names nothing: the subschema
+    /// is read as the draft-4 root reads it, where `#a` is the anchor `a`.
     #[test]
     fn a_nested_draft_04_subschema_with_a_fragment_id_is_read_as_its_parent_and_becomes_an_anchor()
     {

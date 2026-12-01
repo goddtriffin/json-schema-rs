@@ -66,9 +66,10 @@ pub(super) fn place(bases: &Placed, id: &str) -> Result<Placed, String> {
 
 /// The `$ref` that a schema at `from` writes to reach the resource at `to`, whose `$id` is
 /// `id`: the `$id` as written when it already resolves there (always the case for an absolute
-/// `$id`), else the shortest relative reference, else the absolute URI when `to` does not
-/// depend on the document base. `None` when no reference resolves to `to` under both
-/// placeholder bases (the target depends on more of the document base than `from` does).
+/// `$id`), else a relative reference (relative-path, then path-absolute, then network-path),
+/// else the absolute URI when `to` does not depend on the document base. `None` when no
+/// reference resolves to `to` under both placeholder bases (the target depends on more of the
+/// document base than `from` does).
 pub(super) fn reference(from: &Placed, to: &Placed, id: &str) -> Option<String> {
     let resolves = |candidate: &str| -> bool {
         (0..2).all(|i| {
