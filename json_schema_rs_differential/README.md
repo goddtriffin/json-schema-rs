@@ -43,7 +43,7 @@ Settings (environment variables):
 | `DIFF_DRAFTS="draft7 draft2020-12"` | Run only the drafts you list. The default is all five; the report builder needs all five. |
 | `DIFF_SKIP_IMAGE_BUILD=1` | Reuse the existing `localhost/json-schema-rs:latest` image. |
 | `DIFF_SKIP_BOWTIE=1` | Skip Bowtie and rebuild `results.{json,md}` from the existing `reports/`. |
-| `DIFF_BOWTIE_TIMEOUT=900` | Seconds before one Bowtie call is treated as hung and the run fails. |
+| `DIFF_BOWTIE_TIMEOUT=900` | Seconds before one Bowtie call is treated as hung and the run fails. Bowtie itself waits for every response with no timeout, so a slow machine changes how long the run takes, not its results. |
 
 ## How it works
 
@@ -51,7 +51,7 @@ Settings (environment variables):
 |---|---|
 | `src/bin/bowtie_harness.rs` | Our Bowtie harness. It reads Bowtie's protocol on stdin and validates with `json-schema-rs` using the default settings, with Bowtie's current dialect as the default draft. When it can't handle a schema it returns a skip with the reason, not a verdict. |
 | `Dockerfile` (+ `Dockerfile.dockerignore`) | Builds the harness into `localhost/json-schema-rs:latest` from the repo root. Bowtie runs it as `-i image:localhost/json-schema-rs`. |
-| `scripts/run_differential.sh` | The driver (Linux, macOS, Windows via Git Bash or WSL): prerequisite checks, image build, `bowtie suite -D <draft>` per draft (main and optional tests), and `bowtie run` per fixture (its resource documents in the case registry). The competitor list is `COMPETITORS` here. |
+| `scripts/run_differential.sh` | The driver (Linux, macOS, Windows via Git Bash or WSL): prerequisite checks, image build, `bowtie suite -D <draft>` per draft (main and optional tests), and `bowtie run` per fixture (its resource documents in the case registry), with every implementation connected as `image:<id>:read_timeout_sec=0`. The competitor list is `COMPETITORS` here. |
 | `scripts/docker_clean.sh` | `make docker-clean`. |
 | `src/bin/differential_report.rs` + `src/*.rs` | Parse the Bowtie reports and work out compliance, coverage and correctness, and the majority vote. Also compare error messages in-process against the `jsonschema` and `boon` crates (Bowtie only reports valid/invalid, not messages). Writes `results.{json,md}`. |
 

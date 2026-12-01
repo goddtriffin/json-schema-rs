@@ -55,6 +55,14 @@ OUR_LABEL="repo=json-schema-rs"
 OUR_CONNECTABLE="image:localhost/json-schema-rs"
 OUR_REPORT_ID="localhost/json-schema-rs"
 
+# Connection parameters for every implementation: wait for each response however long it takes
+# (read_timeout_sec=0). Bowtie's default gives up on a response after a few seconds and then
+# reads that late response as the next case's answer, so a slow moment under machine load turned
+# a varying tail of the run into errors. A truly hung harness still fails the run through
+# DIFF_BOWTIE_TIMEOUT. Bowtie keeps the parameters in the report's implementation ids; the report
+# builder drops them. Why: DESIGN.md, *Differential-testing harness*.
+CONNECTION_PARAMS="read_timeout_sec=0"
+
 # Competitor implementations (Bowtie connectable ids, images under ghcr.io/bowtie-json-schema).
 # Chosen for spec compliance, ecosystem weight, and multi-draft support, across languages.
 COMPETITORS=(
@@ -124,12 +132,12 @@ drop_required_suite_only_competitors() {
   IMPLEMENTATIONS=("${kept[@]}")
 }
 
-# implementation_args: echo `-i <id>` for every id in IMPLEMENTATIONS (our harness by its
-# image connectable).
+# implementation_args: echo `-i image:<id>:<CONNECTION_PARAMS>` for every id in IMPLEMENTATIONS
+# (our harness by its image connectable). Parameters need the explicit `image:` connector.
 implementation_args() {
-  printf -- '-i %s ' "${OUR_CONNECTABLE}"
+  printf -- '-i %s:%s ' "${OUR_CONNECTABLE}" "${CONNECTION_PARAMS}"
   for id in "${IMPLEMENTATIONS[@]:1}"; do
-    printf -- '-i %s ' "${id}"
+    printf -- '-i image:%s:%s ' "${id}" "${CONNECTION_PARAMS}"
   done
 }
 
@@ -185,7 +193,7 @@ run_bowtie() {
   local header
   header="$(head -n 1 "${out}")"
   for id in "${IMPLEMENTATIONS[@]}"; do
-    if [[ "${header}" != *"\"${id}\""* ]]; then
+    if [[ "${header}" != *"\"${id}:${CONNECTION_PARAMS}\""* ]]; then
       echo "error: implementation ${id} is missing from ${out}; see ${out}.log" >&2
       exit 1
     fi

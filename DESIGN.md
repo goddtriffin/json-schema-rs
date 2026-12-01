@@ -3405,6 +3405,13 @@ Setup, prerequisites, output files and the competitor list are in
   cases it skips: it runs only the format cases whose tag it expects for a dialect (no
   `format-assertion` cases, no `format-annotation` before 2019-09). The in-repo gate runs them all, and
   `results.md` says so.
+- **No per-response timeout.** Bowtie's default stops waiting for a harness's response after a few
+  seconds and then reads that late response as the answer to the next case, so one slow moment under
+  machine load turns every later case of that implementation's run into an error, a different tail on
+  every run. The driver therefore passes `read_timeout_sec=0` to every implementation, and the counts
+  depend only on the inputs. A harness that truly hangs still fails the whole run through
+  `DIFF_BOWTIE_TIMEOUT` rather than being counted. Bowtie keeps connection parameters in a report's
+  implementation ids; the report builder drops them.
 - **Blaze runs on the required suite only**: its harness sends a malformed response when a schema has a
   `$ref` it cannot resolve, which crashes or hangs Bowtie.
 - **Coverage vs correctness.** Our harness parses with default settings, as the gate does. A schema we
