@@ -129,8 +129,9 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
-    /// Use `value`'s rules when the root has no `$schema` (or an unrecognised one), instead of
-    /// Draft 2020-12 (see [`JsonSchemaSettings::default_spec_version`]).
+    /// Use `value`'s rules instead of Draft 2020-12 when the root has no `$schema`, or one that is
+    /// neither a standard metaschema nor a loadable custom one (see
+    /// [`JsonSchemaSettings::default_spec_version`]).
     #[must_use]
     pub fn default_spec_version(mut self, value: SpecVersion) -> Self {
         self.default_spec_version = Some(value);

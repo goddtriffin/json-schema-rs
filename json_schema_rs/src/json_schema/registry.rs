@@ -2016,7 +2016,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
 #[cfg(test)]
 thread_local! {
     /// The keys of the objects [`Builder::classify`] has classified on this thread, so a test
-    /// can check its work grows linearly (#420).
+    /// can check its work grows linearly.
     static CLASSIFIED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2025,7 +2025,7 @@ type DiscoveryStack<'r> = Vec<(Node<'r>, Option<usize>, Scope)>;
 
 /// Pushes `node`'s children (in `dialect`, at `path` in the arena) onto a discovery stack, so
 /// they are popped in schema order. Children go straight onto the stack, and the children of one
-/// keyword share that keyword's arena entry, so a node costs no allocation of its own (#56).
+/// keyword share that keyword's arena entry, so a node costs no allocation of its own.
 fn push_children<'r>(
     stack: &mut DiscoveryStack<'r>,
     paths: &mut Vec<(usize, Segment<'r>)>,
@@ -3184,8 +3184,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The schema of #388 in the dialect `schema_uri` (none: 2020-12), declaring the entry's id
-    /// with `id_keyword`: property `a` refs `refs[0]`, `b` refs `refs[1]`.
+    /// A schema in the dialect `schema_uri` (none: 2020-12) whose entry under an unknown keyword
+    /// declares its id with `id_keyword`: property `a` refs `refs[0]`, `b` refs `refs[1]`.
     fn id_and_pointer_refs(schema_uri: Option<&str>, id_keyword: &str, refs: [&str; 2]) -> Value {
         let mut schema: Value = json!({
             "x-defs": {"R": {id_keyword: "https://example.com/r", "type": "string"}},
@@ -3409,7 +3409,7 @@ mod tests {
                     let case: String =
                         format!("{schema_uri:?} nested={nested} each={pointer_each}");
                     // Keys classified for `n` and `4n` refs: 4 times as many when linear, 16
-                    // times when every `$ref` rescans the container (#420).
+                    // times when every `$ref` rescans the container.
                     let mut keys: Vec<usize> = Vec::new();
                     for size in [n, 4 * n] {
                         let value: Value =
@@ -3463,8 +3463,8 @@ mod tests {
             .collect())
     }
 
-    /// The root of #412 in the dialect `schema_uri` (none: 2020-12), declaring the entry's id
-    /// with `id_keyword`; each of `refs` is an `allOf` entry.
+    /// A root in the dialect `schema_uri` (none: 2020-12) whose entry under an unknown keyword
+    /// declares its id with `id_keyword`; each of `refs` is an `allOf` entry.
     fn entered_from_a_loaded_document(
         schema_uri: Option<&str>,
         id_keyword: &str,
