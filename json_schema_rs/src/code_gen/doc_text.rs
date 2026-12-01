@@ -9,7 +9,7 @@
 //! nothing it checks is missed), URLs become autolinks, the characters Markdown and rustdoc read
 //! as markup (`\`, `<`, `>`, `[`, `]`) are escaped, code spans and fenced blocks are kept (every
 //! fence is labelled `text`, so none becomes a doctest), and a line after a list item that is not
-//! one starts a new paragraph. When the rendered docs no longer read back as the description,
+//! one starts a new paragraph. When the rendered docs do not read back as the description,
 //! the item also carries `#[json_schema(description = "...")]`, which the derive prefers, so the
 //! round trip through generated types stays lossless.
 

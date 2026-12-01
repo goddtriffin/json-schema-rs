@@ -3,14 +3,14 @@
 //! **Conjunctions.** A node is built from a *conjunction*: the set of schema objects an instance
 //! must satisfy at once. A property schema, its `$ref` target (with its siblings in 2019-09 and
 //! later) and every `allOf` branch are one conjunction, so `allOf` merging, `$ref` siblings and
-//! `allOf` of a `$ref` (#18) are the same operation. Flattening follows `$ref` and `allOf` with a
-//! visited set, so a circular `allOf` or `$ref` chain simply contributes each schema once, and a
-//! loop that carries no keywords at all (`{"$ref": "#"}`) is an empty conjunction: any value.
+//! `allOf` of a `$ref` are the same operation. Flattening follows `$ref` and `allOf` with a visited
+//! set, so a circular `allOf` or `$ref` chain simply contributes each schema once, and a loop that
+//! carries no keywords at all (`{"$ref": "#"}`) is an empty conjunction: any value.
 //!
 //! **Identity.** A conjunction's key is the sorted set of its schema objects (by address, with
 //! the keywords already consumed), plus a type mask used to split nullable and multi-type
 //! schemas. Each key gets one [`TypeId`], reserved before its node is built, so recursion
-//! through `$ref` reaches an id that already exists and the walk terminates (#35). The walk is an
+//! through `$ref` reaches an id that already exists and the walk terminates. The walk is an
 //! explicit work queue: no recursion, whatever the schema depth.
 
 use super::{
@@ -34,7 +34,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-/// Keywords of a schema object a conjunct no longer contributes (already expanded, or not
+/// Keywords of a schema object a conjunct does not contribute (already expanded, or not
 /// carried into a union's variants).
 mod skip {
     pub(super) const REF: u8 = 1;
@@ -105,7 +105,7 @@ struct Context {
 /// `patternProperties`), parsed before the walk so they live as long as the registries, plus the
 /// schemas codegen builds from them: for each schema with both `then` and `else`, the properties
 /// both define merged as `{"anyOf": [then's, else's]}`, and for each schema whose keys it does
-/// not name have two or more possible schemas, their `anyOf` ([`RawSubschemas::unnamed`]).
+/// not name have two or more possible schemas, their `anyOf` (`unnamed_any_of`).
 #[derive(Debug, Default)]
 pub(crate) struct RawSubschemas {
     /// Parsed schemas, boxed so their addresses stay fixed while the list grows: nested raw
@@ -422,9 +422,9 @@ fn push_typed_children<'a>(s: &'a JsonSchema, stack: &mut Vec<&'a JsonSchema>) {
 
 /// Prefix of the pointer of a conjunct whose schema codegen built (the `anyOf` of a property
 /// both `then` and `else` define, or of the schemas a key the schema does not name may take),
-/// which sits at no location in any document. It is not a JSON
-/// Pointer, nor is any pointer built from it, so neither the node nor its children get a
-/// validation target: the parent's own validation checks the value.
+/// which sits at no location in any document. It is not a JSON Pointer, nor is any pointer built
+/// from it, so neither the node nor its children get a validation target: the parent's own
+/// validation checks the value.
 const BUILT: &str = "#built";
 
 /// Appends a JSON Pointer token (RFC 6901 escaped) to `pointer`.
@@ -1034,10 +1034,9 @@ impl<'r> Builder<'_, 'r> {
         })
     }
 
-    /// The string format whose Rust type the node gets: with
-    /// [`FormatTypes::Typed`](crate::FormatTypes::Typed) wherever a conjunct names it, with
-    /// [`FormatTypes::FollowDialect`](crate::FormatTypes::FollowDialect) only where a conjunct's
-    /// dialect asserts it.
+    /// The string format whose Rust type the node gets: with [`FormatTypes::Typed`] wherever a
+    /// conjunct names it, with [`FormatTypes::FollowDialect`] only where a conjunct's dialect
+    /// asserts it.
     fn string_format(&self, flat: &Flat<'r>, facts: &Facts<'r>) -> StringFormat {
         let format: StringFormat = facts.string_format();
         if format == StringFormat::Plain || self.settings.format_types == FormatTypes::Typed {
@@ -1267,12 +1266,12 @@ impl<'r> Builder<'_, 'r> {
         }))
     }
 
-    /// Builds the node for a reserved id.
     /// The annotations of `flat`, with `default` only under the `schema_defaults` setting.
     fn annotations(&self, flat: &Flat<'_>) -> Annotations {
         annotations_of(flat, self.registry, self.settings.schema_defaults)
     }
 
+    /// Builds the node for a reserved id.
     fn build_node(
         &mut self,
         flat: &Flat<'r>,
@@ -1851,9 +1850,9 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 
 /// What each union variant is named after (appended to the union's base name), in order of
 /// preference: the branch's one string (`const`, or a one-value `enum`: `ParserFlow`) unless it
-/// repeats the union's name; a property
-/// it requires that no other branch requires (`AwsAuthOidcRoleArn`); a JSON type no other branch
-/// has (`AddSshKeysObject`); else its position (`StepVariant1`).
+/// repeats the union's name; a property it requires that no other branch requires
+/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); else its position
+/// (`StepVariant1`).
 fn variant_labels(
     base: &str,
     live: &[(usize, Conjunct<'_>)],
@@ -1908,8 +1907,7 @@ fn variant_labels(
 
 /// The singular of an English plural property key, for the type of its array's items (`roles`
 /// → `role`, `policies` → `policy`, `addresses` → `address`, `aliases` → `alias`); a key that
-/// does not look plural
-/// is kept.
+/// does not look plural is kept.
 fn singular(key: &str) -> String {
     let lower: String = key.to_ascii_lowercase();
     let strip = |n: usize, add: &str| -> String { format!("{}{add}", &key[..key.len() - n]) };

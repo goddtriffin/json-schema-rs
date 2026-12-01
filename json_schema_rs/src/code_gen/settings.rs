@@ -5,22 +5,24 @@ use std::collections::BTreeMap;
 /// How to choose the generated struct/type name when both `title` and property key are available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelNameSource {
-    /// Use `title` first, then property key, then `"Root"` for the root schema. (Current behavior.)
+    /// Use `title` first, then property key, then `"Root"` for the root schema.
     #[default]
     TitleFirst,
     /// Use property key first, then `title`, then `"Root"` for the root schema.
     PropertyKeyFirst,
 }
 
-/// Whether and how to deduplicate structurally identical object schemas across and within schemas.
+/// Whether and how to deduplicate structurally identical types across and within schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DedupeMode {
-    /// No deduping. Identical Rust models are generated duplicately.
+    /// No deduplication: each type is generated on its own, identical ones repeated, and the
+    /// shared buffer stays empty.
     Disabled,
-    /// Only pivotal/functional data is considered (the whole `type` set, properties, required,
-    /// title, constraints). Excludes non-functional fields such as description. Comparison is deep.
+    /// Only what the type means is compared (the whole `type` set, properties, required,
+    /// constraints, `title`, `default`); other documentation (`description`, `$comment`,
+    /// `examples`, `deprecated`, `$id`) does not take part. Comparison is deep.
     Functional,
-    /// Everything is considered, including non-functional fields like description. Comparison is deep.
+    /// Everything is compared, documentation included. Comparison is deep.
     #[default]
     Full,
 }
@@ -270,7 +272,7 @@ pub struct TypeConversion {
     pub rust_type: String,
 }
 
-/// Language-agnostic code generation settings.
+/// Code generation settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -279,7 +281,7 @@ pub struct TypeConversion {
 pub struct CodeGenSettings {
     /// Which source to prefer for struct/type names: title or property key.
     pub model_name_source: ModelNameSource,
-    /// Whether and how to deduplicate identical object schemas (Disabled, Functional, Full).
+    /// Whether and how to deduplicate identical types (Disabled, Functional, Full).
     pub dedupe_mode: DedupeMode,
     /// Override for unknown object keys; `None` follows each schema's `additionalProperties`.
     pub unknown_properties: Option<UnknownProperties>,
@@ -320,9 +322,10 @@ pub struct CodeGenSettings {
     /// `builder::Name`, whose setter per field takes any value that converts into the field's type
     /// (`TryInto`), and which builds the struct with `try_into()` (or `Name::try_from`). Building
     /// fails with a [`BuilderError`](crate::BuilderError) listing every required field left unset
-    /// and every value that did not convert; a [`self_validating`](CodeGenSettings::self_validating)
-    /// struct is then validated against its schema. A field left unset that is not required is
-    /// absent. Each generated module gets a `builder` submodule holding its structs' builders.
+    /// and every value that did not convert; a
+    /// [`self_validating`](CodeGenSettings::self_validating) struct is then validated against its
+    /// schema. A field left unset that is not required is absent. Each generated module gets a
+    /// `builder` submodule holding its structs' builders.
     pub builders: bool,
     /// Whether every string enum gets `as_str`, `Display` and `FromStr` (default `true`), all
     /// through the enum's JSON names, via [`json_schema_rs::string_enum!`](crate::string_enum).
@@ -718,7 +721,8 @@ impl CodeGenSettingsBuilder {
 }
 
 impl CodeGenSettings {
-    /// Start a builder with all options unset (per-option defaults will be used on [`build`](CodeGenSettingsBuilder::build)).
+    /// Start a builder with all options unset (each option's default applies on
+    /// [`build`](CodeGenSettingsBuilder::build)).
     #[must_use]
     pub fn builder() -> CodeGenSettingsBuilder {
         CodeGenSettingsBuilder::default()

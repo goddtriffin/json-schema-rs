@@ -1,13 +1,13 @@
 //! Checks that merging self-validating types never changes what they validate.
 //!
 //! Deduplication merges two types when their targets validate the same (DESIGN.md,
-//! *Self-validating types*, *Identity*). These tests check the merges against the validator
-//! itself, independently of how the equivalence is computed: for every pair of nodes deduplication
-//! merged, each with its own target, every instance and every value nested in it is validated at
-//! both targets with the library validator, and the two results (verdict and every error) must be
-//! equal. The inputs are the official JSON Schema Test Suite (each file's
-//! schemas generated together as separate documents, so types merge within and across documents,
-//! and validated against every instance of the file) and the benchmark fixtures.
+//! *Self-validating types*, its **Identity** item). These tests check the merges against the
+//! validator itself, independently of how the equivalence is computed: for every pair of nodes
+//! deduplication merged, each with its own target, every instance and every value nested in it is
+//! validated at both targets with the library validator, and the two results (verdict and every
+//! error) must be equal. The inputs are the official JSON Schema Test Suite (each file's schemas
+//! generated together as separate documents, so types merge within and across documents, and
+//! validated against every instance of the file) and the benchmark fixtures.
 
 use super::input::{CachingRetriever, CodeGenInput};
 use super::rust_backend::prepare_graph;
@@ -79,10 +79,6 @@ struct Report {
     mismatches: Vec<String>,
 }
 
-/// Generates `schemas` together (as separate input documents, with `retriever` serving the
-/// documents their `$ref`s name), then checks every merged pair of targets against `instances`.
-/// A generation that fails is not checked (the suite holds schemas codegen rejects); returns
-/// whether it was.
 /// Whether `schemas` generate together.
 fn generates(
     schemas: &[Schema],
@@ -99,6 +95,10 @@ fn generates(
     )
 }
 
+/// Generates `schemas` together (as separate input documents, with `retriever` serving the
+/// documents their `$ref`s name), then checks every merged pair of targets against `instances`.
+/// A generation that fails is not checked (the suite holds schemas codegen rejects); returns
+/// whether it was.
 fn check_generation(
     name: &str,
     schemas: &[Schema],

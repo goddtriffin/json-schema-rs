@@ -3,8 +3,8 @@
 //!
 //! A [`TypeGraph`] is an arena of [`TypeNode`]s addressed by [`TypeId`]. Children are ids, never
 //! pointers, so a recursive schema is a graph with a cycle and needs no special shape. The graph is
-//! built by [`build`] (one walk of every input schema through its `$ref` registry), then the
-//! passes in [`passes`] run in a fixed order: structural dedup, cycle breaking, placement.
+//! built by [`build()`] (one walk of every input schema through its `$ref` registry), then the
+//! [`passes`] rewrite it in a fixed order (DESIGN.md, *Passes*).
 
 mod build;
 pub(crate) mod passes;
@@ -231,7 +231,7 @@ impl EnumNode {
 /// One node of the type graph.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TypeNode {
-    /// Not yet built (reserved id); never left in a finished graph.
+    /// A reserved id whose node is being built; a finished graph has none.
     Pending,
     /// Any JSON value (`{}`, `true`, a schema with no type information).
     Any,
@@ -266,7 +266,8 @@ pub(crate) enum TypeNode {
     Union(UnionNode),
     /// A type of the user's, as a Rust path: a subschema matched by a conversion, a named type
     /// replaced (see [`CodeGenSettings::conversions`](crate::CodeGenSettings::conversions)), or
-    /// a subschema's `x-rust-type` (see [`CodeGenSettings::crates`](crate::CodeGenSettings::crates)).
+    /// a subschema's `x-rust-type` (see
+    /// [`CodeGenSettings::crates`](crate::CodeGenSettings::crates)).
     External {
         /// The type as written by the user.
         path: String,
@@ -278,7 +279,7 @@ pub(crate) enum TypeNode {
 }
 
 impl TypeNode {
-    /// Whether this node becomes a named item (struct, enum) in the generated code.
+    /// Whether this node becomes a named item (struct, enum, union) in the generated code.
     pub(crate) fn is_named(&self) -> bool {
         matches!(
             self,
@@ -362,7 +363,7 @@ pub(crate) enum NameTier {
     Root,
     /// The property key (or the `title`, with `ModelNameSource::PropertyKeyFirst`).
     Secondary,
-    /// A fallback.
+    /// `Unnamed`, for a node with no usable proposal.
     Fallback,
 }
 
@@ -413,12 +414,12 @@ impl ValidationTarget {
 pub(crate) struct TypeGraph {
     pub(crate) nodes: Vec<TypeNode>,
     pub(crate) proposals: Vec<Vec<NameProposal>>,
-    /// Per node, its validation target (only with `self_validating`; `None` for a node that
-    /// accepts any value, or whose conjunction includes a schema with no location).
+    /// Per node, its validation target (with `self_validating`, and for a constrained newtype;
+    /// `None` for a node that accepts any value, or whose conjunction includes a schema with no
+    /// location).
     pub(crate) targets: Vec<Option<ValidationTarget>>,
     /// Per node, whether it is a constrained newtype (only with `constrained_newtypes`; every
-    /// newtype has a target).
-    /// Boxed, so a node that is not a newtype costs one pointer.
+    /// newtype has a target). Boxed, so a node that is not a newtype costs one pointer.
     pub(crate) newtypes: Vec<Option<Box<Newtype>>>,
     /// Per node, the target its schema `default` is checked against (only with
     /// [`CodeGenSettings::schema_defaults`](crate::CodeGenSettings::schema_defaults)).
