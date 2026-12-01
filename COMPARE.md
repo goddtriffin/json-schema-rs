@@ -5,14 +5,14 @@ and schema generation (Rust to schema). Each section says what the other library
 don't, what we do that it doesn't, how it measures, and when to pick it.
 
 The numbers come from two committed, generated files. Each number is for the version that file
-lists; jsonschema is 0.47.0 in the compliance run and 0.60.2 in the benchmark.
+lists; jsonschema is 0.47.0 in the compliance run and 0.63.2 in the benchmark.
 
 - **Compliance**: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md)
   (`make differential`). It runs the official JSON Schema Test Suite through
   [Bowtie](https://bowtie.report). Bowtie runs json-schema-rs from `main`, jsonschema 0.47.0 and
   boon 0.6.1; it has no other Rust library.
 - **Speed and memory**: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md)
-  (`make benchmark_full`). It times 12 real and generated fixtures in-process (library calls) and
+  (`make benchmark_full`). It times 13 real and generated fixtures in-process (library calls) and
   through each CLI, and records peak heap and peak RSS. A tool is measured on a fixture only when it
   gets the fixture right. Its *Compatibility* section lists every failure with the reason.
 
@@ -34,11 +34,11 @@ For what json-schema-rs itself does, see the [README](README.md).
 
 **What it does that we don't**
 
-- Its compile-time macro is the fastest validator in the benchmark: it wins valid instances on 10
-  of 12 fixtures and invalid ones on 7 of 12.
-- Its runtime validator is faster than ours on 11 of 12 fixtures, for valid instances
-  (`small/config`: 99.6 ns vs our 135.0 ns) and invalid ones. On invalid instances it also has
-  lower peak heap on all 12.
+- Faster validation. Its compile-time macro wins valid instances on 7 of 13 fixtures and its
+  runtime validator wins 3; on invalid instances the runtime wins 6 and the macro 5.
+- Its runtime validator is faster than ours on 11 of 13 fixtures for valid instances
+  (`small/config`: 176.0 ns vs our 192.8 ns) and on 12 of 13 for invalid ones. On invalid
+  instances it also has lower peak heap on all 13.
 - Python, Ruby and WebAssembly bindings around the same core.
 - Builds on older compilers (MSRV 1.85; ours is 1.100).
 
@@ -47,11 +47,11 @@ For what json-schema-rs itself does, see the [README](README.md).
 - Codegen and schema generation. jsonschema is a validator only.
 - Fewer default dependencies: HTTP retrieval and TLS are opt-in features here (`http`) and on by
   default there.
-- Faster schema compile with lower peak heap, on all 12 fixtures.
-- Lower peak heap when validating valid instances: 0.00 KiB on 11 of 12 fixtures.
-- In the CLI tier, faster than `jsonschema-cli` on 10 of 11 validate fixtures (valid and invalid)
-  with lower peak RSS on all 11, and we load the `medium/package-json` resources that
-  `jsonschema-cli` cannot take.
+- Faster schema compile with lower peak heap, on all 13 fixtures.
+- Lower peak heap when validating valid instances, on all 13 fixtures (0.00 KiB on 12).
+- In the CLI tier, faster than `jsonschema-cli` on 11 of 12 shared fixtures for valid instances
+  and 10 of 12 for invalid ones, with lower peak RSS on all 12, and we load the
+  `medium/package-json` resources that `jsonschema-cli` cannot take.
 
 Both libraries have custom keywords and formats, annotations, the standard output formats, async
 retrieval, a choice of regex engine and an instance representation trait.
@@ -68,8 +68,8 @@ another language.
 
 **What it does that we don't**
 
-- On invalid instances in-process, faster than ours on 8 of 12 fixtures, and lower peak heap on 8 of 12
-  (a different set of fixtures).
+- On invalid instances in-process, faster than ours on 7 of 13 fixtures, and lower peak heap on 8
+  of 13.
 - A dual MIT or Apache-2.0 licence.
 
 **What we do that it doesn't**
@@ -78,9 +78,9 @@ another language.
 - Exact big numbers with the `arbitrary-precision` feature; boon compares through `f64`.
 - Custom keywords, and annotation output (boon discards `default` and `title`).
 - A depth limit on evaluation; boon's recursion has none.
-- Faster schema compile and valid validation in-process, with lower peak heap, on all 12 fixtures.
-- In the CLI tier, faster on all 12 validate fixtures (valid and invalid), with lower peak RSS on
-  11 of 12.
+- Faster schema compile and valid validation in-process, with lower peak heap, on all 13 fixtures.
+- In the CLI tier, faster on all 13 validate fixtures (valid and invalid), with lower peak RSS on
+  9 of 13.
 
 **Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
 89.21% (ours 92.71%).
@@ -93,8 +93,8 @@ Apache-2.0 licence option.
 [jsonschema-valid](https://github.com/mdboom/jsonschema-valid) is a validator. This repo has no
 research report on it, so this section covers only the benchmark.
 
-- **Speed and memory**: it wins schema compile, time and peak heap, on all 11 fixtures it loads.
-  Validation is slower than ours on all 11, valid and invalid (`small/config`: 8.59 µs vs 135.0 ns).
+- **Speed and memory**: it wins schema compile, time and peak heap, on all 12 fixtures it loads.
+  Validation is slower than ours on all 12, valid and invalid (`small/config`: 13.56 µs vs 192.8 ns).
 - **Compatibility**: it cannot take the extra documents `medium/package-json` references.
 - **Compliance**: not measured; Bowtie does not run it.
 - **When to pick it**: you compile many schemas and validate each only a few times.
@@ -106,7 +106,7 @@ it, so this section covers only the benchmark.
 
 - **Speed and memory**: slower than ours on every fixture in every in-process operation. Its peak
   heap on valid instances grows with the instance (39.97 MiB on `generated/large-array`; ours
-  0.00 KiB); on invalid instances it is lower than ours on 8 of 12.
+  0.00 KiB); on invalid instances it is lower than ours on 8 of 13.
 - **Compatibility**: it passes every fixture it is given.
 - **Compliance**: not measured; Bowtie does not run it.
 - **When to pick it**: your code already uses its API.
@@ -117,7 +117,7 @@ it, so this section covers only the benchmark.
 Corvus.JsonSchema project. This repo has no research report on the Rust crate, so this section
 covers only the benchmark.
 
-- **Speed and memory**: slower than ours on all 12 fixtures in schema compile and in validation,
+- **Speed and memory**: slower than ours on all 13 fixtures in schema compile and in validation,
   valid and invalid.
 - **Compatibility**: it passes every fixture it is given, `medium/package-json` included. It turns on
   `serde_json`'s `preserve_order` feature for the whole build.
@@ -145,15 +145,16 @@ CLI (`cargo typify`), the `import_types!` macro or a builder.
 - `if`/`then`/`else`, `unevaluated*` and the content keywords.
 - Types that enforce the whole schema. typify's constrained newtypes cover string constraints only;
   numeric and array bounds are not enforced.
-- Faster codegen with lower peak heap on 8 of 9 shared fixtures in-process, and faster with lower
-  peak RSS on all 9 in the CLI tier.
+- Faster codegen with lower peak heap on 9 of 10 shared fixtures in-process (typify leads on
+  `massive/k8s-deployment`), and in the CLI tier faster on 9 of 10 with lower peak RSS on all 10.
 
 Both have constrained newtypes, builders, a configurable map type, `x-rust-type`, and type
 replacement and patching (`--cgs-replace`, `--cgs-convert`, `--cgs-patch` here).
 
 **Compatibility**: typify fails `large/circleci` (`if`/`then`/`else` not supported),
 `small/prettierrc` (codegen error: value does not conform to the given schema) and
-`medium/package-json` (external documents). json-schema-rs passes all 12.
+`medium/package-json` (external documents), in the measured typify 0.10.2. json-schema-rs passes
+all 13.
 
 **Compliance**: not measured; codegen has no suite in Bowtie.
 
@@ -167,8 +168,8 @@ macro or a build step.
 
 **What it does that we don't**
 
-- The fastest codegen in the benchmark: it wins 8 of 11 fixtures, and is faster than ours on all 10
-  it passes, with lower peak heap on 8.
+- The fastest codegen in the benchmark: it wins 8 of 12 fixtures, and is faster than ours on all 11
+  it passes, with lower peak heap on 9.
 - Tiny: about 850 lines of core logic.
 
 **What we do that it doesn't**
@@ -179,7 +180,7 @@ macro or a build step.
 - Maintained: schemafy's last commit is from October 2022.
 
 **Compatibility**: schemafy fails `massive/data-warehouse` (`$defs`) and `medium/package-json`
-(external documents). json-schema-rs passes all 12.
+(external documents). json-schema-rs passes all 13.
 
 **Compliance**: not measured.
 
@@ -195,7 +196,7 @@ benchmark.
 - **Speed and memory**: faster codegen than ours on every fixture it passes, with lower peak heap on
   every fixture it passes.
 - **Compatibility**: it fails to parse `large/circleci` and `massive/k8s-deployment`, and cannot take
-  the extra documents of `medium/package-json`. json-schema-rs passes all 12.
+  the extra documents of `medium/package-json`. json-schema-rs passes all 13.
 - **Compliance**: not measured.
 - **When to pick it**: simple schemas that it parses, where only the shape matters.
 
@@ -212,7 +213,8 @@ benchmark.
   bigdecimal and more) behind features.
 - Reads `validator` and `garde` attributes for validation keywords.
 - `no_std`, and builds on older compilers (MSRV 1.74; ours is 1.100).
-- Lower peak heap in-process on 8 of 11 shared fixtures and lower peak RSS in the CLI tier on 9 of
+- Faster on 7 of 11 shared fixtures in-process and 9 of 11 in the CLI tier.
+- Lower peak heap in-process on 7 of 11 shared fixtures and lower peak RSS in the CLI tier on all
   11.
 
 **What we do that it doesn't**
@@ -221,8 +223,9 @@ benchmark.
   OpenAPI 3.0).
 - The other direction: codegen from a schema and validation, so a generated schema can be checked
   and turned back into types with one library.
-- Faster on 7 of 11 shared fixtures, both in-process and in the CLI tier.
-- `medium/package-json` passes; schemars emits a schema with `$ref`s that do not resolve.
+- `medium/package-json` and `medium/geojson` pass. On `medium/package-json` schemars emits a schema
+  with `$ref`s that do not resolve; on `medium/geojson` its schema rejects a valid instance
+  (`collection.json`). schemars passes the other 11 fixtures.
 
 **Compliance**: not measured; schema generation has no suite in Bowtie.
 

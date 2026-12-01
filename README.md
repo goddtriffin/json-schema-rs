@@ -188,18 +188,20 @@ the default build ([`suite_xfail.json`](json_schema_rs/tests/suite_xfail.json)).
 
 ## Performance
 
-Selected results against the Rust libraries in the benchmark, on 12 real and generated fixtures:
+Selected results against the Rust libraries in the benchmark, on 13 real and generated fixtures:
 
 | Operation | Result |
 |---|---|
-| Validate (valid), in-process | Lowest peak heap on 11 of 12 fixtures (0.00 KiB). Fastest is jsonschema-macros (10 of 12). The jsonschema runtime is faster than ours on 11 of 12 (`small/config`: 99.6 ns vs 135.0 ns); ours is fastest on `generated/wide-object` (52.7 µs). |
-| Schema compile, in-process | jsonschema-valid is fastest on 11 of 12. Ours is fastest on `medium/package-json` (5.55 ms), which jsonschema-valid cannot load. |
-| Codegen, in-process | schemafy is fastest on 8 of 11. Ours is the only codegen that passes all 12 fixtures. |
-| Schema generation, in-process | Ours is faster than schemars on 7 of 11 fixtures; schemars has lower peak heap on 8 of 11. |
-| CLI | Validate: fastest and lowest peak RSS on 11 of 12 fixtures. Codegen: fastest and lowest peak RSS on all 11 that another tool also passes. Startup, from the validate (valid) table: 2.5 ms (jsonschema-cli 3.5 ms, boon 5.3 ms). |
+| Validate (valid), in-process | Lowest peak heap on all 13 fixtures (0.00 KiB on 12). jsonschema-macros wins 7 of 13. The jsonschema runtime is faster than ours on 11 of 13 (`small/config`: 176.0 ns vs 192.8 ns); ours wins `generated/wide-object` (107.2 µs). |
+| Schema compile, in-process | jsonschema-valid wins 12 of 13. Ours wins `medium/package-json` (10.79 ms), which jsonschema-valid cannot load. |
+| Codegen, in-process | schemafy wins 8 of 12. Ours is the only codegen that passes all 13 fixtures. Its output is 0.0× to 1.9× the schema's pretty-printed lines (*Generated code*). |
+| Generated types, in-process | Measured for ours only: no other codegen in the benchmark generates types that check the whole schema. `TryFrom<serde_json::Value>` validates the instance and builds the typed value in 2.2× to 11.3× the time of our validator alone (median 3.2×); `small/config`: 507.5 ns. `serde_json::from_str` into the types, which checks shape and constrained newtypes only: 378.5 ns. |
+| Schema generation, in-process | schemars is faster on 7 of 11 fixtures and has lower peak heap on 7 of 11. |
+| CLI | Validate: fastest on 12 of 13 fixtures for valid instances and 11 of 13 for invalid ones; lowest peak RSS on 9 of 13 (boon on the other 4). Codegen: faster than typify on 9 of the 10 fixtures it passes, with lower peak RSS on all 10. Startup, from the validate (valid) table: 1.5 ms (jsonschema-cli 1.7 ms, boon 4.0 ms). |
 
 Source: [`json_schema_rs_benchmark/results.md`](json_schema_rs_benchmark/results.md), made by
-`make benchmark_full`. It has every number, the methodology and the non-Rust tools.
+`make benchmark_full`. It has every number, the methodology and the non-Rust tools. A tool "wins" a
+fixture when it leads by more than 3% and the measurement noise; other counts compare medians.
 
 ## Why this library
 
