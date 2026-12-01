@@ -436,16 +436,16 @@
       "localhost/json-schema-rs": {
         "tally": {
           "total": 686,
-          "passed": 636,
-          "failed": 50,
+          "passed": 643,
+          "failed": 43,
           "skipped": 0,
           "errored": 0,
           "unexpected": 0
         },
         "compliance": {
-          "numerator": 636,
+          "numerator": 643,
           "denominator": 686,
-          "percent": "92.71%"
+          "percent": "93.73%"
         }
       },
       "python-jsonschema": {
@@ -871,16 +871,16 @@
           "localhost/json-schema-rs": {
             "tally": {
               "total": 107,
-              "passed": 97,
-              "failed": 10,
+              "passed": 100,
+              "failed": 7,
               "skipped": 0,
               "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 97,
+              "numerator": 100,
               "denominator": 107,
-              "percent": "90.65%"
+              "percent": "93.46%"
             }
           },
           "python-jsonschema": {
@@ -932,16 +932,16 @@
         "ours": {
           "tally": {
             "total": 107,
-            "passed": 97,
-            "failed": 10,
+            "passed": 100,
+            "failed": 7,
             "skipped": 0,
             "errored": 0,
             "unexpected": 0
           },
           "compliance": {
-            "numerator": 97,
+            "numerator": 100,
             "denominator": 107,
-            "percent": "90.65%"
+            "percent": "93.46%"
           },
           "coverage": {
             "numerator": 107,
@@ -949,12 +949,12 @@
             "percent": "100.00%"
           },
           "correctness": {
-            "numerator": 97,
+            "numerator": 100,
             "denominator": 107,
-            "percent": "90.65%"
+            "percent": "93.46%"
           },
-          "disagreements_with_majority": 3,
-          "wrong_vs_expected": 10
+          "disagreements_with_majority": 2,
+          "wrong_vs_expected": 7
         }
       },
       "findings": {
@@ -963,23 +963,15 @@
             "group": "draft4",
             "file": "optional/bignum.json",
             "optional": true,
-            "case_description": "integer",
-            "triage": "likely_our_bug",
+            "case_description": "minimum integer comparison",
+            "triage": "competitors_differ_from_expected",
             "tests": [
               {
-                "test_description": "a bignum is an integer",
-                "expected": true,
+                "test_description": "just below the minimum is invalid",
+                "expected": false,
                 "ours": false,
                 "majority": true,
-                "agreeing": 6,
-                "voters": 7
-              },
-              {
-                "test_description": "a negative bignum is an integer",
-                "expected": true,
-                "ours": false,
-                "majority": true,
-                "agreeing": 6,
+                "agreeing": 4,
                 "voters": 7
               }
             ]
@@ -1008,9 +1000,8 @@
             "group": "draft4",
             "file": "optional/bignum.json",
             "optional": true,
-            "tests": 8,
+            "tests": 7,
             "majority": {
-              "4/7": 1,
               "7/7": 7
             }
           }
@@ -1286,16 +1277,16 @@
           "localhost/json-schema-rs": {
             "tally": {
               "total": 112,
-              "passed": 102,
-              "failed": 10,
+              "passed": 103,
+              "failed": 9,
               "skipped": 0,
               "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 102,
+              "numerator": 103,
               "denominator": 112,
-              "percent": "91.07%"
+              "percent": "91.96%"
             }
           },
           "python-jsonschema": {
@@ -1347,16 +1338,16 @@
         "ours": {
           "tally": {
             "total": 112,
-            "passed": 102,
-            "failed": 10,
+            "passed": 103,
+            "failed": 9,
             "skipped": 0,
             "errored": 0,
             "unexpected": 0
           },
           "compliance": {
-            "numerator": 102,
+            "numerator": 103,
             "denominator": 112,
-            "percent": "91.07%"
+            "percent": "91.96%"
           },
           "coverage": {
             "numerator": 112,
@@ -1364,35 +1355,17 @@
             "percent": "100.00%"
           },
           "correctness": {
-            "numerator": 102,
+            "numerator": 103,
             "denominator": 112,
-            "percent": "91.07%"
+            "percent": "91.96%"
           },
           "disagreements_with_majority": 0,
-          "wrong_vs_expected": 10
+          "wrong_vs_expected": 9
         }
       },
       "findings": {
         "disagreements_with_majority": [],
-        "wrong_without_consensus": [
-          {
-            "group": "draft6",
-            "file": "optional/bignum.json",
-            "optional": true,
-            "case_description": "minimum integer comparison",
-            "triage": "no_consensus",
-            "tests": [
-              {
-                "test_description": "just below the minimum is invalid",
-                "expected": false,
-                "ours": true,
-                "majority": null,
-                "agreeing": 4,
-                "voters": 8
-              }
-            ]
-          }
-        ],
+        "wrong_without_consensus": [],
         "wrong_with_majority": [
           {
             "group": "draft6",
@@ -1675,16 +1648,16 @@
           "localhost/json-schema-rs": {
             "tally": {
               "total": 126,
-              "passed": 116,
-              "failed": 10,
+              "passed": 117,
+              "failed": 9,
               "skipped": 0,
               "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 116,
+              "numerator": 117,
               "denominator": 126,
-              "percent": "92.06%"
+              "percent": "92.86%"
             }
           },
           "python-jsonschema": {
@@ -1736,16 +1709,16 @@
         "ours": {
           "tally": {
             "total": 126,
-            "passed": 116,
-            "failed": 10,
+            "passed": 117,
+            "failed": 9,
             "skipped": 0,
             "errored": 0,
             "unexpected": 0
           },
           "compliance": {
-            "numerator": 116,
+            "numerator": 117,
             "denominator": 126,
-            "percent": "92.06%"
+            "percent": "92.86%"
           },
           "coverage": {
             "numerator": 126,
@@ -1753,12 +1726,12 @@
             "percent": "100.00%"
           },
           "correctness": {
-            "numerator": 116,
+            "numerator": 117,
             "denominator": 126,
-            "percent": "92.06%"
+            "percent": "92.86%"
           },
           "disagreements_with_majority": 4,
-          "wrong_vs_expected": 10
+          "wrong_vs_expected": 9
         }
       },
       "findings": {
@@ -1823,25 +1796,7 @@
             ]
           }
         ],
-        "wrong_without_consensus": [
-          {
-            "group": "draft7",
-            "file": "optional/bignum.json",
-            "optional": true,
-            "case_description": "minimum integer comparison",
-            "triage": "no_consensus",
-            "tests": [
-              {
-                "test_description": "just below the minimum is invalid",
-                "expected": false,
-                "ours": true,
-                "majority": null,
-                "agreeing": 4,
-                "voters": 8
-              }
-            ]
-          }
-        ],
+        "wrong_without_consensus": [],
         "wrong_with_majority": [
           {
             "group": "draft7",
@@ -2124,16 +2079,16 @@
           "localhost/json-schema-rs": {
             "tally": {
               "total": 161,
-              "passed": 151,
-              "failed": 10,
+              "passed": 152,
+              "failed": 9,
               "skipped": 0,
               "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 151,
+              "numerator": 152,
               "denominator": 161,
-              "percent": "93.79%"
+              "percent": "94.41%"
             }
           },
           "python-jsonschema": {
@@ -2185,16 +2140,16 @@
         "ours": {
           "tally": {
             "total": 161,
-            "passed": 151,
-            "failed": 10,
+            "passed": 152,
+            "failed": 9,
             "skipped": 0,
             "errored": 0,
             "unexpected": 0
           },
           "compliance": {
-            "numerator": 151,
+            "numerator": 152,
             "denominator": 161,
-            "percent": "93.79%"
+            "percent": "94.41%"
           },
           "coverage": {
             "numerator": 161,
@@ -2202,35 +2157,17 @@
             "percent": "100.00%"
           },
           "correctness": {
-            "numerator": 151,
+            "numerator": 152,
             "denominator": 161,
-            "percent": "93.79%"
+            "percent": "94.41%"
           },
           "disagreements_with_majority": 0,
-          "wrong_vs_expected": 10
+          "wrong_vs_expected": 9
         }
       },
       "findings": {
         "disagreements_with_majority": [],
-        "wrong_without_consensus": [
-          {
-            "group": "draft2019-09",
-            "file": "optional/bignum.json",
-            "optional": true,
-            "case_description": "minimum integer comparison",
-            "triage": "no_consensus",
-            "tests": [
-              {
-                "test_description": "just below the minimum is invalid",
-                "expected": false,
-                "ours": true,
-                "majority": null,
-                "agreeing": 4,
-                "voters": 8
-              }
-            ]
-          }
-        ],
+        "wrong_without_consensus": [],
         "wrong_with_majority": [
           {
             "group": "draft2019-09",
@@ -2513,16 +2450,16 @@
           "localhost/json-schema-rs": {
             "tally": {
               "total": 180,
-              "passed": 170,
-              "failed": 10,
+              "passed": 171,
+              "failed": 9,
               "skipped": 0,
               "errored": 0,
               "unexpected": 0
             },
             "compliance": {
-              "numerator": 170,
+              "numerator": 171,
               "denominator": 180,
-              "percent": "94.44%"
+              "percent": "95.00%"
             }
           },
           "python-jsonschema": {
@@ -2574,16 +2511,16 @@
         "ours": {
           "tally": {
             "total": 180,
-            "passed": 170,
-            "failed": 10,
+            "passed": 171,
+            "failed": 9,
             "skipped": 0,
             "errored": 0,
             "unexpected": 0
           },
           "compliance": {
-            "numerator": 170,
+            "numerator": 171,
             "denominator": 180,
-            "percent": "94.44%"
+            "percent": "95.00%"
           },
           "coverage": {
             "numerator": 180,
@@ -2591,12 +2528,12 @@
             "percent": "100.00%"
           },
           "correctness": {
-            "numerator": 170,
+            "numerator": 171,
             "denominator": 180,
-            "percent": "94.44%"
+            "percent": "95.00%"
           },
           "disagreements_with_majority": 1,
-          "wrong_vs_expected": 10
+          "wrong_vs_expected": 9
         }
       },
       "findings": {
@@ -2619,25 +2556,7 @@
             ]
           }
         ],
-        "wrong_without_consensus": [
-          {
-            "group": "draft2020-12",
-            "file": "optional/bignum.json",
-            "optional": true,
-            "case_description": "minimum integer comparison",
-            "triage": "no_consensus",
-            "tests": [
-              {
-                "test_description": "just below the minimum is invalid",
-                "expected": false,
-                "ours": true,
-                "majority": null,
-                "agreeing": 4,
-                "voters": 8
-              }
-            ]
-          }
-        ],
+        "wrong_without_consensus": [],
         "wrong_with_majority": [
           {
             "group": "draft2020-12",

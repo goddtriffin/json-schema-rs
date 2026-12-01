@@ -3411,6 +3411,13 @@ Setup, prerequisites, output files and the competitor list are in
   every run. The driver therefore passes `read_timeout_sec=0` to every implementation, and the counts
   depend only on the inputs. A harness that truly hangs still fails the whole run through
   `DIFF_BOWTIE_TIMEOUT` rather than being counted.
+- **The harness is built with `arbitrary-precision`.** Bowtie runs one binary per implementation, so
+  the feature cannot be switched on per case. That build passes the whole suite with no expected
+  failures (`suite_xfail_arbitrary_precision.json` is empty), so its figures show everything the library
+  can pass; the default build differs only on big numbers ([Arbitrary precision](#arbitrary-precision)).
+  The Dockerfile turns it on with `--features json-schema-rs/arbitrary-precision` for that one binary,
+  not as a feature of the harness crate: the report builder's in-process message comparison links
+  `jsonschema` and `boon`, and `serde_json/arbitrary_precision` would change their number handling too.
 - **Blaze runs on the required suite only**: its harness sends a malformed response when a schema has a
   `$ref` it cannot resolve, which crashes or hangs Bowtie.
 - **Coverage vs correctness.** Our harness parses with default settings, as the gate does. A schema we

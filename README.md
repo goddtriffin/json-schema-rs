@@ -38,7 +38,7 @@ Every feature is off by default.
 | `uuid` | lib, macro, CLI | Codegen types `format: "uuid"` as `uuid::Uuid`. |
 | `chrono` | lib, macro, CLI | Codegen types `format: "date-time"` and `"date"` as `chrono` types; `ToJsonSchema` covers them. |
 | `indexmap` | lib, macro, CLI | Codegen can type `uniqueItems` arrays as `indexmap::IndexSet`. |
-| `arbitrary-precision` | lib, macro, CLI | Exact numbers beyond 64 bits. Turns on `serde_json/arbitrary_precision` for the whole build. |
+| `arbitrary-precision` | lib, macro, CLI | Exact numbers beyond 64 bits. Turns on `serde_json/arbitrary_precision`, which changes number handling for every crate in your dependency graph, so it is off by default ([why](DESIGN.md#arbitrary-precision)). |
 | `http` | lib, CLI | Retrieves `http:` and `https:` documents a `$ref` names (`HttpRetriever`). |
 | `linear-regex` | lib, CLI | `RegexEngine::Linear`: linear-time `pattern` matching for untrusted schemas. |
 | `async` | lib | `RegistryBuilder::async_retriever` and `build_async`: fetches referenced documents concurrently. |
@@ -178,13 +178,22 @@ next to the other Rust validators Bowtie runs:
 | 7 | 955 | 100.00% | 100.00% | 100.00% |
 | 2019-09 | 1292 | 100.00% | 100.00% | 100.00% |
 | 2020-12 | 1319 | 100.00% | 100.00% | 100.00% |
-| Optional tests, all drafts | 686 | 92.71% | 91.69% | 89.21% |
+| Optional tests, all drafts | 686 | 93.73% | 91.69% | 89.21% |
 
 Source: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md), made by
-`make differential`. Bowtie skips the suite's `format-assertion` cases. `make test` runs every suite
-test, those included. The only expected failures are high-precision `optional/bignum.json` cases in
-the default build ([`suite_xfail.json`](json_schema_rs/tests/suite_xfail.json)). They pass with the
-`arbitrary-precision` feature.
+`make differential`. Our figures come from a build with the
+[`arbitrary-precision`](#cargo-features) feature. The default build fails 7 more optional tests,
+the `optional/bignum.json` integers beyond 64 bits: `serde_json` reads such a number as the nearest
+`f64`, so it loses precision ([`suite_xfail.json`](json_schema_rs/tests/suite_xfail.json)).
+
+The optional tests we fail through Bowtie, every one of them by every implementation:
+
+| Tests | Draft | Group (`optional/bignum.json`) | Reason |
+|---|---|---|---|
+| 43 | 7 in draft 4, 9 in each other | float comparison with high precision (and on negative numbers), enum, const and uniqueItems comparison with high precision | Bowtie reads the suite with Python's `json`, which rounds each decimal to a float before any implementation sees it ([#472](https://github.com/goddtriffin/json-schema-rs/issues/472)). The `arbitrary-precision` build passes them in `make test`. |
+
+Bowtie skips the suite's `format-assertion` cases; `make test` runs every suite test in both builds,
+those included.
 
 ## Performance
 
