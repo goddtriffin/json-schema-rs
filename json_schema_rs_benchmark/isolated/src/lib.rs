@@ -260,9 +260,10 @@ impl Adapter for IsolatedTool {
     fn supports(self, operation: Operation) -> bool {
         match self {
             #[cfg(feature = "corvus")]
-            IsolatedTool::Corvus => {
-                !matches!(operation, Operation::Codegen | Operation::ReverseCodegen)
-            }
+            IsolatedTool::Corvus => matches!(
+                operation,
+                Operation::SchemaCompile | Operation::ValidateValid | Operation::ValidateInvalid
+            ),
             #[cfg(feature = "jsonschema-macros")]
             IsolatedTool::JsonschemaMacros => matches!(
                 operation,

@@ -23093,31 +23093,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23131,31 +23111,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23169,31 +23129,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23207,31 +23147,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23245,31 +23165,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23283,16 +23183,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "deserialize_valid",
@@ -23302,31 +23192,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "deserialize_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "deserialize_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23340,31 +23210,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23378,31 +23228,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23416,31 +23246,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23454,31 +23264,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23492,31 +23282,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23530,16 +23300,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "try_from_valid",
@@ -23549,31 +23309,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "try_from_valid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "try_from_valid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23587,31 +23327,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23625,31 +23345,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23663,31 +23363,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23701,31 +23381,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23739,31 +23399,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23777,16 +23417,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "try_from_invalid",
@@ -23796,31 +23426,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "try_from_invalid",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "try_from_invalid",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23834,31 +23444,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23872,31 +23462,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23910,31 +23480,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23948,31 +23498,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -23986,31 +23516,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24024,16 +23534,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "deserialize_valid_no_newtypes",
@@ -24043,31 +23543,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "deserialize_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "deserialize_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24081,31 +23561,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24119,31 +23579,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24157,31 +23597,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24195,31 +23615,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24233,31 +23633,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24271,16 +23651,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "try_from_valid_no_newtypes",
@@ -24290,31 +23660,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "try_from_valid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "try_from_valid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24328,31 +23678,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/deep-nesting",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/deep-nesting",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/large-array",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24366,31 +23696,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/many-defs",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "generated/many-defs",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "generated/wide-object",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24404,31 +23714,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/api-catalog",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "large/api-catalog",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "large/circleci",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24442,31 +23732,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/data-warehouse",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "massive/data-warehouse",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "massive/k8s-deployment",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24480,31 +23750,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/geojson",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/geojson",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/package-json",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {
@@ -24518,16 +23768,6 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "medium/user-profile",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "medium/user-profile",
       "operation": "try_from_invalid_no_newtypes",
@@ -24537,31 +23777,11 @@
     },
     {
       "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/config",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
-      }
-    },
-    {
-      "tier": "in_process",
       "tool": "jsonschemars",
       "fixture": "small/config",
       "operation": "try_from_invalid_no_newtypes",
       "status": {
         "status": "pass"
-      }
-    },
-    {
-      "tier": "in_process",
-      "tool": "corvus-json-schema",
-      "fixture": "small/prettierrc",
-      "operation": "try_from_invalid_no_newtypes",
-      "status": {
-        "status": "fail",
-        "detail": "corvus-json-schema does not support deserialize_valid"
       }
     },
     {

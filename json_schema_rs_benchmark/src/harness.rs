@@ -430,17 +430,73 @@ pub const RESOURCES_UNSUPPORTED: &str = "cannot load the fixture's resource docu
 /// fixture's valid instance. The CLI tier prints the same text.
 pub const VALID_REJECTED_SKIP: &str = "not measured: valid instance was rejected";
 
+/// Why [`check`] leaves a cell unmeasured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckError {
+    /// The tool does not offer the operation, so the cell does not apply: it is neither measured
+    /// nor counted in the compatibility totals. The reason names the tool and the operation.
+    NotApplicable(String),
+    /// The tool attempted the cell and did not pass it; a short one-line reason.
+    Failed(String),
+}
+
+impl CheckError {
+    /// The one-line reason.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            CheckError::NotApplicable(reason) | CheckError::Failed(reason) => reason,
+        }
+    }
+
+    /// `self` with its reason passed through `f`.
+    fn map_reason(self, f: impl FnOnce(&str) -> String) -> CheckError {
+        match self {
+            CheckError::NotApplicable(reason) => CheckError::NotApplicable(f(&reason)),
+            CheckError::Failed(reason) => CheckError::Failed(f(&reason)),
+        }
+    }
+}
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for CheckError {}
+
+/// The [`CheckError`] of an adapter call made for `tool`'s `operation` cell. An
+/// [`AdapterError::Unsupported`] from any adapter method means the tool does not offer the
+/// operation (whatever operation the method itself names), so the cell is not applicable and the
+/// reason names the cell's own operation.
+fn cell_error<A: Adapter>(tool: A, operation: Operation) -> impl Fn(AdapterError) -> CheckError {
+    move |error: AdapterError| match error {
+        AdapterError::Unsupported { .. } => {
+            CheckError::NotApplicable(unsupported(tool, operation).to_string())
+        }
+        other => CheckError::Failed(other.to_string()),
+    }
+}
+
 /// Verify `tool` is correct on `fixture` for `operation`: codegen succeeds with Rust source,
 /// reverse codegen produces a schema that accepts every valid instance, the schema compiles, the
 /// valid instance is accepted, or the invalid instance is rejected.
 ///
 /// # Errors
 ///
-/// Returns a short one-line reason when the cell is unsupported, the fixture lacks the
-/// needed instance, the tool fails or panics, or the verdict is wrong.
-pub fn check<A: Adapter>(tool: A, fixture: &Fixture, operation: Operation) -> Result<(), String> {
-    check_inner(tool, fixture, operation)
-        .map_err(|reason: String| one_line(&machine_independent(&reason, fixture)))
+/// Returns [`CheckError::NotApplicable`] when the tool does not offer the operation (it does not
+/// declare it, or its adapter answers [`AdapterError::Unsupported`]), and
+/// [`CheckError::Failed`] with a short one-line reason when the fixture lacks the needed
+/// instance, the tool fails or panics, or the verdict is wrong.
+pub fn check<A: Adapter>(
+    tool: A,
+    fixture: &Fixture,
+    operation: Operation,
+) -> Result<(), CheckError> {
+    check_inner(tool, fixture, operation).map_err(|error: CheckError| {
+        error.map_reason(|reason: &str| one_line(&machine_independent(reason, fixture)))
+    })
 }
 
 /// `reason` with the fixture's directory (which a tool reading files may quote) replaced by the
@@ -454,12 +510,17 @@ fn machine_independent(reason: &str, fixture: &Fixture) -> String {
     }
 }
 
-fn check_inner<A: Adapter>(tool: A, fixture: &Fixture, operation: Operation) -> Result<(), String> {
+fn check_inner<A: Adapter>(
+    tool: A,
+    fixture: &Fixture,
+    operation: Operation,
+) -> Result<(), CheckError> {
+    let error = cell_error(tool, operation);
     if !tool.supports(operation) {
-        return Err(unsupported(tool, operation).to_string());
+        return Err(error(unsupported(tool, operation)));
     }
     if !fixture.unresolved_refs().is_empty() {
-        return Err(OFFLINE_SKIP.to_owned());
+        return Err(CheckError::Failed(OFFLINE_SKIP.to_owned()));
     }
     match operation {
         // Generated source that is not a Rust file is not a successful generation.
@@ -471,43 +532,44 @@ fn check_inner<A: Adapter>(tool: A, fixture: &Fixture, operation: Operation) -> 
                         AdapterError::Codegen(format!("generated source is not Rust: {e}"))
                     })
             })
-            .map_err(|e: AdapterError| e.to_string()),
+            .map_err(error),
         // A fast schema that is wrong is not a result: the probe must pass before it is timed.
         Operation::ReverseCodegen => guarded(|| tool.model(fixture))
             .and_then(|model: A::Model| guarded(|| Ok(A::reverse_codegen(model))))
             .and_then(|reversed: A::Reversed| guarded(|| A::check_reversed(fixture, &reversed)))
-            .map_err(|e: AdapterError| e.to_string()),
+            .map_err(error),
         Operation::SchemaCompile => guarded(|| tool.compile(fixture))
             .map(|_compiled: A::Compiled| ())
-            .map_err(|e: AdapterError| e.to_string()),
+            .map_err(error),
         Operation::ValidateValid | Operation::ValidateInvalid => {
             let text: &str = operation
                 .instance(fixture)
-                .ok_or_else(|| AdapterError::MissingInstance(operation).to_string())?;
-            let instance: Value = parse_instance(text).map_err(|e: AdapterError| e.to_string())?;
-            let compiled: A::Compiled =
-                guarded(|| tool.compile(fixture)).map_err(|e: AdapterError| e.to_string())?;
+                .ok_or_else(|| error(AdapterError::MissingInstance(operation)))?;
+            let instance: Value = parse_instance(text).map_err(&error)?;
+            let compiled: A::Compiled = guarded(|| tool.compile(fixture)).map_err(&error)?;
             let expected_valid: bool = operation.expects_valid();
             // Rejecting the invalid instance proves nothing when the tool also rejects the valid
             // one (e.g. it rejects everything), so that cell is not measured. The CLI tier
             // applies the same rule.
             if !expected_valid && let Some(valid_text) = fixture.valid_instance.as_deref() {
-                let valid_instance: Value =
-                    parse_instance(valid_text).map_err(|e: AdapterError| e.to_string())?;
-                let accepted: bool = guarded(|| Ok(A::validate(&compiled, &valid_instance)))
-                    .map_err(|e: AdapterError| e.to_string())?;
+                let valid_instance: Value = parse_instance(valid_text).map_err(&error)?;
+                let accepted: bool =
+                    guarded(|| Ok(A::validate(&compiled, &valid_instance))).map_err(&error)?;
                 if !accepted {
-                    return Err(VALID_REJECTED_SKIP.to_owned());
+                    return Err(CheckError::Failed(VALID_REJECTED_SKIP.to_owned()));
                 }
             }
-            let valid: bool = guarded(|| Ok(A::validate(&compiled, &instance)))
-                .map_err(|e: AdapterError| e.to_string())?;
+            let valid: bool = guarded(|| Ok(A::validate(&compiled, &instance))).map_err(&error)?;
             if valid == expected_valid {
                 Ok(())
             } else if expected_valid {
-                Err("wrong verdict: valid instance rejected".to_owned())
+                Err(CheckError::Failed(
+                    "wrong verdict: valid instance rejected".to_owned(),
+                ))
             } else {
-                Err("wrong verdict: invalid instance accepted".to_owned())
+                Err(CheckError::Failed(
+                    "wrong verdict: invalid instance accepted".to_owned(),
+                ))
             }
         }
         Operation::DeserializeValid
@@ -527,15 +589,16 @@ fn check_generated_types<A: Adapter>(
     tool: A,
     fixture: &Fixture,
     operation: Operation,
-) -> Result<(), String> {
+) -> Result<(), CheckError> {
+    let error = cell_error(tool, operation);
     let Some((variant, call)) = operation.generated_types() else {
-        return Err(unsupported(tool, operation).to_string());
+        return Err(error(unsupported(tool, operation)));
     };
     let text: &str = operation
         .instance(fixture)
-        .ok_or_else(|| AdapterError::MissingInstance(operation).to_string())?;
-    let types: GeneratedTypes = guarded(|| tool.generated_types(fixture, variant))
-        .map_err(|e: AdapterError| e.to_string())?;
+        .ok_or_else(|| error(AdapterError::MissingInstance(operation)))?;
+    let types: GeneratedTypes =
+        guarded(|| tool.generated_types(fixture, variant)).map_err(&error)?;
     let call_once = |text: &str| -> Result<Result<(), String>, AdapterError> {
         match call {
             TypesCall::Deserialize => guarded(|| Ok((types.deserialize_detail)(text))),
@@ -548,21 +611,23 @@ fn check_generated_types<A: Adapter>(
             }
         }
     };
-    let run = |text: &str| -> Result<Result<(), String>, String> {
-        call_once(text).map_err(|e: AdapterError| e.to_string())
-    };
+    let run =
+        |text: &str| -> Result<Result<(), String>, CheckError> { call_once(text).map_err(&error) };
     if operation.expects_valid() {
-        return run(text)?
-            .map_err(|error: String| format!("wrong verdict: valid instance rejected: {error}"));
+        return run(text)?.map_err(|reason: String| {
+            CheckError::Failed(format!("wrong verdict: valid instance rejected: {reason}"))
+        });
     }
     if let Some(valid_text) = fixture.valid_instance.as_deref()
         && run(valid_text)?.is_err()
     {
-        return Err(VALID_REJECTED_SKIP.to_owned());
+        return Err(CheckError::Failed(VALID_REJECTED_SKIP.to_owned()));
     }
     match run(text)? {
-        Ok(()) => Err("wrong verdict: invalid instance accepted".to_owned()),
-        Err(_error) => Ok(()),
+        Ok(()) => Err(CheckError::Failed(
+            "wrong verdict: invalid instance accepted".to_owned(),
+        )),
+        Err(_reason) => Ok(()),
     }
 }
 
@@ -578,7 +643,8 @@ pub fn one_line(text: &str) -> String {
 /// (fixture, operation, tool) cell of `A` and appends two tab-separated files (no header):
 ///
 /// * `RAW_DIR/inprocess_compat.tsv` — `tool\tfixture\toperation\tstatus\tdetail`, one row per
-///   supported cell; status `pass` | `fail`, detail a one-line reason (empty on pass).
+///   cell the tool attempts; status `pass` | `fail`, detail a one-line reason (empty on pass). A
+///   cell [`check`] finds not applicable gets no row.
 /// * `RAW_DIR/inprocess_heap.tsv` — `tool\tfixture\toperation\tpeak_bytes` for every passing
 ///   cell: the peak heap the operation allocated above the heap in use when it started.
 ///
@@ -651,7 +717,12 @@ fn heap_profile<A: Adapter>(peak: PeakAlloc, output: &Path) -> Result<(), String
                             .map_err(|e| e.to_string())?;
                         eprintln!("{tool}\t{}\t{operation}\t{peak_bytes} B", fixture.id);
                     }
-                    Err(reason) => {
+                    // Not applicable: no compat row, so the cell is neither shown as a failure
+                    // nor counted in the totals.
+                    Err(CheckError::NotApplicable(reason)) => {
+                        eprintln!("{tool}\t{}\t{operation}\tn/a: {reason}", fixture.id);
+                    }
+                    Err(CheckError::Failed(reason)) => {
                         writeln!(
                             compat,
                             "{tool}\t{}\t{operation}\tfail\t{reason}",
@@ -1017,8 +1088,9 @@ fn bench_generated_types<A: Adapter>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Adapter, AdapterError, GeneratedTypes, Operation, TypesVariant, VALID_REJECTED_SKIP,
-        cell_selection, check, guarded, machine_independent, one_line, tool_selection, unsupported,
+        Adapter, AdapterError, CheckError, GeneratedTypes, Operation, TypesVariant,
+        VALID_REJECTED_SKIP, cell_selection, check, guarded, machine_independent, one_line,
+        tool_selection, unsupported,
     };
     use crate::fixtures::Fixture;
     use serde_json::Value;
@@ -1043,12 +1115,15 @@ mod tests {
         }
     }
 
-    /// A tool whose generated types are [`Probe`] (with or without its `TryFrom`), or none.
+    /// A tool whose generated types are [`Probe`] (with or without its `TryFrom`), or none; or
+    /// one that declares the generated-types operations but whose adapter does not offer them
+    /// (it keeps the trait's default `generated_types`).
     #[derive(Debug, Clone, Copy)]
     enum TypesTool {
         WithTryFrom,
         WithoutTryFrom,
         NoTypes,
+        Unoffered,
     }
 
     impl fmt::Display for TypesTool {
@@ -1103,6 +1178,7 @@ mod tests {
                     "the root type has no TryFrom<serde_json::Value>",
                 )),
                 TypesTool::NoTypes => Err(AdapterError::GeneratedTypes("no model".to_owned())),
+                TypesTool::Unoffered => Err(unsupported(self, Operation::DeserializeValid)),
             }
         }
     }
@@ -1248,8 +1324,8 @@ mod tests {
 
     #[test]
     fn generated_types_deserialize_valid_passes_when_the_instance_deserializes() {
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::DeserializeValid,
@@ -1259,11 +1335,11 @@ mod tests {
 
     #[test]
     fn generated_types_deserialize_valid_fails_when_the_instance_does_not_deserialize() {
-        let expected: Result<(), String> = Err(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
             "wrong verdict: valid instance rejected: invalid type: integer `1`, expected struct Probe at line 1 column 1"
                 .to_owned(),
-        );
-        let actual: Result<(), String> = check(
+        ));
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture("1", r#"{"ok": false}"#),
             Operation::DeserializeValid,
@@ -1273,8 +1349,8 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_valid_passes_when_try_from_accepts() {
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::TryFromValidNoNewtypes,
@@ -1284,9 +1360,10 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_valid_fails_when_try_from_rejects() {
-        let expected: Result<(), String> =
-            Err(r#"wrong verdict: valid instance rejected: rejected {"ok":false}"#.to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            r#"wrong verdict: valid instance rejected: rejected {"ok":false}"#.to_owned(),
+        ));
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": false}"#, r#"{"ok": false}"#),
             Operation::TryFromValid,
@@ -1296,8 +1373,8 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_invalid_passes_when_try_from_rejects() {
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::TryFromInvalid,
@@ -1307,9 +1384,10 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_invalid_fails_when_try_from_accepts() {
-        let expected: Result<(), String> =
-            Err("wrong verdict: invalid instance accepted".to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "wrong verdict: invalid instance accepted".to_owned(),
+        ));
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": true}"#),
             Operation::TryFromInvalidNoNewtypes,
@@ -1319,8 +1397,9 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_invalid_is_not_measured_when_the_valid_instance_is_rejected() {
-        let expected: Result<(), String> = Err(VALID_REJECTED_SKIP.to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> =
+            Err(CheckError::Failed(VALID_REJECTED_SKIP.to_owned()));
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithTryFrom,
             &instances_fixture(r#"{"ok": false}"#, r#"{"ok": false}"#),
             Operation::TryFromInvalid,
@@ -1330,9 +1409,10 @@ mod tests {
 
     #[test]
     fn generated_types_try_from_fails_when_the_root_type_has_none() {
-        let expected: Result<(), String> =
-            Err("generated types: the root type has no TryFrom<serde_json::Value>".to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "generated types: the root type has no TryFrom<serde_json::Value>".to_owned(),
+        ));
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithoutTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::TryFromValid,
@@ -1342,8 +1422,8 @@ mod tests {
 
     #[test]
     fn generated_types_deserialize_runs_when_the_root_type_has_no_try_from() {
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             TypesTool::WithoutTryFrom,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::DeserializeValidNoNewtypes,
@@ -1353,12 +1433,109 @@ mod tests {
 
     #[test]
     fn generated_types_fail_when_the_fixture_has_none() {
-        let expected: Result<(), String> = Err("generated types: no model".to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> =
+            Err(CheckError::Failed("generated types: no model".to_owned()));
+        let actual: Result<(), CheckError> = check(
             TypesTool::NoTypes,
             &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
             Operation::DeserializeValid,
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_undeclared_operation_is_not_applicable_and_named() {
+        let expected: Vec<Result<(), CheckError>> = vec![
+            Err(CheckError::NotApplicable(
+                "types does not support codegen".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support reverse_codegen".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support schema_compile".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support validate_valid".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support validate_invalid".to_owned(),
+            )),
+        ];
+        let actual: Vec<Result<(), CheckError>> = [
+            Operation::Codegen,
+            Operation::ReverseCodegen,
+            Operation::SchemaCompile,
+            Operation::ValidateValid,
+            Operation::ValidateInvalid,
+        ]
+        .into_iter()
+        .map(|operation: Operation| {
+            check(
+                TypesTool::WithTryFrom,
+                &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
+                operation,
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_adapter_answering_unsupported_is_not_applicable_naming_the_cells_operation() {
+        let expected: Vec<Result<(), CheckError>> = vec![
+            Err(CheckError::NotApplicable(
+                "types does not support deserialize_valid".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support try_from_valid".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support try_from_invalid".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support deserialize_valid_no_newtypes".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support try_from_valid_no_newtypes".to_owned(),
+            )),
+            Err(CheckError::NotApplicable(
+                "types does not support try_from_invalid_no_newtypes".to_owned(),
+            )),
+        ];
+        let actual: Vec<Result<(), CheckError>> = Operation::ALL
+            .into_iter()
+            .filter(|operation: &Operation| operation.generated_types().is_some())
+            .map(|operation: Operation| {
+                check(
+                    TypesTool::Unoffered,
+                    &instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#),
+                    operation,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_offline_fixture_is_not_applicable_when_the_tool_does_not_offer_the_operation() {
+        let mut fixture: Fixture = instances_fixture(r#"{"ok": true}"#, r#"{"ok": false}"#);
+        fixture.schema_text = r#"{"$ref": "https://example.com/elsewhere.json"}"#.to_owned();
+        let expected: Result<(), CheckError> = Err(CheckError::NotApplicable(
+            "types does not support codegen".to_owned(),
+        ));
+        let actual: Result<(), CheckError> =
+            check(TypesTool::WithTryFrom, &fixture, Operation::Codegen);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn check_error_displays_its_reason() {
+        let expected: Vec<String> = vec!["n/a reason".to_owned(), "failed reason".to_owned()];
+        let actual: Vec<String> = vec![
+            CheckError::NotApplicable("n/a reason".to_owned()).to_string(),
+            CheckError::Failed("failed reason".to_owned()).to_string(),
+        ];
         assert_eq!(expected, actual);
     }
 

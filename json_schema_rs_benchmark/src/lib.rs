@@ -54,6 +54,10 @@ const MARKDOWN_TITLE: &str = "# Benchmark results\n\n\
 /// Rendered in a table cell that has no measurement.
 const MISSING_CELL: &str = "—";
 
+/// Rendered in a compatibility cell the tool does not attempt: it does not offer the operation
+/// (in that tier), so the cell does not apply and is not counted.
+const NOT_APPLICABLE_CELL: &str = "N/A";
+
 /// Bytes in one KiB.
 const KIB: f64 = 1024.0;
 
@@ -768,7 +772,9 @@ impl BenchmarkResults {
 
     /// The compatibility matrix: rows are (tier, operation, fixture), columns are tools. Only
     /// rows with at least one failure are listed; a summary line counts the passing cells, so
-    /// the report does not repeat dozens of all-`pass` rows.
+    /// the report does not repeat dozens of all-`pass` rows. Only cells a tool attempts have an
+    /// entry, so the totals count only those; a tool without an entry in a listed row does not
+    /// offer that operation there, and its cell reads `N/A`.
     fn render_compat(&self) -> String {
         if self.compat.is_empty() {
             return "No compatibility entries.\n".to_owned();
@@ -800,7 +806,9 @@ impl BenchmarkResults {
         });
 
         let mut out: String = format!(
-            "{passed} of {attempted} attempted cells pass. Rows with at least one failure:\n\n"
+            "{passed} of {attempted} attempted cells pass. Rows with at least one failure \
+             ({NOT_APPLICABLE_CELL}: the tool does not offer the operation in that tier, so the \
+             cell is neither attempted nor counted):\n\n"
         );
         out.push_str("| Tier | Operation | Fixture |");
         for tool in &tools {
@@ -824,7 +832,7 @@ impl BenchmarkResults {
                     Some(CompatStatus::Pass) => "pass".to_owned(),
                     Some(CompatStatus::Fail(reason)) if reason.is_empty() => "FAIL".to_owned(),
                     Some(CompatStatus::Fail(reason)) => format!("FAIL: {}", escape_cell(reason)),
-                    None => MISSING_CELL.to_owned(),
+                    None => NOT_APPLICABLE_CELL.to_owned(),
                 };
                 let _ = write!(out, " {cell} |");
             }
@@ -1467,6 +1475,18 @@ mod tests {
         )
     }
 
+    fn compat_of(
+        operation: Operation,
+        tool: &str,
+        fixture: &str,
+        status: CompatStatus,
+    ) -> CompatEntry {
+        CompatEntry {
+            operation,
+            ..compat(Tier::InProcess, tool, fixture, status)
+        }
+    }
+
     fn compat(tier: Tier, tool: &str, fixture: &str, status: CompatStatus) -> CompatEntry {
         CompatEntry {
             tier,
@@ -1508,10 +1528,50 @@ mod tests {
             ],
             ..BenchmarkResults::default()
         };
-        let expected: String = "2 of 3 attempted cells pass. Rows with at least one failure:\n\n\
+        let expected: String = "2 of 3 attempted cells pass. Rows with at least one failure \
+            (N/A: the tool does not offer the operation in that tier, so the cell is neither \
+            attempted nor counted):\n\n\
             | Tier | Operation | Fixture | boon | typify |\n\
             |---|---|---|---|---|\n\
             | in-process | validate (valid) | small/b | pass | FAIL: panic |\n"
+            .to_owned();
+        let actual: String = results.render_compat();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn render_compat_marks_an_unoffered_operation_not_applicable_and_leaves_it_out_of_totals() {
+        // corvus-json-schema validates only: it has no entry for the generated-types operation,
+        // so its cell there is N/A and the totals count the three attempted cells, not four.
+        let results: BenchmarkResults = BenchmarkResults {
+            compat: vec![
+                compat_of(
+                    Operation::TryFromValid,
+                    "jsonschemars",
+                    "small/a",
+                    CompatStatus::Pass,
+                ),
+                compat_of(
+                    Operation::TryFromValid,
+                    "jsonschemars",
+                    "small/b",
+                    CompatStatus::Fail("wrong verdict".to_owned()),
+                ),
+                compat_of(
+                    Operation::ValidateValid,
+                    "corvus-json-schema",
+                    "small/b",
+                    CompatStatus::Pass,
+                ),
+            ],
+            ..BenchmarkResults::default()
+        };
+        let expected: String = "2 of 3 attempted cells pass. Rows with at least one failure \
+            (N/A: the tool does not offer the operation in that tier, so the cell is neither \
+            attempted nor counted):\n\n\
+            | Tier | Operation | Fixture | corvus-json-schema | jsonschemars |\n\
+            |---|---|---|---|---|\n\
+            | in-process | generated types TryFrom (valid) | small/b | N/A | FAIL: wrong verdict |\n"
             .to_owned();
         let actual: String = results.render_compat();
         assert_eq!(expected, actual);
@@ -2595,11 +2655,11 @@ mod tests {
 
 ## Compatibility
 
-2 of 3 attempted cells pass. Rows with at least one failure:
+2 of 3 attempted cells pass. Rows with at least one failure (N/A: the tool does not offer the operation in that tier, so the cell is neither attempted nor counted):
 
 | Tier | Operation | Fixture | boon | jsonschemars | typify |
 |---|---|---|---|---|---|
-| CLI | validate (valid) | small/b | — | — | FAIL: panicked \| oneOf |
+| CLI | validate (valid) | small/b | N/A | N/A | FAIL: panicked \| oneOf |
 
 ## Generated code
 
