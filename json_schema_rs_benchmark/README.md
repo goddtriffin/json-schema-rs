@@ -331,10 +331,12 @@ code*), so the trend is visible in the history.
   `resources/` (each with an absolute root `$id`); every tool gets them registered under that
   `$id` the way it accepts extra documents (in-process: our `$ref` registry / an in-memory
   retriever for codegen, a `jsonschema` registry, boon's `add_resource`; CLI: extra
-  `jsonschemars generate` inputs, `jsonschemars validate -r`, `boon_validate -r`). A tool that
-  cannot take extra documents (typify, schemafy, jsonschema_code_generator, jsonschema-valid,
-  `jsonschema-cli`) fails that cell with "cannot load the
-  fixture's resource documents". A fixture with a `$ref` to any document it does not vendor
+  `jsonschemars generate` inputs, `jsonschemars validate -r`, `boon_validate -r`, Blaze's
+  `--resolve`, the ajv and Python validator wrappers' `-r`, quicktype's `-S` for its codegen and
+  model generation). A tool that cannot take extra documents (typify, schemafy,
+  jsonschema_code_generator, jsonschema-valid, `jsonschema-cli`, datamodel-code-generator,
+  json-schema-to-typescript) fails that cell with "cannot load the fixture's resource
+  documents". A fixture with a `$ref` to any document it does not vendor
   (checked across the schema and its resources) is not measured at all. In-process, our codegen
   reaches the resources through a retriever, so only the schema gets root types (as in every
   validator's registry); our CLI has no such option, so it takes them as extra inputs and also

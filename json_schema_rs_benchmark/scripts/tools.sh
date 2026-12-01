@@ -113,8 +113,7 @@
 #       python fastjsonschema_validate.py -s <schema> [-r <resource>]... -p <payload>
 #
 #   quicktype (https://github.com/glideapps/quicktype, TypeScript on Node.js; npm package):
-#       quicktype --src-lang schema --lang rust --out <out_dir>/<base>.rs <schema>
-#     (no extra documents: the codegen cell passes no -S, see loads_resources)
+#       quicktype --src-lang schema --lang rust --out <out_dir>/<base>.rs <schema> [-S <resource>]...
 #
 #   datamodel-code-generator (https://github.com/koxudaxi/datamodel-code-generator, Python; emits
 #        pydantic models):
@@ -369,6 +368,7 @@ reverse_codegen_tools() {
 loads_resources() {
     case "$1:$2" in
         jsonschemars:*)         return 0 ;;
+        quicktype:codegen)      return 0 ;;
         schemars:reverse_codegen) return 0 ;;
         zod:reverse_codegen)    return 0 ;;
         ts-json-schema-generator:reverse_codegen) return 0 ;;
@@ -394,7 +394,8 @@ _no_resources() {
 # <schema> into <out_dir> (which must already exist), with the resource documents the schema
 # references. Returns 2 for an unknown tool, 3 for resources the tool cannot take.
 codegen_cmd() {
-    local tool="$1" schema="$2" out_dir="$3" base
+    local tool="$1" schema="$2" out_dir="$3" base resource
+    local -a resource_args
     shift 3
     case "${tool}" in
         jsonschemars)
@@ -407,11 +408,14 @@ codegen_cmd() {
             _quote_argv "$(_typify_bin)" typify "${schema}" --output "${out_dir}/${base}.rs"
             ;;
         quicktype)
-            _no_resources "${tool}" codegen "$#" || return
             base="$(basename "${schema}")"
             base="${base%.*}"
+            resource_args=()
+            for resource in ${1+"$@"}; do
+                resource_args+=(-S "${resource}")
+            done
             _quote_argv "$(_node_dir)/node_modules/.bin/quicktype" --src-lang schema --lang rust \
-                --out "${out_dir}/${base}.rs" "${schema}"
+                --out "${out_dir}/${base}.rs" "${schema}" ${resource_args[@]+"${resource_args[@]}"}
             ;;
         datamodel-code-generator)
             _no_resources "${tool}" codegen "$#" || return
