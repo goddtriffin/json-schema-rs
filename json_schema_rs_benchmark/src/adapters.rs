@@ -433,7 +433,7 @@ fn pretty_print(tokens: proc_macro2::TokenStream) -> Result<String, AdapterError
 mod tests {
     use super::{Compiled, Tool};
     use crate::fixtures::{Fixture, Resource, SCHEMA_FILE_NAME, default_roots, discover};
-    use crate::harness::{Adapter, AdapterError, Operation, check};
+    use crate::harness::{Adapter, AdapterError, CheckError, Operation, check};
     use serde_json::Value;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -521,7 +521,9 @@ mod tests {
     }
 
     /// Every supported cell's check on `fixture`, in tool then operation order.
-    fn check_every_supported_cell(fixture: &Fixture) -> Vec<(&'static str, Result<(), String>)> {
+    fn check_every_supported_cell(
+        fixture: &Fixture,
+    ) -> Vec<(&'static str, Result<(), CheckError>)> {
         Tool::ALL
             .iter()
             .flat_map(|tool: &Tool| {
@@ -538,7 +540,7 @@ mod tests {
     fn every_cell_passes_except(
         failing: &[&str],
         reason: &str,
-    ) -> Vec<(&'static str, Result<(), String>)> {
+    ) -> Vec<(&'static str, Result<(), CheckError>)> {
         Tool::ALL
             .iter()
             .flat_map(|tool: &Tool| {
@@ -546,8 +548,8 @@ mod tests {
                     .iter()
                     .filter(|op: &&Operation| tool.supports(**op))
                     .map(|_op: &Operation| {
-                        let result: Result<(), String> = if failing.contains(&tool.id()) {
-                            Err(reason.to_owned())
+                        let result: Result<(), CheckError> = if failing.contains(&tool.id()) {
+                            Err(CheckError::Failed(reason.to_owned()))
                         } else {
                             Ok(())
                         };
@@ -899,8 +901,8 @@ pub struct Root {
 
     #[test]
     fn jsonschema_code_generator_reads_the_fixture_schema_file() {
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             Tool::JsonschemaCodeGenerator,
             &good_fixture().0,
             Operation::Codegen,
@@ -911,11 +913,11 @@ pub struct Root {
     #[test]
     fn jsonschema_code_generator_failure_names_the_fixture_not_its_directory() {
         let disk: DiskFixture = fixture("{", None, None);
-        let expected: Result<(), String> = Err(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
             "panic: Could not parse test/inline/schema.json: EOF while parsing an object at line 1 column 1"
                 .to_owned(),
-        );
-        let actual: Result<(), String> =
+        ));
+        let actual: Result<(), CheckError> =
             check(Tool::JsonschemaCodeGenerator, &disk.0, Operation::Codegen);
         assert_eq!(expected, actual);
     }
@@ -932,8 +934,9 @@ pub struct Root {
 
     #[test]
     fn check_passes_every_supported_cell() {
-        let expected: Vec<(&str, Result<(), String>)> = every_cell_passes_except(&[], "");
-        let actual: Vec<(&str, Result<(), String>)> = check_every_supported_cell(&good_fixture().0);
+        let expected: Vec<(&str, Result<(), CheckError>)> = every_cell_passes_except(&[], "");
+        let actual: Vec<(&str, Result<(), CheckError>)> =
+            check_every_supported_cell(&good_fixture().0);
         assert_eq!(expected, actual);
     }
 
@@ -944,18 +947,18 @@ pub struct Root {
             Some("{}"),
             Some("{}"),
         );
-        let expected: Result<(), String> = Err(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
             "not measured: schema needs external documents the fixture does not vendor (offline run)"
                 .to_owned(),
-        );
-        let actual: Result<(), String> =
+        ));
+        let actual: Result<(), CheckError> =
             check(Tool::Jsonschema, &offline.0, Operation::SchemaCompile);
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn check_passes_every_cell_through_resources_but_tools_without_extra_documents() {
-        let expected: Vec<(&str, Result<(), String>)> = every_cell_passes_except(
+        let expected: Vec<(&str, Result<(), CheckError>)> = every_cell_passes_except(
             &[
                 "jsonschema-valid",
                 "typify",
@@ -964,7 +967,7 @@ pub struct Root {
             ],
             "cannot load the fixture's resource documents",
         );
-        let actual: Vec<(&str, Result<(), String>)> =
+        let actual: Vec<(&str, Result<(), CheckError>)> =
             check_every_supported_cell(&fixture_with_resource().0);
         assert_eq!(expected, actual);
     }
@@ -977,7 +980,7 @@ pub struct Root {
             .into_iter()
             .find(|fixture: &Fixture| fixture.id == "medium/package-json")
             .expect("package-json fixture");
-        let expected: Vec<(&str, Result<(), String>)> = every_cell_passes_except(
+        let expected: Vec<(&str, Result<(), CheckError>)> = every_cell_passes_except(
             &[
                 "jsonschema-valid",
                 "typify",
@@ -986,14 +989,16 @@ pub struct Root {
             ],
             "cannot load the fixture's resource documents",
         );
-        let actual: Vec<(&str, Result<(), String>)> = check_every_supported_cell(&package_json);
+        let actual: Vec<(&str, Result<(), CheckError>)> = check_every_supported_cell(&package_json);
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn check_reports_rejected_valid_instance() {
-        let expected: Result<(), String> = Err("wrong verdict: valid instance rejected".to_owned());
-        let actual: Result<(), String> =
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "wrong verdict: valid instance rejected".to_owned(),
+        ));
+        let actual: Result<(), CheckError> =
             check(Tool::Boon, &swapped_fixture().0, Operation::ValidateValid);
         assert_eq!(expected, actual);
     }
@@ -1002,9 +1007,10 @@ pub struct Root {
     fn check_reports_accepted_invalid_instance() {
         let accepts_both: DiskFixture =
             fixture(SCHEMA, Some(r#"{"name":"a"}"#), Some(r#"{"name":"b"}"#));
-        let expected: Result<(), String> =
-            Err("wrong verdict: invalid instance accepted".to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "wrong verdict: invalid instance accepted".to_owned(),
+        ));
+        let actual: Result<(), CheckError> = check(
             Tool::Jsonschema,
             &accepts_both.0,
             Operation::ValidateInvalid,
@@ -1016,9 +1022,10 @@ pub struct Root {
     fn check_skips_validate_invalid_when_valid_instance_is_rejected() {
         let rejects_both: DiskFixture =
             fixture(SCHEMA, Some(r#"{"name":1}"#), Some(r#"{"name":2}"#));
-        let expected: Result<(), String> =
-            Err("not measured: valid instance was rejected".to_owned());
-        let actual: Result<(), String> =
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "not measured: valid instance was rejected".to_owned(),
+        ));
+        let actual: Result<(), CheckError> =
             check(Tool::Boon, &rejects_both.0, Operation::ValidateInvalid);
         assert_eq!(expected, actual);
     }
@@ -1026,8 +1033,8 @@ pub struct Root {
     #[test]
     fn check_passes_validate_invalid_without_a_valid_instance() {
         let invalid_only: DiskFixture = fixture(SCHEMA, None, Some(r#"{"name":1}"#));
-        let expected: Result<(), String> = Ok(());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Ok(());
+        let actual: Result<(), CheckError> = check(
             Tool::JsonSchemaRs,
             &invalid_only.0,
             Operation::ValidateInvalid,
@@ -1037,9 +1044,10 @@ pub struct Root {
 
     #[test]
     fn check_reports_missing_instance() {
-        let expected: Result<(), String> =
-            Err("fixture has no instance for validate_invalid".to_owned());
-        let actual: Result<(), String> = check(
+        let expected: Result<(), CheckError> = Err(CheckError::Failed(
+            "fixture has no instance for validate_invalid".to_owned(),
+        ));
+        let actual: Result<(), CheckError> = check(
             Tool::JsonSchemaRs,
             &fixture(SCHEMA, None, None).0,
             Operation::ValidateInvalid,
@@ -1049,8 +1057,10 @@ pub struct Root {
 
     #[test]
     fn check_reports_unsupported() {
-        let expected: Result<(), String> = Err("typify does not support validate_valid".to_owned());
-        let actual: Result<(), String> =
+        let expected: Result<(), CheckError> = Err(CheckError::NotApplicable(
+            "typify does not support validate_valid".to_owned(),
+        ));
+        let actual: Result<(), CheckError> =
             check(Tool::Typify, &good_fixture().0, Operation::ValidateValid);
         assert_eq!(expected, actual);
     }

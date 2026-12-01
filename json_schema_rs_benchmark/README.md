@@ -324,6 +324,9 @@ code*), so the trend is visible in the history.
 
 - A cell is measured only when the tool is **correct** on it (codegen succeeds, schema compiles,
   valid accepted, invalid rejected); anything else is a compatibility failure with a reason.
+- A tool is attempted only on the operations it declares. A cell whose operation the tool does not
+  declare is **not applicable**: never attempted, `N/A` in the compatibility matrix, and left out
+  of its totals.
 - The run is **hermetic**. A fixture may vendor the documents its schema references under
   `resources/` (each with an absolute root `$id`); every tool gets them registered under that
   `$id` the way it accepts extra documents (in-process: our `$ref` registry / an in-memory
