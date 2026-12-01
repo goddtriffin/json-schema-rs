@@ -180,12 +180,12 @@ fn non_default(settings: DialectSettings) -> Option<DialectSettings> {
 }
 
 /// Per type-graph node, what deduplication compares its validation by (see DESIGN.md,
-/// *Self-validating types*, *Identity*): two nodes with equal keys validate every instance
-/// identically, errors included, wherever their schemas sit. Each input's targets are compiled
-/// once, from the schema objects the walk found them at (`sources`), and a target's key is the
-/// [`validation_classes`] of its entry nodes. Only `candidates` (see `merge_candidates`) are
-/// compiled; every other node, and every node of a registry that tracks the dynamic scope, is
-/// keyed by location ([`ValidationTarget::key`]). `None` for a node without a target.
+/// *Self-validating types*, its **Identity** item): two nodes with equal keys validate every
+/// instance identically, errors included, wherever their schemas sit. Each input's targets are
+/// compiled once, from the schema objects the walk found them at (`sources`), and a target's key is
+/// the [`validation_classes`] of its entry nodes. Only `candidates` (see `merge_candidates`) are
+/// compiled; every other node, and every node of a registry that tracks the dynamic scope, is keyed
+/// by location ([`ValidationTarget::key`]). `None` for a node without a target.
 pub(crate) fn validation_keys<'r>(
     graph: &TypeGraph,
     registries: &'r [Registry<'r>],

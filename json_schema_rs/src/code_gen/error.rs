@@ -11,13 +11,16 @@ pub type CodeGenResult<T> = Result<T, CodeGenError>;
 /// Errors that can occur during code generation.
 ///
 /// Every schema the registry accepts gets a type: an unsatisfiable one (conflicting `allOf`
-/// branches, an empty `anyOf`, `"type": []`) becomes a type with no values, so the only errors
-/// are references that do not resolve and failures to write.
+/// branches, an empty `anyOf`, `"type": []`) becomes a type with no values. The errors are
+/// references that do not resolve, `then` / `else` subschemas that do not parse, schemas that
+/// cannot be embedded for self-validating types, settings that cannot be applied, and I/O
+/// failures.
 #[derive(Debug)]
 pub enum CodeGenError {
-    /// I/O error while writing output.
+    /// I/O error while writing output, or a schema document that cannot be serialized for
+    /// embedding.
     Io(std::io::Error),
-    /// One schema in a batch failed; index is the 0-based schema index.
+    /// One schema in a batch failed; `index` is the 0-based schema index, `source` the error.
     Batch {
         index: usize,
         source: Box<CodeGenError>,

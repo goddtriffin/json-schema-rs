@@ -133,14 +133,17 @@ pub(crate) fn prepare_graph(
 /// Callers pass `settings` (use [`CodeGenSettings::builder`] and call
 /// [`CodeGenSettingsBuilder::build`](super::CodeGenSettingsBuilder::build) for all-default
 /// settings). Returns [`GenerateRustOutput`] with an optional shared buffer and one buffer per
-/// schema. Per-schema buffers import shared items as `super::shared::Name`, so the shared module
-/// must be a sibling module named `shared` (or be re-exported as `shared` in the parent).
+/// schema. Per-schema buffers import shared items through
+/// [`CodeGenSettings::shared_path`] (default `super::shared`: a sibling module named `shared`).
 ///
 /// # Errors
 ///
-/// Returns [`CodeGenError::Batch`] with the schema's index when one schema fails (an
-/// unresolvable `$ref`, a document that cannot be retrieved, a registry problem), and
-/// [`CodeGenError::Io`] on write failure.
+/// - [`CodeGenError::Batch`] with the schema's index when one schema fails: its registry cannot
+///   be built (a document that cannot be retrieved, a duplicate `$id`, ...), a `$ref` does not
+///   resolve, a `then` / `else` subschema does not parse, or (with self-validating types) the
+///   schema cannot be embedded.
+/// - [`CodeGenError::Customization`] when the settings cannot be applied.
+/// - [`CodeGenError::Io`] when a schema document cannot be serialized for embedding.
 pub fn generate_rust<'a>(
     input: impl Into<CodeGenInput<'a>>,
     settings: &CodeGenSettings,
@@ -765,11 +768,10 @@ fn item_base_name(graph: &TypeGraph, id: TypeId, proposal: &NameProposal) -> Str
 }
 
 /// `wanted` with every base name that collides (two or more items that `clash` want it, or it is
-/// reserved)
-/// qualified by each item's parent (`proposal.qualifier`): `type` in `GeoJSON Point` and in
-/// `GeoJSON Polygon` become `GeoJsonPointType` and `GeoJsonPolygonType`, so only names that
-/// still collide get numbered ([`allocate_names`]). An item without a parent, or whose
-/// qualified name another item of the group shares, keeps its base.
+/// reserved) qualified by each item's parent (`proposal.qualifier`): `type` in `GeoJSON Point` and
+/// in `GeoJSON Polygon` become `GeoJsonPointType` and `GeoJsonPolygonType`, so only names that
+/// still collide get numbered ([`allocate_names`]). An item without a parent, or whose qualified
+/// name another item of the group shares, keeps its base.
 fn qualify_collisions<K>(
     wanted: &[(String, Home)],
     candidates: &[(NameProposal, K, Home)],
@@ -1228,10 +1230,9 @@ fn reaching(
 /// or reaches a blocked node, so recursive types stay in.
 ///
 /// Blocked: any value (`serde_json::Value`, no `Hash`), floats (no `Eq`), a user's type (its
-/// traits and equality are unknown), a typed format
-/// (parsing folds case and accepts several spellings, and `chrono` compares instants, so
-/// different strings are equal values), a struct that
-/// drops unknown keys (two objects differing only there would be equal) or keeps them as
+/// traits and equality are unknown), a typed format (parsing folds case and accepts several
+/// spellings, and `chrono` compares instants, so different strings are equal values), a struct
+/// that drops unknown keys (two objects differing only there would be equal) or keeps them as
 /// `serde_json::Value`, a struct with a set field (sets ignore order, arrays do not), a map
 /// (or a struct keeping unknown keys in one) of a `MapType` without `Hash` and `Ord`, and a
 /// union where one branch reaches an integer type and another a whole number in an enum: `1`
@@ -1467,7 +1468,8 @@ fn is_deprecated_item(graph: &TypeGraph, id: TypeId) -> bool {
 /// a map or a generic: the place that names it carries `#[expect(deprecated)]`, as that mention
 /// is generated code, never the consumer's own use. `owner` is the item the place sits inside:
 /// rustc does not fire `deprecated` for a use within the deprecated item itself, so a mention of
-/// the owner does not count (a self-referencing deprecated struct). Iterative, like [`render_type`].
+/// the owner does not count (a self-referencing deprecated struct). Iterative, like
+/// [`render_type`].
 fn names_deprecated_item(
     graph: &TypeGraph,
     plan: &Plan,
@@ -2231,11 +2233,10 @@ fn manual_eq_impl(name: &str, deprecated: bool) -> String {
 /// `Deserialize`, derived or written by hand, so those two are never added), then the settings'
 /// extra attributes and the patch's. Ends with a newline. With `schema_default` (the item
 /// implements `Default` from its schema `default`) no `Default` derive is added. Also whether
-/// the `Eq` derive was left out. With
-/// `manual_eq` (the item names a `#[deprecated]` item, see [`names_deprecated_item`]) the `Eq`
-/// derive is left out and the caller writes [`manual_eq_impl`] instead: the derive asserts each
-/// field's type is `Eq` and so names the deprecated type in code no attribute reaches, which
-/// rustc reports as the consumer's use.
+/// the `Eq` derive was left out. With `manual_eq` (the item names a `#[deprecated]` item, see
+/// [`names_deprecated_item`]) the `Eq` derive is left out and the caller writes [`manual_eq_impl`]
+/// instead: the derive asserts each field's type is `Eq` and so names the deprecated type in code
+/// no attribute reaches, which rustc reports as the consumer's use.
 fn derive_block(
     plan: &Plan,
     patch: Option<&TypePatch>,
@@ -2760,14 +2761,15 @@ fn render_enum(
     out
 }
 
-/// The variant name for a union branch: its title, the named type a `$ref` points to, the
-/// last segment of a user's type, the kind of a scalar, else `Variant{i}`.
 /// The name a user's type suggests: its path's last segment, without generic arguments.
 fn external_base(path: &str) -> String {
     let bare: &str = path.split('<').next().unwrap_or(path);
     sanitize_struct_name(bare.rsplit("::").next().unwrap_or(bare))
 }
 
+/// The variant name for a union branch: its title, the named type a `$ref` points to, the
+/// last segment of a user's type, the JSON kind of an unnamed type (`String`, `Array`, ...), else
+/// `Variant{i}`.
 fn variant_base(graph: &TypeGraph, plan: &Plan, union: &UnionNode, index: usize) -> String {
     let variant = &union.variants[index];
     if let Some(ref title) = variant.title {
@@ -3191,9 +3193,9 @@ fn crate_paths(settings: &CodeGenSettings) -> (String, String, Option<String>) {
 
 /// The `unique_items` helper module for a buffer: the `UniqueSet` impls and the deserialize
 /// functions its `uniqueItems` set fields use. A duplicate item is a deserialize error, so an
-/// invalid instance is never silently turned into a different, valid one.
-/// The templates name the library `json_schema_rs`; with another
-/// [`crate_path`](CodeGenSettings::crate_path) the module names it by that path.
+/// invalid instance is never silently turned into a different, valid one. The templates name
+/// the library `json_schema_rs`; with another [`crate_path`](CodeGenSettings::crate_path) the
+/// module names it by that path.
 fn unique_items_module(plan: &Plan, imports: &Imports) -> String {
     let mut out: String = String::from(UNIQUE_ITEMS_HEAD);
     for kind in &imports.unique_sets {
@@ -4243,7 +4245,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// The order of a type array does not matter: `["null", "string"]` reads as `["string", "null"]`.
+    /// The order of a type array does not matter: `["null", "string"]` reads as
+    /// `["string", "null"]`.
     #[test]
     fn optional_property_type_null_or_string_emits_nullable_string() {
         let json = r#"{"type":"object","properties":{"name":{"type":["null","string"]}}}"#;
@@ -8866,7 +8869,8 @@ pub type Root = String;
         assert_eq!(expected, actual);
     }
 
-    /// A root object whose `additionalProperties` is a schema and that has no properties is a map of that schema.
+    /// A root object whose `additionalProperties` is a schema and that has no properties is a map
+    /// of that schema.
     #[test]
     fn root_object_with_only_additional_properties_emits_map_type_alias() {
         let json: &str = r#"{"type":"object","additionalProperties":{"type":"integer"}}"#;
@@ -9369,8 +9373,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A struct estimated above 256 bytes (nine 32-byte `serde_json::Value` fields) is boxed where a
-    /// field holds it, optional or not; one at the limit (eight) stays inline.
+    /// A struct estimated above 256 bytes (nine 32-byte `serde_json::Value` fields) is boxed where
+    /// a field holds it, optional or not; one at the limit (eight) stays inline.
     #[test]
     fn struct_field_above_size_limit_is_boxed() {
         let json: &str = r##"{"type":"object","properties":{"big":{"$ref":"#/$defs/Big"},"fits":{"$ref":"#/$defs/Fits"},"maybe_big":{"$ref":"#/$defs/Big"}},"required":["big","fits"],"additionalProperties":false,"$defs":{"Big":{"type":"object","properties":{"f0":{},"f1":{},"f2":{},"f3":{},"f4":{},"f5":{},"f6":{},"f7":{},"f8":{}},"required":["f0","f1","f2","f3","f4","f5","f6","f7","f8"],"additionalProperties":false},"Fits":{"type":"object","properties":{"f0":{},"f1":{},"f2":{},"f3":{},"f4":{},"f5":{},"f6":{},"f7":{}},"required":["f0","f1","f2","f3","f4","f5","f6","f7"],"additionalProperties":false}}}"##;
@@ -9640,7 +9644,8 @@ pub struct B {
         assert_eq!(expected, actual);
     }
 
-    /// A recursive `Vec` needs no `Box` (the vector already allocates); the `Option` back-edge does.
+    /// A recursive `Vec` needs no `Box` (the vector already allocates); the `Option` back-edge
+    /// does.
     #[test]
     fn self_reference_in_array_items_is_not_boxed() {
         let json: &str = r##"{"title":"Node","type":"object","properties":{"value":{"type":"integer"},"next":{"$ref":"#"},"children":{"type":"array","items":{"$ref":"#"}}},"required":["value"]}"##;
@@ -9696,7 +9701,8 @@ pub struct Base {
         assert_eq!(expected, actual);
     }
 
-    /// A root structurally identical to a `$defs` entry is emitted once, under the definition's name.
+    /// A root structurally identical to a `$defs` entry is emitted once, under the definition's
+    /// name.
     #[test]
     fn root_identical_to_definition_takes_definition_name() {
         let json: &str = r#"{"type":"object","properties":{"a":{"type":"string"}},"$defs":{"Thing":{"type":"object","properties":{"a":{"type":"string"}}}}}"#;
@@ -9991,7 +9997,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// Two keys that sanitize to the same field name both get a numeric suffix and keep their JSON key.
+    /// Two keys that sanitize to the same field name both get a numeric suffix and keep their JSON
+    /// key.
     #[test]
     fn colliding_field_names_get_numeric_suffixes() {
         let json: &str = r#"{"type":"object","properties":{"fooBar":{"type":"string"},"foo_bar":{"type":"integer"}}}"#;
@@ -10783,7 +10790,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A required `anyOf` of a type and `null` is a required nullable field: `Option<T>` that must be present.
+    /// A required `anyOf` of a type and `null` is a required nullable field: `Option<T>` that must
+    /// be present.
     #[test]
     fn required_any_of_type_and_null_emits_required_nullable_field() {
         let json: &str = r#"{"type":"object","properties":{"name":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["name"]}"#;
@@ -11114,8 +11122,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A key only `then` defines takes the base's `additionalProperties` type: when `if` fails, that is
-    /// all that constrains it.
+    /// A key only `then` defines takes the base's `additionalProperties` type: when `if` fails,
+    /// that is all that constrains it.
     #[test]
     fn then_only_property_takes_additional_properties_type() {
         let json: &str = r#"{"type":"object","additionalProperties":{"type":"integer"},"if":{"required":["k"]},"then":{"properties":{"x":{"type":"string"}}}}"#;
@@ -11140,8 +11148,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A key only `then` defines is an additional property of a base that forbids them: never valid,
-    /// so it is no field.
+    /// A key only `then` defines is an additional property of a base that forbids them: never
+    /// valid, so it is no field.
     #[test]
     fn then_only_property_is_no_field_when_additional_properties_false() {
         let json: &str = r#"{"type":"object","properties":{"k":{"type":"string"}},"additionalProperties":false,"if":{"required":["k"]},"then":{"properties":{"x":{"type":"string"}}}}"#;
@@ -11164,8 +11172,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A key matching a `patternProperties` pattern is not checked against `additionalProperties`, so
-    /// the map of unnamed keys holds any value.
+    /// A key matching a `patternProperties` pattern is not checked against `additionalProperties`,
+    /// so the map of unnamed keys holds any value.
     #[test]
     fn pattern_properties_beside_additional_properties_schema_keep_value_map() {
         let json: &str = r#"{"type":"object","properties":{"id":{"type":"string"}},"patternProperties":{"^x-":{}},"additionalProperties":{"type":"string"}}"#;
@@ -11216,8 +11224,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// An empty `patternProperties` matches no key: `additionalProperties: false` still denies unknown
-    /// fields.
+    /// An empty `patternProperties` matches no key: `additionalProperties: false` still denies
+    /// unknown fields.
     #[test]
     fn empty_pattern_properties_keep_additional_properties_false() {
         let json: &str = r#"{"type":"object","properties":{"id":{"type":"string"}},"patternProperties":{},"additionalProperties":false}"#;
@@ -11240,8 +11248,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A key the schema does not name, with one pattern and `additionalProperties: false`, takes the
-    /// pattern's schema.
+    /// A key the schema does not name, with one pattern and `additionalProperties: false`, takes
+    /// the pattern's schema.
     #[test]
     fn pattern_property_types_unnamed_keys() {
         let json: &str = r#"{"type":"object","properties":{"name":{"type":"string"}},"patternProperties":{"^x-":{"type":"integer"}},"additionalProperties":false}"#;
@@ -11313,8 +11321,8 @@ pub type Root = BTreeMap<String, RootValueAnyOf>;
         assert_eq!(expected, actual);
     }
 
-    /// A pattern beside an `additionalProperties` schema: an unnamed key takes the `anyOf` of both, and
-    /// a `false` pattern adds nothing.
+    /// A pattern beside an `additionalProperties` schema: an unnamed key takes the `anyOf` of both,
+    /// and a `false` pattern adds nothing.
     #[test]
     fn pattern_property_and_additional_properties_schema_type_unnamed_keys_as_any_of() {
         let json: &str = r#"{"type":"object","patternProperties":{"^x-":{"type":"integer"},"^y-":false},"additionalProperties":{"type":"string"}}"#;
@@ -11758,8 +11766,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// `FormatTypes::FollowDialect` maps `format: "uuid"` to `Uuid` where the dialect asserts formats
-    /// (`format_mode` set to `Assertion`).
+    /// `FormatTypes::FollowDialect` maps `format: "uuid"` to `Uuid` where the dialect asserts
+    /// formats (`format_mode` set to `Assertion`).
     #[cfg(feature = "uuid")]
     #[test]
     fn format_types_follow_dialect_maps_asserted_uuid_to_uuid() {
@@ -12176,8 +12184,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// Without `additionalProperties`, unknown keys are valid data: a flattened `serde_json::Value` map
-    /// captures them.
+    /// Without `additionalProperties`, unknown keys are valid data: a flattened `serde_json::Value`
+    /// map captures them.
     #[test]
     fn additional_properties_absent_captures_unknown_keys_in_value_map() {
         let json: &str =
@@ -12202,8 +12210,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// `UnknownProperties::Capture` adds the map even when the schema says `additionalProperties: false`
-    /// (and drops `deny_unknown_fields`).
+    /// `UnknownProperties::Capture` adds the map even when the schema says
+    /// `additionalProperties: false` (and drops `deny_unknown_fields`).
     #[test]
     fn unknown_properties_capture_overrides_additional_properties_false() {
         let json: &str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#;
@@ -12383,7 +12391,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// Equal integer bounds hold exactly one value: the narrowest type for it, not an uninhabited enum.
+    /// Equal integer bounds hold exactly one value: the narrowest type for it, not an uninhabited
+    /// enum.
     #[test]
     fn integer_with_equal_bounds_emits_narrowest_type() {
         let json: &str = r#"{"type":"object","properties":{"n":{"type":"integer","minimum":5,"maximum":5}},"required":["n"]}"#;
@@ -12670,8 +12679,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// Defaults that fit the field type become functions; a default that does not fit (300 for u8) is
-    /// left out. The `uuid` feature's case is in the two tests that follow.
+    /// Defaults that fit the field type become functions; a default that does not fit (300 for u8)
+    /// is left out. The `uuid` feature's case is in the two tests that follow.
     #[test]
     fn defaults_that_do_not_fit_the_type_get_no_accessor() {
         let schema: Schema = Schema::try_from(r#"{"type": "object", "properties": {"x": {"type": "number", "default": 5}, "y": {"type": "number", "default": 2.5}, "b": {"type": "integer", "maximum": 10, "minimum": 0, "default": 300}, "c": {"type": "integer", "maximum": 10, "minimum": 0, "default": 7}, "s": {"type": "string", "default": "a\r\"b"}}, "required": ["x"]}"#).unwrap();
@@ -12727,8 +12736,8 @@ impl Root {
         assert_eq!(expected, actual);
     }
 
-    /// With the `uuid` feature, `format: "uuid"` is a `Uuid` field: its string default does not fit,
-    /// so it gets no accessor.
+    /// With the `uuid` feature, `format: "uuid"` is a `Uuid` field: its string default does not
+    /// fit, so it gets no accessor.
     #[cfg(feature = "uuid")]
     #[test]
     fn uuid_default_gets_no_accessor_with_uuid_feature() {
@@ -12755,8 +12764,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// Without the `uuid` feature, `format: "uuid"` is a `String` field: its default fits, so it gets
-    /// an accessor.
+    /// Without the `uuid` feature, `format: "uuid"` is a `String` field: its default fits, so it
+    /// gets an accessor.
     #[cfg(not(feature = "uuid"))]
     #[test]
     fn uuid_default_gets_string_accessor_without_uuid_feature() {
@@ -16510,7 +16519,9 @@ pub struct Root {
     }
 
     #[test]
-    /// A property, a `$ref`'d definition, array items, a nullable copy and additional properties that match a conversion (ignoring annotations) become the user's type, each with its schema marker.
+    /// A property, a `$ref`'d definition, array items, a nullable copy and additional properties
+    /// that match a conversion (ignoring annotations) become the user's type, each with its schema
+    /// marker.
     fn conversions_replace_matching_properties_items_and_additional_properties() {
         let settings: CodeGenSettings =
             customized_settings(|b| b.convert(decimal_schema(), "rust_decimal::Decimal"));
@@ -17820,7 +17831,8 @@ pub struct Veg {
         assert_eq!(expected, actual);
     }
 
-    /// A `default` whose string is not valid for its typed `format` gets no impl, though 2020-12 only annotates `format`.
+    /// A `default` whose string is not valid for its typed `format` gets no impl, though 2020-12
+    /// only annotates `format`.
     #[cfg(feature = "uuid")]
     #[test]
     fn schema_defaults_skip_typed_format_invalid_value() {
@@ -17847,7 +17859,8 @@ pub struct Veg {
         assert_eq!(expected, actual);
     }
 
-    /// A schema-valid `default` that does not fit the Rust type (an integer past `i64`) gets no impl.
+    /// A schema-valid `default` that does not fit the Rust type (an integer past `i64`) gets no
+    /// impl.
     #[test]
     fn schema_defaults_skip_integer_out_of_rust_range() {
         let actual: String = generate_with_schema_defaults(

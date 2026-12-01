@@ -222,11 +222,12 @@ pub(crate) fn merge_candidates(graph: &TypeGraph, local: &[u32]) -> Vec<bool> {
 /// Merges structurally identical nodes. Nodes start in classes by [`local_signature`] and, for a
 /// node with a validation target, its validation key (`validation_keys`, one per node or empty:
 /// two self-validating types merge only when they validate the same); `local` holds the
-/// signatures as [`local_classes`] numbers it, and is empty with [`DedupeMode::Disabled`]. Classes are split by their
-/// children's classes until stable (partition refinement), so two recursive types are equal
-/// exactly when their unfoldings are. Every id in the graph is then rewritten to its class's
-/// lowest id, and name proposals are pooled there. Returns, per node, the node it was merged into
-/// (its own id when it was not; empty with [`DedupeMode::Disabled`], where nothing is merged).
+/// signatures as [`local_classes`] numbers it, and is empty with [`DedupeMode::Disabled`].
+/// Classes are split by their children's classes until stable (partition refinement), so two
+/// recursive types are equal exactly when their unfoldings are. Every id in the graph is then
+/// rewritten to its class's lowest id, and name proposals are pooled there. Returns, per node, the
+/// node it was merged into (its own id when it was not; empty with [`DedupeMode::Disabled`], where
+/// nothing is merged).
 pub(crate) fn dedup(
     graph: &mut TypeGraph,
     local: &[u32],
@@ -421,10 +422,8 @@ pub(crate) fn break_cycles(graph: &mut TypeGraph) {
 }
 
 /// The estimated size in bytes above which a struct or union held by value in a field or
-/// union variant is boxed instead (see [`box_large_values`]). Measured on the benchmark's
-/// generated types (#120): deserializing got faster as the limit fell to 256 (deep-nesting 29%,
-/// k8s-deployment 21-33%, many-defs 21%, nothing slower), while 128 and 64 traded a few percent
-/// between fixtures (many-defs 5% slower, k8s-deployment 3% faster) for more allocations.
+/// union variant is boxed instead (see [`box_large_values`]). DESIGN.md, *Passes*, gives the
+/// measurement behind the value.
 const BOX_ABOVE_BYTES: u64 = 256;
 
 /// Whether `Option<T>` is no larger than `T` for the node (Rust stores `None` in a niche of `T`).
@@ -482,14 +481,11 @@ fn by_value_target(graph: &TypeGraph, mut id: TypeId) -> Option<TypeId> {
 }
 
 /// Boxes every struct or union held by value in a field or union variant whose estimated size
-/// is above [`BOX_ABOVE_BYTES`], so no generated value is large. Codegen nests every
-/// non-recursive definition by value, so without it a type's size is the sum of everything it
-/// reaches: `generated/many-defs`'s root was 458 KB, and deserializing a valid instance
-/// overflowed a debug build's 8 MB main thread and a release build's 2 MB thread (#120); boxed,
-/// it needs 64 KB and reads 21% faster (less to move through each nested visitor). Sizes
-/// are estimated for a 64-bit target from the node kinds alone (machine-independent output),
-/// children first (after [`break_cycles`], by-value containment has no cycles), so a parent's
-/// size counts its boxed children as pointers.
+/// is above [`BOX_ABOVE_BYTES`], so no generated value is large enough to overflow a small
+/// thread stack when deserialized (DESIGN.md, *Passes*). Sizes are estimated for a 64-bit target
+/// from the node kinds alone (machine-independent output), children first (after
+/// [`break_cycles`], by-value containment has no cycles), so a parent's size counts its boxed
+/// children as pointers.
 pub(crate) fn box_large_values(graph: &mut TypeGraph) {
     let mut sizes: Vec<Option<u64>> = vec![None; graph.nodes.len()];
     let mut entered: Vec<bool> = vec![false; graph.nodes.len()];
