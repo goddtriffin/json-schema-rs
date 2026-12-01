@@ -182,9 +182,10 @@ next to the other Rust validators Bowtie runs:
 
 Source: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md), made by
 `make differential`. Our figures come from a build with the
-[`arbitrary-precision`](#cargo-features) feature. The default build fails 7 more optional tests,
-the `optional/bignum.json` integers beyond 64 bits: `serde_json` reads such a number as the nearest
-`f64`, so it loses precision ([`suite_xfail.json`](json_schema_rs/tests/suite_xfail.json)).
+[`arbitrary-precision`](#cargo-features) feature. Through Bowtie, the default build fails 7 more
+optional tests, the `optional/bignum.json` integers beyond 64 bits: `serde_json` reads such a number
+as the nearest `f64`, so it loses precision. The default build's full list of expected failures is
+[`suite_xfail.json`](json_schema_rs/tests/suite_xfail.json).
 
 The optional tests we fail through Bowtie, every one of them by every implementation:
 

@@ -105,9 +105,9 @@ impl Command {
     /// Reads a command from one parsed protocol line.
     ///
     /// Dispatches on `cmd` by hand rather than through `#[serde(tag = "cmd")]`: an internally
-    /// tagged enum buffers its input through serde's `Content`, which cannot carry a number
-    /// beyond 64 bits and loses exact decimals, so the image's `arbitrary-precision` build
-    /// would error on or round the suite's big numbers (DESIGN.md, *Arbitrary precision*).
+    /// tagged enum buffers its input through serde's `Content`, which has no 128-bit integers,
+    /// so under the image's `arbitrary-precision` build a number beyond 64 bits fails to
+    /// deserialize (DESIGN.md, *Arbitrary precision*).
     fn from_value(raw: &Value) -> Result<Self, serde_json::Error> {
         match raw.get("cmd").and_then(Value::as_str) {
             Some("start") => Ok(Self::Start),
