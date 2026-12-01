@@ -1,7 +1,6 @@
 # Description
 
-Please include a summary of the change and which issue is fixed.
-Please also include relevant motivation and context.
+A summary of the change, its motivation, and the issue it closes (`closes #N`).
 
 - [ ] Docs updated per [AGENTS.md, *Documentation*](https://github.com/goddtriffin/json-schema-rs/blob/main/AGENTS.md#documentation), or no doc change needed
 
@@ -11,7 +10,7 @@ Official-suite tests that failed on `main` and pass with this PR (most relevant 
 
 ## Performance
 
-Time and memory changes of our library versus `main`, from `make benchmark`'s report (both measured in the same session), counting only cells that moved beyond noise on code paths this PR changed: a short summary (biggest few with before → after, count, category-winner changes, why), then the full tables collapsed. One line, and no tables, if nothing moved beyond noise.
+Time and memory changes of our library versus `main`, from `make benchmark`'s report (both measured in the same session), counting only cells that moved beyond noise on code paths this PR changed: a short summary (biggest few with before → after, count, category-winner changes, why), then the full tables collapsed. One line, and no tables, if nothing moved beyond noise; `n/a: <reason>` if the PR does not need `make benchmark`.
 
 <details><summary>Memory (N cells)</summary>
 

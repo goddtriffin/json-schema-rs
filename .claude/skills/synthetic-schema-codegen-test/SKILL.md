@@ -26,7 +26,9 @@ Create a lib crate at the desired location (e.g. `schema_models/`):
 - **Cargo.toml**: Use the latest Rust edition and rust-version (match the
   json-schema-rs workspace), path deps to json-schema-rs workspace
 - **Lints**: Copy strict Rust and Clippy settings from workspace root
-  [Cargo.toml](../../../Cargo.toml)
+  [Cargo.toml](../../../Cargo.toml), and run clippy with the strict set the
+  generated-code test uses (`STRICT_LINTS` in `json_schema_rs/tests/integration.rs`;
+  DESIGN.md, *Lint-clean output*)
 - **lib.rs**: `pub mod generated;`
 
 ### 2. Run jsonschemars CLI
@@ -44,7 +46,7 @@ categorized by tool:
 
 - `cargo build` — compilation errors
 - `cargo check` — type-check errors
-- `cargo clippy` — lint violations
+- `cargo clippy` (with the strict set above) — lint violations
 - `cargo fmt --check` — formatting deviations
 
 Capture and group errors by kind and tool. Cross-reference with

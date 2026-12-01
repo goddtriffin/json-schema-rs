@@ -1,12 +1,8 @@
 #!/usr/bin/env sh
-# Clone the JSON Schema Test Suite into research/json-schema-test-suite/ at the pinned commit.
-# Run from repository root. Idempotent: safe to run repeatedly.
+# Clone the JSON Schema Test Suite into research/json-schema-test-suite/ at SUITE_REV (`make
+# vendor_test_suite`). Runs from any directory. Idempotent: safe to run repeatedly.
 #
-# The repository tracks the latest suite (and the latest Bowtie, which runs it in `make
-# differential`) and adapts when they change. It is still pinned, so the known failures in
-# json_schema_rs/tests/suite_xfail*.json (by draft/file/group/test description) never move under
-# us: to take a newer suite, set SUITE_REV to its latest commit, run `make vendor_test_suite
-# update_suite_xfail`, review the manifest diff, and refresh `make differential`.
+# Why the suite is pinned, and how to bump SUITE_REV: DESIGN.md, *Official JSON Schema Test Suite*.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

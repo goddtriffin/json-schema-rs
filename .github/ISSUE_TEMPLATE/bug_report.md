@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Report wrong behaviour in the library, the CLI or the macros
 title: ''
 labels: bug
 assignees: ''
@@ -8,20 +8,21 @@ assignees: ''
 ---
 
 **Describe the bug**
-A clear and concise description of what the bug is.
+A clear and concise description of what is wrong.
+
+**Where**
+Validator, codegen (JSON Schema to Rust), schema generation (Rust to JSON Schema), CLI or macro;
+the json-schema-rs version and the Cargo features enabled.
 
 **To reproduce**
-Steps to reproduce the behaviour:
-1. Go to '...'
-2. Click on '...'
-3. Scroll down to '...'
-4. See error
+The smallest schema (with its `$schema`, or the draft you set), instance or Rust type, and the code
+or `jsonschemars` command that shows the bug.
 
 **Expected behaviour**
-A clear and concise description of what you expected to happen.
+What you expected, with a link to the spec section if it is a spec question.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Actual behaviour**
+What happened: the output, error or panic message, in full.
 
 **Additional context**
-Add any other context about the problem here.
+Anything else that helps, such as what another implementation does with the same input.

@@ -31,7 +31,7 @@ When refreshing many reports, use **one subagent per competitor**, each owning e
 ## JSON Schema source
 
 - Use **only** the local specs under **specs/** (repository root). Specs are downloaded with `make vendor_specs`, gitignored, and not in the repo. Never use the web for JSON Schema specification details. If specs are missing or outdated, run `make vendor_specs` (or fix `specs/download.sh`).
-- **Keyword table**: Derive the list of allowed keywords from the vendored meta-schemas. Do not invent keywords. Use the canonical list from `specs/json-schema.org/draft/2020-12/meta/` (and other drafts if the library targets them). See [reference.md](reference.md) for the exact meta-schema files. Optionally run `research/scripts/list_keywords.sh` if present to get the canonical keyword list.
+- **Keyword table**: Derive the list of allowed keywords from the vendored meta-schemas. Do not invent keywords. Use the canonical list from `specs/json-schema.org/draft/2020-12/meta/` (and other drafts if the library targets them). See [reference.md](reference.md) for the exact meta-schema files. `research/scripts/list_keywords.sh` (needs `jq`) prints the 2020-12 list.
 
 ## Output
 
@@ -40,7 +40,7 @@ When refreshing many reports, use **one subagent per competitor**, each owning e
 
 ## Report sections
 
-Produce every section from the reference template: Metadata, Summary, JSON Schema support, Keyword support table, Constraints, High-level architecture, Medium-level architecture, Algorithms and data structures, Low-level details, Output and integration, Configuration, Pros/cons, Testability, Performance, Determinism and idempotency, Enum handling, Reverse generation (Schema from types), Multi-language output, Model deduplication and $ref/$defs, Validation (schema + JSON → errors). The template may be extended later (e.g. extra Performance or Testability subsections) without re-analyzing from scratch. Fill each section from repo evidence (code, docs, tests); use "Unknown" or TODO when not yet researched — do not invent answers.
+Produce every section from the reference template: Metadata, Summary, JSON Schema support, Keyword support table, Constraints, High-level architecture, Medium-level architecture, Algorithms and data structures, Low-level details, Output and integration, Configuration, Pros/cons, Testability, Performance, Determinism and idempotency, Enum handling, Reverse generation (Schema from types), Multi-language output, Model deduplication and $ref/$defs, Validation (schema + JSON → errors). Fill each section from repo evidence (code, docs, tests); use "Unknown" when the evidence is absent — do not invent answers.
 
 **Diagrams**: Include Mermaid diagrams in High-level architecture and Medium-level architecture (and elsewhere if helpful) to show pipeline, ref resolution, or expansion flow. See [reference.md](reference.md) for diagram conventions (node IDs without spaces, quoted labels for special characters, no HTML or explicit styling).
 

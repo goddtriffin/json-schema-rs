@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Vendor JSON Schema specifications from json-schema.org and IETF.
-# Run from repo root: ./specs/download.sh  or  make vendor_specs
-# All URLs and destination paths are hard-coded below for easy refresh and updates.
+# Vendor the JSON Schema specifications from json-schema.org and IETF into specs/ (gitignored).
+# Usage: ./specs/download.sh  or  make vendor_specs (runs from any directory)
 
 set -e
 

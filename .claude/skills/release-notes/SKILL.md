@@ -30,7 +30,7 @@ Or oldest first:
 git tag -l --sort=version:refname
 ```
 
-Present the list and ask the user which tag to summarize (e.g. via AskQuestion or a clear prompt).
+Present the list and ask the user which tag to summarize.
 
 ## Commit range
 
