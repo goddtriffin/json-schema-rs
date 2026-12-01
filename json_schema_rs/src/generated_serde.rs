@@ -1,30 +1,24 @@
 //! The runtime of the `Deserialize` impls of generated types.
 //!
 //! Generated structs derive `json_schema_rs_macro::Deserialize` instead of serde's derive. Its
-//! expansion is a map visitor that reads each known key with one call to a shared generic reader
-//! here (`__private::read_field`), so the code of a struct grows linearly with its fields and an
-//! optimized build stays fast: serde's derive writes every field's read into one `visit_map`,
-//! which LLVM optimizes in superlinear time (an 800-field struct took 100 s to build with
-//! optimizations; through the shared reader it takes 2 s). The reader is not marked
-//! `#[inline(never)]`: LLVM inlines it into small visitors, where that pays (nested small structs
-//! read 20% slower without it). Keys are matched once, to a field index, by a non-generic
-//! function the derive emits (`__private::KeySeed`), and a wide struct is built from values
-//! taken out of their slots one by one, so a struct with thousands of fields still builds in
-//! linear time (see `Slot`). The visitor also reads a `#[serde(flatten)]` map of additional properties key by key
-//! (`__private::read_additional`), where serde's derive buffers the whole object through its
-//! private `Content`.
+//! expansion is a map visitor that matches each key once, to a field index, through the
+//! non-generic `__field_index` it emits (read by `__private::KeySeed`), and reads each known key
+//! with one call to a shared generic reader (`__private::read_field`), so the code of a struct
+//! grows linearly with its fields and an optimized build stays fast. A wide struct is built from
+//! values taken out of their slots one by one (see `Slot`). The visitor reads a
+//! `#[serde(flatten)]` map of additional properties key by key (`__private::read_additional`),
+//! where serde's derive buffers the whole object through its private `Content`. Why: DESIGN.md,
+//! *Struct `Deserialize`*.
 //!
 //! [`deserialize_untagged!`](crate::deserialize_untagged) is the `Deserialize` of a generated
 //! `type`-array union: it buffers the value once as a [`serde_json::Value`] and tries each
 //! variant from it, where serde's `#[serde(untagged)]` derive buffers through `Content`.
 //!
-//! serde's `Content` breaks numbers with `serde_json/arbitrary_precision` on (which Cargo
-//! feature unification turns on for the whole build when one crate enables it): `serde_json`
-//! hands a number to that buffer as a map holding the number's text, so a typed number behind a
-//! flattened map or inside an untagged enum fails to deserialize. Neither path here buffers
-//! through `Content`; both accept and reject what serde's derive does, with its error messages,
-//! except that a struct reads only from a JSON object (serde's derive also reads one from an
-//! array, positionally, which no object schema allows).
+//! Neither path buffers through `Content`, where no typed number deserializes with
+//! `serde_json/arbitrary_precision` on (DESIGN.md, *Arbitrary precision*). Both accept and reject
+//! what serde's derive does, with its error messages, except that a struct reads only from a JSON
+//! object (serde's derive also reads one from an array, positionally, which no object schema
+//! allows).
 
 /// The `Deserialize` of a generated untagged enum (one newtype variant per JSON shape), in
 /// place of serde's derive with `#[serde(untagged)]`: the value is read once into a
@@ -32,8 +26,8 @@
 /// from it is the result. When none does, the error is serde's: `data did not match any variant
 /// of untagged enum Name`.
 ///
-/// `json_schema_rs::deserialize_untagged!(Name { Variant(Type), ... })`; `Variant(Type = with(path))`
-/// reads that variant through `path` instead of `Type`'s `Deserialize`:
+/// `json_schema_rs::deserialize_untagged!(Name { Variant(Type), ... })`; a variant written
+/// `Variant(Type = with(path))` reads through `path` instead of `Type`'s `Deserialize`:
 ///
 /// ```
 /// #[derive(Debug, PartialEq, serde::Serialize)]
@@ -178,8 +172,7 @@ pub mod __private {
     /// key is never allocated: an owned one is dropped before the field's value is read (as
     /// serde's derive does), so the two are never held at once.
     ///
-    /// Generic over the function, not a `fn` pointer: through a pointer, small structs read 4%
-    /// slower.
+    /// Generic over the function, not a `fn` pointer, which is slower on small structs.
     pub struct KeySeed<F>(pub F);
 
     impl<F: Fn(&str) -> Option<usize>> KeySeed<F> {
@@ -240,9 +233,9 @@ pub mod __private {
 
     /// The value of one field while its struct is read: empty until the field's key is read.
     ///
-    /// The derive names each slot's type (`Slot<T>`): left to inference, 2,000 slots cost type
-    /// checking 26 s, and an explicit `Option<T>` would spell `Option<Option<T>>` for an
-    /// optional field (clippy's `option_option` lint in the user's crate).
+    /// The derive names each slot's type (`Slot<T>`): left to inference, thousands of slots slow
+    /// type checking, and an explicit `Option<T>` would spell `Option<Option<T>>` for an optional
+    /// field (clippy's `option_option` lint in the user's crate).
     pub struct Slot<T>(pub Option<T>);
 
     impl<T> Slot<T> {
@@ -329,8 +322,8 @@ pub mod __private {
     }
 
     /// The `missing field` error for `field`. Out of line and cold: a wide struct has one
-    /// absent-field path per required field, and the error's formatting inlined into each made
-    /// the visitor several times larger.
+    /// absent-field path per required field, and the error's formatting inlined into each would
+    /// make the visitor several times larger.
     #[cold]
     #[inline(never)]
     #[must_use]

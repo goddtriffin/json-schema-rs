@@ -79,7 +79,7 @@ const I128_SAFE_F64: f64 = 1_329_227_995_784_915_872_903_807_060_280_344_576.0; 
 
 /// The least integer that satisfies the lower bound `n`: `⌈n⌉` when inclusive (`minimum`),
 /// `⌊n⌋ + 1` when exclusive (`exclusiveMinimum`). `None` when `n` is an `f64` beyond ±2^120
-/// (no Rust integer type reaches it).
+/// (beyond every 64-bit integer type).
 #[must_use]
 pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
     match Num::from(n) {

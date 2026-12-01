@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The error of a generated string enum's `FromStr`: the text is not one of the enum's JSON
-/// names. Its message lists the names (`unknown variant `x`, expected one of ...`).
+/// names. Its message is serde's, listing the names (``unknown variant `x`, expected ...``).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseEnumError {
     message: String,

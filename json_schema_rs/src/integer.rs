@@ -4,10 +4,11 @@
 //! `1e3` are integers (draft 4 counts only numbers written without a fraction or exponent).
 //! serde's integer `Deserialize` accepts only numbers written as integers, so a generated `i64`
 //! field would reject a valid `1.0`. Generated code reads its integer types through
-//! [`DeserializeInteger`] instead (`#[serde(deserialize_with = "json_schema_rs::integer::deserialize")]`
-//! on a field, [`deserialize`] for a union variant): a whole number the type holds is accepted
-//! exactly, whatever its spelling; a fraction, or a number the type cannot hold, is an error.
-//! Containers of integers (`Option`, `Vec`, `Box`, maps) read each integer the same way.
+//! [`DeserializeInteger`] instead, with [`deserialize`] (on a field, as
+//! `#[serde(deserialize_with = "json_schema_rs::integer::deserialize")]`, or for a union
+//! variant): a whole number the type holds is accepted exactly, whatever its spelling; a
+//! fraction, or a number the type cannot hold, is an error. Containers of integers (`Option`,
+//! [`Nullable`](crate::Nullable), `Vec`, `Box`, maps) read each integer the same way.
 //!
 //! ```
 //! #[derive(Debug, PartialEq, serde::Deserialize)]

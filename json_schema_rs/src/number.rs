@@ -1,20 +1,11 @@
 //! Exact arithmetic on JSON numbers: comparison, the integer rule, `multipleOf`, and
-//! mathematical equality of JSON values (with a hash consistent with it).
+//! mathematical equality of JSON values (with a hash consistent with it). There is no epsilon
+//! anywhere.
 //!
-//! There is no epsilon anywhere; what "exact" covers depends on the build:
-//!
-//! - **Default build** (`float.rs`). A [`serde_json::Number`] holds a `u64`, an `i64` or an
-//!   `f64`. Integers compare as integers and `f64`s only with `f64`s; an integer against an
-//!   `f64` is compared exactly, never by converting one side and accepting the rounding.
-//!   Numbers beyond 64 bits are the `f64`s `serde_json` parsed them as, so `2^64` and
-//!   `2^64 + 1` are equal and `1e400` does not parse.
-//! - **`arbitrary-precision` build** (`exact.rs`). `serde_json` keeps every number as the text
-//!   it was written as, and each one is read as the exact decimal it denotes, of any size: an
-//!   integer within `i128` as an integer, anything else as a normalised sign, digit string and
-//!   power-of-ten exponent (see that module for the exponent range).
-//!
-//! Both builds share [`json_equal`], [`json_hash`] and [`JsonEqKey`] (see DESIGN.md,
-//! *Numbers*).
+//! The default build (`float.rs`) works on the `u64`, `i64` or `f64` a [`serde_json::Number`]
+//! holds; the `arbitrary-precision` build (`exact.rs`) works on the exact decimal each number's
+//! text denotes. Both share [`json_equal`], [`json_hash`] and [`JsonEqKey`]. What each build
+//! covers and why: DESIGN.md, *Number model* and *Arbitrary precision*.
 
 #[cfg(feature = "arbitrary-precision")]
 mod exact;
@@ -126,8 +117,8 @@ enum HashItem<'a, I> {
 ///
 /// A number that is a whole number within `i128` hashes as that integer (so `1` and `1.0`
 /// agree), any other number by its `f64` bits (default build) or its normalised decimal
-/// (`arbitrary-precision`); an object's entries are hashed in key order, so
-/// insertion order does not matter. Iterative.
+/// (`arbitrary-precision`); an object's entries are hashed in key order, so insertion order does
+/// not matter. Iterative.
 pub(crate) fn json_hash<I: Instance, H: Hasher>(value: &I, state: &mut H) {
     // The root is hashed without the stack, so a scalar never allocates.
     let mut stack: Vec<HashItem<'_, I>> = Vec::new();
@@ -430,7 +421,7 @@ mod tests {
 
     #[test]
     fn multiple_of_integer_by_larger_decimal_exponent() {
-        // 2500 = 25 · 100 is a multiple of 2.5e2 = 250? 2500 / 250 = 10.
+        // 2.5e2 is 250: 2500 is 10 times it, 2600 is not a whole multiple.
         let expected: (bool, bool) = (true, false);
         let actual: (bool, bool) = (
             is_multiple_of(&num("2500"), &num("2.5e2")),

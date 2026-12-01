@@ -1142,7 +1142,8 @@ fn integration_codegen_target_dir() -> PathBuf {
     target_dir.join("integration_codegen")
 }
 
-/// Cargo.toml content for a temp crate that compiles generated Rust (needs json-schema-rs and macro for `ToJsonSchema` derive).
+/// Cargo.toml content for a temp crate that compiles generated Rust (with json-schema-rs and the
+/// macro crate, for the `ToJsonSchema` derive).
 #[expect(dead_code)]
 fn temp_crate_cargo_toml_with_reverse_codegen() -> String {
     temp_crate_cargo_toml_with_reverse_codegen_named("compile_test")
@@ -1352,7 +1353,8 @@ fn assert_cargo_clippy_strict_workspace(workspace_root: &Path) {
     );
 }
 
-/// Runs `cargo run -p <package> --bin <package>` with `CARGO_TARGET_DIR` set. Cwd must be workspace root.
+/// Runs `cargo run -p <package> --bin <package>` with `CARGO_TARGET_DIR` set, from
+/// `workspace_root`.
 fn assert_cargo_run_package(workspace_root: &Path, package: &str, scenario_name: &str) {
     let target_dir: PathBuf = integration_codegen_target_dir();
     let run = Command::new("cargo")
@@ -1370,7 +1372,8 @@ fn assert_cargo_run_package(workspace_root: &Path, package: &str, scenario_name:
     );
 }
 
-/// Builds map: directory path (relative) -> set of module names. Root is `PathBuf::new()`; subdirs e.g. "nested".
+/// Each output directory (relative; the root is `PathBuf::new()`) mapped to the module names its
+/// `mod.rs` declares.
 fn mod_rs_content_by_dir(output_relatives: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<String>> {
     let mut by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for rel in output_relatives {
@@ -2393,7 +2396,8 @@ fn main() {
             "std_impls" => (
                 // String enums parse from and display as their JSON values; with schema defaults,
                 // a struct's `Default` is its schema `default`, its property defaults, or, when a
-                // default does not fit the type, the derived empty struct; a self-validating newtype and enum take theirs.
+                // default does not fit the type, the derived empty struct; a self-validating
+                // newtype and enum take theirs.
                 r##"{"type":"object","properties":{"veg":{"$ref":"#/$defs/Veg"},"name":{"$ref":"#/$defs/Name"},"basket":{"$ref":"#/$defs/Basket"},"bad":{"$ref":"#/$defs/Bad"}},"default":{"veg":"pea","name":"kale"},"$defs":{"Veg":{"enum":["pea","sweet potato"],"default":"sweet potato"},"Name":{"type":"string","minLength":2,"default":"bean"},"Basket":{"type":"object","properties":{"size":{"type":"integer","minimum":0,"maximum":255,"default":3},"label":{"type":"string","default":"x"}}},"Bad":{"type":"object","properties":{"size":{"type":"integer","minimum":0,"maximum":255,"default":-1}}}}}"##,
                 CodeGenSettings::builder().schema_defaults(true).build(),
                 r#"fn main() {
@@ -3846,7 +3850,7 @@ fn main() {
             // own, so only `main`'s uses of them warn (`#[expect(deprecated)]`); the driver
             // denies unfulfilled expectations, so a consumer use that stops warning fails too.
             // `Priced` is deprecated with defaulted optional fields (a scalar and a deprecated
-            // newtype) and `Plain` is not, yet its default accessor names the deprecated newtype:
+            // newtype) and `Plain` is not, but its default accessor names the deprecated newtype:
             // each accessor impl and method expects the deprecation itself.
             let documents: Vec<(&str, &str)> = vec![
                 (

@@ -1,16 +1,16 @@
 //! Gating test: run the library validator against the official JSON Schema Test Suite.
 //!
-//! The suite keeps every draft's cases together in `validation/tests/`; a case's
-//! `compatibility` says which drafts it applies to. Every suite test (including `optional/`,
-//! leaving out the unaccepted `proposals/`) is one reported test case per draft 4, 6, 7, 2019-09
-//! and 2020-12 it applies to, named `<draft>/<file> :: <group> :: <test>`. Known failures are listed
-//! in `tests/suite_xfail.json` (draft → file → group → tests); a build with the
-//! `arbitrary-precision` feature, whose numbers are exact beyond 64 bits, reads
+//! The suite keeps every draft's cases together in `validation/tests/`; a case's `compatibility`
+//! says which drafts it applies to. Every suite test (including `optional/`, leaving out the
+//! unaccepted `proposals/`) is one reported test case per draft 4, 6, 7, 2019-09 and 2020-12 it
+//! applies to, named `<draft>/<file> :: <group> :: <test>`. Known failures are listed in
+//! `tests/suite_xfail.json` (draft → file → group → tests); a build with the `arbitrary-precision`
+//! feature, whose numbers are exact beyond 64 bits, reads
 //! `tests/suite_xfail_arbitrary_precision.json` instead. The run fails on:
 //!
 //! - an **unexpected failure**: a test not in the manifest returns the wrong verdict, or its
 //!   schema cannot be parsed;
-//! - an **unexpected pass**: a test in the manifest now passes, so its entry must be removed;
+//! - an **unexpected pass**: a test in the manifest passes, so its entry must be removed;
 //! - a **stale entry**: the manifest names a test that does not exist in the suite.
 //!
 //! Each group's schema gets a [`Registry`] whose retriever serves the group's own
@@ -54,7 +54,7 @@ const DRAFTS: [(&str, u32, SpecVersion); 5] = [
     ("draft2020-12", 2020, SpecVersion::Draft202012),
 ];
 
-/// The suite directory of draft proposals not (yet) in any draft; left out.
+/// The suite directory of draft proposals in no draft; left out.
 const PROPOSALS_DIR: &str = "proposals";
 
 /// Environment variable that switches the run to rewriting the manifest.

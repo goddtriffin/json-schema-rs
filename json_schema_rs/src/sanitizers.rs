@@ -1,15 +1,11 @@
-//! Sanitization of names and paths for Rust codegen and CLI output.
-//!
-//! All functions that produce valid Rust identifiers (struct names, field names,
-//! module names, file/directory path components) live here as a single source of truth.
-//! Non-ASCII characters are replaced with `_`. Rust strict and reserved keywords
-//! are escaped with a trailing `_` so output is always valid.
+//! Sanitization of names and paths for Rust codegen and CLI output: struct, enum, variant, field
+//! and module names, and file and directory path components, each with non-ASCII characters
+//! replaced by `_`. [`RenameRule`] applies serde's `rename_all` case rules.
 
 use heck::{ToPascalCase, ToSnakeCase};
 use std::path::{Path, PathBuf};
 
-/// Replace any non-ASCII character with `_`. Used at the start of sanitizers so
-/// the rest of the logic sees only ASCII and output is stable.
+/// Replaces every non-ASCII character with `_`, so the rest of a sanitizer sees only ASCII.
 #[must_use]
 fn replace_non_ascii(s: &str) -> String {
     s.chars()
@@ -17,7 +13,7 @@ fn replace_non_ascii(s: &str) -> String {
         .collect()
 }
 
-/// Rust strict and reserved keywords (lowercase) that cannot be used as field/variable identifiers.
+/// Rust strict and reserved keywords (lowercase), which no field or variable can be named.
 /// Source: <https://doc.rust-lang.org/reference/keywords.html>
 const RUST_KEYWORDS_FIELD: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
@@ -39,10 +35,12 @@ pub(crate) fn is_rust_keyword(s: &str) -> bool {
     is_rust_keyword_field(s) || s == RUST_KEYWORD_TYPE_SELF
 }
 
-/// Sanitize a JSON property key to a Rust field identifier (`snake_case`).
-/// Replaces `-` with `_`; invalid chars → `_`; converts camelCase/PascalCase to `snake_case` via heck.
-/// Empty input becomes `"empty"`; leading digit becomes `field_{s}`; single `_` becomes `"empty"`;
-/// Rust keywords get a trailing `_`. Non-ASCII is replaced with `_`.
+/// Sanitizes a JSON property key to a Rust field identifier (`snake_case`).
+///
+/// Non-ASCII characters and `-` become `_`. Empty input becomes `empty`, and a key starting with
+/// a digit becomes `field_{key}` with no further change. Otherwise every character other than an
+/// ASCII letter, digit or `_` becomes `_`, a lone `_` becomes `empty`, the result is converted to
+/// `snake_case` (heck), and a Rust keyword gets a trailing `_`.
 #[must_use]
 pub fn sanitize_field_name(key: &str) -> String {
     let key = replace_non_ascii(key);
@@ -79,9 +77,9 @@ pub fn sanitize_field_name(key: &str) -> String {
     s
 }
 
-/// Convert a name to `PascalCase` for struct or enum names (e.g. "address" -> "Address").
-/// Uses heck's `ToPascalCase`; our wrapper handles empty → "Unnamed" and leading digit → "N{out}".
-/// Non-ASCII is replaced with `_` before conversion.
+/// Converts a name to `PascalCase` for a struct or enum name (`address` → `Address`), with heck.
+/// Non-ASCII characters become `_` first. An empty result becomes `Unnamed`, and a result
+/// starting with a digit gets an `N` prefix.
 #[must_use]
 pub fn to_pascal_case(name: &str) -> String {
     let name = replace_non_ascii(name);
@@ -99,9 +97,9 @@ pub fn to_pascal_case(name: &str) -> String {
     }
 }
 
-/// Normalize an enum value string for variant naming: replace characters invalid in Rust
-/// identifiers with `_`, collapse consecutive underscores, trim. Word separators `_`, `-`, space
-/// are preserved for `to_pascal_case`. Result is fed to `to_pascal_case`.
+/// Normalizes an enum value for [`to_pascal_case`]: every run of characters other than an ASCII
+/// letter, digit, `-` or space becomes one `_`, and leading and trailing `_` are trimmed. `_`,
+/// `-` and space are the word separators `to_pascal_case` reads.
 #[must_use]
 fn normalize_enum_value_for_variant(s: &str) -> String {
     let s = replace_non_ascii(s);
@@ -123,13 +121,13 @@ fn normalize_enum_value_for_variant(s: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-/// Maps a single enum value string to a valid Rust enum variant name (`PascalCase`).
-/// Invalid identifier chars (e.g. `/`, `.`) are normalized to word boundaries before conversion.
-/// Leading digit, keyword `Self`, or empty after normalization get an `E` prefix.
+/// Maps one enum value to a Rust enum variant name (`PascalCase`). Characters invalid in an
+/// identifier (`/`, `.`) become word boundaries first. A value with nothing left after that
+/// becomes `EUnnamed`; a name starting with a digit, and `Self`, get an `E` prefix.
 ///
 /// # Panics
 ///
-/// Never: `pascal` is only used after a non-empty check.
+/// Never: [`to_pascal_case`] never returns an empty string.
 #[must_use]
 pub fn enum_variant_name_from_value(s: &str) -> String {
     let normalized = normalize_enum_value_for_variant(s);
@@ -162,12 +160,13 @@ pub fn enum_variant_name_from_value(s: &str) -> String {
     pascal
 }
 
-/// Given a deduplicated, sorted list of enum value strings, returns a list of (value, `variant_name`) with collision resolution.
-/// When multiple values map to the same variant name (e.g. "a" and "A" both → "A"), appends 0, 1, 2 to preserve `UpperCamelCase` (e.g. A0, A1).
+/// Pairs each of `values` (no duplicates) with its variant name
+/// ([`enum_variant_name_from_value`]). Values whose names collide (`a` and `A` both → `A`) get
+/// their index within the colliding group, in input order, appended (`A0`, `A1`).
 ///
 /// # Panics
 ///
-/// Never: `by_base` and `group` are built from the same `bases` so lookups always succeed.
+/// Never: `by_base` and `group` are built from the same `bases`, so every lookup succeeds.
 #[must_use]
 pub fn enum_variant_names_with_collision_resolution(values: &[String]) -> Vec<(String, String)> {
     let bases: Vec<(String, String)> = values
@@ -193,8 +192,8 @@ pub fn enum_variant_names_with_collision_resolution(values: &[String]) -> Vec<(S
         .collect()
 }
 
-/// Ensure a struct (or enum) name is a valid Rust type identifier (`PascalCase`; prefix if starts with digit).
-/// Rust keyword `Self` (the only `PascalCase` keyword) is escaped as `Self_`. Non-ASCII is replaced in [`to_pascal_case`].
+/// Sanitizes a struct (or enum) name to a Rust type identifier: [`to_pascal_case`], then `Self`
+/// (the only `PascalCase` keyword) becomes `Self_`.
 #[must_use]
 pub fn sanitize_struct_name(s: &str) -> String {
     let pascal = to_pascal_case(s);
@@ -210,9 +209,9 @@ pub fn sanitize_struct_name(s: &str) -> String {
     }
 }
 
-/// Maps a path component (file stem or dir name) to a Rust-valid identifier.
-/// Replaces `-` with `_` and any character not in `[a-zA-Z0-9_]` with `_`.
-/// Empty becomes `"schema"`; leading digit becomes `_{s}`. Non-ASCII is replaced with `_`.
+/// Maps a path component (file stem or directory name) to an output name: every character other
+/// than an ASCII letter, digit or `_` becomes `_`. Empty becomes `schema`, and a leading digit
+/// gets a `_` prefix.
 #[must_use]
 pub fn sanitize_path_component(component: &str) -> String {
     let component = replace_non_ascii(component);
@@ -236,7 +235,8 @@ pub fn sanitize_path_component(component: &str) -> String {
     s
 }
 
-/// Builds the sanitized output relative path (e.g. `sub_dir/schema_2.rs`) from a relative path (e.g. `sub-dir/schema-2.json`).
+/// The output path (`sub_dir/schema_2.rs`) of a relative input path (`sub-dir/schema-2.json`):
+/// each directory and the file's stem through [`sanitize_path_component`], with `.rs` appended.
 #[must_use]
 pub fn sanitize_output_relative(relative: &Path) -> PathBuf {
     let components: Vec<_> = relative.components().collect();
@@ -259,9 +259,10 @@ pub fn sanitize_output_relative(relative: &Path) -> PathBuf {
     out
 }
 
-/// Sanitize a string to a valid Rust module name (`snake_case`, no leading digit).
-/// Replaces `-`, `.`, space with `_`; keeps only alphanumeric and `_`. Empty becomes `"schema"`;
-/// leading digit becomes `schema_{s}`; reserved `crate`/`self`/`super` become `{s}_mod`. Non-ASCII is replaced with `_`.
+/// Sanitizes a string to a Rust module name: non-ASCII characters, `-`, `.` and space become `_`,
+/// and every other character that is not an ASCII letter, digit or `_` is dropped. Empty becomes
+/// `schema`, a leading digit gets a `schema_` prefix, and `crate`, `self` and `super` get a `_mod`
+/// suffix.
 #[must_use]
 pub fn sanitize_module_name(s: &str) -> String {
     let s = replace_non_ascii(s);
