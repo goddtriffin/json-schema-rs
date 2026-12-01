@@ -2,7 +2,7 @@
 #
 # tools.sh — per-tool CLI invocation definitions for the benchmark harness's CLI tier.
 #
-# This file is a library: scripts/run_benchmark.sh `source`s it. It does not run standalone and
+# This file is a library: run_benchmark.sh, quick_benchmark.sh and smoke_benchmark.sh `source` it. It does not run standalone and
 # has no `set -e` or top-level side effects. The sourcing script must set `REPO_ROOT` (repo root).
 # Every Rust tool is built with the benchmark profile (json_schema_rs_benchmark/profile.toml): our
 # own binaries live at "$REPO_ROOT/target/benchmark/{jsonschemars,boon_validate,reverse_schema}",
@@ -21,7 +21,7 @@
 #     CLI is invoked.
 #
 # ---------------------------------------------------------------------------------------
-# API (run_benchmark.sh depends on these names and argument orders):
+# API (the driver scripts depend on these names and argument orders):
 #
 #   required_external_tools          -> external binaries that must be on PATH (one per line)
 #   _install_hint <cmd>              -> install command for a required tool
@@ -113,15 +113,14 @@
 #
 #   quicktype (https://github.com/glideapps/quicktype, TypeScript on Node.js; npm package):
 #       quicktype --src-lang schema --lang rust --out <out_dir>/<base>.rs <schema>
-#     (no extra documents: quicktype fetches remote $refs itself)
+#     (no extra documents: the codegen cell passes no -S, see loads_resources)
 #
 #   datamodel-code-generator (https://github.com/koxudaxi/datamodel-code-generator, Python; emits
 #        pydantic models):
 #       datamodel-codegen --input <schema> --input-file-type jsonschema
 #           --output-model-type pydantic_v2.BaseModel --formatters builtin --output <out_dir>/<base>.py
-#     (--formatters builtin is the tool's announced next default and what its deprecation warning
-#     recommends; today's default shells out to black and isort. No extra documents: it resolves
-#     $refs by file path or URL.)
+#     (--formatters builtin keeps it from shelling out to black and isort, as its deprecation
+#     warning recommends. No extra documents: it resolves $refs by file path or URL.)
 #
 #   json-schema-to-typescript (https://github.com/bcherny/json-schema-to-typescript, TypeScript on
 #        Node.js; emits TypeScript declarations, formatted with Prettier by default):
@@ -131,7 +130,8 @@
 #
 # REVERSE CODEGEN (language-native models -> JSON Schema). Each tool's models are generated from
 # the fixture's schema before timing (never timed, never committed); the timed command turns the
-# fixture's root model into a JSON Schema on stdout. The root model is always named `Root`.
+# fixture's root model into a JSON Schema on stdout. The root model is named `Root` (its zod
+# schema `RootSchema`).
 #
 #   jsonschemars, schemars (Rust; our thin wrapper bin "$REPO_ROOT/target/benchmark/reverse_schema",
 #        built from isolated/ with the `reverse-codegen` feature; our codegen emits each fixture's
@@ -655,7 +655,7 @@ run_cmd_offline() {
 # measure_code_size <jsonschemars> <list_fixtures> <code_size> <work dir> <output tsv>: generate
 # every fixture with the given `jsonschemars`, with default settings and with constrained
 # newtypes off, into <work dir>/<settings>/<fixture id, '/' as "__">/, and measure the generated
-# code with <code_size> into <output tsv> (#113). A fixture whose codegen fails is reported and
+# code with <code_size> into <output tsv>. A fixture whose codegen fails is reported and
 # left out; one with unresolved references is skipped, as in the CLI tier.
 measure_code_size() {
     local bin="$1" list_fixtures="$2" code_size="$3" work="$4" output="$5"
@@ -715,8 +715,8 @@ tool_display_name() {
 
 # clear_exclusions <exclude file>: leave <exclude file> empty, writing it only when it is missing
 # or holds rows. The model shards' build scripts rerun whenever its modification time changes
-# (rerun-if-changed), and a rerun rewrites every model and rebuilds every shard: emptying an
-# already empty file made every run rebuild both sides' models from scratch (#112).
+# (rerun-if-changed), and a rerun rewrites every model and rebuilds every shard, so emptying an
+# already empty file would rebuild every model from scratch.
 clear_exclusions() {
     if [[ ! -e "$1" || -s "$1" ]]; then
         : > "$1"
@@ -725,9 +725,8 @@ clear_exclusions() {
 
 # build_models <manifest> <features> <exclude file> <log dir> [cargo args...]: build the isolated
 # crate at <manifest> with the model features <features> (`reverse-codegen`, `generated-types`, or
-# both, comma-separated; every bin and bench, in one cargo command so their links run in parallel:
-# a separate `cargo bench --no-run` linked the bench after the bins, about 80 s more per build of
-# the generated types, #112), excluding each model that does not compile. Our codegen emits every
+# both, comma-separated; every bin and bench, in one cargo command so their links run in
+# parallel), excluding each model that does not compile. Our codegen emits every
 # fixture's Rust types (see isolated/models/gen); a model that does not compile is that cell's
 # compat failure, not a broken build. The build runs first, since a model that does not compile is
 # rare; only when it fails does `cargo check` find the failing models (no code generation, so each
@@ -735,7 +734,7 @@ clear_exclusions() {
 # (<log dir>/model_build.jsonl) and appends one "copy \t fixture \t reason" row per failing model
 # to <exclude file>, which the model shards' build scripts read through BENCH_MODEL_EXCLUDE to
 # leave those models out (--keep-going, so every shard reports its errors in the same round). Rows
-# already in the file stay (the quick benchmark pre-excludes models it does not measure). An error
+# already in the file stay. An error
 # it cannot attribute to one model aborts the run. Once the check passes, the build runs again.
 # BENCH_MODEL_EXCLUDE stays exported so a later cargo command (`cargo bench`, which finds the
 # bench already built) sees the same exclusions. CARGO_TARGET_DIR comes from the caller's

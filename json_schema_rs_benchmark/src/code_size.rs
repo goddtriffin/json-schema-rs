@@ -1,4 +1,4 @@
-//! Generated code size (#113): how much Rust our codegen generates for each fixture, against the
+//! Generated code size: how much Rust our codegen generates for each fixture, against the
 //! schema it came from.
 //!
 //! Generated size drives the user's compile time and binary size, so the benchmark tracks it

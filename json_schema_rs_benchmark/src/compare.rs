@@ -8,21 +8,22 @@
 //! *Performance* section.
 //!
 //! Each side of a cell is summarized by an [`Estimate`] built in two steps, one per kind of
-//! noise measured in #100 on a shared machine:
+//! noise on a shared machine (measured in the README,
+//! *Quick mode (`make benchmark`)*):
 //!
 //! - **Within a round, the lowest sample.** Load from other processes (builds, benchmarks,
-//!   sessions) only ever adds time or memory, and it arrives in bursts of seconds: between two
-//!   runs of the same binary a cell's median moved by up to 17%, far beyond the standard
-//!   deviation of either run's own samples. The lowest sample is the one no burst reached.
+//!   sessions) only ever adds time or memory, and it arrives in bursts of seconds, so between two
+//!   runs of the same binary a cell's median moves far beyond the standard deviation of either
+//!   run's own samples. The lowest sample is the one no burst reached.
 //! - **Across rounds, the median, with their standard deviation as the spread.** Each process
-//!   gets its own memory layout, and some sub-microsecond cells run about 4% faster in some
-//!   processes than in others, so one lucky process must not stand for a whole side.
+//!   gets its own memory layout, and some sub-microsecond cells run faster in some processes
+//!   than in others, so one lucky process must not stand for a whole side.
 //!
 //! A cell moved when the two sides' estimates differ by more than [`TIE_THRESHOLD`] of the
 //! base's **and** by more than the sum of both spreads.
 //!
-//! In-process cells are measured in two stages (#112). **Screening** times every cell in short
-//! rounds and passes on each cell whose estimates differ by more than [`SCREEN_THRESHOLD`]
+//! In-process cells are measured in two stages (DESIGN.md, *Quick mode*). **Screening** times
+//! every cell in short rounds and passes on each cell whose estimates differ by more than [`SCREEN_THRESHOLD`]
 //! ([`screened_cells`]). **Confirmation** times only those cells again, in more and longer
 //! rounds, and their confirmation rounds replace their screening rounds
 //! ([`with_screening`]), so a cell is reported as moved only on full-length measurement. A
@@ -103,8 +104,8 @@ pub struct Comparison {
     pub moved: Vec<CellChange>,
     /// How many cells were measured on both sides and did not move.
     pub steady: usize,
-    /// Cells measured only on the base side (the head side no longer measures them, usually
-    /// because the cell stopped passing its correctness check).
+    /// Cells measured only on the base side (the head side does not measure them, usually
+    /// because the cell fails its correctness check on the head).
     pub base_only: Vec<CellKey>,
     /// Cells measured only on the head side.
     pub head_only: Vec<CellKey>,
@@ -120,8 +121,8 @@ pub fn moved_beyond_noise(base: &Estimate, head: &Estimate) -> bool {
 
 /// The relative gap above which screening passes a cell on to confirmation. It sits below
 /// [`TIE_THRESHOLD`] and ignores the spread, because a cell screening misses is never measured
-/// again: on captures of the same binary with injected slowdowns, a 1.5% gate after three short
-/// rounds caught as many 4% slowdowns as confirming every cell (#112).
+/// again. The README
+/// (*Quick mode (`make benchmark`)*) has the measurements that set it.
 pub const SCREEN_THRESHOLD: f64 = 0.015;
 
 /// The cells of `tier` whose screening estimates differ by more than [`SCREEN_THRESHOLD`] of
@@ -153,11 +154,8 @@ pub const CLEAR_THRESHOLD: f64 = 0.10;
 /// [`TIE_THRESHOLD`]), or they moved beyond noise and by more than [`CLEAR_THRESHOLD`] (moved).
 /// Anything in between, or a side with no samples, is not settled. Either way the report
 /// judges the cell on the rounds it has, with the same rule ([`moved_beyond_noise`]), so a
-/// settled cell's verdict is the one this decision expects. Replayed on one evening's captures
-/// of all 120 in-process cells (A/A with injected slowdowns, and A/B across #121), stopping after
-/// three of five rounds on this rule caught the same changes as all five (82% / 92% / 99% at
-/// +4% / +5% / +10%, all 19 A/B moves, no false move) with 28-32% fewer confirmation rounds
-/// (#112).
+/// settled cell's verdict is the one this decision expects. The README
+/// (*Quick mode (`make benchmark`)*) has the replayed captures that set this rule.
 #[must_use]
 pub fn settled_early(base_rounds: &[Vec<f64>], head_rounds: &[Vec<f64>]) -> bool {
     let (Some(base), Some(head)) = (

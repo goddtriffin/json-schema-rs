@@ -1,4 +1,4 @@
-//! Writes a variant of an executable whose identity differs (#123; see
+//! Writes a variant of an executable whose identity differs (see
 //! `json_schema_rs_benchmark::binary_variant`): `binary_variant <input> <output> <seed>`.
 //!
 //! A Mach-O executable gets the UUID of `seed`; re-sign the output (`codesign -f -s -`) before

@@ -18,21 +18,19 @@ make benchmark_full     # full: every tool, refreshes results.{json,md} (~60 min
 ### Smoke mode (`make benchmark_smoke`)
 
 Checks that every cell still works, without timing anything, so it can run as often as a test
-(#112). It builds the working tree in debug (`target/benchmark-smoke`, no debug info, kept between
+(why: DESIGN.md, *Smoke mode*). It builds the working tree in debug (`target/benchmark-smoke`, no debug info, kept between
 runs), builds every fixture's generated types, and probes every cell of our library and CLI once,
 as the timed modes do before measuring:
 - every in-process cell, through the heap profilers' correctness checks;
 - every CLI cell on every fixture, for every valid and invalid instance (stricter than the timed
   modes, which run each fixture's first).
 
-Any failing cell fails the run, listed with its reason: every cell of our tool passes, so there is
-no baseline. A debug build also runs the generated code with debug assertions and debug-sized stack
-frames, which is how #120 was found. It takes about 25 s when nothing changed and about a minute
-from cold.
+Any failing cell fails the run, listed with its reason. It takes about 25 s when nothing changed
+and about a minute from cold.
 
 ### Cost
 
-What a quick run (`make benchmark`) costs, by what changed since the last run (#112). Builds are
+What a quick run (`make benchmark`) costs, by what changed since the last run. Builds are
 incremental and kept between runs (`target/` and `target/benchmark-quick/`), and the driver prints
 the split at the end (`builds …, measurement …`).
 
@@ -44,7 +42,7 @@ the split at the end (`builds …, measurement …`).
 
 The measurement is about 1.2 min screening the in-process cells (120 cells, three short rounds per
 side), about a minute confirming the 20 to 36 cells screening passes on (more when the PR moves
-many cells: #121's comparison confirmed 47), most of which settle after three of their five rounds,
+many cells), most of which settle after three of their five rounds,
 and under a minute of CLI. Screening is near its floor: per side and round, the 83 fastest cells
 take about 0.07 s each, and the rest up to 0.6 s, because criterion takes at least 10 samples and
 their calls take milliseconds. The generated-types build is the eight
@@ -52,7 +50,7 @@ model shards in parallel (the slowest, the data-warehouse model with constrained
 2.5 min) and then the bench and heap profiler, linked in parallel in about 100 s. Each side's
 benches build in the same cargo command as its other executables, so their links overlap, and
 the model check (`cargo check`, which finds a model that does not compile) runs only when that
-build fails: as separate steps they cost about 1.5 min more per rebuilt side (#112).
+build fails: as separate steps they would cost about 1.5 min more per rebuilt side.
 
 ### Quick mode (`make benchmark`)
 
@@ -86,48 +84,45 @@ process, while a false move comes from rounds whose spread happened to be small.
 correctness probe on one side only is listed apart. Nothing committed changes.
 
 Why this design: the machine is shared (other builds, benchmarks, sessions), and three effects
-moved cells with no code change (#100), each measured with A/A runs (both sides the same commit):
+moved cells with no code change, each measured with A/A runs (both sides the same commit):
 
 | Effect | What it did | Countered by |
 |---|---|---|
 | Drift: speed changes over minutes, load arrives in bursts of seconds | results from another day differ by up to 10% in-process; whole-tier rounds a minute apart disagreed on 44 of 48 in-process cells | interleaving per cell (5 of 48), the lowest sample per round |
 | Paths: the executable's path sits on the process's stack; a path compiled into the binary shifts its layout | the same binary from a longer path ran a sub-microsecond cell 5.5% slower in all 8 processes; builds of one commit from two checkouts differed by up to 8% on one cell | equal-length executable paths; no absolute path compiled into the bench (the default fixture directory is read at run time) |
 | Per-process layout: each process gets its own memory layout | some sub-microsecond cells run about 4% faster in some processes | the median across rounds, with their spread as the noise; confirmation rounds for every cell that moved |
-| Build identity (#123): on macOS a process's peak RSS depends on the executable's identity (its code signature), not only its code | copies of one build differing only in their UUID peaked from 21.6 to 22.4 MiB on many-defs codegen, each copy consistently; two builds of one commit peaked 3.2–3.4% apart in every round of two A/A runs | each CLI round runs its own variant of each side's `jsonschemars` (a copy with its own Mach-O UUID, re-signed; `src/bin/binary_variant.rs`), so the effect lands in the spread. In-process time showed no such effect |
+| Build identity: on macOS a process's peak RSS depends on the executable's identity (its code signature), not only its code | copies of one build differing only in their UUID peaked from 21.6 to 22.4 MiB on many-defs codegen, each copy consistently; two builds of one commit peaked 3.2–3.4% apart in every round of two A/A runs | each CLI round runs its own variant of each side's `jsonschemars` (a copy with its own Mach-O UUID, re-signed; `src/bin/binary_variant.rs`), so the effect lands in the spread. In-process time showed no such effect |
 
-The original design (whole-tier rounds, pooled medians, unequal paths) reported 3 of 174 cells
-moved in an A/A run (up to +12%). Two A/A runs of this one reported none: 2 to 4 cells per run
+The alternative of whole-tier rounds, pooled medians and unequal paths reported 3 of 174 cells
+moved in an A/A run (up to +12%). Two A/A runs of this design reported none: 2 to 4 cells per run
 moved after the first two rounds, and their confirmation rounds cleared every one. On A/A
 captures with injected changes, the per-round rule caught 88% of cells at +4%, 93% at +5% and
 all at +10% (pooled medians: 83%, 90%, 99.5%).
 
-Round length (#112): three rounds of 0.3 s per side are as accurate as two of 1 s and take half
+Round length: three rounds of 0.3 s per side are as accurate as two of 1 s and take half
 the time. Measured on one day's A/A captures of the same 120 in-process cells, judged after the
 first rounds (before confirmation), with injected slowdowns:
 
 | Rounds per side | Warm-up / measurement | In-process time | False moves before confirmation (after) | Caught at +4% / +5% / +10% |
 |---|---|---|---|---|
-| 2 | 0.3 s / 1 s (the previous default) | 795 s | 8 (0) | 88% / 95% / 100% |
+| 2 | 0.3 s / 1 s | 795 s | 8 (0) | 88% / 95% / 100% |
 | 2 | 0.1 s / 0.3 s | 271 s | 7 (0) | 88% / 92% / 99% |
 | 2 | 0.05 s / 0.15 s | 154 s | 6 (0) | 81% / 92% / 99% |
 | **3** | **0.1 s / 0.3 s** | **386 s** | **3 (0)** | **89% / 96% / 99%** |
 
-Two stages (#112): most cells do not move, and a short round is enough to tell a cell that might
-have moved from one that did not; only those are worth full-length rounds. The gate is 1.5%, below
-the 3% rule and ignoring the spread, because a cell screening misses is never measured again.
-Measured on one evening's captures of all 120 in-process cells, every scheme replayed on the same
-rounds: A/A (one binary against a copy of itself) with injected slowdowns, and A/B (`main` before
-and after #121, whose 19 cells moved on five full-length rounds):
+Two stages (why: DESIGN.md, *Quick mode*), with a 1.5% screening gate. Measured on one evening's
+captures of all 120 in-process cells, every scheme replayed on the same rounds: A/A (one binary against a copy of itself) with injected slowdowns, and A/B (two `main`
+commits 19 cells apart on five full-length rounds):
 
 | Scheme | In-process time: A/A / A/B | False moves (A/A) | Caught at +4% / +5% / +10% | A/B moves found |
 |---|---|---|---|---|
-| Every cell 3 full-length rounds, then 2 more for each that moved (about the previous default) | 381 s / 416 s | 0 | 77% / 87% / 99% | 18 of 19 |
+| Every cell 3 full-length rounds, then 2 more for each that moved | 381 s / 416 s | 0 | 77% / 87% / 99% | 18 of 19 |
 | Every cell 5 full-length rounds | 624 s / 624 s | 0 | 85% / 92% / 99% | 19 of 19 |
 | Screening at 0.01 s per round, 1.5% gate, then 5 full-length rounds | 149 s / 253 s | 0 | 84% / 92% / 99% | 18 of 19 |
 | **Screening at 0.03 s per round, 1.5% gate, then 5 full-length rounds** | **181 s / 332 s** | **0** | **82% / 92% / 99%** | **19 of 19** |
 | Screening at 0.03 s per round, 2% gate, then 5 full-length rounds | 150 s / 275 s | 0 | 81% / 91% / 99% | 19 of 19 |
 
-Early stop (#112): after a cell's third confirmation round, `compare --settled` decides whether
+Early stop: after a cell's third confirmation round, `compare --settled` decides whether
 it needs the other two (`settled_early` in `src/compare.rs`). It does not when the sides are back
 within the 1.5% screening gate (steady: below the 3% rule) or moved beyond noise by more than 10%
 (moved): either way the report reaches the same verdict on three rounds. Replayed on the same
@@ -135,7 +130,7 @@ captures, over five orderings of each cell's rounds:
 
 | Confirmation | False moves (A/A) | Caught at +4% / +5% / +10% | A/B moves found | Confirmation rounds: A/A / A/B |
 |---|---|---|---|---|
-| Always 5 rounds (the previous default) | 0 | 82% / 92% / 99% | 19 of 19 | 170 / 460 |
+| Always 5 rounds | 0 | 82% / 92% / 99% | 19 of 19 | 170 / 460 |
 | Always 3 rounds | 0.6 | 81% / 92% / 99% | 18.4 of 19 | 102 / 276 |
 | **3 rounds, then 2 more unless settled (steady within 1.5%, moved by over 10%)** | **0** | **82% / 92% / 99%** | **19 of 19** | **115 / 330** |
 | 3 rounds, then 2 more unless settled (steady within 1%, never stopped as moved) | 0 | 82% / 92% / 99% | 19 of 19 | 127 / 402 |
@@ -160,16 +155,15 @@ remapped (`--remap-path-prefix`). `isolated/` is its own workspace and reaches t
 path dependencies outside it, which cargo compiles under their absolute paths and hashes into
 every symbol of the library and its dependents (`-C metadata`). Built from each side's own path,
 the two benches of an A/A run had different symbols and 2.86 MB of their code laid out
-differently, and three generated-types cells moved 3.5–5.8% (#129). Through the links the A/A
+differently, and three generated-types cells moved 3.5–5.8%. Through the links the A/A
 benches are byte-identical.
 Reverse codegen is not measured in quick mode: its models take minutes to build per side.
-`make benchmark_full` runs only right before a release or when the maintainer asks.
 
 The first quick run builds the base side's dependencies from scratch into
 `target/benchmark-quick/base-target`; later runs only rebuild what changed. When the base moves
 (to any commit, older or newer), its tree is extracted again with every file stamped with the time
 of extraction, so cargo rebuilds the base's crates: with the commit's own time, a base moved to an
-older commit looked built already and the run measured the previous base (#131).
+older commit would look built already and the run would measure the other base.
 
 ### Full mode (`make benchmark_full`)
 
@@ -191,7 +185,8 @@ Competitors must also be their newest stable release: the run aborts with the up
 when a linked crate (`jsonschema`, `typify`, `boon`, `valico`, `jsonschema-valid`, `schemafy_lib`,
 `jsonschema_code_generator` in `Cargo.lock`; `corvus-json-schema`, `jsonschema` and `schemars` in
 `isolated/Cargo.lock`) is behind crates.io, or when an npm (`@sourcemeta/jsonschema`, `ajv`,
-`ajv-draft-04`, `quicktype`, `json-schema-to-typescript`, `zod`, `ts-json-schema-generator`) or PyPI
+`ajv-draft-04`, `quicktype`, `json-schema-to-typescript`, `zod`, `ts-json-schema-generator`,
+`@types/node`) or PyPI
 (`jsonschema`, `fastjsonschema`, `datamodel-code-generator`, `pydantic`) competitor's pin is behind
 the registry. A crate's version is the one the benchmark crate itself links; a competitor's own
 dependency may lock an older copy (typify's `typespace` links an older `jsonschema`), which is not
@@ -216,7 +211,7 @@ Why: with Cargo's default 16 codegen units, which unit a hot function lands in, 
 gets inlined into it, shifts when unrelated code is added to a crate. Adding a module the benchmark
 never calls moved in-process validation by up to 12%, a "regression" no code path caused. With one
 codegen unit and thin LTO the same comparison moves no cell beyond noise; without LTO or with fat
-LTO a few cells still moved 3-5%. Thin LTO was also the fastest of the three for every tool.
+LTO a few cells still moved 3-5%. Thin LTO is also the fastest of the three for every tool.
 
 Outputs, committed for PR review:
 
@@ -281,12 +276,12 @@ and Python start slowly, so every CLI table opens with a *startup* row (each too
 draft-07 object schema with one optional string property) that shows each tool's fixed per-process cost and never
 counts toward a winner. The report's Tools table lists every tool's version and language/runtime.
 ajv, python-jsonschema, fastjsonschema, pydantic and zod have no usable CLI, so thin wrappers in
-`competitors/` call them the way `boon_validate` calls boon (see DESIGN.md for why each exists and
+`competitors/` call them the way `boon_validate` calls boon (DESIGN.md, *Fair comparison*, has
 the options they set).
 
 ### Generated code
 
-How much Rust our codegen generates for each fixture (#113), next to the schema it came from.
+How much Rust our codegen generates for each fixture, next to the schema it came from.
 Generated size drives the user's compile time and binary size. It is deterministic (the same
 schema and codegen give the same output), so there is no noise to filter, and every change counts.
 

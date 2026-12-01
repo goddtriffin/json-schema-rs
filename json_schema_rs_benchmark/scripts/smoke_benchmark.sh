@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# smoke_benchmark.sh — the benchmark's correctness check without timing (`make benchmark_smoke`,
-# #112): every cell of our library and CLI (`jsonschemars`) is probed once, as the timed modes
-# probe it before measuring, from a quick debug build of the working tree. It answers "does every
-# cell still work?" in about a minute, where `make benchmark` answers "how fast?" in 4 to 16.
+# smoke_benchmark.sh — the benchmark's correctness check without timing (`make benchmark_smoke`):
+# every cell of our library and CLI (`jsonschemars`) is probed once, as the timed modes probe it
+# before measuring, from a quick debug build of the working tree. It answers "does every cell
+# still work?", where `make benchmark` answers "how fast?" (README, *Cost*).
 #
 # What it checks, for `jsonschemars` only (BENCH_TOOLS restricts the harness to it):
 #   - every in-process cell (codegen, schema_compile, both validations, and the generated-types
@@ -12,13 +12,8 @@
 #   - every CLI cell (codegen, validate_valid, validate_invalid) on every fixture, for every
 #     valid and invalid instance: the command must exit 0 (codegen, valid) or not 0 (invalid);
 #   - that every fixture's generated types compile (the isolated crate's `generated-types` build).
-# A failing cell fails the run (exit 1), listing each one with its reason: every cell of our tool
-# passes, so there is no baseline to compare against.
-#
-# Why a debug build: nothing is timed, and a debug build of the library and every fixture's
-# generated types takes under a minute from cold (the benchmark profile's one codegen unit and
-# thin LTO take about 6 min). It also runs the generated code with debug assertions and overflow
-# checks, and with debug-sized stack frames, which found #120. Builds go to
+# A failing cell fails the run (exit 1), listing each one with its reason. Why no baseline and why
+# a debug build: DESIGN.md, *Smoke mode*. Builds go to
 # target/benchmark-smoke (its own CARGO_TARGET_DIR, kept between runs, so later builds are
 # incremental), without debug info (CARGO_PROFILE_DEV_DEBUG=0: smaller and faster to link).
 #

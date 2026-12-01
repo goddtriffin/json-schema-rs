@@ -4,11 +4,11 @@
 # tool is built alike and the profile is defined once.
 #
 # - codegen-units = 1: with Cargo's default of 16, which unit a hot function lands in (and so what
-#   gets inlined into it) shifts when unrelated code is added to a crate. Adding an unused module
-#   moved our in-process cells by up to 10% with no code path changed.
-# - lto = "thin": with one codegen unit, the same unused module moved no cell beyond noise with thin
-#   LTO, while a few still moved 3-5% without LTO or with fat LTO. Thin was also the fastest for
-#   every tool (fat was 1-6% slower than thin per tool, geometric mean over its cells).
+#   gets inlined into it) shifts when unrelated code is added to a crate.
+# - lto = "thin": with one codegen unit, thin LTO keeps an unrelated change from moving cells, and it
+#   is the fastest LTO setting for every tool.
+#
+# The measurements behind both settings are in the README, *Build profile*.
 #
 # A profile defined here (not in a Cargo.toml) reaches the isolated crate's own workspace and the
 # competitor CLIs' own packages too. A change to its settings reinstalls the competitor CLIs (see tools.sh).

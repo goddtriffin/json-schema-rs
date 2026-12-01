@@ -31,10 +31,8 @@
 #
 # Every Rust tool, ours and the competitors' alike (linked crates, the isolated builds, and the
 # competitor CLIs, which the driver installs), is built with one profile: `benchmark` in
-# profile.toml (one codegen unit and thin LTO), passed to every cargo command with --config. With
-# Cargo's default 16 codegen units, which unit a hot function lands in, and so what is inlined into
-# it, shifts when unrelated code is added to a crate, which moved cells by ~10% with no code path
-# changed. The profile is recorded in the results (the rustc row of the Tools table).
+# profile.toml (one codegen unit and thin LTO), passed to every cargo command with --config (why:
+# README, *Build profile*). The profile is recorded in the results (the rustc row of the Tools table).
 #
 # A tool is only measured on a fixture/operation it handles CORRECTLY (codegen succeeds; valid
 # instance accepted; invalid instance rejected; reverse codegen emits a schema our validator
@@ -61,7 +59,7 @@
 #   5. In-process peak heap + compat matrix (heap_profile, then isolated_heap_profile per feature).
 #   6. In-process timing (criterion: cross_tool, then the isolated bench per feature).
 #   7. CLI timing (hyperfine) + CLI compat matrix.
-#   8. Our codegen's generated code size per fixture (code_size, #113).
+#   8. Our codegen's generated code size per fixture (code_size).
 #   9. Aggregate everything into the committed results.json + results.md.
 #
 # Raw captures (RAW_DIR = json_schema_rs_benchmark/target/benchmark-raw):
