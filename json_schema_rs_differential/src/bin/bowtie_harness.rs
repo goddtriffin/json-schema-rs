@@ -3,18 +3,18 @@
 //! Speaks Bowtie's line-delimited JSON protocol (version 1) over stdin/stdout: one command per
 //! input line, one response per output line. Each `run` case is parsed with the default settings
 //! except the default draft, which is Bowtie's current dialect (unknown keywords are ignored, as
-//! the suite expects); its registry is built and the schema
-//! compiled once ([`json_schema_rs::CompiledSchema`]), and every test instance is validated with
+//! the suite expects); its registry is built and the schema compiled once
+//! ([`json_schema_rs::CompiledSchema`]), and every test instance is validated with
 //! [`json_schema_rs::CompiledSchema::validate`].
 //!
 //! Classification of each case and test (the differential report builder depends on these exact
 //! skip messages):
 //!
+//! - A request for annotations output → each test skipped, `annotations are not supported`.
 //! - A parse failure, a registry error not tied to a `$ref`, or a compile error (e.g. a pattern
 //!   our regex engine cannot compile) → whole-case skip `unsupported schema: <error>`.
 //! - A registry error tied to a `$ref` → whole-case skip `unsupported $ref: "<ref>": <error>`.
 //! - Only the first error becomes the skip message (DESIGN.md, *Differential-testing harness*).
-//! - A request for annotations output → each test skipped, `annotations are not supported`.
 //! - Anything else is a real verdict `{"valid": bool}`.
 //! - A panic anywhere in a case is caught and reported as `errored`, so one bad case never takes
 //!   the harness down.
