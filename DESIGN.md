@@ -2362,6 +2362,15 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 - **A linear visitor.** One typed slot per field (left to inference, thousands of slots slow type checking), and
   per key one call to a shared generic `read_field`, so the visitor stays a flat list of calls. `read_field` is
   not `#[inline(never)]`: forcing it out of line made nested small structs read measurably slower.
+- **A newtype field reads its raw value.** A field whose type is a [constrained newtype](#constrained-newtypes),
+  or an `Option` of one, reads the newtype's raw value (its inner type, its string, or `integer::Integer` of its
+  integer) through the shared generic `read_raw`, then checks it into the newtype with `Newtype::check`, which
+  no input format is generic over. So the code that reads from each input format exists once per raw type, not
+  once per newtype. Read through `read_field`, a schema's newtypes would be most of its instantiations: one copy
+  per newtype and format. The derive picks the reader by method lookup on `Reader<FieldType>` (autoref
+  specialization): the newtype reader where `Newtype` holds, else `read_field`. Results and errors are the
+  newtype `Deserialize`'s, which reads the same way. Containers (`Vec`, maps) and `deserialize_with` fields read
+  through `read_field`.
 - **Keys are matched once**, by a non-generic `__field_index` emitted beside the visitor, so each input format
   dispatches on an integer and the key strings are compiled once. `KeySeed` is generic over that function, not a
   `fn` pointer, which is slower on small structs.
@@ -2605,7 +2614,9 @@ field.
 - **API: typify's shape, plus what it lacks.** Accessors, `TryFrom`, `FromStr`, `Deref`, `Display` and
   conversions out; strings, integers, booleans and UUIDs are `Eq` / `Hash` / `Ord` so they can be set items. No
   unchecked constructor. The impls come from one `json_schema_rs::constrained_newtype!` line, so every newtype
-  shares one implementation and output stays small on schemas with many constrained scalars.
+  shares one implementation and output stays small on schemas with many constrained scalars. Its `Deserialize`
+  reads the raw value, then checks it with its `Newtype::check` (not generic over the input format); a struct
+  field reads the same way (see [Struct `Deserialize`](#struct-deserialize)).
 - **Named and merged like structs.** A newtype is a named item (a `$defs` key, a property key or title, a root's
   title or `Root`; no alias). Newtypes need validation targets, so the graph records them when either setting is
   on; with self-validating types off, only newtype nodes keep theirs, so struct and union identity and output are

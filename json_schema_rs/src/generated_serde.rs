@@ -4,7 +4,10 @@
 //! expansion is a map visitor that matches each key once, to a field index, through the
 //! non-generic `__field_index` it emits (read by `__private::KeySeed`), and reads each known key
 //! with one call to a shared generic reader (`__private::read_field`), so the code of a struct
-//! grows linearly with its fields and an optimized build stays fast. A wide struct is built from
+//! grows linearly with its fields and an optimized build stays fast. A constrained newtype field
+//! (or an `Option` of one) reads its raw value through the shared `__private::read_raw` and is
+//! checked after (`__private::Newtype`); the derive picks that reader through
+//! `__private::Reader`. A wide struct is built from
 //! values taken out of their slots one by one (see `Slot`). The visitor reads a
 //! `#[serde(flatten)]` map of additional properties key by key (`__private::read_additional`),
 //! where serde's derive buffers the whole object through its private `Content`. Why: DESIGN.md,
@@ -255,9 +258,10 @@ pub mod __private {
     /// Reads the value of the known key `key` into its field's `slot`; a key read before is a
     /// `duplicate field` error.
     ///
-    /// Every field of every struct reads through it (one copy per field type and input format),
-    /// so a struct's `visit_map` is a linear list of calls that an optimizing build compiles in
-    /// linear time; LLVM inlines it where the visitor is small.
+    /// Every field that is not a constrained newtype (or an `Option` of one) reads through it (one
+    /// copy per field type and input format), so a struct's `visit_map` is a linear list of calls
+    /// that an optimizing build compiles in linear time; LLVM inlines it where the visitor is
+    /// small.
     ///
     /// # Errors
     ///
@@ -272,6 +276,194 @@ pub mod __private {
         }
         slot.0 = Some(map.next_value()?);
         Ok(())
+    }
+
+    /// A constrained newtype (`json_schema_rs::constrained_newtype!` implements it): read as its
+    /// `Raw` value, then checked into the newtype by `check`, which no input format is generic
+    /// over.
+    pub trait Newtype: Sized {
+        /// What the newtype reads before it is checked: its inner type, the string a parsed
+        /// newtype is parsed from, or `integer::Integer` of an integer newtype's inner type.
+        type Raw: for<'de> Deserialize<'de>;
+
+        /// Validates `raw` (unless trusted) and wraps it.
+        ///
+        /// # Errors
+        ///
+        /// The schema's errors, or (for a parsed newtype) the parse error.
+        fn check(raw: Self::Raw) -> Result<Self, NewtypeError>;
+    }
+
+    /// Why a [`Newtype`] rejected its raw value; displays as the error it wraps.
+    #[derive(Debug)]
+    pub enum NewtypeError {
+        /// The schema rejected the value.
+        Invalid(crate::TypeValidationError),
+        /// A parsed newtype's string did not parse into its inner type.
+        Parse(de::value::Error),
+    }
+
+    impl fmt::Display for NewtypeError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Invalid(error) => fmt::Display::fmt(error, formatter),
+                Self::Parse(error) => fmt::Display::fmt(error, formatter),
+            }
+        }
+    }
+
+    impl From<crate::TypeValidationError> for NewtypeError {
+        fn from(error: crate::TypeValidationError) -> Self {
+            Self::Invalid(error)
+        }
+    }
+
+    /// The `Deserialize` of a constrained newtype: its raw value, checked.
+    ///
+    /// # Errors
+    ///
+    /// The raw value's error, or the check's as a custom error.
+    pub fn deserialize_newtype<'de, D: Deserializer<'de>, N: Newtype>(
+        deserializer: D,
+    ) -> Result<N, D::Error> {
+        let raw: N::Raw = Deserialize::deserialize(deserializer)?;
+        match N::check(raw) {
+            Ok(newtype) => Ok(newtype),
+            Err(error) => Err(newtype_error(error)),
+        }
+    }
+
+    /// A newtype's check error as the input format's error. Generic over the error type alone,
+    /// so it exists once per format, not once per newtype.
+    #[cold]
+    #[inline(never)]
+    fn newtype_error<E: de::Error>(error: NewtypeError) -> E {
+        E::custom(error)
+    }
+
+    /// Checks `raw` into `slot`. Not generic over the input format.
+    fn fill<N: Newtype>(raw: N::Raw, slot: &mut Slot<N>) -> Result<(), NewtypeError> {
+        slot.0 = Some(N::check(raw)?);
+        Ok(())
+    }
+
+    /// Checks `raw` (`None` for a `null`) into the slot of an `Option` of a newtype. Not generic
+    /// over the input format.
+    fn fill_option<N: Newtype>(
+        raw: Option<N::Raw>,
+        slot: &mut Slot<Option<N>>,
+    ) -> Result<(), NewtypeError> {
+        slot.0 = Some(match raw {
+            Some(raw) => Some(N::check(raw)?),
+            None => None,
+        });
+        Ok(())
+    }
+
+    /// The field type `T`, as a value whose methods choose how a field of that type is read:
+    /// `(&Reader::<T>::new()).read(map, slot, key)` resolves to [`ReadNewtypeField::read`] when
+    /// `T` is a [`Newtype`] or an `Option` of one, else to [`ReadField::read`] (method lookup
+    /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`).
+    pub struct Reader<T>(PhantomData<T>);
+
+    impl<T> Reader<T> {
+        /// The reader of a field of type `T`.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<T> Default for Reader<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// How a field of any type is read: through [`read_field`].
+    pub trait ReadField<'de, T> {
+        /// See [`read_field`].
+        ///
+        /// # Errors
+        ///
+        /// See [`read_field`].
+        fn read<A: MapAccess<'de>>(
+            &self,
+            map: &mut A,
+            slot: &mut Slot<T>,
+            key: &'static str,
+        ) -> Result<(), A::Error>;
+    }
+
+    impl<'de, T: Deserialize<'de>> ReadField<'de, T> for &Reader<T> {
+        #[inline]
+        fn read<A: MapAccess<'de>>(
+            &self,
+            map: &mut A,
+            slot: &mut Slot<T>,
+            key: &'static str,
+        ) -> Result<(), A::Error> {
+            read_field(map, slot, key)
+        }
+    }
+
+    /// How a newtype field (or an `Option` of one) is read: its raw value through
+    /// [`read_raw`], then checked by [`Newtype::check`].
+    pub trait ReadNewtypeField<'de, T> {
+        /// Like [`read_field`].
+        ///
+        /// # Errors
+        ///
+        /// Like [`read_field`], and the check's error as a custom error.
+        fn read<A: MapAccess<'de>>(
+            &self,
+            map: &mut A,
+            slot: &mut Slot<T>,
+            key: &'static str,
+        ) -> Result<(), A::Error>;
+    }
+
+    impl<'de, N: Newtype> ReadNewtypeField<'de, N> for Reader<N> {
+        #[inline]
+        fn read<A: MapAccess<'de>>(
+            &self,
+            map: &mut A,
+            slot: &mut Slot<N>,
+            key: &'static str,
+        ) -> Result<(), A::Error> {
+            let raw: N::Raw = read_raw(map, slot.0.is_some(), key)?;
+            fill(raw, slot).map_err(newtype_error)
+        }
+    }
+
+    impl<'de, N: Newtype> ReadNewtypeField<'de, Option<N>> for Reader<Option<N>> {
+        #[inline]
+        fn read<A: MapAccess<'de>>(
+            &self,
+            map: &mut A,
+            slot: &mut Slot<Option<N>>,
+            key: &'static str,
+        ) -> Result<(), A::Error> {
+            let raw: Option<N::Raw> = read_raw(map, slot.0.is_some(), key)?;
+            fill_option(raw, slot).map_err(newtype_error)
+        }
+    }
+
+    /// Reads the value of the known key `key` as `T`; `filled` (its field read before) is a
+    /// `duplicate field` error. A newtype field reads its raw value through it.
+    ///
+    /// # Errors
+    ///
+    /// `duplicate field` when `filled`, and the value's own error.
+    pub fn read_raw<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+        map: &mut A,
+        filled: bool,
+        key: &'static str,
+    ) -> Result<T, A::Error> {
+        if filled {
+            return Err(de::Error::duplicate_field(key));
+        }
+        map.next_value()
     }
 
     /// Reads the value of a key that is not a field into the map of additional properties, as a

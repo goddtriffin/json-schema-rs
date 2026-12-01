@@ -1,8 +1,10 @@
 //! Derive macro for `serde::Deserialize` on the structs codegen emits. The expansion is a map
 //! visitor whose code grows linearly with the struct's fields: every field reads through one
-//! call to the shared generic `json_schema_rs::generated_serde::__private::read_field`, and keys
-//! are matched once, by the non-generic `__field_index` it emits. Why: DESIGN.md, *Struct
-//! `Deserialize`*. The attributes it accepts: [`macro@crate::Deserialize`].
+//! call to the shared generic `json_schema_rs::generated_serde::__private::read_field` (a
+//! constrained newtype field, or an `Option` of one, to the shared reader of its raw value, picked
+//! by method lookup on `__private::Reader`), and keys are matched once, by the non-generic
+//! `__field_index` it emits. Why: DESIGN.md, *Struct `Deserialize`*. The attributes it accepts:
+//! [`macro@crate::Deserialize`].
 
 use crate::rename_rule::rename_rule_from_lit;
 use json_schema_rs::sanitizers::RenameRule;
@@ -281,7 +283,15 @@ fn field_tokens(
             let mut #slot: #private::Slot<#slot_ty> = #private::Slot::empty();
         },
         index_arm: quote! { #key => ::core::option::Option::Some(#index), },
-        arm: quote! { #pattern => #private::read_field(&mut __map, &mut #slot, #key)?, },
+        arm: if field.with.is_some() {
+            quote! { #pattern => #private::read_field(&mut __map, &mut #slot, #key)?, }
+        } else {
+            // `Reader`'s method lookup picks the newtype reader for a newtype field (or an
+            // `Option` of one), else `read_field`.
+            quote! {
+                #pattern => (&#private::Reader::<#slot_ty>::new()).read(&mut __map, &mut #slot, #key)?,
+            }
+        },
         value,
         init,
     }
@@ -371,6 +381,12 @@ fn render(
         &mut wrappers,
         &mut inits,
     );
+    // The traits whose methods `Reader` resolves to, in scope for the fields that use it.
+    let readers: TokenStream2 = if fields.iter().any(|field: &&FieldSpec| field.with.is_none()) {
+        quote! { use #private::{ReadField as _, ReadNewtypeField as _}; }
+    } else {
+        TokenStream2::new()
+    };
     let field: TokenStream2 = if arms.is_empty() {
         quote! { #private::Key::Field(_) => {} }
     } else {
@@ -414,6 +430,7 @@ fn render(
                         self,
                         mut __map: __A,
                     ) -> ::core::result::Result<#name, __A::Error> {
+                        #readers
                         #(#slots)*
                         #additional
                         while let ::core::option::Option::Some(__key) =
@@ -739,12 +756,13 @@ mod tests {
             "-> :: core :: fmt :: Result { __formatter . write_str (\"struct Pet\") } ",
             "fn visit_map < __A : :: serde :: de :: MapAccess < 'de >> (self , mut __map : __A ,) ",
             "-> :: core :: result :: Result < Pet , __A :: Error > { ",
+            "use :: json_schema_rs :: generated_serde :: __private :: { ReadField as _ , ReadNewtypeField as _ } ; ",
             "let mut __field0 : :: json_schema_rs :: generated_serde :: __private :: Slot < String > = :: json_schema_rs :: generated_serde :: __private :: Slot :: empty () ; ",
             "let mut __field1 : :: json_schema_rs :: generated_serde :: __private :: Slot < __DeserializeWith1 > = :: json_schema_rs :: generated_serde :: __private :: Slot :: empty () ; ",
             "while let :: core :: option :: Option :: Some (__key) = ",
             ":: serde :: de :: MapAccess :: next_key_seed (& mut __map , :: json_schema_rs :: generated_serde :: __private :: KeySeed (__field_index) ,) ? { ",
             "match __key { :: json_schema_rs :: generated_serde :: __private :: Key :: Field (__index) => match __index { ",
-            "0usize => :: json_schema_rs :: generated_serde :: __private :: read_field (& mut __map , & mut __field0 , \"name\") ? , ",
+            "0usize => (& :: json_schema_rs :: generated_serde :: __private :: Reader :: < String > :: new ()) . read (& mut __map , & mut __field0 , \"name\") ? , ",
             "_ => :: json_schema_rs :: generated_serde :: __private :: read_field (& mut __map , & mut __field1 , \"age-years\") ? , } ",
             ":: json_schema_rs :: generated_serde :: __private :: Key :: Unknown (_) => :: json_schema_rs :: generated_serde :: __private :: skip_value (& mut __map) ? , } } ",
             ":: core :: result :: Result :: Ok (Pet { ",
