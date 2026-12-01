@@ -11,22 +11,23 @@
 //!
 //! # Trusted deserialization
 //!
-//! Each value is validated once per entry point (#86). Deserialization that runs right after its
-//! value passed validation is *trusted*: the deserialization in [`TypeValidators::deserialize`]
-//! (a type's `TryFrom<serde_json::Value>`, after the whole instance is validated) and a union
-//! variant's in [`TypeValidators::deserialize_union`] (after the value satisfied the variant's
-//! schema). Inside it, a constrained newtype's `Deserialize` skips its check
-//! ([`TypeValidators::read_newtype`]) and a union takes the first variant its value satisfies:
-//! a valid parent guarantees both, since codegen never gives a child type a narrower schema than
-//! a valid parent allows at its position (#107). The scope is a thread-local depth, entered and
-//! left around those deserializations only, so a plain `serde_json::from_str` of a generated type
-//! still checks every newtype and union it reads.
+//! Each value is validated once per entry point (DESIGN.md, *Each value validated once per entry
+//! point*). Deserialization that runs right after its value passed validation is *trusted*: the
+//! deserialization in [`TypeValidators::deserialize`] (a type's `TryFrom<serde_json::Value>`,
+//! after the whole instance is validated) and a union variant's in
+//! [`TypeValidators::deserialize_union`] (after the value satisfied the variant's schema). Inside
+//! it, a constrained newtype's `Deserialize` skips its check ([`TypeValidators::read_newtype`])
+//! and a union takes the first variant its value satisfies: a valid parent guarantees both, since
+//! codegen never gives a child type a narrower schema than a valid parent allows at its position.
+//! The scope is a thread-local depth, entered and left around those deserializations only, so a
+//! plain `serde_json::from_str` of a generated type still checks every newtype and union it
+//! reads.
 //!
 //! # Union choices
 //!
 //! The validation in [`TypeValidators::deserialize`] records which branch each `anyOf` / `oneOf`
 //! chose for each object or array it was evaluated on, keyed by the value's address and the
-//! union's (#128). The instance is then read from a [`ValueRef`] over it rather than moved, so
+//! union's. The instance is then read from a [`ValueRef`] over it rather than moved, so
 //! addresses stay valid: a union's `Deserialize` asks for its value's address
 //! (`deserialize_newtype_struct` with a private name, which any other deserializer passes
 //! through) and reads the recorded variant directly, without evaluating any variant again. A
@@ -486,7 +487,7 @@ impl<'a> TypeValidators<'a> {
         }
     }
 
-    /// Parses and compiles the embedded schemas now (the first validation does it otherwise).
+    /// Parses and compiles the embedded schemas (otherwise the first validation does).
     ///
     /// # Errors
     ///
@@ -618,8 +619,12 @@ impl<'a> TypeValidators<'a> {
     ///
     /// # Errors
     ///
-    /// [`TypeValidationError::Json`] when `value` does not serialize; otherwise every error the
-    /// schema's validator reports.
+    /// [`TypeValidationError::Json`] when `value` does not serialize; otherwise see
+    /// [`TypeValidators::validate`].
+    ///
+    /// # Panics
+    ///
+    /// When `index` is not a type of these validators.
     pub fn validate_parsed<T: Serialize>(
         &self,
         index: usize,
@@ -651,21 +656,29 @@ impl<'a> TypeValidators<'a> {
         self.validate_newtype(index, value)
     }
 
-    /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the value once (buffered
-    /// as a [`Value`]) and returns the first variant, in order, whose schema the value satisfies
-    /// (for `oneOf`, the one) and that `read` deserializes; `read(position, value)` deserializes
-    /// the variant at `position` in `variants` (type indexes). Each variant is read trusted, since
-    /// its schema just accepted the value; a union read trusted takes the first variant that
-    /// matches without checking that no other does (see the module docs, *Trusted
+    /// The `Deserialize` of a generated `anyOf` / `oneOf` union: reads the variant the
+    /// validation that accepted the value recorded for it, when there is one (see the module
+    /// docs, *Union choices*). Otherwise reads the value once (buffered as a [`Value`]) and
+    /// returns the first variant, in order, whose schema the value satisfies (for `oneOf`, the
+    /// one) and that [`UnionVariants::read_variant`] deserializes; the variant at `position` in
+    /// `variants` (type indexes) is read with that `position`. Each variant is read trusted,
+    /// since its schema just accepted the value; a union read trusted takes the first variant
+    /// that matches without checking that no other does (see the module docs, *Trusted
     /// deserialization*). An `anyOf` evaluates its variants in order and stops at the first that
     /// matches and reads.
     ///
     /// # Errors
     ///
-    /// When the variants do not match as the keyword requires (none, or for `oneOf` more than
-    /// one): the errors of validating the value as type `union` (the union's own schema, which
-    /// reports why), or [`TypeValidationError::UnionMismatch`] when `union` is `None`; `<value> does not deserialize into a <name> variant whose schema it
-    /// satisfies` when variants match but none deserializes.
+    /// A `D::Error` made with [`de::Error::custom`](serde::de::Error::custom) from:
+    /// - when the variants do not match as the keyword requires (none, or for `oneOf` more than
+    ///   one), the errors of validating the value as type `union` (the union's own schema, which
+    ///   reports why), or [`TypeValidationError::UnionMismatch`] when `union` is `None`;
+    /// - [`TypeValidationError::Schema`] when the embedded schemas cannot be used;
+    /// - `<value> does not deserialize into a <name> variant whose schema it satisfies` when
+    ///   variants match but none deserializes.
+    ///
+    /// The errors of `deserializer`, and of reading a recorded variant, are returned as they
+    /// are.
     ///
     /// # Panics
     ///

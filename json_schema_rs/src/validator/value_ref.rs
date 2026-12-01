@@ -1,6 +1,6 @@
 //! A deserializer over a borrowed [`Value`] that tells a generated union which value it is
 //! reading, so the union can look up the branch the validation that just accepted the instance
-//! chose for it (#128).
+//! chose for it (see [`generated`](super::generated), *Union choices*).
 //!
 //! `serde_json`'s own `&Value` deserializer hands children out as plain `&Value`s, and a moved
 //! (`from_value`) instance has no stable addresses at all. [`ValueRef`] wraps every value it

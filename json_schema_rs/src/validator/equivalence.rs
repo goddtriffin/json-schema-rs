@@ -11,8 +11,8 @@
 //! split by the children's classes until nothing splits. Evaluation is a function of a node's
 //! content and its children's evaluation, so equivalent nodes give every instance the same
 //! verdict, errors and annotations, through cycles too. A node's own target URI is not part of
-//! it: an entry is evaluated from its own frame, where no `$ref` has been crossed yet, and a
-//! `$ref` edge carries its target's URI.
+//! it: an entry is evaluated from its own frame, before any `$ref` is crossed, and a `$ref`
+//! edge carries its target's URI.
 //!
 //! A schema that tracks the dynamic scope (`$dynamicRef`, `$recursiveRef`) is left out: there a
 //! node's evaluation also depends on the resources it is reached through.

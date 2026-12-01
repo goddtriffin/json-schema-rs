@@ -3906,7 +3906,7 @@ fn escaped_pointer_segments_round_trip() {
     assert_eq!(expected, actual);
 }
 
-// --- Review fixes: dynamic re-entry, unknown formats, raw keyword shapes ---
+// --- Dynamic re-entry, unknown formats, raw keyword shapes ---
 
 /// A `$ref` re-entered at the same instance after the dynamic scope gained a resource declaring
 /// the anchor resolves `$dynamicRef` elsewhere, so it is not a loop: the second visit passes.
@@ -5727,8 +5727,8 @@ fn without_content_encoding_makes_built_in_encoding_an_annotation() {
     assert_eq!(expected, actual);
 }
 
-/// A media type under an encoding that is no longer decoded cannot be read, so it is not
-/// checked either.
+/// A media type under an encoding the builder removes cannot be read, so it is not checked
+/// either.
 #[test]
 fn without_content_encoding_leaves_media_type_beside_it_unchecked() {
     let builder: CompiledSchemaBuilder =

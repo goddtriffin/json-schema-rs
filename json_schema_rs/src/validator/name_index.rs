@@ -3,10 +3,10 @@
 //! keeps one of its strings.
 //!
 //! The evaluator looks up every member of an object it checks against `properties` and
-//! `additionalProperties`, and every string it checks against an `enum`. A binary search over the sorted names costs a call to `memcmp` and a
-//! mispredicted branch per step; the index costs one multiply and, nearly always, one probe whose
-//! head comparison decides without reading the name. A short list skips the index: its heads are
-//! compared in turn.
+//! `additionalProperties`, and every string it checks against an `enum`. A binary search over
+//! the sorted names costs a call to `memcmp` and a mispredicted branch per step; the index costs
+//! one multiply and, nearly always, one probe whose head comparison decides without reading the
+//! name. A short list skips the index: its heads are compared in turn.
 
 use super::compiled::NodeId;
 
@@ -72,9 +72,9 @@ impl Head {
     }
 }
 
-/// An index over names, each found by its position (a name given twice, at its first). It keeps only the names' heads:
-/// the caller owns the names and gives the index the name at a position when a long name needs
-/// its middle bytes compared, so an index adds no copy of its names.
+/// An index over names, each found by its position (a name given twice, at its first). It keeps
+/// only the names' heads: the caller owns the names and gives the index the name at a position
+/// when a long name needs its middle bytes compared, so an index adds no copy of its names.
 #[derive(Debug, PartialEq)]
 pub(crate) struct NameIndex {
     heads: Box<[Head]>,

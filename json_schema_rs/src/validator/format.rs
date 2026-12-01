@@ -887,7 +887,8 @@ fn nfc_in_place(label: &mut [char; LABEL_BUFFER_LEN], len: usize) -> Option<usiz
     Some(composed_len)
 }
 
-/// The full canonical decomposition of `character`; a code point that is its own decomposition or a Hangul syllable is written to `scratch`.
+/// The full canonical decomposition of `character`; a code point that is its own decomposition
+/// or a Hangul syllable is written to `scratch`.
 fn canonical_decomposition(character: char, scratch: &mut [char; 3]) -> &[char] {
     let code_point: u32 = u32::from(character);
     if let Some(syllable) = code_point
@@ -1196,9 +1197,10 @@ fn is_ucschar_or_iprivate(character: char) -> bool {
 
 /// RFC 6570 level 4 URI template: literals (printable ASCII other than space, `"`, `%`, `<`,
 /// `>`, `\`, `^`, the backtick, `{`, `|` and `}`, plus `ucschar` / `iprivate` and
-/// percent-encodings; `'` is a literal since Verified Errata 6937 to section 2.1) and `{` expressions `}` of an optional operator
-/// and comma-separated variables, each a dotted name of `ALPHA` / `DIGIT` / `_` / percent-encoded
-/// characters with an optional `:1-9999` prefix or `*` explode modifier.
+/// percent-encodings; `'` is a literal under Verified Errata 6937 to section 2.1) and `{`
+/// expressions `}` of an optional operator and comma-separated variables, each a dotted name of
+/// `ALPHA` / `DIGIT` / `_` / percent-encoded characters with an optional `:1-9999` prefix or `*`
+/// explode modifier.
 fn is_valid_uri_template(value: &str) -> bool {
     let bytes: &[u8] = value.as_bytes();
     let mut at: usize = 0;
