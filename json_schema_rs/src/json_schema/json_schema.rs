@@ -1,4 +1,4 @@
-//! In-memory representation of JSON Schema for codegen.
+//! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
@@ -29,7 +29,8 @@ fn skip_required(v: &Option<Vec<String>>) -> bool {
     v.as_ref().is_none_or(Vec::is_empty)
 }
 
-/// Returns true when a defs/definitions map should be omitted from serialized output (None or empty).
+/// Returns true when a defs/definitions map should be omitted from serialized output (None or
+/// empty).
 #[expect(clippy::ref_option)]
 fn skip_defs_map(v: &Option<BTreeMap<String, Schema>>) -> bool {
     v.as_ref().is_none_or(BTreeMap::is_empty)
@@ -144,6 +145,9 @@ impl Schema {
     /// - [`JsonSchemaParseError::Serde`] on invalid JSON, a type mismatch, or an invalid keyword
     ///   value (e.g. `"minLength": 2.5`). The model reports only its first such error, after
     ///   any of the above; invalid JSON is the only error;
+    /// - [`JsonSchemaParseError::Metaschema`] for each way the document fails its metaschema,
+    ///   under [`MetaschemaCheck::Validate`]. Only the `UnknownField` errors are kept beside
+    ///   them, and the model is not built (no `InvalidKeywordValue` or `Serde` error);
     /// - [`JsonSchemaParseError::UnknownSchemaUri`] alone, when `$schema` is unrecognised under
     ///   [`UnknownSchemaUri::Reject`](super::UnknownSchemaUri::Reject).
     pub fn new_from_str(json: &str, settings: &JsonSchemaSettings) -> JsonSchemaParseResult<Self> {
@@ -175,7 +179,7 @@ impl Schema {
         parse_value(Cow::Borrowed(value), settings)
     }
 
-    /// [`Schema::new_from_serde_value`] for a value the caller no longer needs: its strings move
+    /// [`Schema::new_from_serde_value`] for a value the caller does not need: its strings move
     /// into the model and its maps are freed as they are read, so the two are never both whole.
     pub(crate) fn new_from_owned_serde_value(
         value: serde_json::Value,
@@ -389,7 +393,8 @@ impl<'de> DeserializeSeed<'de> for NonNegativeInteger {
 /// in [`extensions`](Self::extensions), so parsing then serializing loses nothing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct JsonSchema {
-    /// Declares the JSON Schema dialect (meta-schema URI). When present, stored and round-tripped; used for draft inference when no explicit spec version is set.
+    /// The `$schema` keyword: the metaschema URI that selects the document's draft, unless the
+    /// settings force one ([`JsonSchemaSettings::forced_spec_version`]).
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
 
@@ -400,7 +405,8 @@ pub struct JsonSchema {
     #[serde(rename = "$id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
-    /// Direct schema reference (applicator). Stored and round-tripped. Only fragment-only `#...` refs are resolved by this crate.
+    /// The `$ref` keyword: a URI reference to another schema, as written. The
+    /// [`Registry`](super::Registry) resolves it against the base URI of its resource.
     #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub ref_: Option<String>,
 
@@ -417,13 +423,14 @@ pub struct JsonSchema {
     #[serde(skip_serializing_if = "skip_defs_map")]
     pub definitions: Option<BTreeMap<String, Schema>>,
 
-    /// Object properties. Default empty; `null` reads as empty. Use `BTreeMap` for stable ordering.
+    /// The `properties` keyword: the schema of each named property. Empty when absent; `null`
+    /// reads as empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, Schema>,
 
-    /// Schema for the values of properties not in `properties` (we do not implement
-    /// `patternProperties`, so "additional" means any key not in `properties`). `None` when
-    /// absent, which allows them like `true`; `false` forbids them.
+    /// The `additionalProperties` keyword: the schema for the values of properties that neither
+    /// `properties` nor `patternProperties` covers. `None` when absent, which allows them like
+    /// `true`; `false` forbids them.
     #[serde(
         rename = "additionalProperties",
         skip_serializing_if = "Option::is_none"
@@ -434,57 +441,59 @@ pub struct JsonSchema {
     #[serde(skip_serializing_if = "skip_required")]
     pub required: Option<Vec<String>>,
 
-    /// Used for struct naming when present (`PascalCase`).
+    /// The `title` annotation: a short name for the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 
-    /// Human-readable description. Codegen emits it as Rust doc comments (struct, enum, or field).
+    /// The `description` annotation: a human-readable explanation of the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    /// Schema-only comment (draft-07+). Stored and round-tripped; not used for validation or user-facing docs.
+    /// The `$comment` keyword (draft 7+): a note for schema maintainers. It does not affect
+    /// validation and is not an annotation.
     #[serde(rename = "$comment", skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 
-    /// Allowed values for the instance (JSON Schema `enum`). When present and non-empty, instance must equal one of these. Codegen uses only string-only enums.
+    /// The `enum` keyword: the instance must equal one of these values.
     #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
     pub enum_values: Option<Vec<serde_json::Value>>,
 
-    /// Single allowed value for the instance (JSON Schema `const`, draft-06+). When present, instance must equal this value (numbers by value: `1` equals `1.0`). `"const": null` is `Some(Value::Null)`. Codegen uses only string const (single-variant enum).
+    /// The `const` keyword (draft 6+): the instance must equal this value (numbers by value: `1`
+    /// equals `1.0`). `"const": null` is `Some(Value::Null)`.
     #[serde(rename = "const", skip_serializing_if = "Option::is_none")]
     pub const_value: Option<serde_json::Value>,
 
-    /// Schema for all array elements. Single-schema form only; the array form (tuple typing,
-    /// drafts 4 to 2019-09) is a parse error.
+    /// The `items` keyword in its single-schema form: the schema of every array element. The
+    /// array form (tuple typing, drafts 4 to 2019-09) is kept in
+    /// [`extensions`](Self::extensions) under `items`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Schema>,
 
-    /// When true, all array elements must be unique (JSON equality). Array-only; used by validator and codegen (`HashSet` when applicable).
+    /// The `uniqueItems` keyword: when `true`, the elements of an array instance must be unique
+    /// (JSON equality).
     #[serde(rename = "uniqueItems", skip_serializing_if = "Option::is_none")]
     pub unique_items: Option<bool>,
 
-    /// Minimum number of array elements. Array-only; used by validator and codegen (emitted as field attribute).
+    /// The `minItems` keyword: the minimum number of elements of an array instance.
     #[serde(rename = "minItems", skip_serializing_if = "Option::is_none")]
     pub min_items: Option<u64>,
 
-    /// Maximum number of array elements. Array-only; used by validator and codegen (emitted as field attribute).
+    /// The `maxItems` keyword: the maximum number of elements of an array instance.
     #[serde(rename = "maxItems", skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u64>,
 
     /// Inclusive lower bound for numeric instances, held exactly as written (an integer stays an
-    /// integer). Used for validation and for codegen type selection.
+    /// integer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<serde_json::Number>,
 
-    /// Inclusive upper bound for numeric instances, held exactly as written. Used for validation
-    /// and for codegen type selection.
+    /// Inclusive upper bound for numeric instances, held exactly as written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximum: Option<serde_json::Number>,
 
     /// Exclusive lower bound for numeric instances (draft 6+ form). A draft-4 document's boolean
     /// `exclusiveMinimum: true` is read at parse time as this bound with `minimum`'s value (see
-    /// [`ExclusiveBounds`](super::ExclusiveBounds)). Used for validation and codegen type
-    /// selection.
+    /// [`ExclusiveBounds`]).
     #[serde(rename = "exclusiveMinimum", skip_serializing_if = "Option::is_none")]
     pub exclusive_minimum: Option<serde_json::Number>,
 
@@ -495,48 +504,51 @@ pub struct JsonSchema {
 
     /// A numeric instance must be an integer multiple of this value (decided exactly; see
     /// DESIGN.md, *multipleOf*). Parsing rejects zero and negative values, which every draft
-    /// forbids. Used for validation.
+    /// forbids.
     #[serde(rename = "multipleOf", skip_serializing_if = "Option::is_none")]
     pub multiple_of: Option<serde_json::Number>,
 
-    /// Minimum string length in Unicode code points. String-only; used by validator and codegen.
+    /// The `minLength` keyword: the minimum length of a string instance, in Unicode code points.
     #[serde(rename = "minLength", skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u64>,
 
-    /// Maximum string length in Unicode code points. String-only; used by validator and codegen.
+    /// The `maxLength` keyword: the maximum length of a string instance, in Unicode code points.
     #[serde(rename = "maxLength", skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u64>,
 
-    /// ECMA 262 regex pattern; string instance is valid if the pattern matches anywhere in the string. String-only; used by validator and codegen.
+    /// The `pattern` keyword: an ECMA 262 regular expression; a string instance is valid when the
+    /// pattern matches anywhere in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
 
-    /// Format annotation for string instances (e.g. "uuid"). When the `uuid` feature is enabled,
-    /// `"uuid"` drives type selection in codegen and format validation.
+    /// The `format` keyword: the name of a semantic format (e.g. `"uuid"`). Whether it asserts
+    /// or only annotates follows the dialect's [`FormatMode`](super::FormatMode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
 
-    /// Default value (meta-data/annotation). Does not affect validation. Codegen uses it for `#[serde(default)]` or default functions.
+    /// The `default` annotation: a default value for the instance. It does not affect
+    /// validation.
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     pub default_value: Option<serde_json::Value>,
 
-    /// Deprecation flag (meta-data/annotation, draft 2019-09+). When true, indicates the instance or property should not be used. Does not affect validation. Codegen emits `#[deprecated]` on the corresponding Rust field or type.
+    /// The `deprecated` annotation (draft 2019-09+): when `true`, the instance should not be
+    /// used. It does not affect validation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
 
-    /// Example values (meta-data/annotation, draft-06+). Does not affect validation. Stored and round-tripped; not emitted as Rust.
+    /// The `examples` annotation (draft 6+): example instances. It does not affect validation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub examples: Option<Vec<serde_json::Value>>,
 
-    /// allOf: instance must validate against every subschema. Stored as-is at ingestion; validator validates each; codegen merges on-the-fly.
+    /// The `allOf` keyword: the instance must be valid against every subschema.
     #[serde(rename = "allOf", skip_serializing_if = "skip_schema_list")]
     pub all_of: Option<Vec<Schema>>,
 
-    /// anyOf: instance must validate against at least one subschema. Stored as-is at ingestion; validator and codegen (union enum) use it. Not emitted by reverse codegen.
+    /// The `anyOf` keyword: the instance must be valid against at least one subschema.
     #[serde(rename = "anyOf", skip_serializing_if = "skip_schema_list")]
     pub any_of: Option<Vec<Schema>>,
 
-    /// oneOf: instance must validate against exactly one subschema. Stored as-is at ingestion; validator and codegen (union enum) use it. Not emitted by reverse codegen.
+    /// The `oneOf` keyword: the instance must be valid against exactly one subschema.
     #[serde(rename = "oneOf", skip_serializing_if = "skip_schema_list")]
     pub one_of: Option<Vec<Schema>>,
 
@@ -807,8 +819,8 @@ impl RawSchema<'_> {
 /// needs a draft-4 shape normalised (an `id` key, or a boolean `exclusiveMinimum` /
 /// `exclusiveMaximum`, which the model cannot hold) or its count keywords checked under
 /// [`IntegerSemantics::Lexical`] (the model stores `2.0` as `2`, so the written form is gone);
-/// strict parsing, and those cases, go through a [`Value`] so the dialect is known before the
-/// model is built.
+/// strict parsing, the metaschema check, and those cases go through a [`Value`] so the dialect
+/// is known before the model is built.
 fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaParseResult<Schema> {
     // Strict keys and the metaschema check read the document as a `Value`.
     if !settings.disallow_unknown_fields && settings.metaschema_check == MetaschemaCheck::Skip {
@@ -1069,7 +1081,7 @@ fn check_keywords(
     errors
 }
 
-/// One step of the strict key walk's path: a segment and the step it extends (`None` = root).
+/// One step of the key walk's path: a segment and the step it extends (`None` = root).
 struct PathStep<'a> {
     parent: Option<usize>,
     segment: PathSegment<'a>,
@@ -1327,8 +1339,8 @@ fn contains_count_key(text: &str) -> bool {
 /// is kept as the bound it states.
 ///
 /// Only schema positions are visited (from the dialect's keyword table), so a property named
-/// `exclusiveMinimum` is left alone. An embedded schema resource with its own `$schema` is normalised by its
-/// own draft's rules (see [`embedded_dialect`]). Iterative.
+/// `exclusiveMinimum` is left alone. An embedded schema resource with its own `$schema` is
+/// normalised by its own draft's rules (see [`embedded_dialect`]). Iterative.
 fn normalize_draft4_shapes(root: &mut Value, dialect: Dialect, settings: &JsonSchemaSettings) {
     let mut stack: Vec<(&mut Value, Dialect)> = vec![(root, dialect)];
     let mut is_root: bool = true;
@@ -1480,8 +1492,6 @@ impl JsonSchema {
         )
     }
 }
-
-// TryFrom: parse a document with default settings
 
 /// Parses a JSON Schema document from a string using default [`JsonSchemaSettings`]. For custom
 /// settings, use [`Schema::new_from_str`].

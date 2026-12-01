@@ -16,8 +16,9 @@ pub type JsonSchemaParseErrors = ErrorList<JsonSchemaParseError>;
 pub enum JsonSchemaParseError {
     /// JSON or serde error (invalid JSON, wrong types, etc.).
     Serde(serde_json::Error),
-    /// Strict ingestion was enabled and a schema object has a key that the document's draft
-    /// does not define as a keyword.
+    /// Strict ingestion is enabled
+    /// ([`disallow_unknown_fields`](crate::JsonSchemaSettings::disallow_unknown_fields)) and a
+    /// schema object has a key that the document's draft does not define as a keyword.
     UnknownField {
         /// The unknown key.
         key: String,

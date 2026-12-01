@@ -20,8 +20,8 @@ pub enum SpecVersion {
 impl SpecVersion {
     /// Returns the canonical meta-schema URI for this draft (e.g. for use in `$schema`).
     ///
-    /// URIs match the local specs (draft-00 through 2020-12). Drafts 00–02 used
-    /// hyper-schema URIs; draft-03 onward use schema# or draft/YYYY-MM/schema.
+    /// URIs match the local specs (draft-00 through 2020-12). Drafts 00–02 have hyper-schema
+    /// URIs; draft-03 onward have `schema#` or `draft/YYYY-MM/schema`.
     #[must_use]
     pub fn schema_uri(self) -> &'static str {
         match self {

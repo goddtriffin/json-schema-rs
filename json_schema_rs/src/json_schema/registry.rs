@@ -11,8 +11,8 @@
 //!    positions are the typed fields of [`JsonSchema`] plus, inside [`JsonSchema::extensions`],
 //!    the keywords whose value holds subschemas in the resource's [`Dialect`] keyword table;
 //!    an unknown keyword is not a schema position, so an `$id` inside it is not an identifier.
-//! 2. **Resolution.** Each `$ref` is resolved against its resource's base URI (RFC 3986,
-//!    [`Uri::resolve`]); the fragment is a JSON Pointer from the target resource's root or an
+//! 2. **Resolution.** Each `$ref` is resolved against its resource's base URI (RFC 3986
+//!    §5.2); the fragment is a JSON Pointer from the target resource's root or an
 //!    anchor name. A URI that no loaded document defines waits until every `$ref` of the
 //!    documents loaded so far is resolved (a pointer `$ref` there into an unknown keyword may
 //!    still declare it), then is loaded: an embedded standard metaschema, a document given to
@@ -700,7 +700,8 @@ enum Step<'r> {
     Typed(SchemaRef<'r>),
     /// A raw value at a schema position.
     RawSchema(&'r Value),
-    /// A raw value whose subschema positions follow `position` (one more segment selects one).
+    /// A raw keyword value (an array or a map) whose entries are schema positions: one more
+    /// segment selects one.
     RawContainer(&'r Value),
     /// A raw value of a keyword the dialect defines with no subschemas (`enum`, `const`,
     /// `examples`, `default`, ...), or inside one: data, never a schema position.
@@ -876,9 +877,8 @@ pub struct Registry<'a> {
     detached: Vec<Schema>,
     resources: Vec<Resource>,
     /// The custom metaschemas a document's `$schema` named (and the ones their own `$schema`
-    /// named in turn), each read only for its `$vocabulary` and base draft: retrieval URI and
-    /// root, in the order they were loaded.
-    /// The strict spelling ([`strict_spelling`]) is kept next to the URI.
+    /// named in turn), each read only for its `$vocabulary` and base draft: retrieval URI, its
+    /// strict spelling ([`strict_spelling`]) and root, in the order they were loaded.
     metaschemas: Vec<(Uri, Option<Box<str>>, Arc<Schema>)>,
 }
 
@@ -890,7 +890,7 @@ struct PendingRef {
     origin: RefOrigin,
 }
 
-/// What [`Builder::resolve_pending`] does with a `$ref` to a URI no resource has yet.
+/// What [`Builder::resolve_pending`] does with a `$ref` to a URI no resource has.
 #[derive(Clone, Copy)]
 enum RefStep {
     /// Defer it: a pointer `$ref` still queued may enter the unknown keyword that declares it.
@@ -1069,13 +1069,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         // Failed `$ref`s whose location is still to be found: (error index, walk, visit).
         let mut unlocated: Vec<(usize, usize, usize)> = Vec::new();
-        // A `$ref` to a URI no resource has yet is deferred; one is taken back, loading what it
+        // A `$ref` to a URI no resource has is deferred; one is taken back, loading what it
         // names, only once every `$ref` of the documents at hand is resolved, so a pointer `$ref`
-        // in them entering an unknown keyword declares its ids first whatever the order (#388).
-        // One whose document cannot be loaded is parked, not reported: a pointer `$ref` in a
-        // document loaded later may still declare its URI, which sends it back to `pending`
-        // (#412). Those still parked once nothing else is left are reported, in parking order.
-        // Each `$ref` is deferred, parked and reported at most once.
+        // in them entering an unknown keyword declares its ids first whatever the order. One
+        // whose document cannot be loaded is parked, not reported: a pointer `$ref` in a document
+        // loaded later may still declare its URI, which sends it back to `pending`. Those still
+        // parked once nothing else is left are reported, in parking order. Each `$ref` is
+        // deferred, parked and reported at most once.
         let mut reported: usize = 0;
         loop {
             let (pending, step): (PendingRef, RefStep) =
@@ -1239,8 +1239,6 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         dialect
     }
 
-    /// Fetches and parses the document at `uri` (embedded metaschema, given document, or
-    /// retriever), once. `draft` pins the draft of a document without `$schema`.
     /// The custom metaschema at `uri`: a parsed document given to the builder under that URI or
     /// root `$id` (an input or a resource), else retrieved like any document.
     fn load_metaschema(&mut self, uri: &Uri) -> Result<Arc<Schema>, RegistryError> {
@@ -1269,6 +1267,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
     }
 
+    /// Fetches and parses the document at `uri` (embedded metaschema, given document, or
+    /// retriever), once. `draft` pins the draft of a document without `$schema`.
     fn fetch(
         &mut self,
         uri: &Uri,
@@ -1376,7 +1376,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             refs: HashMap::new(),
         });
         if !duplicate {
-            // `$ref`s parked for this URI resolve now.
+            // `$ref`s parked for this URI go back to `pending`.
             if !self.parked_by_uri.is_empty()
                 && let Some(waiting) = self.parked_by_uri.remove(&uri)
             {
@@ -1635,7 +1635,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     }
 
     /// Resolves one queued `$ref` (once per resource and `$ref` string). When no resource has
-    /// its URI yet, `step` says what happens: see [`RefStep`].
+    /// its URI, `step` says what happens: see [`RefStep`].
     fn resolve_pending(&mut self, pending: PendingRef, step: RefStep) -> Result<(), RegistryError> {
         if self.registry.resources[pending.scope.0]
             .refs
@@ -1651,7 +1651,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             Ok(target_uri) => {
                 let resource_uri: Uri = without_fragment(target_uri);
                 let known: Option<Scope> = self.by_uri.get(&resource_uri).copied();
-                // No resource has the URI yet. A pointer `$ref` resolved later may still enter
+                // No resource has the URI. A pointer `$ref` resolved later may still enter
                 // the unknown keyword that declares it, so wait until the documents at hand have
                 // no `$ref` left before loading, and until nothing else is left before reporting
                 // a failed load.
@@ -1763,7 +1763,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     Some(RegistryDocumentKind::Parsed),
                 );
             }
-            // Added already, yet not under this URI: its `$id` was a duplicate.
+            // Added already, but not under this URI: its `$id` is a duplicate.
             Some(_) => {}
             None => {
                 let schema: Arc<Schema> = self
@@ -1887,8 +1887,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// shows it is one, in the dialect of `scope`.
     ///
     /// Each verdict is kept by the object's address and the dialect, so `$ref`s walking through
-    /// the same large container do not rescan its keys each time (#420). The documents are
-    /// never moved or dropped while the registry is built, so an address names one object.
+    /// the same large container do not rescan its keys each time. The documents are never moved
+    /// or dropped while the registry is built, so an address names one object.
     fn classify<'r>(&mut self, step: Step<'r>, scope: Scope) -> Step<'r> {
         let Step::RawUnknown(value @ Value::Object(o)) = step else {
             return step;
@@ -2450,8 +2450,8 @@ impl<'a> Registry<'a> {
         self.resources[scope.0].dialect
     }
 
-    /// The base URI of the resource `scope` is in, normalised and written as a strict URI
-    /// (RFC 3987 §3.1: `https://example.com/%C3%BC.json` for the `$id` `https://example.com/ü.json`).
+    /// The base URI of the resource `scope` is in, normalised and written as a strict URI (RFC
+    /// 3987 §3.1: `https://example.com/%C3%BC.json` for the `$id` `https://example.com/ü.json`).
     #[must_use]
     pub fn base_uri(&self, scope: Scope) -> &str {
         self.resources[scope.0].strict_uri()
