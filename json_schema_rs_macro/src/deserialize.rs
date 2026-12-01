@@ -2,9 +2,9 @@
 //! visitor whose code grows linearly with the struct's fields: every field reads through one
 //! call to the shared generic `json_schema_rs::generated_serde::__private::read_field` (a
 //! constrained newtype field, or an `Option` of one, to the shared reader of its raw value, picked
-//! by method lookup on `__private::Reader`), and keys
-//! are matched once, by the non-generic `__field_index` it emits. Why: DESIGN.md, *Struct
-//! `Deserialize`*. The attributes it accepts: [`macro@crate::Deserialize`].
+//! by method lookup on `__private::Reader`), and keys are matched once, by the non-generic
+//! `__field_index` it emits. Why: DESIGN.md, *Struct `Deserialize`*. The attributes it accepts:
+//! [`macro@crate::Deserialize`].
 
 use crate::rename_rule::rename_rule_from_lit;
 use json_schema_rs::sanitizers::RenameRule;

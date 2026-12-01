@@ -4,10 +4,10 @@
 //! expansion is a map visitor that matches each key once, to a field index, through the
 //! non-generic `__field_index` it emits (read by `__private::KeySeed`), and reads each known key
 //! with one call to a shared generic reader (`__private::read_field`), so the code of a struct
-//! grows linearly with its fields and an optimized build stays fast. A constrained newtype field (or an
-//! `Option` of one) reads its raw value through the shared `__private::read_raw` and is checked
-//! after (`__private::Newtype`), so its reading code is shared by every newtype with that raw
-//! type; the derive picks that reader through `__private::Reader`. A wide struct is built from
+//! grows linearly with its fields and an optimized build stays fast. A constrained newtype field
+//! (or an `Option` of one) reads its raw value through the shared `__private::read_raw` and is
+//! checked after (`__private::Newtype`); the derive picks that reader through
+//! `__private::Reader`. A wide struct is built from
 //! values taken out of their slots one by one (see `Slot`). The visitor reads a
 //! `#[serde(flatten)]` map of additional properties key by key (`__private::read_additional`),
 //! where serde's derive buffers the whole object through its private `Content`. Why: DESIGN.md,
@@ -408,8 +408,7 @@ pub mod __private {
     }
 
     /// How a newtype field (or an `Option` of one) is read: its raw value through
-    /// [`read_raw`], shared by every newtype with the same raw type, then checked by
-    /// [`Newtype::check`], shared by every input format.
+    /// [`read_raw`], then checked by [`Newtype::check`].
     pub trait ReadNewtypeField<'de, T> {
         /// Like [`read_field`].
         ///
@@ -451,8 +450,7 @@ pub mod __private {
     }
 
     /// Reads the value of the known key `key` as `T`; `filled` (its field read before) is a
-    /// `duplicate field` error. A newtype field reads its raw value through it, so the code
-    /// that reads from each input format exists once per raw type, not once per newtype.
+    /// `duplicate field` error. A newtype field reads its raw value through it.
     ///
     /// # Errors
     ///

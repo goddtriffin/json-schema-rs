@@ -2367,10 +2367,10 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
   integer) through the shared generic `read_raw`, then checks it into the newtype with `Newtype::check`, which
   no input format is generic over. So the code that reads from each input format exists once per raw type, not
   once per newtype. Read through `read_field`, a schema's newtypes would be most of its instantiations: one copy
-  per newtype and format. The derive picks the reader
-  by method lookup on `Reader<FieldType>` (autoref specialization): the newtype reader where `Newtype` holds,
-  else `read_field`. Results and errors are the newtype `Deserialize`'s, which reads the same way. Containers
-  (`Vec`, maps) and `deserialize_with` fields still read through `read_field`.
+  per newtype and format. The derive picks the reader by method lookup on `Reader<FieldType>` (autoref
+  specialization): the newtype reader where `Newtype` holds, else `read_field`. Results and errors are the
+  newtype `Deserialize`'s, which reads the same way. Containers (`Vec`, maps) and `deserialize_with` fields read
+  through `read_field`.
 - **Keys are matched once**, by a non-generic `__field_index` emitted beside the visitor, so each input format
   dispatches on an integer and the key strings are compiled once. `KeySeed` is generic over that function, not a
   `fn` pointer, which is slower on small structs.
