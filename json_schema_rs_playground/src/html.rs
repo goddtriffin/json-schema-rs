@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use crate::codegen::{CodegenOutcome, CodegenReport};
 use crate::{ChosenBy, Error, InstanceReport, Outcome, Position, Problem, Report, SchemaOutcome};
 
 /// The most entries the results pane lists across every instance (an error, a malformed
@@ -314,4 +315,262 @@ fn render_error(out: &mut String, error: &Error, instance: &str) {
         }
     }
     out.push_str("</p></li>");
+}
+
+/// One line saying how a generation went, for the phone's collapsed status.
+#[must_use]
+pub fn codegen_summary(report: &CodegenReport) -> String {
+    match &report.outcome {
+        CodegenOutcome::Empty => "Open or paste a schema".to_string(),
+        CodegenOutcome::Code { root_types, .. } => match root_types.as_slice() {
+            [only] => format!("Generated {only}"),
+            all => format!("Generated {}", plural(all.len(), "schema", "schemas")),
+        },
+        CodegenOutcome::Problems { problems } => {
+            format!("Schema: {}", plural(problems.len(), "problem", "problems"))
+        }
+    }
+}
+
+/// The status a generation's summary stands for: `valid`, `problem` or `empty`, for styling.
+#[must_use]
+pub const fn codegen_status(report: &CodegenReport) -> &'static str {
+    match report.outcome {
+        CodegenOutcome::Empty => "empty",
+        CodegenOutcome::Code { .. } => "valid",
+        CodegenOutcome::Problems { .. } => "problem",
+    }
+}
+
+/// How long it took: `Generated in 0.4 ms`.
+#[must_use]
+pub fn codegen_timing(report: &CodegenReport) -> String {
+    format!("Generated in {} ms", milliseconds(report.generate_ms))
+}
+
+/// The generated Rust's opening tags. Its lines scroll sideways inside the output box (the
+/// embedded schema is one long line), which the device review's off-screen rule would flag.
+pub const CODE_OPEN: &str = "<pre class=\"code\" data-shakedown-ignore=\"off-screen\" \
+    data-shakedown-why=\"long generated lines scroll sideways inside the output box\"><code>";
+
+/// The output pane's contents: the highlighted Rust, or why there is none.
+#[must_use]
+pub fn render_codegen(report: &CodegenReport) -> String {
+    match &report.outcome {
+        CodegenOutcome::Empty => {
+            "<p class=\"note\">Open or paste a schema to see the Rust generated for it.</p>"
+                .to_string()
+        }
+        CodegenOutcome::Code { code, .. } => {
+            format!("{CODE_OPEN}{}</code></pre>", rust(code))
+        }
+        CodegenOutcome::Problems { problems } => {
+            let mut out: String = String::from(
+                "<section class=\"result result--problem\"><h2 class=\"result__head\">\
+                 <span class=\"badge badge--problem\">Schema</span>\
+                 <span class=\"result__name\">No Rust was generated</span></h2>\
+                 <ol class=\"errors\">",
+            );
+            for problem in problems {
+                render_problem(&mut out, problem, "schema");
+            }
+            out.push_str("</ol></section>");
+            out
+        }
+    }
+}
+
+/// Rust's strict keywords, `Self` among them. Contextual ones such as `union` are left plain:
+/// they are ordinary identifiers everywhere else.
+const KEYWORDS: [&str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+
+/// Generated Rust as escaped HTML, with `<span class="tok-…">` around comments (`tok-c`),
+/// strings and char literals (`tok-s`), attributes (`tok-a`), keywords (`tok-k`), types (`tok-t`), macros
+/// (`tok-m`) and numbers (`tok-n`). It reads only what codegen writes; anything it does not
+/// know is left plain.
+#[must_use]
+pub fn rust(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let mut out: String = String::with_capacity(code.len() * 2);
+    let mut at: usize = 0;
+    // The brackets still open in the attribute being drawn, 0 outside one.
+    let mut attribute: usize = 0;
+    while at < chars.len() {
+        let character: char = chars[at];
+        let next: Option<char> = chars.get(at + 1).copied();
+        if character == '/' && next == Some('/') {
+            let end: usize = line_end(&chars, at);
+            span(&mut out, "tok-c", &chars[at..end]);
+            at = end;
+        } else if let Some(end) = string_end(&chars, at).or_else(|| char_end(&chars, at)) {
+            span(&mut out, "tok-s", &chars[at..end]);
+            at = end;
+        } else if attribute == 0
+            && character == '#'
+            && (next == Some('[') || (next == Some('!') && chars.get(at + 2) == Some(&'[')))
+        {
+            out.push_str("<span class=\"tok-a\">");
+            let open: usize = if next == Some('!') { at + 3 } else { at + 2 };
+            push_escaped(&mut out, &chars[at..open]);
+            attribute = 1;
+            at = open;
+        } else if attribute > 0 && (character == '[' || character == ']') {
+            out.push(character);
+            if character == '[' {
+                attribute += 1;
+            } else {
+                attribute -= 1;
+                if attribute == 0 {
+                    out.push_str("</span>");
+                }
+            }
+            at += 1;
+        } else if character.is_alphabetic() || character == '_' {
+            let end: usize = word_end(&chars, at);
+            let word: String = chars[at..end].iter().collect();
+            let class: Option<&str> = if attribute > 0 {
+                None
+            } else if chars.get(end) == Some(&'!') {
+                Some("tok-m")
+            } else if KEYWORDS.contains(&word.as_str()) {
+                Some("tok-k")
+            } else if word.starts_with(char::is_uppercase) {
+                Some("tok-t")
+            } else {
+                None
+            };
+            match class {
+                Some(class) => span(&mut out, class, &chars[at..end]),
+                None => push_escaped(&mut out, &chars[at..end]),
+            }
+            at = end;
+        } else if character.is_ascii_digit() {
+            let end: usize = word_end(&chars, at);
+            if attribute > 0 {
+                push_escaped(&mut out, &chars[at..end]);
+            } else {
+                span(&mut out, "tok-n", &chars[at..end]);
+            }
+            at = end;
+        } else {
+            push_escaped(&mut out, &chars[at..=at]);
+            at += 1;
+        }
+    }
+    if attribute > 0 {
+        out.push_str("</span>");
+    }
+    out
+}
+
+fn line_end(chars: &[char], from: usize) -> usize {
+    chars[from..]
+        .iter()
+        .position(|c: &char| *c == '\n')
+        .map_or(chars.len(), |offset: usize| from + offset)
+}
+
+fn word_end(chars: &[char], from: usize) -> usize {
+    chars[from..]
+        .iter()
+        .position(|c: &char| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(chars.len(), |offset: usize| from + offset)
+}
+
+/// Where the string literal starting at `from` ends (past its closing quote), when one starts
+/// there: `"…"` with escapes, `r"…"` or `r#"…"#` with any number of `#`, and their `b` forms.
+fn string_end(chars: &[char], from: usize) -> Option<usize> {
+    if from > 0 && (chars[from - 1].is_alphanumeric() || chars[from - 1] == '_') {
+        return None;
+    }
+    let mut at: usize = from;
+    if chars.get(at) == Some(&'b') {
+        at += 1;
+    }
+    if chars.get(at) == Some(&'r') {
+        at += 1;
+        let hashes: usize = chars[at..]
+            .iter()
+            .take_while(|c: &&char| **c == '#')
+            .count();
+        at += hashes;
+        if chars.get(at) != Some(&'"') {
+            return None;
+        }
+        at += 1;
+        while at < chars.len() {
+            if chars[at] == '"'
+                && chars[at + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|c: &&char| **c == '#')
+                    .count()
+                    == hashes
+            {
+                return Some(at + 1 + hashes);
+            }
+            at += 1;
+        }
+        return Some(chars.len());
+    }
+    if chars.get(at) != Some(&'"') {
+        return None;
+    }
+    at += 1;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => at += 2,
+            '"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    Some(chars.len())
+}
+
+/// Where the char literal starting at `from` ends (past its closing quote), when one starts
+/// there: `'x'`, an escape such as `'\''` or `'\u{2028}'`, and their `b` forms. A lifetime
+/// (`'a`, `'static`) has no closing quote after one character, so it is not one.
+fn char_end(chars: &[char], from: usize) -> Option<usize> {
+    if from > 0 && (chars[from - 1].is_alphanumeric() || chars[from - 1] == '_') {
+        return None;
+    }
+    let mut at: usize = from;
+    if chars.get(at) == Some(&'b') {
+        at += 1;
+    }
+    if chars.get(at) != Some(&'\'') {
+        return None;
+    }
+    at += 1;
+    if chars.get(at) == Some(&'\\') {
+        // An escape: everything up to the next quote on this line, past the escaped character.
+        at += 2;
+        while at < chars.len() && chars[at] != '\n' {
+            if chars[at] == '\'' {
+                return Some(at + 1);
+            }
+            at += 1;
+        }
+        return None;
+    }
+    match (chars.get(at), chars.get(at + 1)) {
+        (Some(c), Some('\'')) if *c != '\n' => Some(at + 2),
+        _ => None,
+    }
+}
+
+fn span(out: &mut String, class: &str, text: &[char]) {
+    let _ = write!(out, "<span class=\"{class}\">");
+    push_escaped(out, text);
+    out.push_str("</span>");
+}
+
+fn push_escaped(out: &mut String, text: &[char]) {
+    let text: String = text.iter().collect();
+    out.push_str(&escape(&text));
 }

@@ -2398,10 +2398,10 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 Every function that turns schema text into a Rust identifier (type, field, variant, module and path component)
 lives in `sanitizers.rs`, one source of truth.
 
-- **Always valid, never raw.** Keywords take a trailing `_` (`type_`, `Self_`; `crate`, `self`, `super` as module
-  names take `_mod`), leading digits a prefix, and invalid or non-ASCII characters become `_`, so output never
-  needs raw identifiers. Case conversion uses heck (as typify does) with an explicit keyword set (strict and
-  reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
+- **Always valid, never raw.** Keywords take a trailing `_` (`type_`, `Self_`; as module names, every keyword and
+  a lone `_` take `_mod`: `type_mod`, `crate_mod`), leading digits a prefix, and invalid or non-ASCII characters
+  become `_`, so output never needs raw identifiers. Case conversion uses heck (as typify does) with an explicit
+  keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
 - **Stable.** Generated code is vendored and diffed, so sanitizer output is deterministic and a change to it
   renames consumers' types; unit tests lock golden input/output pairs.
@@ -3299,7 +3299,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
 playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
-a 301.
+a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`.
 
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
@@ -3335,6 +3335,19 @@ a 301.
   swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
   documents of hundreds of kilobytes.
+- **The codegen playground is the same core and the same page machinery.** The core's app holds one tool,
+  picked by the boot (`"tool": "codegen"`), so both playgrounds share one wasm file (one download, cached
+  across both pages) and one worker, session, editor, layout and share-link format. It calls the library's
+  own `generate_rust`, so the page shows the code the library generates, with the visitor's settings. Each
+  schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
+  CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
+  with the shared items in `mod shared` and each schema in a module named after its file, as the macro lays
+  them out, so there is one text to copy and one `.rs` to download. The page offers the dialect and the four
+  settings that change what a reader sees most (self-validating types, constrained newtypes, builders,
+  schema defaults), starting at the library's defaults; the rest keep the library's defaults. The output is
+  highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
+  numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
+  script. Share links use the same `#v1=` fragment and the same Sentry scrub, which runs on every page.
 - **The home page sells with the real thing.** Its small playground is the validator playground's core
   behind the same session module (`lib/validator.ts`), with one schema and one instance and no settings; the
   server renders the example already validated, as on the full page. Its boxes have fixed heights, so

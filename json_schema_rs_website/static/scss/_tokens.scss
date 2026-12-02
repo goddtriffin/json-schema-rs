@@ -21,6 +21,14 @@
   // The charts' other tools: a neutral beside the accent of ours (contrast 3:1 or more on --surface).
   --bar: #8b93a1;
   color-scheme: light;
+  // Rust highlighting in the codegen playground (contrast 4.5:1 or more on --surface).
+  --tok-comment: #6a737d;
+  --tok-string: #0a6b2c;
+  --tok-keyword: #a3238e;
+  --tok-type: #0b5cad;
+  --tok-macro: #8a4b00;
+  --tok-attr: #5b6470;
+  --tok-number: #8a4b00;
 }
 
 @mixin dark {
@@ -43,6 +51,13 @@
   --drop: rgba(224, 106, 53, 0.16);
   --bar: #6b7381;
   color-scheme: dark;
+  --tok-comment: #8b949e;
+  --tok-string: #7ee2a8;
+  --tok-keyword: #f08ad8;
+  --tok-type: #7cc4ff;
+  --tok-macro: #f2b56b;
+  --tok-attr: #a7b0bb;
+  --tok-number: #f2b56b;
 }
 
 :root {

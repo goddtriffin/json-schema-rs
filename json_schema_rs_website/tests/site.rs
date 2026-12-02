@@ -1,7 +1,7 @@
 //! The site, driven through the router `main` serves, without a socket. It serves the built
 //! `bin/` (`make website`, which `make test` runs first), so the hashed assets are real.
 
-use json_schema_rs_website::{Settings, VALIDATE_PATH, web_server};
+use json_schema_rs_website::{CODEGEN_PATH, Settings, VALIDATE_PATH, web_server};
 use tower::ServiceExt;
 use webserver_base::analytics::AnalyticsConfig;
 use webserver_base::axum::Router;
@@ -52,7 +52,7 @@ async fn text(response: Response) -> String {
 }
 
 /// The site's HTML pages.
-const HTML_PAGES: [&str; 4] = ["/", VALIDATE_PATH, "/privacy", "/terms"];
+const HTML_PAGES: [&str; 5] = ["/", VALIDATE_PATH, CODEGEN_PATH, "/privacy", "/terms"];
 
 /// Every value of the header `name`, in order.
 fn values(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
@@ -692,9 +692,9 @@ async fn home_compliance_claims_every_test_only_when_every_draft_passes() {
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn every_page_loads_the_report_scrubber() {
-    let mut expected: Vec<bool> = vec![true; 4];
+    let mut expected: Vec<bool> = vec![true; HTML_PAGES.len()];
     let mut actual: Vec<bool> = Vec::new();
-    for path in ["/", VALIDATE_PATH, "/privacy", "/terms"] {
+    for path in HTML_PAGES {
         actual.push(text(get(path).await).await.contains("/static/script/site."));
     }
     expected.truncate(actual.len());
@@ -807,7 +807,7 @@ async fn every_page_links_the_icons() {
                 .collect(),
         );
     }
-    let expected: Vec<Vec<bool>> = vec![vec![true; 4]; 4];
+    let expected: Vec<Vec<bool>> = vec![vec![true; 4]; HTML_PAGES.len()];
     assert_eq!(expected, actual);
 }
 
@@ -1089,5 +1089,155 @@ async fn validator_hints_that_files_and_folders_drop() {
         .await
         .matches("<span class=\"box__hint\">or drop files and folders</span>")
         .count();
+    assert_eq!(expected, actual);
+}
+
+// ---- The codegen playground. ----
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_playground_is_served() {
+    let expected: StatusCode = StatusCode::OK;
+    let actual: StatusCode = get(CODEGEN_PATH).await.status();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_first_paint_shows_the_example_generated_and_highlighted() {
+    let expected: bool = true;
+    let actual: bool = text(get(CODEGEN_PATH).await)
+        .await
+        .contains("<span class=\"tok-k\">pub</span> <span class=\"tok-k\">struct</span> <span class=\"tok-t\">Person</span>");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_first_paint_shows_the_timing() {
+    let expected: bool = true;
+    let actual: bool = text(get(CODEGEN_PATH).await)
+        .await
+        .contains("Generated in ");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_first_paint_keeps_the_schema_text_byte_for_byte() {
+    let request: json_schema_rs_playground::codegen::CodegenRequest =
+        json_schema_rs_playground::codegen::example();
+    let body: String = text(get(CODEGEN_PATH).await).await;
+    let expected: (String, String) = (
+        request.schemas[0].text.clone(),
+        gutter(&request.schemas[0].text),
+    );
+    let actual: (String, String) = (
+        element_text(&body, "aria-label=\"Schema JSON\">", "</textarea>"),
+        element_text(&body, "<div class=\"editor__numbers\">", "</div>"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_download_names_the_example_file() {
+    let expected: bool = true;
+    let actual: bool = text(get(CODEGEN_PATH).await)
+        .await
+        .contains("id=\"download\" data-file=\"schema.rs\"");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_settings_start_at_the_library_defaults() {
+    // The page reads these rendered states as a shared link's defaults (`readCodegenRequest`), so
+    // they must be the library's own `CodeGenSettings::default()`.
+    let library: json_schema_rs_playground::codegen::CodegenSettings =
+        json_schema_rs_playground::codegen::CodegenSettings::default();
+    let body: String = text(get(CODEGEN_PATH).await).await;
+    let expected: [bool; 5] = [
+        library.self_validating,
+        library.constrained_newtypes,
+        library.builders,
+        library.schema_defaults,
+        true,
+    ];
+    let actual: [bool; 5] = [
+        body.contains("id=\"self-validating\" checked"),
+        body.contains("id=\"constrained-newtypes\" checked"),
+        body.contains("id=\"builders\" checked"),
+        body.contains("id=\"schema-defaults\" checked"),
+        body.contains("<option value=\"auto\" selected>"),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_says_how_files_are_named_and_that_remote_refs_are_not_fetched() {
+    let body: String = text(get(CODEGEN_PATH).await).await;
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        body.contains("<code>file:///&lt;name&gt;</code>"),
+        body.contains("remote <code>$ref</code>s are not fetched"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_loads_its_script() {
+    let expected: bool = true;
+    let actual: bool = text(get(CODEGEN_PATH).await)
+        .await
+        .contains("/static/script/codegen.");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_names_the_hashed_worker_and_wasm() {
+    let body: String = text(get(CODEGEN_PATH).await).await;
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        body.contains("data-worker=\"/static/script/core-worker."),
+        body.contains("data-wasm=\"/static/wasm/json_schema_rs_playground_bg."),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_page_links_both_playgrounds_in_the_header() {
+    let mut expected: Vec<(bool, bool)> = vec![(true, true); HTML_PAGES.len()];
+    let mut actual: Vec<(bool, bool)> = Vec::new();
+    for path in HTML_PAGES {
+        let body: String = text(get(path).await).await;
+        actual.push((
+            body.contains(&format!("<a class=\"bar__tab\" href=\"{VALIDATE_PATH}\"")),
+            body.contains(&format!("<a class=\"bar__tab\" href=\"{CODEGEN_PATH}\"")),
+        ));
+    }
+    expected.truncate(actual.len());
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_header_tab_is_current_only_on_its_page() {
+    let tab: String =
+        format!("<a class=\"bar__tab\" href=\"{CODEGEN_PATH}\" aria-current=\"page\">");
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        text(get(CODEGEN_PATH).await).await.contains(&tab),
+        text(get(VALIDATE_PATH).await).await.contains(&tab),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_hero_links_the_codegen_playground() {
+    let expected: bool = true;
+    let actual: bool = text(get("/").await).await.contains(&format!(
+        "<a class=\"button\" href=\"{CODEGEN_PATH}\">Codegen playground</a>"
+    ));
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_has_no_inline_styles() {
+    let expected: bool = false;
+    let actual: bool = text(get(CODEGEN_PATH).await).await.contains(" style=");
     assert_eq!(expected, actual);
 }

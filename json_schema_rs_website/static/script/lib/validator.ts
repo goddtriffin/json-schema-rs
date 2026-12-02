@@ -1,7 +1,8 @@
 /**
- * The validator core, as a page talks to it: json-schema-rs (the `json_schema_rs_playground`
- * crate as wasm) in a module worker, off the page's thread. The full playground and the home
- * page's small one both drive it through {@link startValidator}.
+ * The playground core, as a page talks to it: json-schema-rs (the `json_schema_rs_playground`
+ * crate as wasm) in a module worker, off the page's thread. The full validator playground, the
+ * home page's small one and the codegen playground all drive it through {@link startValidator};
+ * the codegen page boots it with `tool: "codegen"` and names its work in {@link Words}.
  *
  * One batch of actions is in flight at a time, and later edits to the same document merge into
  * the queued one. A core that does not answer within {@link TIMEOUT_MS}, or whose worker fails, is
@@ -12,7 +13,7 @@
 import { connect, CoreClient } from "../engine/client.ts";
 import type { FromWorker } from "../engine/protocol.ts";
 import type { Doc } from "./files.ts";
-import type { Request, Settings } from "./request.ts";
+import type { CodegenSettings, Settings } from "./request.ts";
 
 /** How long the core may take to answer before its worker is stopped (a pathological pattern). */
 export const TIMEOUT_MS: number = 10_000;
@@ -31,6 +32,9 @@ export interface ReportView {
   status: string;
   root: RootChoice | null;
   timing: string;
+  /** The codegen playground's generated Rust (to copy) and the file name to download it under. */
+  code?: string | null;
+  file?: string | null;
 }
 
 export type Action =
@@ -39,7 +43,28 @@ export type Action =
   | { type: "set_schemas"; documents: Doc[] }
   | { type: "set_instances"; documents: Doc[] }
   | { type: "choose_root"; name: string }
-  | { type: "set_settings"; settings: Settings };
+  | { type: "set_settings"; settings: Settings }
+  | { type: "set_codegen_settings"; settings: CodegenSettings };
+
+/** How a page names the core's work in what it shows when the core cannot answer. */
+export interface Words {
+  /** The batch took too long: why it was stopped. */
+  slow: string;
+  /** The title over a stop's reason. */
+  stopped: string;
+  /** The worker failed. */
+  failed: string;
+  /** The core refused a change. */
+  refused: string;
+}
+
+const VALIDATOR_WORDS: Words = {
+  slow: `Validation took more than ${TIMEOUT_MS / 1000} seconds and was stopped (a pattern or a schema may be ` +
+    "too slow to evaluate). Edit to try again.",
+  stopped: "Validation stopped",
+  failed: "Validator failed",
+  refused: "The validator could not apply that change",
+};
 
 /** What the page gives the core and what it draws. */
 export interface Page {
@@ -47,7 +72,9 @@ export interface Page {
   worker: string;
   wasm: string;
   /** The page's copy of what the core holds: a (re)started worker boots from it. */
-  state(): Request;
+  state(): object;
+  /** How the page names the core's work; the validator's words by default. */
+  words?: Words;
   /** Draw a report. */
   draw(view: ReportView): void;
   /** Replace the results with one problem: why the core could not answer. */
@@ -72,6 +99,7 @@ function sameSlot(a: Action, b: Action): boolean {
 
 /** The validator for `page`; nothing runs until {@link Validator.start}. */
 export function startValidator(page: Page): Validator {
+  const words: Words = page.words ?? VALIDATOR_WORDS;
   let worker: Worker | null = null;
   let client: CoreClient | null = null;
   /** The compiled core, kept for a restarted worker. */
@@ -95,11 +123,7 @@ export function startValidator(page: Page): Validator {
     if (watchdog !== null) clearTimeout(watchdog);
     watchdog = waiting()
       ? setTimeout((): void => {
-        stop(
-          "Took too long",
-          `Validation took more than ${TIMEOUT_MS / 1000} seconds and was stopped (a pattern or a schema may be ` +
-            "too slow to evaluate). Edit to try again.",
-        );
+        stop("Took too long", words.slow);
       }, TIMEOUT_MS)
       : null;
   }
@@ -134,7 +158,7 @@ export function startValidator(page: Page): Validator {
   /** The core refused an action (it applied nothing, so its revision did not move): show why. */
   function refused(error: string): void {
     sent--;
-    page.problem("Change not applied", "The validator could not apply that change", error);
+    page.problem("Change not applied", words.refused, error);
     arm();
     pump();
   }
@@ -151,7 +175,7 @@ export function startValidator(page: Page): Validator {
     sent = 0;
     seen = 0;
     queue.length = 0;
-    page.problem(line, "Validation stopped", detail);
+    page.problem(line, words.stopped, detail);
   }
 
   /**
@@ -194,11 +218,11 @@ export function startValidator(page: Page): Validator {
       if (worker !== started) return;
       // Every error reply answers an act this page sent: the page never calls the client's
       // restart or start, which could also produce one.
-      if (event.data.t === "fail") stop("Validator failed", event.data.error);
+      if (event.data.t === "fail") stop(words.failed, event.data.error);
       else if (event.data.t === "out" && event.data.error) refused(event.data.error);
     });
     started.addEventListener("error", (event: ErrorEvent): void => {
-      if (worker === started) stop("Validator failed", event.message || "The validator's worker failed.");
+      if (worker === started) stop(words.failed, event.message || "Its worker failed.");
     });
     queue.length = 0;
     sent = 0;

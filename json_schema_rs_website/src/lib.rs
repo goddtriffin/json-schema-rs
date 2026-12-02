@@ -8,6 +8,7 @@
 
 pub mod home;
 
+use json_schema_rs_playground::codegen::{self, CodegenReport, CodegenRequest, CodegenSettings};
 use json_schema_rs_playground::{Dialect, Report, Request, example, html, validate};
 use serde::Serialize;
 use webserver_base::TracesSampleRate;
@@ -39,6 +40,9 @@ pub const ENV_BASE_URL: &str = "JSON_SCHEMA_RS_BASE_URL";
 
 /// Where the validator playground lives; `/playground` redirects here.
 pub const VALIDATE_PATH: &str = "/playground/validate";
+
+/// Where the codegen playground (schema in, Rust out) lives.
+pub const CODEGEN_PATH: &str = "/playground/codegen";
 
 /// The Content-Security-Policy every HTML page is served with. Scripts run only from this
 /// origin or with the response's nonce (the layout's inline theme, analytics and Sentry
@@ -147,14 +151,66 @@ impl ValidatePage {
             summary: html::summary(&report),
             status: html::status(&report),
             timing: html::timing(&report),
-            dialects: Dialect::ALL
-                .iter()
-                .map(|dialect: &Dialect| DialectOption {
-                    value: dialect.value(),
-                    label: dialect.label(),
-                    selected: *dialect == request.settings.dialect,
-                })
-                .collect(),
+            dialects: dialect_options(request.settings.dialect),
+        }
+    }
+}
+
+/// The dialect selector's options, `selected` chosen.
+fn dialect_options(selected: Dialect) -> Vec<DialectOption> {
+    Dialect::ALL
+        .iter()
+        .map(|dialect: &Dialect| DialectOption {
+            value: dialect.value(),
+            label: dialect.label(),
+            selected: *dialect == selected,
+        })
+        .collect()
+}
+
+/// The codegen page's data: the example schema, already generated, so the first paint shows its
+/// Rust. The editor's text and line numbers are plain text, which the template escapes; the
+/// output is the core's HTML.
+#[derive(Debug, Clone, Serialize)]
+struct CodegenPage {
+    schema: String,
+    schema_name: String,
+    schema_lines: String,
+    output: String,
+    summary: String,
+    status: &'static str,
+    timing: String,
+    /// The download's name (empty when nothing was generated).
+    file: String,
+    dialects: Vec<DialectOption>,
+    /// The checkboxes' first state.
+    settings: CodegenSettings,
+}
+
+impl CodegenPage {
+    fn new(request: &CodegenRequest) -> Self {
+        let report: CodegenReport = codegen::generate(request);
+        let (schema_name, schema): (String, String) = request
+            .schemas
+            .first()
+            .map_or_else(Default::default, |document| {
+                (document.name.clone(), document.text.clone())
+            });
+        let file: String = match &report.outcome {
+            codegen::CodegenOutcome::Code { file, .. } => file.clone(),
+            _ => String::new(),
+        };
+        Self {
+            schema_lines: line_numbers(&schema),
+            schema,
+            schema_name,
+            output: html::render_codegen(&report),
+            summary: html::codegen_summary(&report),
+            status: html::codegen_status(&report),
+            timing: html::codegen_timing(&report),
+            file,
+            dialects: dialect_options(request.settings.dialect),
+            settings: request.settings,
         }
     }
 }
@@ -238,6 +294,16 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
                 )
                 .extend_scripts(["static/script/playground.js"]),
             ValidatePage::new(&example()),
+        )
+        .static_page(
+            PageTemplateData::new("codegen", "Codegen playground", CODEGEN_PATH)
+                .with_description(
+                    "Generate Rust types from a JSON Schema in your browser, with json-schema-rs \
+                     compiled to WebAssembly: the code the library generates, with your \
+                     settings, generated on your device, not on a server.",
+                )
+                .extend_scripts(["static/script/codegen.js"]),
+            CodegenPage::new(&codegen::example()),
         )
         .static_page(PageTemplateData::new("privacy", "Privacy", "/privacy"), ())
         .static_page(PageTemplateData::new("terms", "Terms", "/terms"), ())

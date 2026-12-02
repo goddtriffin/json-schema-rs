@@ -90,9 +90,8 @@
   .bar__label {
     display: none;
   }
-}
 
-@media (max-width: 360px) {
+  // Two playground tabs need the room: the logo alone links home (it keeps its label).
   .bar__name {
     display: none;
   }

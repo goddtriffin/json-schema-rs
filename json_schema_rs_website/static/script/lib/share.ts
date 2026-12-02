@@ -95,3 +95,27 @@ export async function decodeFragment(hash: string): Promise<Decoded> {
     return { kind: "damaged" };
   }
 }
+
+/** Show `label` in `button` (or a button's label element) for two seconds, then its own label again. */
+export function flash(button: HTMLElement, label: string): void {
+  const own: string = button.dataset.label ??= button.textContent ?? "";
+  button.textContent = label;
+  setTimeout((): void => {
+    button.textContent = own;
+  }, 2000);
+}
+
+/** Make `button` put a share link holding `state()` in the address bar and on the clipboard. */
+export function setUpShare(button: HTMLButtonElement, state: () => unknown): void {
+  button.addEventListener("click", async (): Promise<void> => {
+    const fragment: string | null = await encodeFragment(state());
+    if (fragment === null) return flash(button, "Too large to share");
+    history.replaceState(null, "", fragment);
+    try {
+      await navigator.clipboard.writeText(location.href);
+      flash(button, "Link copied");
+    } catch {
+      flash(button, "Link in address bar");
+    }
+  });
+}

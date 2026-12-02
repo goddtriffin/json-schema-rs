@@ -1993,6 +1993,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "syn 3.0.10",
  "tempfile",
  "uuid",
 ]
@@ -2059,6 +2060,7 @@ dependencies = [
  "json-schema-rs",
  "serde",
  "serde_json",
+ "syn 3.0.10",
  "toddstack-frontend-engine",
  "wasm-bindgen",
 ]

@@ -1,7 +1,7 @@
 # jsonschemars.com
 
-The website: a small landing page, the validator playground at `/playground/validate`, and the privacy
-and terms pages. This crate is the server (built on webserver-base); `json_schema_rs_playground` is the
+The website: a small landing page, the validator playground at `/playground/validate`, the codegen
+playground at `/playground/codegen`, and the privacy and terms pages. This crate is the server (built on webserver-base); `json_schema_rs_playground` is the
 playground's core, run natively by the server for the first view and as wasm in the page's worker after
 that. Why it is built this way: [DESIGN.md, *Website*](../DESIGN.md#website).
 
@@ -33,7 +33,7 @@ builds the production image.
 |---|---|
 | `src/` | The server: pages, their data (`home.rs` reads the charts and compliance from the committed harness results), the Content-Security-Policy, the `/playground` redirect |
 | `html/` | Handlebars pages and partials |
-| `static/script/` | TypeScript: `home.ts` and `playground.ts` (the pages), `lib/validator.ts` (their session with the core) and `core-worker.ts` (the worker); `engine/` is vendored from the toddstack-frontend-engine crate |
+| `static/script/` | TypeScript: `home.ts`, `playground.ts` and `codegen.ts` (the pages), `lib/validator.ts` (their session with the core) and `core-worker.ts` (the worker); `engine/` is vendored from the toddstack-frontend-engine crate |
 | `static/scss/` | Styles |
 | `tests/site.rs` | Routes, headers and the first view, through the router `main` serves |
 

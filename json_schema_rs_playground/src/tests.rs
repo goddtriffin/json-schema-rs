@@ -463,7 +463,7 @@ fn editing_the_instance_validates_again() {
         text: r#"{"name": "Ada", "age": 36}"#.to_string(),
     });
     let expected: bool = true;
-    let actual: bool = is_valid(playground.report(), 0);
+    let actual: bool = is_valid(playground.report().expect("the validator"), 0);
     assert_eq!(expected, actual);
 }
 

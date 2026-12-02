@@ -90,7 +90,9 @@ export function setUpLayout(root: HTMLElement): Layout {
   const inputs: HTMLElement = root.querySelector("#inputs")!;
   const sizes: Record<string, number> = remembered();
   draggable(root, root.querySelector("#divider-cols")!, split, "--split-x", false, sizes);
-  draggable(root, root.querySelector("#divider-rows")!, inputs, "--split-y", true, sizes);
+  // The codegen playground has one input, so no divider between inputs.
+  const rows: HTMLElement | null = root.querySelector("#divider-rows");
+  if (rows) draggable(root, rows, inputs, "--split-y", true, sizes);
 
   // Maximize: one box fills the playground; pressing again restores the split.
   for (const button of root.querySelectorAll<HTMLButtonElement>("[data-maximize]")) {
