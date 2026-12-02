@@ -3335,7 +3335,11 @@ a 301.
 - **Content-Security-Policy.** Scripts run only from this origin or with the response's nonce.
   `'wasm-unsafe-eval'` lets the worker compile the core and allows nothing else; `'unsafe-eval'` is never
   set. Plausible and the browser Sentry SDK are relayed through the site's own origin, so `'self'` covers
-  them; Cloudflare's analytics beacon is the one other origin.
+  them; Cloudflare's analytics beacon is the one other origin. The policy goes into webserver-base's
+  `SecurityHeaders`, which sends it as one header with `frame-ancestors 'none'` merged in, along with its
+  defaults (`nosniff`, `X-Frame-Options: DENY`, a strict referrer policy, and a permissions policy that denies
+  camera, microphone, geolocation, payment and USB). The site keeps every default: it is never framed, and it
+  uses only file reading, drag and drop, a module worker with wasm, and clipboard writes, which none restrict.
 
 ## Testing
 

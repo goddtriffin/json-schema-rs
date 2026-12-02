@@ -1,7 +1,7 @@
 $(VERBOSE).SILENT:
 .DEFAULT_GOAL := help
 
-# `admit` (crate `stokehold`) throttles heavy jobs on shared machines. Optional: where it is not
+# `admit` (https://crates.io/crates/admit) throttles heavy jobs on shared machines. Optional: where it is not
 # installed, ADMIT is empty and the commands run unchanged. Override with ADMIT=.
 ADMIT ?= $(shell command -v admit >/dev/null 2>&1 && echo admit)
 # `benchmark_full` outlasts admit's 1 h default timeout (it takes about an hour), and both timed
@@ -207,7 +207,7 @@ website_dev: website ## builds and serves the website on http://127.0.0.1:$(WEB_
 
 .PHONY: website_docker_build
 website_docker_build: ## builds the website's production image for linux/amd64
-	docker build \
+	$(ADMIT) docker build \
 		--platform linux/amd64 \
 		--label repo=json-schema-rs \
 		--tag $(WEB_IMAGE) \

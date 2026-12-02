@@ -6,8 +6,10 @@ use tower::ServiceExt;
 use webserver_base::analytics::AnalyticsConfig;
 use webserver_base::axum::Router;
 use webserver_base::axum::body::{Body, to_bytes};
-use webserver_base::axum::http::header::{CONTENT_SECURITY_POLICY, LOCATION};
-use webserver_base::axum::http::{HeaderMap, Request, StatusCode};
+use webserver_base::axum::http::header::{
+    CONTENT_SECURITY_POLICY, LOCATION, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use webserver_base::axum::http::{HeaderMap, HeaderName, Request, StatusCode};
 use webserver_base::axum::response::Response;
 use webserver_base::webserver::{Shutdown, WebServer};
 use webserver_base::{Environment, TracesSampleRate};
@@ -48,19 +50,37 @@ async fn text(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("UTF-8")
 }
 
-/// Every value of the header `name`, joined: HTML responses carry two Content-Security-Policy
-/// headers (webserver-base's `frame-ancestors` one and the site's).
-fn header(headers: &HeaderMap, name: &webserver_base::axum::http::HeaderName) -> String {
+/// The site's HTML pages.
+const HTML_PAGES: [&str; 4] = ["/", VALIDATE_PATH, "/privacy", "/terms"];
+
+/// Every value of the header `name`, in order.
+fn values(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
     headers
         .get_all(name)
         .iter()
-        .map(|value| value.to_str().expect("ASCII"))
-        .collect::<Vec<&str>>()
-        .join(", ")
+        .map(|value| value.to_str().expect("ASCII").to_owned())
+        .collect()
 }
 
+/// The one value of the header `name`.
+fn header(headers: &HeaderMap, name: &HeaderName) -> String {
+    let mut all: Vec<String> = values(headers, name);
+    assert_eq!(1, all.len(), "one {name} header, got {all:?}");
+    all.remove(0)
+}
+
+/// The validator's one Content-Security-Policy header.
 async fn csp() -> String {
     header(get(VALIDATE_PATH).await.headers(), &CONTENT_SECURITY_POLICY)
+}
+
+/// The values of the header `name` on every HTML page, one list per page.
+async fn on_every_page(name: &HeaderName) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for path in HTML_PAGES {
+        out.push(values(get(path).await.headers(), name));
+    }
+    out
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
@@ -130,6 +150,69 @@ async fn csp_lets_the_worker_compile_wasm() {
 async fn csp_never_allows_eval() {
     let expected: bool = false;
     let actual: bool = csp().await.contains("'unsafe-eval'");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn html_pages_send_one_csp_header() {
+    let expected: Vec<usize> = vec![1; HTML_PAGES.len()];
+    let actual: Vec<usize> = on_every_page(&CONTENT_SECURITY_POLICY)
+        .await
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn csp_forbids_framing() {
+    let expected: bool = true;
+    let actual: bool = csp().await.contains("frame-ancestors 'none'");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn html_pages_forbid_framing_for_old_browsers() {
+    let expected: Vec<Vec<String>> = vec![vec![String::from("DENY")]; HTML_PAGES.len()];
+    let actual: Vec<Vec<String>> = on_every_page(&X_FRAME_OPTIONS).await;
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn html_pages_send_nosniff() {
+    let expected: Vec<Vec<String>> = vec![vec![String::from("nosniff")]; HTML_PAGES.len()];
+    let actual: Vec<Vec<String>> = on_every_page(&X_CONTENT_TYPE_OPTIONS).await;
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn html_pages_send_the_referrer_policy() {
+    let expected: Vec<Vec<String>> =
+        vec![vec![String::from("strict-origin-when-cross-origin")]; HTML_PAGES.len()];
+    let actual: Vec<Vec<String>> = on_every_page(&REFERRER_POLICY).await;
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn html_pages_send_the_permissions_policy() {
+    let expected: Vec<Vec<String>> = vec![
+        vec![String::from(
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        )];
+        HTML_PAGES.len()
+    ];
+    let actual: Vec<Vec<String>> =
+        on_every_page(&HeaderName::from_static("permissions-policy")).await;
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn health_check_sends_nosniff() {
+    let expected: Vec<String> = vec![String::from("nosniff")];
+    let actual: Vec<String> = values(
+        get("/api/v1/health").await.headers(),
+        &X_CONTENT_TYPE_OPTIONS,
+    );
     assert_eq!(expected, actual);
 }
 
