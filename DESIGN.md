@@ -2398,10 +2398,10 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
 Every function that turns schema text into a Rust identifier (type, field, variant, module and path component)
 lives in `sanitizers.rs`, one source of truth.
 
-- **Always valid, never raw.** Keywords take a trailing `_` (`type_`, `Self_`; `crate`, `self`, `super` as module
-  names take `_mod`), leading digits a prefix, and invalid or non-ASCII characters become `_`, so output never
-  needs raw identifiers. Case conversion uses heck (as typify does) with an explicit keyword set (strict and
-  reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
+- **Always valid, never raw.** Keywords take a trailing `_` (`type_`, `Self_`; as module names, every keyword and
+  a lone `_` take `_mod`: `type_mod`, `crate_mod`), leading digits a prefix, and invalid or non-ASCII characters
+  become `_`, so output never needs raw identifiers. Case conversion uses heck (as typify does) with an explicit
+  keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
 - **Stable.** Generated code is vendored and diffed, so sanitizer output is deterministic and a change to it
   renames consumers' types; unit tests lock golden input/output pairs.
@@ -3338,9 +3338,9 @@ a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`.
 - **The codegen playground is the same core and the same page machinery.** The core's app holds one tool,
   picked by the boot (`"tool": "codegen"`), so both playgrounds share one wasm file (one download, cached
   across both pages) and one worker, session, editor, layout and share-link format. It calls the library's
-  own `generate_rust`, so the page shows what the CLI and the `json_schema!` macro write. Each schema is
-  generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the CLI and
-  the embedded schema URI names only the file. One schema gives its file as generated; several give one file
+  own `generate_rust`, so the page shows the code the library generates, with the visitor's settings. Each
+  schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
+  CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
   with the shared items in `mod shared` and each schema in a module named after its file, as the macro lays
   them out, so there is one text to copy and one `.rs` to download. The page offers the dialect and the four
   settings that change what a reader sees most (self-validating types, constrained newtypes, builders,

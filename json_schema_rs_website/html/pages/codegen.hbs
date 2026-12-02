@@ -20,7 +20,7 @@
         <label class="check"><input type="checkbox" id="constrained-newtypes"{{#if app.settings.constrained_newtypes}} checked{{/if}}> Newtypes for constrained strings and numbers</label>
         <label class="check"><input type="checkbox" id="builders"{{#if app.settings.builders}} checked{{/if}}> A builder for every struct</label>
         <label class="check"><input type="checkbox" id="schema-defaults"{{#if app.settings.schema_defaults}} checked{{/if}}> <code>impl Default</code> from the schema's <code>default</code></label>
-        <p class="settings__note">The CLI and the <code>json_schema!</code> macro have more settings. Runs in your browser: your schema stays on your device. <a href="/privacy">Privacy</a>, <a href="/terms">Terms</a>.</p>
+        <p class="settings__note">The CLI and the <code>json_schema!</code> macro have more settings. Each file is read as <code>file:///&lt;name&gt;</code>, and remote <code>$ref</code>s are not fetched. Runs in your browser: your schema stays on your device. <a href="/privacy">Privacy</a>, <a href="/terms">Terms</a>.</p>
       </div>
     </details>
     <button type="button" class="button" id="share" title="Copy a link holding these schemas">Share</button>

@@ -1,7 +1,7 @@
 import {
   type Choices,
   type CodegenRequest,
-  DEFAULT_CODEGEN_SETTINGS,
+  type CodegenSettings,
   readCodegenRequest,
   readRequest,
   type Request,
@@ -85,6 +85,15 @@ Deno.test("documents keep only their name and text, and a root that is not a nam
 
 const DIALECTS: readonly string[] = CHOICES.dialects;
 
+/** The page's rendered settings; unlike the library's defaults, so a test sees where a value came from. */
+const RENDERED: CodegenSettings = {
+  dialect: "2019-09",
+  self_validating: false,
+  constrained_newtypes: true,
+  builders: true,
+  schema_defaults: false,
+};
+
 Deno.test("a codegen request the page made is read unchanged", (): void => {
   const request: CodegenRequest = {
     tool: "codegen",
@@ -97,29 +106,35 @@ Deno.test("a codegen request the page made is read unchanged", (): void => {
       schema_defaults: true,
     },
   };
-  assertEquals(readCodegenRequest(request, DIALECTS), request);
+  assertEquals(readCodegenRequest(request, DIALECTS, RENDERED), request);
 });
 
-Deno.test("a codegen request's unreadable settings become the library defaults", (): void => {
+Deno.test("a codegen request's unreadable settings become the page's rendered settings", (): void => {
   const read: CodegenRequest | null = readCodegenRequest(
     { schemas: [{ name: "s.json", text: "{}" }], settings: { dialect: "draft-99", builders: "yes" } },
     DIALECTS,
+    RENDERED,
   );
-  assertEquals(read?.settings, DEFAULT_CODEGEN_SETTINGS);
+  assertEquals(read?.settings, RENDERED);
 });
 
 Deno.test("a codegen request without schemas is not read", (): void => {
-  assertEquals(readCodegenRequest({ settings: {} }, DIALECTS), null);
+  assertEquals(readCodegenRequest({ settings: {} }, DIALECTS, RENDERED), null);
+});
+
+Deno.test("a codegen request with an empty list of schemas is not read", (): void => {
+  assertEquals(readCodegenRequest({ schemas: [], settings: {} }, DIALECTS, RENDERED), null);
 });
 
 Deno.test("a codegen request drops what the page never sends", (): void => {
   const read: CodegenRequest | null = readCodegenRequest(
     { tool: "validate", schemas: [{ name: "s.json", text: "{}", extra: 1 }], instances: [] },
     DIALECTS,
+    RENDERED,
   );
   assertEquals(read, {
     tool: "codegen",
     schemas: [{ name: "s.json", text: "{}" }],
-    settings: DEFAULT_CODEGEN_SETTINGS,
+    settings: RENDERED,
   });
 });

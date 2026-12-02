@@ -380,16 +380,17 @@ pub fn render_codegen(report: &CodegenReport) -> String {
     }
 }
 
-/// Rust's strict and reserved keywords, and the primitive `Self`.
-const KEYWORDS: [&str; 39] = [
+/// Rust's strict keywords, `Self` among them. Contextual ones such as `union` are left plain:
+/// they are ordinary identifiers everywhere else.
+const KEYWORDS: [&str; 38] = [
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
     "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "union",
+    "unsafe", "use", "where", "while",
 ];
 
 /// Generated Rust as escaped HTML, with `<span class="tok-…">` around comments (`tok-c`),
-/// strings (`tok-s`), attributes (`tok-a`), keywords (`tok-k`), types (`tok-t`), macros
+/// strings and char literals (`tok-s`), attributes (`tok-a`), keywords (`tok-k`), types (`tok-t`), macros
 /// (`tok-m`) and numbers (`tok-n`). It reads only what codegen writes; anything it does not
 /// know is left plain.
 #[must_use]
@@ -406,7 +407,7 @@ pub fn rust(code: &str) -> String {
             let end: usize = line_end(&chars, at);
             span(&mut out, "tok-c", &chars[at..end]);
             at = end;
-        } else if let Some(end) = string_end(&chars, at) {
+        } else if let Some(end) = string_end(&chars, at).or_else(|| char_end(&chars, at)) {
             span(&mut out, "tok-s", &chars[at..end]);
             at = end;
         } else if attribute == 0
@@ -529,6 +530,38 @@ fn string_end(chars: &[char], from: usize) -> Option<usize> {
         }
     }
     Some(chars.len())
+}
+
+/// Where the char literal starting at `from` ends (past its closing quote), when one starts
+/// there: `'x'`, an escape such as `'\''` or `'\u{2028}'`, and their `b` forms. A lifetime
+/// (`'a`, `'static`) has no closing quote after one character, so it is not one.
+fn char_end(chars: &[char], from: usize) -> Option<usize> {
+    if from > 0 && (chars[from - 1].is_alphanumeric() || chars[from - 1] == '_') {
+        return None;
+    }
+    let mut at: usize = from;
+    if chars.get(at) == Some(&'b') {
+        at += 1;
+    }
+    if chars.get(at) != Some(&'\'') {
+        return None;
+    }
+    at += 1;
+    if chars.get(at) == Some(&'\\') {
+        // An escape: everything up to the next quote on this line, past the escaped character.
+        at += 2;
+        while at < chars.len() && chars[at] != '\n' {
+            if chars[at] == '\'' {
+                return Some(at + 1);
+            }
+            at += 1;
+        }
+        return None;
+    }
+    match (chars.get(at), chars.get(at + 1)) {
+        (Some(c), Some('\'')) if *c != '\n' => Some(at + 2),
+        _ => None,
+    }
 }
 
 fn span(out: &mut String, class: &str, text: &[char]) {

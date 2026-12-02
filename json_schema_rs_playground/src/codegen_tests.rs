@@ -340,6 +340,96 @@ fn several_schemas_share_one_file_of_modules() {
     assert_eq!(expected, actual);
 }
 
+/// `code` parsed as a Rust file, so a test fails on output rustc would reject.
+fn parse(code: &str) -> syn::File {
+    syn::parse_file(code).unwrap_or_else(|error| panic!("not valid Rust ({error}):\n{code}"))
+}
+
+/// The names of `file`'s top-level `pub mod`s, in order.
+fn module_names(file: &syn::File) -> Vec<String> {
+    file.items
+        .iter()
+        .filter_map(|item: &syn::Item| match item {
+            syn::Item::Mod(module) => Some(module.ident.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn schemas_that_reference_one_schema_share_its_types() {
+    let address: &str =
+        r#"{"title": "Address", "type": "object", "properties": {"city": {"type": "string"}}}"#;
+    let report: CodegenReport = generate(&request(
+        &[
+            (
+                "order.json",
+                r#"{"title": "Order", "type": "object", "properties": {"to": {"$ref": "defs.json#/$defs/address"}}}"#,
+            ),
+            (
+                "invoice.json",
+                r#"{"title": "Invoice", "type": "object", "properties": {"bill_to": {"$ref": "defs.json#/$defs/address"}}}"#,
+            ),
+            (
+                "defs.json",
+                &format!(r#"{{"$defs": {{"address": {address}}}}}"#),
+            ),
+        ],
+        CodegenSettings::default(),
+    ));
+    let generated: String = code(&report).expect("generates").0;
+    let file: syn::File = parse(&generated);
+    let expected: (Vec<String>, bool, bool) = (
+        ["shared", "order", "invoice", "defs"]
+            .map(String::from)
+            .to_vec(),
+        true,
+        true,
+    );
+    let actual: (Vec<String>, bool, bool) = (
+        module_names(&file),
+        generated.contains("\npub mod shared {\n"),
+        generated.contains("pub use super::shared::"),
+    );
+    assert_eq!(expected, actual, "{generated}");
+}
+
+#[test]
+fn a_keyword_file_name_gets_a_suffixed_module() {
+    let report: CodegenReport = generate(&request(
+        &[
+            (
+                "order.json",
+                r#"{"title": "Order", "type": "object", "properties": {"kind": {"$ref": "type.json"}}}"#,
+            ),
+            (
+                "type.json",
+                r#"{"title": "Kind", "type": "string", "enum": ["a", "b"]}"#,
+            ),
+        ],
+        CodegenSettings::default(),
+    ));
+    let generated: String = code(&report).expect("generates").0;
+    let file: syn::File = parse(&generated);
+    let expected: Vec<&str> = vec!["order", "type_mod"];
+    let actual: Vec<String> = module_names(&file)
+        .into_iter()
+        .filter(|name: &String| name != "shared")
+        .collect();
+    assert_eq!(expected, actual, "{generated}");
+}
+
+#[test]
+fn a_lone_keyword_file_downloads_under_a_suffixed_name() {
+    let report: CodegenReport = generate(&request(
+        &[("enum.json", r#"{"title": "Kind", "type": "string"}"#)],
+        CodegenSettings::default(),
+    ));
+    let expected: &str = "enum_mod.rs";
+    let actual: String = code(&report).expect("generates").2;
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn same_named_files_get_distinct_modules() {
     let report: CodegenReport = generate(&request(
@@ -382,6 +472,44 @@ fn highlighter_marks_each_token_kind() {
         rendered.contains("<span class=\"tok-n\">12</span>"),
     ];
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn highlighter_marks_char_literals_and_not_the_string_after() {
+    let rendered: String = html::rust("let q = '\"'; let e = '\\''; let b = b'x'; let s = \"y\";");
+    let expected: Vec<bool> = vec![true; 4];
+    let actual: Vec<bool> = vec![
+        rendered.contains("<span class=\"tok-s\">&#39;&quot;&#39;</span>"),
+        rendered.contains("<span class=\"tok-s\">&#39;\\&#39;&#39;</span>"),
+        rendered.contains("<span class=\"tok-s\">b&#39;x&#39;</span>"),
+        rendered.contains("<span class=\"tok-s\">&quot;y&quot;</span>"),
+    ];
+    assert_eq!(expected, actual, "{rendered}");
+}
+
+#[test]
+fn highlighter_leaves_lifetimes_plain() {
+    let rendered: String =
+        html::rust("impl<'de> Deserialize<'de> for A { fn f(&'static self, x: &'a str) {} }");
+    let expected: (bool, bool, bool, bool) = (false, true, true, true);
+    let actual: (bool, bool, bool, bool) = (
+        rendered.contains("tok-s"),
+        rendered.contains("&lt;&#39;de&gt;"),
+        rendered.contains("&amp;&#39;<span class=\"tok-k\">static</span>"),
+        rendered.contains("&amp;&#39;a str"),
+    );
+    assert_eq!(expected, actual, "{rendered}");
+}
+
+#[test]
+fn highlighter_leaves_contextual_union_plain() {
+    let rendered: String = html::rust("let union = 1; pub union U { a: u8 }");
+    let expected: (bool, bool) = (false, true);
+    let actual: (bool, bool) = (
+        rendered.contains("<span class=\"tok-k\">union</span>"),
+        rendered.contains("<span class=\"tok-k\">pub</span>"),
+    );
+    assert_eq!(expected, actual, "{rendered}");
 }
 
 #[test]

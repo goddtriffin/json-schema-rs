@@ -261,8 +261,9 @@ pub fn sanitize_output_relative(relative: &Path) -> PathBuf {
 
 /// Sanitizes a string to a Rust module name: non-ASCII characters, `-`, `.` and space become `_`,
 /// and every other character that is not an ASCII letter, digit or `_` is dropped. Empty becomes
-/// `schema`, a leading digit gets a `schema_` prefix, and `crate`, `self` and `super` get a `_mod`
-/// suffix.
+/// `schema`, a leading digit gets a `schema_` prefix, and a Rust strict or reserved keyword (`Self`
+/// included) or a lone `_` gets a `_mod` suffix (`type` becomes `type_mod`). A suffix rather than
+/// `r#`, because `crate`, `self`, `super` and `Self` cannot be raw identifiers.
 #[must_use]
 pub fn sanitize_module_name(s: &str) -> String {
     let s = replace_non_ascii(s);
@@ -283,7 +284,7 @@ pub fn sanitize_module_name(s: &str) -> String {
     if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return format!("schema_{s}");
     }
-    if s == "crate" || s == "self" || s == "super" {
+    if s == "_" || is_rust_keyword(&s) {
         return format!("{s}_mod");
     }
     s
@@ -921,6 +922,79 @@ mod tests {
     fn sanitize_module_name_reserved_super() {
         let expected = "super_mod";
         let actual = sanitize_module_name("super");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_every_keyword_gets_mod_suffix() {
+        let keywords: Vec<&str> = RUST_KEYWORDS_FIELD
+            .iter()
+            .copied()
+            .chain([RUST_KEYWORD_TYPE_SELF])
+            .collect();
+        let expected: Vec<String> = keywords.iter().map(|k| format!("{k}_mod")).collect();
+        let actual: Vec<String> = keywords.iter().map(|k| sanitize_module_name(k)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_every_keyword_result_is_an_identifier() {
+        for keyword in RUST_KEYWORDS_FIELD
+            .iter()
+            .chain(&[RUST_KEYWORD_TYPE_SELF, "_"])
+        {
+            let name: String = sanitize_module_name(keyword);
+            let parsed: Result<syn::Ident, syn::Error> = syn::parse_str(&name);
+            assert!(parsed.is_ok(), "{keyword} became {name}, not an identifier");
+        }
+    }
+
+    #[test]
+    fn sanitize_module_name_keyword_type() {
+        let expected = "type_mod";
+        let actual = sanitize_module_name("type");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_keyword_self_type() {
+        let expected = "Self_mod";
+        let actual = sanitize_module_name("Self");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_lone_underscore() {
+        let expected = "__mod";
+        let actual = sanitize_module_name("_");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_lone_separator_becomes_underscore_mod() {
+        let expected = "__mod";
+        let actual = sanitize_module_name("-");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_keyword_prefix_unchanged() {
+        let expected = "types";
+        let actual = sanitize_module_name("types");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_module_name_weak_keyword_unchanged() {
+        let expected = "union";
+        let actual = sanitize_module_name("union");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_name_from_path_keyword_stem() {
+        let expected = "enum_mod";
+        let actual = module_name_from_path("dir/enum.json");
         assert_eq!(expected, actual);
     }
 

@@ -299,8 +299,8 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
             PageTemplateData::new("codegen", "Codegen playground", CODEGEN_PATH)
                 .with_description(
                     "Generate Rust types from a JSON Schema in your browser, with json-schema-rs \
-                     compiled to WebAssembly: the same code the library and its CLI write, \
-                     generated on your device, not on a server.",
+                     compiled to WebAssembly: the code the library generates, with your \
+                     settings, generated on your device, not on a server.",
                 )
                 .extend_scripts(["static/script/codegen.js"]),
             CodegenPage::new(&codegen::example()),

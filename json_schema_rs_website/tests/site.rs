@@ -1146,14 +1146,36 @@ async fn codegen_download_names_the_example_file() {
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn codegen_settings_start_at_the_library_defaults() {
+    // The page reads these rendered states as a shared link's defaults (`readCodegenRequest`), so
+    // they must be the library's own `CodeGenSettings::default()`.
+    let library: json_schema_rs_playground::codegen::CodegenSettings =
+        json_schema_rs_playground::codegen::CodegenSettings::default();
     let body: String = text(get(CODEGEN_PATH).await).await;
-    let expected: [bool; 4] = [true, true, false, false];
-    let actual: [bool; 4] = [
+    let expected: [bool; 5] = [
+        library.self_validating,
+        library.constrained_newtypes,
+        library.builders,
+        library.schema_defaults,
+        true,
+    ];
+    let actual: [bool; 5] = [
         body.contains("id=\"self-validating\" checked"),
         body.contains("id=\"constrained-newtypes\" checked"),
         body.contains("id=\"builders\" checked"),
         body.contains("id=\"schema-defaults\" checked"),
+        body.contains("<option value=\"auto\" selected>"),
     ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_says_how_files_are_named_and_that_remote_refs_are_not_fetched() {
+    let body: String = text(get(CODEGEN_PATH).await).await;
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        body.contains("<code>file:///&lt;name&gt;</code>"),
+        body.contains("remote <code>$ref</code>s are not fetched"),
+    );
     assert_eq!(expected, actual);
 }
 

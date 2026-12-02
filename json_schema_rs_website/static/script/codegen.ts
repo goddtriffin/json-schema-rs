@@ -47,6 +47,24 @@ function settings(): CodegenSettings {
   };
 }
 
+/**
+ * The settings as the server rendered them (the library's defaults): what a shared link's missing
+ * or unreadable settings get. Read from the markup's `checked` and `selected` attributes, not the
+ * controls' live state, which a browser may restore from an earlier visit.
+ */
+function renderedSettings(): CodegenSettings {
+  const selected: HTMLOptionElement | undefined = [...dialect.options].find((option: HTMLOptionElement): boolean =>
+    option.defaultSelected
+  );
+  return {
+    dialect: selected?.value ?? dialect.value,
+    self_validating: checks.self_validating.defaultChecked,
+    constrained_newtypes: checks.constrained_newtypes.defaultChecked,
+    builders: checks.builders.defaultChecked,
+    schema_defaults: checks.schema_defaults.defaultChecked,
+  };
+}
+
 /** The page's own copy of what the core holds, to boot it and to share. */
 let state: CodegenRequest = {
   tool: "codegen",
@@ -227,7 +245,9 @@ async function shared(): Promise<void> {
   const decoded: Decoded = await decodeFragment(location.hash);
   if (decoded.kind === "none") return;
   const dialects: string[] = [...dialect.options].map((option: HTMLOptionElement): string => option.value);
-  const request: CodegenRequest | null = decoded.kind === "state" ? readCodegenRequest(decoded.state, dialects) : null;
+  const request: CodegenRequest | null = decoded.kind === "state"
+    ? readCodegenRequest(decoded.state, dialects, renderedSettings())
+    : null;
   if (request) return load(request);
   notice = decoded.kind === "too-large"
     ? "This share link is too large to open (over 10 MB unpacked); showing the example instead."

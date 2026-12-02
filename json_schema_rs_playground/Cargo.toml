@@ -31,3 +31,7 @@ wasm-bindgen = { workspace = true, optional = true }
 # The worker's clock (`src/clock.rs`), which native builds never compile.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Parses the combined file of modules in the tests, to prove it is valid Rust.
+syn = { workspace = true, features = ["full"] }
