@@ -17,6 +17,9 @@ exclude.workspace = true
 path = "src/lib.rs"
 proc-macro = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 uuid = ["dep:uuid", "json-schema-rs/uuid"]
 chrono = ["json-schema-rs/chrono"]
