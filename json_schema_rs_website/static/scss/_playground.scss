@@ -528,21 +528,24 @@ body:has(.pg) {
     background: var(--surface-2);
   }
 
+  // Both tabs are full-contrast text, so the one not shown still reads clearly; the shown one is
+  // marked by its weight, its surface and the accent underline. Each is a comfortable touch target.
   .phone-tabs__tab {
     flex: 1;
     font: inherit;
-    font-size: 13px;
-    min-height: 32px;
-    padding: 6px;
+    font-size: 14px;
+    min-height: 40px;
+    padding: 8px 12px;
     border: 0;
     border-bottom: 2px solid transparent;
     background: none;
-    color: var(--muted);
+    color: var(--text);
+    cursor: pointer;
   }
 
   .phone-tabs__tab[aria-selected="true"] {
-    color: var(--text);
     border-bottom-color: var(--accent);
+    background: var(--surface);
     font-weight: 600;
   }
 }
@@ -606,9 +609,20 @@ body:has(.pg) {
   flex: 1 1 0;
 }
 
+// Lines that run past the box's edge get a soft shadow on each side the code can still scroll toward.
+// The two covers scroll with the content (`local`) and hide the shadows (`scroll`, fixed to the box)
+// once that edge is reached; with nothing to scroll, they always cover them. Pure CSS: no script.
 .results--code {
   padding: 0;
   overflow-wrap: normal;
+  background:
+    linear-gradient(to right, var(--surface) 40%, transparent) left center / 32px 100%,
+    linear-gradient(to left, var(--surface) 40%, transparent) right center / 32px 100%,
+    radial-gradient(farthest-side at 0 50%, var(--scroll-shadow), transparent) left center / 12px 100%,
+    radial-gradient(farthest-side at 100% 50%, var(--scroll-shadow), transparent) right center / 12px 100%,
+    var(--surface);
+  background-repeat: no-repeat;
+  background-attachment: local, local, scroll, scroll;
 }
 
 // The generated Rust scrolls inside the output box (its embedded schema is one long line).

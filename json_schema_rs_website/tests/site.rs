@@ -692,12 +692,11 @@ async fn home_compliance_claims_every_test_only_when_every_draft_passes() {
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn every_page_loads_the_report_scrubber() {
-    let mut expected: Vec<bool> = vec![true; HTML_PAGES.len()];
+    let expected: Vec<bool> = vec![true; HTML_PAGES.len()];
     let mut actual: Vec<bool> = Vec::new();
     for path in HTML_PAGES {
         actual.push(text(get(path).await).await.contains("/static/script/site."));
     }
-    expected.truncate(actual.len());
     assert_eq!(expected, actual);
 }
 
@@ -731,42 +730,46 @@ async fn validator_names_its_hashed_wasm() {
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn every_page_credits_the_maintainer() {
     let mut actual: Vec<bool> = Vec::new();
-    for path in ["/", VALIDATE_PATH, "/privacy", "/terms"] {
+    for path in HTML_PAGES {
         actual.push(
             text(get(path).await)
                 .await
                 .contains("https://www.toddgriffin.me"),
         );
     }
-    let expected: Vec<bool> = vec![true; 4];
+    let expected: Vec<bool> = vec![true; HTML_PAGES.len()];
     assert_eq!(expected, actual);
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn every_page_links_the_repository() {
     let mut actual: Vec<bool> = Vec::new();
-    for path in ["/", VALIDATE_PATH, "/privacy", "/terms"] {
+    for path in HTML_PAGES {
         actual.push(
             text(get(path).await)
                 .await
                 .contains("https://github.com/goddtriffin/json-schema-rs"),
         );
     }
-    let expected: Vec<bool> = vec![true; 4];
+    let expected: Vec<bool> = vec![true; HTML_PAGES.len()];
     assert_eq!(expected, actual);
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn stylesheet_resolves() {
+    let expected: StatusCode = StatusCode::OK;
+    let actual: StatusCode = get(&stylesheet_href().await).await.status();
+    assert_eq!(expected, actual);
+}
+
+/// The hashed stylesheet's path, from the home page's link.
+async fn stylesheet_href() -> String {
     let page: String = text(get("/").await).await;
-    let href: &str = page
-        .split("href=\"")
+    page.split("href=\"")
         .find(|rest: &&str| rest.starts_with("/static/stylesheet/main."))
         .and_then(|rest: &str| rest.split('"').next())
-        .expect("the stylesheet link");
-    let expected: StatusCode = StatusCode::OK;
-    let actual: StatusCode = get(href).await.status();
-    assert_eq!(expected, actual);
+        .expect("the stylesheet link")
+        .to_owned()
 }
 
 /// The repository's canonical logo (`assets/logo.svg`). The favicon is a byte-for-byte copy, not
@@ -1239,5 +1242,90 @@ async fn home_hero_links_the_codegen_playground() {
 async fn codegen_has_no_inline_styles() {
     let expected: bool = false;
     let actual: bool = text(get(CODEGEN_PATH).await).await.contains(" style=");
+    assert_eq!(expected, actual);
+}
+
+/// The compiled stylesheet, with all whitespace removed so a rule reads the same however Sass
+/// formats it.
+async fn stylesheet() -> String {
+    text(get(&stylesheet_href().await).await)
+        .await
+        .chars()
+        .filter(|c: &char| !c.is_whitespace())
+        .collect()
+}
+
+/// The declarations of the first rule whose whole selector is `selector`, at or after the first
+/// `from` (whitespace removed, as in [`stylesheet`]).
+fn declarations<'a>(css: &'a str, from: &str, selector: &str) -> &'a str {
+    let mut at: usize = css.find(from).expect("the start of the search");
+    let open: String = format!("{selector}{{");
+    loop {
+        let found: usize = at + css[at..].find(&open).expect("the rule");
+        // A rule's own start, not the tail of a longer selector or a list.
+        if found == 0 || css[..found].ends_with(['{', '}']) {
+            let body: &str = &css[found + open.len()..];
+            return &body[..body.find('}').expect("the rule's end")];
+        }
+        at = found + open.len();
+    }
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_footer_keeps_each_sentence_on_one_line() {
+    // The playgrounds fill the viewport and have no footer.
+    let pages: [&str; 3] = ["/", "/privacy", "/terms"];
+    let expected: Vec<bool> = vec![true; pages.len()];
+    let mut actual: Vec<bool> = Vec::new();
+    for path in pages {
+        actual.push(text(get(path).await).await.contains(
+            "<span class=\"footer__group\"><a href=\"/privacy\">Privacy</a>. \
+             <a href=\"/terms\">Terms</a>.</span>",
+        ));
+    }
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn footer_groups_never_wrap_inside() {
+    let css: String = stylesheet().await;
+    let expected: &str = "white-space:nowrap";
+    let actual: &str = declarations(&css, "", ".footer__group");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn hero_buttons_go_two_by_two_then_stack_on_a_phone() {
+    let css: String = stylesheet().await;
+    let expected: [&str; 2] = [
+        "display:grid;grid-template-columns:1fr1fr",
+        "grid-template-columns:1fr",
+    ];
+    let actual: [&str; 2] = [
+        declarations(&css, "@media(max-width:599px)", ".cta"),
+        declarations(&css, "@media(max-width:379px)", ".cta"),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn phone_tabs_draw_the_unselected_tab_in_full_contrast_text() {
+    let css: String = stylesheet().await;
+    let expected: (bool, bool, bool) = (true, false, true);
+    let tab: &str = declarations(&css, "", ".phone-tabs__tab");
+    let actual: (bool, bool, bool) = (
+        tab.contains("color:var(--text)"),
+        tab.contains("var(--muted)"),
+        tab.contains("min-height:40px"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn codegen_output_shadows_the_edges_it_can_scroll_toward() {
+    let css: String = stylesheet().await;
+    let expected: bool = true;
+    let actual: bool = declarations(&css, "", ".results--code")
+        .contains("background-attachment:local,local,scroll,scroll");
     assert_eq!(expected, actual);
 }

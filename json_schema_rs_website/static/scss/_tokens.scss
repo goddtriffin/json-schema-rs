@@ -20,6 +20,8 @@
   --drop: rgba(168, 57, 11, 0.12);
   // The charts' other tools: a neutral beside the accent of ours (contrast 3:1 or more on --surface).
   --bar: #8b93a1;
+  // The edge shadow on code that scrolls sideways.
+  --scroll-shadow: rgba(22, 24, 29, 0.22);
   color-scheme: light;
   // Rust highlighting in the codegen playground (contrast 4.5:1 or more on --surface).
   --tok-comment: #6a737d;
@@ -50,6 +52,7 @@
   --focus: #7aa7ff;
   --drop: rgba(224, 106, 53, 0.16);
   --bar: #6b7381;
+  --scroll-shadow: rgba(232, 234, 238, 0.16);
   color-scheme: dark;
   --tok-comment: #8b949e;
   --tok-string: #7ee2a8;
