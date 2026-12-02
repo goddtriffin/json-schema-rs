@@ -2403,6 +2403,14 @@ lives in `sanitizers.rs`, one source of truth.
   become `_`, so output never needs raw identifiers. Case conversion uses heck (as typify does) with an explicit
   keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
+- **Module names are unique where they are declared.** File stems and directory names become modules through
+  `sanitize_module_name`, and a name already taken in the same place (one expansion, one playground file, one
+  directory of CLI output) gets `_2`, `_3`, ... (`sanitizers::ModuleNames`), so `type.json` beside `type_mod.json`,
+  two `item.json` inputs, or `sub.json` beside `sub/` all compile. CLI, macro and playground share it. Names go
+  first come, first served in input order (the CLI sorts each directory walk, as file systems list entries in no
+  fixed order), so the same input always gives the same modules. `shared` is always taken, so a `shared.json` keeps
+  one module name whether or not the output has shared items. A suffix rather than the parent directory as a prefix
+  (as type names do): a file input has no parent the output keeps, and the macro takes bare paths.
 - **Stable.** Generated code is vendored and diffed, so sanitizer output is deterministic and a change to it
   renames consumers' types; unit tests lock golden input/output pairs.
 - **Numeric suffixes have no underscore** (`Accept0`, `Accept1`), keeping UpperCamelCase per the

@@ -52,8 +52,9 @@
 //! `json_schema_to_rust!(r#"{"type":"object", ...}"#)`. A literal that starts with `{`, or is
 //! `true` or `false` (a boolean schema), is inline JSON; any other literal is a path, relative to
 //! `CARGO_MANIFEST_DIR` unless it is absolute. Each schema's types go in a module of their own
-//! (`schema_<index>` for inline JSON, the sanitized file stem for a path), and types several
-//! schemas share go in a module `shared`.
+//! (`schema_<index>` for inline JSON, the sanitized file stem for a path, with `_2`, `_3`, ...
+//! when an earlier literal took the name), and types several schemas share go in a module
+//! `shared`.
 //!
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
 //! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
@@ -100,7 +101,7 @@ mod settings;
 
 use derive::expand_to_json_schema;
 use deserialize::expand_deserialize;
-use json_schema_rs::sanitizers::module_name_from_path;
+use json_schema_rs::sanitizers::{ModuleNames, module_name_from_path};
 use json_schema_rs::{
     CodeGenBackend, CodeGenInput, FileRetriever, JsonSchemaSettings, Retrieve, RetrieveError,
     Schema, file_path, file_uri,
@@ -216,6 +217,8 @@ fn load_schemas(
     let mut tracked: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut schemas: Vec<(Schema, Option<String>)> = Vec::with_capacity(literals.len());
     let mut mod_names: Vec<(String, proc_macro2::Span)> = Vec::with_capacity(literals.len());
+    // Named in literal order, so the same invocation always gives the same modules.
+    let mut module_names: ModuleNames = ModuleNames::new();
 
     // Every literal is read and parsed, so one build reports every problem (DESIGN.md, *Entry
     // points*).
@@ -225,7 +228,11 @@ fn load_schemas(
         let s = s.trim();
         let inline: bool = s.starts_with('{') || s == "true" || s == "false";
         let (json_str, mod_name, uri): (String, String, Option<String>) = if inline {
-            (s.to_string(), format!("schema_{index}"), None)
+            (
+                s.to_string(),
+                module_names.allocate(&format!("schema_{index}")),
+                None,
+            )
         } else {
             let path = std::path::Path::new(manifest_dir).join(s);
             let contents: String = match std::fs::read_to_string(&path) {
@@ -238,7 +245,7 @@ fn load_schemas(
                     continue;
                 }
             };
-            let name = module_name_from_path(s);
+            let name: String = module_names.allocate(&module_name_from_path(s));
             // The file's own URI is the base for its relative `$ref`s to sibling files.
             let uri: Option<String> = path.canonicalize().ok().as_deref().and_then(file_uri);
             tracked.push(if Path::new(s).is_absolute() {

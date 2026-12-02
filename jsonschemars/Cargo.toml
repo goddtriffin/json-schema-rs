@@ -43,4 +43,5 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+syn = { workspace = true, features = ["full"] }
 tempfile.workspace = true

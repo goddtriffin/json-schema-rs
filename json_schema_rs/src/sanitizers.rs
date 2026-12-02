@@ -3,7 +3,8 @@
 //! replaced by `_`. [`RenameRule`] applies serde's `rename_all` case rules.
 
 use heck::{ToPascalCase, ToSnakeCase};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Replaces every non-ASCII character with `_`, so the rest of a sanitizer sees only ASCII.
 #[must_use]
@@ -209,56 +210,6 @@ pub fn sanitize_struct_name(s: &str) -> String {
     }
 }
 
-/// Maps a path component (file stem or directory name) to an output name: every character other
-/// than an ASCII letter, digit or `_` becomes `_`. Empty becomes `schema`, and a leading digit
-/// gets a `_` prefix.
-#[must_use]
-pub fn sanitize_path_component(component: &str) -> String {
-    let component = replace_non_ascii(component);
-    let s: String = component
-        .chars()
-        .map(|c| {
-            if c == '-' || c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .replace('-', "_");
-    if s.is_empty() {
-        return "schema".to_string();
-    }
-    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return format!("_{s}");
-    }
-    s
-}
-
-/// The output path (`sub_dir/schema_2.rs`) of a relative input path (`sub-dir/schema-2.json`):
-/// each directory and the file's stem through [`sanitize_path_component`], with `.rs` appended.
-#[must_use]
-pub fn sanitize_output_relative(relative: &Path) -> PathBuf {
-    let components: Vec<_> = relative.components().collect();
-    let mut out = PathBuf::new();
-    for (i, comp) in components.iter().enumerate() {
-        let os = comp.as_os_str();
-        let s = os.to_string_lossy();
-        let is_last = i == components.len() - 1;
-        if is_last {
-            let stem = Path::new(s.as_ref())
-                .file_stem()
-                .and_then(|st| st.to_str())
-                .unwrap_or("schema");
-            let name = format!("{}.rs", sanitize_path_component(stem));
-            out.push(name);
-        } else {
-            out.push(sanitize_path_component(s.as_ref()));
-        }
-    }
-    out
-}
-
 /// Sanitizes a string to a Rust module name: non-ASCII characters, `-`, `.` and space become `_`,
 /// and every other character that is not an ASCII letter, digit or `_` is dropped. Empty becomes
 /// `schema`, a leading digit gets a `schema_` prefix, and a Rust strict or reserved keyword (`Self`
@@ -298,6 +249,62 @@ pub fn module_name_from_path(path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("schema");
     sanitize_module_name(stem)
+}
+
+/// The module that holds the items several schemas share, beside the per-schema modules.
+pub const SHARED_MODULE: &str = "shared";
+
+/// Unique module names for the modules declared in one place: the per-schema modules of one
+/// expansion or file, or one directory of the CLI's output.
+///
+/// Each name goes through [`sanitize_module_name`]; one already taken gets the first free `_2`,
+/// `_3`, ... suffix (`item`, then `item_2`). [`SHARED_MODULE`] is always taken, whether or not
+/// the output has shared items. Names are given first come, first served, so the same names in
+/// the same order always get the same modules.
+///
+/// ```
+/// use json_schema_rs::sanitizers::ModuleNames;
+///
+/// let mut names: ModuleNames = ModuleNames::new();
+/// let actual: Vec<String> = ["type", "type_mod", "item", "item", "shared"]
+///     .iter()
+///     .map(|name: &&str| names.allocate(name))
+///     .collect();
+/// assert_eq!(vec!["type_mod", "type_mod_2", "item", "item_2", "shared_2"], actual);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleNames {
+    taken: BTreeSet<String>,
+}
+
+impl ModuleNames {
+    /// No names taken but [`SHARED_MODULE`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            taken: BTreeSet::from([SHARED_MODULE.to_string()]),
+        }
+    }
+
+    /// The module name for `name` (a file stem, directory name or any text): sanitized, then
+    /// suffixed until no earlier call has returned it.
+    pub fn allocate(&mut self, name: &str) -> String {
+        let base: String = sanitize_module_name(name);
+        let mut candidate: String = base.clone();
+        let mut suffix: usize = 2;
+        while self.taken.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        self.taken.insert(candidate.clone());
+        candidate
+    }
+}
+
+impl Default for ModuleNames {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the
@@ -534,7 +541,6 @@ mod tests {
     }
 
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn sanitize_field_name_replaces_hyphen() {
@@ -840,57 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_path_component_hyphen_to_underscore() {
-        let expected = "schema_1";
-        let actual = sanitize_path_component("schema-1");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_unchanged_valid() {
-        let expected = "sub_dir";
-        let actual = sanitize_path_component("sub_dir");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_empty_fallback() {
-        let expected = "schema";
-        let actual = sanitize_path_component("");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_only_hyphens_becomes_underscores() {
-        let expected = "___";
-        let actual = sanitize_path_component("---");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_starts_with_digit_prefixed() {
-        let expected = "_123";
-        let actual = sanitize_path_component("123");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_output_relative_single_file() {
-        let relative = Path::new("schema-1.json");
-        let actual = sanitize_output_relative(relative);
-        let expected = PathBuf::from("schema_1.rs");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_output_relative_nested() {
-        let relative = Path::new("sub-dir/schema-2.json");
-        let actual = sanitize_output_relative(relative);
-        let expected = PathBuf::from("sub_dir/schema_2.rs");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn sanitize_module_name_empty() {
         let expected = "schema";
         let actual = sanitize_module_name("");
@@ -1016,6 +971,115 @@ mod tests {
     fn module_name_from_path_uses_stem() {
         let expected = "schema_1";
         let actual = module_name_from_path("dir/schema-1.json");
+        assert_eq!(expected, actual);
+    }
+
+    /// Every name `names` gets, in order, from one fresh [`ModuleNames`].
+    fn allocate_all(names: &[&str]) -> Vec<String> {
+        let mut module_names: ModuleNames = ModuleNames::new();
+        names
+            .iter()
+            .map(|name: &&str| module_names.allocate(name))
+            .collect()
+    }
+
+    #[test]
+    fn module_names_distinct_names_unchanged() {
+        let expected: Vec<String> = vec!["a".to_string(), "b".to_string()];
+        let actual: Vec<String> = allocate_all(&["a", "b"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_repeated_name_gets_numbered_suffixes() {
+        let expected: Vec<String> = ["item", "item_2", "item_3"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["item", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_keyword_and_its_suffixed_form_differ() {
+        let expected: Vec<String> = ["type_mod", "type_mod_2"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["type", "type_mod"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_suffixed_form_first_then_keyword() {
+        let expected: Vec<String> = ["type_mod", "type_mod_2"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["type_mod", "type"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_names_equal_after_sanitizing_collide() {
+        let expected: Vec<String> = ["my_schema", "my_schema_2", "my_schema_3"]
+            .map(String::from)
+            .to_vec();
+        let actual: Vec<String> = allocate_all(&["my-schema", "my_schema", "my.schema"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_suffix_skips_a_name_already_taken() {
+        let expected: Vec<String> = ["item_2", "item", "item_3"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["item_2", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_taken_suffix_gets_its_own_suffix() {
+        let expected: Vec<String> = ["item", "item_2", "item_2_2"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["item", "item", "item_2"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_shared_is_always_taken() {
+        let expected: Vec<String> = ["shared_2", "shared_3"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["shared", "shared"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_lone_underscore_and_its_suffixed_form_differ() {
+        let expected: Vec<String> = ["__mod", "__mod_2"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["_", "__mod"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_empty_names_collide_on_the_fallback() {
+        let expected: Vec<String> = ["schema", "schema_2"].map(String::from).to_vec();
+        let actual: Vec<String> = allocate_all(&["", "!!"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_same_input_same_output() {
+        let names: [&str; 5] = ["type", "item", "type_mod", "item", "_"];
+        let expected: Vec<String> = allocate_all(&names);
+        let actual: Vec<String> = allocate_all(&names);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_every_result_is_an_identifier() {
+        let names: [&str; 8] = [
+            "type", "type_mod", "_", "__mod", "self", "Self", "item", "item",
+        ];
+        let expected: Vec<bool> = vec![true; names.len()];
+        let actual: Vec<bool> = allocate_all(&names)
+            .iter()
+            .map(|name: &String| syn::parse_str::<syn::Ident>(name).is_ok())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_default_is_new() {
+        let expected: ModuleNames = ModuleNames::new();
+        let actual: ModuleNames = ModuleNames::default();
         assert_eq!(expected, actual);
     }
 

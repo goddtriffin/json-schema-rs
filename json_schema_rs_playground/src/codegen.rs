@@ -5,10 +5,9 @@
 //! items in `mod shared` and each schema's items in a module named after its file, as the
 //! `json_schema!` macro lays them out, so there is one text to copy and one file to download.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use json_schema_rs::sanitizers::module_name_from_path;
+use json_schema_rs::sanitizers::{ModuleNames, SHARED_MODULE, module_name_from_path};
 use json_schema_rs::{
     CodeGenError, CodeGenInput, CodeGenSettings, GenerateRustOutput, JsonSchemaSettings, Schema,
     generate_rust,
@@ -250,24 +249,16 @@ fn combine(output: &GenerateRustOutput, names: &[&str]) -> (String, String) {
         );
     }
     let mut out: String = format!("{GENERATED_LINE}\n");
-    let mut taken: BTreeSet<String> = BTreeSet::new();
     if let Some(shared) = &output.shared {
-        taken.insert("shared".to_string());
-        module(&mut out, "shared", shared);
+        module(&mut out, SHARED_MODULE, shared);
     }
+    let mut module_names: ModuleNames = ModuleNames::new();
     for (index, buffer) in output.per_schema.iter().enumerate() {
-        let base: String = names.get(index).map_or_else(
+        let name: String = module_names.allocate(&names.get(index).map_or_else(
             || "schema".to_string(),
             |name: &&str| module_name_from_path(name),
-        );
-        let mut name: String = base.clone();
-        let mut suffix: usize = 2;
-        while taken.contains(&name) {
-            name = format!("{base}_{suffix}");
-            suffix += 1;
-        }
+        ));
         module(&mut out, &name, buffer);
-        taken.insert(name);
     }
     (out, COMBINED_FILE.to_string())
 }
