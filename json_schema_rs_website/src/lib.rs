@@ -6,6 +6,8 @@
 //! Sentry SDK through this origin. This crate adds the pages, their data, the
 //! Content-Security-Policy and the `/playground` redirect.
 
+pub mod home;
+
 use json_schema_rs_playground::{Dialect, Report, Request, example, html, validate};
 use serde::Serialize;
 use webserver_base::TracesSampleRate;
@@ -157,6 +159,30 @@ impl ValidatePage {
     }
 }
 
+/// The home page's data: the small playground's first view (the full playground's example,
+/// already validated), the benchmark charts and the compliance table.
+#[derive(Debug, Clone, Serialize)]
+struct HomePage {
+    playground: ValidatePage,
+    charts: Vec<home::Chart>,
+    compliance: home::Compliance,
+}
+
+impl HomePage {
+    /// # Panics
+    ///
+    /// When a committed results file is malformed (the tests read both).
+    fn new() -> Self {
+        Self {
+            playground: ValidatePage::new(&example()),
+            charts: home::charts(home::BENCHMARK_RESULTS)
+                .expect("json_schema_rs_benchmark/results.json is the benchmark harness's JSON"),
+            compliance: home::compliance(home::DIFFERENTIAL_RESULTS)
+                .expect("json_schema_rs_differential/results.md has the per-draft table"),
+        }
+    }
+}
+
 /// The editor gutter's text for `text`: its line numbers, one per line, as `editor.ts` writes them.
 fn line_numbers(text: &str) -> String {
     let count: usize = text.bytes().filter(|byte: &u8| *byte == b'\n').count() + 1;
@@ -191,19 +217,24 @@ fn redirects() -> Router<WebServerState> {
 ///
 /// Takes the server rather than building one, so `main` can pass [`WebServer::from_env`] and a
 /// test can pass one with its own [`root_dir`](WebServer::root_dir).
+///
+/// # Panics
+///
+/// When a committed harness results file the home page reads is malformed; the tests read both.
 #[must_use]
 pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
     let pages: Pages = Pages::new()
         .static_page(
-            PageTemplateData::new("home", "JSON Schema for Rust", "/"),
-            (),
+            PageTemplateData::new("home", "JSON Schema for Rust", "/")
+                .extend_scripts(["static/script/home.js"]),
+            HomePage::new(),
         )
         .static_page(
             PageTemplateData::new("validate", "Validator playground", VALIDATE_PATH)
                 .with_description(
                     "Validate JSON against a JSON Schema (drafts 4, 6, 7, 2019-09 and 2020-12) \
-                     in your browser, with json-schema-rs compiled to WebAssembly. Nothing \
-                     leaves your device.",
+                     in your browser, with json-schema-rs compiled to WebAssembly: validation \
+                     runs on your device, not on a server.",
                 )
                 .extend_scripts(["static/script/playground.js"]),
             ValidatePage::new(&example()),
@@ -229,7 +260,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
                     theme_fallback: Fallback::Dark,
                     copyright_start: String::from("1998"),
                     style_sheets: vec![String::from("static/stylesheet/main.css")],
-                    scripts: vec![],
+                    scripts: vec![String::from("static/script/site.js")],
                 }),
                 pages,
                 settings.analytics,

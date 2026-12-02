@@ -7,19 +7,110 @@
     validate themselves, and schemas from your Rust types.
   </p>
   <p class="cta">
-    <a class="button button--primary" href="/playground/validate">Try the validator</a>
-    <a class="button" href="https://github.com/goddtriffin/json-schema-rs" rel="noopener">GitHub</a>
+    <a class="button button--primary" href="#install">Install</a>
+    <a class="button" href="/playground/validate">Validator playground</a>
     <a class="button" href="https://docs.rs/json-schema-rs" rel="noopener">Docs</a>
   </p>
-  <h2>Install</h2>
-  <pre class="code"><code>cargo add json-schema-rs</code></pre>
-  <h2>Validate</h2>
-  <pre class="code"><code>let schema: Schema = Schema::try_from(&amp;schema_json)?;
-json_schema_rs::validate(&amp;schema, &amp;instance)?;</code></pre>
-  <p>
-    The playground runs this same library in your browser, compiled to WebAssembly. Nothing you type leaves your
-    device.
-  </p>
+
+  <section class="home-section" aria-labelledby="try">
+    <h2 id="try">Try it</h2>
+    <p>Edit the schema or the instance: the results update as you type. json-schema-rs runs in your browser, compiled to WebAssembly, so what you type is validated on your device, not on a server.</p>
+    <div class="mini" id="mini" data-status="{{app.playground.status}}"
+      data-worker="/{{lookup @root.cache_buster 'static/script/core-worker.js'}}"
+      data-wasm="/{{lookup @root.cache_buster 'static/wasm/json_schema_rs_playground_bg.wasm'}}">
+      <div class="box mini__schema">
+        <div class="box__head"><h3 class="box__title">Schema</h3></div>
+        <div class="editor" id="mini-schema" data-name="{{app.playground.schema_name}}">
+          <div class="editor__gutter" aria-hidden="true" data-shakedown-ignore="text-overlap" data-shakedown-why="numbers past the short editor are clipped by the gutter; the check scrolls them into view"><div class="editor__marks"></div><div class="editor__numbers">{{app.playground.schema_lines}}</div></div>
+          <textarea class="editor__text" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Schema JSON">{{app.playground.schema}}</textarea>
+        </div>
+      </div>
+      <div class="box mini__instance">
+        <div class="box__head"><h3 class="box__title">Instance</h3></div>
+        <div class="editor" id="mini-instance" data-name="{{app.playground.instance_name}}">
+          <div class="editor__gutter" aria-hidden="true" data-shakedown-ignore="text-overlap" data-shakedown-why="numbers past the short editor are clipped by the gutter; the check scrolls them into view"><div class="editor__marks"></div><div class="editor__numbers">{{app.playground.instance_lines}}</div></div>
+          <textarea class="editor__text" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Instance JSON">{{app.playground.instance}}</textarea>
+        </div>
+      </div>
+      <div class="box mini__results">
+        <div class="box__head">
+          <h3 class="box__title">Results</h3>
+          <span class="summary summary--{{app.playground.status}}" id="mini-summary" aria-live="polite">{{app.playground.summary}}</span>
+        </div>
+        <div class="results" id="mini-results">{{{app.playground.results}}}</div>
+      </div>
+    </div>
+    <p class="mini__more"><a href="/playground/validate" id="mini-open">Open in the full playground</a> for several files, dialects and format settings, and share links.</p>
+  </section>
+
+  <section class="home-section" aria-labelledby="compliance">
+    <h2 id="compliance">Compliance</h2>
+    <p>
+      {{#if app.compliance.all_pass}}Passes every one of the {{app.compliance.tests}} required tests{{else}}Results on the {{app.compliance.tests}} required tests{{/if}}
+      of the official <a href="https://github.com/json-schema-org/JSON-Schema-Test-Suite" rel="noopener">JSON Schema Test Suite</a>.
+    </p>
+    <table class="data compliance">
+      <thead><tr><th scope="col">Draft</th><th scope="col" class="num">Tests</th><th scope="col" class="num">Passed</th></tr></thead>
+      <tbody>
+        {{#each app.compliance.drafts}}
+        <tr><th scope="row">{{draft}}</th><td class="num">{{tests}}</td><td class="num">{{compliance}}</td></tr>
+        {{/each}}
+      </tbody>
+    </table>
+    <p class="source">Source: <a href="https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_differential/results.md" rel="noopener">differential results</a>, from <code>make differential</code>.</p>
+  </section>
+
+  <section class="home-section" aria-labelledby="performance">
+    <h2 id="performance">Performance</h2>
+    <p>Each chart ranks every tool measured on one operation by its geometric mean time over the fixtures they all complete, so no single fixture decides the order. Under each chart: who is fastest on each fixture.</p>
+    {{#each app.charts}}
+    <figure class="chart">
+      <figcaption>
+        <h3 class="chart__title">{{title}}</h3>
+        <p class="chart__caption">{{caption}}</p>
+        <p class="chart__fixtures">Fixtures: {{fixtures}}.</p>
+      </figcaption>
+      <table class="bars">
+        <colgroup><col class="bars__col-tool"><col><col class="bars__col-value"></colgroup>
+        <tbody>
+          {{#each bars}}
+          <tr class="bars__row{{#if ours}} bars__row--ours{{/if}}">
+            <th scope="row" class="bars__tool">{{tool}} <span class="bars__lang">{{language}}</span></th>
+            <td class="bars__track"><svg class="bars__svg" width="100%" height="14" aria-hidden="true" focusable="false"><title>{{tool}}: {{value}}</title><rect class="bars__bar" x="0" y="0" width="{{width}}" height="14" rx="4"/><rect class="bars__bar" x="0" y="0" width="{{base}}" height="14"/></svg></td>
+            <td class="bars__value">{{value}}</td>
+          </tr>
+          {{/each}}
+        </tbody>
+      </table>
+      <p class="chart__wins">{{wins}} <a href="https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md#category-winners" rel="noopener">Full results →</a></p>
+    </figure>
+    {{/each}}
+    <p class="source">Source: <a href="https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md" rel="noopener">benchmark results</a>, from <code>make benchmark_full</code>, with every fixture, memory and the method.</p>
+  </section>
+
+  <section class="home-section" aria-labelledby="install">
+    <h2 id="install">Install</h2>
+    <pre class="code"><code>cargo add json-schema-rs json-schema-rs-macro
+cargo add serde --features derive
+cargo add serde_json
+cargo install --locked jsonschemars  # CLI</code></pre>
+    <h3>Validate</h3>
+    <pre class="code"><code>use json_schema_rs::{Schema, validate};
+use serde_json::json;
+
+let schema: Schema = Schema::try_from(&amp;json!({
+    "type": "object",
+    "properties": { "name": { "type": "string", "minLength": 1 } },
+    "required": ["name"]
+}))?;
+validate(&amp;schema, &amp;json!({ "name": "Ada" }))?;</code></pre>
+    <p>Compile a schema once and validate many instances, generate Rust types from a schema, or a schema from Rust types: see the <a href="https://github.com/goddtriffin/json-schema-rs#usage" rel="noopener">README</a>.</p>
+    <ul class="links">
+      <li><a href="https://docs.rs/json-schema-rs" rel="noopener">docs.rs</a></li>
+      <li><a href="https://crates.io/crates/json-schema-rs" rel="noopener">crates.io</a></li>
+      <li><a href="https://github.com/goddtriffin/json-schema-rs" rel="noopener">GitHub</a></li>
+    </ul>
+  </section>
 </main>
 {{> footer}}
 {{/inline}}

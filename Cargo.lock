@@ -2069,6 +2069,7 @@ version = "0.1.1"
 dependencies = [
  "json-schema-rs-playground",
  "serde",
+ "serde_json",
  "tower",
  "webserver-base",
 ]

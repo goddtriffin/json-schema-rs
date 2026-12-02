@@ -18,6 +18,8 @@
   --problem-bg: #fbefd3;
   --focus: #2563eb;
   --drop: rgba(168, 57, 11, 0.12);
+  // The charts' other tools: a neutral beside the accent of ours (contrast 3:1 or more on --surface).
+  --bar: #8b93a1;
   color-scheme: light;
 }
 
@@ -39,6 +41,7 @@
   --problem-bg: #3a2f14;
   --focus: #7aa7ff;
   --drop: rgba(224, 106, 53, 0.16);
+  --bar: #6b7381;
   color-scheme: dark;
 }
 

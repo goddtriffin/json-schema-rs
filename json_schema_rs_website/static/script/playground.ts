@@ -5,40 +5,19 @@
  * @module
  */
 
-import { connect, CoreClient } from "./engine/client.ts";
-import type { FromWorker } from "./engine/protocol.ts";
 import { createEditor, type Editor } from "./lib/editor.ts";
 import { type Doc, readDropped, readPicked } from "./lib/files.ts";
 import { type Layout, type Pane, setUpLayout } from "./lib/layout.ts";
-import { type Choices, readRequest, type Request, type Settings } from "./lib/request.ts";
+import { type Choices, readRequest, type Request } from "./lib/request.ts";
 import { type Decoded, decodeFragment, encodeFragment } from "./lib/share.ts";
-
-/** How long the core may take to answer before its worker is stopped (a pathological pattern). */
-const TIMEOUT_MS: number = 10_000;
-
-interface RootChoice {
-  name: string | null;
-  by: "only" | "unreferenced" | "guess" | "user";
-  candidates: string[];
-}
-
-/** The core's `report` view. */
-interface ReportView {
-  revision: number;
-  html: string;
-  summary: string;
-  status: string;
-  root: RootChoice | null;
-  timing: string;
-}
-
-type Action =
-  | { type: "edit_schema"; index: number; text: string }
-  | { type: "edit_instance"; index: number; text: string }
-  | { type: "set_schemas"; documents: Doc[] }
-  | { type: "set_instances"; documents: Doc[] }
-  | { type: "choose_root"; name: string }
-  | { type: "set_settings"; settings: Settings };
+import {
+  type Action,
+  problemSection,
+  type ReportView,
+  type RootChoice,
+  startValidator,
+  type Validator,
+} from "./lib/validator.ts";
 
 const PANES: readonly Pane[] = ["schema", "instance"];
 
@@ -92,68 +71,24 @@ function docs(pane: Pane): Doc[] {
   return pane === "schema" ? state.schemas : state.instances;
 }
 
-// ---- Talking to the core: one batch in flight, later edits to the same document merged. ----
-// A core that does not answer within TIMEOUT_MS, or whose worker fails, is stopped; the next
-// change starts a new worker, booted from the page's state.
-
-let worker: Worker | null = null;
-let client: CoreClient | null = null;
-/** The compiled core, kept for a restarted worker. */
-let wasm: Promise<WebAssembly.Module> | null = null;
-/** The worker was stopped: the next change starts a new one. */
-let stopped: boolean = false;
-/** A boot was sent and its first report has not come. */
-let booting: boolean = false;
-/** The revision the core reaches once it has applied every action sent, and the last drawn. */
-let sent: number = 0;
-let seen: number = 0;
-let watchdog: ReturnType<typeof setTimeout> | null = null;
-const queue: Action[] = [];
 /** Shown above the results until the first change (why a shared link did not open). */
 let notice: string | null = null;
 
-function waiting(): boolean {
-  return booting || seen < sent;
-}
-
-/** Start (or restart) the countdown while an answer is due; stop it when none is. */
-function arm(): void {
-  if (watchdog !== null) clearTimeout(watchdog);
-  watchdog = waiting()
-    ? setTimeout((): void => {
-      stop(
-        "Took too long",
-        `Validation took more than ${TIMEOUT_MS / 1000} seconds and was stopped (a pattern or a schema may be ` +
-          "too slow to evaluate). Edit to try again.",
-      );
-    }, TIMEOUT_MS)
-    : null;
-}
-
-function sameSlot(a: Action, b: Action): boolean {
-  if (a.type !== b.type) return false;
-  if ("index" in a && "index" in b) return a.index === b.index;
-  return true;
-}
-
-function pump(): void {
-  if (!client || waiting()) return;
-  for (const action of queue.splice(0)) {
-    client.act(action);
-    sent++;
-  }
-  arm();
-}
+const validator: Validator = startValidator({
+  worker: root.dataset.worker!,
+  wasm: root.dataset.wasm!,
+  state: (): Request => state,
+  draw,
+  problem: showProblem,
+  startFailed(): void {
+    summary.textContent = "The validator could not start in this browser";
+    summary.className = "summary summary--problem";
+  },
+});
 
 function send(action: Action): void {
   notice = null;
-  // A new worker's boot carries the page's state, as does the first boot: nothing to send.
-  if (stopped) return void launch();
-  if (!client) return;
-  const at: number = queue.findIndex((queued: Action): boolean => sameSlot(queued, action));
-  if (at === -1) queue.push(action);
-  else queue[at] = action;
-  pump();
+  validator.send(action);
 }
 
 // ---- Drawing. ----
@@ -202,8 +137,6 @@ function drawDiagnostics(): void {
 }
 
 function draw(view: ReportView): void {
-  seen = view.revision;
-  booting = false;
   results.innerHTML = view.html;
   if (notice) {
     const note: HTMLParagraphElement = document.createElement("p");
@@ -217,62 +150,16 @@ function draw(view: ReportView): void {
   timing.textContent = view.timing;
   drawRoot(view.root);
   drawDiagnostics();
-  arm();
-  pump();
 }
 
 /** Results replaced by one problem: why the core could not answer. */
 function showProblem(line: string, title: string, detail: string): void {
-  const section: HTMLElement = document.createElement("section");
-  section.className = "result result--problem";
-  const head: HTMLHeadingElement = document.createElement("h2");
-  head.className = "result__head";
-  const badge: HTMLSpanElement = document.createElement("span");
-  badge.className = "badge badge--problem";
-  badge.textContent = "Error";
-  const name: HTMLSpanElement = document.createElement("span");
-  name.className = "result__name";
-  name.textContent = title;
-  head.append(badge, name);
-  const list: HTMLOListElement = document.createElement("ol");
-  list.className = "errors";
-  const item: HTMLLIElement = document.createElement("li");
-  item.className = "error";
-  const message: HTMLParagraphElement = document.createElement("p");
-  message.className = "error__message";
-  message.textContent = detail;
-  item.append(message);
-  list.append(item);
-  section.append(head, list);
-  results.replaceChildren(section);
+  results.replaceChildren(problemSection(title, detail));
   summary.textContent = line;
   summary.className = "summary summary--problem";
   root.dataset.status = "problem";
   timing.textContent = "";
   drawDiagnostics();
-}
-
-/** The core refused an action (it applied nothing, so its revision did not move): show why. */
-function refused(error: string): void {
-  sent--;
-  showProblem("Change not applied", "The validator could not apply that change", error);
-  arm();
-  pump();
-}
-
-/** Stop the worker (it hung or failed) and say why; the next change starts a new one. */
-function stop(line: string, detail: string): void {
-  if (watchdog !== null) clearTimeout(watchdog);
-  watchdog = null;
-  worker?.terminate();
-  worker = null;
-  client = null;
-  stopped = true;
-  booting = false;
-  sent = 0;
-  seen = 0;
-  queue.length = 0;
-  showProblem(line, "Validation stopped", detail);
 }
 
 function show(pane: Pane, index: number): void {
@@ -418,53 +305,9 @@ function load(request: Request): void {
   for (const pane of PANES) show(pane, 0);
 }
 
-/** Start a worker running the core and boot it from the page's state. */
-async function launch(): Promise<void> {
-  stopped = false;
-  const started: Worker = new Worker(root.dataset.worker!, { type: "module" });
-  worker = started;
-  wasm ??= WebAssembly.compileStreaming(fetch(root.dataset.wasm!));
-  try {
-    started.postMessage({ t: "module", module: await wasm });
-  } catch (error) {
-    wasm = null;
-    started.postMessage({ t: "module", error: String(error) });
-  }
-  try {
-    await connect(started);
-  } catch (error) {
-    if (worker !== started) return;
-    started.terminate();
-    worker = null;
-    // A failed start (a flaky wasm fetch) is retried by the next change.
-    stopped = true;
-    summary.textContent = "The validator could not start in this browser";
-    summary.className = "summary summary--problem";
-    throw error;
-  }
-  if (worker !== started) return;
-  started.addEventListener("message", (event: MessageEvent<FromWorker>): void => {
-    if (worker !== started) return;
-    // Every error reply answers an act this page sent: the page never calls the client's
-    // restart or start, which could also produce one.
-    if (event.data.t === "fail") stop("Validator failed", event.data.error);
-    else if (event.data.t === "out" && event.data.error) refused(event.data.error);
-  });
-  started.addEventListener("error", (event: ErrorEvent): void => {
-    if (worker === started) stop("Validator failed", event.message || "The validator's worker failed.");
-  });
-  queue.length = 0;
-  sent = 0;
-  seen = 0;
-  booting = true;
-  client = new CoreClient(started, (): object => state, (): undefined => undefined);
-  client.watch<ReportView>("report", draw);
-  arm();
-}
-
 async function start(): Promise<void> {
   await shared();
-  await launch();
+  await validator.start();
 }
 
 void start();
