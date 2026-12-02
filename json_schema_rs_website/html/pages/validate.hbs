@@ -45,8 +45,9 @@
             <select class="select select--doc" id="root" aria-label="Root schema"></select>
           </label>
           <span class="box__space"></span>
-          <button type="button" class="icon" data-open="file" title="Open schema files" aria-label="Open schema files">File</button>
-          <button type="button" class="icon" data-open="folder" title="Open a folder of schemas" aria-label="Open a folder of schemas">Folder</button>
+          <button type="button" class="icon open" data-open="file" title="Open schema files"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M3.5 1.5h5.5l3.5 3.5v9.5h-9zM9 1.5V5h3.5"/></svg>Open files</button>
+          <button type="button" class="icon open" data-open="folder" title="Open a folder of schemas"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.5 3h4.5l1.5 1.5h7v9h-13z"/></svg>Open folder</button>
+          <span class="box__hint">or drop files and folders</span>
           <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize schema" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
         </div>
         <div class="editor" id="schema-editor" data-name="{{app.schema_name}}">
@@ -63,8 +64,9 @@
           <h2 class="box__title">Instance</h2>
           <select class="select select--doc" id="instance-doc" aria-label="Instance document" hidden></select>
           <span class="box__space"></span>
-          <button type="button" class="icon" data-open="file" title="Open instance files" aria-label="Open instance files">File</button>
-          <button type="button" class="icon" data-open="folder" title="Open a folder of instances" aria-label="Open a folder of instances">Folder</button>
+          <button type="button" class="icon open" data-open="file" title="Open instance files"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M3.5 1.5h5.5l3.5 3.5v9.5h-9zM9 1.5V5h3.5"/></svg>Open files</button>
+          <button type="button" class="icon open" data-open="folder" title="Open a folder of instances"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.5 3h4.5l1.5 1.5h7v9h-13z"/></svg>Open folder</button>
+          <span class="box__hint">or drop files and folders</span>
           <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize instance" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
         </div>
         <div class="editor" id="instance-editor" data-name="{{app.instance_name}}">

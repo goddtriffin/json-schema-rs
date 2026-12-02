@@ -400,3 +400,121 @@ async fn stylesheet_resolves() {
     let actual: StatusCode = get(href).await.status();
     assert_eq!(expected, actual);
 }
+
+/// Every open button on the validator page (`data-open="file"` or `"folder"`), from its
+/// attributes to its closing tag, in page order: the schema box's pair, then the instance box's.
+fn open_buttons(body: &str, kind: &str) -> Vec<String> {
+    let marker: String = format!("data-open=\"{kind}\"");
+    body.match_indices(&marker)
+        .map(|(start, _): (usize, &str)| {
+            let length: usize = body[start..].find("</button>").expect("the button's end");
+            body[start..start + length].to_string()
+        })
+        .collect()
+}
+
+/// A button's visible label: the text after its icon.
+fn open_button_label(button: &str) -> String {
+    button
+        .rsplit_once("</svg>")
+        .map(|(_, label): (&str, &str)| label.to_string())
+        .expect("the button's icon")
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_files_buttons_say_open_files() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: Vec<String> = vec![String::from("Open files"); 2];
+    let actual: Vec<String> = open_buttons(&body, "file")
+        .iter()
+        .map(|button: &String| open_button_label(button))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_folder_buttons_say_open_folder() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: Vec<String> = vec![String::from("Open folder"); 2];
+    let actual: Vec<String> = open_buttons(&body, "folder")
+        .iter()
+        .map(|button: &String| open_button_label(button))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_open_buttons_name_their_pane() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: Vec<bool> = vec![true; 4];
+    let titles: [&str; 4] = [
+        "title=\"Open schema files\"",
+        "title=\"Open instance files\"",
+        "title=\"Open a folder of schemas\"",
+        "title=\"Open a folder of instances\"",
+    ];
+    let mut buttons: Vec<String> = open_buttons(&body, "file");
+    buttons.extend(open_buttons(&body, "folder"));
+    let actual: Vec<bool> = buttons
+        .iter()
+        .zip(titles)
+        .map(|(button, title): (&String, &str)| button.contains(title))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_open_button_icons_are_decorative_and_themed() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let mut buttons: Vec<String> = open_buttons(&body, "file");
+    buttons.extend(open_buttons(&body, "folder"));
+    let expected: Vec<(bool, bool, bool)> = vec![(true, true, false); 4];
+    let actual: Vec<(bool, bool, bool)> = buttons
+        .iter()
+        .map(|button: &String| {
+            (
+                button.contains("<svg") && button.contains("aria-hidden=\"true\""),
+                button.contains("stroke=\"currentColor\""),
+                // The visible label is the accessible name: no aria-label overrides it.
+                button.contains("aria-label="),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_open_buttons_never_say_upload() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let mut buttons: Vec<String> = open_buttons(&body, "file");
+    buttons.extend(open_buttons(&body, "folder"));
+    let expected: Vec<bool> = vec![false; 4];
+    let actual: Vec<bool> = buttons
+        .iter()
+        .map(|button: &String| button.to_lowercase().contains("upload"))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_folder_pickers_take_a_directory() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: (usize, usize) = (2, 2);
+    let actual: (usize, usize) = (
+        body.matches("<input type=\"file\" class=\"file\" accept=\".json,application/json\" multiple hidden>")
+            .count(),
+        body.matches("<input type=\"file\" class=\"file file--folder\" webkitdirectory multiple hidden>")
+            .count(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_hints_that_files_and_folders_drop() {
+    let expected: usize = 2;
+    let actual: usize = text(get(VALIDATE_PATH).await)
+        .await
+        .matches("<span class=\"box__hint\">or drop files and folders</span>")
+        .count();
+    assert_eq!(expected, actual);
+}
