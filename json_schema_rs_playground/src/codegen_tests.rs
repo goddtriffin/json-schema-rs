@@ -449,6 +449,44 @@ fn same_named_files_get_distinct_modules() {
 }
 
 #[test]
+fn colliding_file_names_get_distinct_valid_modules() {
+    let report: CodegenReport = generate(&request(
+        &[
+            ("type.json", r#"{"title": "A", "type": "string"}"#),
+            ("type_mod.json", r#"{"title": "B", "type": "integer"}"#),
+            ("shared.json", r#"{"title": "C", "type": "boolean"}"#),
+            ("_.json", r#"{"title": "D", "type": "number"}"#),
+        ],
+        CodegenSettings::default(),
+    ));
+    let generated: String = code(&report).expect("generates").0;
+    let file: syn::File = parse(&generated);
+    let expected: Vec<&str> = vec!["type_mod_2", "type_mod", "shared_2", "__mod"];
+    let actual: Vec<String> = module_names(&file);
+    assert_eq!(expected, actual, "{generated}");
+}
+
+#[test]
+fn adding_a_file_keeps_valid_module_names() {
+    let report: CodegenReport = generate(&request(
+        &[
+            ("type.json", r#"{"title": "A", "type": "string"}"#),
+            ("a-b.json", r#"{"title": "B", "type": "integer"}"#),
+            ("type_mod.json", r#"{"title": "C", "type": "boolean"}"#),
+            ("a_b.json", r#"{"title": "D", "type": "number"}"#),
+            ("Foo.json", r#"{"title": "E", "type": "string"}"#),
+            ("foo.json", r#"{"title": "F", "type": "string"}"#),
+        ],
+        CodegenSettings::default(),
+    ));
+    let generated: String = code(&report).expect("generates").0;
+    let file: syn::File = parse(&generated);
+    let expected: Vec<&str> = vec!["type_mod_2", "a_b_2", "type_mod", "a_b", "Foo", "foo_2"];
+    let actual: Vec<String> = module_names(&file);
+    assert_eq!(expected, actual, "{generated}");
+}
+
+#[test]
 fn schema_uri_names_only_the_file() {
     let expected: String = "file:///my%20dir/a.json".to_string();
     let actual: String = schema_uri("my dir/a.json");

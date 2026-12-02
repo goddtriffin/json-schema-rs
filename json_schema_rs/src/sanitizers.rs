@@ -3,7 +3,8 @@
 //! replaced by `_`. [`RenameRule`] applies serde's `rename_all` case rules.
 
 use heck::{ToPascalCase, ToSnakeCase};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Replaces every non-ASCII character with `_`, so the rest of a sanitizer sees only ASCII.
 #[must_use]
@@ -209,56 +210,6 @@ pub fn sanitize_struct_name(s: &str) -> String {
     }
 }
 
-/// Maps a path component (file stem or directory name) to an output name: every character other
-/// than an ASCII letter, digit or `_` becomes `_`. Empty becomes `schema`, and a leading digit
-/// gets a `_` prefix.
-#[must_use]
-pub fn sanitize_path_component(component: &str) -> String {
-    let component = replace_non_ascii(component);
-    let s: String = component
-        .chars()
-        .map(|c| {
-            if c == '-' || c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .replace('-', "_");
-    if s.is_empty() {
-        return "schema".to_string();
-    }
-    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return format!("_{s}");
-    }
-    s
-}
-
-/// The output path (`sub_dir/schema_2.rs`) of a relative input path (`sub-dir/schema-2.json`):
-/// each directory and the file's stem through [`sanitize_path_component`], with `.rs` appended.
-#[must_use]
-pub fn sanitize_output_relative(relative: &Path) -> PathBuf {
-    let components: Vec<_> = relative.components().collect();
-    let mut out = PathBuf::new();
-    for (i, comp) in components.iter().enumerate() {
-        let os = comp.as_os_str();
-        let s = os.to_string_lossy();
-        let is_last = i == components.len() - 1;
-        if is_last {
-            let stem = Path::new(s.as_ref())
-                .file_stem()
-                .and_then(|st| st.to_str())
-                .unwrap_or("schema");
-            let name = format!("{}.rs", sanitize_path_component(stem));
-            out.push(name);
-        } else {
-            out.push(sanitize_path_component(s.as_ref()));
-        }
-    }
-    out
-}
-
 /// Sanitizes a string to a Rust module name: non-ASCII characters, `-`, `.` and space become `_`,
 /// and every other character that is not an ASCII letter, digit or `_` is dropped. Empty becomes
 /// `schema`, a leading digit gets a `schema_` prefix, and a Rust strict or reserved keyword (`Self`
@@ -290,14 +241,79 @@ pub fn sanitize_module_name(s: &str) -> String {
     s
 }
 
-/// Module name from a file path: takes the file stem then applies [`sanitize_module_name`].
+/// Module name from a file path: takes the file stem ([`path_stem`]) then applies
+/// [`sanitize_module_name`].
 #[must_use]
 pub fn module_name_from_path(path: &str) -> String {
-    let stem = Path::new(path)
+    sanitize_module_name(path_stem(path))
+}
+
+/// The file stem of `path` (`dir/my-schema.json` → `my-schema`), or `schema` when it has none:
+/// the name [`unique_module_names`] takes for a file.
+#[must_use]
+pub fn path_stem(path: &str) -> &str {
+    Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("schema");
-    sanitize_module_name(stem)
+        .unwrap_or("schema")
+}
+
+/// The module that holds the items several schemas share, beside the per-schema modules.
+pub const SHARED_MODULE: &str = "shared";
+
+/// Unique module names, in order, for `names` (file stems, directory names or any text) declared
+/// in one place: the per-schema modules of one expansion or file, or one directory of the CLI's
+/// output.
+///
+/// Two passes keep a name stable when another input is added:
+///
+/// 1. A name that is already a module name ([`sanitize_module_name`] leaves it unchanged) keeps
+///    it exactly, first come in input order.
+/// 2. The rest (names that sanitizing changes, and repeats) are sanitized in sorted order, each
+///    getting the first free `_2`, `_3`, ... suffix when taken.
+///
+/// Names are compared ASCII case-insensitively (`Foo` and `foo` collide), so the output files of
+/// two modules never collide on a case-insensitive file system, but keep their casing.
+/// [`SHARED_MODULE`] is always taken, whether or not the output has shared items.
+///
+/// ```
+/// use json_schema_rs::sanitizers::unique_module_names;
+///
+/// let actual: Vec<String> =
+///     unique_module_names(&["type", "type_mod", "item", "Item", "shared", "a-b", "a_b"]);
+/// let expected: Vec<&str> = vec!["type_mod_2", "type_mod", "item", "Item_2", "shared_2", "a_b_2", "a_b"];
+/// assert_eq!(expected, actual);
+/// ```
+#[must_use]
+pub fn unique_module_names<S: AsRef<str>>(names: &[S]) -> Vec<String> {
+    let mut taken: BTreeSet<String> = BTreeSet::from([SHARED_MODULE.to_string()]);
+    let mut out: Vec<Option<String>> = vec![None; names.len()];
+    for (slot, name) in out.iter_mut().zip(names) {
+        let name: &str = name.as_ref();
+        if sanitize_module_name(name) == name && taken.insert(name.to_ascii_lowercase()) {
+            *slot = Some(name.to_string());
+        }
+    }
+    let mut rest: Vec<(&str, usize)> = names
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| out.get(*index).is_some_and(Option::is_none))
+        .map(|(index, name)| (name.as_ref(), index))
+        .collect();
+    rest.sort_unstable();
+    for (name, index) in rest {
+        let base: String = sanitize_module_name(name);
+        let mut candidate: String = base.clone();
+        let mut suffix: usize = 2;
+        while !taken.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        if let Some(slot) = out.get_mut(index) {
+            *slot = Some(candidate);
+        }
+    }
+    out.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the
@@ -534,7 +550,6 @@ mod tests {
     }
 
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn sanitize_field_name_replaces_hyphen() {
@@ -840,57 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_path_component_hyphen_to_underscore() {
-        let expected = "schema_1";
-        let actual = sanitize_path_component("schema-1");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_unchanged_valid() {
-        let expected = "sub_dir";
-        let actual = sanitize_path_component("sub_dir");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_empty_fallback() {
-        let expected = "schema";
-        let actual = sanitize_path_component("");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_only_hyphens_becomes_underscores() {
-        let expected = "___";
-        let actual = sanitize_path_component("---");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_path_component_starts_with_digit_prefixed() {
-        let expected = "_123";
-        let actual = sanitize_path_component("123");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_output_relative_single_file() {
-        let relative = Path::new("schema-1.json");
-        let actual = sanitize_output_relative(relative);
-        let expected = PathBuf::from("schema_1.rs");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn sanitize_output_relative_nested() {
-        let relative = Path::new("sub-dir/schema-2.json");
-        let actual = sanitize_output_relative(relative);
-        let expected = PathBuf::from("sub_dir/schema_2.rs");
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn sanitize_module_name_empty() {
         let expected = "schema";
         let actual = sanitize_module_name("");
@@ -1016,6 +980,201 @@ mod tests {
     fn module_name_from_path_uses_stem() {
         let expected = "schema_1";
         let actual = module_name_from_path("dir/schema-1.json");
+        assert_eq!(expected, actual);
+    }
+
+    /// [`unique_module_names`] of `names`, as owned strings.
+    fn allocate_all(names: &[&str]) -> Vec<String> {
+        unique_module_names(names)
+    }
+
+    /// `names` as owned strings, for expected values.
+    fn owned(names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name: &&str| (*name).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn module_names_distinct_names_unchanged() {
+        let expected: Vec<String> = owned(&["a", "b"]);
+        let actual: Vec<String> = allocate_all(&["a", "b"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_empty_input() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = allocate_all(&[]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_repeated_name_gets_numbered_suffixes() {
+        let expected: Vec<String> = owned(&["item", "item_2", "item_3"]);
+        let actual: Vec<String> = allocate_all(&["item", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_name_kept_when_keyword_added_before() {
+        let expected: Vec<String> = owned(&["type_mod_2", "type_mod"]);
+        let actual: Vec<String> = allocate_all(&["type", "type_mod"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_name_kept_when_keyword_added_after() {
+        let expected: Vec<String> = owned(&["type_mod", "type_mod_2"]);
+        let actual: Vec<String> = allocate_all(&["type_mod", "type"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_name_kept_when_hyphenated_added_before() {
+        let expected: Vec<String> = owned(&["a_b_2", "a_b"]);
+        let actual: Vec<String> = allocate_all(&["a-b", "a_b"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_name_kept_when_hyphenated_added_after() {
+        let expected: Vec<String> = owned(&["a_b", "a_b_2"]);
+        let actual: Vec<String> = allocate_all(&["a_b", "a-b"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_sanitized_names_allocated_in_sorted_order() {
+        let expected: Vec<String> = owned(&["my_schema_3", "my_schema", "my_schema_2"]);
+        let actual: Vec<String> = allocate_all(&["my.schema", "my_schema", "my-schema"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_sanitized_order_independent_of_input_order() {
+        let expected: Vec<String> = owned(&["my_schema_2", "my_schema_3", "my_schema"]);
+        let actual: Vec<String> = allocate_all(&["my-schema", "my.schema", "my_schema"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_suffixed_name_kept_before_repeat() {
+        let expected: Vec<String> = owned(&["item_2", "item", "item_3"]);
+        let actual: Vec<String> = allocate_all(&["item_2", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_suffixed_name_kept_after_repeat() {
+        let expected: Vec<String> = owned(&["item", "item_3", "item_2"]);
+        let actual: Vec<String> = allocate_all(&["item", "item", "item_2"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_shared_is_always_taken() {
+        let expected: Vec<String> = owned(&["shared_2", "shared_3"]);
+        let actual: Vec<String> = allocate_all(&["shared", "shared"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_shared_any_case_is_taken() {
+        let expected: Vec<String> = owned(&["Shared_2"]);
+        let actual: Vec<String> = allocate_all(&["Shared"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_lone_underscore_and_its_suffixed_form_differ() {
+        let expected: Vec<String> = owned(&["__mod_2", "__mod"]);
+        let actual: Vec<String> = allocate_all(&["_", "__mod"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_empty_names_collide_on_the_fallback() {
+        let expected: Vec<String> = owned(&["schema", "schema_2"]);
+        let actual: Vec<String> = allocate_all(&["", "!!"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_case_variants_collide_first_keeps_casing() {
+        let expected: Vec<String> = owned(&["Foo", "foo_2"]);
+        let actual: Vec<String> = allocate_all(&["Foo", "foo"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_case_variants_collide_lowercase_first() {
+        let expected: Vec<String> = owned(&["foo", "Foo_2"]);
+        let actual: Vec<String> = allocate_all(&["foo", "Foo"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_suffix_skips_case_variant() {
+        let expected: Vec<String> = owned(&["Item_2", "item", "item_3"]);
+        let actual: Vec<String> = allocate_all(&["Item_2", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_non_ascii_sanitized_after_valid() {
+        let expected: Vec<String> = owned(&["caf__2", "caf_"]);
+        let actual: Vec<String> = allocate_all(&["café", "caf_"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_same_input_same_output() {
+        let names: [&str; 5] = ["type", "item", "type_mod", "item", "_"];
+        let expected: Vec<String> = allocate_all(&names);
+        let actual: Vec<String> = allocate_all(&names);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_every_result_is_an_identifier() {
+        let names: [&str; 10] = [
+            "type", "type_mod", "_", "__mod", "self", "Self", "item", "item", "3d", "é",
+        ];
+        let expected: Vec<bool> = vec![true; names.len()];
+        let actual: Vec<bool> = allocate_all(&names)
+            .iter()
+            .map(|name: &String| syn::parse_str::<syn::Ident>(name).is_ok())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_every_result_unique_ignoring_case() {
+        let names: [&str; 8] = [
+            "Foo", "foo", "FOO", "foo_2", "Foo-2", "shared", "SHARED", "a",
+        ];
+        let lowered: BTreeSet<String> = allocate_all(&names)
+            .iter()
+            .map(|name: &String| name.to_ascii_lowercase())
+            .collect();
+        let expected: usize = names.len();
+        let actual: usize = lowered.len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_stem_of_file() {
+        let expected = "my-schema";
+        let actual = path_stem("dir/my-schema.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_stem_of_empty_is_schema() {
+        let expected = "schema";
+        let actual = path_stem("");
         assert_eq!(expected, actual);
     }
 

@@ -1,12 +1,14 @@
 use super::stderr::write_stderr_line;
-use json_schema_rs::sanitizers::{sanitize_output_relative, sanitize_path_component};
+use json_schema_rs::sanitizers::unique_module_names;
 use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-pub(crate) const STDIN_OUTPUT_NAME: &str = "stdin.rs";
+/// The name stdin's schema is generated under (`stdin.rs`).
+const STDIN_NAME: &str = "stdin";
 
 pub(crate) fn read_schema_from_reader<R: Read>(
     mut r: R,
@@ -115,8 +117,8 @@ pub(crate) fn is_yaml(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
 }
 
-/// Every `.json` file under `dir`, with its sanitized path under the output directory
-/// (`a/b/c.json` → `a/b/c.rs`).
+/// Every `.json` file under `dir`, with its path relative to `dir`, sorted by that path so the
+/// output names do not depend on the order the file system lists entries in.
 fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
@@ -129,26 +131,29 @@ fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "json") {
-                let relative = path
+                let relative: PathBuf = path
                     .strip_prefix(dir)
-                    .map_err(|e| format!("schema path not under input dir: {e}"))?;
-                let rs_relative = sanitize_output_relative(relative);
-                out.push((path, rs_relative.clone()));
+                    .map_err(|e| format!("schema path not under input dir: {e}"))?
+                    .to_path_buf();
+                out.push((path, relative));
             }
         }
     }
+    out.sort_by(|(_, a), (_, b)| a.cmp(b));
     Ok(out)
 }
 
 /// The INPUTs (files, directories or `-`) as (input path, output path relative to the output
-/// directory), each file once by its canonical path.
+/// directory), each file once by its canonical path. A file input goes in the output root, and a
+/// directory input's files keep their paths under it.
 pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    // Each input with its path as written relative to the output directory (`a-b/type.json`).
     let mut entries: Vec<(PathBuf, PathBuf)> = Vec::new();
     for input in inputs {
         let path = PathBuf::from(input);
         if path.as_os_str() == "-" {
-            entries.push((PathBuf::from("-"), PathBuf::from(STDIN_OUTPUT_NAME)));
+            entries.push((PathBuf::from("-"), PathBuf::from(STDIN_NAME)));
             continue;
         }
         if path.is_file() {
@@ -156,31 +161,113 @@ pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, 
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             if seen.insert(canonical.clone()) {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("schema");
-                let rs = PathBuf::from(format!("{}.rs", sanitize_path_component(stem)));
-                entries.push((canonical, rs));
+                let name: PathBuf = PathBuf::from(path.file_name().unwrap_or_default());
+                entries.push((canonical, name));
             }
         } else if path.is_dir() {
             let canonical = path
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let files = find_schema_files_under(&canonical)?;
-            for (file_path, relative_rs) in files {
+            for (file_path, relative) in files {
                 let canonical_file = file_path
                     .canonicalize()
                     .map_err(|e| format!("{}: {e}", file_path.display()))?;
                 if seen.insert(canonical_file.clone()) {
-                    entries.push((canonical_file, relative_rs));
+                    entries.push((canonical_file, relative));
                 }
             }
         } else {
             return Err(format!("not a file or directory: {}", path.display()));
         }
     }
-    Ok(entries)
+    let relatives: Vec<PathBuf> = entries
+        .iter()
+        .map(|(_, relative)| relative.clone())
+        .collect();
+    Ok(entries
+        .into_iter()
+        .map(|(input, _)| input)
+        .zip(output_relatives(&relatives))
+        .collect())
+}
+
+/// A file or subdirectory of an input directory, which becomes a module of its output directory.
+enum Child {
+    /// A subdirectory, by its input path.
+    Dir(PathBuf),
+    /// A file, by its index in the relative input paths.
+    File(usize),
+}
+
+/// The output path (`a_b/type_mod.rs`) of each relative input path (`a-b/type.json`), in order.
+/// Every directory and file stem becomes a module name unique in its directory
+/// ([`unique_module_names`] over all of the directory's entries), so each `mod.rs` declares
+/// distinct modules that are valid identifiers, an already-valid name never changes when a file
+/// is added, and a file never shares a name, in any case, with a directory beside it (`sub.rs`
+/// beside `sub/mod.rs` would be ambiguous). Two input directories with the same path share one
+/// output directory.
+fn output_relatives(relatives: &[PathBuf]) -> Vec<PathBuf> {
+    // Each input directory (as written) → its entries in input order, each with its unsanitized
+    // name (a directory name or file stem).
+    let mut children: BTreeMap<PathBuf, Vec<(String, Child)>> =
+        BTreeMap::from([(PathBuf::new(), Vec::new())]);
+    for (index, relative) in relatives.iter().enumerate() {
+        let components: Vec<&OsStr> = relative
+            .components()
+            .map(std::path::Component::as_os_str)
+            .collect();
+        let (file, parents): (&&OsStr, &[&OsStr]) =
+            components.split_last().expect("an input path names a file");
+        let mut input_dir: PathBuf = PathBuf::new();
+        for parent in parents {
+            let child: PathBuf = input_dir.join(parent);
+            if !children.contains_key(&child) {
+                children
+                    .get_mut(&input_dir)
+                    .expect("a directory is listed before its children")
+                    .push((
+                        parent.to_string_lossy().into_owned(),
+                        Child::Dir(child.clone()),
+                    ));
+                children.insert(child.clone(), Vec::new());
+            }
+            input_dir = child;
+        }
+        let stem: String = Path::new(file)
+            .file_stem()
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned();
+        children
+            .get_mut(&input_dir)
+            .expect("a file's directory is listed before it")
+            .push((stem, Child::File(index)));
+    }
+    // A directory's path sorts before its subdirectories', so each is named before its children.
+    let mut output_dirs: BTreeMap<PathBuf, PathBuf> =
+        BTreeMap::from([(PathBuf::new(), PathBuf::new())]);
+    let mut outputs: Vec<PathBuf> = vec![PathBuf::new(); relatives.len()];
+    for (input_dir, entries) in &children {
+        let output_dir: PathBuf = output_dirs
+            .get(input_dir)
+            .expect("a directory is named before its children")
+            .clone();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        for ((_, child), name) in entries.iter().zip(unique_module_names(&names)) {
+            match child {
+                Child::Dir(dir) => {
+                    output_dirs.insert(dir.clone(), output_dir.join(name));
+                }
+                Child::File(index) => {
+                    if let Some(output) = outputs.get_mut(*index) {
+                        *output = output_dir.join(format!("{name}.rs"));
+                    }
+                }
+            }
+        }
+    }
+    outputs
 }
 
 /// Each output directory (relative; the root is empty) → the modules its `mod.rs` declares:
@@ -266,6 +353,124 @@ pub(crate) fn write_mod_rs_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The output paths of `relatives`, as strings.
+    fn outputs(relatives: &[&str]) -> Vec<String> {
+        let relatives: Vec<PathBuf> = relatives.iter().map(PathBuf::from).collect();
+        output_relatives(&relatives)
+            .iter()
+            .map(|path: &PathBuf| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn output_relatives_plain_names_unchanged() {
+        let expected: Vec<&str> = vec!["a.rs", "sub/b.rs"];
+        let actual: Vec<String> = outputs(&["a.json", "sub/b.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_keyword_file_and_directory_get_mod_suffix() {
+        let expected: Vec<&str> = vec!["type_mod.rs", "crate_mod/enum_mod.rs"];
+        let actual: Vec<String> = outputs(&["type.json", "crate/enum.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_hyphenated_and_leading_digit_names() {
+        let expected: Vec<&str> = vec!["schema_1.rs", "sub_dir/schema_2.rs", "schema_3d.rs"];
+        let actual: Vec<String> = outputs(&["schema-1.json", "sub-dir/schema-2.json", "3d.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_same_stem_in_one_directory_numbered() {
+        let expected: Vec<&str> = vec!["item.rs", "item_2.rs", "type_mod_2.rs", "type_mod.rs"];
+        let actual: Vec<String> =
+            outputs(&["item.json", "item.json", "type.json", "type_mod.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_same_stem_in_different_directories_kept() {
+        let expected: Vec<&str> = vec!["a/item.rs", "b/item.rs"];
+        let actual: Vec<String> = outputs(&["a/item.json", "b/item.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_directories_equal_after_sanitizing_numbered() {
+        let expected: Vec<&str> = vec!["a_b_2/x.rs", "a_b/y.rs", "a_b_2/z.rs"];
+        let actual: Vec<String> = outputs(&["a-b/x.json", "a_b/y.json", "a-b/z.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_file_and_directory_differing_in_case_differ() {
+        let expected: Vec<&str> = vec!["Sub.rs", "sub_2/x.rs"];
+        let actual: Vec<String> = outputs(&["Sub.json", "sub/x.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_directory_differing_in_case_first() {
+        let expected: Vec<&str> = vec!["sub/x.rs", "Sub_2.rs"];
+        let actual: Vec<String> = outputs(&["sub/x.json", "Sub.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_adding_a_file_keeps_valid_names() {
+        let expected: Vec<&str> = vec!["a_b_2.rs", "type_mod_2.rs", "a_b.rs", "type_mod.rs"];
+        let actual: Vec<String> = outputs(&["a-b.json", "type.json", "a_b.json", "type_mod.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_file_and_directory_of_one_name_differ() {
+        let expected: Vec<&str> = vec!["sub.rs", "sub_2/x.rs"];
+        let actual: Vec<String> = outputs(&["sub.json", "sub/x.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_shared_is_never_a_schema_module() {
+        let expected: Vec<&str> = vec!["shared_2.rs", "sub/shared_2.rs"];
+        let actual: Vec<String> = outputs(&["shared.json", "sub/shared.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_underscore_and_stdin() {
+        let expected: Vec<&str> = vec!["__mod.rs", "stdin.rs", "stdin_2.rs"];
+        let actual: Vec<String> = outputs(&["_.json", STDIN_NAME, "stdin.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn find_schema_files_under_sorted_by_relative_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in [
+            "z.json", "a_b.json", "a-b.json", "m/x.json", "a.json", "m.json", "note.txt",
+        ] {
+            let path: PathBuf = dir.path().join(name);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            fs::write(&path, "{}").expect("write file");
+        }
+        let expected: Vec<PathBuf> = [
+            "a-b.json", "a.json", "a_b.json", "m/x.json", "m.json", "z.json",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let actual: Vec<PathBuf> = find_schema_files_under(dir.path())
+            .expect("walk")
+            .into_iter()
+            .map(|(_, relative)| relative)
+            .collect();
+        assert_eq!(expected, actual);
+    }
 
     #[test]
     fn mod_rs_content_by_dir_single_root_file() {
