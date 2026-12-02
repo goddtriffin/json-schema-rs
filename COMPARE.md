@@ -57,7 +57,7 @@ Both libraries have custom keywords and formats, annotations, the standard outpu
 retrieval, a choice of regex engine and an instance representation trait.
 
 **Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
-91.69% (ours 92.71%).
+91.69% (ours 93.73%).
 
 **When to pick it**: you only validate, you want the fastest validator, or you need bindings for
 another language.
@@ -83,7 +83,7 @@ another language.
   9 of 13 for valid instances and 8 of 13 for invalid ones.
 
 **Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
-89.21% (ours 92.71%).
+89.21% (ours 93.73%).
 
 **When to pick it**: you want a small, focused validator, mostly reject invalid input, or need the
 Apache-2.0 licence option.

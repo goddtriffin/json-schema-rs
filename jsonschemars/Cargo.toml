@@ -7,10 +7,10 @@ authors.workspace = true
 readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Command-line tool for json-schema-rs: generate Rust types from JSON Schema and validate JSON against a schema."
-license-file.workspace = true
+description = "Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema, and bundle, dereference or canonicalize schemas."
+license.workspace = true
 keywords = ["json", "schema", "json-schema", "cli", "codegen"]
-categories = ["command-line-utilities", "parsing"]
+categories = ["command-line-utilities", "development-tools"]
 exclude.workspace = true
 
 [[bin]]
