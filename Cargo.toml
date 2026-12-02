@@ -47,7 +47,7 @@ criterion = "0.8.2"
 fluent-uri = "0.4.1"
 heck = "0.5.0"
 indexmap = "2.14.2"
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.0", default-features = false }
 jsonschema-valid = "0.5.2"
 jsonschema_code_generator = "2.0.0"
 libtest-mimic = "0.8.2"
