@@ -22,6 +22,9 @@ json_schema_rs_benchmark/isolated/
 json_schema_rs_benchmark/results.*
 json_schema_rs_differential/reports/
 json_schema_rs_differential/results.*
+# The home page's charts and compliance table, read when the server compiles.
+!json_schema_rs_benchmark/results.json
+!json_schema_rs_differential/results.md
 json_schema_rs_website/bin/
 json_schema_rs_website/static/wasm/
 json_schema_rs_website/static/script/generated/

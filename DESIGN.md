@@ -3332,6 +3332,21 @@ a 301.
   swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
   documents of hundreds of kilobytes.
+- **The home page sells with the real thing.** Its small playground is the validator playground's core
+  behind the same session module (`lib/validator.ts`), with one schema and one instance and no settings; the
+  server renders the example already validated, as on the full page. Its boxes have fixed heights, so
+  validating never moves the page. The worker and its wasm load only once the playground nears the viewport
+  or takes focus, so a visitor who never scrolls there downloads none of it. "Open in the full playground"
+  carries the documents over in a share link, rebuilt after each edit, so continuing takes one click.
+- **Charts and compliance are read from the committed results** when the server compiles
+  (`json_schema_rs_benchmark/results.json`, `json_schema_rs_differential/results.md`), so the page cannot
+  disagree with the files it links, and a refreshed run updates the page with no edit. The charts are
+  server-rendered SVG in table rows (tool, bar, value): no chart script, text that keeps its size on a
+  phone, and a table that is its own accessible view. Each shows one cell every competitor is measured on
+  (`medium/user-profile`), ours included where we lose: validating in process (the hot path), and codegen
+  and reverse codegen through the CLI (where the other languages' tools are). Bars scale linearly from zero
+  to the slowest tool, with a 1% floor so a bar hundreds of times shorter stays visible; the exact value
+  sits beside each bar.
 - **Content-Security-Policy.** Scripts run only from this origin or with the response's nonce.
   `'wasm-unsafe-eval'` lets the worker compile the core and allows nothing else; `'unsafe-eval'` is never
   set. Plausible and the browser Sentry SDK are relayed through the site's own origin, so `'self'` covers

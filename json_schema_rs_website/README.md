@@ -31,9 +31,9 @@ builds the production image.
 
 | Path | What |
 |---|---|
-| `src/` | The server: pages, their data, the Content-Security-Policy, the `/playground` redirect |
+| `src/` | The server: pages, their data (`home.rs` reads the charts and compliance from the committed harness results), the Content-Security-Policy, the `/playground` redirect |
 | `html/` | Handlebars pages and partials |
-| `static/script/` | TypeScript: `playground.ts` (the page) and `core-worker.ts` (the worker); `engine/` is vendored from the toddstack-frontend-engine crate |
+| `static/script/` | TypeScript: `home.ts` and `playground.ts` (the pages), `lib/validator.ts` (their session with the core) and `core-worker.ts` (the worker); `engine/` is vendored from the toddstack-frontend-engine crate |
 | `static/scss/` | Styles |
 | `tests/site.rs` | Routes, headers and the first view, through the router `main` serves |
 

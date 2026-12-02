@@ -326,11 +326,289 @@ async fn validator_first_paint_numbers_the_editor_lines_byte_for_byte() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn home_code_sample_keeps_its_line_break() {
+async fn home_validate_sample_keeps_its_line_breaks() {
     let expected: bool = true;
     let actual: bool = text(get("/").await).await.contains(
-        "<pre class=\"code\"><code>let schema: Schema = Schema::try_from(&amp;schema_json)?;\njson_schema_rs::validate(&amp;schema, &amp;instance)?;</code></pre>",
+        "<pre class=\"code\"><code>use json_schema_rs::{Schema, validate};\nuse serde_json::json;\n\nlet schema: Schema",
     );
+    assert_eq!(expected, actual);
+}
+
+/// The README's install block: the lines of the first `sh` block under `## Install`.
+fn readme_install() -> String {
+    let readme: &str = include_str!("../../README.md");
+    let install: &str = readme
+        .split_once("## Install")
+        .expect("the README's Install section")
+        .1;
+    let block: &str = install.split_once("```sh\n").expect("its sh block").1;
+    block
+        .split_once("```")
+        .expect("the block's end")
+        .0
+        .trim_end()
+        .to_string()
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_install_lines_match_the_readme() {
+    let body: String = text(get("/").await).await;
+    let install: usize = body.find("id=\"install\"").expect("the Install section");
+    let expected: String = readme_install();
+    let actual: String = element_text(&body[install..], "<pre class=\"code\"><code>", "</code>");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_links_docs_crates_and_github() {
+    let body: String = text(get("/").await).await;
+    let install: usize = body.find("id=\"install\"").expect("the Install section");
+    let links: &str = &body[install..];
+    let expected: [bool; 3] = [true, true, true];
+    let actual: [bool; 3] = [
+        links.contains("href=\"https://docs.rs/json-schema-rs\""),
+        links.contains("href=\"https://crates.io/crates/json-schema-rs\""),
+        links.contains("href=\"https://github.com/goddtriffin/json-schema-rs\""),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_loads_its_script() {
+    let expected: bool = true;
+    let actual: bool = text(get("/").await).await.contains("/static/script/home.");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_names_the_hashed_worker_and_wasm() {
+    let body: String = text(get("/").await).await;
+    let expected: [bool; 2] = [true, true];
+    let actual: [bool; 2] = [
+        body.contains("data-worker=\"/static/script/core-worker."),
+        body.contains("data-wasm=\"/static/wasm/json_schema_rs_playground_bg."),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_playground_keeps_the_example_texts_byte_for_byte() {
+    let request: json_schema_rs_playground::Request = json_schema_rs_playground::example();
+    let body: String = text(get("/").await).await;
+    let expected: (String, String) = (
+        request.schemas[0].text.clone(),
+        request.instances[0].text.clone(),
+    );
+    let actual: (String, String) = (
+        element_text(&body, "aria-label=\"Schema JSON\">", "</textarea>"),
+        element_text(&body, "aria-label=\"Instance JSON\">", "</textarea>"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_playground_first_paint_shows_the_example_validated() {
+    let report: json_schema_rs_playground::Report =
+        json_schema_rs_playground::validate(&json_schema_rs_playground::example());
+    let body: String = text(get("/").await).await;
+    let expected: (String, String) = (
+        json_schema_rs_playground::html::summary(&report),
+        json_schema_rs_playground::html::render(&report),
+    );
+    let actual: (String, String) = (
+        element_text(
+            &body,
+            "id=\"mini-summary\" aria-live=\"polite\">",
+            "</span>",
+        ),
+        body.split_once("<div class=\"results\" id=\"mini-results\">")
+            .and_then(|(_, rest): (&str, &str)| rest.split_once("</div>\n      </div>\n    </div>"))
+            .map(|(results, _): (&str, &str)| results.to_string())
+            .expect("the results pane"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_playground_links_the_full_playground() {
+    let expected: bool = true;
+    let actual: bool = text(get("/").await).await.contains(&format!(
+        "<a href=\"{VALIDATE_PATH}\" id=\"mini-open\">Open in the full playground</a>"
+    ));
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_has_no_inline_styles() {
+    let expected: bool = false;
+    let actual: bool = text(get("/").await).await.contains(" style=");
+    assert_eq!(expected, actual);
+}
+
+/// Each chart's rows on the home page, as (tool, value) pairs in page order.
+fn chart_rows(body: &str) -> Vec<Vec<(String, String)>> {
+    body.split("<figure class=\"chart\">")
+        .skip(1)
+        .map(|chart: &str| {
+            chart
+                .split("<th scope=\"row\" class=\"bars__tool\">")
+                .skip(1)
+                .map(|row: &str| {
+                    let tool: &str = row.split(" <span").next().expect("the tool");
+                    let value: String = element_text(row, "<td class=\"bars__value\">", "</td>");
+                    (tool.to_string(), value)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_chart_numbers_come_from_the_benchmark_results() {
+    let results: serde_json::Value =
+        serde_json::from_str(json_schema_rs_website::home::BENCHMARK_RESULTS).expect("JSON");
+    let measurements: &Vec<serde_json::Value> =
+        results["measurements"].as_array().expect("measurements");
+    let expected: Vec<Vec<(String, String)>> = json_schema_rs_website::home::CHARTS
+        .iter()
+        .map(|spec: &json_schema_rs_website::home::ChartSpec| {
+            let mut cells: Vec<(f64, String)> = measurements
+                .iter()
+                .filter(|cell: &&serde_json::Value| {
+                    cell["tier"] == spec.tier
+                        && cell["operation"] == spec.operation
+                        && cell["fixture"] == json_schema_rs_website::home::CHART_FIXTURE
+                        && cell["metric"] == "time_secs"
+                })
+                .map(|cell: &serde_json::Value| {
+                    (
+                        cell["stats"]["median"].as_f64().expect("a median"),
+                        cell["tool"].as_str().expect("a tool").to_string(),
+                    )
+                })
+                .collect();
+            cells.sort_by(|a: &(f64, String), b: &(f64, String)| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
+            cells
+                .into_iter()
+                .map(|(median, tool): (f64, String)| {
+                    let name: String = if tool == json_schema_rs_website::home::OUR_TOOL {
+                        "json-schema-rs".to_string()
+                    } else {
+                        tool
+                    };
+                    (name, json_schema_rs_website::home::format_duration(median))
+                })
+                .collect()
+        })
+        .collect();
+    let actual: Vec<Vec<(String, String)>> = chart_rows(&text(get("/").await).await);
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_charts_compare_us_with_competitors() {
+    let expected: Vec<bool> = vec![true; json_schema_rs_website::home::CHARTS.len()];
+    let actual: Vec<bool> = chart_rows(&text(get("/").await).await)
+        .iter()
+        .map(|rows: &Vec<(String, String)>| {
+            rows.len() > 1
+                && rows
+                    .iter()
+                    .any(|(tool, _): &(String, String)| tool == "json-schema-rs")
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_charts_say_lower_is_faster() {
+    let body: String = text(get("/").await).await;
+    let expected: usize = json_schema_rs_website::home::CHARTS.len();
+    let actual: usize = body.matches("Lower is faster.</p>").count();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_links_the_results_it_quotes() {
+    let body: String = text(get("/").await).await;
+    let expected: [bool; 2] = [true, true];
+    let actual: [bool; 2] = [
+        body.contains("href=\"https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md\""),
+        body.contains("href=\"https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_differential/results.md\""),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// The differential results' per-draft rows, as (draft, tests, compliance) read straight from
+/// the Markdown table.
+fn differential_rows() -> Vec<(String, String, String)> {
+    let results: &str = json_schema_rs_website::home::DIFFERENTIAL_RESULTS;
+    results
+        .split_once("### Our results per draft (non-optional suite)")
+        .expect("the per-draft table")
+        .1
+        .lines()
+        .filter(|line: &&str| line.starts_with("| draft"))
+        .take_while(|line: &&str| line.starts_with('|'))
+        .map(|line: &str| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            (
+                cells[1].to_string(),
+                cells[2].to_string(),
+                cells[3].to_string(),
+            )
+        })
+        .collect()
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_compliance_comes_from_the_differential_results() {
+    let body: String = text(get("/").await).await;
+    let expected: Vec<(String, String, String)> = differential_rows()
+        .into_iter()
+        .map(|(draft, tests, compliance): (String, String, String)| {
+            let version: &str = draft.trim_start_matches("draft");
+            let name: String = if version.contains('-') {
+                version.to_string()
+            } else {
+                format!("Draft {version}")
+            };
+            (name, tests, compliance)
+        })
+        .collect();
+    let actual: Vec<(String, String, String)> = body
+        .split("<tr><th scope=\"row\">")
+        .skip(1)
+        .map(|row: &str| {
+            let draft: &str = row.split("</th>").next().expect("the draft");
+            let cells: Vec<String> = row
+                .split("<td class=\"num\">")
+                .skip(1)
+                .take(2)
+                .map(|cell: &str| cell.split("</td>").next().expect("a cell").to_string())
+                .collect();
+            (draft.to_string(), cells[0].clone(), cells[1].clone())
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_compliance_claims_every_test_only_when_every_draft_passes() {
+    let rows: Vec<(String, String, String)> = differential_rows();
+    let tests: u32 = rows
+        .iter()
+        .map(|(_, tests, _): &(String, String, String)| tests.parse::<u32>().expect("a count"))
+        .sum();
+    let all_pass: bool = rows
+        .iter()
+        .all(|(_, _, compliance): &(String, String, String)| compliance == "100.00%");
+    let expected: bool = all_pass;
+    let actual: bool = text(get("/").await)
+        .await
+        .contains(&format!("Passes every one of the {tests} required tests"));
     assert_eq!(expected, actual);
 }
 
