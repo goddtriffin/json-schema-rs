@@ -3,7 +3,8 @@
 //!
 //! The page boots it with the [`Request`] its editors hold, sends an [`Action`] per change, and
 //! watches the `report` view. Every action bumps the view's revision, so the page always hears
-//! back, even when the results did not change.
+//! back, even when the results did not change. A boot the core cannot read shows that error in
+//! the `report` view until a load or an opened file replaces the documents.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,8 @@ pub struct Playground {
     request: Request,
     report: Report,
     revision: u64,
+    /// Why the boot's request could not be read; the report view shows it instead of results.
+    unreadable: Option<String>,
 }
 
 impl Playground {
@@ -62,7 +65,26 @@ impl Playground {
             request,
             report,
             revision: 0,
+            unreadable: None,
         }
+    }
+
+    /// A playground whose boot could not be read: it holds no documents and says why.
+    #[must_use]
+    pub fn unreadable(error: impl Into<String>) -> Self {
+        Self {
+            unreadable: Some(error.into()),
+            ..Self::new(Request::default())
+        }
+    }
+
+    /// The playground the boot facts describe, or one saying why they could not be read.
+    #[must_use]
+    pub fn from_boot(boot: &Value) -> Self {
+        Request::deserialize(boot).map_or_else(
+            |error: serde_json::Error| Self::unreadable(error.to_string()),
+            Self::new,
+        )
     }
 
     #[must_use]
@@ -84,13 +106,20 @@ impl Playground {
                 }
             }
             Action::SetSchemas { documents } => {
+                self.unreadable = None;
                 self.request.schemas = documents;
                 self.request.root = None;
             }
-            Action::SetInstances { documents } => self.request.instances = documents,
+            Action::SetInstances { documents } => {
+                self.unreadable = None;
+                self.request.instances = documents;
+            }
             Action::ChooseRoot { name } => self.request.root = Some(name),
             Action::SetSettings { settings } => self.request.settings = settings,
-            Action::Load { request } => self.request = request,
+            Action::Load { request } => {
+                self.unreadable = None;
+                self.request = request;
+            }
         }
         self.report = validate(&self.request);
         self.revision += 1;
@@ -99,6 +128,16 @@ impl Playground {
     /// The `report` view: the results' HTML and summary, the root choice and the timings.
     #[must_use]
     pub fn report_view(&self) -> Value {
+        if let Some(error) = &self.unreadable {
+            return json!({
+                "revision": self.revision,
+                "html": html::unreadable(error),
+                "summary": "Could not read the documents",
+                "status": "problem",
+                "root": null,
+                "timing": "",
+            });
+        }
         json!({
             "revision": self.revision,
             "html": html::render(&self.report),
@@ -115,7 +154,7 @@ impl App for Playground {
     type Effect = NoEffect;
 
     fn boot(boot: &Value, _ctx: &mut Ctx<Self::Effect>) -> Self {
-        Self::new(serde_json::from_value(boot.clone()).unwrap_or_else(|_| crate::example()))
+        Self::from_boot(boot)
     }
 
     fn update(&mut self, action: Self::Action, ctx: &mut Ctx<Self::Effect>) {

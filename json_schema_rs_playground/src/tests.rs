@@ -504,3 +504,240 @@ fn timing_shows_one_decimal_under_ten_milliseconds_and_none_above() {
     let actual: String = html::timing(&report);
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn exactly_max_errors_is_not_limited() {
+    let schema: &str = r#"{"items": {"type": "string"}}"#;
+    let instance: String = format!("[{}]", vec!["1"; crate::MAX_ERRORS].join(","));
+    let report: Report = validate(&request(
+        &[("s.json", schema)],
+        &[&instance],
+        Settings::default(),
+    ));
+    let expected: (usize, bool) = (crate::MAX_ERRORS, false);
+    let actual: (usize, bool) = match outcome(&report, 0) {
+        Outcome::Invalid { errors, limited } => (errors.len(), *limited),
+        _ => (0, true),
+    };
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn one_more_than_max_errors_is_limited() {
+    let schema: &str = r#"{"items": {"type": "string"}}"#;
+    let instance: String = format!("[{}]", vec!["1"; crate::MAX_ERRORS + 1].join(","));
+    let report: Report = validate(&request(
+        &[("s.json", schema)],
+        &[&instance],
+        Settings::default(),
+    ));
+    let expected: (usize, bool) = (crate::MAX_ERRORS, true);
+    let actual: (usize, bool) = match outcome(&report, 0) {
+        Outcome::Invalid { errors, limited } => (errors.len(), *limited),
+        _ => (0, false),
+    };
+    assert_eq!(expected, actual);
+}
+
+/// `main.json` references `other.json` by an absolute URI that `other.json` declares with
+/// `keyword` (`id` or `$id`), under `$schema` `declared` (none when empty).
+fn id_keyword_request(keyword: &str, declared: &str, settings: Settings) -> Request {
+    let schema: String = if declared.is_empty() {
+        String::new()
+    } else {
+        format!(r#""$schema": "{declared}", "#)
+    };
+    let other: String = format!(r#"{{{schema}"{keyword}": "http://example.com/other.json"}}"#);
+    let main: String = format!(r#"{{{schema}"$ref": "http://example.com/other.json"}}"#);
+    request(
+        &[("other.json", &other), ("main.json", &main)],
+        &["1"],
+        settings,
+    )
+}
+
+#[test]
+fn draft4_id_is_an_id_only_in_draft4() {
+    let draft4: &str = "http://json-schema.org/draft-04/schema#";
+    let expected: Vec<ChosenBy> = vec![
+        ChosenBy::Unreferenced,
+        ChosenBy::Guess,
+        ChosenBy::Guess,
+        ChosenBy::Guess,
+        ChosenBy::Unreferenced,
+    ];
+    let actual: Vec<ChosenBy> = [
+        id_keyword_request("id", draft4, Settings::default()),
+        id_keyword_request("id", "", Settings::default()),
+        id_keyword_request(
+            "id",
+            "http://json-schema.org/draft-06/schema#",
+            Settings::default(),
+        ),
+        id_keyword_request(
+            "id",
+            "https://json-schema.org/draft/2020-12/schema",
+            Settings::default(),
+        ),
+        id_keyword_request("id", "", forced(Dialect::Draft04)),
+    ]
+    .iter()
+    .map(|request: &Request| choose_root(request).by)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn dollar_id_is_an_id_in_every_draft_but_draft4() {
+    let expected: Vec<ChosenBy> = vec![
+        ChosenBy::Guess,
+        ChosenBy::Unreferenced,
+        ChosenBy::Unreferenced,
+        ChosenBy::Unreferenced,
+        ChosenBy::Unreferenced,
+        ChosenBy::Guess,
+        ChosenBy::Unreferenced,
+    ];
+    let actual: Vec<ChosenBy> = DRAFT_URIS
+        .iter()
+        .map(|(_, uri): &(Dialect, &str)| id_keyword_request("$id", uri, Settings::default()))
+        .chain([
+            id_keyword_request("$id", "", forced(Dialect::Draft04)),
+            id_keyword_request(
+                "$id",
+                "http://json-schema.org/draft-04/schema#",
+                forced(Dialect::Draft07),
+            ),
+        ])
+        .map(|request: Request| choose_root(&request).by)
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_uri_is_mentioned_only_as_a_whole_uri() {
+    let uri: &str = "file:///playground/a.json";
+    let expected: Vec<bool> = vec![true, true, true, true, false, false, false, false];
+    let actual: Vec<bool> = [
+        "file:///playground/a.json",
+        "can't resolve file:///playground/a.json#/x",
+        "in 'file:///playground/a.json'",
+        "missing from file:///playground/a.json.",
+        "file:///playground/a.json5",
+        "file:///playground/a.json/b",
+        "file:///playground/a.json.bak",
+        "file:///playground/a.jsonx and more",
+    ]
+    .iter()
+    .map(|message: &&str| crate::mentions(message, uri))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+fn invalid_instances(count: usize, errors_each: usize) -> Request {
+    let instance: String = format!("[{}]", vec!["1"; errors_each].join(","));
+    let instances: Vec<&str> = vec![instance.as_str(); count];
+    request(
+        &[("s.json", r#"{"items": {"type": "string"}}"#)],
+        &instances,
+        Settings::default(),
+    )
+}
+
+#[test]
+fn rendered_errors_are_capped_across_instances() {
+    let rendered: String = html::render(&validate(&invalid_instances(12, crate::MAX_ERRORS)));
+    let expected: (usize, bool) = (html::MAX_RENDERED, true);
+    let actual: (usize, bool) = (
+        rendered
+            .matches("<li class=\"error\"><p class=\"error__message\">")
+            .count(),
+        rendered.contains("2 more instances not listed"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn rendered_errors_cut_mid_instance_say_how_many_are_left() {
+    let rendered: String = html::render(&validate(&invalid_instances(11, 95)));
+    let expected: (usize, bool, bool) = (html::MAX_RENDERED, true, false);
+    let actual: (usize, bool, bool) = (
+        rendered
+            .matches("<li class=\"error\"><p class=\"error__message\">")
+            .count(),
+        rendered.contains("45 more errors not listed"),
+        rendered.contains("not listed; the summary"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn rendered_errors_under_the_cap_are_all_listed() {
+    let rendered: String = html::render(&validate(&invalid_instances(3, 5)));
+    let expected: (usize, bool) = (15, false);
+    let actual: (usize, bool) = (
+        rendered
+            .matches("<li class=\"error\"><p class=\"error__message\">")
+            .count(),
+        rendered.contains("not listed"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unreadable_boot_says_so_instead_of_showing_the_example() {
+    let playground: Playground = Playground::from_boot(&serde_json::json!({"schemas": 1}));
+    let view: serde_json::Value = playground.report_view();
+    let expected: (String, String, bool, bool) = (
+        "Could not read the documents".to_string(),
+        "problem".to_string(),
+        true,
+        false,
+    );
+    let actual: (String, String, bool, bool) = (
+        view["summary"].as_str().unwrap_or_default().to_string(),
+        view["status"].as_str().unwrap_or_default().to_string(),
+        view["html"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not be read"),
+        view["html"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instance.json"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn readable_boot_validates_its_request() {
+    let boot: serde_json::Value = serde_json::to_value(example()).expect("a request");
+    let expected: String = "Invalid: 2 errors".to_string();
+    let actual: String = Playground::from_boot(&boot).report_view()["summary"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn loading_after_an_unreadable_boot_shows_results() {
+    let mut playground: Playground = Playground::from_boot(&serde_json::json!(null));
+    playground.apply(Action::Load { request: example() });
+    let expected: String = "Invalid: 2 errors".to_string();
+    let actual: String = playground.report_view()["summary"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unknown_dialect_is_not_a_settings_action() {
+    let expected: bool = true;
+    let actual: bool = serde_json::from_str::<Action>(
+        r#"{"type": "set_settings", "settings": {"dialect": "draft-99", "formats": "draft"}}"#,
+    )
+    .is_err();
+    assert_eq!(expected, actual);
+}

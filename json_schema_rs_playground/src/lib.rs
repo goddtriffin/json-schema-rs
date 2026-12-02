@@ -334,7 +334,7 @@ struct Parsed<'a> {
     document: &'a Document,
     value: Value,
     uri: String,
-    /// Its root `$id` (or draft-4 `id`) without a fragment: error locations name it.
+    /// Its root `$id` (`id` in draft 4) without a fragment: error locations name it.
     id: Option<String>,
 }
 
@@ -387,7 +387,7 @@ fn compile<'a>(
     for document in &request.schemas {
         match parse_json(document) {
             Ok(value) => {
-                let id: Option<String> = root_id(&value);
+                let id: Option<String> = root_id(&value, request.settings);
                 parsed.push(Parsed {
                     document,
                     value,
@@ -437,8 +437,9 @@ fn compile<'a>(
             .map(|error| schema_problem(&error.to_string(), &parsed, root_name))
             .collect::<Vec<Problem>>()
     })?;
+    // One more than is reported, so an instance with exactly [`MAX_ERRORS`] is not called limited.
     let compiled: CompiledSchema = CompiledSchema::builder()
-        .max_errors(NonZeroUsize::new(MAX_ERRORS))
+        .max_errors(NonZeroUsize::new(MAX_ERRORS + 1))
         .build(&registry)
         .map_err(|errors| {
             errors
@@ -454,11 +455,11 @@ fn compile<'a>(
 /// the documents' URIs, and the root otherwise.
 fn schema_problem(message: &str, parsed: &[Parsed<'_>], root_name: &str) -> Problem {
     let document: Option<&Parsed<'_>> = parsed.iter().find(|document: &&Parsed<'_>| {
-        message.contains(&document.uri)
+        mentions(message, &document.uri)
             || document
                 .id
                 .as_deref()
-                .is_some_and(|id: &str| message.contains(id))
+                .is_some_and(|id: &str| mentions(message, id))
     });
     Problem {
         document: Some(document.map_or_else(
@@ -468,6 +469,31 @@ fn schema_problem(message: &str, parsed: &[Parsed<'_>], root_name: &str) -> Prob
         message: message.to_string(),
         at: None,
     }
+}
+
+/// Whether `message` holds `uri` as a whole URI: not inside a longer one, so `.../a.json` does
+/// not match `.../a.json5` or `.../a.json/b`. A fragment (`#...`) may follow, and so may a
+/// sentence's closing `.`.
+fn mentions(message: &str, uri: &str) -> bool {
+    if uri.is_empty() {
+        return false;
+    }
+    let continues =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~' | b'%' | b'/');
+    let bytes: &[u8] = message.as_bytes();
+    message.match_indices(uri).any(|(start, _): (usize, &str)| {
+        let end: usize = start + uri.len();
+        let before: bool =
+            start == 0 || !(continues(bytes[start - 1]) || matches!(bytes[start - 1], b'.' | b':'));
+        let after: bool = match bytes.get(end) {
+            None => true,
+            Some(b'.') => bytes
+                .get(end + 1)
+                .is_none_or(|&next: &u8| !(continues(next) || next == b'.')),
+            Some(&next) => !continues(next),
+        };
+        before && after
+    })
 }
 
 fn judge(
@@ -485,9 +511,10 @@ fn judge(
     match compiled.validate(&value) {
         Ok(()) => Outcome::Valid,
         Err(errors) => Outcome::Invalid {
-            limited: errors.len() >= MAX_ERRORS,
+            limited: errors.len() > MAX_ERRORS,
             errors: errors
                 .iter()
+                .take(MAX_ERRORS)
                 .map(|error: &ValidationError| place(error, instance, parsed, root_name))
                 .collect(),
         },
@@ -583,12 +610,31 @@ fn parse_json(document: &Document) -> Result<Value, Problem> {
     })
 }
 
-/// A schema's root `$id` (or draft-4 `id`), without its fragment.
-fn root_id(value: &Value) -> Option<String> {
-    let id: &str = value
-        .get("$id")
-        .or_else(|| value.get("id"))
-        .and_then(Value::as_str)?;
+/// A schema's root `$id` (`id` in draft 4 and earlier), without its fragment. The draft is the
+/// forced dialect, else the document's `$schema`, else the chosen default (2020-12 under Auto).
+fn root_id(value: &Value, settings: Settings) -> Option<String> {
+    let declared: Option<SpecVersion> = value
+        .get("$schema")
+        .and_then(Value::as_str)
+        .and_then(SpecVersion::from_schema_uri);
+    let chosen: Option<SpecVersion> = settings.dialect.spec_version();
+    let version: Option<SpecVersion> = if settings.force_dialect && chosen.is_some() {
+        chosen
+    } else {
+        declared.or(chosen)
+    };
+    let keyword: &str = match version {
+        Some(
+            SpecVersion::Draft00
+            | SpecVersion::Draft01
+            | SpecVersion::Draft02
+            | SpecVersion::Draft03
+            | SpecVersion::Draft04
+            | SpecVersion::Draft05,
+        ) => "id",
+        _ => "$id",
+    };
+    let id: &str = value.get(keyword).and_then(Value::as_str)?;
     let base: &str = id.split_once('#').map_or(id, |(base, _)| base);
     (!base.is_empty()).then(|| base.to_string())
 }
@@ -618,7 +664,7 @@ pub fn choose_root(request: &Request) -> RootChoice {
             candidates,
         };
     }
-    let referenced: BTreeSet<usize> = referenced_documents(&request.schemas);
+    let referenced: BTreeSet<usize> = referenced_documents(&request.schemas, request.settings);
     let unreferenced: Vec<&String> = candidates
         .iter()
         .enumerate()
@@ -639,7 +685,7 @@ pub fn choose_root(request: &Request) -> RootChoice {
 
 /// The indices of the documents another document's `$ref` names, by file name (relative or
 /// absolute) or by root `$id`. Malformed documents reference nothing.
-fn referenced_documents(documents: &[Document]) -> BTreeSet<usize> {
+fn referenced_documents(documents: &[Document], settings: Settings) -> BTreeSet<usize> {
     let values: Vec<Option<Value>> = documents
         .iter()
         .map(|document: &Document| serde_json::from_str(&document.text).ok())
@@ -647,14 +693,17 @@ fn referenced_documents(documents: &[Document]) -> BTreeSet<usize> {
     let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
     for (index, (document, value)) in documents.iter().zip(&values).enumerate() {
         by_key.insert(document_uri(&document.name), index);
-        if let Some(id) = value.as_ref().and_then(root_id) {
+        if let Some(id) = value
+            .as_ref()
+            .and_then(|value: &Value| root_id(value, settings))
+        {
             by_key.insert(id, index);
         }
     }
     let mut referenced: BTreeSet<usize> = BTreeSet::new();
     for (index, (document, value)) in documents.iter().zip(&values).enumerate() {
         let Some(value) = value else { continue };
-        let base: String = root_id(value).unwrap_or_else(|| document_uri(&document.name));
+        let base: String = root_id(value, settings).unwrap_or_else(|| document_uri(&document.name));
         for reference in refs(value) {
             let target: &str = reference.split_once('#').map_or(reference, |(t, _)| t);
             if target.is_empty() {

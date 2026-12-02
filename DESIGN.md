@@ -3299,7 +3299,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
 playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
-a 301, so later playgrounds (codegen, schema generation) get their own paths beside it.
+a 301.
 
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
@@ -3309,39 +3309,33 @@ a 301, so later playgrounds (codegen, schema generation) get their own paths bes
 - **The worker coalesces.** The page sends one change at a time and waits for its report before sending the
   next, merging the changes made meanwhile. A burst of keystrokes costs at most two validations, not one per
   key.
+- **A hung or failed worker is replaced.** A reply that takes over 10 s (a pathological pattern under the
+  ECMAScript regex engine), or a worker that fails, gets the worker terminated and the reason shown in the
+  results; the next change boots a new worker from the page's documents. An action the core refuses shows
+  its error and does not stall the ones after it.
 - **Timings come from `performance.now()`** in the worker: `std::time::Instant` panics on
   `wasm32-unknown-unknown`, and a timing is the one value the playground shows that is not a pure function
   of its input.
 - **Errors per instance stop at 100** (`MAX_ERRORS`): a page of errors is enough to act on, and the rest
-  would cost time on every keystroke.
+  would cost time on every keystroke. The results pane lists at most 1,000 entries across all instances
+  (`MAX_RENDERED`) and says how many more there are, so a folder of thousands of invalid instances still
+  draws quickly; the summary counts every one.
 - **The root schema.** With several schema documents, the root is the one the visitor picks, else the only
   one no other document references, else a guess by name; the page says when it guessed.
 - **Share links live in the fragment** (`#v1=`, the state deflated and base64url-encoded). A fragment never
   reaches the server, so a shared schema stays between the people who hold the link. `v1` lets the format
-  change without breaking old links.
+  change without breaking old links. A link's fragment is at most 64 KiB (longer links break in chat apps,
+  mail clients and shorteners; the page says the state is too large instead), and a link that inflates past
+  10 MB is refused unread. A link's settings must be ones the page offers; any other becomes the default,
+  and a boot the core cannot read shows that error instead of results.
 - **The editor is a plain textarea** with a line-number gutter, behind one small interface so it can be
-  swapped. Measured against CodeMirror 6 in Chromium with the CPU throttled 4x on a slow network:
-
-  | | Textarea | CodeMirror 6 |
-  |---|---|---|
-  | Script (brotli) | under 1 KB | 96 KB |
-  | Editors shown | 450 ms | 1,450 ms |
-  | Blocking time at load | 0 ms | 166 ms |
-  | Load a 270 KB document | 0.09 s | 0.13 s |
-  | One keystroke in it | 0.35 s | 0.11 s |
-  | Load a 2.8 MB document | 0.6 s | 0.2 s |
-  | One keystroke in it | 2.6 s | 0.07 s |
-
-  The textarea makes the server-rendered page the working editor: no script swaps it out after load, so
-  nothing shifts and nothing waits. CodeMirror virtualizes, so it types faster from a few hundred
-  kilobytes up; typical schemas and instances are a few kilobytes, where both are instant. A highlighting overlay on the
-  textarea was rejected: it re-renders the whole document per keystroke (27 s per keystroke at 2.8 MB).
+  swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
+  or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
+  documents of hundreds of kilobytes.
 - **Content-Security-Policy.** Scripts run only from this origin or with the response's nonce.
   `'wasm-unsafe-eval'` lets the worker compile the core and allows nothing else; `'unsafe-eval'` is never
   set. Plausible and the browser Sentry SDK are relayed through the site's own origin, so `'self'` covers
   them; Cloudflare's analytics beacon is the one other origin.
-- **No codegen tabs yet.** The playground validates only; codegen and schema generation get their own
-  playgrounds, each behind its own path.
 
 ## Testing
 

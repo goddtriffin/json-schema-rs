@@ -6,24 +6,15 @@
  */
 
 import { connect, CoreClient } from "./engine/client.ts";
+import type { FromWorker } from "./engine/protocol.ts";
 import { createEditor, type Editor } from "./lib/editor.ts";
 import { type Doc, readDropped, readPicked } from "./lib/files.ts";
 import { type Layout, type Pane, setUpLayout } from "./lib/layout.ts";
-import { decodeFragment, encodeFragment } from "./lib/share.ts";
+import { type Choices, readRequest, type Request, type Settings } from "./lib/request.ts";
+import { type Decoded, decodeFragment, encodeFragment } from "./lib/share.ts";
 
-interface Settings {
-  dialect: string;
-  force_dialect: boolean;
-  formats: string;
-}
-
-/** What the core validates: the `json_schema_rs_playground::Request` JSON. */
-interface Request {
-  schemas: Doc[];
-  root: string | null;
-  instances: Doc[];
-  settings: Settings;
-}
+/** How long the core may take to answer before its worker is stopped (a pathological pattern). */
+const TIMEOUT_MS: number = 10_000;
 
 interface RootChoice {
   name: string | null;
@@ -60,6 +51,7 @@ const force: HTMLInputElement = root.querySelector("#force-dialect")!;
 const rootField: HTMLElement = root.querySelector("#root-field")!;
 const rootSelect: HTMLSelectElement = root.querySelector("#root")!;
 const shareButton: HTMLButtonElement = root.querySelector("#share")!;
+const formatRadios: HTMLInputElement[] = [...root.querySelectorAll<HTMLInputElement>("input[name=formats]")];
 const layout: Layout = setUpLayout(root);
 
 const editors: Record<Pane, Editor> = {
@@ -74,7 +66,15 @@ const docSelects: Record<Pane, HTMLSelectElement> = {
 const current: Record<Pane, number> = { schema: 0, instance: 0 };
 
 function formats(): string {
-  return root.querySelector<HTMLInputElement>("input[name=formats]:checked")?.value ?? "draft";
+  return formatRadios.find((radio: HTMLInputElement): boolean => radio.checked)?.value ?? "draft";
+}
+
+/** The settings the page offers, which a shared link's must be among. */
+function choices(): Choices {
+  return {
+    dialects: [...dialect.options].map((option: HTMLOptionElement): string => option.value),
+    formats: formatRadios.map((radio: HTMLInputElement): string => radio.value),
+  };
 }
 
 /** The page's own copy of what the core holds, to boot it and to share. */
@@ -93,11 +93,42 @@ function docs(pane: Pane): Doc[] {
 }
 
 // ---- Talking to the core: one batch in flight, later edits to the same document merged. ----
+// A core that does not answer within TIMEOUT_MS, or whose worker fails, is stopped; the next
+// change starts a new worker, booted from the page's state.
 
+let worker: Worker | null = null;
 let client: CoreClient | null = null;
+/** The compiled core, kept for a restarted worker. */
+let wasm: Promise<WebAssembly.Module> | null = null;
+/** The worker was stopped: the next change starts a new one. */
+let stopped: boolean = false;
+/** A boot was sent and its first report has not come. */
+let booting: boolean = false;
+/** The revision the core reaches once it has applied every action sent, and the last drawn. */
 let sent: number = 0;
 let seen: number = 0;
+let watchdog: ReturnType<typeof setTimeout> | null = null;
 const queue: Action[] = [];
+/** Shown above the results until the first change (why a shared link did not open). */
+let notice: string | null = null;
+
+function waiting(): boolean {
+  return booting || seen < sent;
+}
+
+/** Start (or restart) the countdown while an answer is due; stop it when none is. */
+function arm(): void {
+  if (watchdog !== null) clearTimeout(watchdog);
+  watchdog = waiting()
+    ? setTimeout((): void => {
+      stop(
+        "Took too long",
+        `Validation took more than ${TIMEOUT_MS / 1000} seconds and was stopped (a pattern or a schema may be ` +
+          "too slow to evaluate). Edit to try again.",
+      );
+    }, TIMEOUT_MS)
+    : null;
+}
 
 function sameSlot(a: Action, b: Action): boolean {
   if (a.type !== b.type) return false;
@@ -106,15 +137,18 @@ function sameSlot(a: Action, b: Action): boolean {
 }
 
 function pump(): void {
-  if (!client || seen < sent) return;
+  if (!client || waiting()) return;
   for (const action of queue.splice(0)) {
     client.act(action);
     sent++;
   }
+  arm();
 }
 
 function send(action: Action): void {
-  // Before the core starts, the boot carries the page's state; nothing to send.
+  notice = null;
+  // A new worker's boot carries the page's state, as does the first boot: nothing to send.
+  if (stopped) return void launch();
   if (!client) return;
   const at: number = queue.findIndex((queued: Action): boolean => sameSlot(queued, action));
   if (at === -1) queue.push(action);
@@ -169,14 +203,76 @@ function drawDiagnostics(): void {
 
 function draw(view: ReportView): void {
   seen = view.revision;
+  booting = false;
   results.innerHTML = view.html;
+  if (notice) {
+    const note: HTMLParagraphElement = document.createElement("p");
+    note.className = "note";
+    note.textContent = notice;
+    results.prepend(note);
+  }
   summary.textContent = view.summary;
   summary.className = `summary summary--${view.status}`;
   root.dataset.status = view.status;
   timing.textContent = view.timing;
   drawRoot(view.root);
   drawDiagnostics();
+  arm();
   pump();
+}
+
+/** Results replaced by one problem: why the core could not answer. */
+function showProblem(line: string, title: string, detail: string): void {
+  const section: HTMLElement = document.createElement("section");
+  section.className = "result result--problem";
+  const head: HTMLHeadingElement = document.createElement("h2");
+  head.className = "result__head";
+  const badge: HTMLSpanElement = document.createElement("span");
+  badge.className = "badge badge--problem";
+  badge.textContent = "Error";
+  const name: HTMLSpanElement = document.createElement("span");
+  name.className = "result__name";
+  name.textContent = title;
+  head.append(badge, name);
+  const list: HTMLOListElement = document.createElement("ol");
+  list.className = "errors";
+  const item: HTMLLIElement = document.createElement("li");
+  item.className = "error";
+  const message: HTMLParagraphElement = document.createElement("p");
+  message.className = "error__message";
+  message.textContent = detail;
+  item.append(message);
+  list.append(item);
+  section.append(head, list);
+  results.replaceChildren(section);
+  summary.textContent = line;
+  summary.className = "summary summary--problem";
+  root.dataset.status = "problem";
+  timing.textContent = "";
+  drawDiagnostics();
+}
+
+/** The core refused an action (it applied nothing, so its revision did not move): show why. */
+function refused(error: string): void {
+  sent--;
+  showProblem("Change not applied", "The validator could not apply that change", error);
+  arm();
+  pump();
+}
+
+/** Stop the worker (it hung or failed) and say why; the next change starts a new one. */
+function stop(line: string, detail: string): void {
+  if (watchdog !== null) clearTimeout(watchdog);
+  watchdog = null;
+  worker?.terminate();
+  worker = null;
+  client = null;
+  stopped = true;
+  booting = false;
+  sent = 0;
+  seen = 0;
+  queue.length = 0;
+  showProblem(line, "Validation stopped", detail);
 }
 
 function show(pane: Pane, index: number): void {
@@ -282,13 +378,17 @@ results.addEventListener("click", (event: MouseEvent): void => {
 });
 
 shareButton.addEventListener("click", async (): Promise<void> => {
-  const fragment: string = await encodeFragment(state);
-  history.replaceState(null, "", fragment);
+  const fragment: string | null = await encodeFragment(state);
   let label: string = "Link copied";
-  try {
-    await navigator.clipboard.writeText(location.href);
-  } catch {
-    label = "Link in address bar";
+  if (fragment === null) {
+    label = "Too large to share";
+  } else {
+    history.replaceState(null, "", fragment);
+    try {
+      await navigator.clipboard.writeText(location.href);
+    } catch {
+      label = "Link in address bar";
+    }
   }
   shareButton.textContent = label;
   setTimeout((): void => {
@@ -298,31 +398,15 @@ shareButton.addEventListener("click", async (): Promise<void> => {
 
 // ---- Start. ----
 
-function isDocs(value: unknown): value is Doc[] {
-  return Array.isArray(value) &&
-    value.every((doc: unknown): boolean =>
-      typeof doc === "object" && doc !== null &&
-      typeof (doc as Doc).name === "string" && typeof (doc as Doc).text === "string"
-    );
-}
-
-/** A shared link's state, when the URL holds one. */
-async function shared(): Promise<Request | null> {
-  const value: unknown = await decodeFragment(location.hash);
-  if (typeof value !== "object" || value === null) return null;
-  const request: Partial<Request> = value as Partial<Request>;
-  if (!isDocs(request.schemas) || !isDocs(request.instances)) return null;
-  const settings: Partial<Settings> = (request.settings ?? {}) as Partial<Settings>;
-  return {
-    schemas: request.schemas,
-    root: typeof request.root === "string" ? request.root : null,
-    instances: request.instances,
-    settings: {
-      dialect: typeof settings.dialect === "string" ? settings.dialect : "auto",
-      force_dialect: settings.force_dialect === true,
-      formats: typeof settings.formats === "string" ? settings.formats : "draft",
-    },
-  };
+/** Load a shared link's state into the page, or say why it could not be. */
+async function shared(): Promise<void> {
+  const decoded: Decoded = await decodeFragment(location.hash);
+  if (decoded.kind === "none") return;
+  const request: Request | null = decoded.kind === "state" ? readRequest(decoded.state, choices()) : null;
+  if (request) return load(request);
+  notice = decoded.kind === "too-large"
+    ? "This share link is too large to open (over 10 MB unpacked); showing the example instead."
+    : "This share link is damaged; showing the example instead.";
 }
 
 function load(request: Request): void {
@@ -330,32 +414,53 @@ function load(request: Request): void {
   dialect.value = request.settings.dialect;
   force.checked = request.settings.force_dialect;
   force.disabled = dialect.value === "auto";
-  const radio: HTMLInputElement | null = root.querySelector(`input[name=formats][value="${request.settings.formats}"]`);
-  if (radio) radio.checked = true;
+  for (const radio of formatRadios) radio.checked = radio.value === request.settings.formats;
   for (const pane of PANES) show(pane, 0);
 }
 
-async function start(): Promise<void> {
-  const fromLink: Request | null = await shared();
-  if (fromLink) load(fromLink);
-
-  const worker: Worker = new Worker(root.dataset.worker!, { type: "module" });
+/** Start a worker running the core and boot it from the page's state. */
+async function launch(): Promise<void> {
+  stopped = false;
+  const started: Worker = new Worker(root.dataset.worker!, { type: "module" });
+  worker = started;
+  wasm ??= WebAssembly.compileStreaming(fetch(root.dataset.wasm!));
   try {
-    const module: WebAssembly.Module = await WebAssembly.compileStreaming(fetch(root.dataset.wasm!));
-    worker.postMessage({ t: "module", module });
+    started.postMessage({ t: "module", module: await wasm });
   } catch (error) {
-    worker.postMessage({ t: "module", error: String(error) });
+    wasm = null;
+    started.postMessage({ t: "module", error: String(error) });
   }
   try {
-    await connect(worker);
+    await connect(started);
   } catch (error) {
+    if (worker !== started) return;
+    started.terminate();
+    worker = null;
     summary.textContent = "The validator could not start in this browser";
     summary.className = "summary summary--problem";
     throw error;
   }
+  if (worker !== started) return;
+  started.addEventListener("message", (event: MessageEvent<FromWorker>): void => {
+    if (worker !== started) return;
+    if (event.data.t === "fail") stop("Validator failed", event.data.error);
+    else if (event.data.t === "out" && event.data.error) refused(event.data.error);
+  });
+  started.addEventListener("error", (event: ErrorEvent): void => {
+    if (worker === started) stop("Validator failed", event.message || "The validator's worker failed.");
+  });
   queue.length = 0;
-  client = new CoreClient(worker, (): object => state, (): undefined => undefined);
+  sent = 0;
+  seen = 0;
+  booting = true;
+  client = new CoreClient(started, (): object => state, (): undefined => undefined);
   client.watch<ReportView>("report", draw);
+  arm();
+}
+
+async function start(): Promise<void> {
+  await shared();
+  await launch();
 }
 
 void start();

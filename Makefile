@@ -44,10 +44,10 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks and lints the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
+test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
-	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/
+	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
 	# The playground's wasm build (the worker's `Core`), which the native builds below never compile.
 	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
 	$(ADMIT) cargo check

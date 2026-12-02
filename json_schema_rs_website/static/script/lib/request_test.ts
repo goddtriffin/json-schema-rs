@@ -1,0 +1,77 @@
+import { type Choices, readRequest, type Request } from "./request.ts";
+
+const CHOICES: Choices = {
+  dialects: ["auto", "2020-12", "2019-09", "draft-07", "draft-06", "draft-04"],
+  formats: ["draft", "assert", "annotate"],
+};
+
+function assertEquals(actual: unknown, expected: unknown): void {
+  const [a, e]: string[] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error(`expected ${e}, got ${a}`);
+}
+
+function withSettings(settings: unknown): unknown {
+  return { schemas: [{ name: "s.json", text: "{}" }], instances: [], settings };
+}
+
+Deno.test("a request the page made is read unchanged", (): void => {
+  const request: Request = {
+    schemas: [{ name: "s.json", text: "{}" }],
+    root: "s.json",
+    instances: [{ name: "i.json", text: "1" }],
+    settings: { dialect: "draft-07", force_dialect: true, formats: "assert" },
+  };
+  assertEquals(readRequest(request, CHOICES), request);
+});
+
+Deno.test("unknown dialect and formats become the defaults", (): void => {
+  const read: Request | null = readRequest(
+    withSettings({ dialect: "draft-99", force_dialect: true, formats: '"]x' }),
+    CHOICES,
+  );
+  assertEquals(read?.settings, { dialect: "auto", force_dialect: false, formats: "draft" });
+});
+
+Deno.test("settings of the wrong type become the defaults", (): void => {
+  const expected: unknown = { dialect: "auto", force_dialect: false, formats: "draft" };
+  assertEquals(
+    [
+      readRequest(withSettings({ dialect: 7, force_dialect: "yes", formats: null }), CHOICES)?.settings,
+      readRequest(withSettings("draft-07"), CHOICES)?.settings,
+      readRequest(withSettings(null), CHOICES)?.settings,
+      readRequest(withSettings(undefined), CHOICES)?.settings,
+    ],
+    [expected, expected, expected, expected],
+  );
+});
+
+Deno.test("forcing needs a dialect to force", (): void => {
+  assertEquals(
+    [
+      readRequest(withSettings({ dialect: "auto", force_dialect: true }), CHOICES)?.settings.force_dialect,
+      readRequest(withSettings({ dialect: "draft-04", force_dialect: true }), CHOICES)?.settings.force_dialect,
+    ],
+    [false, true],
+  );
+});
+
+Deno.test("documents must be named texts", (): void => {
+  assertEquals(
+    [
+      readRequest(null, CHOICES),
+      readRequest("x", CHOICES),
+      readRequest({ schemas: [{ name: "s.json" }], instances: [] }, CHOICES),
+      readRequest({ schemas: [], instances: [{ name: 1, text: "1" }] }, CHOICES),
+      readRequest({ schemas: [] }, CHOICES),
+    ],
+    [null, null, null, null, null],
+  );
+});
+
+Deno.test("documents keep only their name and text, and a root that is not a name is dropped", (): void => {
+  const read: Request | null = readRequest(
+    { schemas: [{ name: "s.json", text: "{}", extra: 1 }], root: 3, instances: [] },
+    CHOICES,
+  );
+  assertEquals([read?.schemas, read?.root], [[{ name: "s.json", text: "{}" }], null]);
+});

@@ -9,6 +9,11 @@ use std::fmt::Write as _;
 
 use crate::{ChosenBy, Error, InstanceReport, Outcome, Position, Problem, Report, SchemaOutcome};
 
+/// The most entries the results pane lists across every instance (an error, a malformed
+/// instance's problem or a valid instance's line each count one). A folder of thousands of
+/// invalid instances still draws quickly; the summary counts them all.
+pub const MAX_RENDERED: usize = 1000;
+
 /// Text escaped for HTML content and double-quoted attribute values.
 #[must_use]
 pub fn escape(text: &str) -> String {
@@ -101,6 +106,18 @@ pub fn status(report: &Report) -> &'static str {
     }
 }
 
+/// The results pane when the documents could not be read (a damaged shared link).
+#[must_use]
+pub fn unreadable(error: &str) -> String {
+    format!(
+        "<section class=\"result result--problem\"><h2 class=\"result__head\">\
+         <span class=\"badge badge--problem\">Error</span>\
+         <span class=\"result__name\">The documents could not be read</span></h2>\
+         <ol class=\"errors\"><li class=\"error\"><p class=\"error__message\">{}</p></li></ol></section>",
+        escape(error)
+    )
+}
+
 /// The results pane's contents.
 #[must_use]
 pub fn render(report: &Report) -> String {
@@ -127,11 +144,18 @@ pub fn render(report: &Report) -> String {
                 render_problem(&mut out, problem, "schema");
             }
             out.push_str("</ol></section>");
-            for instance in &report.instances {
-                if let Outcome::Malformed { problem } = &instance.outcome {
-                    render_malformed(&mut out, instance, problem);
-                }
+            let malformed: Vec<(&InstanceReport, &Problem)> = report
+                .instances
+                .iter()
+                .filter_map(|instance: &InstanceReport| match &instance.outcome {
+                    Outcome::Malformed { problem } => Some((instance, problem)),
+                    _ => None,
+                })
+                .collect();
+            for (instance, problem) in malformed.iter().take(MAX_RENDERED) {
+                render_malformed(&mut out, instance, problem);
             }
+            more_instances(&mut out, malformed.len().saturating_sub(MAX_RENDERED));
         }
         SchemaOutcome::Ready => {
             if report.instances.is_empty() {
@@ -139,17 +163,35 @@ pub fn render(report: &Report) -> String {
                     "<p class=\"note\">The schema compiles. Add an instance to validate.</p>",
                 );
             }
-            for instance in &report.instances {
-                render_instance(&mut out, instance);
+            let mut budget: usize = MAX_RENDERED;
+            for (index, instance) in report.instances.iter().enumerate() {
+                if budget == 0 {
+                    more_instances(&mut out, report.instances.len() - index);
+                    break;
+                }
+                render_instance(&mut out, instance, &mut budget);
             }
         }
     }
     out
 }
 
-fn render_instance(out: &mut String, instance: &InstanceReport) {
+/// The line saying `count` instances were left out of the pane.
+fn more_instances(out: &mut String, count: usize) {
+    if count > 0 {
+        let _ = write!(
+            out,
+            "<p class=\"note\">{} not listed; the summary counts every one.</p>",
+            plural(count, "more instance", "more instances")
+        );
+    }
+}
+
+/// One instance's section, listing at most `budget` entries and taking them from it.
+fn render_instance(out: &mut String, instance: &InstanceReport, budget: &mut usize) {
     match &instance.outcome {
         Outcome::Valid => {
+            *budget = budget.saturating_sub(1);
             let _ = write!(
                 out,
                 "<section class=\"result result--valid\"><h2 class=\"result__head\">\
@@ -169,12 +211,24 @@ fn render_instance(out: &mut String, instance: &InstanceReport) {
                 plural(errors.len(), "error", "errors"),
                 if *limited { ", the first ones" } else { "" }
             );
-            for error in errors {
+            let shown: usize = errors.len().min(*budget).max(1);
+            for error in errors.iter().take(shown) {
                 render_error(out, error, &instance.name);
             }
+            if shown < errors.len() {
+                let _ = write!(
+                    out,
+                    "<li class=\"error\"><p class=\"error__message muted\">{} not listed</p></li>",
+                    plural(errors.len() - shown, "more error", "more errors")
+                );
+            }
             out.push_str("</ol></section>");
+            *budget = budget.saturating_sub(shown);
         }
-        Outcome::Malformed { problem } => render_malformed(out, instance, problem),
+        Outcome::Malformed { problem } => {
+            *budget = budget.saturating_sub(1);
+            render_malformed(out, instance, problem);
+        }
         Outcome::Skipped => {}
     }
 }
