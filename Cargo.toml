@@ -91,7 +91,7 @@ wasm-bindgen = "=0.2.130"
 # The playground's clock in the worker: the `wasm-bindgen` release above ships this one.
 js-sys = "=0.3.107"
 # The website's server (toddstack).
-webserver-base = { version = "0.5.0", features = ["pages", "observability", "preset"] }
+webserver-base = { version = "0.5.3", features = ["pages", "observability", "preset"] }
 
 # The playground's wasm: small over fast, and no unwinding tables.
 [profile.wasm]
