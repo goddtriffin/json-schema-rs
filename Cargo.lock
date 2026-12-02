@@ -5209,9 +5209,9 @@ dependencies = [
 
 [[package]]
 name = "webserver-base"
-version = "0.5.0"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "377f0dac6b1c1ec5680f5cd7945874ba52ffc1994ed7b3429d50c419f8999004"
+checksum = "d87586af63dd586bf3b03df8fdc62303a270a8d3fc2282c3ac14a63677e1b70e"
 dependencies = [
  "axum",
  "axum-extra",
