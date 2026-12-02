@@ -1,3 +1,5 @@
+<p align="center"><img src="/assets/logo.svg" alt="json-schema-rs logo" width="96" height="96"></p>
+
 # json-schema-rs
 
 A JSON Schema validator, code generator and schema generator for Rust, with a CLI. The validator

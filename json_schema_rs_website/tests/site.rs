@@ -7,7 +7,8 @@ use webserver_base::analytics::AnalyticsConfig;
 use webserver_base::axum::Router;
 use webserver_base::axum::body::{Body, to_bytes};
 use webserver_base::axum::http::header::{
-    CONTENT_SECURITY_POLICY, LOCATION, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use webserver_base::axum::http::{HeaderMap, HeaderName, Request, StatusCode};
 use webserver_base::axum::response::Response;
@@ -399,6 +400,132 @@ async fn stylesheet_resolves() {
     let expected: StatusCode = StatusCode::OK;
     let actual: StatusCode = get(href).await.status();
     assert_eq!(expected, actual);
+}
+
+/// The repository's canonical logo (`assets/logo.svg`). The favicon is a byte-for-byte copy, not
+/// a link: webserver-base derives the icon set from `static/image/favicon/favicon.svg`, and the
+/// image's build context leaves out `assets/`.
+const LOGO: &[u8] = include_bytes!("../../assets/logo.svg");
+
+async fn bytes(response: Response) -> Vec<u8> {
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("a body")
+        .to_vec()
+}
+
+/// A PNG's width and height, from its IHDR chunk.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    let be =
+        |at: usize| -> u32 { u32::from_be_bytes(png[at..at + 4].try_into().expect("four bytes")) };
+    assert_eq!(b"\x89PNG", &png[..4], "a PNG");
+    (be(16), be(20))
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_page_links_the_icons() {
+    let links: [&str; 4] = [
+        "<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">",
+        "<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"32x32\">",
+        "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">",
+        "<link rel=\"manifest\" href=\"/site.webmanifest\">",
+    ];
+    let mut actual: Vec<Vec<bool>> = Vec::new();
+    for path in HTML_PAGES {
+        let page: String = text(get(path).await).await;
+        actual.push(
+            links
+                .iter()
+                .map(|link: &&str| page.contains(link))
+                .collect(),
+        );
+    }
+    let expected: Vec<Vec<bool>> = vec![vec![true; 4]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn icons_are_served_with_their_content_types() {
+    let icons: [(&str, &str); 6] = [
+        ("/favicon.svg", "image/svg+xml"),
+        ("/favicon.ico", "image/x-icon"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/icon-192.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+        ("/site.webmanifest", "application/manifest+json"),
+    ];
+    let mut actual: Vec<(&str, StatusCode, String)> = Vec::new();
+    for (path, _) in icons {
+        let response: Response = get(path).await;
+        let status: StatusCode = response.status();
+        actual.push((path, status, header(response.headers(), &CONTENT_TYPE)));
+    }
+    let expected: Vec<(&str, StatusCode, String)> = icons
+        .iter()
+        .map(|(path, content_type): &(&str, &str)| {
+            (*path, StatusCode::OK, String::from(*content_type))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn icon_pngs_have_their_sizes() {
+    let mut actual: Vec<(u32, u32)> = Vec::new();
+    for path in ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"] {
+        actual.push(png_size(&bytes(get(path).await).await));
+    }
+    let expected: Vec<(u32, u32)> = vec![(180, 180), (192, 192), (512, 512)];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn favicon_is_the_canonical_logo() {
+    let expected: &[u8] = LOGO;
+    let actual: Vec<u8> = bytes(get("/favicon.svg").await).await;
+    assert_eq!(expected, actual.as_slice());
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn manifest_lists_the_app_icons() {
+    let manifest: String = text(get("/site.webmanifest").await).await;
+    let expected: Vec<bool> = vec![true; 2];
+    let actual: Vec<bool> = ["\"src\": \"/icon-192.png\"", "\"src\": \"/icon-512.png\""]
+        .iter()
+        .map(|src: &&str| manifest.contains(src))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn header_logo_is_the_hashed_favicon_beside_the_name() {
+    let page: String = text(get("/").await).await;
+    let logo: &str = page
+        .split("<a class=\"bar__logo\"")
+        .nth(1)
+        .and_then(|rest: &str| rest.split("</a>").next())
+        .expect("the header logo link");
+    let src: &str = logo
+        .split("src=\"")
+        .nth(1)
+        .and_then(|rest: &str| rest.split('"').next())
+        .expect("the logo image");
+    assert!(src.starts_with("/static/image/favicon/favicon."), "{src}");
+    assert!(
+        logo.contains("alt=\"\" width=\"26\" height=\"26\""),
+        "{logo}"
+    );
+    assert!(
+        logo.contains("<span class=\"bar__name\">json-schema-rs</span>"),
+        "{logo}"
+    );
+    let response: Response = get(src).await;
+    let expected: (StatusCode, String, &[u8]) =
+        (StatusCode::OK, String::from("image/svg+xml"), LOGO);
+    let status: StatusCode = response.status();
+    let content_type: String = header(response.headers(), &CONTENT_TYPE);
+    let body: Vec<u8> = bytes(response).await;
+    assert_eq!(expected, (status, content_type, body.as_slice()));
 }
 
 /// Every open button on the validator page (`data-open="file"` or `"folder"`), whole: from the
