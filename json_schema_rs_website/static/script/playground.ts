@@ -436,6 +436,8 @@ async function launch(): Promise<void> {
     if (worker !== started) return;
     started.terminate();
     worker = null;
+    // A failed start (a flaky wasm fetch) is retried by the next change.
+    stopped = true;
     summary.textContent = "The validator could not start in this browser";
     summary.className = "summary summary--problem";
     throw error;
@@ -443,6 +445,8 @@ async function launch(): Promise<void> {
   if (worker !== started) return;
   started.addEventListener("message", (event: MessageEvent<FromWorker>): void => {
     if (worker !== started) return;
+    // Every error reply answers an act this page sent: the page never calls the client's
+    // restart or start, which could also produce one.
     if (event.data.t === "fail") stop("Validator failed", event.data.error);
     else if (event.data.t === "out" && event.data.error) refused(event.data.error);
   });
