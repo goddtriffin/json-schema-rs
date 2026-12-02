@@ -22,7 +22,6 @@ specs/json-schema.org/*
 
 # files
 .DS_Store
-Cargo.lock
 
 # Benchmark competitor environments, installed from the committed lock files by `make benchmark_full`
 json_schema_rs_benchmark/competitors/node/node_modules/
@@ -31,3 +30,8 @@ json_schema_rs_benchmark/competitors/python/.venv/
 json_schema_rs_benchmark/competitors/node/reverse-models/
 json_schema_rs_benchmark/competitors/python/reverse-models/
 __pycache__/
+
+# The website's build output (`make website`): the playground's wasm and its bindings, and the
+# cache-buster module webserver-base generates
+json_schema_rs_website/static/script/generated/
+json_schema_rs_website/static/wasm/

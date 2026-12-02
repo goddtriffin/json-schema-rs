@@ -1,0 +1,556 @@
+// The playground fills the viewport: one header row, one toolbar row, then the editors and
+// results. Inputs sit left and results right on every screen but a phone held upright, where
+// results go on top and the inputs below. On a phone either way up, the inputs show one at a time
+// behind tabs.
+
+body:has(.pg) {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.pg {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.toolbar__space {
+  flex: 1;
+}
+
+.timing {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings {
+  position: relative;
+}
+
+.settings > summary {
+  list-style: none;
+}
+
+.settings > summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings__panel {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 0;
+  width: min(320px, calc(100vw - 24px));
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  font-size: 13px;
+}
+
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 4px 0;
+}
+
+.check input {
+  margin-top: 3px;
+}
+
+.formats {
+  border: 0;
+  margin: 10px 0 0;
+  padding: 0;
+}
+
+.formats legend {
+  font-weight: 600;
+  padding: 0;
+}
+
+.settings__note {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+
+.phone-tabs {
+  display: none;
+}
+
+.split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+// A split's share is measured to the middle of its 5px divider, so the panes either side of it are equal.
+.inputs {
+  flex: 0 0 calc(var(--split-x, 50%) - 2.5px);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.output {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--surface);
+}
+
+#schema-box {
+  flex: 0 0 calc(var(--split-y, 50%) - 2.5px);
+}
+
+#instance-box {
+  flex: 1 1 0;
+}
+
+.box__head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 3px 8px 3px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.box__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.box__space {
+  flex: 1;
+}
+
+.box__root {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.select--doc {
+  min-height: 26px;
+  padding: 1px 4px;
+  font-size: 12px;
+  max-width: 160px;
+  min-width: 0;
+}
+
+.box__head .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  min-width: 26px;
+  padding: 1px 6px;
+  font-size: 12px;
+}
+
+.drop {
+  display: none;
+}
+
+.box.is-dropping .drop {
+  display: flex;
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  background: var(--drop);
+  color: var(--text);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+// The editor: a gutter of line numbers beside a plain textarea, in one scroll box.
+.editor {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: var(--code-size);
+  line-height: var(--line);
+}
+
+.editor__gutter {
+  flex: none;
+  position: relative;
+  overflow: hidden;
+  padding: 8px 8px 8px 6px;
+  min-width: 3.2em;
+  text-align: right;
+  color: var(--muted);
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  user-select: none;
+  white-space: pre;
+}
+
+.editor__numbers {
+  position: relative;
+}
+
+.editor__mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: calc(var(--line) * 1em);
+  background: var(--invalid-bg);
+  border-left: 3px solid var(--invalid);
+}
+
+.editor__text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  line-height: inherit;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+.editor__text:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.divider {
+  flex: none;
+  background: var(--border);
+  touch-action: none;
+}
+
+.divider--cols {
+  width: 5px;
+  cursor: col-resize;
+}
+
+.divider--rows {
+  height: 5px;
+  cursor: row-resize;
+}
+
+.divider:hover,
+.divider:focus-visible,
+.divider.is-dragging {
+  background: var(--accent);
+}
+
+.summary {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 10px;
+  min-height: 24px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  cursor: default;
+  color: var(--muted);
+  background: transparent;
+}
+
+.summary--valid {
+  color: var(--valid);
+  background: var(--valid-bg);
+}
+
+.summary--invalid {
+  color: var(--invalid);
+  background: var(--invalid-bg);
+}
+
+.summary--problem {
+  color: var(--problem);
+  background: var(--problem-bg);
+}
+
+.results {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px 16px;
+  overflow-wrap: anywhere;
+}
+
+.result {
+  margin: 0 0 14px;
+}
+
+.result__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.result__name {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.result__count {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 13px;
+}
+
+.badge {
+  border-radius: 4px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.badge--valid {
+  color: var(--valid);
+  background: var(--valid-bg);
+}
+
+.badge--invalid {
+  color: var(--invalid);
+  background: var(--invalid-bg);
+}
+
+.badge--problem {
+  color: var(--problem);
+  background: var(--problem-bg);
+}
+
+.errors {
+  margin: 0;
+  padding: 0 0 0 22px;
+}
+
+.error {
+  margin: 0 0 8px;
+}
+
+.error__message {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.error__where {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.error__where code {
+  font-size: 12px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.note {
+  color: var(--muted);
+  margin: 0 0 10px;
+}
+
+.jump {
+  font: inherit;
+  font-size: 12px;
+  color: var(--link);
+  background: none;
+  border: 0;
+  // A 24px tap target without moving the text: the padding reaches past the line, the margin takes it back.
+  padding: 5px 0;
+  margin: -5px 0;
+  min-height: 24px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+// Maximize: one box fills the playground.
+.pg[data-max] .divider,
+.pg[data-max] .box {
+  display: none;
+}
+
+.pg[data-max] .inputs {
+  flex: 1 1 0;
+}
+
+.pg[data-max="output"] .inputs {
+  display: none;
+}
+
+.pg[data-max="schema"] #schema-box,
+.pg[data-max="instance"] #instance-box,
+.pg[data-max="output"] #output {
+  display: flex;
+  flex: 1 1 0;
+}
+
+.pg[data-max="schema"] .output,
+.pg[data-max="instance"] .output {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .toolbar {
+    padding: 5px 10px;
+    gap: 6px;
+  }
+
+  .timing {
+    font-size: 11px;
+  }
+}
+
+// Too little room for two editors (a phone either way up): one input at a time behind tabs.
+@media (max-width: 600px) and (orientation: portrait), (max-height: 500px) {
+  .divider--rows {
+    display: none;
+  }
+
+  .split[data-show="instance"] #schema-box,
+  .split[data-show="schema"] #instance-box {
+    display: none;
+  }
+
+  #schema-box,
+  #instance-box {
+    flex: 1 1 0;
+  }
+
+  // The selected tab already names the input: its title stays for screen readers only.
+  .inputs .box__title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .phone-tabs {
+    display: flex;
+    flex: none;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+
+  .phone-tabs__tab {
+    flex: 1;
+    font: inherit;
+    font-size: 13px;
+    min-height: 32px;
+    padding: 6px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
+    color: var(--muted);
+  }
+
+  .phone-tabs__tab[aria-selected="true"] {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+}
+
+// A phone held upright: results on top, as tall as they need up to a share of the screen, then the
+// tabbed inputs.
+@media (max-width: 600px) and (orientation: portrait) {
+  .split {
+    flex-direction: column;
+  }
+
+  .output {
+    order: -1;
+    flex: 0 1 auto;
+    max-height: var(--split-out, 38%);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .divider--cols {
+    display: none;
+  }
+
+  .inputs {
+    flex: 1 1 0;
+  }
+
+  // Keyboard open: results shrink to their one-line status, which expands on tap.
+  .pg.is-typing:not(.is-expanded) .output {
+    flex: none;
+  }
+
+  .pg.is-typing:not(.is-expanded) .results {
+    display: none;
+  }
+
+  .pg.is-typing .summary {
+    cursor: pointer;
+  }
+
+  .pg.is-typing.is-expanded .output {
+    flex: 0 0 45%;
+    max-height: none;
+  }
+
+  .timing {
+    display: none;
+  }
+}

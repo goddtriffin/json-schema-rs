@@ -1,0 +1,63 @@
+// The text pages: the footer sits at the bottom of a short page rather than mid-screen.
+body:not(:has(.pg)) {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.page-text,
+.page-legal {
+  flex: 1 0 auto;
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 32px 16px 48px;
+  overflow-wrap: break-word;
+}
+
+.page-text h1,
+.page-legal h1 {
+  font-size: clamp(26px, 5vw, 32px);
+  line-height: 1.2;
+  margin: 0 0 12px;
+}
+
+.lead {
+  font-size: 18px;
+  color: var(--muted);
+}
+
+.cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 24px 0 32px;
+}
+
+.cta .button {
+  font-size: 15px;
+  min-height: 40px;
+  padding: 6px 16px;
+}
+
+.code {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  overflow-x: auto;
+  // Wrap rather than scroll: a sample line is wider than a phone.
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.legal h2 {
+  margin-top: 28px;
+  font-size: 20px;
+}
+
+.legal h3 {
+  font-size: 16px;
+}

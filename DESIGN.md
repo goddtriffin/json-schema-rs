@@ -3229,6 +3229,7 @@ which applies the attributes at run time. Per-field cost is the constant plus th
 | `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!`, `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
+| `json_schema_rs_playground`, `json_schema_rs_website` | jsonschemars.com: the playground's core and the server, not published ([Website](#website)) |
 
 **The CLI is its own crate**, not a binary of the library behind a `cli` feature. Generated code depends on
 the library at run time, so everything the library's package pulls in reaches every consumer of generated
@@ -3293,6 +3294,48 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   run with draft 4's rules: their `$schema` is then recognised and reported as unsupported
   (`DialectWarning::UnsupportedDraft`) instead of being an unknown URI. How a draft is chosen and what
   each one changes is in [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies).
+
+### Website
+
+jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
+playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
+a 301.
+
+- **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
+  to render the first view, the example already validated, so the page shows results with no script and no
+  loading state. The page's module worker runs the same core as wasm for every later edit, so both draw the
+  same markup and typing never waits on the main thread. Nothing leaves the visitor's device: the core reads
+  no files and no network, and a `$ref` reaches only the documents the visitor gave it.
+- **The worker coalesces.** The page sends one change at a time and waits for its report before sending the
+  next, merging the changes made meanwhile. A burst of keystrokes costs at most two validations, not one per
+  key.
+- **A hung or failed worker is replaced.** A reply that takes over 10 s (a pathological pattern under the
+  ECMAScript regex engine), or a worker that fails, gets the worker terminated and the reason shown in the
+  results; the next change boots a new worker from the page's documents. An action the core refuses shows
+  its error and does not stall the ones after it.
+- **Timings come from `performance.now()`** in the worker: `std::time::Instant` panics on
+  `wasm32-unknown-unknown`, and a timing is the one value the playground shows that is not a pure function
+  of its input.
+- **Errors per instance stop at 100** (`MAX_ERRORS`): a page of errors is enough to act on, and the rest
+  would cost time on every keystroke. The results pane lists at most 1,000 entries across all instances
+  (`MAX_RENDERED`) and says how many more there are, so a folder of thousands of invalid instances still
+  draws quickly; the summary counts every one.
+- **The root schema.** With several schema documents, the root is the one the visitor picks, else the only
+  one no other document references, else a guess by name; the page says when it guessed.
+- **Share links live in the fragment** (`#v1=`, the state deflated and base64url-encoded). A fragment never
+  reaches the server, so a shared schema stays between the people who hold the link. `v1` lets the format
+  change without breaking old links. A link's fragment is at most 64 KiB (longer links break in chat apps,
+  mail clients and shorteners; the page says the state is too large instead), and a link that inflates past
+  10 MB is refused unread. A link's settings must be ones the page offers; any other becomes the default,
+  and a boot the core cannot read shows that error instead of results.
+- **The editor is a plain textarea** with a line-number gutter, behind one small interface so it can be
+  swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
+  or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
+  documents of hundreds of kilobytes.
+- **Content-Security-Policy.** Scripts run only from this origin or with the response's nonce.
+  `'wasm-unsafe-eval'` lets the worker compile the core and allows nothing else; `'unsafe-eval'` is never
+  set. Plausible and the browser Sentry SDK are relayed through the site's own origin, so `'self'` covers
+  them; Cloudflare's analytics beacon is the one other origin.
 
 ## Testing
 

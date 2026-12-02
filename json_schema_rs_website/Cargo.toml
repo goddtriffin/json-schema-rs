@@ -1,0 +1,31 @@
+[package]
+name = "json-schema-rs-website"
+description = "The jsonschemars.com web server: the landing page and the playgrounds, built on webserver-base. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+publish = false
+
+# A library as well as a binary, so the tests drive the exact server `main` runs.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+path = "src/main.rs"
+name = "json-schema-rs-website"
+
+[lints]
+workspace = true
+
+[dependencies]
+json-schema-rs-playground.workspace = true
+serde.workspace = true
+webserver-base.workspace = true
+
+# The tests drive the router with `tower::ServiceExt::oneshot`, without a socket.
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

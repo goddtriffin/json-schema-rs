@@ -112,6 +112,7 @@ Every piece of knowledge has one home.
 | `AGENTS.md` | Rules for agents and contributors | Priorities, hard requirements, process, these documentation rules | Findings, numbers, backlogs, design reasoning |
 | Skills (`.claude/skills/*/SKILL.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
 | Harness READMEs (`json_schema_rs_benchmark/`, `json_schema_rs_differential/`) | How to run a harness and read its output | Setup, prerequisites, methodology | Results (they are in its `results.md`) |
+| `json_schema_rs_website/README.md` | How to build and run jsonschemars.com locally | Prerequisites, make targets, layout, which environment variables it reads | Design reasoning (DESIGN.md), deploy settings, hostnames, secrets (the repo is public; deploys live in the infra repo) |
 | Generated files (`results.{json,md}` of each harness) | A harness's output | Whatever the harness writes, under a header naming the command that generates it | Hand edits |
 | Research (`research/**`) | What competitors do | Findings about other libraries, with their code locations; scripts that fetch and analyse them | Our own design (DESIGN.md) |
 | `specs/README.md`, `.github/ISSUE_TEMPLATE/*` | How to fetch the specs; what an issue report needs | Setup steps; the fields a reporter fills in | Spec text, rules that belong in AGENTS.md |

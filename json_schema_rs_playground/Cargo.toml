@@ -1,0 +1,33 @@
+[package]
+name = "json-schema-rs-playground"
+description = "The jsonschemars.com playground's core: validates documents with json-schema-rs and renders the results, natively for the server's first render and as wasm in the page's worker. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# `cdylib` for the worker's wasm (`make website_wasm`), `rlib` for the server.
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+# The wasm-bindgen `Core` class the page's module worker loads (`export_wasm_core!`).
+wasm = ["toddstack-frontend-engine/wasm", "dep:wasm-bindgen", "dep:js-sys"]
+
+[dependencies]
+json-schema-rs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toddstack-frontend-engine.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+
+# The worker's clock (`src/clock.rs`), which native builds never compile.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }

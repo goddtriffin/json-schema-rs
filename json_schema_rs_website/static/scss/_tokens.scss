@@ -1,0 +1,62 @@
+// Colour tokens. Light is the default; dark follows the OS unless the visitor chose a theme
+// (webserver-base stamps `data-theme` on <html> only for an explicit choice).
+@mixin light {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef0f3;
+  --border: #d5d9e0;
+  --text: #16181d;
+  --muted: #5b6270;
+  --accent: #a8390b;
+  --accent-text: #ffffff;
+  --link: #9a3412;
+  --valid: #17663a;
+  --valid-bg: #dcf3e4;
+  --invalid: #a61b1b;
+  --invalid-bg: #fbe1e1;
+  --problem: #8a5a00;
+  --problem-bg: #fbefd3;
+  --focus: #2563eb;
+  --drop: rgba(168, 57, 11, 0.12);
+  color-scheme: light;
+}
+
+@mixin dark {
+  --bg: #14161a;
+  --surface: #1b1e23;
+  --surface-2: #23272e;
+  --border: #343a44;
+  --text: #e8eaee;
+  --muted: #a0a7b4;
+  --accent: #e06a35;
+  --accent-text: #14161a;
+  --link: #f2a27a;
+  --valid: #6fd69a;
+  --valid-bg: #163626;
+  --invalid: #ff8c8c;
+  --invalid-bg: #3d1d1f;
+  --problem: #f2c25b;
+  --problem-bg: #3a2f14;
+  --focus: #7aa7ff;
+  --drop: rgba(224, 106, 53, 0.16);
+  color-scheme: dark;
+}
+
+:root {
+  @include light;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --radius: 6px;
+  --line: 1.5;
+  --code-size: 13px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    @include dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  @include dark;
+}

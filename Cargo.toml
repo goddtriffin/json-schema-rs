@@ -1,5 +1,5 @@
 [workspace]
-members = ["json_schema_rs", "json_schema_rs_macro", "jsonschemars", "json_schema_rs_benchmark", "json_schema_rs_differential"]
+members = ["json_schema_rs", "json_schema_rs_macro", "jsonschemars", "json_schema_rs_benchmark", "json_schema_rs_differential", "json_schema_rs_playground", "json_schema_rs_website"]
 # Its own workspace, built apart so its competitors' dependency features never reach ours.
 exclude = ["json_schema_rs_benchmark/isolated"]
 resolver = "3"
@@ -40,6 +40,7 @@ cargo = { level = "deny", priority = -1 }
 # them (`name.workspace = true`) and add only their own features and `optional`.
 [workspace.dependencies]
 json-schema-rs = { version = "0.1.0", path = "json_schema_rs" }
+json-schema-rs-playground = { version = "0.1.0", path = "json_schema_rs_playground" }
 
 boon = "0.6.1"
 clap = "4.6.7"
@@ -75,9 +76,25 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 syn = "3.0.10"
 tempfile = "3.27.0"
+# The engine the playground's worker runs (toddstack).
+toddstack-frontend-engine = "0.1.1"
+tower = "0.5.3"
 typify = { version = "0.10.2", default-features = false }
 url = "2.5.8"
 # `format: "date-time"` / `"date"` types (the `chrono` feature); no clock or time zone database.
 chrono = { version = "0.4.45", default-features = false, features = ["serde"] }
 uuid = { version = "1.29.2", features = ["serde", "v4"] }
 valico = "4.0.0"
+# Exact: must equal the installed `wasm-bindgen` CLI (and the engine's pin) that builds the
+# playground's wasm.
+wasm-bindgen = "=0.2.130"
+# The playground's clock in the worker: the `wasm-bindgen` release above ships this one.
+js-sys = "=0.3.107"
+# The website's server (toddstack).
+webserver-base = { version = "0.4.7", features = ["pages", "observability", "preset"] }
+
+# The playground's wasm: small over fast, and no unwinding tables.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+panic = "abort"

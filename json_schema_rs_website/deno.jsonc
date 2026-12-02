@@ -1,0 +1,19 @@
+{
+  // The playground's TypeScript: checked by `make test`, bundled by `make website` (webserver-base's bundler: every
+  // `.ts` file directly in static/script/ is an entry point).
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "dom.asynciterable", "deno.ns"]
+  },
+  // The engine is vendored unchanged and the generated code is build output: neither is formatted or linted here.
+  "fmt": {
+    "lineWidth": 120,
+    "exclude": ["static/script/generated/", "static/script/engine/"]
+  },
+  "lint": {
+    "exclude": ["static/script/generated/", "static/script/engine/"]
+  },
+  "exclude": ["bin/"],
+  "imports": {
+    "@todd/webserver-base": "jsr:@todd/webserver-base@0.1.2"
+  }
+}

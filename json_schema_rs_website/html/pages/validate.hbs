@@ -1,0 +1,92 @@
+{{#*inline "body"}}
+{{> header validate=true}}
+<main class="pg" id="playground" data-status="{{app.status}}"
+  data-worker="/{{lookup @root.cache_buster 'static/script/core-worker.js'}}"
+  data-wasm="/{{lookup @root.cache_buster 'static/wasm/json_schema_rs_playground_bg.wasm'}}">
+  <h1 class="visually-hidden">JSON Schema validator playground</h1>
+  <div class="toolbar">
+    <label class="toolbar__field">
+      <span class="visually-hidden">Dialect</span>
+      <select id="dialect" class="select" title="Dialect">
+        {{#each app.dialects}}
+        <option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>
+        {{/each}}
+      </select>
+    </label>
+    <details class="settings" id="settings">
+      <summary class="button">Settings</summary>
+      <div class="settings__panel">
+        <label class="check"><input type="checkbox" id="force-dialect"> Use the dialect above even where a schema has a <code>$schema</code></label>
+        <fieldset class="formats">
+          <legend>Formats</legend>
+          <label class="check"><input type="radio" name="formats" value="draft" checked> As the draft says</label>
+          <label class="check"><input type="radio" name="formats" value="assert"> Always assert</label>
+          <label class="check"><input type="radio" name="formats" value="annotate"> Never assert</label>
+        </fieldset>
+        <p class="settings__note">Runs in your browser. Nothing you type is uploaded. <a href="/privacy">Privacy</a>, <a href="/terms">Terms</a>.</p>
+      </div>
+    </details>
+    <button type="button" class="button" id="share" title="Copy a link holding these documents">Share</button>
+    <span class="toolbar__space"></span>
+    <span class="timing" id="timing" aria-live="off">{{app.timing}}</span>
+  </div>
+
+  <div class="split" id="split" data-show="schema">
+    <section class="inputs" id="inputs" aria-label="Input">
+      <div class="phone-tabs" role="tablist" aria-label="Input">
+        <button type="button" role="tab" class="phone-tabs__tab" data-show="schema" aria-selected="true">Schema</button>
+        <button type="button" role="tab" class="phone-tabs__tab" data-show="instance" aria-selected="false">Instance</button>
+      </div>
+      <div class="box" id="schema-box" data-pane="schema">
+        <div class="box__head">
+          <h2 class="box__title">Schema</h2>
+          <select class="select select--doc" id="schema-doc" aria-label="Schema document" hidden></select>
+          <label class="box__root" id="root-field" hidden>Root
+            <select class="select select--doc" id="root" aria-label="Root schema"></select>
+          </label>
+          <span class="box__space"></span>
+          <button type="button" class="icon" data-open="file" title="Open schema files" aria-label="Open schema files">File</button>
+          <button type="button" class="icon" data-open="folder" title="Open a folder of schemas" aria-label="Open a folder of schemas">Folder</button>
+          <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize schema" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+        </div>
+        <div class="editor" id="schema-editor" data-name="{{app.schema_name}}">
+          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{app.schema_lines}}</div></div>
+          <textarea class="editor__text" id="schema" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Schema JSON">{{app.schema}}</textarea>
+        </div>
+        <input type="file" class="file" accept=".json,application/json" multiple hidden>
+        <input type="file" class="file file--folder" webkitdirectory multiple hidden>
+        <div class="drop" aria-hidden="true">Drop to open as schemas</div>
+      </div>
+      <div class="divider divider--rows" id="divider-rows" role="separator" aria-orientation="horizontal" aria-label="Resize schema and instance" tabindex="0"></div>
+      <div class="box" id="instance-box" data-pane="instance">
+        <div class="box__head">
+          <h2 class="box__title">Instance</h2>
+          <select class="select select--doc" id="instance-doc" aria-label="Instance document" hidden></select>
+          <span class="box__space"></span>
+          <button type="button" class="icon" data-open="file" title="Open instance files" aria-label="Open instance files">File</button>
+          <button type="button" class="icon" data-open="folder" title="Open a folder of instances" aria-label="Open a folder of instances">Folder</button>
+          <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize instance" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+        </div>
+        <div class="editor" id="instance-editor" data-name="{{app.instance_name}}">
+          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{app.instance_lines}}</div></div>
+          <textarea class="editor__text" id="instance" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Instance JSON">{{app.instance}}</textarea>
+        </div>
+        <input type="file" class="file" accept=".json,application/json" multiple hidden>
+        <input type="file" class="file file--folder" webkitdirectory multiple hidden>
+        <div class="drop" aria-hidden="true">Drop to open as instances</div>
+      </div>
+    </section>
+    <div class="divider divider--cols" id="divider-cols" role="separator" aria-orientation="vertical" aria-label="Resize input and results" tabindex="0"></div>
+    <section class="output box" id="output" aria-label="Results">
+      <div class="box__head">
+        <h2 class="box__title">Results</h2>
+        <button type="button" class="summary summary--{{app.status}}" id="summary" aria-live="polite" aria-expanded="false">{{app.summary}}</button>
+        <span class="box__space"></span>
+        <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize results" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+      </div>
+      <div class="results" id="results">{{{app.results}}}</div>
+    </section>
+  </div>
+</main>
+{{/inline}}
+{{> base}}
