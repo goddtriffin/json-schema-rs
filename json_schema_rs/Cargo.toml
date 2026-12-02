@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 readme.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/json-schema-rs"
 homepage.workspace = true
 description.workspace = true
 license.workspace = true

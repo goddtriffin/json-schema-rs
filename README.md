@@ -1,9 +1,12 @@
 # json-schema-rs
 
-JSON Schema for Rust: a validator, Rust codegen from a schema, schema generation from Rust types, and
-a CLI. It passes every required test of the official
-[JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on drafts 4, 6,
-7, 2019-09 and 2020-12.
+A JSON Schema validator, code generator and schema generator for Rust, with a CLI. The validator
+passes 100% of the required tests of the official
+[JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on every draft:
+4, 6, 7, 2019-09 and 2020-12 ([Compliance](#compliance)).
+
+Try it in the browser at **[jsonschemars.com](https://www.jsonschemars.com)**. API docs:
+[docs.rs/json-schema-rs](https://docs.rs/json-schema-rs).
 
 Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** generated code size.
 

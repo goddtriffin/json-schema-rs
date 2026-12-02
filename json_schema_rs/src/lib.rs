@@ -1,7 +1,58 @@
-//! JSON Schema for Rust: validate JSON against a schema, generate Rust types from a schema, and
-//! generate a schema from Rust types.
+//! JSON Schema for Rust: a validator, a code generator (Rust types from a schema) and a schema
+//! generator (a schema from Rust types). The validator passes 100% of the required tests of the
+//! official [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on
+//! every draft: 4, 6, 7, 2019-09 and 2020-12
+//! ([results](https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_differential/results.md)).
 //!
-//! The README has an overview and usage examples.
+//! Try it in the browser: [jsonschemars.com](https://www.jsonschemars.com).
+//!
+//! | Task | Start here |
+//! |---|---|
+//! | Validate JSON | [`CompiledSchema`], or [`validate`] in one call |
+//! | Generate Rust types | [`generate_rust`], or the `json_schema_to_rust!` macro in [json-schema-rs-macro](https://docs.rs/json-schema-rs-macro) |
+//! | Generate a schema | [`ToJsonSchema`] with `#[derive(ToJsonSchema)]` from json-schema-rs-macro, or [`SchemaGenerator`] |
+//! | Command line | [jsonschemars](https://crates.io/crates/jsonschemars) |
+//!
+//! # Validate
+//!
+//! ```
+//! use json_schema_rs::{CompiledSchema, Registry, Schema};
+//! use serde_json::json;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let schema: Schema = Schema::try_from(&json!({
+//!     "type": "object",
+//!     "properties": { "name": { "type": "string", "minLength": 1 } },
+//!     "required": ["name"]
+//! }))?;
+//! let registry: Registry<'_> = Registry::builder().build(&schema)?;
+//! let compiled: CompiledSchema = CompiledSchema::new(&registry)?;
+//!
+//! assert!(compiled.is_valid(&json!({ "name": "Ada" })));
+//! assert!(compiled.validate(&json!({ "name": "" })).is_err());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Generate Rust types
+//!
+//! ```
+//! use json_schema_rs::{CodeGenSettings, Schema, generate_rust};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let schema: Schema =
+//!     Schema::try_from(r#"{"type": "object", "properties": {"id": {"type": "integer"}}}"#)?;
+//! let output = generate_rust(&[schema], &CodeGenSettings::builder().build())?;
+//! let code: String = String::from_utf8(output.per_schema[0].clone())?;
+//! assert!(code.contains("pub struct Root"));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The generated types are self-validating: `TryFrom<serde_json::Value>` checks the whole schema,
+//! and so does deserializing a [`Validated<T>`](Validated).
+//! The [README](https://github.com/goddtriffin/json-schema-rs#readme) has install steps, Cargo
+//! features, compliance and performance numbers.
 
 mod builder;
 pub mod code_gen;
