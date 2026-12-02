@@ -186,6 +186,42 @@ body:has(.pg) {
   font-size: 12px;
 }
 
+.box__head .open {
+  gap: 5px;
+}
+
+.box__head .open svg {
+  flex: none;
+}
+
+// A quiet reminder that dropping works too. It gives way first when the head is short of room,
+// and is hidden where it would crowd the buttons or where nothing can be dropped (touch screens).
+.box__hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inputs .box__head {
+  container-type: inline-size;
+}
+
+@container (max-width: 520px) {
+  .box__hint {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  .box__hint {
+    display: none;
+  }
+}
+
 .drop {
   display: none;
 }
