@@ -304,6 +304,8 @@ fn render_error(out: &mut String, error: &Error, instance: &str) {
         Some(at) => jump(out, "instance", instance, at, &at_label),
         None => out.push_str(&at_label),
     }
+    // A space between the two places, so they read as words, not one path.
+    out.push(' ');
     let schema_label: String = format!("by <code>{}</code>", escape(&error.keyword_location));
     match (&error.schema_document, error.schema_at) {
         (Some(document), Some(at)) => jump(out, "schema", document, at, &schema_label),

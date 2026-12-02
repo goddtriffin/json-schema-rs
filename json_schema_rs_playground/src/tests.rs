@@ -741,3 +741,14 @@ fn unknown_dialect_is_not_a_settings_action() {
     .is_err();
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn rendered_error_separates_its_instance_and_schema_places() {
+    let rendered: String = html::render(&validate(&example()));
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        rendered.contains("</button> <button") || rendered.contains("</button> <span"),
+        rendered.contains("</button><button") || rendered.contains("</button><span"),
+    );
+    assert_eq!(expected, actual);
+}
