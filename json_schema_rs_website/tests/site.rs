@@ -463,47 +463,125 @@ fn chart_rows(body: &str) -> Vec<Vec<(String, String)>> {
         .collect()
 }
 
+// These literals are worked out by hand from the committed `json_schema_rs_benchmark/results.json`,
+// not by the page's code: regenerating the results (`make benchmark_full`) means redoing them.
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn home_chart_numbers_come_from_the_benchmark_results() {
-    let results: serde_json::Value =
-        serde_json::from_str(json_schema_rs_website::home::BENCHMARK_RESULTS).expect("JSON");
-    let measurements: &Vec<serde_json::Value> =
-        results["measurements"].as_array().expect("measurements");
-    let expected: Vec<Vec<(String, String)>> = json_schema_rs_website::home::CHARTS
-        .iter()
-        .map(|spec: &json_schema_rs_website::home::ChartSpec| {
-            let mut cells: Vec<(f64, String)> = measurements
-                .iter()
-                .filter(|cell: &&serde_json::Value| {
-                    cell["tier"] == spec.tier
-                        && cell["operation"] == spec.operation
-                        && cell["fixture"] == json_schema_rs_website::home::CHART_FIXTURE
-                        && cell["metric"] == "time_secs"
-                })
-                .map(|cell: &serde_json::Value| {
-                    (
-                        cell["stats"]["median"].as_f64().expect("a median"),
-                        cell["tool"].as_str().expect("a tool").to_string(),
-                    )
-                })
-                .collect();
-            cells.sort_by(|a: &(f64, String), b: &(f64, String)| {
-                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            });
-            cells
-                .into_iter()
-                .map(|(median, tool): (f64, String)| {
-                    let name: String = if tool == json_schema_rs_website::home::OUR_TOOL {
-                        "json-schema-rs".to_string()
-                    } else {
-                        tool
-                    };
-                    (name, json_schema_rs_website::home::format_duration(median))
+async fn home_chart_numbers_match_the_results_worked_by_hand() {
+    // Code to schema (CLI `reverse_codegen`): zod, ts-json-schema-generator and schemars each
+    // skip some fixtures, so the means run over the 7 every tool completes. Medians in ms:
+    //
+    //   fixture                    jsonschemars  schemars
+    //   generated/deep-nesting        3.192        2.753
+    //   generated/large-array         3.007        2.601
+    //   generated/many-defs           6.397        5.514
+    //   generated/wide-object         7.572        8.642
+    //   massive/data-warehouse        3.527        2.963
+    //   medium/user-profile           2.829        2.652
+    //   small/config                  2.809        2.550
+    //
+    // jsonschemars: product 13037.5, 7th root 3.87 ms. schemars: product 6837.0, 7th root
+    // 3.53 ms. Fastest first, so schemars leads.
+    let expected: Vec<(String, String)> = vec![
+        ("schemars".into(), "3.53 ms".into()),
+        ("json-schema-rs".into(), "3.87 ms".into()),
+    ];
+    let rows: Vec<Vec<(String, String)>> = chart_rows(&text(get("/").await).await);
+    let actual: Vec<(String, String)> = rows[2].iter().take(2).cloned().collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_chart_fixtures_match_the_results_worked_by_hand() {
+    // Validate: jsonschema-valid has no `medium/package-json` cell, so 12 of the 13 fixtures.
+    // Code to schema: the 7 fixtures in the table above.
+    let expected: Vec<String> = vec![
+        "Fixtures: generated/deep-nesting, generated/large-array, generated/many-defs, \
+         generated/wide-object, large/api-catalog, large/circleci, massive/data-warehouse, \
+         massive/k8s-deployment, medium/geojson, medium/user-profile, small/config, \
+         small/prettierrc."
+            .into(),
+        "Fixtures: generated/deep-nesting, generated/large-array, generated/many-defs, \
+         generated/wide-object, massive/data-warehouse, medium/user-profile, small/config."
+            .into(),
+    ];
+    let body: String = text(get("/").await).await;
+    let fixtures: Vec<String> = body
+        .split("<p class=\"chart__fixtures\">")
+        .skip(1)
+        .map(|rest: &str| rest.split("</p>").next().expect("the fixtures").to_string())
+        .collect();
+    let actual: Vec<String> = vec![fixtures[0].clone(), fixtures[2].clone()];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_chart_wins_match_the_results_report() {
+    // The outright wins per contested fixture, as `results.md`'s Category winners table counts
+    // them: validate (valid) jsonschema-macros 8 / 13; CLI codegen jsonschemars 11 / 12; CLI
+    // reverse codegen schemars 5 / 12. The rest read off its per-fixture tables (bold cells):
+    // validate jsonschemars on generated/wide-object and large/api-catalog, jsonschema on
+    // medium/package-json, small/config and small/prettierrc; codegen typify on
+    // massive/k8s-deployment; reverse codegen jsonschemars on generated/wide-object and
+    // medium/geojson, and 5 cells without a bold winner.
+    let expected: Vec<String> = vec![
+        "json-schema-rs is fastest on 2 of 13 fixtures; jsonschema-macros on 8, jsonschema on 3."
+            .into(),
+        "json-schema-rs is fastest on 11 of 12 fixtures; typify on 1.".into(),
+        "json-schema-rs is fastest on 2 of 12 fixtures; schemars on 5; 5 are ties.".into(),
+    ];
+    let body: String = text(get("/").await).await;
+    let actual: Vec<String> = body
+        .split("<p class=\"chart__wins\">")
+        .skip(1)
+        .map(|rest: &str| rest.split(" <a ").next().expect("the wins").to_string())
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_charts_flag_only_our_row_as_ours() {
+    let expected: Vec<Vec<(String, bool)>> = chart_rows(&text(get("/").await).await)
+        .into_iter()
+        .map(|rows: Vec<(String, String)>| {
+            rows.into_iter()
+                .map(|(tool, _): (String, String)| {
+                    let ours: bool = tool == "json-schema-rs";
+                    (tool, ours)
                 })
                 .collect()
         })
         .collect();
-    let actual: Vec<Vec<(String, String)>> = chart_rows(&text(get("/").await).await);
+    let body: String = text(get("/").await).await;
+    let actual: Vec<Vec<(String, bool)>> = body
+        .split("<figure class=\"chart\">")
+        .skip(1)
+        .map(|chart: &str| {
+            chart
+                .split("<tr class=\"")
+                .skip(1)
+                .map(|row: &str| {
+                    let ours: bool = row
+                        .split('"')
+                        .next()
+                        .expect("the class")
+                        .split(' ')
+                        .any(|class: &str| class == "bars__row--ours");
+                    let tool: String = element_text(row, "class=\"bars__tool\">", " <span");
+                    (tool, ours)
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_chart_wins_link_the_full_results() {
+    let body: String = text(get("/").await).await;
+    let expected: usize = json_schema_rs_website::home::CHARTS.len();
+    let actual: usize = body
+        .matches("href=\"https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md#category-winners\" rel=\"noopener\">Full results →</a></p>")
+        .count();
     assert_eq!(expected, actual);
 }
 

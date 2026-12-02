@@ -58,7 +58,7 @@ export interface Page {
 
 /** The running validator. */
 export interface Validator {
-  /** Start the worker (the page's state boots it). */
+  /** Start the worker (the page's state boots it). Never rejects: a failed start calls `startFailed`. */
   start(): Promise<void>;
   /** Apply a change the page has already made to its state. */
   send(action: Action): void;
@@ -154,8 +154,23 @@ export function startValidator(page: Page): Validator {
     page.problem(line, "Validation stopped", detail);
   }
 
-  /** Start a worker running the core and boot it from the page's state. */
+  /**
+   * {@link boot}, never rejecting: a failed start (a flaky wasm fetch, a blocked worker) shows
+   * the page's start failure, goes to the error reports as an uncaught error would, and is
+   * retried by the next change.
+   */
   async function launch(): Promise<void> {
+    try {
+      await boot();
+    } catch (error) {
+      stopped = true;
+      page.startFailed();
+      reportError(error);
+    }
+  }
+
+  /** Start a worker running the core and boot it from the page's state. */
+  async function boot(): Promise<void> {
     stopped = false;
     const started: Worker = new Worker(page.worker, { type: "module" });
     worker = started;
@@ -172,9 +187,6 @@ export function startValidator(page: Page): Validator {
       if (worker !== started) return;
       started.terminate();
       worker = null;
-      // A failed start (a flaky wasm fetch) is retried by the next change.
-      stopped = true;
-      page.startFailed();
       throw error;
     }
     if (worker !== started) return;

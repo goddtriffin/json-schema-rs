@@ -14,7 +14,7 @@
 
   <section class="home-section" aria-labelledby="try">
     <h2 id="try">Try it</h2>
-    <p>Edit the schema or the instance: the results update as you type. json-schema-rs runs in your browser, compiled to WebAssembly, so nothing you type leaves your device.</p>
+    <p>Edit the schema or the instance: the results update as you type. json-schema-rs runs in your browser, compiled to WebAssembly, so what you type is validated on your device, not on a server.</p>
     <div class="mini" id="mini" data-status="{{app.playground.status}}"
       data-worker="/{{lookup @root.cache_buster 'static/script/core-worker.js'}}"
       data-wasm="/{{lookup @root.cache_buster 'static/wasm/json_schema_rs_playground_bg.wasm'}}">
@@ -62,12 +62,13 @@
 
   <section class="home-section" aria-labelledby="performance">
     <h2 id="performance">Performance</h2>
-    <p>json-schema-rs against every tool measured on the same <code>medium/user-profile</code> fixture.</p>
+    <p>Each chart ranks every tool measured on one operation by its geometric mean time over the fixtures they all complete, so no single fixture decides the order. Under each chart: who is fastest on each fixture.</p>
     {{#each app.charts}}
     <figure class="chart">
       <figcaption>
         <h3 class="chart__title">{{title}}</h3>
         <p class="chart__caption">{{caption}}</p>
+        <p class="chart__fixtures">Fixtures: {{fixtures}}.</p>
       </figcaption>
       <table class="bars">
         <colgroup><col class="bars__col-tool"><col><col class="bars__col-value"></colgroup>
@@ -81,6 +82,7 @@
           {{/each}}
         </tbody>
       </table>
+      <p class="chart__wins">{{wins}} <a href="https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md#category-winners" rel="noopener">Full results →</a></p>
     </figure>
     {{/each}}
     <p class="source">Source: <a href="https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_benchmark/results.md" rel="noopener">benchmark results</a>, from <code>make benchmark_full</code>, with every fixture, memory and the method.</p>

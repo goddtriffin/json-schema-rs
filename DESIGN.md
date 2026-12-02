@@ -3328,6 +3328,9 @@ a 301.
   mail clients and shorteners; the page says the state is too large instead), and a link that inflates past
   10 MB is refused unread. A link's settings must be ones the page offers; any other becomes the default,
   and a boot the core cannot read shows that error instead of results.
+  The browser Sentry SDK sends the page's URL with every event (request URL, navigation breadcrumbs, span
+  data), so the playground registers an event processor (`lib/reports.ts`) that cuts every `#v1=` fragment
+  out of each string an event holds before it is sent.
 - **The editor is a plain textarea** with a line-number gutter, behind one small interface so it can be
   swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
@@ -3342,11 +3345,14 @@ a 301.
   (`json_schema_rs_benchmark/results.json`, `json_schema_rs_differential/results.md`), so the page cannot
   disagree with the files it links, and a refreshed run updates the page with no edit. The charts are
   server-rendered SVG in table rows (tool, bar, value): no chart script, text that keeps its size on a
-  phone, and a table that is its own accessible view. Each shows one cell every competitor is measured on
-  (`medium/user-profile`), ours included where we lose: validating in process (the hot path), and codegen
-  and reverse codegen through the CLI (where the other languages' tools are). Bars scale linearly from zero
-  to the slowest tool, with a 1% floor so a bar hundreds of times shorter stays visible; the exact value
-  sits beside each bar.
+  phone, and a table that is its own accessible view. Three charts: validating in process (the hot path),
+  and codegen and reverse codegen through the CLI (where the other languages' tools are). Each bar is the
+  tool's geometric mean of its medians over the fixtures every tool in the chart completes (the caption
+  names them; the CLI `startup` row is left out), so no single fixture, picked or lucky, decides the order.
+  Under each chart a line counts who wins each contested fixture outright, by the benchmark report's rule
+  (lead over the runner-up beyond 3% and the summed standard deviations), so it matches the report's
+  category winners; ours is shown wherever we lose. Bars scale linearly from zero to the slowest tool, with
+  a 1% floor so a bar hundreds of times shorter stays visible; the exact value sits beside each bar.
 - **Content-Security-Policy.** Scripts run only from this origin or with the response's nonce.
   `'wasm-unsafe-eval'` lets the worker compile the core and allows nothing else; `'unsafe-eval'` is never
   set. Plausible and the browser Sentry SDK are relayed through the site's own origin, so `'self'` covers

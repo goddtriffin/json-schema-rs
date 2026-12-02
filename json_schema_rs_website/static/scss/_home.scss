@@ -140,6 +140,18 @@
   color: var(--muted);
 }
 
+.chart__fixtures {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.chart__wins {
+  margin: 6px 0 0;
+  font-size: 13px;
+}
+
 .bars {
   width: 100%;
   border-collapse: collapse;

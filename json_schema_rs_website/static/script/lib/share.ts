@@ -5,7 +5,8 @@
  * @module
  */
 
-const PREFIX: string = "#v1=";
+/** The fragment that starts a share link; its payload is base64url. */
+export const SHARE_PREFIX: string = "#v1=";
 
 /**
  * The longest fragment a share link holds: 64 KiB. Chrome takes URLs up to 2 MB, but chat apps,
@@ -68,8 +69,8 @@ export async function encodeFragment(state: unknown): Promise<string | null> {
   const json: Uint8Array<ArrayBuffer> = new TextEncoder().encode(JSON.stringify(state));
   const packed: Uint8Array = (await through(json, new CompressionStream("deflate-raw")))!;
   // Base64 makes 4 characters of every 3 bytes: check before building a string that long.
-  if (PREFIX.length + Math.ceil(packed.length / 3) * 4 > MAX_FRAGMENT) return null;
-  return PREFIX + toBase64Url(packed);
+  if (SHARE_PREFIX.length + Math.ceil(packed.length / 3) * 4 > MAX_FRAGMENT) return null;
+  return SHARE_PREFIX + toBase64Url(packed);
 }
 
 /** What a URL fragment holds. */
@@ -84,9 +85,9 @@ export type Decoded =
 
 /** The state in `hash`. */
 export async function decodeFragment(hash: string): Promise<Decoded> {
-  if (!hash.startsWith(PREFIX)) return { kind: "none" };
+  if (!hash.startsWith(SHARE_PREFIX)) return { kind: "none" };
   try {
-    const packed: Uint8Array<ArrayBuffer> = fromBase64Url(hash.slice(PREFIX.length));
+    const packed: Uint8Array<ArrayBuffer> = fromBase64Url(hash.slice(SHARE_PREFIX.length));
     const json: Uint8Array | null = await through(packed, new DecompressionStream("deflate-raw"), MAX_DECODED);
     if (!json) return { kind: "too-large" };
     return { kind: "state", state: JSON.parse(new TextDecoder().decode(json)) };

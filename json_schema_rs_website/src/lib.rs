@@ -233,8 +233,8 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
             PageTemplateData::new("validate", "Validator playground", VALIDATE_PATH)
                 .with_description(
                     "Validate JSON against a JSON Schema (drafts 4, 6, 7, 2019-09 and 2020-12) \
-                     in your browser, with json-schema-rs compiled to WebAssembly. Nothing \
-                     leaves your device.",
+                     in your browser, with json-schema-rs compiled to WebAssembly: validation \
+                     runs on your device, not on a server.",
                 )
                 .extend_scripts(["static/script/playground.js"]),
             ValidatePage::new(&example()),

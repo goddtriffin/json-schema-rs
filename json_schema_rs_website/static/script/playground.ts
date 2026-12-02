@@ -9,6 +9,7 @@ import { createEditor, type Editor } from "./lib/editor.ts";
 import { type Doc, readDropped, readPicked } from "./lib/files.ts";
 import { type Layout, type Pane, setUpLayout } from "./lib/layout.ts";
 import { type Choices, readRequest, type Request } from "./lib/request.ts";
+import { keepShareLinksOutOfReports } from "./lib/reports.ts";
 import { type Decoded, decodeFragment, encodeFragment } from "./lib/share.ts";
 import {
   type Action,
@@ -18,6 +19,9 @@ import {
   startValidator,
   type Validator,
 } from "./lib/validator.ts";
+
+// A share link carries the documents in the URL fragment: keep it out of error reports.
+keepShareLinksOutOfReports();
 
 const PANES: readonly Pane[] = ["schema", "instance"];
 
