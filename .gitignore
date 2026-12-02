@@ -25,7 +25,6 @@ specs/json-schema.org/*
 
 # Benchmark competitor environments, installed from the committed lock files by `make benchmark_full`
 json_schema_rs_benchmark/competitors/node/node_modules/
-json_schema_rs_benchmark/isolated/Cargo.lock
 json_schema_rs_benchmark/competitors/python/.venv/
 # reverse_codegen models generated from the fixtures by the driver (never committed)
 json_schema_rs_benchmark/competitors/node/reverse-models/
@@ -36,3 +35,6 @@ __pycache__/
 # cache-buster module webserver-base generates
 json_schema_rs_website/static/script/generated/
 json_schema_rs_website/static/wasm/
+
+# The isolated benchmark workspace's lock file stays local (the scripts read it when present)
+json_schema_rs_benchmark/isolated/Cargo.lock

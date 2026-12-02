@@ -131,7 +131,8 @@ extract_base() {
         git -C "${REPO_ROOT}" archive "${sha}" | tar -x -m -C "${BASE_SRC}"
         printf '%s\n' "${sha}" > "${BASE_SRC}/.quick-base-sha"
     fi
-    # Both sides build against the same dependency versions (Cargo.lock is not committed). Each
+    # Both sides build against the working tree's dependency versions (the base's committed Cargo.lock
+    # may be older; isolated/Cargo.lock is not committed). Each
     # lock file is copied only when it differs: a path package's fingerprint is the newest
     # modification time in its directory, so copying an unchanged isolated/Cargo.lock would
     # rebuild the base's isolated crate.
