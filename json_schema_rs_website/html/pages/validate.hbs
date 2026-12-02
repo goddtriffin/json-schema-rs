@@ -50,8 +50,8 @@
           <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize schema" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
         </div>
         <div class="editor" id="schema-editor" data-name="{{app.schema_name}}">
-          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{{app.schema_lines}}}</div></div>
-          <textarea class="editor__text" id="schema" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Schema JSON">{{{app.schema}}}</textarea>
+          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{app.schema_lines}}</div></div>
+          <textarea class="editor__text" id="schema" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Schema JSON">{{app.schema}}</textarea>
         </div>
         <input type="file" class="file" accept=".json,application/json" multiple hidden>
         <input type="file" class="file file--folder" webkitdirectory multiple hidden>
@@ -68,8 +68,8 @@
           <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize instance" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
         </div>
         <div class="editor" id="instance-editor" data-name="{{app.instance_name}}">
-          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{{app.instance_lines}}}</div></div>
-          <textarea class="editor__text" id="instance" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Instance JSON">{{{app.instance}}}</textarea>
+          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{app.instance_lines}}</div></div>
+          <textarea class="editor__text" id="instance" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Instance JSON">{{app.instance}}</textarea>
         </div>
         <input type="file" class="file" accept=".json,application/json" multiple hidden>
         <input type="file" class="file file--folder" webkitdirectory multiple hidden>

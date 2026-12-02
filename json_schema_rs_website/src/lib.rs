@@ -107,7 +107,7 @@ struct DialectOption {
 }
 
 /// The validator page's data: the example, already validated, so the first paint shows its
-/// results. The editors' texts and line numbers are [`preformatted`] HTML, drawn unescaped.
+/// results. The editors' texts and line numbers are plain text, which the template escapes.
 #[derive(Debug, Clone, Serialize)]
 struct ValidatePage {
     schema: String,
@@ -135,11 +135,11 @@ impl ValidatePage {
         let (schema_name, schema): (String, String) = first(&request.schemas);
         let (instance_name, instance): (String, String) = first(&request.instances);
         Self {
-            schema_lines: preformatted(&line_numbers(&schema)),
-            instance_lines: preformatted(&line_numbers(&instance)),
-            schema: preformatted(&schema),
+            schema_lines: line_numbers(&schema),
+            instance_lines: line_numbers(&instance),
+            schema,
             schema_name,
-            instance: preformatted(&instance),
+            instance,
             instance_name,
             results: html::render(&report),
             summary: html::summary(&report),
@@ -155,27 +155,6 @@ impl ValidatePage {
                 .collect(),
         }
     }
-}
-
-/// `text` escaped for HTML with its line breaks as character references, for a `<textarea>` or
-/// other preformatted element. The layout indents everything a page renders (webserver-base's
-/// `base.hbs` includes the page as an indented partial), which would add spaces to every line of a
-/// raw multi-line value; a reference is not a line break to the template, only to the browser.
-fn preformatted(text: &str) -> String {
-    let mut out: String = String::with_capacity(text.len() + text.len() / 8);
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '\n' => out.push_str("&#10;"),
-            '\r' => out.push_str("&#13;"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// The editor gutter's text for `text`: its line numbers, one per line, as `editor.ts` writes them.

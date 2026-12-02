@@ -182,21 +182,71 @@ async fn validator_first_paint_shows_the_timing() {
     assert_eq!(expected, actual);
 }
 
+/// The text of the first element that opens with `open` and closes with `close`, with the
+/// template's HTML escapes undone.
+fn element_text(body: &str, open: &str, close: &str) -> String {
+    let start: usize = body.find(open).expect("the element") + open.len();
+    let length: usize = body[start..].find(close).expect("the element's end");
+    body[start..start + length]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#x60;", "`")
+        .replace("&#x3D;", "=")
+        .replace("&amp;", "&")
+}
+
+/// The editor gutter's text for `text`: one number per line, then a trailing blank line.
+fn gutter(text: &str) -> String {
+    let count: usize = text.matches('\n').count() + 1;
+    let numbers: Vec<String> = (1..=count).map(|line: usize| line.to_string()).collect();
+    format!("{}\n ", numbers.join("\n"))
+}
+
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn validator_first_paint_numbers_the_editor_lines() {
-    let expected: bool = true;
-    let actual: bool = text(get(VALIDATE_PATH).await)
-        .await
-        .contains("<div class=\"editor__numbers\">1&#10;2&#10;3&#10;");
+async fn validator_first_paint_keeps_the_editor_texts_byte_for_byte() {
+    let request: json_schema_rs_playground::Request = json_schema_rs_playground::example();
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: (String, String) = (
+        request.schemas[0].text.clone(),
+        request.instances[0].text.clone(),
+    );
+    let actual: (String, String) = (
+        element_text(&body, "aria-label=\"Schema JSON\">", "</textarea>"),
+        element_text(&body, "aria-label=\"Instance JSON\">", "</textarea>"),
+    );
     assert_eq!(expected, actual);
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn validator_first_paint_keeps_the_example_indentation() {
+async fn validator_first_paint_numbers_the_editor_lines_byte_for_byte() {
+    let request: json_schema_rs_playground::Request = json_schema_rs_playground::example();
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let instance_numbers: usize = body
+        .find("id=\"instance-editor\"")
+        .expect("the instance editor");
+    let expected: (String, String) = (
+        gutter(&request.schemas[0].text),
+        gutter(&request.instances[0].text),
+    );
+    let actual: (String, String) = (
+        element_text(&body, "<div class=\"editor__numbers\">", "</div>"),
+        element_text(
+            &body[instance_numbers..],
+            "<div class=\"editor__numbers\">",
+            "</div>",
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_code_sample_keeps_its_line_break() {
     let expected: bool = true;
-    let actual: bool = text(get(VALIDATE_PATH).await)
-        .await
-        .contains("id=\"schema\" spellcheck=\"false\" autocapitalize=\"off\" autocomplete=\"off\" wrap=\"off\" aria-label=\"Schema JSON\">{&#10;  &quot;$schema&quot;");
+    let actual: bool = text(get("/").await).await.contains(
+        "<pre class=\"code\"><code>let schema: Schema = Schema::try_from(&amp;schema_json)?;\njson_schema_rs::validate(&amp;schema, &amp;instance)?;</code></pre>",
+    );
     assert_eq!(expected, actual);
 }
 
