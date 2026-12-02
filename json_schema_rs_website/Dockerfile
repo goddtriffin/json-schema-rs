@@ -77,8 +77,7 @@ WORKDIR /json-schema-rs
 
 FROM tools AS planner
 
-# Cargo.lock is not committed: `Cargo.lock*` copies it when the build machine has one.
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY json_schema_rs json_schema_rs
 COPY json_schema_rs_macro json_schema_rs_macro
 COPY jsonschemars jsonschemars
