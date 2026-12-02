@@ -4,12 +4,15 @@
 //! instances, the settings) and returns a [`Report`]: the schema's problems or each instance's
 //! verdict, every message placed at a line and column of the document it is about. [`html`]
 //! renders a report; the server renders the first view with it and the page's worker renders
-//! every later one, so both draw the same markup. [`app`] is the engine app the worker runs.
+//! every later one, so both draw the same markup. [`codegen`] does the same for the codegen
+//! playground: schema documents in, the Rust the library generates for them out. [`app`] is the
+//! engine app the worker runs, for either page.
 //!
 //! Nothing here reads files or the network: a `$ref` reaches only the documents given.
 
 pub mod app;
 mod clock;
+pub mod codegen;
 pub mod html;
 pub mod locate;
 #[cfg(feature = "wasm")]
@@ -782,5 +785,7 @@ fn resolve_reference(base: &str, reference: &str) -> String {
     format!("{origin}{}", segments.join("/"))
 }
 
+#[cfg(test)]
+mod codegen_tests;
 #[cfg(test)]
 mod tests;

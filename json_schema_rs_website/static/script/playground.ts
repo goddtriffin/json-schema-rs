@@ -6,10 +6,11 @@
  */
 
 import { createEditor, type Editor } from "./lib/editor.ts";
-import { type Doc, readDropped, readPicked } from "./lib/files.ts";
+import type { Doc } from "./lib/files.ts";
 import { type Layout, type Pane, setUpLayout } from "./lib/layout.ts";
+import { setUpOpening } from "./lib/opening.ts";
 import { type Choices, readRequest, type Request } from "./lib/request.ts";
-import { type Decoded, decodeFragment, encodeFragment } from "./lib/share.ts";
+import { type Decoded, decodeFragment, setUpShare } from "./lib/share.ts";
 import {
   type Action,
   problemSection,
@@ -199,43 +200,7 @@ function open(pane: Pane, opened: Doc[]): void {
 }
 
 for (const box of root.querySelectorAll<HTMLElement>(".box[data-pane]")) {
-  const pane: Pane = box.dataset.pane as Pane;
-  const pickFiles: HTMLInputElement = box.querySelector("input.file:not(.file--folder)")!;
-  const pickFolder: HTMLInputElement = box.querySelector("input.file--folder")!;
-  box.querySelector("[data-open=file]")!.addEventListener("click", (): void => pickFiles.click());
-  box.querySelector("[data-open=folder]")!.addEventListener("click", (): void => pickFolder.click());
-  for (const [picker, folder] of [[pickFiles, false], [pickFolder, true]] as const) {
-    picker.addEventListener("change", async (): Promise<void> => {
-      if (picker.files) open(pane, await readPicked(picker.files, folder));
-      picker.value = "";
-    });
-  }
-
-  // Dropping files or a folder onto a box opens them there.
-  let depth: number = 0;
-  const hasFiles = (event: DragEvent): boolean => event.dataTransfer?.types.includes("Files") ?? false;
-  box.addEventListener("dragenter", (event: DragEvent): void => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    depth++;
-    box.classList.add("is-dropping");
-  });
-  box.addEventListener("dragover", (event: DragEvent): void => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    event.dataTransfer!.dropEffect = "copy";
-  });
-  box.addEventListener("dragleave", (): void => {
-    depth = Math.max(0, depth - 1);
-    if (depth === 0) box.classList.remove("is-dropping");
-  });
-  box.addEventListener("drop", async (event: DragEvent): Promise<void> => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    depth = 0;
-    box.classList.remove("is-dropping");
-    open(pane, await readDropped(event.dataTransfer!));
-  });
+  setUpOpening(box, (opened: Doc[]): void => open(box.dataset.pane as Pane, opened));
 }
 
 rootSelect.addEventListener("change", (): void => {
@@ -264,24 +229,7 @@ results.addEventListener("click", (event: MouseEvent): void => {
   editors[pane].reveal(Number(jump.dataset.line), Number(jump.dataset.col));
 });
 
-shareButton.addEventListener("click", async (): Promise<void> => {
-  const fragment: string | null = await encodeFragment(state);
-  let label: string = "Link copied";
-  if (fragment === null) {
-    label = "Too large to share";
-  } else {
-    history.replaceState(null, "", fragment);
-    try {
-      await navigator.clipboard.writeText(location.href);
-    } catch {
-      label = "Link in address bar";
-    }
-  }
-  shareButton.textContent = label;
-  setTimeout((): void => {
-    shareButton.textContent = "Share";
-  }, 2000);
-});
+setUpShare(shareButton, (): Request => state);
 
 // ---- Start. ----
 

@@ -14,7 +14,7 @@ sweep = ["desktop", "tablet", "phone", "phone-land"]
 themes = ["light", "dark"]
 
 [sweep]
-routes = ["/", "/playground/validate", "/privacy", "/terms"]
+routes = ["/", "/playground/validate", "/playground/codegen", "/privacy", "/terms"]
 
 [smoke]
 up = "make website_smoke_up WEB_PORT={port}"
@@ -22,9 +22,10 @@ down = "make website_smoke_down WEB_PORT={port}"
 logs = "make website_smoke_logs WEB_PORT={port}"
 ready = "/api/v1/health"
 timeout = 30
-routes = ["/", "/playground/validate", "/privacy", "/terms", "/robots.txt", "/sitemap.xml"]
+routes = ["/", "/playground/validate", "/playground/codegen", "/privacy", "/terms", "/robots.txt", "/sitemap.xml"]
 checks = [
   { path = "/playground/validate", contains = "Validator playground", content_type = "text/html" },
+  { path = "/playground/codegen", contains = "Codegen playground", content_type = "text/html" },
   { path = "/api/v1/health" },
 ]
 # Security headers and the CSP are asserted by json_schema_rs_website/tests/site.rs.

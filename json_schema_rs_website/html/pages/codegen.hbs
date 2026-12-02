@@ -1,0 +1,67 @@
+{{#*inline "body"}}
+{{> header codegen=true}}
+<main class="pg pg--codegen" id="playground" data-status="{{app.status}}"
+  data-worker="/{{lookup @root.cache_buster 'static/script/core-worker.js'}}"
+  data-wasm="/{{lookup @root.cache_buster 'static/wasm/json_schema_rs_playground_bg.wasm'}}">
+  <h1 class="visually-hidden">JSON Schema to Rust codegen playground</h1>
+  <div class="toolbar">
+    <label class="toolbar__field">
+      <span class="visually-hidden">Dialect</span>
+      <select id="dialect" class="select" title="Dialect of a schema without $schema">
+        {{#each app.dialects}}
+        <option value="{{value}}"{{#if selected}} selected{{/if}}>{{label}}</option>
+        {{/each}}
+      </select>
+    </label>
+    <details class="settings" id="settings">
+      <summary class="button">Settings</summary>
+      <div class="settings__panel">
+        <label class="check"><input type="checkbox" id="self-validating"{{#if app.settings.self_validating}} checked{{/if}}> Types validate themselves against the schema when deserialized</label>
+        <label class="check"><input type="checkbox" id="constrained-newtypes"{{#if app.settings.constrained_newtypes}} checked{{/if}}> Newtypes for constrained strings and numbers</label>
+        <label class="check"><input type="checkbox" id="builders"{{#if app.settings.builders}} checked{{/if}}> A builder for every struct</label>
+        <label class="check"><input type="checkbox" id="schema-defaults"{{#if app.settings.schema_defaults}} checked{{/if}}> <code>impl Default</code> from the schema's <code>default</code></label>
+        <p class="settings__note">The CLI and the <code>json_schema!</code> macro have more settings. Runs in your browser: your schema stays on your device. <a href="/privacy">Privacy</a>, <a href="/terms">Terms</a>.</p>
+      </div>
+    </details>
+    <button type="button" class="button" id="share" title="Copy a link holding these schemas">Share</button>
+    <span class="toolbar__space"></span>
+    <span class="timing" id="timing" aria-live="off">{{app.timing}}</span>
+  </div>
+
+  <div class="split" id="split" data-show="schema">
+    <section class="inputs" id="inputs" aria-label="Input">
+      <div class="box" id="schema-box" data-pane="schema">
+        <div class="box__head">
+          <h2 class="box__title">Schema</h2>
+          <select class="select select--doc" id="schema-doc" aria-label="Schema document" hidden></select>
+          <span class="box__space"></span>
+          <button type="button" class="icon open" data-open="file" title="Open schema files"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M3.5 1.5h5.5l3.5 3.5v9.5h-9zM9 1.5V5h3.5"/></svg><span>Open <span class="visually-hidden">schema </span>files</span></button>
+          <button type="button" class="icon open" data-open="folder" title="Open a folder of schemas"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.5 3h4.5l1.5 1.5h7v9h-13z"/></svg><span>Open <span class="visually-hidden">schema </span>folder</span></button>
+          <span class="box__hint">or drop files and folders</span>
+          <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize schema" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+        </div>
+        <div class="editor" id="schema-editor" data-name="{{app.schema_name}}">
+          <div class="editor__gutter" aria-hidden="true"><div class="editor__marks"></div><div class="editor__numbers">{{app.schema_lines}}</div></div>
+          <textarea class="editor__text" id="schema" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Schema JSON">{{app.schema}}</textarea>
+        </div>
+        <input type="file" class="file" accept=".json,application/json" multiple hidden>
+        <input type="file" class="file file--folder" webkitdirectory multiple hidden>
+        <div class="drop" aria-hidden="true">Drop to open as schemas</div>
+      </div>
+    </section>
+    <div class="divider divider--cols" id="divider-cols" role="separator" aria-orientation="vertical" aria-label="Resize schema and Rust" tabindex="0"></div>
+    <section class="output box" id="output" aria-label="Generated Rust">
+      <div class="box__head">
+        <h2 class="box__title">Rust</h2>
+        <button type="button" class="summary summary--{{app.status}}" id="summary" aria-live="polite" aria-expanded="false">{{app.summary}}</button>
+        <span class="box__space"></span>
+        <button type="button" class="icon output-action" id="copy" title="Copy the Rust"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3"/></svg><span class="output-action__label">Copy</span></button>
+        <button type="button" class="icon output-action" id="download" data-file="{{app.file}}" title="Download the Rust as a .rs file"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11"/></svg><span class="output-action__label">Download</span></button>
+        <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize Rust" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+      </div>
+      <div class="results results--code" id="results">{{{app.output}}}</div>
+    </section>
+  </div>
+</main>
+{{/inline}}
+{{> base}}

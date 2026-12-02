@@ -62,3 +62,57 @@ export function readRequest(value: unknown, choices: Choices): Request | null {
     },
   };
 }
+
+/** The codegen playground's settings (the `json_schema_rs_playground::codegen::CodegenSettings` JSON). */
+export interface CodegenSettings {
+  dialect: string;
+  self_validating: boolean;
+  constrained_newtypes: boolean;
+  builders: boolean;
+  schema_defaults: boolean;
+}
+
+/** What the codegen playground's core generates from; `tool` boots the core as codegen. */
+export interface CodegenRequest {
+  tool: "codegen";
+  schemas: Doc[];
+  settings: CodegenSettings;
+}
+
+/** The library's defaults, which a shared link's missing or unreadable settings get. */
+export const DEFAULT_CODEGEN_SETTINGS: CodegenSettings = {
+  dialect: DEFAULT_DIALECT,
+  self_validating: true,
+  constrained_newtypes: true,
+  builders: false,
+  schema_defaults: false,
+};
+
+function flag(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+/**
+ * `value` as a codegen request, or null when it holds no schemas. A dialect the page does not
+ * offer, or a setting that is not a boolean, becomes its default.
+ */
+export function readCodegenRequest(value: unknown, dialects: readonly string[]): CodegenRequest | null {
+  if (typeof value !== "object" || value === null) return null;
+  const request: Partial<CodegenRequest> = value as Partial<CodegenRequest>;
+  if (!isDocs(request.schemas)) return null;
+  const settings: Partial<CodegenSettings> = typeof request.settings === "object" && request.settings !== null
+    ? request.settings
+    : {};
+  const defaults: CodegenSettings = DEFAULT_CODEGEN_SETTINGS;
+  return {
+    tool: "codegen",
+    schemas: request.schemas.map(({ name, text }: Doc): Doc => ({ name, text })),
+    settings: {
+      dialect: oneOf(settings.dialect, dialects, DEFAULT_DIALECT),
+      self_validating: flag(settings.self_validating, defaults.self_validating),
+      constrained_newtypes: flag(settings.constrained_newtypes, defaults.constrained_newtypes),
+      builders: flag(settings.builders, defaults.builders),
+      schema_defaults: flag(settings.schema_defaults, defaults.schema_defaults),
+    },
+  };
+}

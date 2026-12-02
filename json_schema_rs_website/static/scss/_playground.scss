@@ -599,3 +599,86 @@ body:has(.pg) {
     display: none;
   }
 }
+
+// ---- The codegen playground: one input (no row divider or tabs), the generated Rust as output. ----
+
+.pg--codegen #schema-box {
+  flex: 1 1 0;
+}
+
+.results--code {
+  padding: 0;
+  overflow-wrap: normal;
+}
+
+// The generated Rust scrolls inside the output box (its embedded schema is one long line).
+.results--code .code {
+  margin: 0;
+  padding: 10px 12px 16px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 4;
+  overflow: visible;
+}
+
+.tok-c { color: var(--tok-comment); font-style: italic; }
+.tok-s { color: var(--tok-string); }
+.tok-k { color: var(--tok-keyword); }
+.tok-t { color: var(--tok-type); }
+.tok-m { color: var(--tok-macro); }
+.tok-a { color: var(--tok-attr); }
+.tok-n { color: var(--tok-number); }
+
+.pg--codegen button.icon:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (max-width: 600px) and (orientation: portrait), (max-height: 500px) {
+  // One input, so no tabs name it: its title stays.
+  .pg--codegen .inputs .box__title {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+  }
+}
+
+@media (orientation: portrait) {
+  // The Rust is what the page is for: it gets more of an upright screen than the validator's results.
+  .pg--codegen .output {
+    flex: 0 0 60%;
+    max-height: none;
+  }
+
+  .pg--codegen[data-max="output"] .output {
+    flex: 1 1 auto;
+  }
+}
+
+// Copy and Download: an icon beside a label; in a narrow output box the label shows only while it
+// reports (Copied, Copy blocked), which leaves the summary room for the type's name.
+.pg--codegen .output-action svg {
+  flex: none;
+}
+
+.pg--codegen .output .box__head {
+  container-type: inline-size;
+}
+
+@container (max-width: 520px) {
+  .pg--codegen .output-action:not(.is-flashing) .output-action__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
