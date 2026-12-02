@@ -401,24 +401,56 @@ async fn stylesheet_resolves() {
     assert_eq!(expected, actual);
 }
 
-/// Every open button on the validator page (`data-open="file"` or `"folder"`), from its
-/// attributes to its closing tag, in page order: the schema box's pair, then the instance box's.
+/// Every open button on the validator page (`data-open="file"` or `"folder"`), whole: from the
+/// `<button` that opens it to its `</button>`, in page order: the schema box's pair, then the
+/// instance box's. Anything inside the tag, before or after `data-open`, is part of the slice.
 fn open_buttons(body: &str, kind: &str) -> Vec<String> {
     let marker: String = format!("data-open=\"{kind}\"");
     body.match_indices(&marker)
-        .map(|(start, _): (usize, &str)| {
-            let length: usize = body[start..].find("</button>").expect("the button's end");
-            body[start..start + length].to_string()
+        .map(|(at, _): (usize, &str)| {
+            let start: usize = body[..at].rfind("<button").expect("the button's start");
+            let end: usize =
+                at + body[at..].find("</button>").expect("the button's end") + "</button>".len();
+            body[start..end].to_string()
         })
         .collect()
 }
 
-/// A button's visible label: the text after its icon.
+/// `html` with its tags removed: the text a screen reader reads.
+fn strip_tags(html: &str) -> String {
+    let mut text: String = String::new();
+    let mut in_tag: bool = false;
+    for character in html.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(character),
+            _ => {}
+        }
+    }
+    text
+}
+
+/// A button's visible label: the text after its icon, without its visually hidden text.
 fn open_button_label(button: &str) -> String {
-    button
+    let label: &str = button
         .rsplit_once("</svg>")
-        .map(|(_, label): (&str, &str)| label.to_string())
-        .expect("the button's icon")
+        .map(|(_, label): (&str, &str)| label)
+        .expect("the button's icon");
+    let visible: String = match label.split_once("<span class=\"visually-hidden\">") {
+        Some((before, rest)) => {
+            let (_, after): (&str, &str) =
+                rest.split_once("</span>").expect("the hidden text's end");
+            format!("{before}{after}")
+        }
+        None => label.to_string(),
+    };
+    strip_tags(&visible)
+}
+
+/// A button's accessible name from its content: all its text, visually hidden or not.
+fn open_button_name(button: &str) -> String {
+    strip_tags(button)
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
@@ -440,6 +472,53 @@ async fn validator_folder_buttons_say_open_folder() {
         .iter()
         .map(|button: &String| open_button_label(button))
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn validator_open_buttons_have_pane_specific_names() {
+    let body: String = text(get(VALIDATE_PATH).await).await;
+    let expected: Vec<String> = [
+        "Open schema files",
+        "Open instance files",
+        "Open schema folder",
+        "Open instance folder",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut buttons: Vec<String> = open_buttons(&body, "file");
+    buttons.extend(open_buttons(&body, "folder"));
+    let actual: Vec<String> = buttons
+        .iter()
+        .map(|button: &String| open_button_name(button))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn open_buttons_slice_the_whole_button() {
+    let body: &str = concat!(
+        "<button type=\"button\" aria-label=\"Upload\" data-open=\"file\"><svg></svg>Open files</button>",
+        "<button data-open=\"file\" class=\"icon\"><svg></svg>Open files</button>",
+    );
+    let expected: Vec<String> = vec![
+        String::from(
+            "<button type=\"button\" aria-label=\"Upload\" data-open=\"file\"><svg></svg>Open files</button>",
+        ),
+        String::from("<button data-open=\"file\" class=\"icon\"><svg></svg>Open files</button>"),
+    ];
+    let actual: Vec<String> = open_buttons(body, "file");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn open_button_label_drops_visually_hidden_text() {
+    let button: &str = "<button data-open=\"file\"><svg></svg><span>Open <span class=\"visually-hidden\">schema </span>files</span></button>";
+    let expected: (String, String) = (
+        String::from("Open files"),
+        String::from("Open schema files"),
+    );
+    let actual: (String, String) = (open_button_label(button), open_button_name(button));
     assert_eq!(expected, actual);
 }
 

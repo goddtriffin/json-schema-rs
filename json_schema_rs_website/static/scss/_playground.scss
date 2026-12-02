@@ -1,7 +1,8 @@
 // The playground fills the viewport: one header row, one toolbar row, then the editors and
-// results. Inputs sit left and results right on every screen but a phone held upright, where
-// results go on top and the inputs below. On a phone either way up, the inputs show one at a time
-// behind tabs.
+// results. Inputs sit left and results right on a screen wider than it is tall. On one taller than
+// it is wide (a phone or tablet held upright), results go on top and the inputs below at full width,
+// so the editors are wide enough for a document's lines and no taller than the room allows. On a
+// phone either way up, the inputs show one at a time behind tabs.
 
 body:has(.pg) {
   display: flex;
@@ -546,9 +547,10 @@ body:has(.pg) {
   }
 }
 
-// A phone held upright: results on top, as tall as they need up to a share of the screen, then the
-// tabbed inputs.
-@media (max-width: 600px) and (orientation: portrait) {
+// Held upright (a phone or a tablet): results on top, as tall as they need up to a share of the
+// screen, then the inputs at full width. Side by side, each editor would get half of a narrow screen:
+// too narrow for a document's lines and taller than its text.
+@media (orientation: portrait) {
   .split {
     flex-direction: column;
   }
@@ -568,6 +570,13 @@ body:has(.pg) {
     flex: 1 1 0;
   }
 
+  .pg[data-max="output"] .output {
+    max-height: none;
+  }
+}
+
+// A phone held upright: the inputs below the results are tabbed (above).
+@media (max-width: 600px) and (orientation: portrait) {
   // Keyboard open: results shrink to their one-line status, which expands on tap.
   .pg.is-typing:not(.is-expanded) .output {
     flex: none;
