@@ -691,6 +691,17 @@ async fn home_compliance_claims_every_test_only_when_every_draft_passes() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_page_loads_the_report_scrubber() {
+    let mut expected: Vec<bool> = vec![true; 4];
+    let mut actual: Vec<bool> = Vec::new();
+    for path in ["/", VALIDATE_PATH, "/privacy", "/terms"] {
+        actual.push(text(get(path).await).await.contains("/static/script/site."));
+    }
+    expected.truncate(actual.len());
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn validator_loads_its_script() {
     let expected: bool = true;
     let actual: bool = text(get(VALIDATE_PATH).await)

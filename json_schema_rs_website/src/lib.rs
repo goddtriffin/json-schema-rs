@@ -260,7 +260,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
                     theme_fallback: Fallback::Dark,
                     copyright_start: String::from("1998"),
                     style_sheets: vec![String::from("static/stylesheet/main.css")],
-                    scripts: vec![],
+                    scripts: vec![String::from("static/script/site.js")],
                 }),
                 pages,
                 settings.analytics,

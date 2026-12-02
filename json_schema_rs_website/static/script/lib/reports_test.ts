@@ -1,4 +1,4 @@
-import { scrubShareLinks, withoutShareLinks } from "./reports.ts";
+import { scrubEventSafely, scrubShareLinks, withoutShareLinks } from "./reports.ts";
 
 function assertEquals(actual: unknown, expected: unknown): void {
   const [a, e]: string[] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -40,4 +40,37 @@ Deno.test("a value nested past the depth limit is dropped, not sent", (): void =
   let deep: unknown = "#v1=AAAA";
   for (let level: number = 0; level < 40; level++) deep = [deep];
   assertEquals(JSON.stringify(scrubShareLinks(deep)).includes("v1="), false);
+});
+
+Deno.test("a scrub that throws never lets the fragment through", (): void => {
+  let reads: number = 0;
+  const event: Record<string, unknown> = {
+    level: "error",
+    request: { url: "https://x.test/p#v1=AAAA" },
+    get message(): string {
+      if (reads++ === 0) throw new Error("boom");
+      return "ok";
+    },
+  };
+  assertEquals(scrubEventSafely(event), { level: "error", message: "ok" });
+});
+
+Deno.test("a throw that leaves a fragment behind drops the event", (): void => {
+  let reads: number = 0;
+  const event: Record<string, unknown> = {
+    get message(): string {
+      if (reads++ === 0) throw new Error("boom");
+      return "at /p#v1=AAAA";
+    },
+  };
+  assertEquals(scrubEventSafely(event), null);
+});
+
+Deno.test("an event that cannot be read at all is dropped", (): void => {
+  const event: Record<string, unknown> = {
+    get message(): string {
+      throw new Error("boom");
+    },
+  };
+  assertEquals(scrubEventSafely(event), null);
 });

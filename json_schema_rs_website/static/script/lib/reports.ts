@@ -47,8 +47,29 @@ export function scrubShareLinks(value: unknown, depth: number = 0): unknown {
   return record;
 }
 
+/** The event fields that hold a page URL, blanked when a scrub throws. */
+const URL_FIELDS: readonly string[] = ["request", "breadcrumbs", "spans", "transaction", "contexts", "extra", "tags"];
+
+/**
+ * `event` scrubbed, and never sent with a share fragment: when the scrub throws, the event comes back
+ * with every field that can hold a URL removed, or `null` (the event is dropped) when even that fails.
+ */
+export function scrubEventSafely(event: unknown): unknown {
+  try {
+    return scrubShareLinks(event);
+  } catch {
+    try {
+      const record: Record<string, unknown> = event as Record<string, unknown>;
+      for (const field of URL_FIELDS) delete record[field];
+      return JSON.stringify(record).includes(SHARE_PREFIX) ? null : record;
+    } catch {
+      return null;
+    }
+  }
+}
+
 /** Scrub share links from every event the page's Sentry sends; nothing when Sentry did not load. */
 export function keepShareLinksOutOfReports(): void {
   const sentry: SentryGlobal | undefined = (globalThis as { Sentry?: SentryGlobal }).Sentry;
-  sentry?.addEventProcessor((event: unknown): unknown => scrubShareLinks(event));
+  sentry?.addEventProcessor(scrubEventSafely);
 }
