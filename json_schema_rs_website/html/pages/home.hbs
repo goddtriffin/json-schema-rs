@@ -1,0 +1,26 @@
+{{#*inline "body"}}
+{{> header}}
+<main class="page-text page-home">
+  <h1>JSON Schema for Rust</h1>
+  <p class="lead">
+    A spec-compliant JSON Schema validator for drafts 4, 6, 7, 2019-09 and 2020-12, codegen of Rust types that
+    validate themselves, and schemas from your Rust types.
+  </p>
+  <p class="cta">
+    <a class="button button--primary" href="/playground/validate">Try the validator</a>
+    <a class="button" href="https://github.com/goddtriffin/json-schema-rs" rel="noopener">GitHub</a>
+    <a class="button" href="https://docs.rs/json-schema-rs" rel="noopener">Docs</a>
+  </p>
+  <h2>Install</h2>
+  <pre class="code"><code>cargo add json-schema-rs</code></pre>
+  <h2>Validate</h2>
+  {{!-- &#10;, not a line break: the layout indents every line a page renders. --}}
+  <pre class="code"><code>let schema: Schema = Schema::try_from(&amp;schema_json)?;&#10;json_schema_rs::validate(&amp;schema, &amp;instance)?;</code></pre>
+  <p>
+    The playground runs this same library in your browser, compiled to WebAssembly. Nothing you type leaves your
+    device.
+  </p>
+</main>
+{{> footer}}
+{{/inline}}
+{{> base}}

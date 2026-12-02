@@ -1,0 +1,36 @@
+# shakedown (https://github.com/goddtriffin/toddstack, rust/shakedown) reviews the website (json_schema_rs_website) on
+# every device, light and dark. Installed per project, never global:
+#   cargo install shakedown@0.4.4 --locked --root target/tools   (then run target/tools/bin/shakedown)
+shakedown = "0.4.4"
+project = "json-schema-rs"
+
+[server]
+# Sweeps run against `make website_dev` (local environment: no analytics, no browser traces).
+start = "make website_dev WEB_PORT={port}"
+ready = "/api/v1/health"
+
+[devices]
+sweep = ["desktop", "tablet", "phone", "phone-land"]
+themes = ["light", "dark"]
+
+[sweep]
+routes = ["/", "/playground/validate", "/privacy", "/terms"]
+
+[smoke]
+up = "make website_smoke_up WEB_PORT={port}"
+down = "make website_smoke_down WEB_PORT={port}"
+logs = "make website_smoke_logs WEB_PORT={port}"
+ready = "/api/v1/health"
+timeout = 30
+routes = ["/", "/playground/validate", "/privacy", "/terms", "/robots.txt", "/sitemap.xml"]
+checks = [
+  { path = "/playground/validate", contains = "Validator playground", content_type = "text/html" },
+  { path = "/api/v1/health" },
+]
+# Security headers and the CSP are asserted by json_schema_rs_website/tests/site.rs.
+headers = []
+# HTML revalidates on purpose (a deploy reaches visitors at once); hashed /static files are immutable.
+min_cache = 0
+# The container's own log line when it cannot reach the fake Sentry DSN (sentry.invalid).
+log_ignore = ["sentry.invalid"]
+sweep = true

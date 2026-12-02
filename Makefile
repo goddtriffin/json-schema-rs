@@ -29,9 +29,10 @@ help: # Prints out help
 	@echo
 
 .PHONY: lint
-lint: ## formats the code with cargo fmt (the workspace and the isolated benchmark workspace)
+lint: ## formats the code with cargo fmt (the workspace and the isolated benchmark workspace) and the website's TypeScript with deno
 	cargo fmt
 	cargo fmt --manifest-path $(BENCHMARK_ISOLATED)
+	cd $(WEB) && deno fmt static/script/ && deno lint static/script/
 
 # The benchmark competitors built apart from the workspace (their own workspace; see its
 # Cargo.toml). `make test` lints it in each of its builds; `make benchmark` runs its
@@ -43,9 +44,12 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
 
 .PHONY: test
-test: ## checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and lints the isolated benchmark workspace and tests its adapters and model generator
+test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks and lints the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
+	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/
+	# The playground's wasm build (the worker's `Core`), which the native builds below never compile.
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
 	$(ADMIT) cargo check
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
 	$(ADMIT) cargo clippy --tests
@@ -129,3 +133,107 @@ test_json_schema_suite: ## run only the official JSON Schema Test Suite gate in 
 update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --all-features --test json_schema_test_suite
+
+# ---- Website (jsonschemars.com): json_schema_rs_website serves it, json_schema_rs_playground is its core ----------
+#
+# Needs: the wasm32-unknown-unknown target, wasm-bindgen-cli at the workspace's wasm-bindgen version, binaryen's
+# wasm-opt, deno, and node (for sass through npx). The build writes to json_schema_rs_website/bin/ (served) and to
+# json_schema_rs_website/static/{wasm,script/generated}/ (inputs to the hashing and the bundler); none is committed.
+# The order is load-bearing: hashing reads the wasm, the bundler inlines the hash manifest, and the scripts are hashed
+# once they exist.
+
+WEB := json_schema_rs_website
+WEB_BIN := json-schema-rs-website
+WASM_BINDGEN ?= wasm-bindgen
+WASM_OPT ?= wasm-opt
+SASS ?= npx --yes sass@1.103.1
+WEB_PORT ?= 8080
+WEB_IMAGE := json-schema-rs-website:local
+# Fake DSN for local runs: nothing is sent, the server and the page only need a well-formed one.
+WEB_LOCAL_DSN := https://public@sentry.invalid/1
+# The features the wasm uses (Rust's wasm32 defaults), so wasm-opt keeps them.
+WASM_OPT_FEATURES := --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue
+
+.PHONY: website_wasm
+website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized
+	$(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
+	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/wasm
+	mkdir -p $(WEB)/static/script/generated/core $(WEB)/static/wasm
+	$(WASM_BINDGEN) --target web --remove-name-section --remove-producers-section \
+		--out-dir $(WEB)/static/script/generated/core \
+		target/wasm32-unknown-unknown/wasm/json_schema_rs_playground.wasm
+	$(WASM_OPT) -Oz $(WASM_OPT_FEATURES) \
+		-o $(WEB)/static/wasm/json_schema_rs_playground_bg.wasm \
+		$(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
+	rm $(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
+
+.PHONY: website_static
+website_static: # copies the templates, images and wasm into bin
+	rm -rf $(WEB)/bin/html $(WEB)/bin/static $(WEB)/bin/cache-buster.json
+	mkdir -p $(WEB)/bin/static
+	cp -R $(WEB)/html $(WEB)/bin/html
+	cp -R $(WEB)/static/image $(WEB)/bin/static/image
+	cp -R $(WEB)/static/wasm $(WEB)/bin/static/wasm
+
+.PHONY: website_css
+website_css: # compiles the Sass into bin
+	$(SASS) --style=compressed --no-source-map $(WEB)/static/scss:$(WEB)/bin/static/stylesheet
+
+.PHONY: website_assets
+website_assets: # hashes every static asset but the scripts and writes the manifest module the bundler inlines
+	cd $(WEB)/bin && WSB_ENVIRONMENT=local ./$(WEB_BIN) gen-static-assets
+	mkdir -p $(WEB)/static/script/generated
+	cp $(WEB)/bin/static/script/generated/cache-buster.ts $(WEB)/static/script/generated/cache-buster.ts
+
+.PHONY: website_js
+website_js: # bundles the TypeScript entry points into bin, then hashes them
+	rm -rf $(WEB)/bin/static/script
+	mkdir -p $(WEB)/bin/static/script
+	cd $(WEB) && deno run --allow-read --allow-write --allow-env --allow-net --allow-run @todd/webserver-base/bundle
+	cd $(WEB)/bin && WSB_ENVIRONMENT=local ./$(WEB_BIN) gen-static-scripts
+
+.PHONY: website
+website: ## builds the website into json_schema_rs_website/bin (the server, its wasm, styles, scripts and hashed assets)
+	$(MAKE) website_wasm
+	$(ADMIT) cargo build -p json-schema-rs-website --bin $(WEB_BIN)
+	$(MAKE) website_static website_css
+	cp target/debug/$(WEB_BIN) $(WEB)/bin/
+	$(MAKE) website_assets website_js
+
+.PHONY: website_dev
+website_dev: website ## builds and serves the website on http://127.0.0.1:$(WEB_PORT) (local environment: nothing is sent to Sentry or Plausible)
+	cd $(WEB)/bin && WSB_PORT=$(WEB_PORT) WSB_ENVIRONMENT=local WSB_SENTRY_SERVER_DSN=$(WEB_LOCAL_DSN) \
+		WSB_SENTRY_BROWSER_DSN=$(WEB_LOCAL_DSN) ./$(WEB_BIN)
+
+.PHONY: website_docker_build
+website_docker_build: ## builds the website's production image for linux/amd64
+	docker build \
+		--platform linux/amd64 \
+		--label repo=json-schema-rs \
+		--tag $(WEB_IMAGE) \
+		--file $(WEB)/Dockerfile \
+		.
+	docker image prune -f --filter label=repo=json-schema-rs
+
+# The image run the way production runs it: read-only root, no capabilities, no new privileges, unprivileged user,
+# loopback only. Production environment, so /metrics is live on container port 9000.
+.PHONY: website_smoke_up
+website_smoke_up: ## starts the built image on 127.0.0.1:$(WEB_PORT) (used by shakedown smoke)
+	docker run --detach --rm \
+		--name json-schema-rs-website-smoke-$(WEB_PORT) \
+		--label repo=json-schema-rs \
+		--read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+		--publish 127.0.0.1:$(WEB_PORT):8080 \
+		--env WSB_ENVIRONMENT=production \
+		--env WSB_SENTRY_SERVER_DSN=$(WEB_LOCAL_DSN) \
+		--env WSB_SENTRY_BROWSER_DSN=$(WEB_LOCAL_DSN) \
+		$(WEB_IMAGE) > /dev/null
+	docker image inspect --format '{{.Id}}' $(WEB_IMAGE)
+
+.PHONY: website_smoke_down
+website_smoke_down: ## stops the smoke container (safe when it is not running)
+	docker rm -f json-schema-rs-website-smoke-$(WEB_PORT) > /dev/null 2>&1 || true
+
+.PHONY: website_smoke_logs
+website_smoke_logs: ## prints the smoke container's output
+	docker logs json-schema-rs-website-smoke-$(WEB_PORT) 2>&1 || true

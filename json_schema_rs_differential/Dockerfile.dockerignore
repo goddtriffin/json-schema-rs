@@ -10,6 +10,8 @@
 !json_schema_rs_benchmark/
 !json_schema_rs_differential/
 !jsonschemars/
+!json_schema_rs_playground/
+!json_schema_rs_website/
 
 # Large or generated content inside the allowed members
 **/target/
@@ -18,3 +20,5 @@ json_schema_rs_benchmark/results.*
 json_schema_rs_differential/reports/
 json_schema_rs_differential/results.*
 json_schema_rs_differential/Dockerfile*
+json_schema_rs_website/bin/
+json_schema_rs_website/static/

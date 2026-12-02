@@ -1,0 +1,44 @@
+# jsonschemars.com
+
+The website: a small landing page, the validator playground at `/playground/validate`, and the privacy
+and terms pages. This crate is the server (built on webserver-base); `json_schema_rs_playground` is the
+playground's core, run natively by the server for the first view and as wasm in the page's worker after
+that. Why it is built this way: [DESIGN.md, *Website*](../DESIGN.md#website).
+
+## Prerequisites
+
+- Rust with the `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
+- `wasm-bindgen` at the version `json_schema_rs_playground` pins:
+  `cargo install --locked wasm-bindgen-cli@0.2.130`
+- `wasm-opt` from [binaryen](https://github.com/WebAssembly/binaryen)
+- [Deno](https://deno.com) (bundles, formats, lints and type-checks the TypeScript)
+- Node (runs Sass through `npx`)
+
+## Run it
+
+```sh
+make website_dev                  # builds, then serves http://127.0.0.1:8080
+make website_dev WEB_PORT=8081    # another port
+```
+
+The local environment sends nothing to Sentry or Plausible.
+
+`make website` builds everything into `json_schema_rs_website/bin/` without serving it; `make test` runs
+it first, then the site's tests (`tests/site.rs`) and the TypeScript checks. `make website_docker_build`
+builds the production image.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/` | The server: pages, their data, the Content-Security-Policy, the `/playground` redirect |
+| `html/` | Handlebars pages and partials |
+| `static/script/` | TypeScript: `playground.ts` (the page) and `core-worker.ts` (the worker); `engine/` is vendored from the toddstack-frontend-engine crate |
+| `static/scss/` | Styles |
+| `tests/site.rs` | Routes, headers and the first view, through the router `main` serves |
+
+## Configuration
+
+The server reads webserver-base's `WSB_*` variables (environment, port, Sentry DSNs, analytics) and
+`JSON_SCHEMA_RS_BASE_URL` (optional, default `https://jsonschemars.com`). Nothing secret is committed:
+DSNs and analytics IDs come from the environment.

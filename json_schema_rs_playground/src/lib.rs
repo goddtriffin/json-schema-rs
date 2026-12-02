@@ -1,0 +1,736 @@
+//! The jsonschemars.com playground's core.
+//!
+//! [`validate`] takes the documents the page holds (one or more schema documents, any number of
+//! instances, the settings) and returns a [`Report`]: the schema's problems or each instance's
+//! verdict, every message placed at a line and column of the document it is about. [`html`]
+//! renders a report; the server renders the first view with it and the page's worker renders
+//! every later one, so both draw the same markup. [`app`] is the engine app the worker runs.
+//!
+//! Nothing here reads files or the network: a `$ref` reaches only the documents given.
+
+pub mod app;
+mod clock;
+pub mod html;
+pub mod locate;
+#[cfg(feature = "wasm")]
+mod wasm;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+
+use json_schema_rs::{
+    CompiledSchema, FormatMode, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
+    RegistryBuilder, Schema, SpecVersion, ValidationError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use locate::Position;
+
+/// The most errors reported per instance. A page of errors is enough to act on; the rest would
+/// only cost time on every keystroke.
+pub const MAX_ERRORS: usize = 100;
+
+/// The URI a document named `name` is given to the registry under. Relative `$ref`s between the
+/// documents resolve against it, so `{"$ref": "address.json"}` reaches the document named
+/// `address.json`, as it would on disk.
+#[must_use]
+pub fn document_uri(name: &str) -> String {
+    let encoded: String = name
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<String>>()
+        .join("/");
+    format!("file:///playground/{encoded}")
+}
+
+fn encode_segment(segment: &str) -> String {
+    let mut out: String = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// A document the page holds: its name (a file's path inside the folder it came from, or the
+/// editor's default name) and its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    pub name: String,
+    pub text: String,
+}
+
+impl Document {
+    #[must_use]
+    pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// Which draft a schema without `$schema` follows, or every schema follows when forced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Dialect {
+    /// Each document's `$schema`; 2020-12 without one.
+    #[default]
+    Auto,
+    #[serde(rename = "draft-04")]
+    Draft04,
+    #[serde(rename = "draft-06")]
+    Draft06,
+    #[serde(rename = "draft-07")]
+    Draft07,
+    #[serde(rename = "2019-09")]
+    Draft201909,
+    #[serde(rename = "2020-12")]
+    Draft202012,
+}
+
+impl Dialect {
+    /// Every choice, in the order the selector lists them.
+    pub const ALL: [Dialect; 6] = [
+        Dialect::Auto,
+        Dialect::Draft202012,
+        Dialect::Draft201909,
+        Dialect::Draft07,
+        Dialect::Draft06,
+        Dialect::Draft04,
+    ];
+
+    #[must_use]
+    pub const fn spec_version(self) -> Option<SpecVersion> {
+        match self {
+            Dialect::Auto => None,
+            Dialect::Draft04 => Some(SpecVersion::Draft04),
+            Dialect::Draft06 => Some(SpecVersion::Draft06),
+            Dialect::Draft07 => Some(SpecVersion::Draft07),
+            Dialect::Draft201909 => Some(SpecVersion::Draft201909),
+            Dialect::Draft202012 => Some(SpecVersion::Draft202012),
+        }
+    }
+
+    /// The value the selector sends (the serde name).
+    #[must_use]
+    pub const fn value(self) -> &'static str {
+        match self {
+            Dialect::Auto => "auto",
+            Dialect::Draft04 => "draft-04",
+            Dialect::Draft06 => "draft-06",
+            Dialect::Draft07 => "draft-07",
+            Dialect::Draft201909 => "2019-09",
+            Dialect::Draft202012 => "2020-12",
+        }
+    }
+
+    /// The selector's label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Dialect::Auto => "Auto ($schema)",
+            Dialect::Draft04 => "Draft 4",
+            Dialect::Draft06 => "Draft 6",
+            Dialect::Draft07 => "Draft 7",
+            Dialect::Draft201909 => "2019-09",
+            Dialect::Draft202012 => "2020-12",
+        }
+    }
+}
+
+/// Whether `format` asserts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Formats {
+    /// What the draft says: asserted in drafts 4 to 7, an annotation in 2019-09 and 2020-12.
+    #[default]
+    Draft,
+    Assert,
+    Annotate,
+}
+
+/// The playground's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Settings {
+    pub dialect: Dialect,
+    /// Apply [`Settings::dialect`] to every schema, over its `$schema`.
+    #[serde(default)]
+    pub force_dialect: bool,
+    #[serde(default)]
+    pub formats: Formats,
+}
+
+impl Settings {
+    #[must_use]
+    pub fn schema_settings(self) -> JsonSchemaSettings {
+        let mut builder: JsonSchemaSettingsBuilder = JsonSchemaSettings::builder();
+        if let Some(version) = self.dialect.spec_version() {
+            builder = if self.force_dialect {
+                builder.forced_spec_version(version)
+            } else {
+                builder.default_spec_version(version)
+            };
+        }
+        match self.formats {
+            Formats::Draft => {}
+            Formats::Assert => builder = builder.format_mode(FormatMode::Assertion),
+            Formats::Annotate => builder = builder.format_mode(FormatMode::Annotation),
+        }
+        builder.build()
+    }
+}
+
+/// Everything one validation reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Request {
+    /// The root schema and the documents it may reference, in the order given.
+    pub schemas: Vec<Document>,
+    /// The root's name, when the user chose one; otherwise it is picked (see [`RootChoice`]).
+    #[serde(default)]
+    pub root: Option<String>,
+    pub instances: Vec<Document>,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// The playground's first view: a schema and an instance that break two of its rules.
+#[must_use]
+pub fn example() -> Request {
+    Request {
+        schemas: vec![Document::new(
+            "schema.json",
+            include_str!("example/schema.json"),
+        )],
+        root: None,
+        instances: vec![Document::new(
+            "instance.json",
+            include_str!("example/instance.json"),
+        )],
+        settings: Settings::default(),
+    }
+}
+
+/// Which schema document is the root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootChoice {
+    /// The root's name; `None` only when there are no schema documents.
+    pub name: Option<String>,
+    /// How it was chosen.
+    pub by: ChosenBy,
+    /// Every schema document's name, for the chooser.
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChosenBy {
+    /// The only document.
+    Only,
+    /// The one document no other document references.
+    Unreferenced,
+    /// No document stands out: the first unreferenced one (or the first) is used, and the page
+    /// asks the user to choose.
+    Guess,
+    /// The user's choice.
+    User,
+}
+
+/// A problem with a document, placed where it is when that is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// The document it is in, when it is in one.
+    pub document: Option<String>,
+    pub message: String,
+    pub at: Option<Position>,
+}
+
+/// The schema's verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum SchemaOutcome {
+    Ready,
+    Problems { problems: Vec<Problem> },
+}
+
+/// One validation error, placed in the instance and in the schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Error {
+    pub message: String,
+    pub instance_location: String,
+    pub keyword_location: String,
+    /// Where [`Error::instance_location`] is in the instance's text.
+    pub at: Option<Position>,
+    /// The schema document holding the failing keyword, and where it is in it.
+    pub schema_document: Option<String>,
+    pub schema_at: Option<Position>,
+}
+
+/// One instance's verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum Outcome {
+    Valid,
+    /// `limited`: there were more than [`MAX_ERRORS`]; the first ones are listed.
+    Invalid {
+        errors: Vec<Error>,
+        limited: bool,
+    },
+    /// The instance is not JSON.
+    Malformed {
+        problem: Problem,
+    },
+    /// The schema has problems, so the instance was not validated.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceReport {
+    pub name: String,
+    pub outcome: Outcome,
+}
+
+/// How long the work took, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Timing {
+    /// Parsing the schema documents, building the registry and compiling.
+    pub compile_ms: f64,
+    /// Parsing and validating every instance.
+    pub validate_ms: f64,
+}
+
+/// The result of [`validate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub root: RootChoice,
+    pub schema: SchemaOutcome,
+    pub instances: Vec<InstanceReport>,
+    pub timing: Timing,
+}
+
+impl Report {
+    /// Counts of (valid, invalid, malformed or skipped) instances.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut counts: (usize, usize, usize) = (0, 0, 0);
+        for instance in &self.instances {
+            match instance.outcome {
+                Outcome::Valid => counts.0 += 1,
+                Outcome::Invalid { .. } => counts.1 += 1,
+                Outcome::Malformed { .. } | Outcome::Skipped => counts.2 += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// A schema document read as JSON.
+struct Parsed<'a> {
+    document: &'a Document,
+    value: Value,
+    uri: String,
+    /// Its root `$id` (or draft-4 `id`) without a fragment: error locations name it.
+    id: Option<String>,
+}
+
+/// Validates every instance of `request` against its root schema.
+#[must_use]
+pub fn validate(request: &Request) -> Report {
+    let started: clock::Instant = clock::Instant::now();
+    let root: RootChoice = choose_root(request);
+    let compiled: Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>> = compile(request, &root);
+    let compile_ms: f64 = started.elapsed_ms();
+
+    let started: clock::Instant = clock::Instant::now();
+    let instances: Vec<InstanceReport> = request
+        .instances
+        .iter()
+        .map(|instance: &Document| InstanceReport {
+            name: instance.name.clone(),
+            outcome: judge(instance, &compiled, root.name.as_deref()),
+        })
+        .collect();
+    let validate_ms: f64 = started.elapsed_ms();
+
+    Report {
+        root,
+        schema: match compiled {
+            Ok(_) => SchemaOutcome::Ready,
+            Err(problems) => SchemaOutcome::Problems { problems },
+        },
+        instances,
+        timing: Timing {
+            compile_ms,
+            validate_ms,
+        },
+    }
+}
+
+fn compile<'a>(
+    request: &'a Request,
+    root: &RootChoice,
+) -> Result<(CompiledSchema, Vec<Parsed<'a>>), Vec<Problem>> {
+    let Some(root_name) = root.name.as_deref() else {
+        return Err(vec![Problem {
+            document: None,
+            message: "add a schema to validate against".to_string(),
+            at: None,
+        }]);
+    };
+    let mut parsed: Vec<Parsed<'a>> = Vec::with_capacity(request.schemas.len());
+    let mut problems: Vec<Problem> = Vec::new();
+    for document in &request.schemas {
+        match parse_json(document) {
+            Ok(value) => {
+                let id: Option<String> = root_id(&value);
+                parsed.push(Parsed {
+                    document,
+                    value,
+                    uri: document_uri(&document.name),
+                    id,
+                });
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let settings: JsonSchemaSettings = request.settings.schema_settings();
+    let mut schemas: Vec<Schema> = Vec::with_capacity(parsed.len());
+    for document in &parsed {
+        match Schema::new_from_serde_value(&document.value, &settings) {
+            Ok(schema) => schemas.push(schema),
+            Err(errors) => problems.extend(errors.into_vec().into_iter().map(|error| Problem {
+                document: Some(document.document.name.clone()),
+                message: error.to_string(),
+                at: None,
+            })),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let root_index: usize = parsed
+        .iter()
+        .position(|document: &Parsed<'_>| document.document.name == root_name)
+        .expect("the root is one of the schema documents");
+    let mut builder: RegistryBuilder<'_> = Registry::builder()
+        .settings(settings)
+        .base_uri(parsed[root_index].uri.clone());
+    for (index, (document, schema)) in parsed.iter().zip(&schemas).enumerate() {
+        if index != root_index {
+            builder = builder.parsed_document(document.uri.clone(), schema);
+        }
+    }
+    let registry: Registry<'_> = builder.build(&schemas[root_index]).map_err(|errors| {
+        errors
+            .into_vec()
+            .into_iter()
+            .map(|error| schema_problem(&error.to_string(), &parsed, root_name))
+            .collect::<Vec<Problem>>()
+    })?;
+    let compiled: CompiledSchema = CompiledSchema::builder()
+        .max_errors(NonZeroUsize::new(MAX_ERRORS))
+        .build(&registry)
+        .map_err(|errors| {
+            errors
+                .into_vec()
+                .into_iter()
+                .map(|error| schema_problem(&error.to_string(), &parsed, root_name))
+                .collect::<Vec<Problem>>()
+        })?;
+    Ok((compiled, parsed))
+}
+
+/// A registry or compile error: it names the document it is in when its message carries one of
+/// the documents' URIs, and the root otherwise.
+fn schema_problem(message: &str, parsed: &[Parsed<'_>], root_name: &str) -> Problem {
+    let document: Option<&Parsed<'_>> = parsed.iter().find(|document: &&Parsed<'_>| {
+        message.contains(&document.uri)
+            || document
+                .id
+                .as_deref()
+                .is_some_and(|id: &str| message.contains(id))
+    });
+    Problem {
+        document: Some(document.map_or_else(
+            || root_name.to_string(),
+            |document: &Parsed<'_>| document.document.name.clone(),
+        )),
+        message: message.to_string(),
+        at: None,
+    }
+}
+
+fn judge(
+    instance: &Document,
+    compiled: &Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>>,
+    root_name: Option<&str>,
+) -> Outcome {
+    let value: Value = match parse_json(instance) {
+        Ok(value) => value,
+        Err(problem) => return Outcome::Malformed { problem },
+    };
+    let Ok((compiled, parsed)) = compiled else {
+        return Outcome::Skipped;
+    };
+    match compiled.validate(&value) {
+        Ok(()) => Outcome::Valid,
+        Err(errors) => Outcome::Invalid {
+            limited: errors.len() >= MAX_ERRORS,
+            errors: errors
+                .iter()
+                .map(|error: &ValidationError| place(error, instance, parsed, root_name))
+                .collect(),
+        },
+    }
+}
+
+/// `error` with its positions in the instance and in the schema document that holds its keyword.
+fn place(
+    error: &ValidationError,
+    instance: &Document,
+    parsed: &[Parsed<'_>],
+    root_name: Option<&str>,
+) -> Error {
+    let (schema_document, schema_at): (Option<String>, Option<Position>) =
+        schema_place(error, parsed, root_name).map_or((None, None), |(document, at)| {
+            (Some(document.document.name.clone()), at)
+        });
+    Error {
+        message: error.kind.to_string(),
+        instance_location: error.instance_location.as_str().to_string(),
+        keyword_location: error.keyword_location.as_str().to_string(),
+        at: locate::locate(&instance.text, error.instance_location.as_str()),
+        schema_document,
+        schema_at,
+    }
+}
+
+/// The schema document holding the failing keyword, and the keyword's position in it.
+///
+/// The absolute location names the document by its URI or root `$id`, with a pointer from that
+/// document's root. Without one, evaluation crossed no reference, so the keyword location is a
+/// pointer from the root document's root.
+fn schema_place<'p, 'a>(
+    error: &ValidationError,
+    parsed: &'p [Parsed<'a>],
+    root_name: Option<&str>,
+) -> Option<(&'p Parsed<'a>, Option<Position>)> {
+    if let Some(absolute) = error.absolute_keyword_location.as_deref() {
+        let (base, fragment): (&str, &str) = absolute.split_once('#').unwrap_or((absolute, ""));
+        let document: &Parsed<'_> = parsed.iter().find(|document: &&Parsed<'_>| {
+            document.uri == base || document.id.as_deref() == Some(base)
+        })?;
+        let pointer: String = percent_decode(fragment);
+        return Some((document, locate::locate(&document.document.text, &pointer)));
+    }
+    let root: &Parsed<'_> = parsed
+        .iter()
+        .find(|document: &&Parsed<'_>| Some(document.document.name.as_str()) == root_name)?;
+    Some((
+        root,
+        locate::locate(&root.document.text, error.keyword_location.as_str()),
+    ))
+}
+
+/// A URI fragment's `%XX` escapes decoded (a pointer fragment escapes what a URI cannot hold).
+fn percent_decode(fragment: &str) -> String {
+    let bytes: &[u8] = fragment.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        let escaped: Option<u8> = (bytes[index] == b'%')
+            .then(|| fragment.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex: &str| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = escaped {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
+}
+
+/// The document's text as JSON, or where and why it is not.
+fn parse_json(document: &Document) -> Result<Value, Problem> {
+    serde_json::from_str(&document.text).map_err(|error: serde_json::Error| {
+        let message: String = error.to_string();
+        // serde_json appends " at line L column C"; the position is reported on its own.
+        let message: String = message
+            .rfind(" at line ")
+            .map_or_else(|| message.clone(), |end: usize| message[..end].to_string());
+        Problem {
+            document: Some(document.name.clone()),
+            message,
+            at: Some(locate::position_of_parse_error(
+                &document.text,
+                error.line(),
+                error.column(),
+            )),
+        }
+    })
+}
+
+/// A schema's root `$id` (or draft-4 `id`), without its fragment.
+fn root_id(value: &Value) -> Option<String> {
+    let id: &str = value
+        .get("$id")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)?;
+    let base: &str = id.split_once('#').map_or(id, |(base, _)| base);
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+/// Picks the root among the schema documents: the user's choice when it names one; else the only
+/// document; else the one document no other references; else a guess the page asks about.
+#[must_use]
+pub fn choose_root(request: &Request) -> RootChoice {
+    let candidates: Vec<String> = request
+        .schemas
+        .iter()
+        .map(|document: &Document| document.name.clone())
+        .collect();
+    if let Some(chosen) = request.root.as_ref()
+        && candidates.contains(chosen)
+    {
+        return RootChoice {
+            name: Some(chosen.clone()),
+            by: ChosenBy::User,
+            candidates,
+        };
+    }
+    if candidates.len() <= 1 {
+        return RootChoice {
+            name: candidates.first().cloned(),
+            by: ChosenBy::Only,
+            candidates,
+        };
+    }
+    let referenced: BTreeSet<usize> = referenced_documents(&request.schemas);
+    let unreferenced: Vec<&String> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !referenced.contains(index))
+        .map(|(_, name)| name)
+        .collect();
+    let (name, by): (String, ChosenBy) = match unreferenced.as_slice() {
+        [only] => ((*only).clone(), ChosenBy::Unreferenced),
+        [first, ..] => ((*first).clone(), ChosenBy::Guess),
+        [] => (candidates[0].clone(), ChosenBy::Guess),
+    };
+    RootChoice {
+        name: Some(name),
+        by,
+        candidates,
+    }
+}
+
+/// The indices of the documents another document's `$ref` names, by file name (relative or
+/// absolute) or by root `$id`. Malformed documents reference nothing.
+fn referenced_documents(documents: &[Document]) -> BTreeSet<usize> {
+    let values: Vec<Option<Value>> = documents
+        .iter()
+        .map(|document: &Document| serde_json::from_str(&document.text).ok())
+        .collect();
+    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, (document, value)) in documents.iter().zip(&values).enumerate() {
+        by_key.insert(document_uri(&document.name), index);
+        if let Some(id) = value.as_ref().and_then(root_id) {
+            by_key.insert(id, index);
+        }
+    }
+    let mut referenced: BTreeSet<usize> = BTreeSet::new();
+    for (index, (document, value)) in documents.iter().zip(&values).enumerate() {
+        let Some(value) = value else { continue };
+        let base: String = root_id(value).unwrap_or_else(|| document_uri(&document.name));
+        for reference in refs(value) {
+            let target: &str = reference.split_once('#').map_or(reference, |(t, _)| t);
+            if target.is_empty() {
+                continue;
+            }
+            let resolved: String = resolve_reference(&base, target);
+            let file: String = resolve_reference(&document_uri(&document.name), target);
+            if let Some(&target_index) = by_key.get(&resolved).or_else(|| by_key.get(&file))
+                && target_index != index
+            {
+                referenced.insert(target_index);
+            }
+        }
+    }
+    referenced
+}
+
+/// Every `$ref` string in `value`, walked with an explicit stack.
+fn refs(value: &Value) -> Vec<&str> {
+    let mut found: Vec<&str> = Vec::new();
+    let mut stack: Vec<&Value> = vec![value];
+    while let Some(next) = stack.pop() {
+        match next {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "$ref"
+                        && let Value::String(reference) = child
+                    {
+                        found.push(reference);
+                    } else {
+                        stack.push(child);
+                    }
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// `reference` resolved against `base`, enough for matching document names: an absolute
+/// reference stays, one starting with `/` replaces the path, any other replaces the last path
+/// segment, with `.` and `..` segments removed.
+fn resolve_reference(base: &str, reference: &str) -> String {
+    if reference.contains("://") || reference.starts_with("urn:") {
+        return reference.to_string();
+    }
+    let (origin, path): (&str, &str) = match base.find("://") {
+        Some(scheme_end) => {
+            let after: usize = scheme_end + 3;
+            let path_start: usize = base[after..].find('/').map_or(base.len(), |i| after + i);
+            (&base[..path_start], &base[path_start..])
+        }
+        None => ("", base),
+    };
+    let joined: String = if reference.starts_with('/') {
+        reference.to_string()
+    } else {
+        let directory: &str = path.rfind('/').map_or("", |end: usize| &path[..=end]);
+        format!("{directory}{reference}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "." => {}
+            ".." => {
+                if segments.len() > 1 {
+                    segments.pop();
+                }
+            }
+            _ => segments.push(segment),
+        }
+    }
+    format!("{origin}{}", segments.join("/"))
+}
+
+#[cfg(test)]
+mod tests;
