@@ -80,7 +80,7 @@ another language.
 - A depth limit on evaluation; boon's recursion has none.
 - Faster schema compile and valid validation in-process, with lower peak heap, on all 13 fixtures.
 - In the CLI tier, faster on all 13 validate fixtures (valid and invalid), with lower peak RSS on
-  9 of 13.
+  9 of 13 for valid instances and 8 of 13 for invalid ones.
 
 **Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
 89.21% (ours 92.71%).
