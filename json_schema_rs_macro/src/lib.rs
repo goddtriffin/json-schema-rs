@@ -1,7 +1,5 @@
 //! Procedural macro `json_schema_to_rust!` and derives `ToJsonSchema` and `Deserialize` for
-//! [json-schema-rs](https://docs.rs/json-schema-rs), a JSON Schema validator, code generator and
-//! schema generator for Rust whose validator passes 100% of the required tests of the official
-//! JSON Schema Test Suite on drafts 4, 6, 7, 2019-09 and 2020-12. Try it in the browser:
+//! [json-schema-rs](https://docs.rs/json-schema-rs). Try it in the browser:
 //! [jsonschemars.com](https://www.jsonschemars.com).
 //!
 //! `json_schema_to_rust!` generates self-validating Rust types from a schema:
@@ -38,8 +36,13 @@
 //!     port: u16,
 //! }
 //!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let schema = Config::json_schema().expect("a schema");
-//! assert!(String::try_from(&schema).is_ok_and(|text| text.contains("\"host\"")));
+//! let text: String = String::try_from(&schema)?;
+//! let value: serde_json::Value = serde_json::from_str(&text)?;
+//! assert_eq!("The server's host name.", value["properties"]["host"]["description"]);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Usage
