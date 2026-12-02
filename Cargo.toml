@@ -11,10 +11,10 @@ rust-version = "1.100"
 authors = ["Todd Everett Griffin <tgriffin115@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/goddtriffin/json-schema-rs"
-homepage = "https://www.toddgriffin.me/"
-description = "JSON Schema for Rust: a spec-compliant validator (drafts 4, 6, 7, 2019-09 and 2020-12), codegen of self-validating Rust types, and schema generation from Rust types."
+homepage = "https://www.jsonschemars.com"
+description = "JSON Schema for Rust: a validator that passes 100% of the required official test suite on drafts 4, 6, 7, 2019-09 and 2020-12, codegen of self-validating Rust types, and schema generation from Rust types."
 license = "MIT"
-keywords = ["json-schema", "validator", "codegen", "schema", "json"]
+keywords = ["json-schema", "jsonschema", "validator", "codegen", "serde"]
 categories = ["parsing", "encoding", "development-tools"]
 exclude = [".idea/*", ".github/*"]
 

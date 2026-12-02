@@ -6,10 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 readme.workspace = true
 repository.workspace = true
+# A binary crate has no docs.rs page; its documentation is the README's CLI section.
+documentation = "https://github.com/goddtriffin/json-schema-rs#cli"
 homepage.workspace = true
 description = "Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema, and bundle, dereference or canonicalize schemas."
 license.workspace = true
-keywords = ["json", "schema", "json-schema", "cli", "codegen"]
+keywords = ["json-schema", "jsonschema", "validator", "codegen", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 exclude.workspace = true
 

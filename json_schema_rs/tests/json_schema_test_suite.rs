@@ -11,7 +11,9 @@
 //! - an **unexpected failure**: a test not in the manifest returns the wrong verdict, or its
 //!   schema cannot be parsed;
 //! - an **unexpected pass**: a test in the manifest passes, so its entry must be removed;
-//! - a **stale entry**: the manifest names a test that does not exist in the suite.
+//! - a **stale entry**: the manifest names a test that does not exist in the suite;
+//! - a **required entry**: the manifest names a test outside `optional/`. Every required test
+//!   must pass, so none may be recorded as a known failure.
 //!
 //! Each group's schema gets a [`Registry`] whose retriever serves the group's own
 //! `externalSchemas` under their URIs, as the suite specifies. The draft being run is the default
@@ -457,6 +459,59 @@ fn manifest_keys(manifest: &XfailManifest) -> BTreeSet<CaseKey> {
     keys
 }
 
+/// The suite directory whose tests are optional; only these may be known failures.
+const OPTIONAL_DIR: &str = "optional/";
+
+/// Manifest entries outside [`OPTIONAL_DIR`]: required tests, which must never be xfailed.
+fn required_entries(manifest: &XfailManifest) -> Vec<String> {
+    manifest_keys(manifest)
+        .iter()
+        .filter(|key| !key.file.starts_with(OPTIONAL_DIR))
+        .map(CaseKey::trial_name)
+        .collect()
+}
+
+/// The [`required_entries`] check as a result, so the real manifest and the self-test share it.
+fn check_only_optional(manifest: &XfailManifest) -> Result<(), Failed> {
+    let required: Vec<String> = required_entries(manifest);
+    if required.is_empty() {
+        Ok(())
+    } else {
+        Err(Failed::from(format!(
+            "{XFAIL_FILE} lists required tests (outside {OPTIONAL_DIR}); every required test must \
+             pass, so fix the validator instead of recording these:\n  {}",
+            required.join("\n  ")
+        )))
+    }
+}
+
+/// Proves [`check_only_optional`] rejects a required entry and accepts an optional one.
+fn check_only_optional_guard() -> Result<(), Failed> {
+    let manifest = |file: &str| -> XfailManifest {
+        BTreeMap::from([(
+            "draft2020-12".to_string(),
+            BTreeMap::from([(
+                file.to_string(),
+                BTreeMap::from([(
+                    "a group".to_string(),
+                    BTreeSet::from(["a test".to_string()]),
+                )]),
+            )]),
+        )])
+    };
+    if check_only_optional(&manifest("type.json")).is_ok() {
+        return Err(Failed::from(
+            "the optional-only guard accepted a required entry (type.json)",
+        ));
+    }
+    if check_only_optional(&manifest("optional/bignum.json")).is_err() {
+        return Err(Failed::from(
+            "the optional-only guard rejected an optional entry (optional/bignum.json)",
+        ));
+    }
+    Ok(())
+}
+
 /// Rewrites the manifest so it lists exactly the currently failing tests.
 fn write_manifest(cases: &[Case]) -> Result<usize, String> {
     let mut manifest: XfailManifest = BTreeMap::new();
@@ -522,6 +577,15 @@ fn build_trials(cases: Vec<Case>, manifest: &XfailManifest) -> Vec<Trial> {
             trial
         });
     }
+    let only_optional: Result<(), Failed> = check_only_optional(manifest);
+    trials.push(Trial::test(
+        format!("{XFAIL_FILE} lists only optional tests"),
+        move || only_optional,
+    ));
+    trials.push(Trial::test(
+        "the optional-only guard rejects required tests",
+        check_only_optional_guard,
+    ));
     let stale: Vec<String> = expected_failures.iter().map(CaseKey::trial_name).collect();
     trials.push(Trial::test(
         format!("{XFAIL_FILE} lists only suite tests"),

@@ -1,7 +1,35 @@
-//! JSON Schema for Rust: validate JSON against a schema, generate Rust types from a schema, and
-//! generate a schema from Rust types.
+//! JSON Schema for Rust: a validator, a code generator (Rust types from a schema) and a schema
+//! generator (a schema from Rust types). The validator passes 100% of the required tests of the
+//! official [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) on
+//! drafts 4, 6, 7, 2019-09 and 2020-12
+//! ([results](https://github.com/goddtriffin/json-schema-rs/blob/main/json_schema_rs_differential/results.md)).
 //!
-//! The README has an overview and usage examples.
+//! Try it in the browser: [jsonschemars.com](https://www.jsonschemars.com).
+//!
+//! | Task | Start here |
+//! |---|---|
+//! | Validate JSON | [`CompiledSchema`], or [`validate`] in one call |
+//! | Generate Rust types | [`generate_rust`], or the `json_schema_to_rust!` macro in [json-schema-rs-macro](https://docs.rs/json-schema-rs-macro) |
+//! | Generate a schema | [`ToJsonSchema`] with `#[derive(ToJsonSchema)]` from json-schema-rs-macro, or [`SchemaGenerator`] |
+//! | Command line | [jsonschemars](https://crates.io/crates/jsonschemars) |
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use json_schema_rs::{CodeGenSettings, Schema, generate_rust, validate};
+//! use serde_json::json;
+//!
+//! let schema: Schema = Schema::try_from(&json!({"type": "object", "required": ["id"]}))?;
+//! assert!(validate(&schema, &json!({"id": 1})).is_ok());
+//! assert!(validate(&schema, &json!({})).is_err());
+//!
+//! let output = generate_rust(&[schema], &CodeGenSettings::builder().build())?;
+//! assert!(std::str::from_utf8(&output.per_schema[0])?.contains("pub struct Root"));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The README's [Usage](https://github.com/goddtriffin/json-schema-rs#usage) section walks
+//! through validation, self-validating types, schema generation and the CLI.
 
 mod builder;
 pub mod code_gen;
