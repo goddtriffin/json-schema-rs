@@ -2403,14 +2403,27 @@ lives in `sanitizers.rs`, one source of truth.
   become `_`, so output never needs raw identifiers. Case conversion uses heck (as typify does) with an explicit
   keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
-- **Module names are unique where they are declared.** File stems and directory names become modules through
-  `sanitize_module_name`, and a name already taken in the same place (one expansion, one playground file, one
-  directory of CLI output) gets `_2`, `_3`, ... (`sanitizers::ModuleNames`), so `type.json` beside `type_mod.json`,
-  two `item.json` inputs, or `sub.json` beside `sub/` all compile. CLI, macro and playground share it. Names go
-  first come, first served in input order (the CLI sorts each directory walk, as file systems list entries in no
-  fixed order), so the same input always gives the same modules. `shared` is always taken, so a `shared.json` keeps
-  one module name whether or not the output has shared items. A suffix rather than the parent directory as a prefix
-  (as type names do): a file input has no parent the output keeps, and the macro takes bare paths.
+- **Module names are unique where they are declared, and adding a file never renames another.** File stems and
+  directory names become modules through `sanitize_module_name`, one `sanitizers::unique_module_names` call per
+  place they are declared (one expansion, one playground file, one directory of CLI output); CLI, macro and
+  playground share it. It allocates in two passes:
+  1. a name that is already a valid, non-keyword module name keeps it exactly, first come in input order;
+  2. the rest (names sanitizing changes, and repeats) are sanitized in sorted order, and one already taken gets
+     `_2`, `_3`, ...
+
+  So `type.json` beside `type_mod.json` gives `type_mod_2` and leaves `type_mod`, `a-b.json` beside `a_b.json`
+  gives `a_b_2` and leaves `a_b`, and two `item.json` inputs or `sub.json` beside `sub/` all compile. The CLI sorts
+  each directory walk (file systems list entries in no fixed order), so the same input always gives the same
+  modules. Names collide ASCII case-insensitively but keep their casing (`Foo.json` and `foo.json` give `Foo` and
+  `foo_2`; `Sub.json` beside `sub/` gives `Sub` and `sub_2`), because `Sub.rs` and `sub/mod.rs`, or `Foo.rs` and
+  `foo.rs`, clash on macOS and Windows file systems. `shared` is always taken, so a `shared.json` keeps one module
+  name (`shared_2`) whether or not the output has shared items. A suffix rather than the parent directory as a
+  prefix (as type names do): a file input has no parent the output keeps, and the macro takes bare paths.
+- **CLI module names changed from 0.1.1** to match the macro and playground, deliberately:
+  - a leading digit takes a `schema_` prefix: `3d.json` was `_3d`, now `schema_3d`;
+  - characters other than letters, digits, `_`, `-`, `.`, space and non-ASCII are dropped: `a+b.json` was `a_b`,
+    now `ab`;
+  - `shared.json` becomes `shared_2`, since `shared` is reserved for shared items.
 - **Stable.** Generated code is vendored and diffed, so sanitizer output is deterministic and a change to it
   renames consumers' types; unit tests lock golden input/output pairs.
 - **Numeric suffixes have no underscore** (`Accept0`, `Accept1`), keeping UpperCamelCase per the

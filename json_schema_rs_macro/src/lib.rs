@@ -53,8 +53,8 @@
 //! `true` or `false` (a boolean schema), is inline JSON; any other literal is a path, relative to
 //! `CARGO_MANIFEST_DIR` unless it is absolute. Each schema's types go in a module of their own
 //! (`schema_<index>` for inline JSON, the sanitized file stem for a path, with `_2`, `_3`, ...
-//! when an earlier literal took the name), and types several schemas share go in a module
-//! `shared`.
+//! when another literal has the name, by `json_schema_rs::sanitizers::unique_module_names`), and
+//! types several schemas share go in a module `shared`.
 //!
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
 //! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
@@ -101,7 +101,7 @@ mod settings;
 
 use derive::expand_to_json_schema;
 use deserialize::expand_deserialize;
-use json_schema_rs::sanitizers::{ModuleNames, module_name_from_path};
+use json_schema_rs::sanitizers::{path_stem, unique_module_names};
 use json_schema_rs::{
     CodeGenBackend, CodeGenInput, FileRetriever, JsonSchemaSettings, Retrieve, RetrieveError,
     Schema, file_path, file_uri,
@@ -216,9 +216,9 @@ fn load_schemas(
 ) -> SynResult<LoadedSchemas> {
     let mut tracked: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut schemas: Vec<(Schema, Option<String>)> = Vec::with_capacity(literals.len());
-    let mut mod_names: Vec<(String, proc_macro2::Span)> = Vec::with_capacity(literals.len());
-    // Named in literal order, so the same invocation always gives the same modules.
-    let mut module_names: ModuleNames = ModuleNames::new();
+    // Each schema's unsanitized module name (its file stem) and literal span; named together at
+    // the end, so adding a literal never renames another's module.
+    let mut stems: Vec<(String, proc_macro2::Span)> = Vec::with_capacity(literals.len());
 
     // Every literal is read and parsed, so one build reports every problem (DESIGN.md, *Entry
     // points*).
@@ -227,12 +227,8 @@ fn load_schemas(
         let s = lit.value();
         let s = s.trim();
         let inline: bool = s.starts_with('{') || s == "true" || s == "false";
-        let (json_str, mod_name, uri): (String, String, Option<String>) = if inline {
-            (
-                s.to_string(),
-                module_names.allocate(&format!("schema_{index}")),
-                None,
-            )
+        let (json_str, stem, uri): (String, String, Option<String>) = if inline {
+            (s.to_string(), format!("schema_{index}"), None)
         } else {
             let path = std::path::Path::new(manifest_dir).join(s);
             let contents: String = match std::fs::read_to_string(&path) {
@@ -245,7 +241,6 @@ fn load_schemas(
                     continue;
                 }
             };
-            let name: String = module_names.allocate(&module_name_from_path(s));
             // The file's own URI is the base for its relative `$ref`s to sibling files.
             let uri: Option<String> = path.canonicalize().ok().as_deref().and_then(file_uri);
             tracked.push(if Path::new(s).is_absolute() {
@@ -253,14 +248,14 @@ fn load_schemas(
             } else {
                 manifest_relative(s)
             });
-            (contents, name, uri)
+            (contents, path_stem(s).to_string(), uri)
         };
 
         // One error per problem, at the literal and with no prefix (DESIGN.md, *Entry points*).
         match Schema::new_from_str(&json_str, json_schema_settings) {
             Ok(schema) => {
                 schemas.push((schema, uri));
-                mod_names.push((mod_name, lit.span()));
+                stems.push((stem, lit.span()));
             }
             Err(parse_errors) => {
                 for parse_error in parse_errors {
@@ -272,14 +267,19 @@ fn load_schemas(
             }
         }
     }
-    match errors {
-        Some(errors) => Err(errors),
-        None => Ok(LoadedSchemas {
-            schemas,
-            mod_names,
-            tracked,
-        }),
+    if let Some(errors) = errors {
+        return Err(errors);
     }
+    let names: Vec<&str> = stems.iter().map(|(stem, _)| stem.as_str()).collect();
+    let mod_names: Vec<(String, Span)> = unique_module_names(&names)
+        .into_iter()
+        .zip(stems.iter().map(|(_, span)| *span))
+        .collect();
+    Ok(LoadedSchemas {
+        schemas,
+        mod_names,
+        tracked,
+    })
 }
 
 /// Implements `json_schema_rs::ToJsonSchema` for a struct or enum: see the [crate docs](crate).

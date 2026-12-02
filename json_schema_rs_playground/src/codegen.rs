@@ -7,7 +7,9 @@
 
 use std::fmt::Write as _;
 
-use json_schema_rs::sanitizers::{ModuleNames, SHARED_MODULE, module_name_from_path};
+use json_schema_rs::sanitizers::{
+    SHARED_MODULE, module_name_from_path, path_stem, unique_module_names,
+};
 use json_schema_rs::{
     CodeGenError, CodeGenInput, CodeGenSettings, GenerateRustOutput, JsonSchemaSettings, Schema,
     generate_rust,
@@ -252,12 +254,14 @@ fn combine(output: &GenerateRustOutput, names: &[&str]) -> (String, String) {
     if let Some(shared) = &output.shared {
         module(&mut out, SHARED_MODULE, shared);
     }
-    let mut module_names: ModuleNames = ModuleNames::new();
-    for (index, buffer) in output.per_schema.iter().enumerate() {
-        let name: String = module_names.allocate(&names.get(index).map_or_else(
-            || "schema".to_string(),
-            |name: &&str| module_name_from_path(name),
-        ));
+    let stems: Vec<&str> = (0..output.per_schema.len())
+        .map(|index: usize| {
+            names
+                .get(index)
+                .map_or("schema", |name: &&str| path_stem(name))
+        })
+        .collect();
+    for (buffer, name) in output.per_schema.iter().zip(unique_module_names(&stems)) {
         module(&mut out, &name, buffer);
     }
     (out, COMBINED_FILE.to_string())

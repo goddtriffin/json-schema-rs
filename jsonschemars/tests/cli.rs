@@ -7623,3 +7623,115 @@ fn cli_generate_rust_directory_input_gets_distinct_valid_modules() {
     let actual: Vec<String> = module_tree(out_dir.path());
     assert_eq!(expected, actual);
 }
+
+/// Writes `schema` to each of `names` under `dir`, creating parent directories.
+fn write_schemas(dir: &Path, names: &[&str], schema: &str) {
+    for name in names {
+        let path: PathBuf = dir.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(&path, schema).expect("write schema");
+    }
+}
+
+#[test]
+fn cli_generate_rust_file_and_directory_differing_in_case_get_distinct_modules() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    write_schemas(
+        temp_dir.path(),
+        &["Sub.json", "sub/x.json"],
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+    );
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    generate_into(out_dir.path(), &[temp_dir.path()]);
+    let expected: Vec<&str> = vec![
+        "mod.rs: Sub -> Sub.rs",
+        "mod.rs: shared -> shared.rs",
+        "mod.rs: sub_2 -> sub_2/mod.rs",
+        "sub_2/mod.rs: x -> sub_2/x.rs",
+    ];
+    let actual: Vec<String> = module_tree(out_dir.path());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_files_differing_in_case_from_two_inputs_get_distinct_modules() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    write_schemas(
+        temp_dir.path(),
+        &["one/Foo.json", "two/foo.json"],
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+    );
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    generate_into(
+        out_dir.path(),
+        &[&temp_dir.path().join("one"), &temp_dir.path().join("two")],
+    );
+    let expected: Vec<&str> = vec![
+        "mod.rs: Foo -> Foo.rs",
+        "mod.rs: foo_2 -> foo_2.rs",
+        "mod.rs: shared -> shared.rs",
+    ];
+    let actual: Vec<String> = module_tree(out_dir.path());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_non_ascii_file_name_gets_valid_module() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    write_schemas(
+        temp_dir.path(),
+        &["café.json", "caf_.json", "日本/item.json"],
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+    );
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    generate_into(out_dir.path(), &[temp_dir.path()]);
+    let expected: Vec<&str> = vec![
+        "__/mod.rs: item -> __/item.rs",
+        "mod.rs: __ -> __/mod.rs",
+        "mod.rs: caf_ -> caf_.rs",
+        "mod.rs: caf__2 -> caf__2.rs",
+        "mod.rs: shared -> shared.rs",
+    ];
+    let actual: Vec<String> = module_tree(out_dir.path());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_adding_a_file_keeps_valid_module_names() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let schema = |property: &str| -> String {
+        format!(r#"{{"type":"object","properties":{{"{property}":{{"type":"string"}}}}}}"#)
+    };
+    for (name, property) in [("type_mod.json", "kept_type"), ("a_b.json", "kept_ab")] {
+        write_schemas(temp_dir.path(), &[name], &schema(property));
+    }
+    let before_dir = tempfile::tempdir().expect("temp out dir");
+    generate_into(before_dir.path(), &[temp_dir.path()]);
+    for (name, property) in [("type.json", "added_type"), ("a-b.json", "added_ab")] {
+        write_schemas(temp_dir.path(), &[name], &schema(property));
+    }
+    let after_dir = tempfile::tempdir().expect("temp out dir");
+    generate_into(after_dir.path(), &[temp_dir.path()]);
+    let read = |dir: &Path, name: &str| -> String {
+        fs::read_to_string(dir.join(name)).expect("read generated file")
+    };
+    let expected: (String, String, Vec<String>) = (
+        read(before_dir.path(), "type_mod.rs"),
+        read(before_dir.path(), "a_b.rs"),
+        vec![
+            "mod.rs: a_b -> a_b.rs",
+            "mod.rs: a_b_2 -> a_b_2.rs",
+            "mod.rs: type_mod -> type_mod.rs",
+            "mod.rs: type_mod_2 -> type_mod_2.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let actual: (String, String, Vec<String>) = (
+        read(after_dir.path(), "type_mod.rs"),
+        read(after_dir.path(), "a_b.rs"),
+        module_tree(after_dir.path()),
+    );
+    assert_eq!(expected, actual);
+}

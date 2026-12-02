@@ -241,70 +241,79 @@ pub fn sanitize_module_name(s: &str) -> String {
     s
 }
 
-/// Module name from a file path: takes the file stem then applies [`sanitize_module_name`].
+/// Module name from a file path: takes the file stem ([`path_stem`]) then applies
+/// [`sanitize_module_name`].
 #[must_use]
 pub fn module_name_from_path(path: &str) -> String {
-    let stem = Path::new(path)
+    sanitize_module_name(path_stem(path))
+}
+
+/// The file stem of `path` (`dir/my-schema.json` → `my-schema`), or `schema` when it has none:
+/// the name [`unique_module_names`] takes for a file.
+#[must_use]
+pub fn path_stem(path: &str) -> &str {
+    Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("schema");
-    sanitize_module_name(stem)
+        .unwrap_or("schema")
 }
 
 /// The module that holds the items several schemas share, beside the per-schema modules.
 pub const SHARED_MODULE: &str = "shared";
 
-/// Unique module names for the modules declared in one place: the per-schema modules of one
-/// expansion or file, or one directory of the CLI's output.
+/// Unique module names, in order, for `names` (file stems, directory names or any text) declared
+/// in one place: the per-schema modules of one expansion or file, or one directory of the CLI's
+/// output.
 ///
-/// Each name goes through [`sanitize_module_name`]; one already taken gets the first free `_2`,
-/// `_3`, ... suffix (`item`, then `item_2`). [`SHARED_MODULE`] is always taken, whether or not
-/// the output has shared items. Names are given first come, first served, so the same names in
-/// the same order always get the same modules.
+/// Two passes keep a name stable when another input is added:
+///
+/// 1. A name that is already a module name ([`sanitize_module_name`] leaves it unchanged) keeps
+///    it exactly, first come in input order.
+/// 2. The rest (names that sanitizing changes, and repeats) are sanitized in sorted order, each
+///    getting the first free `_2`, `_3`, ... suffix when taken.
+///
+/// Names are compared ASCII case-insensitively (`Foo` and `foo` collide), so the output files of
+/// two modules never collide on a case-insensitive file system, but keep their casing.
+/// [`SHARED_MODULE`] is always taken, whether or not the output has shared items.
 ///
 /// ```
-/// use json_schema_rs::sanitizers::ModuleNames;
+/// use json_schema_rs::sanitizers::unique_module_names;
 ///
-/// let mut names: ModuleNames = ModuleNames::new();
-/// let actual: Vec<String> = ["type", "type_mod", "item", "item", "shared"]
-///     .iter()
-///     .map(|name: &&str| names.allocate(name))
-///     .collect();
-/// assert_eq!(vec!["type_mod", "type_mod_2", "item", "item_2", "shared_2"], actual);
+/// let actual: Vec<String> =
+///     unique_module_names(&["type", "type_mod", "item", "Item", "shared", "a-b", "a_b"]);
+/// let expected: Vec<&str> = vec!["type_mod_2", "type_mod", "item", "Item_2", "shared_2", "a_b_2", "a_b"];
+/// assert_eq!(expected, actual);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleNames {
-    taken: BTreeSet<String>,
-}
-
-impl ModuleNames {
-    /// No names taken but [`SHARED_MODULE`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            taken: BTreeSet::from([SHARED_MODULE.to_string()]),
+#[must_use]
+pub fn unique_module_names<S: AsRef<str>>(names: &[S]) -> Vec<String> {
+    let mut taken: BTreeSet<String> = BTreeSet::from([SHARED_MODULE.to_string()]);
+    let mut out: Vec<Option<String>> = vec![None; names.len()];
+    for (slot, name) in out.iter_mut().zip(names) {
+        let name: &str = name.as_ref();
+        if sanitize_module_name(name) == name && taken.insert(name.to_ascii_lowercase()) {
+            *slot = Some(name.to_string());
         }
     }
-
-    /// The module name for `name` (a file stem, directory name or any text): sanitized, then
-    /// suffixed until no earlier call has returned it.
-    pub fn allocate(&mut self, name: &str) -> String {
+    let mut rest: Vec<(&str, usize)> = names
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| out.get(*index).is_some_and(Option::is_none))
+        .map(|(index, name)| (name.as_ref(), index))
+        .collect();
+    rest.sort_unstable();
+    for (name, index) in rest {
         let base: String = sanitize_module_name(name);
         let mut candidate: String = base.clone();
         let mut suffix: usize = 2;
-        while self.taken.contains(&candidate) {
+        while !taken.insert(candidate.to_ascii_lowercase()) {
             candidate = format!("{base}_{suffix}");
             suffix += 1;
         }
-        self.taken.insert(candidate.clone());
-        candidate
+        if let Some(slot) = out.get_mut(index) {
+            *slot = Some(candidate);
+        }
     }
-}
-
-impl Default for ModuleNames {
-    fn default() -> Self {
-        Self::new()
-    }
+    out.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the
@@ -974,84 +983,149 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Every name `names` gets, in order, from one fresh [`ModuleNames`].
+    /// [`unique_module_names`] of `names`, as owned strings.
     fn allocate_all(names: &[&str]) -> Vec<String> {
-        let mut module_names: ModuleNames = ModuleNames::new();
+        unique_module_names(names)
+    }
+
+    /// `names` as owned strings, for expected values.
+    fn owned(names: &[&str]) -> Vec<String> {
         names
             .iter()
-            .map(|name: &&str| module_names.allocate(name))
+            .map(|name: &&str| (*name).to_string())
             .collect()
     }
 
     #[test]
     fn module_names_distinct_names_unchanged() {
-        let expected: Vec<String> = vec!["a".to_string(), "b".to_string()];
+        let expected: Vec<String> = owned(&["a", "b"]);
         let actual: Vec<String> = allocate_all(&["a", "b"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
+    fn module_names_empty_input() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = allocate_all(&[]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn module_names_repeated_name_gets_numbered_suffixes() {
-        let expected: Vec<String> = ["item", "item_2", "item_3"].map(String::from).to_vec();
+        let expected: Vec<String> = owned(&["item", "item_2", "item_3"]);
         let actual: Vec<String> = allocate_all(&["item", "item", "item"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn module_names_keyword_and_its_suffixed_form_differ() {
-        let expected: Vec<String> = ["type_mod", "type_mod_2"].map(String::from).to_vec();
+    fn module_names_valid_name_kept_when_keyword_added_before() {
+        let expected: Vec<String> = owned(&["type_mod_2", "type_mod"]);
         let actual: Vec<String> = allocate_all(&["type", "type_mod"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn module_names_suffixed_form_first_then_keyword() {
-        let expected: Vec<String> = ["type_mod", "type_mod_2"].map(String::from).to_vec();
+    fn module_names_valid_name_kept_when_keyword_added_after() {
+        let expected: Vec<String> = owned(&["type_mod", "type_mod_2"]);
         let actual: Vec<String> = allocate_all(&["type_mod", "type"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn module_names_names_equal_after_sanitizing_collide() {
-        let expected: Vec<String> = ["my_schema", "my_schema_2", "my_schema_3"]
-            .map(String::from)
-            .to_vec();
-        let actual: Vec<String> = allocate_all(&["my-schema", "my_schema", "my.schema"]);
+    fn module_names_valid_name_kept_when_hyphenated_added_before() {
+        let expected: Vec<String> = owned(&["a_b_2", "a_b"]);
+        let actual: Vec<String> = allocate_all(&["a-b", "a_b"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn module_names_suffix_skips_a_name_already_taken() {
-        let expected: Vec<String> = ["item_2", "item", "item_3"].map(String::from).to_vec();
+    fn module_names_valid_name_kept_when_hyphenated_added_after() {
+        let expected: Vec<String> = owned(&["a_b", "a_b_2"]);
+        let actual: Vec<String> = allocate_all(&["a_b", "a-b"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_sanitized_names_allocated_in_sorted_order() {
+        let expected: Vec<String> = owned(&["my_schema_3", "my_schema", "my_schema_2"]);
+        let actual: Vec<String> = allocate_all(&["my.schema", "my_schema", "my-schema"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_sanitized_order_independent_of_input_order() {
+        let expected: Vec<String> = owned(&["my_schema_2", "my_schema_3", "my_schema"]);
+        let actual: Vec<String> = allocate_all(&["my-schema", "my.schema", "my_schema"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_valid_suffixed_name_kept_before_repeat() {
+        let expected: Vec<String> = owned(&["item_2", "item", "item_3"]);
         let actual: Vec<String> = allocate_all(&["item_2", "item", "item"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn module_names_taken_suffix_gets_its_own_suffix() {
-        let expected: Vec<String> = ["item", "item_2", "item_2_2"].map(String::from).to_vec();
+    fn module_names_valid_suffixed_name_kept_after_repeat() {
+        let expected: Vec<String> = owned(&["item", "item_3", "item_2"]);
         let actual: Vec<String> = allocate_all(&["item", "item", "item_2"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn module_names_shared_is_always_taken() {
-        let expected: Vec<String> = ["shared_2", "shared_3"].map(String::from).to_vec();
+        let expected: Vec<String> = owned(&["shared_2", "shared_3"]);
         let actual: Vec<String> = allocate_all(&["shared", "shared"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
+    fn module_names_shared_any_case_is_taken() {
+        let expected: Vec<String> = owned(&["Shared_2"]);
+        let actual: Vec<String> = allocate_all(&["Shared"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn module_names_lone_underscore_and_its_suffixed_form_differ() {
-        let expected: Vec<String> = ["__mod", "__mod_2"].map(String::from).to_vec();
+        let expected: Vec<String> = owned(&["__mod_2", "__mod"]);
         let actual: Vec<String> = allocate_all(&["_", "__mod"]);
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn module_names_empty_names_collide_on_the_fallback() {
-        let expected: Vec<String> = ["schema", "schema_2"].map(String::from).to_vec();
+        let expected: Vec<String> = owned(&["schema", "schema_2"]);
         let actual: Vec<String> = allocate_all(&["", "!!"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_case_variants_collide_first_keeps_casing() {
+        let expected: Vec<String> = owned(&["Foo", "foo_2"]);
+        let actual: Vec<String> = allocate_all(&["Foo", "foo"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_case_variants_collide_lowercase_first() {
+        let expected: Vec<String> = owned(&["foo", "Foo_2"]);
+        let actual: Vec<String> = allocate_all(&["foo", "Foo"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_suffix_skips_case_variant() {
+        let expected: Vec<String> = owned(&["Item_2", "item", "item_3"]);
+        let actual: Vec<String> = allocate_all(&["Item_2", "item", "item"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn module_names_non_ascii_sanitized_after_valid() {
+        let expected: Vec<String> = owned(&["caf__2", "caf_"]);
+        let actual: Vec<String> = allocate_all(&["café", "caf_"]);
         assert_eq!(expected, actual);
     }
 
@@ -1065,8 +1139,8 @@ mod tests {
 
     #[test]
     fn module_names_every_result_is_an_identifier() {
-        let names: [&str; 8] = [
-            "type", "type_mod", "_", "__mod", "self", "Self", "item", "item",
+        let names: [&str; 10] = [
+            "type", "type_mod", "_", "__mod", "self", "Self", "item", "item", "3d", "é",
         ];
         let expected: Vec<bool> = vec![true; names.len()];
         let actual: Vec<bool> = allocate_all(&names)
@@ -1077,9 +1151,30 @@ mod tests {
     }
 
     #[test]
-    fn module_names_default_is_new() {
-        let expected: ModuleNames = ModuleNames::new();
-        let actual: ModuleNames = ModuleNames::default();
+    fn module_names_every_result_unique_ignoring_case() {
+        let names: [&str; 8] = [
+            "Foo", "foo", "FOO", "foo_2", "Foo-2", "shared", "SHARED", "a",
+        ];
+        let lowered: BTreeSet<String> = allocate_all(&names)
+            .iter()
+            .map(|name: &String| name.to_ascii_lowercase())
+            .collect();
+        let expected: usize = names.len();
+        let actual: usize = lowered.len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_stem_of_file() {
+        let expected = "my-schema";
+        let actual = path_stem("dir/my-schema.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_stem_of_empty_is_schema() {
+        let expected = "schema";
+        let actual = path_stem("");
         assert_eq!(expected, actual);
     }
 

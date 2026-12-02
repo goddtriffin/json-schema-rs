@@ -1,5 +1,5 @@
 use super::stderr::write_stderr_line;
-use json_schema_rs::sanitizers::ModuleNames;
+use json_schema_rs::sanitizers::unique_module_names;
 use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -192,48 +192,82 @@ pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, 
         .collect())
 }
 
+/// A file or subdirectory of an input directory, which becomes a module of its output directory.
+enum Child {
+    /// A subdirectory, by its input path.
+    Dir(PathBuf),
+    /// A file, by its index in the relative input paths.
+    File(usize),
+}
+
 /// The output path (`a_b/type_mod.rs`) of each relative input path (`a-b/type.json`), in order.
-/// Every directory and file stem becomes a module name unique in its directory ([`ModuleNames`],
-/// in input order), so each `mod.rs` declares distinct modules that are valid identifiers, and a
-/// file never shares a name with a directory beside it (`sub.rs` beside `sub/mod.rs` would be
-/// ambiguous). Two input directories with the same path share one output directory.
+/// Every directory and file stem becomes a module name unique in its directory
+/// ([`unique_module_names`] over all of the directory's entries), so each `mod.rs` declares
+/// distinct modules that are valid identifiers, an already-valid name never changes when a file
+/// is added, and a file never shares a name, in any case, with a directory beside it (`sub.rs`
+/// beside `sub/mod.rs` would be ambiguous). Two input directories with the same path share one
+/// output directory.
 fn output_relatives(relatives: &[PathBuf]) -> Vec<PathBuf> {
-    // Each input directory (as written) → its output directory and the names taken in it.
-    let mut dirs: BTreeMap<PathBuf, (PathBuf, ModuleNames)> =
-        BTreeMap::from([(PathBuf::new(), (PathBuf::new(), ModuleNames::new()))]);
-    relatives
-        .iter()
-        .map(|relative: &PathBuf| {
-            let components: Vec<&OsStr> = relative
-                .components()
-                .map(std::path::Component::as_os_str)
-                .collect();
-            let (file, parents): (&&OsStr, &[&OsStr]) =
-                components.split_last().expect("an input path names a file");
-            let mut input_dir: PathBuf = PathBuf::new();
-            for parent in parents {
-                let child: PathBuf = input_dir.join(parent);
-                if !dirs.contains_key(&child) {
-                    let (output_dir, names) = dirs
-                        .get_mut(&input_dir)
-                        .expect("a directory is named before its children");
-                    let child_output: PathBuf =
-                        output_dir.join(names.allocate(&parent.to_string_lossy()));
-                    dirs.insert(child.clone(), (child_output, ModuleNames::new()));
-                }
-                input_dir = child;
+    // Each input directory (as written) → its entries in input order, each with its unsanitized
+    // name (a directory name or file stem).
+    let mut children: BTreeMap<PathBuf, Vec<(String, Child)>> =
+        BTreeMap::from([(PathBuf::new(), Vec::new())]);
+    for (index, relative) in relatives.iter().enumerate() {
+        let components: Vec<&OsStr> = relative
+            .components()
+            .map(std::path::Component::as_os_str)
+            .collect();
+        let (file, parents): (&&OsStr, &[&OsStr]) =
+            components.split_last().expect("an input path names a file");
+        let mut input_dir: PathBuf = PathBuf::new();
+        for parent in parents {
+            let child: PathBuf = input_dir.join(parent);
+            if !children.contains_key(&child) {
+                children
+                    .get_mut(&input_dir)
+                    .expect("a directory is listed before its children")
+                    .push((
+                        parent.to_string_lossy().into_owned(),
+                        Child::Dir(child.clone()),
+                    ));
+                children.insert(child.clone(), Vec::new());
             }
-            let (output_dir, names) = dirs
-                .get_mut(&input_dir)
-                .expect("a file's directory is named before it");
-            let stem: String = Path::new(file)
-                .file_stem()
-                .unwrap_or(file)
-                .to_string_lossy()
-                .into_owned();
-            output_dir.join(format!("{}.rs", names.allocate(&stem)))
-        })
-        .collect()
+            input_dir = child;
+        }
+        let stem: String = Path::new(file)
+            .file_stem()
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned();
+        children
+            .get_mut(&input_dir)
+            .expect("a file's directory is listed before it")
+            .push((stem, Child::File(index)));
+    }
+    // A directory's path sorts before its subdirectories', so each is named before its children.
+    let mut output_dirs: BTreeMap<PathBuf, PathBuf> =
+        BTreeMap::from([(PathBuf::new(), PathBuf::new())]);
+    let mut outputs: Vec<PathBuf> = vec![PathBuf::new(); relatives.len()];
+    for (input_dir, entries) in &children {
+        let output_dir: PathBuf = output_dirs
+            .get(input_dir)
+            .expect("a directory is named before its children")
+            .clone();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        for ((_, child), name) in entries.iter().zip(unique_module_names(&names)) {
+            match child {
+                Child::Dir(dir) => {
+                    output_dirs.insert(dir.clone(), output_dir.join(name));
+                }
+                Child::File(index) => {
+                    if let Some(output) = outputs.get_mut(*index) {
+                        *output = output_dir.join(format!("{name}.rs"));
+                    }
+                }
+            }
+        }
+    }
+    outputs
 }
 
 /// Each output directory (relative; the root is empty) → the modules its `mod.rs` declares:
@@ -352,7 +386,7 @@ mod tests {
 
     #[test]
     fn output_relatives_same_stem_in_one_directory_numbered() {
-        let expected: Vec<&str> = vec!["item.rs", "item_2.rs", "type_mod.rs", "type_mod_2.rs"];
+        let expected: Vec<&str> = vec!["item.rs", "item_2.rs", "type_mod_2.rs", "type_mod.rs"];
         let actual: Vec<String> =
             outputs(&["item.json", "item.json", "type.json", "type_mod.json"]);
         assert_eq!(expected, actual);
@@ -367,8 +401,29 @@ mod tests {
 
     #[test]
     fn output_relatives_directories_equal_after_sanitizing_numbered() {
-        let expected: Vec<&str> = vec!["a_b/x.rs", "a_b_2/y.rs", "a_b/z.rs"];
+        let expected: Vec<&str> = vec!["a_b_2/x.rs", "a_b/y.rs", "a_b_2/z.rs"];
         let actual: Vec<String> = outputs(&["a-b/x.json", "a_b/y.json", "a-b/z.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_file_and_directory_differing_in_case_differ() {
+        let expected: Vec<&str> = vec!["Sub.rs", "sub_2/x.rs"];
+        let actual: Vec<String> = outputs(&["Sub.json", "sub/x.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_directory_differing_in_case_first() {
+        let expected: Vec<&str> = vec!["sub/x.rs", "Sub_2.rs"];
+        let actual: Vec<String> = outputs(&["sub/x.json", "Sub.json"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn output_relatives_adding_a_file_keeps_valid_names() {
+        let expected: Vec<&str> = vec!["a_b_2.rs", "type_mod_2.rs", "a_b.rs", "type_mod.rs"];
+        let actual: Vec<String> = outputs(&["a-b.json", "type.json", "a_b.json", "type_mod.json"]);
         assert_eq!(expected, actual);
     }
 
