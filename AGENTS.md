@@ -6,7 +6,7 @@ alternatives; the reasons behind the design are in [DESIGN.md](DESIGN.md).
 
 ## Priorities, in order
 
-The roadmap [#15](https://github.com/goddtriffin/json-schema-rs/issues/15) sets the order of
+The roadmap [#476](https://github.com/goddtriffin/json-schema-rs/issues/476) sets the order of
 the work and the rules every issue follows. These priorities decide every trade-off inside it.
 
 1. **Spec adherence and correctness.** Behaviour matches the JSON Schema specification for
@@ -82,7 +82,7 @@ Backwards compatibility is **not** a priority and **never** a justification (req
    "kept for compatibility" path because it existed before, and never ask whether to keep
    the old behaviour. Backwards compatibility is never a reason for any decision, in code,
    docs, issues or PRs: make the best thing possible. When you notice such a leftover outside
-   your change, file an issue for it in its place in the roadmap (#15). This is about *our
+   your change, file an issue for it in its place in the roadmap (#476). This is about *our
    own* earlier API; what a JSON Schema draft requires for schema authors (draft-04 `id`,
    `dependencies` in 2020-12, `definitions`) is spec behaviour and stays.
 
@@ -171,7 +171,7 @@ Every change goes through a pull request that a human reviews and merges.
 4. **Never merge a PR**, and never push to `main`. Wait for a human reviewer to approve and merge.
 5. **After the PR is merged:** switch to `main`, pull, delete the local feature branch (and the
    remote one if GitHub did not), and close any related issues that did not close automatically
-   (and tick them off in the roadmap #15).
+   (and tick them off in the roadmap #476).
 
 ## Dependencies
 
