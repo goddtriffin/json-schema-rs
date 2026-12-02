@@ -105,8 +105,9 @@ body:has(.pg) {
   display: flex;
 }
 
+// A split's share is measured to the middle of its 5px divider, so the panes either side of it are equal.
 .inputs {
-  flex: 0 0 var(--split-x, 50%);
+  flex: 0 0 calc(var(--split-x, 50%) - 2.5px);
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -128,7 +129,7 @@ body:has(.pg) {
 }
 
 #schema-box {
-  flex: 0 0 var(--split-y, 50%);
+  flex: 0 0 calc(var(--split-y, 50%) - 2.5px);
 }
 
 #instance-box {
@@ -471,6 +472,16 @@ body:has(.pg) {
   #schema-box,
   #instance-box {
     flex: 1 1 0;
+  }
+
+  // The selected tab already names the input: its title stays for screen readers only.
+  .inputs .box__title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .phone-tabs {

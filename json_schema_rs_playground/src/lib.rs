@@ -199,18 +199,19 @@ pub struct Request {
     pub settings: Settings,
 }
 
-/// The playground's first view: a schema and an instance that break two of its rules.
+/// The playground's first view: a schema and an instance that break two of its rules. Each file's
+/// final newline is dropped so the editor shows no empty last line.
 #[must_use]
 pub fn example() -> Request {
     Request {
         schemas: vec![Document::new(
             "schema.json",
-            include_str!("example/schema.json"),
+            include_str!("example/schema.json").trim_end(),
         )],
         root: None,
         instances: vec![Document::new(
             "instance.json",
-            include_str!("example/instance.json"),
+            include_str!("example/instance.json").trim_end(),
         )],
         settings: Settings::default(),
     }
