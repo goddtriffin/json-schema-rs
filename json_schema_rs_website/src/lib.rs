@@ -227,7 +227,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
                     social_image: String::from("static/image/social/social.png"),
                     theme_color: ThemeColor::light_dark("#f6f7f9", "#14161a"),
                     theme_fallback: Fallback::Dark,
-                    copyright_start: String::from("2025"),
+                    copyright_start: String::from("1998"),
                     style_sheets: vec![String::from("static/stylesheet/main.css")],
                     scripts: vec![],
                 }),
