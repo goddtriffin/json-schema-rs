@@ -16,13 +16,11 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 
 ## Install
 
-Install from git. The examples below need the `main` branch; the release on crates.io predates them.
-
 ```sh
-cargo add --git https://github.com/goddtriffin/json-schema-rs json-schema-rs json-schema-rs-macro
+cargo add json-schema-rs json-schema-rs-macro
 cargo add serde --features derive
 cargo add serde_json
-cargo install --locked --git https://github.com/goddtriffin/json-schema-rs jsonschemars  # CLI
+cargo install --locked jsonschemars  # CLI
 ```
 
 `json-schema-rs` is the validator, codegen and schema generation; `json-schema-rs-macro` has

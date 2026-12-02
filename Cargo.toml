@@ -5,17 +5,17 @@ exclude = ["json_schema_rs_benchmark/isolated"]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.6"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Todd Everett Griffin <tgriffin115@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/goddtriffin/json-schema-rs"
 homepage = "https://www.toddgriffin.me/"
-description = "A Rust library to generate Rust structs from JSON Schema."
-license-file = "LICENSE"
-keywords = ["json", "schema", "json-schema", "rust", "structs"]
-categories = ["parsing"]
+description = "JSON Schema for Rust: a spec-compliant validator (drafts 4, 6, 7, 2019-09 and 2020-12), codegen of self-validating Rust types, and schema generation from Rust types."
+license = "MIT"
+keywords = ["json-schema", "validator", "codegen", "schema", "json"]
+categories = ["parsing", "encoding", "development-tools"]
 exclude = [".idea/*", ".github/*"]
 
 [workspace.lints.rust]
@@ -39,7 +39,7 @@ cargo = { level = "deny", priority = -1 }
 # Every dependency of every member, declared once here at its full version; members inherit
 # them (`name.workspace = true`) and add only their own features and `optional`.
 [workspace.dependencies]
-json-schema-rs = { version = "0.0.6", path = "json_schema_rs" }
+json-schema-rs = { version = "0.1.0", path = "json_schema_rs" }
 
 boon = "0.6.1"
 clap = "4.6.7"

@@ -8,7 +8,7 @@ readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description.workspace = true
-license-file.workspace = true
+license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 exclude.workspace = true
@@ -18,6 +18,9 @@ path = "src/lib.rs"
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 uuid = ["dep:uuid"]
