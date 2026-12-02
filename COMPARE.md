@@ -5,7 +5,7 @@ and schema generation (Rust to schema). Each section says what the other library
 don't, what we do that it doesn't, how it measures, and when to pick it.
 
 The numbers come from two committed, generated files. Each number is for the version that file
-lists; jsonschema is 0.47.0 in the compliance run and 0.63.2 in the benchmark.
+lists; jsonschema is 0.47.0 in the compliance run and 0.64.0 in the benchmark.
 
 - **Compliance**: [`json_schema_rs_differential/results.md`](json_schema_rs_differential/results.md)
   (`make differential`). It runs the official JSON Schema Test Suite through
@@ -34,10 +34,10 @@ For what json-schema-rs itself does, see the [README](README.md).
 
 **What it does that we don't**
 
-- Faster validation. Its compile-time macro wins valid instances on 7 of 13 fixtures and its
+- Faster validation. Its compile-time macro wins valid instances on 8 of 13 fixtures and its
   runtime validator wins 3; on invalid instances the runtime wins 6 and the macro 5.
-- Its runtime validator is faster than ours on 11 of 13 fixtures for valid instances
-  (`small/config`: 176.0 ns vs our 192.8 ns) and on 12 of 13 for invalid ones. On invalid
+- Its runtime validator is faster than ours on 10 of 13 fixtures for valid instances
+  (`small/config`: 152.9 ns vs our 164.3 ns) and on 12 of 13 for invalid ones. On invalid
   instances it also has lower peak heap on all 13.
 - Python, Ruby and WebAssembly bindings around the same core.
 - Builds on older compilers (MSRV 1.85; ours is 1.100).
@@ -49,8 +49,8 @@ For what json-schema-rs itself does, see the [README](README.md).
   default there.
 - Faster schema compile with lower peak heap, on all 13 fixtures.
 - Lower peak heap when validating valid instances, on all 13 fixtures (0.00 KiB on 12).
-- In the CLI tier, faster than `jsonschema-cli` on 11 of 12 shared fixtures for valid instances
-  and 10 of 12 for invalid ones, with lower peak RSS on all 12, and we load the
+- In the CLI tier, faster than `jsonschema-cli` on 9 of 12 shared fixtures for valid instances
+  and 11 of 12 for invalid ones, with lower peak RSS on all 12, and we load the
   `medium/package-json` resources that `jsonschema-cli` cannot take.
 
 Both libraries have custom keywords and formats, annotations, the standard output formats, async
@@ -80,7 +80,7 @@ another language.
 - A depth limit on evaluation; boon's recursion has none.
 - Faster schema compile and valid validation in-process, with lower peak heap, on all 13 fixtures.
 - In the CLI tier, faster on all 13 validate fixtures (valid and invalid), with lower peak RSS on
-  9 of 13.
+  9 of 13 for valid instances and 8 of 13 for invalid ones.
 
 **Compliance**: 100.00% of the required suite on all five drafts, same as ours. Optional suite:
 89.21% (ours 92.71%).
@@ -94,7 +94,7 @@ Apache-2.0 licence option.
 research report on it, so this section covers only the benchmark.
 
 - **Speed and memory**: it wins schema compile, time and peak heap, on all 12 fixtures it loads.
-  Validation is slower than ours on all 12, valid and invalid (`small/config`: 13.56 µs vs 192.8 ns).
+  Validation is slower than ours on all 12, valid and invalid (`small/config`: 13.28 µs vs 164.3 ns).
 - **Compatibility**: it cannot take the extra documents `medium/package-json` references.
 - **Compliance**: not measured; Bowtie does not run it.
 - **When to pick it**: you compile many schemas and validate each only a few times.
@@ -168,7 +168,7 @@ macro or a build step.
 
 **What it does that we don't**
 
-- The fastest codegen in the benchmark: it wins 8 of 12 fixtures, and is faster than ours on all 11
+- The fastest codegen in the benchmark: it wins 9 of 12 fixtures, and is faster than ours on all 11
   it passes, with lower peak heap on 9.
 - Tiny: about 850 lines of core logic.
 
@@ -213,7 +213,7 @@ benchmark.
   bigdecimal and more) behind features.
 - Reads `validator` and `garde` attributes for validation keywords.
 - `no_std`, and builds on older compilers (MSRV 1.74; ours is 1.100).
-- Faster on 7 of 11 shared fixtures in-process and 9 of 11 in the CLI tier.
+- Faster on 7 of 11 shared fixtures in-process and 10 of 11 in the CLI tier.
 - Lower peak heap in-process on 7 of 11 shared fixtures and lower peak RSS in the CLI tier on all
   11.
 
