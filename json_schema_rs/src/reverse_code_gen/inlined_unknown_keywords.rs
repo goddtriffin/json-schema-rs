@@ -25,12 +25,13 @@ use std::collections::BTreeMap;
 
 /// How the two readers of an inlined standalone read a keyword of one of its schemas: the
 /// model in 2020-12, and the document in the target's dialect, the way the converter reads it
-/// (subschema positions of 2020-12, else of the target's keyword table; `items` holds a list
-/// in the drafts before 2020-12). A value either reader may read as schemas is walked: a keyword
-/// that holds subschemas holds schemas, one that both define holds data (the target under the
-/// name the converter writes it as: `const` is a data `enum` on draft 4), and any other (one
-/// that the model or the target does not define, such as `examples` on draft 4) is unknown, its
-/// value a container read by content.
+/// (the subschema positions of [`subschema_position`]: 2020-12's, and the target's under the
+/// name the conversion writes a keyword as; `items` holds a list in the drafts before 2020-12).
+/// A value either reader may read as schemas is walked: a keyword that holds subschemas holds
+/// schemas, one that both define holds data (the target under the name the converter writes it
+/// as: `const` is a data `enum` on draft 4), and any other (one that the model or the target
+/// does not define, such as `examples` on draft 4) is unknown, its value a container read by
+/// content.
 #[derive(Clone, Copy)]
 pub(super) struct Reading {
     model: Dialect,
