@@ -230,12 +230,12 @@ impl CompiledSchema {
         &self,
         instance: &I,
     ) -> Result<Vec<Annotation>, Vec<ValidationError>> {
-        let (result, trace): (ValidationResult, Option<TraceRecord>) =
-            self.errors_and_trace(instance);
+        if self.annotations.is_empty() {
+            return self.validate_unlimited(instance).map(|()| Vec::new());
+        }
+        // The guard fired in the trace: the annotations are unknown, so its error is the result.
+        let (result, trace): (ValidationResult, TraceRecord) = self.trace_annotations(instance)?;
         result?;
-        let Some(trace) = trace else {
-            return Ok(Vec::new());
-        };
         Ok(kept_annotations(&trace)
             .into_iter()
             .filter_map(|(_, unit)| match &unit.kind {
@@ -257,8 +257,8 @@ impl CompiledSchema {
 
     /// Every error of `instance` (those of [`CompiledSchema::validate`] without `max_errors`)
     /// and, when the schema keeps annotations, the trace of the same evaluation: one pass
-    /// either way. Without annotations the trace would hold nothing to report, so the collect
-    /// mode runs instead.
+    /// unless the trace's depth guard fires. Without annotations the trace would hold nothing
+    /// to report, so the collect mode runs instead.
     fn errors_and_trace<I: Instance>(
         &self,
         instance: &I,
@@ -266,8 +266,14 @@ impl CompiledSchema {
         if self.annotations.is_empty() {
             return (self.validate_unlimited(instance), None);
         }
-        let (result, trace): (ValidationResult, TraceRecord) = self.trace_annotations(instance);
-        (result, Some(trace))
+        match self.trace_annotations(instance) {
+            Ok((result, trace)) => (result, Some(trace)),
+            // Error recovery, not a re-check: the trace runs every branch to the end, so its
+            // depth guard can fire where the collect mode's verdict stops first. The trace then
+            // says nothing, and the collect mode gives the verdict and errors, with no
+            // annotations.
+            Err(_) => (self.validate_unlimited(instance), None),
+        }
     }
 }
 

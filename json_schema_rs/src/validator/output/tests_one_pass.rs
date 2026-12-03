@@ -5,7 +5,7 @@
 //! Schema Test Suite (validation and annotation cases, every draft) covers the rest.
 
 use super::super::compiled::CompiledSchema;
-use super::super::error::ValidationError;
+use super::super::error::{ValidationError, ValidationErrorKind};
 use super::super::eval::{EVALUATIONS, TraceRecord};
 use super::{
     Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit, TraceKind,
@@ -41,7 +41,8 @@ fn reference_trace(compiled: &CompiledSchema, instance: &Value) -> Option<TraceR
     (valid && depth_exceeded.is_none()).then_some(trace)
 }
 
-/// [`CompiledSchema::evaluate`] in two passes.
+/// [`CompiledSchema::evaluate`] in two passes. `verbose` was always one pass (the verbose
+/// trace alone), so it has no reference: [`differences`] only counts its evaluations.
 fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: OutputFormat) -> Output {
     match format {
         OutputFormat::Flag => Output::Flag(FlagOutput {
@@ -74,7 +75,7 @@ fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: Outpu
                 |trace| detailed_annotations(&trace),
             )),
         },
-        OutputFormat::Verbose => compiled.evaluate(instance, OutputFormat::Verbose),
+        OutputFormat::Verbose => unreachable!("verbose has no two-pass reference"),
     }
 }
 
@@ -120,14 +121,31 @@ fn evaluations<T>(run: impl FnOnce() -> T) -> (T, usize) {
     (out, EVALUATIONS.with(std::cell::Cell::get) - before)
 }
 
+/// Whether the trace's depth guard fires on `instance` when the schema keeps annotations: then
+/// `basic` and `detailed` recover with a collect pass.
+fn trace_guard_fires(compiled: &CompiledSchema, instance: &Value) -> bool {
+    !compiled.annotations.is_empty() && compiled.trace_annotations(instance).is_err()
+}
+
 /// Every difference between the one-pass outputs of `instance` and the reference's, and a
-/// call that took more than one evaluation, described.
+/// call that took more evaluations than it should (one, or two for `basic` and `detailed`
+/// recovering from the trace's depth guard), described.
 fn differences(compiled: &CompiledSchema, instance: &Value) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let recovery: bool = trace_guard_fires(compiled, instance);
     for format in FORMATS {
         let (actual, passes): (Output, usize) = evaluations(|| compiled.evaluate(instance, format));
-        if passes != 1 {
+        let expected_passes: usize =
+            if recovery && matches!(format, OutputFormat::Basic | OutputFormat::Detailed) {
+                2
+            } else {
+                1
+            };
+        if passes != expected_passes {
             found.push(format!("{format:?} on {instance}: {passes} evaluations"));
+        }
+        if matches!(format, OutputFormat::Verbose) {
+            continue;
         }
         let expected: Output = reference_evaluate(compiled, instance, format);
         if actual != expected {
@@ -347,6 +365,22 @@ fn cases() -> Vec<(Value, Vec<Value>)> {
             json!({"not": {"anyOf": [{"type": "string"}, {"maximum": 3}]}, "title": "Not"}),
             vec![json!(4), json!(2), json!("s")],
         ),
+        (
+            json!({
+                "if": {"not": {"anyOf": [{"type": "string", "title": "S"}, {"maximum": 3, "title": "Small"}]},
+                       "title": "If"},
+                "then": {"minimum": 10, "title": "Then"},
+                "else": {"title": "Else", "not": {"const": "bad"}}
+            }),
+            vec![
+                json!(12),
+                json!(5),
+                json!(2),
+                json!("s"),
+                json!("bad"),
+                json!(null),
+            ],
+        ),
     ]
 }
 
@@ -376,6 +410,69 @@ fn outputs_equal_the_two_pass_reference_past_the_depth_limit() {
     let mut found: Vec<String> = Vec::new();
     for instance in [json!([[[1]]]), json!([[1]])] {
         found.extend(differences(&compiled, &instance));
+    }
+    assert_eq!(Vec::<String>::new(), found);
+}
+
+/// The trace runs every branch to the end, where the collect mode stops at a branch's verdict:
+/// on these schemas only the trace reaches the depth guard. The outputs still give the
+/// collect mode's verdict, as on `main`, and `annotations` the guard's error, as on `main`.
+#[test]
+fn the_trace_depth_guard_does_not_change_the_verdict() {
+    let instance: Value = json!([[[1]]]);
+    let mut found: Vec<String> = Vec::new();
+    for schema in [
+        json!({"title": "T", "anyOf": [{"type": "array"}, {"items": {"items": {"items": {}}}}]}),
+        json!({"title": "T", "not": {"type": "string", "items": {"items": {"items": {}}}}}),
+    ] {
+        let parsed: Schema = serde_json::from_value(schema.clone()).expect("test schema parses");
+        let registry: Registry<'static> = Registry::builder()
+            .build_owned(parsed)
+            .expect("test registry builds");
+        let compiled: CompiledSchema = CompiledSchema::builder()
+            .max_depth(Some(3))
+            .annotations(true)
+            .build(&registry)
+            .expect("test schema compiles");
+        let annotations: Result<Vec<Annotation>, Vec<ValidationError>> =
+            compiled.annotations(&instance);
+        let actual = (
+            trace_guard_fires(&compiled, &instance),
+            compiled.is_valid(&instance),
+            compiled.validate(&instance).is_ok(),
+            compiled.evaluate(&instance, OutputFormat::Basic),
+            compiled
+                .evaluate(&instance, OutputFormat::Detailed)
+                .is_valid(),
+            annotations.map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|error| {
+                        matches!(error.kind, ValidationErrorKind::DepthLimitExceeded { .. })
+                    })
+                    .collect::<Vec<bool>>()
+            }),
+        );
+        let expected = (
+            true,
+            true,
+            true,
+            Output::Basic(BasicOutput {
+                valid: true,
+                errors: Vec::new(),
+                annotations: Vec::new(),
+            }),
+            true,
+            Err(vec![true]),
+        );
+        if actual != expected {
+            found.push(format!("{schema}: {actual:?} != {expected:?}"));
+        }
+        found.extend(
+            differences(&compiled, &instance)
+                .into_iter()
+                .map(|d| format!("{schema}: {d}")),
+        );
     }
     assert_eq!(Vec::<String>::new(), found);
 }

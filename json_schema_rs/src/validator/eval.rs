@@ -638,16 +638,26 @@ impl CompiledSchema {
     /// Evaluates `instance` once in the trace mode for its annotations and its errors: the
     /// result [`CompiledSchema::validate_unlimited`] gives, and the trace of its subschemas and
     /// annotations.
+    ///
+    /// # Errors
+    ///
+    /// The depth guard's error alone, when it fired. The trace evaluates every `anyOf` / `oneOf` / `not`
+    /// branch to the end, where the collect mode stops a branch at its verdict, so the guard can
+    /// fire here on an instance the collect mode finds valid: the result then says nothing
+    /// about the instance.
     pub(crate) fn trace_annotations<I: Instance>(
         &self,
         instance: &I,
-    ) -> (ValidationResult, TraceRecord) {
+    ) -> Result<(ValidationResult, TraceRecord), Vec<ValidationError>> {
         let (valid, mut cx): (bool, Context) = self.traced(instance, false);
+        if let Some(error) = cx.depth_exceeded.take() {
+            return Err(vec![error]);
+        }
         let trace: TraceRecord = cx
             .trace
             .take()
             .map_or_else(TraceRecord::default, |trace| *trace);
-        (Self::collected(valid, cx), trace)
+        Ok((Self::collected(valid, cx), trace))
     }
 
     /// One evaluation of `instance` in the trace mode, `verbose` or not.

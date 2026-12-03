@@ -1914,7 +1914,10 @@ Spec: [2020-12 core §7.7](https://json-schema.org/draft/2020-12/draft-bhutton-j
   instance, which evaluates every valid instance twice, or tracing first and collecting only an
   invalid one, which evaluates every invalid instance twice. With annotations kept, an invalid
   instance in `basic` / `detailed` pays the trace instead of the cheaper collect mode: what a valid
-  instance pays, a bounded factor (AGENTS.md, *Priorities*).
+  instance pays, a bounded factor (AGENTS.md, *Priorities*). The one exception is error recovery: the
+  trace runs branches to the end, so its depth guard can fire where the collect mode's verdict stops
+  first. `basic` / `detailed` then run the collect mode for the verdict and errors, with no annotations,
+  and `annotations` returns the guard's error.
 - **Only `verbose` records errors and passing assertions as units** (a runtime flag of the trace): no
   other output reads them.
 - **The kept rule:** an annotation is kept when every subschema unit above it passed (§7.7.1.2: a failing
