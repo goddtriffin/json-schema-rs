@@ -20190,6 +20190,167 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A string schema under `x-defs`, which `a` refs, whose `prefixItems` (or `items`) holds
+    /// `value`, a ref (or a list of one) to the string schema `T` beside it.
+    fn items_ref_under_unknown_keyword(
+        keyword: &str,
+        value: &serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "x-defs": {"R": {"type": "string", keyword: value}, "T": {"type": "string"}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        })
+    }
+
+    /// For each of [`UNKNOWN_KEYWORD_TARGETS`]: the refs that dangle in the model and in the
+    /// document of `standalone` inlined as the root property `s`.
+    fn dangling_on_every_target(standalone: &serde_json::Value) -> Vec<[Vec<String>; 2]> {
+        unknown_keyword_outcomes(standalone, &[])
+            .into_iter()
+            .map(|(_, dangling): UnknownKeywordOutcome| dangling)
+            .collect()
+    }
+
+    /// A `prefixItems` written as one schema (invalid 2020-12) holds no schema for the model,
+    /// but the document writes it as the `items` of drafts 4 to 2019-09, a schema there, so its
+    /// ref moves with the standalone on every target.
+    #[test]
+    fn a_prefix_items_written_as_one_schema_under_an_unknown_keyword_leaves_no_ref_dangling() {
+        let expected: Vec<[Vec<String>; 2]> =
+            vec![[Vec::new(), Vec::new()]; UNKNOWN_KEYWORD_TARGETS.len()];
+        let actual: Vec<[Vec<String>; 2]> =
+            dangling_on_every_target(&items_ref_under_unknown_keyword(
+                "prefixItems",
+                &serde_json::json!({"$ref": "#/x-defs/T"}),
+            ));
+        assert_eq!(expected, actual);
+    }
+
+    /// The document of [`items_ref_under_unknown_keyword`] on drafts 4 to 2019-09 holds the
+    /// one-schema `prefixItems` as `items`, its ref moved to the inlined definition.
+    #[test]
+    fn a_prefix_items_written_as_one_schema_under_an_unknown_keyword_is_an_items_in_the_document() {
+        let targets: [(TargetDialect, &str); 4] = [
+            (TargetDialect::Draft201909, "$defs"),
+            (TargetDialect::Draft07, "definitions"),
+            (TargetDialect::Draft06, "definitions"),
+            (TargetDialect::Draft04, "definitions"),
+        ];
+        let expected: Vec<serde_json::Value> = targets
+            .iter()
+            .map(|(_, container): &(TargetDialect, &str)| {
+                serde_json::json!({
+                    "type": "string",
+                    "items": {"$ref": format!("#/{container}/Inlined/x-defs/T")}
+                })
+            })
+            .collect();
+        let actual: Vec<serde_json::Value> = targets
+            .iter()
+            .map(|(dialect, container): &(TargetDialect, &str)| {
+                inlined_beside_root_property(
+                    *dialect,
+                    items_ref_under_unknown_keyword(
+                        "prefixItems",
+                        &serde_json::json!({"$ref": "#/x-defs/T"}),
+                    ),
+                )
+                .to_value()[*container]["Inlined"]["x-defs"]["R"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The opposite shapes: `prefixItems` as a list of one schema (2020-12's own), and `items`
+    /// as one schema or a list of one (draft 4 to 2019-09's tuple), leave no ref dangling on any
+    /// target either.
+    #[test]
+    fn items_and_prefix_items_of_any_shape_under_an_unknown_keyword_leave_no_ref_dangling() {
+        let reference: serde_json::Value = serde_json::json!({"$ref": "#/x-defs/T"});
+        let standalones: [serde_json::Value; 3] = [
+            items_ref_under_unknown_keyword("prefixItems", &serde_json::json!([reference])),
+            items_ref_under_unknown_keyword("items", &reference),
+            items_ref_under_unknown_keyword("items", &serde_json::json!([reference])),
+        ];
+        let expected: Vec<Vec<[Vec<String>; 2]>> =
+            vec![vec![[Vec::new(), Vec::new()]; UNKNOWN_KEYWORD_TARGETS.len()]; standalones.len()];
+        let actual: Vec<Vec<[Vec<String>; 2]>> =
+            standalones.iter().map(dangling_on_every_target).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A tuple of one string under `x-defs` keeps its verdicts on every target, its
+    /// `prefixItems` a list as 2020-12 writes it.
+    #[test]
+    fn a_prefix_items_list_under_an_unknown_keyword_keeps_its_verdicts_on_every_target() {
+        let expected: Vec<UnknownKeywordOutcome> = agreeing_outcomes(&[true, true, false]);
+        let actual: Vec<UnknownKeywordOutcome> = unknown_keyword_outcomes(
+            &serde_json::json!({
+                "x-defs": {
+                    "R": {"type": "array", "prefixItems": [{"$ref": "#/x-defs/T"}]},
+                    "T": {"type": "string"}
+                },
+                "properties": {"a": {"$ref": "#/x-defs/R"}}
+            }),
+            &[
+                serde_json::json!({"a": ["s"]}),
+                serde_json::json!({"a": ["s", 1]}),
+                serde_json::json!({"a": [1]}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Root conversion reads a one-schema `prefixItems` under an unknown keyword as the target
+    /// does too: its ref into `$defs` follows the container to `definitions` on drafts 4 to 7,
+    /// and the keyword it enters (`x-other`) is converted (`const` is an `enum` on draft 4).
+    #[test]
+    fn a_prefix_items_written_as_one_schema_under_an_unknown_keyword_converts_at_the_root() {
+        let root: serde_json::Value = serde_json::json!({
+            "$defs": {"T": {"type": "string"}},
+            "x-defs": {"R": {"prefixItems": {"$ref": "#/$defs/T"}}, "S": {"prefixItems": {"$ref": "#/x-other/C"}}},
+            "x-other": {"C": {"const": 1}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}, "b": {"$ref": "#/x-defs/S"}}
+        });
+        let targets: [(TargetDialect, &str, &str); 4] = [
+            (TargetDialect::Draft201909, "$defs", "const"),
+            (TargetDialect::Draft07, "definitions", "const"),
+            (TargetDialect::Draft06, "definitions", "const"),
+            (TargetDialect::Draft04, "definitions", "enum"),
+        ];
+        let expected: Vec<(Vec<String>, serde_json::Value, serde_json::Value)> = targets
+            .iter()
+            .map(|(_, container, constant): &(TargetDialect, &str, &str)| {
+                let constant_value: serde_json::Value = if *constant == "enum" {
+                    serde_json::json!([1])
+                } else {
+                    serde_json::json!(1)
+                };
+                (
+                    Vec::new(),
+                    serde_json::json!({"items": {"$ref": format!("#/{container}/T")}}),
+                    serde_json::json!({*constant: constant_value}),
+                )
+            })
+            .collect();
+        let actual: Vec<(Vec<String>, serde_json::Value, serde_json::Value)> = targets
+            .iter()
+            .map(|(dialect, _, _): &(TargetDialect, &str, &str)| {
+                let document: serde_json::Value = SchemaGenerator::new(settings_for(*dialect))
+                    .into_root_schema(serde_json::from_value(root.clone()).expect("a schema"))
+                    .expect("generated")
+                    .to_value();
+                (
+                    dangling_refs(&document),
+                    document["x-defs"]["R"].clone(),
+                    document["x-other"]["C"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// A ref from a resource under an unknown keyword into that resource's own `$defs` names
     /// the container the target reads (`definitions` on draft 4-7).
     #[test]

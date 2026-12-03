@@ -118,11 +118,17 @@ pub(super) fn table_defines(version: Option<SpecVersion>, keyword: &str) -> bool
 
 /// The keyword the conversion writes `key`, of a schema converted from `source`, as in the
 /// target whose keyword table is `version`'s (none: `OpenAPI` 3.0's): `const` is an `enum` on
-/// draft 4 and `OpenAPI` 3.0, `examples` an `example` on `OpenAPI` 3.0, and `dependentRequired`
-/// (from a draft with `dependentSchemas`) part of `dependencies` on drafts 4 to 7. Any other
-/// keyword keeps its name.
+/// draft 4 and `OpenAPI` 3.0, `examples` an `example` on `OpenAPI` 3.0, `dependentRequired`
+/// (from a draft with `dependentSchemas`) part of `dependencies` on drafts 4 to 7, and
+/// `prefixItems` an `items` on drafts 4 to 2019-09. Any other keyword keeps its name.
 pub(super) fn written_as(key: &str, source: Dialect, version: Option<SpecVersion>) -> &str {
     match key {
+        "prefixItems"
+            if version.is_some_and(|version: SpecVersion| !table_defines(Some(version), key))
+                && source.keyword(key).is_some() =>
+        {
+            "items"
+        }
         "const" if matches!(version, None | Some(SpecVersion::Draft04)) => "enum",
         "examples" if version.is_none() => "example",
         "dependentRequired"
@@ -154,21 +160,35 @@ pub(super) fn entered_data(target: TargetDialect, source: Source, key: &str) -> 
     }
 }
 
-/// Where `key` holds subschemas in a schema written in `source`, else in the target's keyword
-/// table `target_table` (the conversion writes `additionalItems`, which 2020-12 lacks).
+/// Where `key` holds subschemas for either reader of a schema written in `source`: `source`
+/// itself, and the target's keyword table `target_table`, which reads it under the name the
+/// conversion writes it as ([`written_as`]). The target reads 2020-12's `prefixItems` as an
+/// `items`, a schema or a list, whatever its shape, and it defines `additionalItems`, which
+/// 2020-12 lacks. Where both hold subschemas at different positions, a value either one reads
+/// as schemas is read as schemas: one schema or a list.
 pub(super) fn subschema_position(
     key: &str,
     source: Dialect,
     target_table: Option<Dialect>,
 ) -> Option<SubschemaPosition> {
-    source
-        .keyword(key)
-        .and_then(|keyword| keyword.subschemas)
-        .or_else(|| {
-            target_table?
-                .keyword(key)
-                .and_then(|keyword| keyword.subschemas)
-        })
+    let position = |table: Dialect, key: &str| -> Option<SubschemaPosition> {
+        table.keyword(key).and_then(|keyword| keyword.subschemas)
+    };
+    let read: Option<SubschemaPosition> = position(source, key);
+    let written: Option<SubschemaPosition> = target_table.and_then(|table: Dialect| {
+        position(table, written_as(key, source, Some(table.spec_version)))
+    });
+    match (read, written) {
+        (Some(read), Some(written))
+            if read != written
+                && read != SubschemaPosition::Map
+                && written != SubschemaPosition::Map =>
+        {
+            Some(SubschemaPosition::SingleOrArray)
+        }
+        (Some(read), _) => Some(read),
+        (None, written) => written,
+    }
 }
 
 /// Whether `key`, holding subschemas at `position`, holds a list of them when its value is an

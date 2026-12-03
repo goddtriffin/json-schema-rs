@@ -3113,7 +3113,10 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   keyword measured no gain, so refs are indexed as they come.
 - **`inline_subschema` rewrites refs inside the unknown keywords a ref enters**, by the same rule
   (`inlined_unknown_keywords`), since the registry follows them. Inside, keywords are read for both readers
-  (the 2020-12 model and the target document): a keyword either dialect walks for schemas is walked. So refs in
+  (the 2020-12 model and the target document): a keyword either dialect walks for schemas is walked, the target
+  reading it under the name the conversion writes it as. 2020-12's `prefixItems` is the `items` of drafts 4 to
+  2019-09, one schema or a list, so a `prefixItems` written as one schema (invalid 2020-12, no schema to the
+  model) is walked too; the converter and the ref-tail walk share this reading (`subschema_position`). So refs in
   OpenAPI 3.0's `example` are rewritten, which changes data in the 3.0 document but no verdict, and the model
   needs it. A `$ref` in data (`default`, an `x-` value no ref enters) stays as written. Rejected: rewriting
   every `$ref` under every unknown keyword (rewrites data); generating the standalone at the root (no
