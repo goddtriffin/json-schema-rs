@@ -41,6 +41,27 @@ body:not(:has(.pg)) {
   padding: 6px 16px;
 }
 
+// The four buttons sit on one row where they fit. Below that, a wrapping row would leave one alone
+// on the last line, so they go two by two in equal columns, then one per row on the narrowest phones.
+@media (max-width: 599px) {
+  .cta {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .cta .button {
+    justify-content: center;
+    font-size: 14px;
+    padding: 6px 10px;
+  }
+}
+
+@media (max-width: 379px) {
+  .cta {
+    grid-template-columns: 1fr;
+  }
+}
+
 .code {
   background: var(--surface);
   border: 1px solid var(--border);
