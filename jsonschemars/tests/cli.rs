@@ -2065,7 +2065,7 @@ pub struct Root {
 
 #[test]
 fn cli_generate_rust_digit_led_and_punctuation_keys() {
-    let schema_json: &str = r#"{"type":"object","properties":{"1 a":{"type":"string"},"2.b":{"type":"string"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"}}}"#;
+    let schema_json: &str = r#"{"type":"object","properties":{"1 a":{"type":"string"},"1B":{"type":"string"},"2FaB":{"type":"string"},"2.b":{"type":"string"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"}}}"#;
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let schema_path = temp_dir.path().join("schema.json");
     std::fs::write(&schema_path, schema_json).expect("write schema");
@@ -2102,8 +2102,12 @@ pub struct Root {
     pub empty0: Option<String>,
     #[serde(rename = "1 a", skip_serializing_if = "Option::is_none")]
     pub field_1_a: Option<String>,
+    #[serde(rename = "1B", skip_serializing_if = "Option::is_none")]
+    pub field_1b: Option<String>,
     #[serde(rename = "2.b", skip_serializing_if = "Option::is_none")]
     pub field_2_b: Option<String>,
+    #[serde(rename = "2FaB", skip_serializing_if = "Option::is_none")]
+    pub field_2fa_b: Option<String>,
     #[serde(rename = "_1a", skip_serializing_if = "Option::is_none")]
     pub field_1a: Option<String>,
     #[serde(rename = "__", skip_serializing_if = "Option::is_none")]

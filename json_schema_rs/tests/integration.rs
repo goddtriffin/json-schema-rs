@@ -1114,7 +1114,7 @@ pub struct Root {
 
 #[test]
 fn integration_parse_and_generate_digit_led_and_punctuation_keys() {
-    let json: &str = r#"{"type":"object","properties":{"1 a":{"type":"string"},"2.b":{"type":"string"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"}}}"#;
+    let json: &str = r#"{"type":"object","properties":{"1 a":{"type":"string"},"1B":{"type":"string"},"2FaB":{"type":"string"},"2.b":{"type":"string"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"}}}"#;
     let schema: Schema = Schema::try_from(json).expect("parse schema");
     let code_gen_settings: CodeGenSettings = CodeGenSettings::builder()
         .self_validating(false)
@@ -1133,8 +1133,12 @@ pub struct Root {
     pub empty0: Option<String>,
     #[serde(rename = "1 a", skip_serializing_if = "Option::is_none")]
     pub field_1_a: Option<String>,
+    #[serde(rename = "1B", skip_serializing_if = "Option::is_none")]
+    pub field_1b: Option<String>,
     #[serde(rename = "2.b", skip_serializing_if = "Option::is_none")]
     pub field_2_b: Option<String>,
+    #[serde(rename = "2FaB", skip_serializing_if = "Option::is_none")]
+    pub field_2fa_b: Option<String>,
     #[serde(rename = "_1a", skip_serializing_if = "Option::is_none")]
     pub field_1a: Option<String>,
     #[serde(rename = "__", skip_serializing_if = "Option::is_none")]
@@ -1316,9 +1320,9 @@ fn assert_cargo_build_workspace(workspace_root: &Path) {
 /// The strictest lint set a consumer can reasonably turn on, which generated code must pass:
 /// every clippy group but `nursery` (`cargo` checks package metadata, not code), the common
 /// restriction lints, `allow_attributes` and `unfulfilled_lint_expectations` forbidden (so
-/// generated code may not rely on silencing a lint), `unsafe_code` forbidden and `unused`
-/// denied.
-const STRICT_LINTS: [&str; 32] = [
+/// generated code may not rely on silencing a lint), `unsafe_code` forbidden, and `unused` and
+/// `nonstandard_style` (`non_snake_case` on field names) denied.
+const STRICT_LINTS: [&str; 34] = [
     "-D",
     "clippy::all",
     "-D",
@@ -1331,6 +1335,8 @@ const STRICT_LINTS: [&str; 32] = [
     "unsafe_code",
     "-D",
     "unused",
+    "-D",
+    "nonstandard_style",
     "-F",
     "clippy::unwrap_used",
     "-F",
@@ -3724,19 +3730,22 @@ fn main() {
         }
         "awkward_names_round_trip" => {
             // Keys and values no Rust identifier can spell (leading digit, space, punctuation,
-            // leading `_`, non-ASCII, keyword, case collision) keep their JSON names through
-            // `rename`, so an instance reads and writes back unchanged.
-            let schema_json = r#"{"type":"object","properties":{"1 a":{"type":"string"},"2.b":{"type":"integer"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"},"é":{"type":"string"},"type":{"type":"string"},"a":{"type":"string"},"A":{"type":"string"},"kinds":{"type":"array","items":{"enum":["a","A","a0","1 a","Self","__"]}}},"required":["1 a","kinds"]}"#;
+            // leading `_`, non-ASCII, keyword, case collision, digit-led capitals) keep their
+            // JSON names through `rename`, so an instance reads and writes back unchanged.
+            let schema_json = r#"{"type":"object","properties":{"1 a":{"type":"string"},"1B":{"type":"string"},"2FaB":{"type":"string"},"2.b":{"type":"integer"},"_1a":{"type":"string"},"__":{"type":"string"},"!!":{"type":"string"},"é":{"type":"string"},"type":{"type":"string"},"a":{"type":"string"},"A":{"type":"string"},"kinds":{"type":"array","items":{"enum":["a","A","a0","1 a","Self","__"]}}},"required":["1 a","kinds"]}"#;
             let main_rs = r#"fn main() {
     let input: serde_json::Value = serde_json::json!({
-        "1 a": "x", "2.b": 2, "_1a": "y", "__": "z", "!!": "w", "é": "v", "type": "t",
-        "a": "lower", "A": "upper", "kinds": ["a", "A", "a0", "1 a", "Self", "__"]
+        "1 a": "x", "1B": "b", "2FaB": "f", "2.b": 2, "_1a": "y", "__": "z", "!!": "w",
+        "é": "v", "type": "t", "a": "lower", "A": "upper",
+        "kinds": ["a", "A", "a0", "1 a", "Self", "__"]
     });
     let root: compile_test::Root = serde_json::from_value(input.clone()).unwrap();
     let expected: (serde_json::Value, compile_test::Root) = (
         input,
         compile_test::Root {
             field_1_a: "x".to_string(),
+            field_1b: Some("b".to_string()),
+            field_2fa_b: Some("f".to_string()),
             field_2_b: Some(2),
             field_1a: Some("y".to_string()),
             empty1: Some("z".to_string()),
