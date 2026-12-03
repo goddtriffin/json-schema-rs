@@ -3229,6 +3229,23 @@ Serde's representations, variants in declaration order.
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve
   against.
 
+### `#[json_schema]` keys
+
+- **Each position takes exactly the keys the derive reads there**; anything else is a compile error at the
+  key: an unknown or misspelled key, a key that would do nothing where it sits (`one_of` on a struct, `one_of`
+  or `flatten_single_entry` on an enum that is not `#[serde(untagged)]`, a constraint on a newtype's field
+  instead of the newtype, `title` on a `from` type, whose schema is the source type's), a key given twice, or
+  a value of the wrong type (at the value). A silently ignored key is a typo that hides, as with codegen's
+  customization keys. Every problem in the input is reported at once.
+- **The error lists the position's keys.** For a key valid at another position it says where the key applies
+  (`min_length` applies to newtype structs and named fields); otherwise it **suggests the nearest** by optimal
+  string alignment distance (a swap of two adjacent characters is one edit), within one edit per three
+  characters, so `titel`, `min_lenght` and `minLength` get a suggestion and an unrelated word does not. It is
+  a few lines, so no dependency.
+- **Checked by syntax, not by use**: a field serde skips or a `from` type's field is checked like any other,
+  so a typo fails even where it would have no effect today. The `Deserialize` derive shares the attribute,
+  reads only `crate` and leaves the rest to `ToJsonSchema`, since a type usually derives both.
+
 ### Expansion shape: constant code per type
 
 Forward codegen puts the derive on every generated type, and generated objects can be very wide, so the

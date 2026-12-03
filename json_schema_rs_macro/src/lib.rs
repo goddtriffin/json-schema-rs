@@ -92,7 +92,9 @@
 //! does (`#[serde(rename = "...")]` on a field or variant, else its name under the container's
 //! `#[serde(rename_all = "...")]`). `#[json_schema(...)]` on the container sets its `title`,
 //! `description` (else the doc comments), `comment` and `id`, and `crate`, the library's path
-//! (default `::json_schema_rs`).
+//! (default `::json_schema_rs`). A key the derive does not take where it is written (on the
+//! container, a field or a variant), a key given twice, or a value of the wrong type is a compile
+//! error at that key or value, which lists the keys that position takes and suggests the nearest.
 
 mod derive;
 mod deserialize;
