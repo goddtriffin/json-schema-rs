@@ -10,13 +10,14 @@
 //! (§12.4.3), and the causes of an `anyOf` / `oneOf` failure nest under its own unit. Rendering
 //! is iterative, so no depth of errors or causes can overflow the stack.
 //!
-//! Annotations and `verbose` come from the evaluator's trace (see [`CompiledSchema::trace`]),
+//! Annotations and `verbose` come from the evaluator's trace (see
+//! [`CompiledSchema::trace_annotations`] and [`CompiledSchema::trace_verbose`]),
 //! which records every subschema evaluated, with its errors and annotations, as a tree in
 //! evaluation order. An annotation is kept when its subschema and every subschema above it
 //! passed (2020-12 core §7.7.1.2); `verbose` renders the whole tree.
 
 use super::compiled::CompiledSchema;
-use super::error::{ValidationError, ValidationErrorKind};
+use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::eval::{TraceKind, TraceRecord, TraceUnit, UnitLocations};
 use super::instance::Instance;
 use crate::json_pointer::{self, JsonPointer};
@@ -168,16 +169,16 @@ impl CompiledSchema {
             OutputFormat::Flag => Output::Flag(FlagOutput {
                 valid: self.is_valid(instance),
             }),
-            OutputFormat::Basic => match self.validate_unlimited(instance) {
-                Err(errors) => Output::Basic(BasicOutput {
+            OutputFormat::Basic => match self.errors_and_trace(instance) {
+                (Err(errors), _) => Output::Basic(BasicOutput {
                     valid: false,
                     errors: basic(&errors),
                     annotations: Vec::new(),
                 }),
-                Ok(()) => Output::Basic(BasicOutput {
+                (Ok(()), trace) => Output::Basic(BasicOutput {
                     valid: true,
                     errors: Vec::new(),
-                    annotations: self.kept_trace(instance).map_or_else(Vec::new, |trace| {
+                    annotations: trace.map_or_else(Vec::new, |trace| {
                         kept_annotations(&trace)
                             .into_iter()
                             .map(|(_, unit)| annotation_unit(unit))
@@ -185,9 +186,9 @@ impl CompiledSchema {
                     }),
                 }),
             },
-            OutputFormat::Detailed => match self.validate_unlimited(instance) {
-                Err(errors) => Output::Detailed(detailed(&errors)),
-                Ok(()) => Output::Detailed(self.kept_trace(instance).map_or_else(
+            OutputFormat::Detailed => match self.errors_and_trace(instance) {
+                (Err(errors), _) => Output::Detailed(detailed(&errors)),
+                (Ok(()), trace) => Output::Detailed(trace.map_or_else(
                     || OutputUnit {
                         valid: true,
                         ..branch_unit()
@@ -197,7 +198,7 @@ impl CompiledSchema {
             },
             OutputFormat::Verbose => {
                 let (_, trace, depth_exceeded): (bool, TraceRecord, Option<ValidationError>) =
-                    self.trace(instance);
+                    self.trace_verbose(instance);
                 // Cut short, the trace says nothing reliable: the guard's error alone.
                 if let Some(error) = depth_exceeded {
                     return Output::Verbose(detailed(&[error]));
@@ -229,17 +230,12 @@ impl CompiledSchema {
         &self,
         instance: &I,
     ) -> Result<Vec<Annotation>, Vec<ValidationError>> {
-        if self.annotations.is_empty() {
-            return self.validate_unlimited(instance).map(|()| Vec::new());
-        }
-        let (valid, trace, depth_exceeded): (bool, TraceRecord, Option<ValidationError>) =
-            self.trace(instance);
-        if let Some(error) = depth_exceeded {
-            return Err(vec![error]);
-        }
-        if !valid {
-            return self.validate_unlimited(instance).map(|()| Vec::new());
-        }
+        let (result, trace): (ValidationResult, Option<TraceRecord>) =
+            self.errors_and_trace(instance);
+        result?;
+        let Some(trace) = trace else {
+            return Ok(Vec::new());
+        };
         Ok(kept_annotations(&trace)
             .into_iter()
             .filter_map(|(_, unit)| match &unit.kind {
@@ -259,15 +255,19 @@ impl CompiledSchema {
             .collect())
     }
 
-    /// The trace of a valid `instance`, when the schema keeps annotations (without them the
-    /// trace of a valid instance holds nothing to report).
-    fn kept_trace<I: Instance>(&self, instance: &I) -> Option<TraceRecord> {
+    /// Every error of `instance` (those of [`CompiledSchema::validate`] without `max_errors`)
+    /// and, when the schema keeps annotations, the trace of the same evaluation: one pass
+    /// either way. Without annotations the trace would hold nothing to report, so the collect
+    /// mode runs instead.
+    fn errors_and_trace<I: Instance>(
+        &self,
+        instance: &I,
+    ) -> (ValidationResult, Option<TraceRecord>) {
         if self.annotations.is_empty() {
-            return None;
+            return (self.validate_unlimited(instance), None);
         }
-        let (valid, trace, depth_exceeded): (bool, TraceRecord, Option<ValidationError>) =
-            self.trace(instance);
-        (valid && depth_exceeded.is_none()).then_some(trace)
+        let (result, trace): (ValidationResult, TraceRecord) = self.trace_annotations(instance);
+        (result, Some(trace))
     }
 }
 
@@ -629,6 +629,9 @@ fn branch_unit() -> OutputUnit {
         annotations: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests_one_pass;
 
 #[cfg(test)]
 mod tests {
