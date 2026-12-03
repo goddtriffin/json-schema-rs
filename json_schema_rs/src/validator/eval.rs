@@ -21,8 +21,8 @@
 
 use super::compiled::{
     CompiledCustomKeyword, CompiledSchema, Contains, CustomKeywordId, DynamicRef, EnumId, EnumList,
-    Keyword, KnownProperties, Kw, Node, NodeAnnotations, NodeId, Pattern, Pick, PrefixItems,
-    RegexId, Required, Union, UserFormat, UserFormatId,
+    Keyword, KnownProperties, Kw, Node, NodeAnnotation, NodeAnnotations, NodeId, Pattern, Pick,
+    PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
 };
 use super::content::{Content, ContentFailure};
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
@@ -272,12 +272,7 @@ impl Context {
     /// in the error list otherwise.
     fn record<M: Mode>(&mut self, error: ValidationError) {
         if M::TRACE && self.trace().verbose {
-            let trace: &mut TraceRecord = self.trace();
-            let parent: Option<usize> = trace.current;
-            trace.units.push(TraceUnit {
-                parent,
-                kind: TraceKind::Error(error),
-            });
+            self.trace().push(TraceKind::Error(error));
         } else {
             self.errors.push(error);
             if M::LIMITED && self.errors.len() >= self.limit {
@@ -349,10 +344,18 @@ impl Mode for Trace {
 
 /// What the trace mode records: every subschema evaluated and each annotation, in evaluation
 /// order, each unit after its parent; in the verbose trace, also each error and each assertion
-/// that passed.
+/// that passed. A unit holds only its own step (see [`UnitStep`]): its locations are read from
+/// its chain of parents when it is rendered (see [`Locator`]), so units that are never rendered
+/// cost no pointer or URI.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is independent state the evaluation saves and restores on its own"
+)]
 pub(crate) struct TraceRecord {
     pub(crate) units: Vec<TraceUnit>,
+    /// The member names and schema names the units' steps hold, end to end.
+    names: String,
     /// Whether errors and passing assertions are units (the `verbose` output). Otherwise errors
     /// go to the error list, exactly as the collect mode builds it, so one evaluation gives both
     /// the annotations and the errors.
@@ -363,6 +366,85 @@ pub(crate) struct TraceRecord {
     /// [`NodeAnnotations::applicators`]): set by [`CompiledSchema::eval_traced`] and read
     /// once, before any nested evaluation, by [`CompiledSchema::keywords_traced`].
     applicators: bool,
+    /// Outside the verbose trace: whether the current error scope (the evaluation, or the
+    /// branch [`CompiledSchema::branch`] sets aside) holds an error. Its subschema then fails,
+    /// so nothing it records from there on can be kept, and nothing is recorded.
+    failed: bool,
+    /// Outside the verbose trace: whether a subschema above records nothing (it was entered
+    /// after its scope failed, or it does not annotate), so nothing under it is recorded.
+    quiet: bool,
+    /// Outside the verbose trace: whether the errors of the current branch are dropped (`not`,
+    /// `if`, `contains`, `propertyNames`, an `anyOf` / `oneOf` branch whose causes go unused),
+    /// so they are not built.
+    discard: bool,
+}
+
+impl TraceRecord {
+    /// Whether a unit made now is recorded: always in the verbose trace, otherwise only while
+    /// it can be kept.
+    fn records(&self) -> bool {
+        self.verbose || !(self.failed || self.quiet)
+    }
+
+    /// Records that an error of the current scope was found; whether it is built.
+    fn error_found(&mut self) -> bool {
+        if self.verbose {
+            return true;
+        }
+        self.failed = true;
+        !self.discard
+    }
+
+    /// Copies `name` into [`TraceRecord::names`] for a step.
+    fn name(&mut self, name: &str) -> Segment {
+        let start: usize = self.names.len();
+        self.names.push_str(name);
+        Segment::Name(start, self.names.len())
+    }
+
+    /// The step of a unit entered through `step` (see [`UnitStep`]).
+    fn step(&mut self, step: Step<'_>) -> UnitStep {
+        let (instance, via, target): (Option<Segment>, Option<Via<'_>>, Option<(NodeId, Kw)>) =
+            match step {
+                Step::Root => (None, None, None),
+                Step::Key(key, via) => (Some(self.name(key)), Some(via), None),
+                Step::Index(index, via) => (Some(Segment::Index(index)), Some(via), None),
+                Step::InPlace(via) => (None, Some(via), None),
+                Step::Ref {
+                    target, keyword, ..
+                } => (None, None, Some((target, keyword))),
+            };
+        let member: Segment = instance.unwrap_or(Segment::Name(0, 0));
+        let schema: [Option<Segment>; 2] = match (via, target) {
+            (_, Some((_, keyword))) | (Some(Via::Keyword(keyword)), None) => {
+                [Some(Segment::Kw(keyword)), None]
+            }
+            (None | Some(Via::None), None) => [None, None],
+            (Some(Via::Member(keyword)), None) => [Some(Segment::Kw(keyword)), Some(member)],
+            (Some(Via::Index(keyword, index)), None) => [
+                Some(Segment::Kw(keyword)),
+                Some(Segment::Index(index as usize)),
+            ],
+            (Some(Via::Name(keyword, name)), None) => {
+                [Some(Segment::Kw(keyword)), Some(self.name(name))]
+            }
+            (Some(Via::Pattern(id)), None) => [
+                Some(Segment::Kw(Kw::PatternProperties)),
+                Some(Segment::Pattern(id)),
+            ],
+        };
+        UnitStep {
+            instance,
+            schema,
+            target: target.map(|(target, _)| target),
+        }
+    }
+
+    /// Pushes a unit under the current subschema.
+    fn push(&mut self, kind: TraceKind) {
+        let parent: Option<usize> = self.current;
+        self.units.push(TraceUnit { parent, kind });
+    }
 }
 
 /// The errors of an instance, found as they are taken (see [`CompiledSchema::iter_errors`]).
@@ -444,18 +526,51 @@ pub(crate) enum TraceKind {
     Subschema {
         valid: bool,
         annotates: bool,
-        locations: UnitLocations,
+        step: UnitStep,
     },
     /// An error of a keyword of the parent subschema.
     Error(ValidationError),
     /// An assertion keyword of the parent subschema that passed.
-    Pass(UnitLocations),
+    Pass(KeywordName),
     /// An annotation of a keyword of the parent subschema.
-    Annotation {
-        keyword: Box<str>,
-        value: Value,
-        locations: UnitLocations,
-    },
+    Annotation(AnnotationSource),
+}
+
+/// The one frame of [`Location`] that entered a subschema unit, its parent unit's location
+/// being the frame above (every subschema is entered one frame below the one that applies it):
+/// the instance segment, the schema segments (root side first), and a reference's target.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnitStep {
+    instance: Option<Segment>,
+    schema: [Option<Segment>; 2],
+    target: Option<NodeId>,
+}
+
+/// One segment of a [`UnitStep`].
+#[derive(Debug, Clone, Copy)]
+enum Segment {
+    Kw(Kw),
+    /// A range of [`TraceRecord::names`].
+    Name(usize, usize),
+    Index(usize),
+    /// A `patternProperties` pattern.
+    Pattern(RegexId),
+}
+
+/// The name of a keyword that passed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KeywordName {
+    Kw(Kw),
+    Custom(CustomKeywordId),
+}
+
+/// Where an annotation's keyword and value are.
+#[derive(Debug)]
+pub(crate) enum AnnotationSource {
+    /// The annotation at this index of a node's [`NodeAnnotations::keywords`].
+    Node(NodeId, usize),
+    /// An applicator's annotation, computed during evaluation.
+    Applicator(Kw, Value),
 }
 
 /// Where a unit sits: the locations of its keyword (or of its subschema).
@@ -468,6 +583,84 @@ pub(crate) struct UnitLocations {
     pub(crate) instance_location: JsonPointer,
     pub(crate) keyword_location: JsonPointer,
     pub(crate) absolute_keyword_location: Option<String>,
+}
+
+/// Renders the locations of a trace's units: those [`CompiledSchema::locations`] gave where
+/// each unit was made, read from the steps of its chain of subschema units.
+pub(crate) struct Locator<'a> {
+    schema: &'a CompiledSchema,
+    pub(crate) trace: &'a TraceRecord,
+}
+
+impl<'a> Locator<'a> {
+    pub(crate) fn new(schema: &'a CompiledSchema, trace: &'a TraceRecord) -> Self {
+        Self { schema, trace }
+    }
+
+    /// The keyword and value of annotation `source`.
+    pub(crate) fn annotation(&self, source: &'a AnnotationSource) -> (&'a str, &'a Value) {
+        self.schema.annotation(source)
+    }
+
+    /// The locations of unit `unit`. Walking the chain for each unit measured faster than
+    /// rendering each subschema's once from its parent's: appending to a cloned pointer
+    /// allocates more than building it whole.
+    pub(crate) fn locations(&self, unit: usize) -> UnitLocations {
+        let (schema, trace): (&CompiledSchema, &TraceRecord) = (self.schema, self.trace);
+        let TraceUnit { parent, kind } = &trace.units[unit];
+        let (keyword, subschema): (Option<&str>, Option<usize>) = match kind {
+            TraceKind::Subschema { .. } => (None, Some(unit)),
+            TraceKind::Pass(name) => (Some(schema.keyword_name(*name)), *parent),
+            TraceKind::Annotation(source) => (Some(schema.annotation(source).0), *parent),
+            TraceKind::Error(error) => {
+                return UnitLocations {
+                    instance_location: error.instance_location.clone(),
+                    keyword_location: error.keyword_location.clone(),
+                    absolute_keyword_location: error.absolute_keyword_location.clone(),
+                };
+            }
+        };
+        let text = |segment: Segment| -> Cow<'a, str> {
+            match segment {
+                Segment::Kw(keyword) => Cow::Borrowed(keyword.as_str()),
+                Segment::Name(start, end) => Cow::Borrowed(&trace.names[start..end]),
+                Segment::Index(index) => Cow::Owned(index.to_string()),
+                Segment::Pattern(id) => Cow::Borrowed(&schema.pattern(id).source),
+            }
+        };
+        // Segments leaf first, as `locations` collects them; `after_ref` is how many were
+        // collected when the nearest reference was reached, and its target.
+        let mut instance: Vec<Cow<'_, str>> = Vec::with_capacity(8);
+        let mut segments: Vec<Cow<'_, str>> = Vec::with_capacity(16);
+        let mut after_ref: Option<(usize, NodeId)> = None;
+        segments.extend(keyword.map(Cow::Borrowed));
+        let mut cursor: Option<usize> = subschema;
+        while let Some(index) = cursor {
+            let TraceUnit { parent, kind } = &trace.units[index];
+            if let TraceKind::Subschema { step, .. } = kind {
+                instance.extend(step.instance.map(text));
+                if let Some(target) = step.target
+                    && after_ref.is_none()
+                {
+                    after_ref = Some((segments.len(), target));
+                }
+                segments.extend(step.schema.iter().rev().flatten().copied().map(text));
+            }
+            cursor = *parent;
+        }
+        let absolute: Option<String> = after_ref.and_then(|(count, target)| {
+            let base: &str = schema.target_uris.get(&target)?;
+            let mut uri: String = String::with_capacity(base.len() + 64);
+            uri.push_str(base);
+            json_pointer::push_uri_fragment(segments[..count].iter().rev().map(|s| &**s), &mut uri);
+            Some(uri)
+        });
+        UnitLocations {
+            instance_location: JsonPointer::from_segments(instance.iter().rev().map(|s| &**s)),
+            keyword_location: JsonPointer::from_segments(segments.iter().rev().map(|s| &**s)),
+            absolute_keyword_location: absolute,
+        }
+    }
 }
 
 /// The names of the members of `object` whose positions `at` accepts, in member order.
@@ -831,7 +1024,7 @@ impl CompiledSchema {
         keyword: Option<Kw>,
         make: impl FnOnce() -> ValidationErrorKind,
     ) {
-        if M::LIMITED && cx.stopped {
+        if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
             return;
         }
         let error: ValidationError = self.error_at(location, keyword, make());
@@ -947,6 +1140,24 @@ impl CompiledSchema {
         }
     }
 
+    /// The keyword and value of an annotation unit.
+    fn annotation<'s>(&'s self, source: &'s AnnotationSource) -> (&'s str, &'s Value) {
+        match source {
+            AnnotationSource::Node(id, index) => {
+                let annotation: &NodeAnnotation = &self.annotations[id].keywords[*index];
+                (&annotation.keyword, &annotation.value)
+            }
+            AnnotationSource::Applicator(keyword, value) => (keyword.as_str(), value),
+        }
+    }
+
+    fn keyword_name(&self, name: KeywordName) -> &str {
+        match name {
+            KeywordName::Kw(keyword) => keyword.as_str(),
+            KeywordName::Custom(id) => &self.custom_keyword(id).name,
+        }
+    }
+
     fn is_false(&self, id: NodeId) -> bool {
         matches!(*self.node(id).keywords, [Keyword::False])
     }
@@ -982,47 +1193,71 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        let locations: UnitLocations = self.locations(location, None);
         // `propertyNames` evaluates a name, not a value: it annotates nothing.
         let annotates: bool =
             !matches!(location.step, Step::Key(_, Via::Keyword(Kw::PropertyNames)));
         let trace: &mut TraceRecord = cx.trace();
+        // Outside the verbose trace, a subschema that cannot be kept records nothing, nor does
+        // anything under it.
+        let records: bool = trace.records() && (annotates || trace.verbose);
+        if !records {
+            let quiet: bool = std::mem::replace(&mut trace.quiet, true);
+            trace.applicators = false;
+            let valid: bool = self.eval_node::<Trace, _>(id, instance, location, cx, evaluated);
+            cx.trace().quiet = quiet;
+            return valid;
+        }
         let unit: usize = trace.units.len();
-        trace.units.push(TraceUnit {
-            parent: trace.current,
-            kind: TraceKind::Subschema {
-                valid: false,
-                annotates,
-                locations,
-            },
+        let step: UnitStep = trace.step(location.step);
+        trace.push(TraceKind::Subschema {
+            valid: false,
+            annotates,
+            step,
         });
         let outer: Option<usize> = trace.current.replace(unit);
         let node_annotations: Option<&NodeAnnotations> = self.annotations.get(&id);
         if let Some(annotations) = node_annotations {
-            for annotation in annotations
-                .keywords
-                .iter()
-                .filter(|a| !a.strings_only || matches!(instance.view(), InstanceRef::String(_)))
-            {
-                let locations: UnitLocations = self.locations(location, Some(&annotation.keyword));
-                cx.trace().units.push(TraceUnit {
-                    parent: Some(unit),
-                    kind: TraceKind::Annotation {
-                        keyword: annotation.keyword.clone(),
-                        value: annotation.value.clone(),
-                        locations,
-                    },
-                });
+            for (index, _) in annotations.keywords.iter().enumerate().filter(|(_, a)| {
+                !a.strings_only || matches!(instance.view(), InstanceRef::String(_))
+            }) {
+                trace.push(TraceKind::Annotation(AnnotationSource::Node(id, index)));
             }
         }
-        cx.trace().applicators = node_annotations.is_some_and(|a| a.applicators);
+        #[cfg(test)]
+        self.assert_rendered_locations(trace, unit, location);
+        trace.applicators = node_annotations.is_some_and(|a| a.applicators);
         let valid: bool = self.eval_node::<Trace, _>(id, instance, location, cx, evaluated);
         let trace: &mut TraceRecord = cx.trace();
         trace.current = outer;
-        if let TraceKind::Subschema { valid: passed, .. } = &mut trace.units[unit].kind {
-            *passed = valid;
+        if valid || trace.verbose {
+            if let TraceKind::Subschema { valid: passed, .. } = &mut trace.units[unit].kind {
+                *passed = valid;
+            }
+        } else {
+            // Nothing under a failing subschema is kept: its units are dropped.
+            trace.units.truncate(unit);
         }
         valid
+    }
+
+    /// Checks that [`Locator`] renders each unit from `from` on (a subschema unit and its
+    /// annotations, just recorded at `location`) exactly as [`CompiledSchema::locations`] does
+    /// from the live location, so every traced evaluation in the tests checks the lazy rendering.
+    #[cfg(test)]
+    fn assert_rendered_locations(&self, trace: &TraceRecord, from: usize, location: &Location<'_>) {
+        let locator: Locator<'_> = Locator::new(self, trace);
+        for (unit, TraceUnit { kind, .. }) in trace.units.iter().enumerate().skip(from) {
+            let keyword: Option<&str> = match kind {
+                TraceKind::Subschema { .. } => None,
+                TraceKind::Annotation(source) => Some(self.annotation(source).0),
+                TraceKind::Error(_) | TraceKind::Pass(_) => continue,
+            };
+            assert_eq!(
+                locator.locations(unit),
+                self.locations(location, keyword),
+                "unit {unit} renders different locations"
+            );
+        }
     }
 
     /// [`CompiledSchema::eval`] outside the trace's bookkeeping.
@@ -1270,13 +1505,14 @@ impl CompiledSchema {
         let verbose: bool = cx.trace().verbose;
         let mut valid: bool = true;
         for keyword in &node.keywords {
-            let passed: bool = if applicators {
+            // Once nothing can be kept, no annotation is computed.
+            let passed: bool = if applicators && cx.trace().records() {
                 self.keyword_annotated(keyword, at, cx, evaluated.as_deref_mut())
             } else {
                 self.keyword::<Trace, _>(keyword, at, cx, evaluated.as_deref_mut())
             };
             if passed && verbose {
-                self.record_pass(keyword, at, cx);
+                Self::record_pass(keyword, cx);
             }
             valid &= passed;
         }
@@ -1308,26 +1544,22 @@ impl CompiledSchema {
                     |marked: &Evaluated| -> Value { names_at::<I>(object, |i| marked.contains(i)) };
                 match keyword {
                     Keyword::Properties(_) => {
-                        self.annotate(cx, at, Kw::Properties.as_str(), names(&own));
+                        Self::annotate(cx, Kw::Properties, || names(&own));
                     }
                     Keyword::ClosedProperties(_) => {
-                        self.annotate(cx, at, Kw::Properties.as_str(), names(&own));
-                        let unknown: Value = names_at::<I>(object, |i| !own.contains(i));
-                        self.annotate(cx, at, Kw::AdditionalProperties.as_str(), unknown);
+                        Self::annotate(cx, Kw::Properties, || names(&own));
+                        Self::annotate(cx, Kw::AdditionalProperties, || {
+                            names_at::<I>(object, |i| !own.contains(i))
+                        });
                     }
                     Keyword::PatternProperties(_) => {
-                        self.annotate(cx, at, Kw::PatternProperties.as_str(), names(&own));
+                        Self::annotate(cx, Kw::PatternProperties, || names(&own));
                     }
                     Keyword::AdditionalProperties { .. } => {
-                        self.annotate(cx, at, Kw::AdditionalProperties.as_str(), names(&own));
+                        Self::annotate(cx, Kw::AdditionalProperties, || names(&own));
                     }
                     // `additionalProperties: false` evaluates no member it allows.
-                    _ => self.annotate(
-                        cx,
-                        at,
-                        Kw::AdditionalProperties.as_str(),
-                        Value::Array(Vec::new()),
-                    ),
+                    _ => Self::annotate(cx, Kw::AdditionalProperties, || Value::Array(Vec::new())),
                 }
                 if let Some(evaluated) = evaluated {
                     evaluated.merge(&own);
@@ -1337,24 +1569,31 @@ impl CompiledSchema {
             (Keyword::Contains(contains), InstanceRef::Array(items)) if contains.annotates => {
                 let mut own: Evaluated = Evaluated::default();
                 let passed: bool = self.keyword::<Trace, _>(keyword, at, cx, Some(&mut own));
-                let indexes: Value = Value::Array(
-                    (0..items.len())
-                        .filter(|i| own.contains(*i))
-                        .map(Value::from)
-                        .collect(),
-                );
-                self.annotate(cx, at, Kw::Contains.as_str(), indexes);
+                Self::annotate(cx, Kw::Contains, || {
+                    Value::Array(
+                        (0..items.len())
+                            .filter(|i| own.contains(*i))
+                            .map(Value::from)
+                            .collect(),
+                    )
+                });
                 if let Some(evaluated) = evaluated {
                     evaluated.merge(&own);
                 }
                 passed
             }
             (Keyword::UnevaluatedProperties(_), InstanceRef::Object(object)) => {
+                // Read before the keyword marks its own members; built only when it can be kept
+                // (a unit not recorded before the keyword is not recorded after it).
                 let seen: Option<&Evaluated> = evaluated.as_deref();
-                let unevaluated: Value =
-                    names_at::<I>(object, |i| !seen.is_some_and(|seen| seen.contains(i)));
+                let unevaluated: Option<Value> = cx
+                    .trace()
+                    .records()
+                    .then(|| names_at::<I>(object, |i| !seen.is_some_and(|seen| seen.contains(i))));
                 let passed: bool = self.keyword::<Trace, _>(keyword, at, cx, evaluated);
-                self.annotate(cx, at, Kw::UnevaluatedProperties.as_str(), unevaluated);
+                if let Some(unevaluated) = unevaluated {
+                    Self::annotate(cx, Kw::UnevaluatedProperties, || unevaluated);
+                }
                 passed
             }
             (Keyword::UnevaluatedItems(_), InstanceRef::Array(items)) => {
@@ -1363,20 +1602,20 @@ impl CompiledSchema {
                     (0..items.len()).any(|i| !seen.is_some_and(|seen| seen.contains(i)));
                 let passed: bool = self.keyword::<Trace, _>(keyword, at, cx, evaluated);
                 if applied {
-                    self.annotate(cx, at, Kw::UnevaluatedItems.as_str(), Value::Bool(true));
+                    Self::annotate(cx, Kw::UnevaluatedItems, || Value::Bool(true));
                 }
                 passed
             }
             (Keyword::Items { keyword: name, .. }, InstanceRef::Array(items)) => {
                 let passed: bool = self.keyword::<Trace, _>(keyword, at, cx, evaluated);
                 if !items.is_empty() {
-                    self.annotate(cx, at, name.as_str(), Value::Bool(true));
+                    Self::annotate(cx, *name, || Value::Bool(true));
                 }
                 passed
             }
             (Keyword::PrefixItems(tuple), InstanceRef::Array(items)) => {
                 let passed: bool = self.keyword::<Trace, _>(keyword, at, cx, evaluated);
-                self.annotate_prefix_items(tuple, items.len(), at, cx);
+                Self::annotate_prefix_items(tuple, items.len(), cx);
                 passed
             }
             _ => self.keyword::<Trace, _>(keyword, at, cx, evaluated),
@@ -1385,13 +1624,7 @@ impl CompiledSchema {
 
     /// Records the annotations of `prefixItems` (2020-12; `items` as an array before it) and of
     /// the keyword for the items after the prefix, on an array of `len` items.
-    fn annotate_prefix_items<I: Instance>(
-        &self,
-        tuple: &PrefixItems,
-        len: usize,
-        at: At<'_, '_, I>,
-        cx: &mut Context,
-    ) {
+    fn annotate_prefix_items(tuple: &PrefixItems, len: usize, cx: &mut Context) {
         let PrefixItems {
             prefix,
             rest,
@@ -1400,82 +1633,72 @@ impl CompiledSchema {
         } = tuple;
         if len > 0 && !prefix.is_empty() {
             // The largest index it applied to, or `true` when that was every index.
-            let largest: Value = if len <= prefix.len() {
-                Value::Bool(true)
-            } else {
-                Value::from(prefix.len() - 1)
-            };
-            self.annotate(cx, at, prefix_keyword.as_str(), largest);
+            Self::annotate(cx, *prefix_keyword, || {
+                if len <= prefix.len() {
+                    Value::Bool(true)
+                } else {
+                    Value::from(prefix.len() - 1)
+                }
+            });
         }
         if rest.is_some() && len > prefix.len() {
-            self.annotate(cx, at, rest_keyword.as_str(), Value::Bool(true));
+            Self::annotate(cx, *rest_keyword, || Value::Bool(true));
         }
     }
 
-    /// Records the annotation `value` of `keyword` of the subschema being evaluated.
-    fn annotate<I: Instance>(
-        &self,
-        cx: &mut Context,
-        at: At<'_, '_, I>,
-        keyword: &str,
-        value: Value,
-    ) {
-        let locations: UnitLocations = self.locations(at.location, Some(keyword));
+    /// Records the annotation `value` builds of `keyword` of the subschema being evaluated,
+    /// when it can be kept.
+    fn annotate(cx: &mut Context, keyword: Kw, value: impl FnOnce() -> Value) {
         let trace: &mut TraceRecord = cx.trace();
-        let parent: Option<usize> = trace.current;
-        trace.units.push(TraceUnit {
-            parent,
-            kind: TraceKind::Annotation {
-                keyword: keyword.into(),
-                value,
-                locations,
-            },
-        });
+        if trace.records() {
+            trace.push(TraceKind::Annotation(AnnotationSource::Applicator(
+                keyword,
+                value(),
+            )));
+        }
     }
 
     /// Records that `keyword`, which passed, did, when it is an assertion: an applicator's
     /// outcome is its subschemas' units.
-    fn record_pass<I: Instance>(&self, keyword: &Keyword, at: At<'_, '_, I>, cx: &mut Context) {
-        let mut names: [Option<&str>; 2] = [None, None];
+    fn record_pass(keyword: &Keyword, cx: &mut Context) {
+        let mut names: [Option<KeywordName>; 2] = [None, None];
         match keyword {
-            Keyword::Type { .. } => names[0] = Some(Kw::Type.as_str()),
-            Keyword::Const(_) => names[0] = Some(Kw::Const.as_str()),
-            Keyword::Enum(_) => names[0] = Some(Kw::Enum.as_str()),
-            Keyword::Minimum(_) => names[0] = Some(Kw::Minimum.as_str()),
-            Keyword::Maximum(_) => names[0] = Some(Kw::Maximum.as_str()),
-            Keyword::ExclusiveMinimum(_) => names[0] = Some(Kw::ExclusiveMinimum.as_str()),
-            Keyword::ExclusiveMaximum(_) => names[0] = Some(Kw::ExclusiveMaximum.as_str()),
-            Keyword::MultipleOf(_) => names[0] = Some(Kw::MultipleOf.as_str()),
-            Keyword::MinLength(_) => names[0] = Some(Kw::MinLength.as_str()),
-            Keyword::MaxLength(_) => names[0] = Some(Kw::MaxLength.as_str()),
-            Keyword::Pattern(_) => names[0] = Some(Kw::Pattern.as_str()),
-            Keyword::Format(_) | Keyword::UserFormat(_) => names[0] = Some(Kw::Format.as_str()),
+            Keyword::Type { .. } => names[0] = Some(KeywordName::Kw(Kw::Type)),
+            Keyword::Const(_) => names[0] = Some(KeywordName::Kw(Kw::Const)),
+            Keyword::Enum(_) => names[0] = Some(KeywordName::Kw(Kw::Enum)),
+            Keyword::Minimum(_) => names[0] = Some(KeywordName::Kw(Kw::Minimum)),
+            Keyword::Maximum(_) => names[0] = Some(KeywordName::Kw(Kw::Maximum)),
+            Keyword::ExclusiveMinimum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMinimum)),
+            Keyword::ExclusiveMaximum(_) => names[0] = Some(KeywordName::Kw(Kw::ExclusiveMaximum)),
+            Keyword::MultipleOf(_) => names[0] = Some(KeywordName::Kw(Kw::MultipleOf)),
+            Keyword::MinLength(_) => names[0] = Some(KeywordName::Kw(Kw::MinLength)),
+            Keyword::MaxLength(_) => names[0] = Some(KeywordName::Kw(Kw::MaxLength)),
+            Keyword::Pattern(_) => names[0] = Some(KeywordName::Kw(Kw::Pattern)),
+            Keyword::Format(_) | Keyword::UserFormat(_) => {
+                names[0] = Some(KeywordName::Kw(Kw::Format));
+            }
             Keyword::Content(content) => {
                 if content.encoding.is_some() {
-                    names[0] = Some(Kw::ContentEncoding.as_str());
+                    names[0] = Some(KeywordName::Kw(Kw::ContentEncoding));
                 }
                 if content.media_type.is_some() {
-                    names[1] = Some(Kw::ContentMediaType.as_str());
+                    names[1] = Some(KeywordName::Kw(Kw::ContentMediaType));
                 }
             }
-            Keyword::Custom(id) => names[0] = Some(&self.custom_keyword(*id).name),
-            Keyword::MinItems(_) => names[0] = Some(Kw::MinItems.as_str()),
-            Keyword::MaxItems(_) => names[0] = Some(Kw::MaxItems.as_str()),
-            Keyword::UniqueItems => names[0] = Some(Kw::UniqueItems.as_str()),
-            Keyword::Required(_) => names[0] = Some(Kw::Required.as_str()),
-            Keyword::MinProperties(_) => names[0] = Some(Kw::MinProperties.as_str()),
-            Keyword::MaxProperties(_) => names[0] = Some(Kw::MaxProperties.as_str()),
-            Keyword::DependentRequired { keyword, .. } => names[0] = Some(keyword.as_str()),
+            Keyword::Custom(id) => names[0] = Some(KeywordName::Custom(*id)),
+            Keyword::MinItems(_) => names[0] = Some(KeywordName::Kw(Kw::MinItems)),
+            Keyword::MaxItems(_) => names[0] = Some(KeywordName::Kw(Kw::MaxItems)),
+            Keyword::UniqueItems => names[0] = Some(KeywordName::Kw(Kw::UniqueItems)),
+            Keyword::Required(_) => names[0] = Some(KeywordName::Kw(Kw::Required)),
+            Keyword::MinProperties(_) => names[0] = Some(KeywordName::Kw(Kw::MinProperties)),
+            Keyword::MaxProperties(_) => names[0] = Some(KeywordName::Kw(Kw::MaxProperties)),
+            Keyword::DependentRequired { keyword, .. } => {
+                names[0] = Some(KeywordName::Kw(*keyword));
+            }
             _ => {}
         }
         for name in names.into_iter().flatten() {
-            let locations: UnitLocations = self.locations(at.location, Some(name));
-            let trace: &mut TraceRecord = cx.trace();
-            let parent: Option<usize> = trace.current;
-            trace.units.push(TraceUnit {
-                parent,
-                kind: TraceKind::Pass(locations),
-            });
+            cx.trace().push(TraceKind::Pass(name));
         }
     }
 
@@ -1744,7 +1967,7 @@ impl CompiledSchema {
         custom: &CompiledCustomKeyword,
         message: String,
     ) {
-        if M::LIMITED && cx.stopped {
+        if M::LIMITED && cx.stopped || M::TRACE && !cx.trace().error_found() {
             return;
         }
         let kind: ValidationErrorKind = ValidationErrorKind::Custom {
@@ -2847,7 +3070,9 @@ impl CompiledSchema {
         let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(Kw::AnyOf, index_u32(i)));
-            if Self::branch::<M>(cx, Some(&mut causes), |cx| {
+            // Once a branch matched, the causes go unused.
+            let wanted: Option<&mut Vec<ValidationError>> = (!matched).then_some(&mut causes);
+            if Self::branch::<M>(cx, wanted, |cx| {
                 self.in_place::<M::Branch, _>(
                     *node,
                     at.instance,
@@ -2908,7 +3133,10 @@ impl CompiledSchema {
             let mut sub: Evaluated = Evaluated::default();
             let wants: Option<&mut Evaluated> = evaluated.is_some().then_some(&mut sub);
             let branch: Location<'_> = at.location.in_place(Via::Index(Kw::OneOf, index_u32(i)));
-            if Self::branch::<M>(cx, Some(&mut causes), |cx| {
+            // Once a branch matched, the causes go unused.
+            let wanted: Option<&mut Vec<ValidationError>> =
+                (match_count == 0).then_some(&mut causes);
+            if Self::branch::<M>(cx, wanted, |cx| {
                 self.eval::<M::Branch, _>(*node, at.instance, &branch, cx, wants)
             }) {
                 match_count += 1;
@@ -2955,7 +3183,9 @@ impl CompiledSchema {
     /// collect mode runs such branches in the verdict mode, so their errors never reach the
     /// error list. The trace runs them in full, so it sets the list aside meanwhile and moves the
     /// branch's errors into `causes` (dropped when `None`), which an `anyOf` / `oneOf` none of
-    /// whose branches passed reports.
+    /// whose branches passed reports. The branch is its own error scope (see
+    /// [`TraceRecord::failed`]), and outside the verbose trace errors that would be dropped are
+    /// not built (see [`TraceRecord::discard`]).
     #[inline]
     fn branch<M: Mode>(
         cx: &mut Context,
@@ -2966,7 +3196,14 @@ impl CompiledSchema {
             return run(cx);
         }
         let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
+        let trace: &mut TraceRecord = cx.trace();
+        let failed: bool = std::mem::replace(&mut trace.failed, false);
+        let discard: bool = trace.discard;
+        trace.discard |= causes.is_none();
         let passed: bool = run(cx);
+        let trace: &mut TraceRecord = cx.trace();
+        trace.failed = failed;
+        trace.discard = discard;
         let mut branch: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
         if let Some(causes) = causes {
             causes.append(&mut branch);

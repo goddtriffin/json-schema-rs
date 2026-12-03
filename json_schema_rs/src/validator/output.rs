@@ -18,7 +18,7 @@
 
 use super::compiled::CompiledSchema;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
-use super::eval::{TraceKind, TraceRecord, TraceUnit, UnitLocations};
+use super::eval::{Locator, TraceKind, TraceRecord, TraceUnit, UnitLocations};
 use super::instance::Instance;
 use crate::json_pointer::{self, JsonPointer};
 use serde::Serialize;
@@ -179,9 +179,10 @@ impl CompiledSchema {
                     valid: true,
                     errors: Vec::new(),
                     annotations: trace.map_or_else(Vec::new, |trace| {
+                        let locator: Locator<'_> = Locator::new(self, &trace);
                         kept_annotations(&trace)
                             .into_iter()
-                            .map(|(_, unit)| annotation_unit(unit))
+                            .map(|unit| annotation_unit(&locator, unit))
                             .collect()
                     }),
                 }),
@@ -193,7 +194,7 @@ impl CompiledSchema {
                         valid: true,
                         ..branch_unit()
                     },
-                    |trace| detailed_annotations(&trace),
+                    |trace| detailed_annotations(&Locator::new(self, &trace)),
                 )),
             },
             OutputFormat::Verbose => {
@@ -207,8 +208,8 @@ impl CompiledSchema {
                 // and error is reported, annotations only where they are kept.
                 let kept: Vec<bool> = kept(&trace);
                 Output::Verbose(tree(
-                    &trace,
-                    |i| kept[i] || !matches!(trace.units[i].kind, TraceKind::Annotation { .. }),
+                    &Locator::new(self, &trace),
+                    |i| kept[i] || !matches!(trace.units[i].kind, TraceKind::Annotation(_)),
                     false,
                 ))
             }
@@ -236,22 +237,10 @@ impl CompiledSchema {
         // The guard fired in the trace: the annotations are unknown, so its error is the result.
         let (result, trace): (ValidationResult, TraceRecord) = self.trace_annotations(instance)?;
         result?;
+        let locator: Locator<'_> = Locator::new(self, &trace);
         Ok(kept_annotations(&trace)
             .into_iter()
-            .filter_map(|(_, unit)| match &unit.kind {
-                TraceKind::Annotation {
-                    keyword,
-                    value,
-                    locations,
-                } => Some(Annotation {
-                    keyword: keyword.to_string(),
-                    keyword_location: locations.keyword_location.clone(),
-                    absolute_keyword_location: locations.absolute_keyword_location.clone(),
-                    instance_location: locations.instance_location.clone(),
-                    value: value.clone(),
-                }),
-                TraceKind::Subschema { .. } | TraceKind::Error(_) | TraceKind::Pass(_) => None,
-            })
+            .filter_map(|unit| annotation(&locator, unit))
             .collect())
     }
 
@@ -289,7 +278,7 @@ fn kept(trace: &TraceRecord) -> Vec<bool> {
                 TraceKind::Subschema {
                     valid, annotates, ..
                 } => *valid && *annotates,
-                TraceKind::Annotation { .. } => true,
+                TraceKind::Annotation(_) => true,
                 TraceKind::Error(_) | TraceKind::Pass(_) => false,
             };
         kept.push(keep);
@@ -297,15 +286,36 @@ fn kept(trace: &TraceRecord) -> Vec<bool> {
     kept
 }
 
-/// The kept annotation units of `trace`, with their indexes, in evaluation order.
-fn kept_annotations(trace: &TraceRecord) -> Vec<(usize, &TraceUnit)> {
+/// The indexes of the kept annotation units of `trace`, in evaluation order.
+fn kept_annotations(trace: &TraceRecord) -> Vec<usize> {
     let kept: Vec<bool> = kept(trace);
     trace
         .units
         .iter()
         .enumerate()
-        .filter(|(i, unit)| kept[*i] && matches!(unit.kind, TraceKind::Annotation { .. }))
+        .filter(|(i, unit)| kept[*i] && matches!(unit.kind, TraceKind::Annotation(_)))
+        .map(|(i, _)| i)
         .collect()
+}
+
+/// The annotation of unit `unit` of `trace`, when it is an annotation unit.
+fn annotation(locator: &Locator<'_>, unit: usize) -> Option<Annotation> {
+    let TraceKind::Annotation(source) = &locator.trace.units[unit].kind else {
+        return None;
+    };
+    let (keyword, value): (&str, &Value) = locator.annotation(source);
+    let UnitLocations {
+        instance_location,
+        keyword_location,
+        absolute_keyword_location,
+    } = locator.locations(unit);
+    Some(Annotation {
+        keyword: keyword.to_string(),
+        keyword_location,
+        absolute_keyword_location,
+        instance_location,
+        value: value.clone(),
+    })
 }
 
 /// A unit at `locations`.
@@ -322,28 +332,25 @@ fn located(valid: bool, locations: &UnitLocations) -> OutputUnit {
     }
 }
 
-/// The output unit of one trace unit, without its children.
-fn annotation_unit(unit: &TraceUnit) -> OutputUnit {
-    match &unit.kind {
-        TraceKind::Subschema {
-            valid, locations, ..
-        } => located(*valid, locations),
+/// The output unit of unit `unit` of `trace`, without its children.
+fn annotation_unit(locator: &Locator<'_>, unit: usize) -> OutputUnit {
+    match &locator.trace.units[unit].kind {
+        TraceKind::Subschema { valid, .. } => located(*valid, &locator.locations(unit)),
         TraceKind::Error(error) => error_unit(error),
-        TraceKind::Pass(locations) => located(true, locations),
-        TraceKind::Annotation {
-            value, locations, ..
-        } => OutputUnit {
-            annotation: Some(value.clone()),
-            ..located(true, locations)
+        TraceKind::Pass(_) => located(true, &locator.locations(unit)),
+        TraceKind::Annotation(source) => OutputUnit {
+            annotation: Some(locator.annotation(source).1.clone()),
+            ..located(true, &locator.locations(unit))
         },
     }
 }
 
 /// The `detailed` output of a valid instance: the kept annotations, nested under the
 /// subschemas that led to them, each subschema with a single child replaced by it.
-fn detailed_annotations(trace: &TraceRecord) -> OutputUnit {
+fn detailed_annotations(locator: &Locator<'_>) -> OutputUnit {
+    let trace: &TraceRecord = locator.trace;
     let mut needed: Vec<bool> = vec![false; trace.units.len()];
-    for (index, _) in kept_annotations(trace) {
+    for index in kept_annotations(trace) {
         let mut cursor: Option<usize> = Some(index);
         while let Some(i) = cursor {
             if needed[i] {
@@ -356,14 +363,14 @@ fn detailed_annotations(trace: &TraceRecord) -> OutputUnit {
     if let Some(root) = needed.first_mut() {
         *root = true;
     }
-    tree(trace, |i| needed[i], true)
+    tree(locator, |i| needed[i], true)
 }
 
 /// The units of `trace` that `include` accepts, nested as evaluated; with `condense`, every
 /// subschema but the root that has a single child is replaced by it. Built from the last unit
 /// to the first (children always follow their parent), without recursion.
-fn tree(trace: &TraceRecord, include: impl Fn(usize) -> bool, condense: bool) -> OutputUnit {
-    let units: &[TraceUnit] = &trace.units;
+fn tree(locator: &Locator<'_>, include: impl Fn(usize) -> bool, condense: bool) -> OutputUnit {
+    let units: &[TraceUnit] = &locator.trace.units;
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
     for (index, unit) in units.iter().enumerate() {
         if let Some(parent) = unit.parent
@@ -378,7 +385,7 @@ fn tree(trace: &TraceRecord, include: impl Fn(usize) -> bool, condense: bool) ->
         if !include(index) {
             continue;
         }
-        let mut unit: OutputUnit = annotation_unit(&units[index]);
+        let mut unit: OutputUnit = annotation_unit(locator, index);
         let nested: Vec<OutputUnit> = std::mem::take(&mut children[index])
             .into_iter()
             .filter_map(|child| built[child].take())
@@ -1881,6 +1888,30 @@ mod tests {
         let actual: Value = render_annotating(
             &json!({"properties": {"a": {"minimum": 0}, "z": {}}}),
             &json!({"a": 1, "b": 2}),
+            OutputFormat::Basic,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn locations_escape_member_names_through_a_reference() {
+        let expected: Value = noted(&[
+            json!({
+                "valid": true,
+                "keywordLocation": "/properties/a~1b~0c/$ref/title",
+                "absoluteKeywordLocation": "https://example.com/escaped#/$defs/d~1e/title",
+                "instanceLocation": "/a~1b~0c",
+                "annotation": "t"
+            }),
+            note("/properties", "", &json!(["a/b~c"])),
+        ]);
+        let actual: Value = render_annotating(
+            &json!({
+                "$id": "https://example.com/escaped",
+                "properties": {"a/b~c": {"$ref": "#/$defs/d~1e"}},
+                "$defs": {"d/e": {"title": "t"}}
+            }),
+            &json!({"a/b~c": 1}),
             OutputFormat::Basic,
         );
         assert_eq!(expected, actual);

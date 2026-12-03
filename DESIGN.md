@@ -1861,7 +1861,8 @@ order, each with its own locations (`/anyOf/1/$ref/...`); a nested combinator fa
   causes. The re-run costs only failing evaluations, one per nesting level of failing combinators, a
   bounded factor (AGENTS.md, *Priorities*).
   The trace (see [Annotations and the kept rule](#annotations-and-the-kept-rule)) already evaluates every
-  branch in full, so it keeps their errors instead of re-running them.
+  branch in full, so it keeps their errors instead of re-running them, and builds them only while they can
+  still become causes (once a branch passes, the rest of its combinator's errors are never built).
 - A branch cut by the [in-place loop guard](#recursion-and-in-place-loops) reports `RefCycle` as its
   cause, so `{"anyOf":[{"type":"string"},{"$ref":"#"}]}` against `{"x":1}` explains itself:
   `ExpectedString` at `/anyOf/0/type`, then the nested `anyOf` at `/anyOf/1/$ref/anyOf` with
@@ -1920,6 +1921,19 @@ Spec: [2020-12 core §7.7](https://json-schema.org/draft/2020-12/draft-bhutton-j
   and `annotations` returns the guard's error.
 - **Only `verbose` records errors and passing assertions as units** (a runtime flag of the trace): no
   other output reads them.
+- **Outside `verbose`, the trace records only what can be kept.** Those outputs read the record only for a
+  valid instance, and the kept rule drops everything under a failing subschema. So a `propertyNames`
+  subschema (it applies to a name, not the instance, and annotates nothing) records no unit and nor does
+  anything under it, a scope (the whole evaluation or one set-aside branch) stops recording once it has an
+  error, a failing subschema's units are removed when it returns, and errors of a set-aside branch that can
+  never become causes are not built. Each costs one flag check on the hot path. Other subschemas record
+  their unit even when nothing below them annotates.
+- **A unit holds its step, not its locations.** Every subschema is entered exactly one frame below its
+  parent's, so a subschema unit stores only that frame's segments (at most one instance segment, two schema
+  segments, and a reference's target); a member name is copied into one string arena. Locations are
+  rendered only for the units an output keeps, by walking the unit's chain of parents and building each
+  pointer whole. Rejected: rendering each subschema's locations once from its parent's, which measured
+  slower, since appending to a cloned pointer allocates more than building it in one go.
 - **The kept rule:** an annotation is kept when every subschema unit above it passed (§7.7.1.2: a failing
   subschema's annotations are dropped, also under `not` and in a failing `anyOf` branch). One forward pass
   over the record decides it, since a parent always precedes its children.
