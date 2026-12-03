@@ -403,14 +403,14 @@ struct FlattenStructs {
 }
 
 #[test]
-fn flattened_structs_merge_their_properties_and_an_optional_one_requires_none() {
+fn flattened_structs_merge_their_properties_and_an_optional_ones_take_any_value() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
             "id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
             "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX },
-            "y": { "type": "boolean" }
+            "y": true
         },
         "additionalProperties": false,
         "required": ["id", "side"]
@@ -439,27 +439,22 @@ fn flattened_enum_is_an_all_of_part_closed_by_unevaluated_properties() {
                 {
                     "type": "object",
                     "properties": {
-                        "id": true,
                         "type": { "type": "string", "const": "Circle" },
                         "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
-                    "additionalProperties": false,
                     "required": ["type", "radius"]
                 },
                 {
                     "type": "object",
                     "properties": {
-                        "id": true,
                         "type": { "type": "string", "const": "Square" },
                         "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
-                    "additionalProperties": false,
                     "required": ["type", "side"]
                 },
                 {
                     "type": "object",
-                    "properties": { "id": true, "type": { "type": "string", "const": "Empty" } },
-                    "additionalProperties": false,
+                    "properties": { "type": { "type": "string", "const": "Empty" } },
                     "required": ["type"]
                 }
             ]
@@ -533,27 +528,22 @@ fn optional_flattened_enum_also_accepts_none_of_its_variants() {
                         {
                             "type": "object",
                             "properties": {
-                                "id": true,
-                                "type": { "type": "string", "const": "Circle" },
+                                        "type": { "type": "string", "const": "Circle" },
                                 "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
-                            "additionalProperties": false,
                             "required": ["type", "radius"]
                         },
                         {
                             "type": "object",
                             "properties": {
-                                "id": true,
-                                "type": { "type": "string", "const": "Square" },
+                                        "type": { "type": "string", "const": "Square" },
                                 "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
-                            "additionalProperties": false,
                             "required": ["type", "side"]
                         },
                         {
                             "type": "object",
-                            "properties": { "id": true, "type": { "type": "string", "const": "Empty" } },
-                            "additionalProperties": false,
+                            "properties": { "type": { "type": "string", "const": "Empty" } },
                             "required": ["type"]
                         }
                     ]

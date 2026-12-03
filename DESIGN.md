@@ -3193,17 +3193,33 @@ without a read field) are compile errors at the attribute.
 A `#[serde(flatten)]` field's keys come from the parent object. The derive asks the field type for its inline
 body (`json_schema_flattened`), then:
 
-1. a **plain object** (as a derived struct is) merges its properties into the parent; its `required` joins
-   the parent's unless the field is an `Option` (serde gives `None` when the keys do not match). A required
-   key the parent or an earlier part already takes makes the object reject everything (`allOf` gains
-   `{"not": {}}`), since serde never hands that key over;
+1. a **plain object** (as a derived struct is) merges its properties into the parent and its `required`
+   joins the parent's. A required key the parent or an earlier part already takes makes the object reject
+   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. An `Option` field
+   constrains nothing: serde reads it through a buffered copy and gives `None` on any error (a missing key, a
+   value of the wrong type), so its properties merge as `true`, none are required, its map value and its
+   checks are dropped, and only a closed object's `additionalProperties: false` stays (its keys still join
+   the parent's closure). Rejected: keeping the property types (rejects `{"a": 1}` that serde reads as
+   `None`);
 2. a **map** sets the parent's `additionalProperties`. Serde hands a map every key no field and no earlier
    flattened field took, including keys a later part reads too, so when another part may evaluate a key the
    map sees, each map becomes an `allOf` check `{"properties": {<taken before>: true}, "additionalProperties":
    <value>}` and the parent stays open. A struct of only such checks still merges, its checks moving up, so no
-   `unevaluatedProperties` is needed and drafts 4-7 keep working;
+   `unevaluatedProperties` is needed and drafts 4-7 keep working. Presence checks (an alias's "one of these
+   names" `required` branches) move up the same way, with the parent's keys hidden, so an alias inside a
+   flattened map-plus-struct also stays on drafts 4-7;
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, the parent closed by
-   `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`.
+   `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`. Such a part is the
+   type's **flattened view** (`json_schema_flattened`), not its value schema: a reader of the whole map (a
+   struct that flattens, an internally tagged or untagged enum, an untagged variant) that is not
+   `deny_unknown_fields` leaves keys it does not read to later fields, so its view drops its own closure
+   (`additionalProperties` / `unevaluatedProperties: false` on the struct, each such variant branch and its
+   newtype payload) and the parent's closure judges the keys. An internally tagged unit variant, `#[serde(other)]`
+   included, ignores every other key, so its branch is open too. A closed reader keeps its closure (see
+   below). The same open view is used for a newtype payload of an internally tagged or untagged variant,
+   since serde reads it from the same buffered map, so such a payload accepts keys its value schema would
+   reject. Rejected: closing the parts by policy as values are (rejects a later field's key, which serde
+   accepts).
 
 A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
 flatten](#what-a-flattened-part-sees)).
