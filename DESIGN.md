@@ -2841,8 +2841,10 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   exists. Before naming, a hoisted entry whose name and body equal another's merges into it, repeated until
   nothing merges; conflicting ones are both kept and suffixed. Inlining an equal standalone again reuses its
   entries, so a recursive hand-written schema used twice is defined once. Neither step scans every entry:
-  a ref finds its entry by looking up each prefix of its pointer, and an entry is compared only with those
-  of its name (or, when it declares an identifier, of its `$id`, which an equal body shares).
+  a ref finds its entry by looking up each prefix of its pointer. Merging files each body under its shape
+  (the body without the indices its refs name, which no merge changes) and the entries its refs name, so an
+  entry meets only equal bodies; a merge refiles only the bodies that refer to the merged entry, and the
+  refs are rewritten once at the end. The result is that of merging the earliest mergeable entry first.
 - **A ref into the standalone body itself** (`#`, `#/properties/a`, `#/items`, a pointer into a container that
   is not hoisted) has nowhere to point once the body is inlined: the body may be written at several fields,
   merged into another schema by `flatten`, or moved by the caller. So such a body becomes a definition

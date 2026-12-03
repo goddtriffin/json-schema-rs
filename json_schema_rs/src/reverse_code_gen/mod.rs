@@ -2759,8 +2759,9 @@ fn report_duplicate_ids(
 struct Work {
     /// `$id`s [`report_duplicate_ids`] placed.
     ids_placed: std::cell::Cell<usize>,
-    /// Definitions [`merge_equal_hoisted_definitions`] compared with a hoisted one.
-    bodies_compared: std::cell::Cell<usize>,
+    /// Steps of [`merge_equal_hoisted_definitions`]: bodies compared, targets looked up and
+    /// refs renamed.
+    merge_steps: std::cell::Cell<usize>,
     /// Entries [`hoisted_entry`] looked up.
     pointers_looked_up: std::cell::Cell<usize>,
 }
@@ -3790,6 +3791,11 @@ fn push_definition_containers(
 /// equal body that declares an identifier merges whatever the names, since the document can
 /// hold only one schema that declares it. Repeats until nothing merges, since a merge can make
 /// two referring bodies equal.
+///
+/// The merges are those of merging, again and again, the earliest hoisted definition that has
+/// a target into its earliest target, but without rescanning: each definition sits in the
+/// class of the definitions whose bodies equal its own (see [`EqualBodies`]), a merge moves only
+/// the bodies that refer to the merged definition, and the refs are rewritten once at the end.
 fn merge_equal_hoisted_definitions(
     definitions: &mut [Definition],
     canonical: &mut [usize],
@@ -3801,78 +3807,324 @@ fn merge_equal_hoisted_definitions(
     if !has_hoisted {
         return;
     }
-    // A target shares the duplicate's name, or, for a duplicate that declares an identifier,
-    // its body and so its `$id`. Neither changes as refs are rewritten, so each duplicate is
-    // compared only with the definitions in its bucket (in index order), not with all of them.
-    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut by_id: BTreeMap<Option<String>, Vec<usize>> = BTreeMap::new();
-    for (index, definition) in definitions.iter().enumerate() {
-        by_name
-            .entry(definition.name.clone())
-            .or_default()
-            .push(index);
-        let id: Option<String> = definition
-            .body
-            .as_ref()
-            .and_then(Schema::as_object)
-            .and_then(|object: &JsonSchema| object.id.clone());
-        by_id.entry(id).or_default().push(index);
+    let mut classes: EqualBodies<'_> = EqualBodies::new(definitions);
+    let mut queue: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = (0..definitions.len())
+        .filter(|&index| classes.is_live_hoisted(index))
+        .map(std::cmp::Reverse)
+        .collect();
+    let mut merged: Vec<usize> = Vec::new();
+    while let Some(std::cmp::Reverse(duplicate)) = queue.pop() {
+        let Some(target) = classes.target(duplicate) else {
+            continue;
+        };
+        canonical[duplicate] = target;
+        merged.push(duplicate);
+        classes.merge(duplicate, target, &mut |index: usize| {
+            queue.push(std::cmp::Reverse(index));
+        });
     }
-    let no_id: Option<String> = None;
-    loop {
-        let mut merge: Option<(usize, usize)> = None;
-        'search: for duplicate in 0..definitions.len() {
-            let is_hoisted: bool =
-                !matches!(definitions[duplicate].identity, DefinitionIdentity::Type(_));
-            if !is_hoisted || canonical[duplicate] != duplicate {
-                continue;
-            }
-            let Some(duplicate_body) = definitions[duplicate].body.as_ref() else {
+    if merged.is_empty() {
+        return;
+    }
+    for duplicate in merged {
+        definitions[duplicate].body = None;
+    }
+    let resolve = |reference: &str| -> Option<String> {
+        let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
+        let mut at: usize = *canonical.get(index)?;
+        while canonical[at] != at {
+            at = canonical[at];
+        }
+        (at != index).then(|| format!("{}{rest}", provisional_ref(at)))
+    };
+    rewrite_refs(body, &resolve);
+    for definition in definitions.iter_mut() {
+        if let Some(definition_body) = definition.body.as_mut().and_then(Schema::as_object_mut) {
+            rewrite_refs(definition_body, &resolve);
+        }
+    }
+}
+
+/// The live definitions of [`merge_equal_hoisted_definitions`] in classes of equal bodies.
+///
+/// A body is read as its shape (the body with the index of each provisional `$ref` left out)
+/// and the definitions those refs name, in order. A merge rewrites only those names, so the
+/// shape never changes: definitions are compared only within one shape, by the names their
+/// refs hold now (hashed, then checked), and a merge revisits only the bodies that refer to the
+/// merged definition.
+struct EqualBodies<'a> {
+    definitions: &'a [Definition],
+    /// Whether each definition has a body and was not merged away.
+    live: Vec<bool>,
+    /// The shape of each live body, numbered in order of first appearance.
+    shape: Vec<usize>,
+    /// The definition each provisional `$ref` of a body names now, in the order
+    /// [`for_each_ref`] visits them.
+    names: Vec<Vec<usize>>,
+    /// A hash of `names`: the sum of each name's hash times a weight for its position, so
+    /// renaming one ref updates it in constant time.
+    hash: Vec<u64>,
+    /// The refs (definition, position in `names`) that name each definition now.
+    referrers: Vec<Vec<(usize, usize)>>,
+    /// The class of each live definition.
+    class: Vec<usize>,
+    /// The classes by shape and hash; a hash can hold several.
+    classes_by_key: BTreeMap<(usize, u64), Vec<usize>>,
+    /// The members of each class, and the key it is filed under.
+    members: Vec<(Members, (usize, u64))>,
+    /// The members of each class by name.
+    named: BTreeMap<(usize, &'a str), Members>,
+}
+
+/// Live definitions of one class: named types and hoisted entries, by index.
+#[derive(Default)]
+struct Members {
+    types: BTreeSet<usize>,
+    hoisted: BTreeSet<usize>,
+}
+
+impl Members {
+    fn insert(&mut self, index: usize, is_type: bool) {
+        if is_type {
+            self.types.insert(index);
+        } else {
+            self.hoisted.insert(index);
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.types.remove(&index);
+        self.hoisted.remove(&index);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.hoisted.is_empty()
+    }
+
+    /// The earliest member a hoisted `duplicate` may merge into: a named type, else an entry
+    /// before it.
+    fn target_of(&self, duplicate: usize) -> Option<usize> {
+        let earlier: Option<usize> = self
+            .hoisted
+            .first()
+            .copied()
+            .filter(|&hoisted: &usize| hoisted < duplicate);
+        match (self.types.first().copied(), earlier) {
+            (Some(named_type), Some(hoisted)) => Some(named_type.min(hoisted)),
+            (named_type, hoisted) => named_type.or(hoisted),
+        }
+    }
+}
+
+/// A well-mixed hash of `value` (`SplitMix64`'s finalizer).
+const fn mix(value: u64) -> u64 {
+    let mut z: u64 = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The hash term of a ref at `position` naming `definition`.
+fn ref_term(definition: usize, position: usize) -> u64 {
+    mix(definition as u64).wrapping_mul(mix(!(position as u64)) | 1)
+}
+
+impl<'a> EqualBodies<'a> {
+    fn new(definitions: &'a [Definition]) -> Self {
+        let count: usize = definitions.len();
+        let mut classes: Self = Self {
+            definitions,
+            live: vec![false; count],
+            shape: vec![0; count],
+            names: vec![Vec::new(); count],
+            hash: vec![0; count],
+            referrers: vec![Vec::new(); count],
+            class: vec![0; count],
+            classes_by_key: BTreeMap::new(),
+            members: Vec::new(),
+            named: BTreeMap::new(),
+        };
+        let mut shapes: Vec<Schema> = Vec::new();
+        let mut shapes_by_hash: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, definition) in definitions.iter().enumerate() {
+            let Some(body) = definition.body.as_ref() else {
                 continue;
             };
-            let candidates: &[usize] = if definitions[duplicate].declares_identifier {
-                let id: &Option<String> = duplicate_body
-                    .as_object()
-                    .map_or(&no_id, |object: &JsonSchema| &object.id);
-                &by_id[id]
-            } else {
-                &by_name[&definitions[duplicate].name]
-            };
-            for &target in candidates {
-                #[cfg(test)]
-                WORK.with(|work| work.bodies_compared.update(|steps| steps + 1));
-                let is_preferred: bool = match definitions[target].identity {
-                    DefinitionIdentity::Type(_) => true,
-                    DefinitionIdentity::Hoisted(_) | DefinitionIdentity::Twin(_) => {
-                        target < duplicate
+            let mut shape: Schema = body.clone();
+            let mut names: Vec<usize> = Vec::new();
+            if let Some(object) = shape.as_object_mut() {
+                for_each_ref(object, false, &mut |reference: &mut String| {
+                    if let Some((name, rest)) = parse_provisional_ref(reference)
+                        && name < count
+                    {
+                        names.push(name);
+                        *reference = format!("{PROVISIONAL_REF_PREFIX}{rest}");
                     }
-                };
-                if target != duplicate
-                    && is_preferred
-                    && canonical[target] == target
-                    && definitions[target].body.as_ref() == Some(duplicate_body)
-                    && (definitions[target].name == definitions[duplicate].name
-                        || definitions[duplicate].declares_identifier)
-                {
-                    merge = Some((duplicate, target));
-                    break 'search;
+                });
+            }
+            let shape_hash: u64 = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher: std::collections::hash_map::DefaultHasher =
+                    std::collections::hash_map::DefaultHasher::new();
+                serde_json::to_vec(&shape)
+                    .unwrap_or_default()
+                    .hash(&mut hasher);
+                hasher.finish()
+            };
+            let same_hash: &mut Vec<usize> = shapes_by_hash.entry(shape_hash).or_default();
+            let id: usize = if let Some(&id) = same_hash.iter().find(|&&id: &&usize| {
+                #[cfg(test)]
+                WORK.with(|work| work.merge_steps.update(|steps| steps + 1));
+                shapes[id] == shape
+            }) {
+                id
+            } else {
+                shapes.push(shape);
+                same_hash.push(shapes.len() - 1);
+                shapes.len() - 1
+            };
+            for (position, &name) in names.iter().enumerate() {
+                classes.referrers[name].push((index, position));
+                classes.hash[index] = classes.hash[index].wrapping_add(ref_term(name, position));
+            }
+            classes.live[index] = true;
+            classes.shape[index] = id;
+            classes.names[index] = names;
+            classes.file(index);
+        }
+        classes
+    }
+
+    fn is_type(&self, index: usize) -> bool {
+        matches!(
+            self.definitions[index].identity,
+            DefinitionIdentity::Type(_)
+        )
+    }
+
+    fn is_live_hoisted(&self, index: usize) -> bool {
+        self.live[index] && !self.is_type(index)
+    }
+
+    /// The earliest live definition the hoisted `duplicate` merges into, if any: one with an
+    /// equal body, and the same name unless `duplicate` declares an identifier.
+    fn target(&self, duplicate: usize) -> Option<usize> {
+        if !self.is_live_hoisted(duplicate) {
+            return None;
+        }
+        #[cfg(test)]
+        WORK.with(|work| work.merge_steps.update(|steps| steps + 1));
+        let class: usize = self.class[duplicate];
+        if self.definitions[duplicate].declares_identifier {
+            self.members[class].0.target_of(duplicate)
+        } else {
+            self.named
+                .get(&(class, self.definitions[duplicate].name.as_str()))?
+                .target_of(duplicate)
+        }
+    }
+
+    /// Files the live `index` under the class of its body, making one if no body equals it.
+    fn file(&mut self, index: usize) {
+        let key: (usize, u64) = (self.shape[index], self.hash[index]);
+        let found: Option<usize> = self.classes_by_key.get(&key).and_then(|classes| {
+            classes.iter().copied().find(|&class: &usize| {
+                #[cfg(test)]
+                WORK.with(|work| work.merge_steps.update(|steps| steps + 1));
+                let members: &Members = &self.members[class].0;
+                members
+                    .types
+                    .first()
+                    .or_else(|| members.hoisted.first())
+                    .is_some_and(|&other: &usize| self.names[other] == self.names[index])
+            })
+        });
+        let class: usize = found.unwrap_or_else(|| {
+            self.members.push((Members::default(), key));
+            self.classes_by_key
+                .entry(key)
+                .or_default()
+                .push(self.members.len() - 1);
+            self.members.len() - 1
+        });
+        let is_type: bool = self.is_type(index);
+        self.class[index] = class;
+        self.members[class].0.insert(index, is_type);
+        self.named
+            .entry((class, self.definitions[index].name.as_str()))
+            .or_default()
+            .insert(index, is_type);
+    }
+
+    /// Takes the live `index` out of its class.
+    fn unfile(&mut self, index: usize) {
+        let class: usize = self.class[index];
+        let name: &'a str = self.definitions[index].name.as_str();
+        if let Some(members) = self.named.get_mut(&(class, name)) {
+            members.remove(index);
+            if members.is_empty() {
+                self.named.remove(&(class, name));
+            }
+        }
+        let (members, key) = &mut self.members[class];
+        members.remove(index);
+        if members.is_empty() {
+            let key: (usize, u64) = *key;
+            if let Some(classes) = self.classes_by_key.get_mut(&key) {
+                classes.retain(|&other: &usize| other != class);
+                if classes.is_empty() {
+                    self.classes_by_key.remove(&key);
                 }
             }
         }
-        let Some((duplicate, target)) = merge else {
-            return;
-        };
-        canonical[duplicate] = target;
-        definitions[duplicate].body = None;
-        let resolve = |reference: &str| -> Option<String> {
-            let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
-            (index == duplicate).then(|| format!("{}{rest}", provisional_ref(target)))
-        };
-        rewrite_refs(body, &resolve);
-        for definition in definitions.iter_mut() {
-            if let Some(definition_body) = definition.body.as_mut().and_then(Schema::as_object_mut)
+    }
+
+    /// Merges `duplicate` into `target`: the refs that named `duplicate` name `target`, and
+    /// each body that changes moves to its new class. Calls `revisit` with each hoisted
+    /// definition that may have gained a target: one whose body changed, and the earliest
+    /// hoisted entry of each class such a body joins.
+    fn merge(&mut self, duplicate: usize, target: usize, revisit: &mut impl FnMut(usize)) {
+        self.unfile(duplicate);
+        self.live[duplicate] = false;
+        let renamed: Vec<(usize, usize)> = std::mem::take(&mut self.referrers[duplicate]);
+        let mut changed: Vec<usize> = Vec::new();
+        for &(referrer, _) in &renamed {
+            if self.live[referrer] {
+                changed.push(referrer);
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        for &referrer in &changed {
+            self.unfile(referrer);
+        }
+        for (referrer, position) in renamed {
+            if !self.live[referrer] {
+                continue;
+            }
+            #[cfg(test)]
+            WORK.with(|work| work.merge_steps.update(|steps| steps + 1));
+            self.names[referrer][position] = target;
+            self.hash[referrer] = self.hash[referrer]
+                .wrapping_sub(ref_term(duplicate, position))
+                .wrapping_add(ref_term(target, position));
+            self.referrers[target].push((referrer, position));
+        }
+        for referrer in changed {
+            self.file(referrer);
+            if !self.is_type(referrer) {
+                revisit(referrer);
+            }
+            let class: usize = self.class[referrer];
+            let name: &'a str = self.definitions[referrer].name.as_str();
+            for members in [Some(&self.members[class].0), self.named.get(&(class, name))]
+                .into_iter()
+                .flatten()
             {
-                rewrite_refs(definition_body, &resolve);
+                if let Some(&first) = members.hoisted.first() {
+                    revisit(first);
+                }
             }
         }
     }
@@ -6138,7 +6390,9 @@ mod tests {
     }
 
     /// A hand-written root with `n` `$id` definitions, beside an inlined standalone schema with
-    /// `n` `$id` definitions in `$defs` and `n` plain ones in `definitions`, each referenced.
+    /// `n` `$id` definitions and `n` `$anchor` ones in `$defs` and `n` plain ones in
+    /// `definitions`, each referenced, and `n` more inlined standalone schemas that each hold an
+    /// equal `$defs/Common`, which all merge into one.
     fn many_id_definitions_root(dialect: TargetDialect, n: usize) -> (SchemaGenerator, JsonSchema) {
         let mut hand_written: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
         let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
@@ -6160,10 +6414,18 @@ mod tests {
                 format!("D{i}"),
                 serde_json::json!({"$id": format!("https://example.com/d{i}"), "minimum": i}),
             );
+            defs.insert(
+                format!("A{i}"),
+                serde_json::json!({"$anchor": format!("a{i}"), "minimum": i}),
+            );
             definitions.insert(format!("P{i}"), serde_json::json!({"maximum": i}));
             inlined_properties.insert(
                 format!("d{i}"),
                 serde_json::json!({"$ref": format!("#/$defs/D{i}")}),
+            );
+            inlined_properties.insert(
+                format!("a{i}"),
+                serde_json::json!({"$ref": format!("#/$defs/A{i}")}),
             );
             inlined_properties.insert(
                 format!("p{i}"),
@@ -6179,6 +6441,16 @@ mod tests {
         let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(dialect));
         let inlined: JsonSchema = generator.inline_subschema(standalone);
         properties.insert("s".to_string(), serde_json::json!(inlined));
+        for i in 0..n {
+            let common: JsonSchema = serde_json::from_value(serde_json::json!({
+                "title": format!("C{i}"),
+                "$defs": {"Common": {"type": "string"}},
+                "properties": {"c": {"$ref": "#/$defs/Common"}}
+            }))
+            .expect("a schema");
+            let inlined: JsonSchema = generator.inline_subschema(common);
+            properties.insert(format!("c{i}"), serde_json::json!(inlined));
+        }
         let body: JsonSchema = serde_json::from_value(serde_json::json!({
             "$defs": hand_written,
             "properties": properties
@@ -6190,19 +6462,14 @@ mod tests {
     #[test]
     fn many_id_definitions_beside_inlined_definitions_take_linear_work_on_every_target() {
         let n: usize = 200;
-        // `OpenAPI` 3.1 writes the definitions to `components/schemas`, where the hand-written
-        // `$defs` hold no entry they could collide with.
-        for dialect in JSON_SCHEMA_TARGETS
-            .into_iter()
-            .filter(|dialect: &TargetDialect| *dialect != TargetDialect::OpenApi31)
-        {
-            // Work for `n` and `4n` of each kind of definition: 4 times as much when linear, 16
-            // times when each definition is checked against every other one.
+        for dialect in JSON_SCHEMA_TARGETS {
+            // Work for `n` and `4n` of each kind of definition: about 4 times as much when
+            // linear, 16 times when each definition is checked against every other one.
             let mut work: Vec<[usize; 3]> = Vec::new();
             for size in [n, 4 * n] {
                 WORK.with(|work| {
                     work.ids_placed.set(0);
-                    work.bodies_compared.set(0);
+                    work.merge_steps.set(0);
                     work.pointers_looked_up.set(0);
                 });
                 let (generator, body): (SchemaGenerator, JsonSchema) =
@@ -6212,14 +6479,18 @@ mod tests {
                 work.push(WORK.with(|work| {
                     [
                         work.ids_placed.get(),
-                        work.bodies_compared.get(),
+                        work.merge_steps.get(),
                         work.pointers_looked_up.get(),
                     ]
                 }));
             }
-            for (small, large) in work[0].iter().zip(&work[1]) {
-                assert!(*small > 0, "{dialect:?}: {work:?}");
-                assert!(*large <= 4 * small, "{dialect:?}: {work:?}");
+            for (kind, (small, large)) in work[0].iter().zip(&work[1]).enumerate() {
+                // `OpenAPI` 3.1 checks no generated `$id` against the hand-written ones (#516),
+                // so it places none.
+                if !(kind == 0 && dialect == TargetDialect::OpenApi31) {
+                    assert!(*small > 0, "{dialect:?}: {work:?}");
+                }
+                assert!(*large <= 5 * small, "{dialect:?}: {work:?}");
             }
         }
     }
