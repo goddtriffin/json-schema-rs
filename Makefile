@@ -12,20 +12,9 @@ BENCHMARK_ADMIT := $(if $(strip $(ADMIT)),$(ADMIT) $(BENCHMARK_ADMIT_FLAGS))
 
 .PHONY: help
 help: # Prints out help
-	@IFS=$$'\n' ; \
-	help_lines=(`fgrep -h "##" $(MAKEFILE_LIST) | fgrep -v fgrep | sed -e 's/\\$$//' | sed -e 's/##/:/'`); \
-	printf "%-30s %s\n" "target" "help" ; \
-	printf "%-30s %s\n" "------" "----" ; \
-	for help_line in $${help_lines[@]}; do \
-			IFS=$$':' ; \
-			help_split=($$help_line) ; \
-			help_command=`echo $${help_split[0]} | sed -e 's/^ *//' -e 's/ *$$//'` ; \
-			help_info=`echo $${help_split[2]} | sed -e 's/^ *//' -e 's/ *$$//'` ; \
-			printf '\033[36m'; \
-			printf "%-30s %s" $$help_command ; \
-			printf '\033[0m'; \
-			printf "%s\n" $$help_info; \
-	done
+	@printf "%-30s %s\n" "target" "help"
+	@printf "%-30s %s\n" "------" "----"
+	@awk '/^[A-Za-z0-9_.-]+:.*## / { target = substr($$0, 1, index($$0, ":") - 1); text = substr($$0, index($$0, "## ") + 3); printf "\033[36m%-30s\033[0m %s\n", target, text }' $(MAKEFILE_LIST)
 	@echo
 
 .PHONY: lint
@@ -159,11 +148,6 @@ differential: ## run the Bowtie differential-testing harness (our validator vs c
 .PHONY: docker-clean
 docker-clean: ## remove this repo's Docker containers, images and volumes (label repo=json-schema-rs) and the Bowtie competitor images make differential pulled
 	@./json_schema_rs_differential/scripts/docker_clean.sh
-
-.PHONY: research_harvest_tests
-research_harvest_tests: ## stub for harvesting test schemas from competitor repos; prints a notice and exits 1
-	@echo "Not implemented. See research/test-harvest/README.md for the plan."
-	@exit 1
 
 .PHONY: vendor_test_suite
 vendor_test_suite: ## clone the JSON Schema Test Suite at its pinned commit (SUITE_REV) into research/json-schema-test-suite/

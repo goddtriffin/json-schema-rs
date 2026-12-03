@@ -4,11 +4,16 @@
 # Needs `make vendor_specs` and jq. Runs from any directory.
 # Usage: ./research/scripts/list_keywords.sh
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 META_DIR="$REPO_ROOT/specs/json-schema.org/draft/2020-12/meta"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "error: jq is required" >&2
+  exit 1
+fi
 
 if [ ! -d "$META_DIR" ]; then
   echo "Meta dir not found: $META_DIR (run make vendor_specs?)" >&2
@@ -17,7 +22,5 @@ fi
 
 for f in "$META_DIR"/*.json; do
   [ -f "$f" ] || continue
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '.properties // {} | keys[]' "$f" 2>/dev/null || true
-  fi
+  jq -r '.properties // {} | keys[]' "$f"
 done | sort -u
