@@ -3205,6 +3205,9 @@ body (`json_schema_flattened`), then:
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, the parent closed by
    `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`.
 
+A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
+flatten](#what-a-flattened-part-sees)).
+
 A type already being inlined falls back to its `$ref`, so self-flattening terminates. **Why not always
 `allOf` + `unevaluatedProperties`:** the merged form is what codegen and readers handle best, works on drafts
 4-7, and is what schemars emits for the common case.
@@ -3282,9 +3285,27 @@ because the derive closes every parent. `UnflattenableKeyword` for `unevaluatedP
 `additionalProperties` beside a key-evaluating applicator, and for `min/maxProperties`. Rejected: hiding the
 keys of later parts too (needs every later reader's keys and still fails beside a map, which reads any key).
 
-**A closed parent with a flattened enum:** serde rejects every input for a `deny_unknown_fields` struct that
-flattens an enum (its flatten buffer never marks the enum's keys used). The schema states the intended shape
-and does not imitate that serde limitation.
+**`deny_unknown_fields` across flatten.** Serde rejects every key left in a closed struct's flatten buffer
+once its flattened fields have read, and a reader that takes nothing (a map, a struct that flattens, an
+internally tagged or untagged enum) leaves every key it read there. A closed type read that way (a closed
+struct that flattens; an internally tagged or untagged enum whose every variant is a struct variant of a
+closed enum or a closed newtype payload) sees every key no earlier reader took, a later field's included, and
+rejects those it does not read. `json_schema_flattened_keys` reports both (`denies`, `closed`), and the
+schema rejects what serde rejects:
+
+- a **closed parent** allows only its own keys and those its flattened fields take. When every key it names
+  is one of those, and every part takes keys of its own with no map check beside it, its
+  `additionalProperties: false` (`unevaluatedProperties: false` with parts) says so. Otherwise an `allOf`
+  closure check `{"properties": {<allowed>: true}, "additionalProperties": false}` does and the parent
+  stays open, so drafts 4-7 keep working. So a closed parent beside a flattened map is closed, and one
+  beside an internally tagged or untagged enum rejects everything;
+- a **merged closed reader** adds the same check, allowing the keys taken before it and its own
+  properties. Its checks move up through merged parents like a map's; an `Option` field drops them (serde
+  gives `None`).
+
+Why a check, not the parent's closure keyword: the merged properties name keys serde still rejects (`a`
+of a struct that flattens), and a part or a map check evaluates keys `unevaluatedProperties` would then let
+through. Rejected: stating the intended shape (accepts input serde rejects).
 
 ### Enums
 

@@ -1066,6 +1066,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     };
     let container: ContainerExprs = container_exprs(attrs)?;
     let support: TokenStream2 = support();
+    let denies: bool = serde_flag(attrs, "deny_unknown_fields")?;
     let mut flattened_keys: Option<TokenStream2> = None;
     let schema_expr: TokenStream2 = match &data_struct.fields {
         Fields::Named(named) => {
@@ -1076,10 +1077,11 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
                 named.named.iter(),
                 rule,
                 serde_has(attrs, "default")?,
+                denies,
             )?;
             flattened_keys = Some(
                 if let Some(keys) = struct_taken_keys(named.named.iter(), rule)? {
-                    flattened_keys_literal(&keys, false)
+                    flattened_keys_literal(&keys, false, denies)
                 } else {
                     quote! {
                         static SPEC: #support::ObjectSpec = #spec;
@@ -1132,14 +1134,17 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
 }
 
 /// A constant `FlattenedKeys` of `keys`, taking only the first found when `first_only`, with no
-/// nested enum.
-fn flattened_keys_literal(keys: &[LitStr], first_only: bool) -> TokenStream2 {
+/// nested enum, of a type that is `#[serde(deny_unknown_fields)]` when `denies` (it takes its
+/// keys out of the map, so it never sees another one).
+fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> TokenStream2 {
     let support: TokenStream2 = support();
     quote! {
         #support::FlattenedKeys {
             keys: &[#(#keys),*],
             first_only: #first_only,
             nested: ::std::vec::Vec::new(),
+            denies: #denies,
+            closed: false,
         }
     }
 }
@@ -1292,6 +1297,7 @@ fn object_spec<'a>(
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<RenameRule>,
     container_default: bool,
+    denies: bool,
 ) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
     let mut field_specs: Vec<TokenStream2> = Vec::new();
@@ -1332,6 +1338,7 @@ fn object_spec<'a>(
             fields: &[#(#field_specs),*],
             flattens: &[#(#flattens),*],
             closed: true,
+            denies: #denies,
         }
     })
 }
@@ -1715,6 +1722,7 @@ fn expand_enum_to_json_schema(
     let tag: Option<String> = serde_str(attrs, "tag")?;
     let content: Option<String> = serde_str(attrs, "content")?;
     let untagged: bool = serde_flag(attrs, "untagged")?;
+    let denies: bool = serde_flag(attrs, "deny_unknown_fields")?;
     let one_of: bool = json_schema_flag(attrs, "one_of")?;
     let flatten_single_entry: bool = json_schema_flag(attrs, "flatten_single_entry")?;
     let tagging: TokenStream2 = match (&tag, &content, untagged) {
@@ -1731,19 +1739,12 @@ fn expand_enum_to_json_schema(
         (None, _, false) => quote! { #support::Tagging::External },
     };
     let internal: bool = tag.is_some() && content.is_none() && !untagged;
-    let variants: Vec<&Variant> = data_enum
-        .variants
-        .iter()
-        .map(|variant: &Variant| Ok((variant, serde_skipped(&variant.attrs)?)))
-        .collect::<SynResult<Vec<(&Variant, bool)>>>()?
-        .into_iter()
-        .filter_map(|(variant, skipped)| (!skipped).then_some(variant))
-        .collect();
+    let variants: Vec<&Variant> = read_variants(data_enum)?;
     let flattened_keys: TokenStream2 = enum_flattened_keys_expr(
         name,
         data_enum,
         &variants,
-        (rule, fields_rule),
+        (rule, fields_rule, denies),
         (tag.as_deref(), content.as_deref()),
         untagged,
     )?;
@@ -1762,7 +1763,7 @@ fn expand_enum_to_json_schema(
             &variants,
             &quote! { #support::Tagging::External },
             rule,
-            fields_rule,
+            (fields_rule, denies),
             true,
         )?;
         return Ok(named_type_impl(
@@ -1790,11 +1791,18 @@ fn expand_enum_to_json_schema(
             ));
         }
     }
-    let body: TokenStream2 = enum_spec_body(name, &variants, &tagging, rule, fields_rule, false)?;
+    let body: TokenStream2 = enum_spec_body(
+        name,
+        &variants,
+        &tagging,
+        rule,
+        (fields_rule, denies),
+        false,
+    )?;
     let flattened: Option<TokenStream2> = if tag.is_none() && !untagged {
         Some(with_container(
             &container,
-            &enum_spec_body(name, &variants, &tagging, rule, fields_rule, true)?,
+            &enum_spec_body(name, &variants, &tagging, rule, (fields_rule, denies), true)?,
         ))
     } else {
         None
@@ -1806,6 +1814,18 @@ fn expand_enum_to_json_schema(
         flattened.as_ref(),
         Some(&flattened_keys),
     ))
+}
+
+/// The variants of `data_enum` serde reads (not `skip` or `skip_deserializing`).
+fn read_variants(data_enum: &syn::DataEnum) -> SynResult<Vec<&Variant>> {
+    Ok(data_enum
+        .variants
+        .iter()
+        .map(|variant: &Variant| Ok((variant, serde_skipped(&variant.attrs)?)))
+        .collect::<SynResult<Vec<(&Variant, bool)>>>()?
+        .into_iter()
+        .filter_map(|(variant, skipped)| (!skipped).then_some(variant))
+        .collect())
 }
 
 /// The keys serde takes out of its parent's map when it reads the enum `data_enum` (variant
@@ -1851,73 +1871,93 @@ fn enum_taken_keys(
 }
 
 /// The `json_schema_flattened_keys` statements of the enum `name` (`data_enum`, of which serde
-/// reads `variants`), under its variant and field `rename_all` rules, its `(tag, content)` and
-/// `untagged`: the keys of [`enum_taken_keys`], or, when variants read a buffered copy of the
-/// map, the nested enums of [`buffered_variant_keys`].
+/// reads `variants`), under its variant and field `rename_all` rules, whether it is
+/// `#[serde(deny_unknown_fields)]`, its `(tag, content)` and `untagged`: the keys of
+/// [`enum_taken_keys`], or, when variants read a buffered copy of the map, the nested enums of
+/// [`buffered_variant_keys`] and whether every variant rejects the keys it does not read.
 fn enum_flattened_keys_expr(
     name: &Ident,
     data_enum: &syn::DataEnum,
     variants: &[&Variant],
-    (rule, fields_rule): (Option<RenameRule>, Option<RenameRule>),
+    (rule, fields_rule, denies): (Option<RenameRule>, Option<RenameRule>, bool),
     (tag, content): (Option<&str>, Option<&str>),
     untagged: bool,
 ) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
     let internal_tag: Option<&str> = tag.filter(|_| content.is_none() && !untagged);
-    let buffered: Vec<TokenStream2> = buffered_variant_keys(
-        name,
-        data_enum,
-        variants,
-        internal_tag,
-        untagged,
-        fields_rule,
-    )?;
-    if buffered.is_empty() {
-        let (keys, first_only): (Vec<LitStr>, bool) =
-            enum_taken_keys(data_enum, rule, tag, content, untagged)?;
-        return Ok(flattened_keys_literal(&keys, first_only));
-    }
-    Ok(quote! {
-        static VARIANTS: &[#support::VariantKeys] = &[#(#buffered),*];
-        #support::enum_flattened_keys(
-            visiting,
-            <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-            VARIANTS,
-        )
-    })
-}
-
-/// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
-/// the map under `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a
-/// struct variant with a flattened field, or a newtype variant (its payload, `Option`s stripped,
-/// may flatten one). serde buffers the map for an internally tagged enum (`internal_tag`), an untagged one, or
-/// one with an untagged variant (even a skipped one); an internally tagged variant reads the
-/// copy without the tag, an untagged one reads it whole, and an externally or adjacently tagged
-/// variant reads its payload from under its own key, so it holds none. Empty when no variant
-/// qualifies, and the enum then passes nothing up.
-fn buffered_variant_keys(
-    name: &Ident,
-    data_enum: &syn::DataEnum,
-    variants: &[&Variant],
-    internal_tag: Option<&str>,
-    untagged: bool,
-    fields_rule: Option<RenameRule>,
-) -> SynResult<Vec<TokenStream2>> {
-    let support: TokenStream2 = support();
     let mut buffers: bool = untagged || internal_tag.is_some();
     for variant in &data_enum.variants {
         buffers |= serde_flag(&variant.attrs, "untagged")?;
     }
-    let mut found: Vec<TokenStream2> = Vec::new();
     if !buffers {
-        return Ok(found);
+        let (keys, first_only): (Vec<LitStr>, bool) =
+            enum_taken_keys(data_enum, rule, tag, content, untagged)?;
+        return Ok(flattened_keys_literal(&keys, first_only, false));
     }
+    let buffered: Vec<TokenStream2> =
+        buffered_variant_keys(name, variants, internal_tag, untagged, fields_rule, denies)?;
+    let closures: Vec<TokenStream2> =
+        variant_closures(name, variants, internal_tag, untagged, denies)?;
+    Ok(quote! {
+        static VARIANTS: &[#support::VariantKeys] = &[#(#buffered),*];
+        static CLOSURES: &[#support::VariantClosure] = &[#(#closures),*];
+        #support::enum_flattened_keys(
+            visiting,
+            <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+            VARIANTS,
+            CLOSURES,
+        )
+    })
+}
+
+/// The tag a variant of an enum serde reads from a buffered copy of the map hides from it: the
+/// internal tag `internal_tag` (`Some(tag)`), none for an untagged variant (`Some(None)`), or
+/// `None` for an externally or adjacently tagged variant, which reads its payload from under
+/// its own key.
+fn buffered_variant_tag(
+    variant: &Variant,
+    internal_tag: Option<&str>,
+    untagged: bool,
+) -> SynResult<Option<TokenStream2>> {
+    Ok(if untagged || serde_flag(&variant.attrs, "untagged")? {
+        Some(quote! { ::core::option::Option::None })
+    } else {
+        internal_tag.map(|tag: &str| quote! { ::core::option::Option::Some(#tag) })
+    })
+}
+
+/// The payload type serde reads for the newtype variant field `field` of the enum `name` from a
+/// buffered copy of the map: an `Option` payload reads as `Some` of its inner type
+/// (`deserialize_option` on a map), and its error is the variant's.
+fn buffered_payload_type(name: &Ident, field: &Field) -> SynResult<Type> {
+    let mut ty: Type = schema_type(field)?;
+    if field_str_attr(field, "with")?.is_none() {
+        while is_option_type(&ty) {
+            ty = optional_inner_type(&ty).clone();
+        }
+    }
+    Ok(replace_self(&ty, name))
+}
+
+/// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
+/// the map under `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a
+/// struct variant with a flattened field (named by `fields_rule`, `deny_unknown_fields` when
+/// `denies`), or a newtype variant (its payload, `Option`s stripped, may flatten one). An
+/// internally tagged variant reads the copy without the tag, an untagged one reads it whole,
+/// and an externally or adjacently tagged variant reads its payload from under its own key, so
+/// it holds none.
+fn buffered_variant_keys(
+    name: &Ident,
+    variants: &[&Variant],
+    internal_tag: Option<&str>,
+    untagged: bool,
+    fields_rule: Option<RenameRule>,
+    denies: bool,
+) -> SynResult<Vec<TokenStream2>> {
+    let support: TokenStream2 = support();
+    let mut found: Vec<TokenStream2> = Vec::new();
     for variant in variants {
-        let tag: TokenStream2 = if untagged || serde_flag(&variant.attrs, "untagged")? {
-            quote! { ::core::option::Option::None }
-        } else if let Some(tag) = internal_tag {
-            quote! { ::core::option::Option::Some(#tag) }
-        } else {
+        let Some(tag) = buffered_variant_tag(variant, internal_tag, untagged)? else {
             continue;
         };
         let reads: TokenStream2 = match &variant.fields {
@@ -1930,20 +1970,12 @@ fn buffered_variant_keys(
                 if !flattens {
                     continue;
                 }
-                let spec: TokenStream2 = variant_object_spec(name, variant, named, fields_rule)?;
+                let spec: TokenStream2 =
+                    variant_object_spec(name, variant, named, (fields_rule, denies))?;
                 quote! { #support::VariantReads::Struct(#spec) }
             }
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                // serde reads an `Option` payload from the copy as `Some` of its inner type
-                // (`deserialize_option` on a map), and its error is the variant's.
-                let field: &Field = &unnamed.unnamed[0];
-                let mut ty: Type = schema_type(field)?;
-                if field_str_attr(field, "with")?.is_none() {
-                    while is_option_type(&ty) {
-                        ty = optional_inner_type(&ty).clone();
-                    }
-                }
-                let ty: Type = replace_self(&ty, name);
+                let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantReads::Newtype(
                         <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
@@ -1964,13 +1996,44 @@ fn buffered_variant_keys(
     Ok(found)
 }
 
+/// The `VariantClosure` of each variant of the enum `name` (`deny_unknown_fields` when
+/// `denies`) that serde reads from a buffered copy of the map: a struct variant rejects the keys
+/// it does not read when the enum denies them, a newtype variant when its payload does, and any
+/// other variant never does.
+fn variant_closures(
+    name: &Ident,
+    variants: &[&Variant],
+    internal_tag: Option<&str>,
+    untagged: bool,
+    denies: bool,
+) -> SynResult<Vec<TokenStream2>> {
+    let support: TokenStream2 = support();
+    let mut closures: Vec<TokenStream2> = Vec::new();
+    for variant in variants {
+        let reads_copy: bool = buffered_variant_tag(variant, internal_tag, untagged)?.is_some();
+        closures.push(match &variant.fields {
+            Fields::Named(_) if reads_copy => quote! { #support::VariantClosure::Fixed(#denies) },
+            Fields::Unnamed(unnamed) if reads_copy && unnamed.unnamed.len() == 1 => {
+                let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
+                quote! {
+                    #support::VariantClosure::Newtype(
+                        <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
+                    )
+                }
+            }
+            _ => quote! { #support::VariantClosure::Fixed(false) },
+        });
+    }
+    Ok(closures)
+}
+
 /// The `ObjectSpec` of the struct variant `variant` (fields `named`) of the enum `name`, its
 /// fields named by its own `rename_all`, else the enum's `rename_all_fields` rule `fields_rule`.
 fn variant_object_spec(
     name: &Ident,
     variant: &Variant,
     named: &syn::FieldsNamed,
-    fields_rule: Option<RenameRule>,
+    (fields_rule, denies): (Option<RenameRule>, bool),
 ) -> SynResult<TokenStream2> {
     let variant_rule: Option<RenameRule> =
         rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rule);
@@ -1980,6 +2043,7 @@ fn variant_object_spec(
         named.named.iter(),
         variant_rule,
         serde_has(&variant.attrs, "default")?,
+        denies,
     )
 }
 
@@ -1990,7 +2054,7 @@ fn enum_spec_body(
     variants: &[&Variant],
     tagging: &TokenStream2,
     rule: Option<RenameRule>,
-    fields_rule: Option<RenameRule>,
+    (fields_rule, denies): (Option<RenameRule>, bool),
     flattened: bool,
 ) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
@@ -2023,7 +2087,8 @@ fn enum_spec_body(
                 }
             }
             Fields::Named(named) => {
-                let spec: TokenStream2 = variant_object_spec(name, variant, named, fields_rule)?;
+                let spec: TokenStream2 =
+                    variant_object_spec(name, variant, named, (fields_rule, denies))?;
                 quote! { #support::VariantShape::Struct(#spec) }
             }
         };
