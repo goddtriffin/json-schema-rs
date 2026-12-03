@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use json_schema_rs::{
-    GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, SchemaGenerator, ToJsonSchema,
+    GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, Schema, SchemaGenerator,
+    ToJsonSchema, ValidateError, validate,
 };
 use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, GENERATED_BY, Generated, SchemaFile};
+use serde::de::DeserializeOwned;
 
 #[expect(
     dead_code,
@@ -135,5 +137,79 @@ fn every_page_example_is_tested_and_has_its_files() {
     }
     let expected: Vec<&str> = tested;
     let actual: Vec<&str> = EXAMPLES.iter().map(|example| example.slug).collect();
+    assert_eq!(expected, actual);
+}
+
+/// Each tested example's slug and whether its instance deserializes into the example's root
+/// type, as serde reads it.
+fn instances_deserialize() -> Vec<(&'static str, bool)> {
+    let examples: Vec<(&'static str, bool)> = vec![
+        ("basic", deserializes::<basic::ServerConfig>("basic")),
+        ("enums", deserializes::<enums::Drawing>("enums")),
+        ("optional", deserializes::<optional::UserPatch>("optional")),
+        ("nested", deserializes::<nested::Folder>("nested")),
+        (
+            "validation",
+            deserializes::<validation::SignUp>("validation"),
+        ),
+    ];
+    #[cfg(all(feature = "chrono", feature = "uuid"))]
+    let examples: Vec<(&'static str, bool)> = {
+        let mut examples: Vec<(&'static str, bool)> = examples;
+        examples.push((
+            "collections",
+            deserializes::<collections::Order>("collections"),
+        ));
+        examples
+    };
+    examples
+}
+
+fn instance(slug: &str) -> &'static str {
+    EXAMPLES
+        .iter()
+        .find(|example| example.slug == slug)
+        .map(|example| example.instance)
+        .expect("the example is on the page")
+}
+
+fn deserializes<T: DeserializeOwned>(slug: &str) -> bool {
+    serde_json::from_str::<T>(instance(slug)).is_ok()
+}
+
+#[test]
+fn every_instance_deserializes_into_its_example() {
+    let actual: Vec<(&str, bool)> = instances_deserialize();
+    let expected: Vec<(&str, bool)> = actual.iter().map(|(slug, _)| (*slug, true)).collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn every_instance_validates_against_each_dialects_schema() {
+    let mut expected: Vec<(String, Result<(), String>)> = Vec::new();
+    let mut actual: Vec<(String, Result<(), String>)> = Vec::new();
+    for example in &EXAMPLES {
+        let file: SchemaFile =
+            serde_json::from_str(example.schemas).expect("parses the schema file");
+        let value: serde_json::Value =
+            serde_json::from_str(example.instance).expect("parses the instance");
+        for (dialect, generated) in &file.dialects {
+            // The validator reads JSON Schema documents, not OpenAPI ones (the page hides its
+            // link for those).
+            if dialect.starts_with("OpenAPI") {
+                continue;
+            }
+            let Generated::Schema(schema) = generated else {
+                continue;
+            };
+            let schema: Schema =
+                Schema::try_from(schema.to_string().as_str()).expect("parses the schema");
+            let label: String = format!("{} {dialect}", example.slug);
+            let result: Result<(), String> =
+                validate(&schema, &value).map_err(|error: ValidateError| format!("{error:?}"));
+            expected.push((label.clone(), Ok(())));
+            actual.push((label, result));
+        }
+    }
     assert_eq!(expected, actual);
 }

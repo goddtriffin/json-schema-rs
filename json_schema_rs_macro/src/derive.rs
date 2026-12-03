@@ -407,36 +407,9 @@ fn field_pattern(field: &Field) -> SynResult<Option<String>> {
     field_str_attr(field, "pattern")
 }
 
-fn field_deprecated(field: &Field) -> SynResult<Option<bool>> {
-    for attr in &field.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("deprecated") {
-                continue;
-            }
-            let syn::Expr::Lit(expr_lit) = &nv.value else {
-                return Err(Error::new_spanned(
-                    &nv.value,
-                    "json_schema(deprecated = ...) requires a boolean literal (true or false)",
-                ));
-            };
-            let syn::Lit::Bool(b) = &expr_lit.lit else {
-                return Err(Error::new_spanned(
-                    &expr_lit.lit,
-                    "json_schema(deprecated = ...) requires a boolean literal (true or false)",
-                ));
-            };
-            return Ok(Some(b.value()));
-        }
-    }
-    Ok(None)
+/// `#[json_schema(deprecated)]` (or `deprecated = true` / `false`) on a field.
+fn field_deprecated(field: &Field) -> SynResult<bool> {
+    json_schema_flag(&field.attrs, "deprecated")
 }
 
 /// Extracts `default = <literal>` from a field's `#[json_schema(...)]` attribute as a constant
@@ -580,22 +553,48 @@ fn serde_skipped(attrs: &[Attribute]) -> SynResult<bool> {
     Ok(serde_has(attrs, "skip")? || serde_has(attrs, "skip_deserializing")?)
 }
 
-/// Whether `attrs` carry the bare flag `#[json_schema(flag)]` (e.g. `required`, `one_of`).
+/// Whether `attrs` set the boolean `#[json_schema(...)]` argument `flag`: the bare flag
+/// (`#[json_schema(flag)]`) means true, `flag = true` or `flag = false` says which, and any
+/// other form (`flag = "yes"`, `flag(...)`) is an error rather than ignored.
 fn json_schema_flag(attrs: &[Attribute], flag: &str) -> SynResult<bool> {
+    let mut value: bool = false;
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
             continue;
         }
         let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
         let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        if metas
-            .iter()
-            .any(|meta| matches!(meta, Meta::Path(path) if path.is_ident(flag)))
-        {
-            return Ok(true);
+        for meta in metas {
+            if !meta.path().is_ident(flag) {
+                continue;
+            }
+            value = match meta {
+                Meta::Path(_) => true,
+                Meta::NameValue(nv) => match &nv.value {
+                    Expr::Lit(syn::ExprLit {
+                        lit: Lit::Bool(b), ..
+                    }) => b.value(),
+                    other => {
+                        return Err(Error::new_spanned(
+                            other,
+                            format!(
+                                "json_schema({flag} = ...) requires a boolean literal (true or false)"
+                            ),
+                        ));
+                    }
+                },
+                Meta::List(list) => {
+                    return Err(Error::new_spanned(
+                        list,
+                        format!(
+                            "json_schema({flag}) takes no arguments; write `{flag}` or `{flag} = true`"
+                        ),
+                    ));
+                }
+            };
         }
     }
-    Ok(false)
+    Ok(value)
 }
 
 /// Returns the JSON property key for a field, as serde names it: its `rename`, else its name
@@ -1185,7 +1184,7 @@ fn field_spec(
             quote! { Some(#lit) }
         },
     );
-    let deprecated: bool = field_deprecated(field)? == Some(true);
+    let deprecated: bool = field_deprecated(field)?;
     let aliases: Vec<LitStr> = serde_aliases(&field.attrs, span)?;
     let default: TokenStream2 =
         field_default(field)?.map_or_else(|| quote! { None }, |d| quote! { Some(#d) });
@@ -1935,6 +1934,96 @@ mod tests {
         let expected: Option<String> =
             Some("#[serde(transparent)] applies to structs only".to_string());
         let actual: Option<String> = expansion_error("#[serde(transparent)] enum E { A }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn boolean_field_attributes_accept_the_bare_flag_and_boolean_literals() {
+        let expected: Vec<Option<String>> = vec![None; 9];
+        let actual: Vec<Option<String>> = ["deprecated", "unique_items", "required"]
+            .iter()
+            .flat_map(|flag: &&str| {
+                [String::new(), " = true".to_string(), " = false".to_string()].map(
+                    |rest: String| {
+                        expansion_error(&format!(
+                            "struct S {{ #[json_schema({flag}{rest})] a: Vec<i32> }}"
+                        ))
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn boolean_field_attribute_with_a_non_boolean_value_is_an_error() {
+        let expected: Vec<Option<String>> = ["deprecated", "unique_items", "required"]
+            .iter()
+            .map(|flag: &&str| {
+                Some(format!(
+                    "json_schema({flag} = ...) requires a boolean literal (true or false)"
+                ))
+            })
+            .collect();
+        let actual: Vec<Option<String>> = ["deprecated", "unique_items", "required"]
+            .iter()
+            .map(|flag: &&str| {
+                expansion_error(&format!(
+                    "struct S {{ #[json_schema({flag} = \"yes\")] a: Vec<i32> }}"
+                ))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn boolean_field_attribute_with_arguments_is_an_error() {
+        let expected: Vec<Option<String>> = ["deprecated", "unique_items", "required"]
+            .iter()
+            .map(|flag: &&str| {
+                Some(format!(
+                    "json_schema({flag}) takes no arguments; write `{flag}` or `{flag} = true`"
+                ))
+            })
+            .collect();
+        let actual: Vec<Option<String>> = ["deprecated", "unique_items", "required"]
+            .iter()
+            .map(|flag: &&str| {
+                expansion_error(&format!(
+                    "struct S {{ #[json_schema({flag}(true))] a: Vec<i32> }}"
+                ))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn boolean_container_attributes_reject_other_forms() {
+        let expected: Vec<Option<String>> = vec![
+            None,
+            None,
+            Some(
+                "json_schema(one_of = ...) requires a boolean literal (true or false)".to_string(),
+            ),
+            Some(
+                "json_schema(flatten_single_entry) takes no arguments; write \
+                 `flatten_single_entry` or `flatten_single_entry = true`"
+                    .to_string(),
+            ),
+        ];
+        let actual: Vec<Option<String>> = [
+            "one_of = true",
+            "flatten_single_entry = false",
+            "one_of = 1",
+            "flatten_single_entry(x)",
+        ]
+        .iter()
+        .map(|arg: &&str| {
+            expansion_error(&format!(
+                "#[serde(untagged)] #[json_schema({arg})] enum E {{ A(i32), B(String) }}"
+            ))
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 

@@ -1,10 +1,12 @@
 //! The reverse codegen page's data: Rust examples and the schemas `#[derive(ToJsonSchema)]`
 //! writes for them, in every target dialect.
 //!
-//! Each example is a Rust file in `reverse/`, and its schemas are in the JSON file of the same
-//! name, both read when the server is compiled. `tests/reverse_examples.rs` compiles every
-//! example with the real derive and fails when a schema file no longer matches what it
-//! generates; `make update_reverse_examples` rewrites them.
+//! Each example is a Rust file in `reverse/`, its schemas are in the JSON file of the same name,
+//! and a valid instance of it is in `<name>.instance.json`, all read when the server is compiled.
+//! `tests/reverse_examples.rs` compiles every example with the real derive and fails when a
+//! schema file no longer matches what it generates, or when the instance does not deserialize
+//! into the example's type or validate against each dialect's schema;
+//! `make update_reverse_examples` rewrites the schema files.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +27,9 @@ pub struct Example {
     pub source: &'static str,
     /// The schema file: [`SchemaFile`] as JSON.
     pub schemas: &'static str,
+    /// A JSON instance of the example's root type, valid against every dialect's schema: what
+    /// "Open in the validator" checks.
+    pub instance: &'static str,
 }
 
 /// The examples, in picker order; the first is shown first.
@@ -36,22 +41,25 @@ pub const EXAMPLES: [Example; 6] = [
                 Option is an optional property.",
         source: include_str!("../reverse/basic.rs"),
         schemas: include_str!("../reverse/basic.json"),
+        instance: include_str!("../reverse/basic.instance.json"),
     },
     Example {
         slug: "enums",
         title: "Enums",
-        blurb: "A unit-only enum is a string enum; serde's internal and adjacent tagging become \
-                one schema per variant.",
+        blurb: "A unit-only enum is a string enum; serde's external (default), internal and \
+                adjacent tagging become one schema per variant.",
         source: include_str!("../reverse/enums.rs"),
         schemas: include_str!("../reverse/enums.json"),
+        instance: include_str!("../reverse/enums.instance.json"),
     },
     Example {
         slug: "optional",
         title: "Option, Nullable and defaults",
-        blurb: "Option is a key that may be absent, Nullable one that may also be null, and a \
-                serde default makes a key optional with its value.",
+        blurb: "Option is a key that may be absent, Nullable one that may also be null; serde's \
+                default makes a key optional, and json_schema(default) writes its value.",
         source: include_str!("../reverse/optional.rs"),
         schemas: include_str!("../reverse/optional.json"),
+        instance: include_str!("../reverse/optional.instance.json"),
     },
     Example {
         slug: "nested",
@@ -60,6 +68,7 @@ pub const EXAMPLES: [Example; 6] = [
                 holds itself refers to its own definition.",
         source: include_str!("../reverse/nested.rs"),
         schemas: include_str!("../reverse/nested.json"),
+        instance: include_str!("../reverse/nested.instance.json"),
     },
     Example {
         slug: "validation",
@@ -68,6 +77,7 @@ pub const EXAMPLES: [Example; 6] = [
                 Ipv4Addr bring their format.",
         source: include_str!("../reverse/validation.rs"),
         schemas: include_str!("../reverse/validation.json"),
+        instance: include_str!("../reverse/validation.instance.json"),
     },
     Example {
         slug: "collections",
@@ -76,6 +86,7 @@ pub const EXAMPLES: [Example; 6] = [
                 formats.",
         source: include_str!("../reverse/collections.rs"),
         schemas: include_str!("../reverse/collections.json"),
+        instance: include_str!("../reverse/collections.instance.json"),
     },
 ];
 
@@ -128,6 +139,8 @@ struct ExampleView {
     file: String,
     /// The highlighted Rust.
     source: String,
+    /// The instance the validator link opens with.
+    instance: &'static str,
     outputs: Vec<OutputView>,
 }
 
@@ -197,6 +210,7 @@ impl ReversePage {
                     selected: index == 0,
                     file: format!("{}.rs", example.slug),
                     source: html::rust(example.source.trim_end()),
+                    instance: example.instance,
                     outputs,
                 }
             })

@@ -782,9 +782,30 @@ body:has(.pg) {
   }
 }
 
-// Held upright, the Rust comes first and the schema it generates below it, each half the screen: the
-// page reads top to bottom, and neither pane is an input to keep tall.
+// Maximized, the Rust box fills the playground (its pane is named "schema" for the layout script).
+.pg--reverse[data-max="schema"] #source-box {
+  display: flex;
+  flex: 1 1 0;
+}
+
+// Held upright, the Rust comes first, as tall as its code up to a share of the screen, and the schema
+// it generates fills the rest below it: the page reads top to bottom, and neither pane is an input to
+// keep tall. Pure CSS, so nothing moves once the page has loaded.
 @media (orientation: portrait) {
+  .pg--reverse .inputs {
+    flex: 0 1 auto;
+    max-height: 55%;
+  }
+
+  .pg--reverse #source-box {
+    flex: 0 1 auto;
+  }
+
+  .pg--reverse[data-max] .inputs {
+    flex: 1 1 0;
+    max-height: none;
+  }
+
   .pg--reverse .output {
     order: 0;
     flex: 1 1 0;
@@ -792,4 +813,12 @@ body:has(.pg) {
     border-bottom: 0;
     border-top: 1px solid var(--border);
   }
+}
+
+.reverse__note {
+  flex: none;
+  margin: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
 }

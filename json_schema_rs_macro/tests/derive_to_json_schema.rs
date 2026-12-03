@@ -3654,3 +3654,102 @@ fn crate_attribute_reaches_the_library_through_its_path() {
     let actual: ReverseCodeGenResult = ThroughFacade::json_schema();
     assert_eq!(expected, actual);
 }
+
+/// Every boolean field attribute in its three forms: the bare flag, `= true` and `= false`.
+#[derive(ToJsonSchema)]
+#[expect(dead_code, reason = "only the derived schema is read")]
+struct BooleanFieldForms {
+    #[json_schema(deprecated)]
+    deprecated_bare: String,
+    #[json_schema(deprecated = true)]
+    deprecated_true: String,
+    #[json_schema(deprecated = false)]
+    deprecated_false: String,
+    #[json_schema(unique_items)]
+    unique_bare: Vec<String>,
+    #[json_schema(unique_items = true)]
+    unique_true: Vec<String>,
+    #[json_schema(unique_items = false)]
+    unique_false: Vec<String>,
+    #[json_schema(required)]
+    required_bare: Option<String>,
+    #[json_schema(required = true)]
+    required_true: Option<String>,
+    #[json_schema(required = false)]
+    required_false: Option<String>,
+}
+
+/// Each property's key, `deprecated` and `uniqueItems`, then the sorted `required` keys.
+type BooleanKeywords = (Vec<(String, Option<bool>, Option<bool>)>, Vec<String>);
+
+#[test]
+fn derive_boolean_field_attributes_read_the_bare_flag_as_true() {
+    let schema: JsonSchema = BooleanFieldForms::json_schema().expect("schema");
+    let expected: BooleanKeywords = (
+        vec![
+            ("deprecated_bare".to_string(), Some(true), None),
+            ("deprecated_false".to_string(), None, None),
+            ("deprecated_true".to_string(), Some(true), None),
+            ("required_bare".to_string(), None, None),
+            ("required_false".to_string(), None, None),
+            ("required_true".to_string(), None, None),
+            ("unique_bare".to_string(), None, Some(true)),
+            ("unique_false".to_string(), None, None),
+            ("unique_true".to_string(), None, Some(true)),
+        ],
+        vec![
+            "deprecated_bare".to_string(),
+            "deprecated_false".to_string(),
+            "deprecated_true".to_string(),
+            "required_bare".to_string(),
+            "required_true".to_string(),
+            "unique_bare".to_string(),
+            "unique_false".to_string(),
+            "unique_true".to_string(),
+        ],
+    );
+    let properties: Vec<(String, Option<bool>, Option<bool>)> = schema
+        .properties
+        .iter()
+        .map(|(key, property)| {
+            let p: &JsonSchema = property.as_object().expect("schema object");
+            (key.clone(), p.deprecated, p.unique_items)
+        })
+        .collect();
+    let mut required: Vec<String> = schema.required.clone().unwrap_or_default();
+    required.sort();
+    let actual: BooleanKeywords = (properties, required);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of = true)]
+enum PetOneOfTrue {
+    Cat(Cat),
+    Dog(Box<Dog>),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of = false)]
+enum PetOneOfFalse {
+    Cat(Cat),
+    Dog(Box<Dog>),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+enum PetNoOneOf {
+    Cat(Cat),
+    Dog(Box<Dog>),
+}
+
+#[test]
+fn derive_one_of_true_matches_the_bare_flag_and_false_matches_its_absence() {
+    let expected: (ReverseCodeGenResult, ReverseCodeGenResult) =
+        (PetOneOf::json_schema(), PetNoOneOf::json_schema());
+    let actual: (ReverseCodeGenResult, ReverseCodeGenResult) =
+        (PetOneOfTrue::json_schema(), PetOneOfFalse::json_schema());
+    assert_eq!(expected, actual);
+}

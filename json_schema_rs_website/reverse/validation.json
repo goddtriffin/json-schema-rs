@@ -29,6 +29,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -81,6 +82,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -132,6 +134,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -183,6 +186,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -235,6 +239,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -287,6 +292,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {
@@ -339,6 +345,7 @@
             "uniqueItems": true
           },
           "referral_code": {
+            "deprecated": true,
             "type": "string"
           },
           "signup_ip": {

@@ -28,6 +28,7 @@
     <a class="button" id="validate" href="/playground/validate" title="Open this schema in the validator playground"><span class="toolbar__long">Open in the validator</span><span class="toolbar__short">Validate</span></a>
     <span class="toolbar__space"></span>
   </div>
+  <p class="note reverse__note">Read-only: <code>#[derive(ToJsonSchema)]</code> wrote these schemas<span class="toolbar__long"> at compile time</span>.</p>
 
   <div class="split" id="split" data-show="schema">
     <section class="inputs" id="inputs" aria-label="Rust">
@@ -40,7 +41,7 @@
         </div>
         <div class="results results--code" id="sources">
           {{#each app.examples}}
-          <div class="example" data-example="{{slug}}"{{#unless selected}} hidden{{/unless}}>
+          <div class="example" data-example="{{slug}}" data-instance="{{instance}}"{{#unless selected}} hidden{{/unless}}>
             <p class="note example__blurb">{{blurb}}</p>
             <pre class="code" data-shakedown-ignore="off-screen" data-shakedown-why="long source lines scroll sideways inside their box"><code>{{{source}}}</code></pre>
           </div>

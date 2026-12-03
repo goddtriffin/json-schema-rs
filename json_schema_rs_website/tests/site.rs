@@ -1357,13 +1357,21 @@ async fn reverse_first_paint_shows_only_the_first_example_in_the_default_dialect
     let body: String = text(get(REVERSE_PATH).await).await;
     let first: &str = EXAMPLES[0].slug;
     let default: String = DIALECTS[0].to_string();
-    // Each pane's opening tag's attributes, from its `data-example` on.
+    // Each pane's opening tag's attributes, from its `data-example` on, without the example's
+    // instance (`data-instance`, for the validator link).
     let panes = |class: &str| -> Vec<String> {
         body.split(&format!("<div class=\"{class}\" "))
             .skip(1)
             .filter_map(|rest: &str| {
-                rest.split_once('>')
-                    .map(|(attributes, _)| attributes.to_string())
+                rest.split_once('>').map(|(attributes, _)| {
+                    match attributes.split_once(" data-instance=\"") {
+                        Some((before, rest)) => {
+                            let after: &str = rest.split_once('"').map_or("", |(_, after)| after);
+                            format!("{before}{after}")
+                        }
+                        None => attributes.to_string(),
+                    }
+                })
             })
             .collect()
     };

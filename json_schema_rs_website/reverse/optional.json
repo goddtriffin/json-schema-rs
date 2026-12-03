@@ -25,7 +25,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -61,7 +62,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -94,7 +96,8 @@
             "type": "string"
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -129,7 +132,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -165,7 +169,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -201,7 +206,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
@@ -237,7 +243,8 @@
             ]
           },
           "page_size": {
-            "description": "Optional: absent means the default.",
+            "default": 20,
+            "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"

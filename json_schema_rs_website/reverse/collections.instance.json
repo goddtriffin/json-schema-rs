@@ -1,0 +1,8 @@
+{
+  "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+  "placed_at": "2026-12-01T09:30:00Z",
+  "deliver_on": "2026-12-03",
+  "items": { "A-1": 2 },
+  "tags": ["gift"],
+  "metadata": { "source": "web" }
+}

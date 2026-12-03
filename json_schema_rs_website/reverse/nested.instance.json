@@ -1,0 +1,6 @@
+{
+  "name": "docs",
+  "owner": { "name": "Ada", "email": "ada@example.com" },
+  "files": [{ "name": "notes.txt", "size": 120, "owner": { "name": "Ada", "email": "ada@example.com" } }],
+  "folders": []
+}

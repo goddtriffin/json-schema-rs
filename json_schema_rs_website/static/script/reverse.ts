@@ -2,7 +2,8 @@
  * The reverse codegen examples: every example's Rust and its schema in every dialect are already
  * on the page (the server renders them from the committed, test-checked schema files). This
  * script only shows the picked pair, copies either pane, and points "Open in the validator" at a
- * share link holding the shown schema. The `#fragment` names the example, so a link can open it.
+ * share link holding the shown schema and the example's valid instance. The `#fragment` names the
+ * example, so a link can open it.
  * @module
  */
 
@@ -41,7 +42,7 @@ async function link(): Promise<void> {
   const request: Request = {
     schemas: [{ name: "schema.json", text }],
     root: null,
-    instances: [{ name: "instance.json", text: "{}" }],
+    instances: [{ name: "instance.json", text: shown(sources)?.dataset.instance ?? "{}" }],
     settings: { dialect: "auto", force_dialect: false, formats: "draft" },
   };
   const fragment: string | null = await encodeFragment(request);

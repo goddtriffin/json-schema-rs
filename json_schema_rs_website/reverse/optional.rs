@@ -12,8 +12,9 @@ pub struct UserPatch {
     /// Optional, and null clears it.
     #[serde(default)]
     pub nickname: Nullable<String>,
-    /// Optional: absent means the default.
+    /// Optional: absent means the default, which the schema states.
     #[serde(default = "default_page_size")]
+    #[json_schema(default = 20)]
     pub page_size: u8,
 }
 

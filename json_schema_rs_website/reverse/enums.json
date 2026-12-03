@@ -85,6 +85,52 @@
             ],
             "type": "string"
           },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "const": "undo",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Shape": {
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
@@ -145,6 +191,9 @@
           "on_click": {
             "$ref": "#/$defs/Action"
           },
+          "on_key": {
+            "$ref": "#/$defs/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/$defs/Shape"
@@ -155,7 +204,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -244,6 +294,52 @@
             ],
             "type": "string"
           },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "const": "undo",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Shape": {
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
@@ -304,6 +400,9 @@
           "on_click": {
             "$ref": "#/$defs/Action"
           },
+          "on_key": {
+            "$ref": "#/$defs/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/$defs/Shape"
@@ -314,7 +413,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -414,6 +514,54 @@
               ],
               "type": "string"
             },
+            "Command": {
+              "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+              "oneOf": [
+                {
+                  "enum": [
+                    "undo"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "repeat": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "repeat"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "scale": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "factor": {
+                          "maximum": 1.7976931348623157e+308,
+                          "minimum": -1.7976931348623157e+308,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "factor"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "scale"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
             "Shape": {
               "description": "Internally tagged: the tag sits beside the variant's fields.",
               "oneOf": [
@@ -477,6 +625,9 @@
           "on_click": {
             "$ref": "#/components/schemas/Action"
           },
+          "on_key": {
+            "$ref": "#/components/schemas/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/components/schemas/Shape"
@@ -487,7 +638,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -578,6 +730,52 @@
               ],
               "type": "string"
             },
+            "Command": {
+              "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+              "oneOf": [
+                {
+                  "const": "undo",
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "repeat": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "repeat"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "scale": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "factor": {
+                          "maximum": 1.7976931348623157e+308,
+                          "minimum": -1.7976931348623157e+308,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "factor"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "scale"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
             "Shape": {
               "description": "Internally tagged: the tag sits beside the variant's fields.",
               "oneOf": [
@@ -637,6 +835,9 @@
           "on_click": {
             "$ref": "#/components/schemas/Action"
           },
+          "on_key": {
+            "$ref": "#/components/schemas/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/components/schemas/Shape"
@@ -647,7 +848,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -744,6 +946,54 @@
             ],
             "type": "string"
           },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "enum": [
+                  "undo"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Shape": {
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
@@ -806,6 +1056,9 @@
           "on_click": {
             "$ref": "#/definitions/Action"
           },
+          "on_key": {
+            "$ref": "#/definitions/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/definitions/Shape"
@@ -816,7 +1069,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -907,6 +1161,52 @@
             ],
             "type": "string"
           },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "const": "undo",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Shape": {
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
@@ -965,6 +1265,9 @@
           "on_click": {
             "$ref": "#/definitions/Action"
           },
+          "on_key": {
+            "$ref": "#/definitions/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/definitions/Shape"
@@ -975,7 +1278,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
@@ -1066,6 +1370,52 @@
             ],
             "type": "string"
           },
+          "Command": {
+            "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
+            "oneOf": [
+              {
+                "const": "undo",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "repeat": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repeat"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "scale": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "maximum": 1.7976931348623157e+308,
+                        "minimum": -1.7976931348623157e+308,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "factor"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "scale"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "Shape": {
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
@@ -1124,6 +1474,9 @@
           "on_click": {
             "$ref": "#/definitions/Action"
           },
+          "on_key": {
+            "$ref": "#/definitions/Command"
+          },
           "shapes": {
             "items": {
               "$ref": "#/definitions/Shape"
@@ -1134,7 +1487,8 @@
         "required": [
           "background",
           "shapes",
-          "on_click"
+          "on_click",
+          "on_key"
         ],
         "type": "object"
       }
