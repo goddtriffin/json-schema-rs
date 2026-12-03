@@ -475,6 +475,92 @@ fn issue_414_an_optional_struct_with_a_map_does_not_type_its_keys() {
     );
 }
 
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Ac {
+    a: u8,
+    c: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DenyingOptionalAc {
+    b: u8,
+    #[serde(flatten)]
+    o: Option<Ac>,
+}
+
+// serde takes `a`, fails on it and gives `None`, leaving `c` in the buffer, which the
+// `deny_unknown_fields` parent rejects; the schema keeps the field's types.
+#[test]
+fn issue_414_a_denying_parent_judges_the_keys_an_optional_struct_leaves() {
+    assert_agrees::<DenyingOptionalAc>(
+        &[
+            json!({"a": "x", "b": 1, "c": 1}),
+            json!({"a": 1, "b": 1, "c": 1}),
+            json!({"b": 1}),
+            json!({"b": 1, "c": 1}),
+            json!({"b": 1, "zz": 1}),
+        ],
+        &[false, true, true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Ac2 {
+    a: u8,
+    c: String,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalAcThenMap {
+    #[serde(flatten)]
+    o: Option<Ac2>,
+    #[serde(flatten)]
+    m: BTreeMap<String, u8>,
+}
+
+// serde takes `a`, fails on it and gives `None`, leaving `c` to the map, which rejects `"s"`;
+// the schema keeps the field's types.
+#[test]
+fn issue_414_a_later_map_judges_the_keys_an_optional_struct_leaves() {
+    assert_agrees::<OptionalAcThenMap>(
+        &[
+            json!({"a": "x", "c": "s"}),
+            json!({"a": 1, "c": "s"}),
+            json!({"z": 1}),
+            json!({"z": "s"}),
+        ],
+        &[false, true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalAcThenX {
+    #[serde(flatten)]
+    o: Option<Ac>,
+    #[serde(flatten)]
+    s: SecondX,
+}
+
+// A later field taking only other keys never sees the keys the `Option` leaves.
+#[test]
+fn issue_414_a_later_field_taking_other_keys_leaves_an_optional_struct_untyped() {
+    assert_agrees::<OptionalAcThenX>(
+        &[
+            json!({"a": "x", "c": 1, "x": 1}),
+            json!({"a": 1, "c": "s", "x": 1}),
+            json!({"a": 1, "c": 1, "x": 1}),
+            json!({"a": 1, "c": 1}),
+        ],
+        &[true, true, true, false],
+    );
+}
+
 // --- #416: an alias inside a flattened map-plus-struct ---
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -617,4 +703,51 @@ fn issue_509_an_other_variant_accepts_an_unknown_tag() {
         ],
         &[true, true, false, false],
     );
+}
+
+// --- #406: only a flattened view leaves unknown keys ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct XFlatteningKOrJ {
+    x: i64,
+    #[serde(flatten)]
+    e: ExternalKOrJ,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedXFlattening {
+    A(XFlatteningKOrJ),
+}
+
+// Not flattened, the struct and the enum carrying it stay closed by policy.
+#[test]
+fn a_struct_that_flattens_stays_closed_where_it_is_not_flattened() {
+    for target in UNEVALUATED_TARGETS {
+        for (accepted, rejected, schema) in [
+            (
+                json!({"x": 1, "K": 1}),
+                json!({"x": 1, "K": 1, "zz": 1}),
+                generated::<XFlatteningKOrJ>(target).expect("schema"),
+            ),
+            (
+                json!({"t": "A", "x": 1, "K": 1}),
+                json!({"t": "A", "x": 1, "K": 1, "zz": 1}),
+                generated::<TaggedXFlattening>(target).expect("schema"),
+            ),
+        ] {
+            let text: String = schema.to_value().to_string();
+            let document: Schema = Schema::try_from(text.as_str()).expect("parse");
+            let model: Schema = Schema::from(schema.schema().clone());
+            for schema in [&model, &document] {
+                assert_eq!(
+                    vec![true, false],
+                    accepts(schema, &[accepted.clone(), rejected.clone()]),
+                    "{target:?}: {text}"
+                );
+            }
+        }
+    }
 }

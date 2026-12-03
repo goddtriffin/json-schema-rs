@@ -259,6 +259,10 @@ pub fn value_enum_keywords(
 /// The keys serde takes out of its parent's map when it reads a type under `#[serde(flatten)]`
 /// (`ToJsonSchema::json_schema_flattened_keys`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent fact of how serde reads the type"
+)]
 pub struct FlattenedKeys {
     /// Every key serde may take.
     pub keys: &'static [&'static str],
@@ -280,6 +284,10 @@ pub struct FlattenedKeys {
     /// flattens, an internally tagged or untagged enum whose every variant denies). It sees
     /// every key no earlier reader took, a later flattened field's included.
     pub closed: bool,
+    /// Whether the type is a derived struct that flattens a field, which serde reads under
+    /// `#[serde(flatten)]` from the whole map, ignoring the keys it does not read unless
+    /// `denies`: its `allOf` part then leaves them to the parent.
+    pub reads_whole: bool,
 }
 
 impl FlattenedKeys {
@@ -290,6 +298,7 @@ impl FlattenedKeys {
         nested: Vec::new(),
         denies: false,
         closed: false,
+        reads_whole: false,
     };
 }
 
@@ -362,6 +371,7 @@ pub fn object_flattened_keys(
         nested,
         denies: spec.denies,
         closed: spec.denies,
+        reads_whole: true,
         ..FlattenedKeys::NONE
     }
 }
@@ -640,32 +650,34 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             // leaves every key it evaluates to the maps, wherever they are.
             part_hides_map_keys |= !maps.is_empty() || keys.is_empty();
             reads.push(Reads::of_part(keys));
+            // A struct that flattens and does not deny unknown keys ignores the ones it does
+            // not read; the parent judges them.
+            if taken_keys.reads_whole && !taken_keys.denies {
+                leave_unknown_keys(&mut inner);
+            }
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
-            parts.push(Schema::from(if flatten.optional {
-                JsonSchema {
-                    any_of: Some(vec![Schema::from(inner), Schema::Bool(true)]),
-                    ..JsonSchema::default()
-                }
-            } else {
-                inner
-            }));
+            parts.push(flattened_part(inner, flatten.optional));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
         reads.push(Reads::of_merged(&inner));
-        if flatten.optional {
+        if flatten.optional && leftovers_unjudged(spec, index, keys) {
             unnamed = merge_unnamed(unnamed, merge_optional(&mut properties, inner));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
-        never |= merge_required(&mut required, inner.required.take(), &taken);
         maps.extend(MapReader::of(&taken, &inner));
         moved_checks.extend(inner_checks);
-        presence.extend(inner_presence);
-        closures.extend(inner_closures);
-        if taken_keys.closed && inner.additional_properties == Some(Schema::Bool(false)) {
-            closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
+        // serde gives an `Option` field `None` when its keys are missing or its type rejects
+        // them: none is required, and its checks and closures reject nothing.
+        if !flatten.optional {
+            never |= merge_required(&mut required, inner.required.take(), &taken);
+            presence.extend(inner_presence);
+            closures.extend(inner_closures);
+            if taken_keys.closed && inner.additional_properties == Some(Schema::Bool(false)) {
+                closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
+            }
         }
         for (key, schema) in inner.properties {
             properties.entry(key).or_insert(schema);
@@ -699,9 +711,42 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     object_of(properties, required, parts, checks, unnamed.into_schema())
 }
 
+/// The `allOf` part of a flattened field with schema `inner`: `anyOf: [inner, true]` when the
+/// field is an `Option` (serde gives `None` when `inner` rejects the object).
+fn flattened_part(inner: JsonSchema, optional: bool) -> Schema {
+    if optional {
+        Schema::from(JsonSchema {
+            any_of: Some(vec![Schema::from(inner), Schema::Bool(true)]),
+            ..JsonSchema::default()
+        })
+    } else {
+        Schema::from(inner)
+    }
+}
+
+/// Whether no reader judges the keys the `Option` flattened field `spec.flattens[index]`, which
+/// may take `keys`, leaves in the buffer when its type rejects them (see [`merge_optional`]).
+///
+/// serde reads the parent's own fields first and buffers the other keys; each flattened field
+/// then reads the buffer in turn, and a struct takes each of its keys out of it as it reads it,
+/// stopping at the first error. The keys after the failing one stay in the buffer, where a
+/// `deny_unknown_fields` parent rejects them, and so may a later flattened field that reads the
+/// map whole (one taking no key of its own) or takes one of `keys`. A later field taking only
+/// other keys never sees them.
+fn leftovers_unjudged(spec: &ObjectSpec, index: usize, keys: &[&str]) -> bool {
+    !spec.denies
+        && spec.flattens[index + 1..]
+            .iter()
+            .all(|later: &FlattenSpec| {
+                let later: &[&str] = (later.keys)(&mut Vec::new()).keys;
+                !later.is_empty() && later.iter().all(|key: &&str| !keys.contains(key))
+            })
+}
+
 /// Merges the properties of `inner`, the plain object of an `Option` flattened field, into
-/// `properties`, and returns what it says of the keys it does not name. serde gives the field
-/// `None` when its type rejects the object, so the field's keys may hold any value, and it rejects
+/// `properties`, and returns what it says of the keys it does not name, where no reader judges
+/// the keys it leaves (see [`leftovers_unjudged`]). serde gives the field `None` when its type
+/// rejects the object, so the field's keys may hold any value, and it rejects
 /// nothing: no check of its own (a map's, a closure, a presence check) moves up, and a map types
 /// no key. A closed object still names every key it allows.
 fn merge_optional(properties: &mut BTreeMap<String, Schema>, inner: JsonSchema) -> Option<Schema> {
@@ -730,22 +775,6 @@ fn merge_required(
         }
     }
     never
-}
-
-/// The schema serde reads the derived struct `spec`, which flattens a field, from under
-/// `#[serde(flatten)]`: [`object_schema`], except that a struct that is not
-/// `#[serde(deny_unknown_fields)]` and is an `allOf` part (not a plain object its parent merges)
-/// leaves the keys it does not read to the parent (its `unevaluatedProperties: false` is
-/// dropped). serde hands it every key, a later flattened field's included, and it ignores the ones
-/// it does not read; the parent judges them.
-pub fn flattened_object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
-    let mut schema: JsonSchema = object_schema(generator, spec);
-    if !spec.denies
-        && schema.extensions.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false))
-    {
-        schema.extensions.remove("unevaluatedProperties");
-    }
-    schema
 }
 
 /// The keys a `deny_unknown_fields` object with flattened fields does not name, where serde
@@ -3248,10 +3277,12 @@ mod tests {
         let expected: [FlattenedKeys; 2] = [
             FlattenedKeys {
                 nested: vec![a_and_b_at("e")],
+                reads_whole: true,
                 ..FlattenedKeys::NONE
             },
             FlattenedKeys {
                 nested: vec![a_and_b_at("p.e")],
+                reads_whole: true,
                 ..FlattenedKeys::NONE
             },
         ];
@@ -3268,6 +3299,7 @@ mod tests {
         let expected: (FlattenedKeys, Vec<&'static str>) = (
             FlattenedKeys {
                 nested: vec![a_and_b_at("e")],
+                reads_whole: true,
                 ..FlattenedKeys::NONE
             },
             vec!["outer"],

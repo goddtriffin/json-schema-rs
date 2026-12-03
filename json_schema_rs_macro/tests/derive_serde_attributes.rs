@@ -528,7 +528,7 @@ fn optional_flattened_enum_also_accepts_none_of_its_variants() {
                         {
                             "type": "object",
                             "properties": {
-                                        "type": { "type": "string", "const": "Circle" },
+                                "type": { "type": "string", "const": "Circle" },
                                 "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
                             "required": ["type", "radius"]
@@ -536,7 +536,7 @@ fn optional_flattened_enum_also_accepts_none_of_its_variants() {
                         {
                             "type": "object",
                             "properties": {
-                                        "type": { "type": "string", "const": "Square" },
+                                "type": { "type": "string", "const": "Square" },
                                 "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                             },
                             "required": ["type", "side"]

@@ -1068,7 +1068,6 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
     let denies: bool = serde_flag(attrs, "deny_unknown_fields")?;
     let mut flattened_keys: Option<TokenStream2> = None;
-    let mut flattened_expr: Option<TokenStream2> = None;
     let schema_expr: TokenStream2 = match &data_struct.fields {
         Fields::Named(named) => {
             let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
@@ -1084,12 +1083,6 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
                 if let Some(keys) = struct_taken_keys(named.named.iter(), rule)? {
                     flattened_keys_literal(&keys, false, denies)
                 } else {
-                    // It reads the map whole: under `#[serde(flatten)]` it leaves the keys it
-                    // does not read to its parent.
-                    flattened_expr = Some(quote! {
-                        static SPEC: #support::ObjectSpec = #spec;
-                        #support::flattened_object_schema(generator, &SPEC)
-                    });
                     quote! {
                         static SPEC: #support::ObjectSpec = #spec;
                         #support::object_flattened_keys(
@@ -1131,14 +1124,11 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         },
     };
     let body: TokenStream2 = with_container(&container, &schema_expr);
-    let flattened: Option<TokenStream2> = flattened_expr
-        .as_ref()
-        .map(|flattened: &TokenStream2| with_container(&container, flattened));
     Ok(named_type_impl(
         &name,
         container.id.as_deref(),
         &body,
-        flattened.as_ref(),
+        None,
         flattened_keys.as_ref(),
     ))
 }
@@ -1155,6 +1145,7 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             nested: ::std::vec::Vec::new(),
             denies: #denies,
             closed: false,
+            reads_whole: false,
         }
     }
 }
