@@ -98,3 +98,8 @@ webserver-base = { version = "0.5.3", features = ["pages", "observability", "pre
 inherits = "release"
 opt-level = "z"
 panic = "abort"
+
+# The CLI binaries dist releases (dist-workspace.toml): release, optimized across crates.
+[profile.dist]
+inherits = "release"
+lto = "thin"

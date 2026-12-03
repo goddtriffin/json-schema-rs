@@ -28,6 +28,33 @@ fn output_with_stdin(command: &mut Command, payload: &str) -> std::process::Outp
         .expect("run jsonschemars")
 }
 
+/// `--version` and `-V` print the package version (installers and package managers check it).
+#[test]
+fn cli_version_flags_print_package_version() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(jsonschemars_bin())
+            .arg(flag)
+            .output()
+            .expect("run jsonschemars");
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("utf-8 stdout"),
+            format!("jsonschemars {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
+}
+
+/// A subcommand takes no `--version`: the version is the tool's, asked of the top-level command.
+#[test]
+fn cli_subcommand_rejects_version_flag() {
+    let output = Command::new(jsonschemars_bin())
+        .args(["validate", "--version"])
+        .output()
+        .expect("run jsonschemars");
+    assert!(!output.status.success(), "{output:?}");
+}
+
 #[test]
 fn cli_generate_rust_single_file_to_output_dir() {
     let schema_json =

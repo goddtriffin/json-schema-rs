@@ -45,6 +45,7 @@ FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chron
 
 .PHONY: test
 test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
+	./scripts/check_workflows.sh
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
@@ -90,6 +91,50 @@ publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in 
 	$(ADMIT) cargo package --package json-schema-rs --list
 	$(ADMIT) cargo package --package json-schema-rs-macro --list
 	$(ADMIT) cargo package --package jsonschemars --list
+
+# ---- Release: the `jsonschemars` CLI on every channel (dist-workspace.toml, .github/workflows/release.yml) ----------
+#
+# Needs dist (https://github.com/axodotdev/cargo-dist) at the version dist-workspace.toml pins. The tag that
+# `make release VERSION=x.y.z RELEASE=1` pushes runs the release workflow, which builds every target and publishes
+# every channel.
+
+DIST ?= dist
+CLI_IMAGE := jsonschemars:local
+# What `make docker_run` passes to the CLI.
+ARGS ?= --version
+
+.PHONY: release
+release: ## dry run of releasing VERSION=x.y.z (bump and dist plan, nothing pushed); RELEASE=1 opens the release PR, and once it merges, tags origin/main, which starts the release workflow
+	RELEASE=$(RELEASE) ./scripts/release.sh "$(VERSION)"
+
+.PHONY: release_dry_run
+release_dry_run: ## plans the release for every target and channel, then builds the installers, Homebrew formula and npm package and the host's archive into target/distrib/, publishing nothing
+	$(DIST) plan
+	$(DIST) build --artifacts global
+	$(ADMIT) $(DIST) build --artifacts local --target $$(rustc --print host-tuple)
+
+.PHONY: release_generate
+release_generate: ## regenerates .github/workflows/release.yml and the MSI definition from dist-workspace.toml, then applies the patches dist has no setting for (scripts/release_generate.sh)
+	DIST=$(DIST) ./scripts/release_generate.sh
+
+.PHONY: check_workflows
+check_workflows: ## fails on any GitHub Actions `uses:` not pinned to a commit SHA, or a release.yml without scripts/release_generate.sh's patches (part of make test)
+	./scripts/check_workflows.sh
+
+.PHONY: docker_build
+docker_build: ## builds the CLI's image (a static jsonschemars on an empty base) for the host's platform, or PLATFORM (linux/amd64 or linux/arm64)
+	$(ADMIT) docker build \
+		$(if $(PLATFORM),--platform $(PLATFORM)) \
+		--label repo=json-schema-rs \
+		--tag $(CLI_IMAGE) \
+		--file jsonschemars/Dockerfile \
+		.
+	docker image prune -f --filter label=repo=json-schema-rs
+
+.PHONY: docker_run
+docker_run: ## runs the CLI's image with ARGS (default --version) as the caller's user, the current directory mounted at /work
+	docker run --rm --label repo=json-schema-rs --read-only --cap-drop ALL --security-opt no-new-privileges \
+		--user "$$(id -u):$$(id -g)" --volume "$(CURDIR):/work" $(CLI_IMAGE) $(ARGS)
 
 .PHONY: research_clone
 research_clone: ## clone or update competitor repos into research/repos/<lang>/<name>/ at their latest upstream version (includes BelfordZ crate, latest from crates.io); REFRESH=1 to force re-download BelfordZ

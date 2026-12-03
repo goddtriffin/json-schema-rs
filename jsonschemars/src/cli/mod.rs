@@ -223,6 +223,7 @@ fn transform_command(
 #[expect(clippy::too_many_lines)]
 pub fn run() {
     let cmd = Command::new("jsonschemars")
+        .version(env!("CARGO_PKG_VERSION"))
         .about("JSON Schema tooling: generate Rust types, validate JSON, bundle and dereference schemas")
         .subcommand(
             Command::new("generate")

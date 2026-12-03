@@ -1,0 +1,58 @@
+# dist (https://github.com/axodotdev/cargo-dist) builds and publishes the `jsonschemars` CLI on a `v*` tag push:
+# `make release VERSION=x.y.z` pushes the tag, `make release_dry_run` builds the host's artifacts without publishing.
+# After changing this file, run `make release_generate` to regenerate .github/workflows/release.yml.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+# 0.33.1, not 0.34.0: 0.34.0 writes custom jobs as `uses: $/.github/workflows/...`, which GitHub rejects.
+cargo-dist-version = "0.33.1"
+ci = "github"
+# Only the CLI ships (jsonschemars/Cargo.toml sets `dist = true`); the other crates with binaries are tooling.
+dist = false
+# Linux gnu and musl, macOS and Windows MSVC, each on x86_64 and aarch64.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
+]
+installers = ["shell", "powershell", "npm", "homebrew", "msi"]
+install-path = "CARGO_HOME"
+install-updater = false
+tap = "goddtriffin/homebrew-tap"
+# Before the GitHub Release: the Homebrew formula, npm, crates.io and the ghcr.io image.
+publish-jobs = ["homebrew", "./publish-npm", "./publish-crates", "./publish-docker"]
+# After it (they read the release's assets): winget and Scoop.
+post-announce-jobs = ["./publish-winget", "./publish-scoop"]
+# The tag push alone runs the workflow; pull requests never do.
+pr-run-mode = "skip"
+# release.yml carries patches dist has no setting for (scripts/release_generate.sh applies them). Without this,
+# `dist plan`, `dist build` and `dist host` refuse a workflow that differs from what they generate;
+# `make release_generate` regenerates it all the same.
+allow-dirty = ["ci"]
+
+# Runners dist 0.33.1 would not pick: macOS 15 (dist 0.33.1 picks the older macos-14), and aarch64 Windows cross-compiled
+# with MSVC on a Windows runner (WiX builds its MSI there; dist's default is cargo-xwin on Linux).
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15-intel"
+aarch64-pc-windows-msvc = { runner = "windows-2022", host = "x86_64-pc-windows-msvc" }
+
+[dist.github-custom-job-permissions]
+"publish-npm" = { contents = "read", id-token = "write" }
+"publish-crates" = { contents = "read", id-token = "write" }
+"publish-docker" = { contents = "read", packages = "write" }
+"publish-winget" = {}
+"publish-scoop" = { contents = "read" }
+
+# The actions dist's workflow uses, pinned to full commit SHAs (scripts/check_workflows.sh fails on any unpinned
+# `uses:`). Resolved with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>`; each is a lightweight tag on that commit.
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803" # v6.1.0
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8.0.2

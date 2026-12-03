@@ -1,0 +1,25 @@
+# Opens the winget-pkgs PR for the new version (package goddtriffin.jsonschemars, from the release's MSIs).
+# Called by release.yml (dist's `post-announce-jobs`) once the GitHub Release is out. The package's first version
+# is a manual submission to microsoft/winget-pkgs; this updates it from then on. WINGET_TOKEN: a classic PAT
+# (public_repo) of the account whose winget-pkgs fork the PR comes from.
+name: Publish winget
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: goddtriffin.jsonschemars
+          installers-regex: '\.msi$'
+          release-tag: ${{ fromJson(inputs.plan).announcement_tag }}
+          token: ${{ secrets.WINGET_TOKEN }}

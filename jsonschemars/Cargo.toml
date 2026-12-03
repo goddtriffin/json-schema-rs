@@ -45,3 +45,30 @@ serde_json.workspace = true
 [dev-dependencies]
 syn = { workspace = true, features = ["full"] }
 tempfile.workspace = true
+
+# Released by dist (dist-workspace.toml). Every feature but `http` (its TLS stack builds C code, which every
+# target's cross-compile would have to carry) and `arbitrary-precision` (it changes how every number compares).
+[package.metadata.dist]
+dist = true
+features = ["chrono", "uuid", "indexmap", "linear-regex"]
+
+# `cargo binstall jsonschemars`: the archives dist uploads to the GitHub Release. A .tar.xz holds the binary in a
+# `jsonschemars-<target>/` directory; a Windows .zip holds it at the top.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.wix]
+upgrade-guid = "8B74FA9F-14AA-4EF8-B477-5023520332C5"
+path-guid = "259E251A-0D73-4BEE-9EA8-09D1AE795979"
+license = false
+eula = false

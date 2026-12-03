@@ -32,6 +32,31 @@ cargo install --locked jsonschemars  # CLI
 `json_schema_to_rust!` and `#[derive(ToJsonSchema)]`. Generated code uses `json-schema-rs`,
 `json-schema-rs-macro`, `serde` and `serde_json`, so a crate that compiles it depends on all four.
 
+### Install the CLI
+
+`cargo install --locked jsonschemars` builds the CLI from source. **Coming with the next release:**
+prebuilt binaries for macOS, Linux (glibc and musl) and Windows, each on x86_64 and aarch64, through
+every channel below.
+
+| Channel | Command |
+|---|---|
+| Shell (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.sh \| sh` |
+| PowerShell (Windows) | `powershell -ExecutionPolicy Bypass -c "irm https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.ps1 \| iex"` |
+| Homebrew | `brew install goddtriffin/tap/jsonschemars` |
+| npm | `npx jsonschemars --help`, or `npm install --global jsonschemars` |
+| cargo-binstall | `cargo binstall jsonschemars` |
+| winget | `winget install goddtriffin.jsonschemars` |
+| Scoop | `scoop bucket add goddtriffin https://github.com/goddtriffin/scoop-bucket`, then `scoop install goddtriffin/jsonschemars` |
+| Docker | `docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/goddtriffin/jsonschemars validate -s schema.json -p data.json` |
+| MSI, archives | [GitHub Releases](https://github.com/goddtriffin/json-schema-rs/releases) |
+
+Three channels need a one-time manual setup before their first release: the Homebrew tap
+(`goddtriffin/homebrew-tap`) and the Scoop bucket (`goddtriffin/scoop-bucket`) repositories must exist,
+and winget's first version is a manual submission to `microsoft/winget-pkgs`. Each release updates them after that.
+
+The prebuilt CLI has the `chrono`, `uuid`, `indexmap` and `linear-regex` features.
+`--allow-remote-refs` needs the `http` feature: `cargo install --locked jsonschemars --features http`.
+
 ### Cargo features
 
 Every feature is off by default.

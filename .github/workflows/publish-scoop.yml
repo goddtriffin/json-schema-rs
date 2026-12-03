@@ -1,0 +1,40 @@
+# Writes the Scoop manifest for the new version (`scoop install goddtriffin/jsonschemars`) from the release's
+# Windows zips and their checksums, and pushes it to the goddtriffin/scoop-bucket repository. Called by
+# release.yml (dist's `post-announce-jobs`) once the GitHub Release is out. SCOOP_BUCKET_TOKEN: a fine-grained token
+# with contents write on that repository only.
+name: Publish Scoop
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    env:
+      PLAN: ${{ inputs.plan }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: goddtriffin/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket
+      - run: |
+          tag="$(echo "$PLAN" | jq --raw-output '.announcement_tag')"
+          mkdir -p bucket/bucket
+          scripts/scoop_manifest.sh "$tag" > bucket/bucket/jsonschemars.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/jsonschemars.json
+          git commit --message "jsonschemars ${tag#v}"
+          git push
