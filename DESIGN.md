@@ -2400,8 +2400,9 @@ lives in `sanitizers.rs`, one source of truth.
 
 - **Always valid, never raw.** Keywords take a trailing `_` (`type_`, `Self_`; as module names, every keyword and
   a lone `_` take `_mod`: `type_mod`, `crate_mod`), leading digits a prefix, and invalid or non-ASCII characters
-  become `_`, so output never needs raw identifiers. Case conversion uses heck (as typify does) with an explicit
-  keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
+  become `_`, so output never needs raw identifiers. Field names are checked again after case conversion, because
+  heck drops leading `_` (`_1a` gives `field_1a`, `__` gives `empty`). Case conversion uses heck (as typify does)
+  with an explicit keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
 - **Module names are unique where they are declared, and adding a file never renames another.** File stems and
   directory names become modules through `sanitize_module_name`, one `sanitizers::unique_module_names` call per

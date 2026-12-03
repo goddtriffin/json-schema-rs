@@ -3,7 +3,7 @@
 //! replaced by `_`. [`RenameRule`] applies serde's `rename_all` case rules.
 
 use heck::{ToPascalCase, ToSnakeCase};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// Replaces every non-ASCII character with `_`, so the rest of a sanitizer sees only ASCII.
@@ -38,40 +38,36 @@ pub(crate) fn is_rust_keyword(s: &str) -> bool {
 
 /// Sanitizes a JSON property key to a Rust field identifier (`snake_case`).
 ///
-/// Non-ASCII characters and `-` become `_`. Empty input becomes `empty`, and a key starting with
-/// a digit becomes `field_{key}` with no further change. Otherwise every character other than an
-/// ASCII letter, digit or `_` becomes `_`, a lone `_` becomes `empty`, the result is converted to
-/// `snake_case` (heck), and a Rust keyword gets a trailing `_`.
+/// Every character other than an ASCII letter, digit or `_` becomes `_` first. Empty input
+/// becomes `empty`, and a key starting with a digit becomes `field_{key}` with no further change.
+/// Otherwise the result is converted to `snake_case` (heck); one that is left empty becomes
+/// `empty`, one left starting with a digit (heck drops leading `_`: `_1a`) gets the `field_`
+/// prefix, and a Rust keyword gets a trailing `_`. The result is always a valid identifier.
 #[must_use]
 pub fn sanitize_field_name(key: &str) -> String {
-    let key = replace_non_ascii(key);
     let s: String = key
         .chars()
-        .map(|c| if c == '-' { '_' } else { c })
+        .map(|c| {
+            if c == '_' || c.is_ascii_alphanumeric() {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() {
         return "empty".to_string();
     }
-    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
         return format!("field_{s}");
     }
-    let s: String = if s.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
-        s
-    } else {
-        s.chars()
-            .map(|c| {
-                if c == '_' || c.is_ascii_alphanumeric() {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    if s == "_" {
+    let s: String = s.to_snake_case();
+    if s.is_empty() {
         return "empty".to_string();
     }
-    let s: String = s.to_snake_case();
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("field_{s}");
+    }
     if is_rust_keyword_field(&s) {
         return format!("{s}_");
     }
@@ -162,32 +158,47 @@ pub fn enum_variant_name_from_value(s: &str) -> String {
 }
 
 /// Pairs each of `values` (no duplicates) with its variant name
-/// ([`enum_variant_name_from_value`]). Values whose names collide (`a` and `A` both → `A`) get
-/// their index within the colliding group, in input order, appended (`A0`, `A1`).
-///
-/// # Panics
-///
-/// Never: `by_base` and `group` are built from the same `bases`, so every lookup succeeds.
+/// ([`enum_variant_name_from_value`]), made unique as codegen makes its variants: values whose names
+/// collide (`a` and `A` both → `A`) get a numeric suffix in input order (`A0`, `A1`), skipping
+/// names other values take (`["a", "A", "a0"]` gives `A1`, `A2`, `A0`).
 #[must_use]
 pub fn enum_variant_names_with_collision_resolution(values: &[String]) -> Vec<(String, String)> {
-    let bases: Vec<(String, String)> = values
+    let bases: Vec<String> = values
         .iter()
-        .map(|v| (v.clone(), enum_variant_name_from_value(v)))
+        .map(|v| enum_variant_name_from_value(v))
         .collect();
-    let mut by_base: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for (value, base) in &bases {
-        by_base.entry(base.clone()).or_default().push(value.clone());
+    values.iter().cloned().zip(unique_idents(&bases)).collect()
+}
+
+/// Final names for identifiers that must be unique among themselves (fields of one struct,
+/// variants of one enum), in order. A base no other shares is kept as is; every base that
+/// several share is suffixed on each of them with the first free counter from 0 (`a`, `a` give
+/// `a0`, `a1`), skipping names that are taken, so the result has no duplicates.
+#[must_use]
+pub(crate) fn unique_idents(bases: &[String]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for base in bases {
+        *counts.entry(base.as_str()).or_insert(0) += 1;
     }
+    let mut taken: BTreeSet<String> = bases
+        .iter()
+        .filter(|b| counts[b.as_str()] == 1)
+        .cloned()
+        .collect();
+    let mut next: HashMap<&str, usize> = HashMap::new();
     bases
-        .into_iter()
-        .map(|(value, base)| {
-            let group = by_base.get(&base).expect("group");
-            if group.len() == 1 {
-                (value, base)
-            } else {
-                let idx = group.iter().position(|v| v == &value).expect("index");
-                (value, format!("{base}{idx}"))
+        .iter()
+        .map(|base| {
+            if counts[base.as_str()] == 1 {
+                return base.clone();
+            }
+            let counter: &mut usize = next.entry(base.as_str()).or_insert(0);
+            loop {
+                let candidate: String = format!("{base}{counter}");
+                *counter += 1;
+                if taken.insert(candidate.clone()) {
+                    return candidate;
+                }
             }
         })
         .collect()
@@ -474,6 +485,108 @@ fn lower_first(name: &mut str) {
     }
 }
 
+/// Awkward names for the property-style naming tests here and in codegen.
+#[cfg(test)]
+pub(crate) mod awkward_names {
+    use super::is_rust_keyword;
+    use std::collections::BTreeSet;
+
+    /// Awkward property keys and enum values: every fragment, and every pair of fragments
+    /// joined directly and with a space, deduplicated (JSON object keys are unique).
+    pub(crate) fn awkward_inputs() -> Vec<String> {
+        const FRAGMENTS: &[&str] = &[
+            "",
+            "a",
+            "A",
+            "a0",
+            "a1",
+            "a_2",
+            "A0",
+            "_",
+            "__",
+            "_a",
+            "_1a",
+            "0",
+            "1",
+            "1a",
+            "1A",
+            "1 a",
+            "2.b",
+            "9 9",
+            " ",
+            "-",
+            "--",
+            ".",
+            "!!",
+            "$ref",
+            "@type",
+            "a b",
+            "a-b",
+            "a_b",
+            "aB",
+            "AB",
+            "HTTPResponse",
+            "é",
+            "日本",
+            "ü1",
+            "type",
+            "self",
+            "Self",
+            "crate",
+            "super",
+            "gen",
+            "async",
+            "r#",
+            "empty",
+            "field_1_a",
+            "field_",
+            "additional",
+            "E1",
+            "N1",
+            "Unnamed",
+            "EUnnamed",
+            "ESelf",
+            "Value",
+        ];
+        let mut out: Vec<String> = FRAGMENTS.iter().map(|f| (*f).to_string()).collect();
+        for first in FRAGMENTS {
+            for second in FRAGMENTS {
+                out.push(format!("{first}{second}"));
+                out.push(format!("{first} {second}"));
+            }
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        out.retain(|s| seen.insert(s.clone()));
+        out
+    }
+
+    /// Whether `name` is usable as a Rust field or variant name without `r#`.
+    fn is_valid_ident(name: &str) -> bool {
+        syn::parse_str::<syn::Ident>(name).is_ok() && !is_rust_keyword(name)
+    }
+
+    /// The names of `names` that are not valid identifiers, or repeat an earlier one.
+    fn invalid_or_repeated(names: &[String]) -> Vec<String> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        names
+            .iter()
+            .filter(|name| !is_valid_ident(name) || !seen.insert(name.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Runs `name_all` over every awkward input at once, and over windows of a few
+    /// neighbouring inputs (many small collision groups), collecting the bad names.
+    pub(crate) fn bad_names(name_all: impl Fn(&[String]) -> Vec<String>) -> Vec<String> {
+        let inputs: Vec<String> = awkward_inputs();
+        let mut bad: Vec<String> = invalid_or_repeated(&name_all(&inputs));
+        for window in inputs.windows(7) {
+            bad.extend(invalid_or_repeated(&name_all(window)));
+        }
+        bad
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -732,6 +845,72 @@ mod tests {
     }
 
     #[test]
+    fn enum_variant_names_with_collision_resolution_suffix_skips_later_value() {
+        let values: Vec<String> = vec!["a".to_string(), "A".to_string(), "a0".to_string()];
+        let expected: Vec<(String, String)> = vec![
+            ("a".to_string(), "A1".to_string()),
+            ("A".to_string(), "A2".to_string()),
+            ("a0".to_string(), "A0".to_string()),
+        ];
+        let actual: Vec<(String, String)> = enum_variant_names_with_collision_resolution(&values);
+        assert_eq!(expected, actual);
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn unique_idents_distinct_unchanged() {
+        let expected: Vec<String> = strings(&["a", "b", "a0"]);
+        let actual: Vec<String> = unique_idents(&strings(&["a", "b", "a0"]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unique_idents_collision_suffixes_every_member() {
+        let expected: Vec<String> = strings(&["a0", "b", "a1"]);
+        let actual: Vec<String> = unique_idents(&strings(&["a", "b", "a"]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unique_idents_suffix_skips_taken_name() {
+        let expected: Vec<String> = strings(&["a1", "a0", "a2"]);
+        let actual: Vec<String> = unique_idents(&strings(&["a", "a0", "a"]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unique_idents_suffix_skips_other_groups_suffixes() {
+        let expected: Vec<String> = strings(&["a0", "a1", "a00", "a01", "a10", "a11"]);
+        let actual: Vec<String> = unique_idents(&strings(&["a", "a", "a0", "a0", "a1", "a1"]));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn field_names_of_awkward_keys_are_valid_and_unique() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = awkward_names::bad_names(|keys: &[String]| {
+            let bases: Vec<String> = keys.iter().map(|k| sanitize_field_name(k)).collect();
+            unique_idents(&bases)
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn variant_names_of_awkward_values_are_valid_and_unique() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = awkward_names::bad_names(|values: &[String]| {
+            enum_variant_names_with_collision_resolution(values)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn enum_variant_names_with_collision_resolution_no_collision() {
         let values: Vec<String> = vec!["open".to_string(), "closed".to_string()];
         let expected: Vec<(String, String)> = vec![
@@ -809,6 +988,69 @@ mod tests {
     fn sanitize_field_name_single_underscore_becomes_empty() {
         let expected = "empty";
         let actual = sanitize_field_name("_");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_with_space_replaced() {
+        let expected: &str = "field_1_a";
+        let actual: String = sanitize_field_name("1 a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_with_dot_replaced() {
+        let expected: &str = "field_2_b";
+        let actual: String = sanitize_field_name("2.b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_with_hyphen_replaced() {
+        let expected: &str = "field_1_x";
+        let actual: String = sanitize_field_name("1-x");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_with_non_ascii_replaced() {
+        let expected: &str = "field_1_";
+        let actual: String = sanitize_field_name("1é");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_keeps_case() {
+        let expected: &str = "field_1A";
+        let actual: String = sanitize_field_name("1A");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_underscore_then_digit_gets_prefix() {
+        let expected: &str = "field_1a";
+        let actual: String = sanitize_field_name("_1a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_double_underscore_becomes_empty() {
+        let expected: &str = "empty";
+        let actual: String = sanitize_field_name("__");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_punctuation_only_becomes_empty() {
+        let expected: &str = "empty";
+        let actual: String = sanitize_field_name("!!");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_underscore_letter_dropped() {
+        let expected: &str = "a";
+        let actual: String = sanitize_field_name("_a");
         assert_eq!(expected, actual);
     }
 
