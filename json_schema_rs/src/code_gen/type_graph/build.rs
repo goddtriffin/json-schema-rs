@@ -78,8 +78,35 @@ struct Request<'r> {
 struct Flat<'r> {
     /// Contributing conjuncts in discovery order (seed first).
     conjuncts: Vec<Conjunct<'r>>,
+    /// Applied subschemas with nothing but annotations (an `allOf` branch such as
+    /// `{"examples": [...]}`), which shape nothing but whose annotations apply: each with the
+    /// number of conjuncts in `conjuncts` whose annotations apply that precede it in discovery
+    /// order. Part of the node's identity, as their annotations are.
+    annotation_only: Vec<(usize, Conjunct<'r>)>,
     /// A `false` schema is part of the conjunction: nothing is valid.
     never: bool,
+}
+
+impl<'r> Flat<'r> {
+    /// The conjuncts whose annotations apply, in discovery order.
+    fn annotation_sources(&self) -> Vec<&Conjunct<'r>> {
+        let mut out: Vec<&Conjunct<'r>> =
+            Vec::with_capacity(self.conjuncts.len() + self.annotation_only.len());
+        let mut extra = self.annotation_only.iter().peekable();
+        for (index, c) in self
+            .conjuncts
+            .iter()
+            .filter(|c| !c.skips(skip::ANNOTATIONS))
+            .enumerate()
+        {
+            while let Some((_, a)) = extra.next_if(|(before, _)| *before <= index) {
+                out.push(a);
+            }
+            out.push(c);
+        }
+        out.extend(extra.map(|(_, a)| a));
+        out
+    }
 }
 
 /// Identity of a node: sorted conjunct keys plus the type mask.
@@ -352,6 +379,7 @@ fn walk_raw<'a>(
         };
         for keyword in ["then", "else"] {
             if dialect.keyword(keyword).is_some()
+                && has_if(s)
                 && let Some(value) = s.extensions.get(keyword)
             {
                 queue(value);
@@ -371,6 +399,13 @@ fn walk_raw<'a>(
             parameters.iter().for_each(&mut queue);
         }
     }
+}
+
+/// Whether `s` has `if`. Without it, `then` and `else` are ignored ([2020-12 core
+/// §10.2.2.2](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-10.2.2.2)),
+/// as in the validator, so they neither shape the type nor are parsed.
+fn has_if(s: &JsonSchema) -> bool {
+    s.extensions.contains_key("if")
 }
 
 /// The extension naming a subschema's type in an existing crate (see
@@ -692,7 +727,12 @@ impl<'r> Builder<'_, 'r> {
     /// for building. Records `context`'s name proposals on it.
     fn request(&mut self, request: Request<'r>, context: &Context) -> CodeGenResult<TypeId> {
         let flat: Flat<'r> = self.flatten(request.conjuncts)?;
-        let mut keys: Vec<(usize, u8)> = flat.conjuncts.iter().map(Conjunct::key).collect();
+        let mut keys: Vec<(usize, u8)> = flat
+            .conjuncts
+            .iter()
+            .chain(flat.annotation_only.iter().map(|(_, c)| c))
+            .map(Conjunct::key)
+            .collect();
         keys.sort_unstable();
         keys.dedup();
         let key: NodeKey = (keys, request.mask, flat.never);
@@ -793,9 +833,8 @@ impl<'r> Builder<'_, 'r> {
             });
         }
         let title: Option<String> = flat
-            .conjuncts
-            .iter()
-            .filter(|c| !c.skips(skip::ANNOTATIONS))
+            .annotation_sources()
+            .into_iter()
             .find_map(|c| non_empty(c.schema.title.as_deref()));
         if let Some(title) = title {
             let tier: NameTier = match self.settings.model_name_source {
@@ -844,6 +883,9 @@ impl<'r> Builder<'_, 'r> {
         let mut out: Vec<Conjunct<'r>> = Vec::new();
         let mut never: bool = false;
         let mut seen: HashSet<(usize, u8)> = HashSet::new();
+        let mut annotation_only: Vec<(usize, Conjunct<'r>)> = Vec::new();
+        // Conjuncts kept so far whose annotations apply.
+        let mut annotated: usize = 0;
         let mut stack: Vec<(Conjunct<'r>, bool)> =
             seeds.into_iter().rev().map(|c| (c, true)).collect();
         while let Some((mut c, is_seed)) = stack.pop() {
@@ -916,15 +958,27 @@ impl<'r> Builder<'_, 'r> {
                         && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
                     || (self.rust_types && s.extensions.contains_key(RUST_TYPE)));
             if keep {
+                if !c.skips(skip::ANNOTATIONS) {
+                    annotated += 1;
+                }
                 out.push(c);
+            } else if !drop_self
+                && !had_ref
+                && !c.skips(skip::ANNOTATIONS)
+                && has_annotations(s, id_annotation(&c, self.registry))
+            {
+                annotation_only.push((annotated, c));
             }
             for child in children.into_iter().rev() {
                 stack.push((child, false));
             }
         }
+        // Only conjuncts whose annotations are skipped are dropped, so `annotation_only`'s
+        // positions stay right.
         drop_redundant_type_conjuncts(&mut out, self.registry);
         Ok(Flat {
             conjuncts: out,
+            annotation_only,
             never,
         })
     }
@@ -1010,21 +1064,17 @@ impl<'r> Builder<'_, 'r> {
         let numbers: NumberConstraints = match node {
             TypeNode::Integer(..) | TypeNode::Number => {
                 let f: Facts<'r> = facts();
-                let mut multiples: Vec<&serde_json::Number> = flat
+                let multiples: Vec<&serde_json::Number> = flat
                     .conjuncts
                     .iter()
                     .filter_map(|c| c.schema.multiple_of.as_ref())
                     .collect();
-                multiples.dedup_by(|a, b| number::cmp_num(a, b) == Ordering::Equal);
                 NumberConstraints {
                     minimum: f.lower,
                     maximum: f.upper,
                     exclusive_minimum: f.exclusive_lower,
                     exclusive_maximum: f.exclusive_upper,
-                    multiple_of: match multiples.as_slice() {
-                        [one] => Some((*one).clone()),
-                        _ => None,
-                    },
+                    multiple_of: number::least_common_multiple(&multiples),
                 }
             }
             _ => NumberConstraints::default(),
@@ -1841,9 +1891,8 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
                 .and_then(|c| definition_name(&c.pointer))
         })
         .or_else(|| {
-            flat.conjuncts
-                .iter()
-                .filter(|c| !c.skips(skip::ANNOTATIONS))
+            flat.annotation_sources()
+                .into_iter()
                 .find_map(|c| non_empty(c.schema.title.as_deref()))
         })
         .unwrap_or_else(|| "Root".to_string())
@@ -1948,9 +1997,8 @@ fn parent_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> S
                 .and_then(|c| definition_name(&c.pointer))
         })
         .or_else(|| {
-            flat.conjuncts
-                .iter()
-                .filter(|c| !c.skips(skip::ANNOTATIONS))
+            flat.annotation_sources()
+                .into_iter()
                 .find_map(|c| non_empty(c.schema.title.as_deref()))
         })
         .or_else(|| context.key_name.clone())
@@ -1996,8 +2044,7 @@ fn shapes_besides_type_and_const(s: &JsonSchema, skip_bits: u8) -> bool {
         || (s.one_of.is_some() && !skipped(skip::ONE_OF))
         || (s.ref_.is_some() && !skipped(skip::REF))
         || (s.all_of.is_some() && !skipped(skip::ALL_OF))
-        || s.extensions.contains_key("then")
-        || s.extensions.contains_key("else")
+        || (has_if(s) && (s.extensions.contains_key("then") || s.extensions.contains_key("else")))
         || s.extensions.contains_key("patternProperties")
 }
 
@@ -2176,15 +2223,12 @@ fn first_union<'r>(flat: &Flat<'r>) -> Option<(usize, UnionKind, &'r [Schema])> 
     })
 }
 
-/// The first non-empty value of each annotation, in conjunction order (the id as each
+/// Each annotation across the conjunction: every conjunct's `examples`, in conjunction order;
+/// `deprecated` per [`merge_deprecated`]; the first non-empty value of the others (the id as each
 /// conjunct's dialect spells it); `default` only with `defaults`.
 fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> Annotations {
     let mut a: Annotations = Annotations::default();
-    for c in flat
-        .conjuncts
-        .iter()
-        .filter(|c| !c.skips(skip::ANNOTATIONS))
-    {
+    for c in flat.annotation_sources() {
         let s: &JsonSchema = c.schema;
         if a.title.is_none() {
             a.title = non_empty(s.title.as_deref());
@@ -2195,12 +2239,12 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
         if a.comment.is_none() {
             a.comment.clone_from(&s.comment);
         }
-        if a.examples.is_none() {
-            a.examples.clone_from(&s.examples);
+        if let Some(examples) = &s.examples {
+            a.examples
+                .get_or_insert_with(Vec::new)
+                .extend(examples.iter().cloned());
         }
-        if a.deprecated.is_none() {
-            a.deprecated = s.deprecated;
-        }
+        a.deprecated = merge_deprecated(a.deprecated, s.deprecated);
         if a.id.is_none() {
             a.id = id_annotation(c, registry).map(str::to_string);
         }
@@ -2209,6 +2253,17 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
         }
     }
     a
+}
+
+/// `deprecated` across a conjunction: `true` when any conjunct says `true` ([2020-12 validation
+/// §9.3](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.3)),
+/// else the first value given.
+fn merge_deprecated(so_far: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (so_far, next) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    }
 }
 
 /// One property of an object node, merged across the conjunction.
@@ -2361,9 +2416,7 @@ impl<'r> Facts<'r> {
                         if entry.description.is_none() {
                             entry.description = non_empty(p.description.as_deref());
                         }
-                        if entry.deprecated.is_none() {
-                            entry.deprecated = p.deprecated;
-                        }
+                        entry.deprecated = merge_deprecated(entry.deprecated, p.deprecated);
                         entry.conjuncts.push(Conjunct {
                             schema: p,
                             scope: c.scope,
@@ -2449,7 +2502,7 @@ impl<'r> Facts<'r> {
         // it takes what the base gives any key it does not name (`additionalProperties`, else any
         // value); when the base forbids such keys, it is no field at all.
         for c in &flat.conjuncts {
-            if registry.dialect(c.scope).keyword("then").is_none() {
+            if registry.dialect(c.scope).keyword("then").is_none() || !has_if(c.schema) {
                 continue;
             }
             let s: &'r JsonSchema = c.schema;

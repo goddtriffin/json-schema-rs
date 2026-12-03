@@ -1509,6 +1509,7 @@ const SCENARIOS: &[&str] = &[
     "cross_file_refs",
     "then_only_property_any_value",
     "then_else_shared_property",
+    "then_else_without_if",
     "pattern_properties_untyped_additional_map",
     "pattern_properties_additional_false_open_map",
     "pattern_properties_typed_unnamed_keys",
@@ -2172,6 +2173,22 @@ fn main() {
         Root::try_from(instance).is_ok(),
         Root::try_from(serde_json::json!({"kind": "a", "v": 0})).is_err(),
     );
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "then_else_without_if" => (
+                // Without `if`, `then` and `else` are ignored: they shape no field, and a value
+                // they would reject deserializes and validates.
+                r#"{"title":"B","type":"object","then":{"properties":{"x":{"type":"string"}}},"else":{"properties":{"x":{"type":"string"}}}}"#,
+                default_code_gen.clone(),
+                r#"fn main() {
+    use compile_test::B;
+    let instance: serde_json::Value = serde_json::json!({"x": 5});
+    let b: B = serde_json::from_value(instance.clone()).unwrap();
+    let expected: (serde_json::Value, bool) = (instance.clone(), true);
+    let actual: (serde_json::Value, bool) =
+        (serde_json::to_value(&b).unwrap(), B::try_from(instance).is_ok());
     assert_eq!(expected, actual);
 }
 "#,
