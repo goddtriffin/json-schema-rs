@@ -44,8 +44,10 @@ pub struct JsonSchemaSettings {
     /// [`JsonSchemaParseError::UnknownField`] if any schema object has a key that the document's
     /// draft does not define as a keyword (its keyword table, [`Dialect::keywords`]): `$defs` is
     /// unknown in draft 7, `id` is known only in draft 4. Keywords the draft defines are accepted
-    /// even when this library does not act on them. When `false` (the default), unknown keys are
-    /// ignored.
+    /// even when this library does not act on them. Strict parsing also rejects, with
+    /// [`JsonSchemaParseError::InvalidKeywordValue`], a draft-4 boolean `exclusiveMinimum` or
+    /// `exclusiveMaximum` without the `minimum` or `maximum` it modifies. When `false` (the
+    /// default), unknown keys are ignored and a lone boolean modifier is dropped.
     pub disallow_unknown_fields: bool,
 
     /// The draft every schema resource of the document is processed with, whatever its

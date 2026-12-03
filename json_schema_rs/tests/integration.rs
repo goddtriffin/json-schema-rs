@@ -1517,6 +1517,7 @@ const SCENARIOS: &[&str] = &[
     "prefix_items_untyped_items",
     "integer_accepts_zero_fraction",
     "integer_draft4_lexical",
+    "const_follows_dialect",
     "format_types_follow_dialect",
     "ip_formats",
     "doc_markup",
@@ -2334,6 +2335,25 @@ fn main() {
     assert_eq!(expected, actual);
 }
 "##,
+            ),
+            "const_follows_dialect" => (
+                // `const` is no keyword in the draft-4 resource (the validator and the type
+                // ignore it) and a one-value enum in the draft-6 one.
+                r#"{"type":"object","properties":{"four":{"$ref":"https://example.com/four"},"six":{"$ref":"https://example.com/six"}},"required":["four","six"],"$defs":{"Four":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://example.com/four","const":"a"},"Six":{"$schema":"http://json-schema.org/draft-06/schema#","$id":"https://example.com/six","const":"a"}}}"#,
+                default_code_gen.clone(),
+                r#"fn main() {
+    let instance: serde_json::Value = serde_json::json!({"four": "b", "six": "a"});
+    let root: compile_test::Root = serde_json::from_value(instance.clone()).unwrap();
+    let validated: bool = compile_test::Root::try_from(instance.clone()).is_ok();
+    let six_b_rejected: bool =
+        serde_json::from_value::<compile_test::Root>(serde_json::json!({"four": "b", "six": "b"}))
+            .is_err();
+    let expected: (serde_json::Value, bool, bool) = (instance, true, true);
+    let actual: (serde_json::Value, bool, bool) =
+        (serde_json::to_value(&root).unwrap(), validated, six_b_rejected);
+    assert_eq!(expected, actual);
+}
+"#,
             ),
             "format_types_follow_dialect" => (
                 r#"{"type":"object","properties":{"id":{"type":"string","format":"uuid"}}}"#,

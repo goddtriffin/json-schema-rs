@@ -174,7 +174,10 @@ One keyword table and one model serve both modes; there is no second strict stru
   4, `additionalItems` in 2020-12). Keys in data positions (`enum`, `const`, property names) are not
   checked. Errors come root first, then depth-first in map order, so a document always reports the same
   errors in the same order.
-- The walk runs before draft-4 normalisation, so a draft-4 document is held to its keys as written.
+- The walk runs before draft-4 normalisation, so a draft-4 document is held to its keys as written. It
+  also rejects a draft-4 boolean `exclusiveMinimum` / `exclusiveMaximum` without its bound (see
+  [minimum, maximum, exclusiveMinimum, exclusiveMaximum](#minimum-maximum-exclusiveminimum-exclusivemaximum)),
+  which lenient parsing drops.
 
 #### Embedded resources of another draft
 
@@ -1055,8 +1058,9 @@ Spec: [2020-12 validation §6.1.3](https://json-schema.org/draft/2020-12/draft-b
   untagged variants exact (see [anyOf](#anyof)).
 - **Schema generation:** a one-variant unit enum emits `"const"` instead of a one-value `enum`.
 
-Draft differences: from draft 6. In drafts 4 and earlier the validator ignores `const` as an unknown keyword;
-codegen still honours it there (known gap: [#433](https://github.com/goddtriffin/json-schema-rs/issues/433)).
+Draft differences: from draft 6. In drafts 4 and earlier `const` is an unknown keyword: the validator and
+codegen both ignore it, so `{"const": "a"}` generates the type `{}` does. Each embedded resource follows its own
+draft. Reverse codegen writes a one-value `enum` for a draft 4 target.
 
 ### Arrays
 
@@ -1296,9 +1300,11 @@ Spec: [2020-12 validation §6.2.2–§6.2.5](https://json-schema.org/draft/2020-
 | 6 and later | a **number** that is itself the bound | `ExclusiveBounds::Numeric` |
 
 - **One model shape.** Parsing normalises the draft 4 form: `"minimum": m, "exclusiveMinimum": true` becomes
-  `"exclusiveMinimum": m` with `minimum` removed; `false` is removed. `true` with no `minimum` is a malformed
-  draft 4 schema (§5.1.3 requires `minimum`) and is also removed, with no warning or error (known gap:
-  [#436](https://github.com/goddtriffin/json-schema-rs/issues/436)). Everything downstream (validator,
+  `"exclusiveMinimum": m` with `minimum` removed; `false` is removed. A boolean with no `minimum` is a malformed
+  draft 4 schema (§5.1.3 requires `minimum`; likewise `maximum`, §5.1.2) that changes nothing. Lenient parsing
+  removes it (logged at debug); strict parsing (`disallow_unknown_fields`) rejects it with
+  `InvalidKeywordValue`, as `MetaschemaCheck::Validate` does through the metaschema's `dependencies`. The
+  validator and codegen never see it. Everything downstream (validator,
   codegen, serialization) then handles one form, and a normalised draft 4 schema serializes in the numeric
   form.
 - Under `BooleanModifier` a numeric `exclusiveMinimum` is also accepted and kept as the bound it
