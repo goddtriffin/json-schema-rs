@@ -1860,6 +1860,8 @@ order, each with its own locations (`/anyOf/1/$ref/...`); a nested combinator fa
   the combinator failed. The valid path (including branches a valid instance rejects) never pays for
   causes. The re-run costs only failing evaluations, one per nesting level of failing combinators, a
   bounded factor (AGENTS.md, *Priorities*).
+  The trace (see [Annotations and the kept rule](#annotations-and-the-kept-rule)) already evaluates every
+  branch in full, so it keeps their errors instead of re-running them.
 - A branch cut by the [in-place loop guard](#recursion-and-in-place-loops) reports `RefCycle` as its
   cause, so `{"anyOf":[{"type":"string"},{"$ref":"#"}]}` against `{"x":1}` explains itself:
   `ExpectedString` at `/anyOf/0/type`, then the nested `anyOf` at `/anyOf/1/$ref/anyOf` with
@@ -1900,11 +1902,24 @@ Spec: [2020-12 core §7.7](https://json-schema.org/draft/2020-12/draft-bhutton-j
 - **Off by default** (`CompiledSchemaBuilder::annotations`). With it off, compile records nothing and
   `validate` / `is_valid` are unchanged, so the fast path pays nothing for a feature most callers do not use.
 - **The trace is a fourth monomorphisation of the one evaluator**, not a second evaluator: it appends one
-  unit per subschema entered, error and annotation to a flat record, each pointing at its parent unit.
-  `annotations`, `evaluate` in `basic` / `detailed` on a valid instance, and `verbose` run it; `validate`
-  and `is_valid` never do. In the trace, `anyOf`, `contains` and the discriminator shortcut evaluate every
-  branch instead of stopping at the first match, since every passing branch contributes annotations
-  (§10.2.1.2).
+  unit per subschema entered and annotation to a flat record, each pointing at its parent unit.
+  `annotations` and `evaluate` in `basic` / `detailed` run it when the schema keeps annotations, and
+  `verbose` always; `validate` and `is_valid` never do. In the trace, `anyOf`, `contains` and the
+  discriminator shortcut evaluate every branch instead of stopping at the first match, since every
+  passing branch contributes annotations (§10.2.1.2).
+- **One evaluation per call.** Validity is unknown until the evaluation ends, so the trace builds the
+  error list too, exactly as the collect mode does: the errors of a branch whose outcome alone counts
+  (`anyOf`, `oneOf`, `not`, `if`, `contains`, `propertyNames`) are set aside, and become the causes when
+  no `anyOf` / `oneOf` branch passed. Rejected: collecting the errors first and tracing only a valid
+  instance, which evaluates every valid instance twice, or tracing first and collecting only an
+  invalid one, which evaluates every invalid instance twice. With annotations kept, an invalid
+  instance in `basic` / `detailed` pays the trace instead of the cheaper collect mode: what a valid
+  instance pays, a bounded factor (AGENTS.md, *Priorities*). The one exception is error recovery: the
+  trace runs branches to the end, so its depth guard can fire where the collect mode's verdict stops
+  first. `basic` / `detailed` then run the collect mode for the verdict and errors, with no annotations,
+  and `annotations` returns the guard's error.
+- **Only `verbose` records errors and passing assertions as units** (a runtime flag of the trace): no
+  other output reads them.
 - **The kept rule:** an annotation is kept when every subschema unit above it passed (§7.7.1.2: a failing
   subschema's annotations are dropped, also under `not` and in a failing `anyOf` branch). One forward pass
   over the record decides it, since a parent always precedes its children.
@@ -1923,8 +1938,8 @@ Spec: [2020-12 core §7.7](https://json-schema.org/draft/2020-12/draft-bhutton-j
     `unevaluated*` reads, so a keyword with nothing to apply to (an empty array) annotates nothing.
 - **Locations:** an annotation has its keyword location as evaluated and, only when the schema has a base
   URI, an absolute location.
-- **Passing assertions in `verbose`** get a unit each (no annotation, no error), so the trace skips the
-  [leaf fast path](#fast-paths). The kept rule and the other formats ignore those units.
+- **Passing assertions in `verbose`** get a unit each (no annotation, no error). The trace skips the
+  [leaf fast path](#fast-paths) in every output: a leaf's subschema unit holds its annotations.
 - The official annotation suite runs every case in every draft its `compatibility` admits.
 
 ## Validator

@@ -36,6 +36,13 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+#[cfg(test)]
+thread_local! {
+    /// How many evaluations started on this thread (one per [`CompiledSchema::context`]), so
+    /// tests can tell how many passes a call made.
+    pub(crate) static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
 /// child instance, is one level). A crash guard, not a policy limit, sized per build profile to
 /// keep a margin of more than two below the depth at which the costliest recursion shapes (an
@@ -261,10 +268,10 @@ impl Context {
         self.trace.get_or_insert_default()
     }
 
-    /// Records `error`: in the trace under the subschema being evaluated in the trace mode, in
-    /// the error list otherwise.
+    /// Records `error`: in the trace under the subschema being evaluated in the verbose trace,
+    /// in the error list otherwise.
     fn record<M: Mode>(&mut self, error: ValidationError) {
-        if M::TRACE {
+        if M::TRACE && self.trace().verbose {
             let trace: &mut TraceRecord = self.trace();
             let parent: Option<usize> = trace.current;
             trace.units.push(TraceUnit {
@@ -285,8 +292,8 @@ impl Context {
 pub(crate) trait Mode {
     /// Whether errors are collected into the error list ([`CompiledSchema::validate`]).
     const COLLECT: bool;
-    /// Whether every subschema, error and annotation is recorded in the trace, the source of the
-    /// annotations and of the `verbose` output.
+    /// Whether every subschema and annotation is recorded in the trace, the source of the
+    /// annotations and of the `verbose` output (see [`TraceRecord::verbose`] for the errors).
     const TRACE: bool;
     /// Whether every keyword is evaluated (no stop at the first failure).
     const ALL: bool = Self::COLLECT || Self::TRACE;
@@ -307,7 +314,8 @@ pub(crate) struct Verdict;
 /// [`CompiledSchema::validate`]: collects every error.
 pub(crate) struct Collect;
 
-/// The trace: evaluates everything and records every subschema, error and annotation.
+/// The trace: evaluates everything and records every subschema and annotation, and every error
+/// (see [`TraceRecord::verbose`]).
 pub(crate) struct Trace;
 
 /// [`CompiledSchema::validate`] with an error limit: collects errors until it holds the limit,
@@ -339,11 +347,16 @@ impl Mode for Trace {
     type Branch = Trace;
 }
 
-/// What the trace mode records: every subschema evaluated, each error and each annotation, in
-/// evaluation order, each unit after its parent.
+/// What the trace mode records: every subschema evaluated and each annotation, in evaluation
+/// order, each unit after its parent; in the verbose trace, also each error and each assertion
+/// that passed.
 #[derive(Debug, Default)]
 pub(crate) struct TraceRecord {
     pub(crate) units: Vec<TraceUnit>,
+    /// Whether errors and passing assertions are units (the `verbose` output). Otherwise errors
+    /// go to the error list, exactly as the collect mode builds it, so one evaluation gives both
+    /// the annotations and the errors.
+    verbose: bool,
     /// The subschema unit being evaluated.
     current: Option<usize>,
     /// Whether the applicators of the schema object being entered annotate (see
@@ -608,17 +621,57 @@ impl CompiledSchema {
         }
     }
 
-    /// Evaluates `instance` in the trace mode: its verdict, the trace, and the depth guard's
-    /// error when it fired.
-    pub(crate) fn trace<I: Instance>(
+    /// Evaluates `instance` in the verbose trace: its verdict, the trace with every error and
+    /// passing assertion, and the depth guard's error when it fired.
+    pub(crate) fn trace_verbose<I: Instance>(
         &self,
         instance: &I,
     ) -> (bool, TraceRecord, Option<ValidationError>) {
-        let mut cx: Context = self.context();
+        let (valid, mut cx): (bool, Context) = self.traced(instance, true);
+        let trace: TraceRecord = cx
+            .trace
+            .take()
+            .map_or_else(TraceRecord::default, |trace| *trace);
+        (valid, trace, cx.depth_exceeded)
+    }
+
+    /// Evaluates `instance` once in the trace mode for its annotations and its errors: the
+    /// result [`CompiledSchema::validate_unlimited`] gives, and the trace of its subschemas and
+    /// annotations.
+    ///
+    /// # Errors
+    ///
+    /// The depth guard's error alone, when it fired. The trace evaluates every `anyOf` / `oneOf` / `not`
+    /// branch to the end, where the collect mode stops a branch at its verdict, so the guard can
+    /// fire here on an instance the collect mode finds valid: the result then says nothing
+    /// about the instance.
+    pub(crate) fn trace_annotations<I: Instance>(
+        &self,
+        instance: &I,
+    ) -> Result<(ValidationResult, TraceRecord), Vec<ValidationError>> {
+        let (valid, mut cx): (bool, Context) = self.traced(instance, false);
+        if let Some(error) = cx.depth_exceeded.take() {
+            return Err(vec![error]);
+        }
+        let trace: TraceRecord = cx
+            .trace
+            .take()
+            .map_or_else(TraceRecord::default, |trace| *trace);
+        Ok((Self::collected(valid, cx), trace))
+    }
+
+    /// One evaluation of `instance` in the trace mode, `verbose` or not.
+    fn traced<I: Instance>(&self, instance: &I, verbose: bool) -> (bool, Context) {
+        let mut cx: Context = Context {
+            trace: Some(Box::new(TraceRecord {
+                verbose,
+                ..TraceRecord::default()
+            })),
+            ..self.context()
+        };
         let valid: bool =
             self.eval::<Trace, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        let trace: TraceRecord = cx.trace.map_or_else(TraceRecord::default, |trace| *trace);
-        (valid, trace, cx.depth_exceeded)
+        (valid, cx)
     }
 
     /// Validates `instance`, collecting every error (one per problem, see [`ValidationError`]).
@@ -741,6 +794,8 @@ impl CompiledSchema {
     /// A fresh evaluation state. Its depth starts `max_depth` levels below the guard, so a lower
     /// limit costs the hot path nothing: the check stays a compare with a constant.
     fn context(&self) -> Context {
+        #[cfg(test)]
+        EVALUATIONS.with(|count| count.set(count.get() + 1));
         Context {
             depth: DEPTH_LIMIT - self.max_depth,
             ..Context::default()
@@ -1200,9 +1255,9 @@ impl CompiledSchema {
     }
 
     /// [`CompiledSchema::keywords`] in the trace mode: every keyword, each assertion that passes
-    /// recorded as a unit, and, where the node's applicators annotate, each applicator's
-    /// annotation (2020-12 core §10.2–§10.3, §11): the names or indexes it applied a subschema
-    /// to, recorded after the subschemas' units.
+    /// recorded as a unit in the verbose trace, and, where the node's applicators annotate, each
+    /// applicator's annotation (2020-12 core §10.2–§10.3, §11): the names or indexes it applied a
+    /// subschema to, recorded after the subschemas' units.
     #[inline(never)]
     fn keywords_traced<I: Instance>(
         &self,
@@ -1212,6 +1267,7 @@ impl CompiledSchema {
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let applicators: bool = cx.trace().applicators;
+        let verbose: bool = cx.trace().verbose;
         let mut valid: bool = true;
         for keyword in &node.keywords {
             let passed: bool = if applicators {
@@ -1219,7 +1275,7 @@ impl CompiledSchema {
             } else {
                 self.keyword::<Trace, _>(keyword, at, cx, evaluated.as_deref_mut())
             };
-            if passed {
+            if passed && verbose {
                 self.record_pass(keyword, at, cx);
             }
             valid &= passed;
@@ -2392,7 +2448,7 @@ impl CompiledSchema {
         let (unknown, errors, choices, depth_exceeded) = start;
         if M::ALL {
             if unknown {
-                // The trace keeps every unit where it was made; the error list puts the unknown
+                // The verbose trace keeps every unit where it was made; the error list puts the unknown
                 // members first, as `additionalProperties` evaluated before `properties`.
                 let properties: Vec<ValidationError> = cx.errors.split_off(errors);
                 // They precede the `properties` errors, so the limited mode builds them even
@@ -2501,17 +2557,18 @@ impl CompiledSchema {
                 buffer.push_str(key);
             }
             let child: Location<'_> = at.location.key(key, Via::Keyword(Kw::PropertyNames));
-            self.eval::<M::Branch, _>(node, &name, &child, cx, None)
-                || fail!(
-                    M,
-                    self,
-                    cx,
-                    &at.location.key(key, Via::None),
-                    Kw::PropertyNames,
-                    ValidationErrorKind::InvalidPropertyName {
-                        property: key.to_string(),
-                    }
-                )
+            Self::branch::<M>(cx, None, |cx| {
+                self.eval::<M::Branch, _>(node, &name, &child, cx, None)
+            }) || fail!(
+                M,
+                self,
+                cx,
+                &at.location.key(key, Via::None),
+                Kw::PropertyNames,
+                ValidationErrorKind::InvalidPropertyName {
+                    property: key.to_string(),
+                }
+            )
         })
     }
 
@@ -2651,7 +2708,9 @@ impl CompiledSchema {
         let mut match_count: u64 = 0;
         for (i, item) in items.iter().enumerate() {
             let child: Location<'_> = at.location.index(i, Via::Keyword(Kw::Contains));
-            if self.eval::<M::Branch, _>(*node, item, &child, cx, None) {
+            if Self::branch::<M>(cx, None, |cx| {
+                self.eval::<M::Branch, _>(*node, item, &child, cx, None)
+            }) {
                 match_count += 1;
                 if annotating && let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
@@ -2785,15 +2844,18 @@ impl CompiledSchema {
             }
         }
         let mut matched: bool = false;
+        let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             let branch: Location<'_> = at.location.in_place(Via::Index(Kw::AnyOf, index_u32(i)));
-            if self.in_place::<M::Branch, _>(
-                *node,
-                at.instance,
-                &branch,
-                cx,
-                evaluated.as_deref_mut(),
-            ) {
+            if Self::branch::<M>(cx, Some(&mut causes), |cx| {
+                self.in_place::<M::Branch, _>(
+                    *node,
+                    at.instance,
+                    &branch,
+                    cx,
+                    evaluated.as_deref_mut(),
+                )
+            }) {
                 if !matched {
                     Self::record_choice(union, at.instance, i, cx);
                 }
@@ -2806,7 +2868,7 @@ impl CompiledSchema {
             }
         }
         if !matched && M::ALL {
-            self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx);
+            self.no_match::<M, _>(Kw::AnyOf, nodes, at, cx, causes);
         }
         matched
     }
@@ -2841,11 +2903,14 @@ impl CompiledSchema {
         }
         let mut match_count: usize = 0;
         let mut first: Option<(usize, Evaluated)> = None;
+        let mut causes: Vec<ValidationError> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             let mut sub: Evaluated = Evaluated::default();
             let wants: Option<&mut Evaluated> = evaluated.is_some().then_some(&mut sub);
             let branch: Location<'_> = at.location.in_place(Via::Index(Kw::OneOf, index_u32(i)));
-            if self.eval::<M::Branch, _>(*node, at.instance, &branch, cx, wants) {
+            if Self::branch::<M>(cx, Some(&mut causes), |cx| {
+                self.eval::<M::Branch, _>(*node, at.instance, &branch, cx, wants)
+            }) {
                 match_count += 1;
                 if first.is_none() {
                     first = Some((i, sub));
@@ -2868,7 +2933,7 @@ impl CompiledSchema {
             }
             0 => {
                 if M::ALL {
-                    self.no_match::<M, _>(Kw::OneOf, nodes, at, cx);
+                    self.no_match::<M, _>(Kw::OneOf, nodes, at, cx, causes);
                 }
                 false
             }
@@ -2886,10 +2951,35 @@ impl CompiledSchema {
         }
     }
 
+    /// Evaluates a branch whose outcome alone counts (`run` evaluates it in `M::Branch`). The
+    /// collect mode runs such branches in the verdict mode, so their errors never reach the
+    /// error list. The trace runs them in full, so it sets the list aside meanwhile and moves the
+    /// branch's errors into `causes` (dropped when `None`), which an `anyOf` / `oneOf` none of
+    /// whose branches passed reports.
+    #[inline]
+    fn branch<M: Mode>(
+        cx: &mut Context,
+        causes: Option<&mut Vec<ValidationError>>,
+        run: impl FnOnce(&mut Context) -> bool,
+    ) -> bool {
+        if !M::TRACE {
+            return run(cx);
+        }
+        let outer: Vec<ValidationError> = std::mem::take(&mut cx.errors);
+        let passed: bool = run(cx);
+        let mut branch: Vec<ValidationError> = std::mem::replace(&mut cx.errors, outer);
+        if let Some(causes) = causes {
+            causes.append(&mut branch);
+        }
+        passed
+    }
+
     /// Records [`ValidationErrorKind::NoSubschemaMatched`] for an `anyOf` / `oneOf` none of
-    /// whose branches passed, with its causes: the branches evaluated again in the collect mode,
-    /// only to explain the failure (every error of every branch, in branch order). The trace
-    /// already holds every branch's errors under the branch, so its error has no causes.
+    /// whose branches passed, with its causes: every error of every branch, in branch order.
+    /// The collect mode evaluates the branches again for them, only to explain the failure.
+    /// The trace already evaluated them in full: `traced` holds their errors (see
+    /// [`CompiledSchema::branch`]), and is empty in the verbose trace, which holds every
+    /// branch's errors under the branch.
     #[cold]
     #[inline(never)]
     fn no_match<M: Mode, I: Instance>(
@@ -2898,6 +2988,7 @@ impl CompiledSchema {
         nodes: &[NodeId],
         at: At<'_, '_, I>,
         cx: &mut Context,
+        traced: Vec<ValidationError>,
     ) {
         if M::LIMITED && cx.stopped {
             return;
@@ -2906,7 +2997,7 @@ impl CompiledSchema {
             self.report::<M>(cx, at.location, Some(keyword), || {
                 ValidationErrorKind::NoSubschemaMatched {
                     subschema_count: nodes.len(),
-                    causes: Vec::new(),
+                    causes: traced,
                 }
             });
             return;
@@ -2927,7 +3018,9 @@ impl CompiledSchema {
 
     fn not<M: Mode, I: Instance>(&self, node: NodeId, at: At<'_, '_, I>, cx: &mut Context) -> bool {
         let branch: Location<'_> = at.location.in_place(Via::Keyword(Kw::Not));
-        let matched: bool = self.eval::<M::Branch, _>(node, at.instance, &branch, cx, None);
+        let matched: bool = Self::branch::<M>(cx, None, |cx| {
+            self.eval::<M::Branch, _>(node, at.instance, &branch, cx, None)
+        });
         // A branch cut short by the depth guard did not fail: it must not make `not` pass.
         if cx.depth_exceeded.is_some() {
             return false;
@@ -2953,13 +3046,15 @@ impl CompiledSchema {
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
         let branch: Location<'_> = at.location.in_place(Via::Keyword(Kw::If));
-        let passed: bool = self.in_place::<M::Branch, _>(
-            condition,
-            at.instance,
-            &branch,
-            cx,
-            evaluated.as_deref_mut(),
-        );
+        let passed: bool = Self::branch::<M>(cx, None, |cx| {
+            self.in_place::<M::Branch, _>(
+                condition,
+                at.instance,
+                &branch,
+                cx,
+                evaluated.as_deref_mut(),
+            )
+        });
         let (node, keyword): (Option<NodeId>, Kw) = if passed {
             (then, Kw::Then)
         } else {
