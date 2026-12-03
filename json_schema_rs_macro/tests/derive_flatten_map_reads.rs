@@ -657,7 +657,6 @@ fn a_map_before_an_untagged_enum_checks_every_key() {
                 "anyOf": [{
                     "type": "object",
                     "properties": {"a": {"type": "integer", "minimum": 0, "maximum": 255}},
-                    "additionalProperties": false,
                     "required": ["a"]
                 }]
             },

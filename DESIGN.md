@@ -3193,17 +3193,37 @@ without a read field) are compile errors at the attribute.
 A `#[serde(flatten)]` field's keys come from the parent object. The derive asks the field type for its inline
 body (`json_schema_flattened`), then:
 
-1. a **plain object** (as a derived struct is) merges its properties into the parent; its `required` joins
-   the parent's unless the field is an `Option` (serde gives `None` when the keys do not match). A required
-   key the parent or an earlier part already takes makes the object reject everything (`allOf` gains
-   `{"not": {}}`), since serde never hands that key over;
+1. a **plain object** (as a derived struct is) merges its properties into the parent and its `required`
+   joins the parent's. A required key the parent or an earlier part already takes makes the object reject
+   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. An `Option` field
+   requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
+   It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
+   after the failing one stay in the buffer. When nothing judges those (the parent is not
+   `deny_unknown_fields`, and every later flattened field takes only keys of its own, none of the
+   `Option`'s), the field constrains nothing: its properties merge as `true`, its map value and its checks
+   are dropped, and only a closed object's `additionalProperties: false` stays (its keys still join the
+   parent's closure). Otherwise its properties keep their types and its map types the keys it reads, which
+   is stricter than serde: in a `deny_unknown_fields` parent, `{"a": 1, "c": "x"}` for
+   `Option<{a: u8, c: u8}>` reads `None` (serde has taken both keys when `c` fails) but the schema rejects
+   it, as which keys serde took depends on where the first error falls in the map's order. Rejected: merging as `true` everywhere (accepts `{"a": "x", "c": 1}` that a
+   `deny_unknown_fields` parent rejects, since serde leaves `c` behind);
 2. a **map** sets the parent's `additionalProperties`. Serde hands a map every key no field and no earlier
    flattened field took, including keys a later part reads too, so when another part may evaluate a key the
    map sees, each map becomes an `allOf` check `{"properties": {<taken before>: true}, "additionalProperties":
    <value>}` and the parent stays open. A struct of only such checks still merges, its checks moving up, so no
-   `unevaluatedProperties` is needed and drafts 4-7 keep working;
+   `unevaluatedProperties` is needed and drafts 4-7 keep working. Presence checks (an alias's "one of these
+   names" `required` branches) move up the same way, with the parent's keys hidden, so an alias inside a
+   flattened map-plus-struct also stays on drafts 4-7;
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, the parent closed by
-   `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`.
+   `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`. A reader of the whole
+   map (a struct that flattens, an internally tagged or untagged enum, an untagged variant) that is not
+   `deny_unknown_fields` leaves keys it does not read to later fields, so as a part it drops its own closure
+   (`additionalProperties` / `unevaluatedProperties: false` at the top of the struct's part; on the enum's
+   **flattened view**, `json_schema_flattened`, each such variant branch and its newtype payload) and the
+   parent's closure judges the keys. An internally tagged unit variant, `#[serde(other)]` included, ignores
+   every other key, so its branch is open too. A closed reader keeps its closure (see below). Only the
+   flattened context opens: the same struct or enum as a value (not flattened) stays closed by policy.
+   Rejected: closing the parts by policy as values are (rejects a later field's key, which serde accepts).
 
 A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
 flatten](#what-a-flattened-part-sees)).
