@@ -107,7 +107,7 @@ const NEWTYPE_KEYS: [(&str, ValueKind); 13] = [
     ("pattern", ValueKind::String),
 ];
 
-const ENUM_KEYS: [(&str, ValueKind); 7] = [
+const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 7] = [
     ("crate", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
@@ -146,7 +146,10 @@ enum Position {
     Struct,
     /// A newtype struct or a `#[serde(transparent)]` struct.
     Newtype,
+    /// An externally, internally or adjacently tagged enum, or a value enum.
     Enum,
+    /// A `#[serde(untagged)]` enum: `one_of` and `flatten_single_entry` shape its branches.
+    UntaggedEnum,
     /// A type serde reads through `#[serde(from)]` / `#[serde(try_from)]`: its schema is the
     /// source type's, so nothing but `crate` applies.
     Forwarded,
@@ -154,6 +157,9 @@ enum Position {
     Field,
     /// The field of a newtype or `#[serde(transparent)]` struct: the struct carries its keys.
     NewtypeField,
+    /// The field of a newtype struct with `#[serde(from)]` / `#[serde(try_from)]`: the
+    /// source type's schema is used, so nothing applies.
+    ForwardedNewtypeField,
     /// A field of a tuple struct.
     TupleField,
     /// A field of a newtype or tuple variant.
@@ -164,12 +170,12 @@ enum Position {
 impl Position {
     fn keys(self) -> &'static [(&'static str, ValueKind)] {
         match self {
-            Position::Struct => &CONTAINER_KEYS,
+            Position::Struct | Position::Enum => &CONTAINER_KEYS,
             Position::Newtype => &NEWTYPE_KEYS,
-            Position::Enum => &ENUM_KEYS,
+            Position::UntaggedEnum => &UNTAGGED_ENUM_KEYS,
             Position::Forwarded => &[("crate", ValueKind::String)],
             Position::Field => &FIELD_KEYS,
-            Position::NewtypeField | Position::TupleField => &[],
+            Position::NewtypeField | Position::ForwardedNewtypeField | Position::TupleField => &[],
             Position::VariantField => &[("with", ValueKind::String)],
             Position::Variant => &[("value", ValueKind::Json)],
         }
@@ -179,11 +185,16 @@ impl Position {
         match self {
             Position::Struct => "a struct",
             Position::Newtype => "a newtype struct",
-            Position::Enum => "an enum",
+            Position::Enum => "a tagged enum",
+            Position::UntaggedEnum => "an untagged enum",
             Position::Forwarded => "a type with `#[serde(from)]` or `#[serde(try_from)]`",
             Position::Field => "a field",
             Position::NewtypeField => {
-                "the field of a newtype or transparent struct, which takes no keys (put them on the struct)"
+                "the field of a newtype or transparent struct, which takes no keys"
+            }
+            Position::ForwardedNewtypeField => {
+                "the field of a type with `#[serde(from)]` or `#[serde(try_from)]`, which takes no \
+                 keys (its schema is the source type's)"
             }
             Position::TupleField => "a tuple struct field, which takes no keys",
             Position::VariantField => "a tuple variant's field",
@@ -192,25 +203,69 @@ impl Position {
     }
 }
 
-/// The error for the key `key`, which `position` does not take: the keys it does take and,
-/// for a likely typo, the closest of them.
+/// Where `key` applies, for the error on a key that is valid at another position: the
+/// positions that take it, in plural (empty when none does).
+fn places_taking(key: &str) -> Vec<&'static str> {
+    let takes = |position: Position| position.keys().iter().any(|(name, _)| *name == key);
+    let mut places: Vec<&'static str> = Vec::new();
+    if takes(Position::Struct) {
+        places.extend(["structs", "enums"]);
+    } else {
+        if takes(Position::Newtype) {
+            places.push("newtype structs");
+        }
+        if takes(Position::UntaggedEnum) {
+            places.push("untagged enums");
+        }
+    }
+    if takes(Position::Field) {
+        places.push("named fields");
+    } else if takes(Position::VariantField) {
+        places.push("tuple variant fields");
+    }
+    if takes(Position::Variant) {
+        places.push("enum variants");
+    }
+    places
+}
+
+/// The error for the key `key`, which `position` does not take: where it applies when it is
+/// valid elsewhere (else, for a likely typo, the closest key here), and the keys `position`
+/// takes.
 fn unknown_key(key: &Ident, position: Position) -> Error {
     let written: String = key.unraw().to_string();
     let names: Vec<&str> = position.keys().iter().map(|(name, _)| *name).collect();
-    let message: String = if names.is_empty() {
-        format!("unknown json_schema key `{written}` on {}", position.name())
-    } else {
+    let places: Vec<&str> = places_taking(&written);
+    let mut message: String = if places.is_empty() {
         let suggestion: String = closest_key(&written, &names)
             .map_or_else(String::new, |name: &str| {
                 format!(" (did you mean `{name}`?)")
             });
         format!(
-            "unknown json_schema key `{written}` on {}{suggestion}; expected {}",
+            "unknown json_schema key `{written}` on {}{suggestion}",
+            position.name()
+        )
+    } else {
+        format!(
+            "json_schema key `{written}` does not apply to {}; it applies to {}",
             position.name(),
-            one_of(&names)
+            and_list(&places)
         )
     };
+    if !names.is_empty() {
+        message.push_str("; expected ");
+        message.push_str(&one_of(&names));
+    }
     Error::new_spanned(key, message)
+}
+
+/// `items` joined as prose: `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
 }
 
 /// The name in `names` nearest to `written` by [`edit_distance`] (the first on a tie), if it is
@@ -459,6 +514,7 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
             };
             check_attrs(&input.attrs, container, &mut errors);
             let field_position: Position = match &data_struct.fields {
+                _ if newtype && forwarded => Position::ForwardedNewtypeField,
                 _ if newtype => Position::NewtypeField,
                 Fields::Unnamed(_) => Position::TupleField,
                 Fields::Named(_) | Fields::Unit => Position::Field,
@@ -470,6 +526,8 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
         syn::Data::Enum(data_enum) => {
             let container: Position = if forwarded {
                 Position::Forwarded
+            } else if serde_flag(&input.attrs, "untagged")? {
+                Position::UntaggedEnum
             } else {
                 Position::Enum
             };
@@ -2325,7 +2383,10 @@ mod tests {
     fn enum_only_key_on_a_struct_is_an_error() {
         let source: &str = "#[json_schema(one_of)] struct S { a: i32 }";
         let expected: Vec<Located> = vec![(
-            format!("unknown json_schema key `one_of` on a struct; expected {STRUCT_KEYS}"),
+            format!(
+                "json_schema key `one_of` does not apply to a struct; it applies to untagged \
+                 enums; expected {STRUCT_KEYS}"
+            ),
             column(source, "one_of"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -2336,7 +2397,10 @@ mod tests {
     fn newtype_constraint_on_a_plain_struct_is_an_error() {
         let source: &str = "#[json_schema(min_length = 1)] struct S { a: String }";
         let expected: Vec<Located> = vec![(
-            format!("unknown json_schema key `min_length` on a struct; expected {STRUCT_KEYS}"),
+            format!(
+                "json_schema key `min_length` does not apply to a struct; it applies to newtype \
+                 structs and named fields; expected {STRUCT_KEYS}"
+            ),
             column(source, "min_length"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -2393,7 +2457,7 @@ mod tests {
     fn misspelled_enum_key_suggests_the_closest() {
         let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `oneof` on an enum (did you mean `one_of`?); expected \
+            "unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
              `crate`, `id`, `title`, `description`, `comment`, `one_of` or `flatten_single_entry`"
                 .to_string(),
             column(source, "oneof"),
@@ -2418,8 +2482,8 @@ mod tests {
         let source: &str =
             r#"#[serde(from = "u8")] #[json_schema(crate = "jsr", title = "T")] struct S(u8);"#;
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `title` on a type with `#[serde(from)]` or \
-             `#[serde(try_from)]`; expected `crate`"
+            "json_schema key `title` does not apply to a type with `#[serde(from)]` or \
+             `#[serde(try_from)]`; it applies to structs and enums; expected `crate`"
                 .to_string(),
             column(source, "title"),
         )];
@@ -2527,8 +2591,9 @@ mod tests {
     fn newtype_struct_field_takes_no_keys() {
         let source: &str = "struct N(#[json_schema(min_length = 1)] String);";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `min_length` on the field of a newtype or transparent \
-             struct, which takes no keys (put them on the struct)"
+            "json_schema key `min_length` does not apply to the field of a newtype or \
+             transparent struct, which takes no keys; it applies to newtype structs and named \
+             fields"
                 .to_string(),
             column(source, "min_length"),
         )];
@@ -2541,8 +2606,9 @@ mod tests {
         let source: &str =
             "#[serde(transparent)] struct T { #[json_schema(min_length = 1)] a: String }";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `min_length` on the field of a newtype or transparent \
-             struct, which takes no keys (put them on the struct)"
+            "json_schema key `min_length` does not apply to the field of a newtype or \
+             transparent struct, which takes no keys; it applies to newtype structs and named \
+             fields"
                 .to_string(),
             column(source, "min_length"),
         )];
@@ -2554,7 +2620,8 @@ mod tests {
     fn tuple_struct_field_takes_no_keys() {
         let source: &str = "struct P(#[json_schema(minimum = 0)] i32, i32);";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `minimum` on a tuple struct field, which takes no keys"
+            "json_schema key `minimum` does not apply to a tuple struct field, which takes no \
+             keys; it applies to newtype structs and named fields"
                 .to_string(),
             column(source, "minimum"),
         )];
@@ -2566,7 +2633,9 @@ mod tests {
     fn unknown_variant_key_is_an_error_at_the_key() {
         let source: &str = "enum E { #[json_schema(title = 1)] A }";
         let expected: Vec<Located> = vec![(
-            "unknown json_schema key `title` on an enum variant; expected `value`".to_string(),
+            "json_schema key `title` does not apply to an enum variant; it applies to structs \
+             and enums; expected `value`"
+                .to_string(),
             column(source, "title"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
@@ -2666,6 +2735,108 @@ mod tests {
         .iter()
         .map(|source: &&str| expansion_errors(source))
         .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn untagged_enum_keys_on_a_tagged_or_value_enum_are_errors() {
+        let enums: [&str; 4] = [
+            "enum E { A(i32), B(String) }",
+            r#"#[serde(tag = "t")] enum E { A { a: i32 }, B { b: String } }"#,
+            r#"#[serde(tag = "t", content = "c")] enum E { A(i32), B(String) }"#,
+            "enum E { A, B }",
+        ];
+        let cases: Vec<(&str, String)> = ["one_of", "flatten_single_entry"]
+            .iter()
+            .flat_map(|key: &&str| {
+                enums
+                    .iter()
+                    .map(move |item: &&str| (*key, format!("#[json_schema({key})] {item}")))
+            })
+            .collect();
+        let expected: Vec<Vec<Located>> = cases
+            .iter()
+            .map(|(key, source): &(&str, String)| {
+                vec![(
+                    format!(
+                        "json_schema key `{key}` does not apply to a tagged enum; it applies to \
+                         untagged enums; expected {STRUCT_KEYS}"
+                    ),
+                    column(source, key),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<Located>> = cases
+            .iter()
+            .map(|(_, source): &(&str, String)| expansion_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn untagged_enum_takes_one_of_and_flatten_single_entry() {
+        let expected: Vec<Located> = Vec::new();
+        let actual: Vec<Located> = expansion_errors(
+            "#[serde(untagged)] #[json_schema(one_of, flatten_single_entry)] enum E { A(i32), B(String) }",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn forwarded_newtype_field_takes_no_keys() {
+        let source: &str = r#"#[serde(from = "u8")] struct S(#[json_schema(minimum = 0)] u8);"#;
+        let expected: Vec<Located> = vec![(
+            "json_schema key `minimum` does not apply to the field of a type with \
+             `#[serde(from)]` or `#[serde(try_from)]`, which takes no keys (its schema is the \
+             source type's); it applies to newtype structs and named fields"
+                .to_string(),
+            column(source, "minimum"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misplaced_keys_say_where_they_apply() {
+        let sources: [&str; 4] = [
+            r#"struct S { #[json_schema(title = "t")] a: i32 }"#,
+            "enum E { A(#[json_schema(value = 1)] i32) }",
+            "struct S { #[json_schema(one_of)] a: i32 }",
+            r#"enum E { A(#[json_schema(description = "d")] i32) }"#,
+        ];
+        let expected: Vec<String> = vec![
+            format!(
+                "json_schema key `title` does not apply to a field; it applies to structs and \
+                 enums; expected {FIELD_KEYS}"
+            ),
+            "json_schema key `value` does not apply to a tuple variant's field; it applies to \
+             enum variants; expected `with`"
+                .to_string(),
+            format!(
+                "json_schema key `one_of` does not apply to a field; it applies to untagged \
+                 enums; expected {FIELD_KEYS}"
+            ),
+            "json_schema key `description` does not apply to a tuple variant's field; it \
+             applies to structs, enums and named fields; expected `with`"
+                .to_string(),
+        ];
+        let actual: Vec<String> = sources
+            .iter()
+            .flat_map(|source: &&str| expansion_errors(source))
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn repeated_field_key_across_attributes_is_an_error_at_the_repeat() {
+        let source: &str =
+            "struct S { #[json_schema(required)] #[json_schema(required = true)] a: Option<i32> }";
+        let expected: Vec<Located> = vec![(
+            "json_schema key `required` given twice".to_string(),
+            column(source, "required = true"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
         assert_eq!(expected, actual);
     }
 
