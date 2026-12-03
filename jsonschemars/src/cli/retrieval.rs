@@ -167,27 +167,24 @@ impl Retrieve for CliRetriever {
             .split_once(':')
             .map_or_default(|(scheme, _)| scheme.to_ascii_lowercase());
         match scheme.as_str() {
-            "file" => self.file.retrieve(uri).map_err(|e| {
+            "file" => self.file.retrieve(uri).map_err(|e| match e {
                 // Point at the flag only when the root is what refused the file.
-                if e.reason.contains(" is outside the file root ") {
-                    RetrieveError {
-                        reason: format!("{} (set it with --file-root)", e.reason),
-                    }
-                } else {
-                    e
-                }
+                RetrieveError::OutsideFileRoot { .. } => RetrieveError::Other {
+                    reason: format!("{e} (set it with --file-root)"),
+                },
+                e => e,
             }),
             "http" | "https" => {
                 #[cfg(feature = "http")]
                 if let Some(http) = &self.http {
                     return http.retrieve(uri);
                 }
-                Err(RetrieveError {
+                Err(RetrieveError::Other {
                     reason: "remote retrieval is off (enable it with --allow-remote-refs)"
                         .to_string(),
                 })
             }
-            _ => Err(RetrieveError {
+            _ => Err(RetrieveError::UnsupportedUri {
                 reason: format!("no retriever for the URI scheme \"{scheme}\""),
             }),
         }

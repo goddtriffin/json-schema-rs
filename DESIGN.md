@@ -136,8 +136,11 @@ the retriever). When found:
   inherited (§8.1.2.2).
 - The `format-assertion` vocabulary makes `format` assert ([format](#format)).
 - The metaschema's own `$schema`, followed through further custom metaschemas until a standard one,
-  decides the base draft (2020-12 when the chain never reaches one). Open question: should
-  `default_spec_version` decide it instead ([#438](https://github.com/goddtriffin/json-schema-rs/issues/438))?
+  decides the base draft. A chain that never reaches one (no `$schema`, an unknown one, or a cycle) takes
+  the same fallback as an unloadable metaschema: `default_spec_version` (2020-12 when unset) for a root
+  document, the referencing resource's draft for a loaded one. The spec leaves the draft of such a dialect
+  to the implementation (2020-12 §8.1.1 names the dialect only by its metaschema), and a caller who set a
+  default has said which draft unknown dialects should follow; a fixed 2020-12 would ignore that.
 
 Only when the metaschema cannot be loaded does the fallback apply (logged at `debug`). The validator skips
 the `validation` and `applicator` keywords when their vocabulary is not in force. A loaded custom
@@ -541,6 +544,14 @@ RFC 3986 against the referrer's base URI (the input's retrieval URI, or its `$id
   nothing, while `#ä` is a valid IRI reference. An id that a draft 4–7 `$ref` beside it makes ignored is not
   checked; the official suite has no case either way.
 - No limits on document count, size or `$ref` hops.
+- **Retrieval errors are typed.** `RetrieveError` has one variant per reason the built-in retrievers give
+  (`OutsideFileRoot`, `Io` with its `io::ErrorKind`, `Http` with its status, `NotJson`, ...) plus `NotFound`
+  and `Other` for a caller's own, and
+  `RegistryError::Retrieve` carries it whole, so a caller (the CLI's `--file-root` hint) matches the reason,
+  never the message. Underlying errors are kept as messages, not as `io::Error` or `reqwest::Error`, so it
+  stays `Clone` and `Eq`: the codegen cache and the asynchronous rounds hand the same failure to every
+  registry that asks. `RetrieveError` and `RegistryError` are `#[non_exhaustive]` (their variants are not), so
+  a new reason is not a breaking change and a caller's retriever still builds the variants.
 
 #### Bundling
 

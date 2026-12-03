@@ -57,9 +57,11 @@ pub struct JsonSchemaSettings {
 
     /// The draft for a document whose root has no `$schema`, or whose `$schema` is not a
     /// standard metaschema URI and names no custom metaschema that can be loaded (see
-    /// [`JsonSchemaSettings::unknown_schema_uri`]). `None` (default): **Draft 2020-12**. An
-    /// explicit recognised `$schema` always wins, and an embedded resource without `$schema`
-    /// takes its enclosing resource's draft, as the specification requires.
+    /// [`JsonSchemaSettings::unknown_schema_uri`]). Also the base draft of a custom metaschema
+    /// whose own `$schema` chain never reaches a standard metaschema (its `$vocabulary` still
+    /// applies). `None` (default): **Draft 2020-12**. An explicit recognised `$schema` always
+    /// wins, and an embedded resource without `$schema` takes its enclosing resource's draft, as
+    /// the specification requires.
     pub default_spec_version: Option<SpecVersion>,
 
     /// Whether `format` is checked. `None` follows the draft: drafts 4, 6 and 7 check it,

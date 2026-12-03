@@ -42,7 +42,7 @@ pub type RetrieveFuture<'a> =
 ///         Box::pin(async move {
 ///             match uri {
 ///                 "https://example.com/item.json" => Ok(json!({ "type": "string" })),
-///                 _ => Err(RetrieveError { reason: format!("no document at \"{uri}\"") }),
+///                 _ => Err(RetrieveError::NotFound { uri: uri.to_string() }),
 ///             }
 ///         })
 ///     }
@@ -82,7 +82,7 @@ impl Retrieve for RoundRetriever {
             return document.clone();
         }
         fetched.missing.push(uri.to_string());
-        Err(RetrieveError {
+        Err(RetrieveError::Other {
             reason: format!("\"{uri}\" has not been retrieved yet"),
         })
     }
@@ -318,8 +318,8 @@ mod tests {
                 self.documents
                     .get(uri)
                     .cloned()
-                    .ok_or_else(|| RetrieveError {
-                        reason: format!("no document at \"{uri}\""),
+                    .ok_or_else(|| RetrieveError::NotFound {
+                        uri: uri.to_string(),
                     })
             })
         }
@@ -400,7 +400,7 @@ mod tests {
         let retriever: Documents = Documents::new(&documents[..2]);
         let expected: String = "$ref \"c.json\" at /properties/c (\"https://example.com/c.json\") \
                                 does not resolve: could not retrieve \
-                                \"https://example.com/c.json\": no document at \
+                                \"https://example.com/c.json\": no document for \
                                 \"https://example.com/c.json\""
             .to_string();
         let errors: RegistryErrors = block_on(
