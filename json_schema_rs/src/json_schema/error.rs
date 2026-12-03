@@ -26,7 +26,8 @@ pub enum JsonSchemaParseError {
         path: JsonPointer,
     },
     /// A keyword's value is not one the document's dialect allows, e.g. `"minLength": 2.0` under
-    /// [`IntegerSemantics::Lexical`](super::IntegerSemantics::Lexical) (draft 4).
+    /// [`IntegerSemantics::Lexical`](super::IntegerSemantics::Lexical) (draft 4), or, under strict
+    /// parsing, a draft-4 boolean `exclusiveMinimum` without `minimum` (likewise for maximum).
     InvalidKeywordValue {
         /// The keyword.
         keyword: String,

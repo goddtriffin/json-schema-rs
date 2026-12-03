@@ -1009,6 +1009,9 @@ fn check_keywords(
         };
         let lexical_counts: bool =
             checks.lexical_counts && dialect.integer_semantics == IntegerSemantics::Lexical;
+        if checks.reject_unknown && dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
+            check_boolean_bounds(map, &steps, at, &mut errors);
+        }
         for (key, child) in map {
             let Some(keyword) = dialect.keyword(key) else {
                 // The enclosing draft's id keyword, which named this resource.
@@ -1079,6 +1082,40 @@ fn check_keywords(
         );
     }
     errors
+}
+
+/// Reports each boolean `exclusiveMinimum` / `exclusiveMaximum` in `map` without the `minimum` /
+/// `maximum` it modifies: draft 4 requires the bound beside it (validation §5.1.2, §5.1.3).
+/// Lenient parsing drops such a modifier instead, since alone it changes nothing.
+fn check_boolean_bounds(
+    map: &serde_json::Map<String, Value>,
+    steps: &[PathStep<'_>],
+    at: Option<usize>,
+    errors: &mut Vec<JsonSchemaParseError>,
+) {
+    for (modifier, bound, expected) in [
+        (
+            "exclusiveMinimum",
+            "minimum",
+            "a boolean beside \"minimum\"",
+        ),
+        (
+            "exclusiveMaximum",
+            "maximum",
+            "a boolean beside \"maximum\"",
+        ),
+    ] {
+        if let Some(value @ Value::Bool(_)) = map.get(modifier)
+            && !map.contains_key(bound)
+        {
+            errors.push(JsonSchemaParseError::InvalidKeywordValue {
+                keyword: modifier.to_string(),
+                path: path_to(steps, at),
+                value: value.clone(),
+                expected,
+            });
+        }
+    }
 }
 
 /// One step of the key walk's path: a segment and the step it extends (`None` = root).
@@ -1334,8 +1371,8 @@ fn contains_count_key(text: &str) -> bool {
 /// Rewrites draft 4's boolean bounds in every schema object of `root` into the numeric shape the
 /// model holds, as `dialect` says: under [`ExclusiveBounds::BooleanModifier`],
 /// `exclusiveMinimum: true` next to `minimum` becomes `exclusiveMinimum: <minimum>` with
-/// `minimum` removed, and `exclusiveMinimum: false` (or `true` without `minimum`, which has no
-/// effect) is removed; likewise for `exclusiveMaximum` / `maximum`. A numeric `exclusiveMinimum`
+/// `minimum` removed, and `exclusiveMinimum: false` (or either boolean without `minimum`, which
+/// has no effect and which strict parsing rejects in [`check_keywords`]) is removed; likewise for `exclusiveMaximum` / `maximum`. A numeric `exclusiveMinimum`
 /// is kept as the bound it states.
 ///
 /// Only schema positions are visited (from the dialect's keyword table), so a property named
@@ -1362,6 +1399,15 @@ fn normalize_draft4_shapes(root: &mut Value, dialect: Dialect, settings: &JsonSc
                     continue;
                 };
                 map.remove(modifier);
+                if !map.contains_key(bound) {
+                    // Draft 4 requires the bound beside its modifier (validation §5.1.2,
+                    // §5.1.3); alone the modifier changes nothing, so it is dropped. Strict
+                    // parsing and `MetaschemaCheck::Validate` reject such a document instead.
+                    log::debug!(
+                        "json-schema-rs: draft-4 \"{modifier}\": {exclusive} without \"{bound}\" has no effect; ignored"
+                    );
+                    continue;
+                }
                 if exclusive && let Some(value) = map.remove(bound) {
                     map.insert(modifier.to_string(), value);
                 }
@@ -4923,8 +4969,73 @@ mod tests {
         let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
             .build();
-        let expected: &str = DRAFT4_BOUNDS_NORMALIZED;
-        let actual: String = reserialize(DRAFT4_BOUNDS, &settings);
+        let expected: &str = r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"object","properties":{"a":{"maximum":3,"exclusiveMinimum":1.1},"b":{"exclusiveMaximum":3},"d":{"minimum":0,"exclusiveMinimum":5}}}"#;
+        let actual: String = reserialize(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"object","properties":{"a":{"minimum":1.1,"exclusiveMinimum":true,"maximum":3,"exclusiveMaximum":false},"b":{"maximum":3,"exclusiveMaximum":true},"d":{"minimum":0,"exclusiveMinimum":5}}}"#,
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The error messages of strictly parsing `json`, or `Ok`.
+    fn strict_errors(json: &str) -> Result<(), Vec<String>> {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .disallow_unknown_fields(true)
+            .build();
+        Schema::new_from_str(json, &settings)
+            .map(|_| ())
+            .map_err(|errors| errors.into_iter().map(|e| e.to_string()).collect())
+    }
+
+    /// Draft 4 requires `minimum` beside a boolean `exclusiveMinimum` (and `maximum` beside
+    /// `exclusiveMaximum`), true or false: strict parsing rejects a lone modifier, at any depth
+    /// and in an embedded draft-4 resource, and accepts it beside its bound.
+    #[test]
+    fn strict_parse_rejects_draft4_boolean_exclusive_bound_without_its_bound() {
+        let cases: [&str; 7] = [
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMaximum":false}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":{"maximum":3,"exclusiveMinimum":true,"exclusiveMaximum":true}}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","minimum":1,"exclusiveMinimum":true,"maximum":3,"exclusiveMaximum":false}"#,
+            r#"{"$schema":"http://json-schema.org/draft-06/schema#","exclusiveMinimum":1}"#,
+            r#"{"$defs":{"a":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://example.com/a","exclusiveMaximum":true}}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"a":{"$schema":"http://json-schema.org/draft-06/schema#","id":"https://example.com/a","exclusiveMaximum":2}}}"#,
+        ];
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Err(vec![
+                r#"invalid "exclusiveMinimum" value true at root: expected a boolean beside "minimum""#
+                    .to_string(),
+            ]),
+            Err(vec![
+                r#"invalid "exclusiveMaximum" value false at root: expected a boolean beside "maximum""#
+                    .to_string(),
+            ]),
+            Err(vec![
+                r#"invalid "exclusiveMinimum" value true at /properties/a: expected a boolean beside "minimum""#
+                    .to_string(),
+            ]),
+            Ok(()),
+            Ok(()),
+            Err(vec![
+                r#"invalid "exclusiveMaximum" value true at /$defs/a: expected a boolean beside "maximum""#
+                    .to_string(),
+            ]),
+            Ok(()),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> =
+            cases.iter().map(|json| strict_errors(json)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Lenient parsing drops a draft-4 boolean modifier without its bound: alone it changes
+    /// nothing, and the validator and codegen both ignore it.
+    #[test]
+    fn lenient_parse_drops_draft4_boolean_exclusive_bound_without_its_bound() {
+        let expected: &str = r#"{"$schema":"http://json-schema.org/draft-04/schema#","maximum":3}"#;
+        let actual: String = reserialize(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true,"maximum":3,"exclusiveMaximum":false}"#,
+            &JsonSchemaSettings::default(),
+        );
         assert_eq!(expected, actual);
     }
 
@@ -5387,6 +5498,17 @@ mod metaschema_check_tests {
             r#"{"$schema":"http://json-schema.org/draft-04/schema#","required":[]}"#,
             &validating(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_rejects_a_draft4_boolean_exclusive_bound_without_its_bound() {
+        let expected: bool = true;
+        let actual: bool = parse(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true}"#,
+            &validating(),
+        )
+        .is_err();
         assert_eq!(expected, actual);
     }
 

@@ -1729,7 +1729,7 @@ impl<'r> Builder<'_, 'r> {
         let s: &JsonSchema = c.schema;
         if s.ref_.is_none()
             && (s.type_.is_some_and(|t| !t.contains(JsonType::Null))
-                || s.const_value.as_ref().is_some_and(|v| !v.is_null()))
+                || const_in(s, self.registry.dialect(c.scope)).is_some_and(|v| !v.is_null()))
         {
             return Ok(false);
         }
@@ -2044,6 +2044,14 @@ fn asserts_content(s: &JsonSchema, dialect: Dialect) -> bool {
     .is_some()
 }
 
+/// `s`'s `const`, when its dialect defines the keyword (draft 6 and later). Before draft 6 it is
+/// an unknown keyword, which the validator ignores, so codegen ignores it too.
+fn const_in(s: &JsonSchema, dialect: Dialect) -> Option<&Value> {
+    s.const_value
+        .as_ref()
+        .filter(|_| dialect.keyword("const").is_some())
+}
+
 /// Whether `s` has `keyword` (one the model keeps raw, such as `patternProperties` or
 /// `prefixItems`) with at least one entry, and its dialect defines it.
 fn has_keyword_entries(s: &JsonSchema, keyword: &str, dialect: Dialect) -> bool {
@@ -2263,7 +2271,7 @@ impl<'r> Facts<'r> {
             }
             for values in [
                 s.enum_values.clone(),
-                s.const_value.clone().map(|v| vec![v]),
+                const_in(s, registry.dialect(c.scope)).map(|v| vec![v.clone()]),
             ] {
                 let Some(values) = values else { continue };
                 enum_values = Some(match enum_values {
