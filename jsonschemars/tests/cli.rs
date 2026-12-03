@@ -1667,6 +1667,84 @@ fn cli_generate_rust_multiple_files_mirror_paths() {
     );
 }
 
+/// Inputs whose output paths would be the same (`x/a.json` and `y/a.json` as files, and
+/// `a.json` found under a directory input) each keep their own module: the first keeps `a`, the
+/// others are numbered in input order, and nothing is overwritten.
+#[test]
+fn cli_generate_rust_inputs_with_one_output_path_get_distinct_modules() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let inputs: [(&str, &str); 3] = [("x", "Xa"), ("y", "Ya"), ("d", "Da")];
+    for (dir, title) in inputs {
+        let dir_path: PathBuf = temp_dir.path().join(dir);
+        fs::create_dir_all(&dir_path).expect("create input dir");
+        fs::write(
+            dir_path.join("a.json"),
+            format!(
+                r#"{{"title":"{title}","type":"object","properties":{{"p":{{"type":"string"}}}}}}"#
+            ),
+        )
+        .expect("write schema");
+    }
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    let output = Command::new(jsonschemars_bin())
+        .args([
+            "generate",
+            "rust",
+            "--cgs-self-validating",
+            "false",
+            "-o",
+            out_dir.path().to_str().expect("utf-8 path"),
+            temp_dir
+                .path()
+                .join("x/a.json")
+                .to_str()
+                .expect("utf-8 path"),
+            temp_dir
+                .path()
+                .join("y/a.json")
+                .to_str()
+                .expect("utf-8 path"),
+            temp_dir.path().join("d").to_str().expect("utf-8 path"),
+        ])
+        .output()
+        .expect("run jsonschemars");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut files: Vec<String> = fs::read_dir(out_dir.path())
+        .expect("read out dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    files.sort();
+    let structs: Vec<bool> = [("a.rs", "Xa"), ("a_2.rs", "Ya"), ("a_3.rs", "Da")]
+        .iter()
+        .map(|(file, title)| {
+            fs::read_to_string(out_dir.path().join(file))
+                .expect("read module")
+                .contains(&format!("pub struct {title} "))
+        })
+        .collect();
+    let mod_rs: String = fs::read_to_string(out_dir.path().join("mod.rs")).expect("read mod.rs");
+    assert_eq!(vec!["a.rs", "a_2.rs", "a_3.rs", "mod.rs"], files);
+    assert_eq!(
+        vec![true, true, true],
+        structs,
+        "a.rs, a_2.rs, a_3.rs hold Xa, Ya, Da"
+    );
+    assert!(
+        mod_rs.ends_with("pub mod a;\npub mod a_2;\npub mod a_3;\n"),
+        "mod.rs should declare a, a_2 and a_3: {mod_rs}"
+    );
+}
+
 #[test]
 fn cli_generate_rust_dir_recursive_mirrors_structure() {
     let temp_dir = tempfile::tempdir().expect("temp dir");

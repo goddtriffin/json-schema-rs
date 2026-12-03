@@ -72,8 +72,10 @@ fn local_file_path(uri: &str) -> Result<PathBuf, String> {
 /// Reads `file:` URIs from the local file system, only inside a root directory.
 ///
 /// The URI's path is resolved through symbolic links and `..` before the check, so nothing
-/// outside the root is read. Any other scheme, a file outside the root, a file that cannot be
-/// read and a file that is not JSON are each a [`RetrieveError`] naming the reason.
+/// outside the root is read. A URI that names no local file is
+/// [`RetrieveError::UnsupportedUri`], a file outside the root [`RetrieveError::OutsideFileRoot`],
+/// a root or file that cannot be read [`RetrieveError::FileRootUnreadable`] or
+/// [`RetrieveError::Io`], and a file that is not JSON [`RetrieveError::NotJson`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRetriever {
     root: PathBuf,
@@ -95,34 +97,35 @@ impl FileRetriever {
 
 impl Retrieve for FileRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        let error = |reason: String| RetrieveError { reason };
-        let path: PathBuf = local_file_path(uri).map_err(error)?;
-        let root: PathBuf = self.root.canonicalize().map_err(|e| {
-            error(format!(
-                "the file root {} cannot be read: {e}",
-                self.root.display()
-            ))
-        })?;
+        let path: PathBuf =
+            local_file_path(uri).map_err(|reason| RetrieveError::UnsupportedUri { reason })?;
+        let root: PathBuf =
+            self.root
+                .canonicalize()
+                .map_err(|e| RetrieveError::FileRootUnreadable {
+                    root: self.root.clone(),
+                    kind: e.kind(),
+                    message: e.to_string(),
+                })?;
         let path: PathBuf = path
             .canonicalize()
-            .map_err(|e| error(format!("{} cannot be read: {e}", path.display())))?;
+            .map_err(|e| RetrieveError::io(path.clone(), &e))?;
         if !path.starts_with(&root) {
-            return Err(error(format!(
-                "{} is outside the file root {}",
-                path.display(),
-                root.display()
-            )));
+            return Err(RetrieveError::OutsideFileRoot { path, root });
         }
-        let text: String = std::fs::read_to_string(&path)
-            .map_err(|e| error(format!("{} cannot be read: {e}", path.display())))?;
-        serde_json::from_str(&text)
-            .map_err(|e| error(format!("{} is not JSON: {e}", path.display())))
+        let text: String =
+            std::fs::read_to_string(&path).map_err(|e| RetrieveError::io(path.clone(), &e))?;
+        serde_json::from_str(&text).map_err(|e| RetrieveError::NotJson {
+            path: Some(path),
+            message: e.to_string(),
+        })
     }
 }
 
 /// Fetches `http:` and `https:` URLs with a blocking [`reqwest`] client (its default timeout,
-/// redirect policy, proxy and TLS settings). Any other scheme, a request that fails, a status
-/// that is not a success and a body that is not JSON are each a [`RetrieveError`].
+/// redirect policy, proxy and TLS settings). Any other scheme is
+/// [`RetrieveError::UnsupportedUri`], a request that fails or a status that is not a success
+/// [`RetrieveError::Http`], and a body that is not JSON [`RetrieveError::NotJson`].
 ///
 /// Only with the `http` feature. Retrieving a URL a schema names lets that schema make network
 /// requests from the machine running the generator or validator, so enable it only for schemas
@@ -143,7 +146,7 @@ impl HttpRetriever {
     pub fn new() -> Result<Self, RetrieveError> {
         let client: reqwest::blocking::Client = reqwest::blocking::Client::builder()
             .build()
-            .map_err(|e| RetrieveError {
+            .map_err(|e| RetrieveError::Http {
                 reason: format!("the HTTP client cannot be created: {e}"),
             })?;
         Ok(HttpRetriever { client })
@@ -159,25 +162,32 @@ impl HttpRetriever {
 #[cfg(feature = "http")]
 impl Retrieve for HttpRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        let error = |reason: String| RetrieveError { reason };
+        let http = |reason: String| RetrieveError::Http { reason };
         let scheme: String = Iri::parse(uri)
-            .map_err(|e| error(e.to_string()))?
+            .map_err(|e| RetrieveError::UnsupportedUri {
+                reason: e.to_string(),
+            })?
             .scheme()
             .as_str()
             .to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
-            return Err(error("it is not an http: or https: URL".to_string()));
+            return Err(RetrieveError::UnsupportedUri {
+                reason: "it is not an http: or https: URL".to_string(),
+            });
         }
         let response: reqwest::blocking::Response = self
             .client
             .get(uri)
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|e| error(format!("the request failed: {e}")))?;
+            .map_err(|e| http(format!("the request failed: {e}")))?;
         let text: String = response
             .text()
-            .map_err(|e| error(format!("the response body cannot be read: {e}")))?;
-        serde_json::from_str(&text).map_err(|e| error(format!("the response is not JSON: {e}")))
+            .map_err(|e| http(format!("the response body cannot be read: {e}")))?;
+        serde_json::from_str(&text).map_err(|e| RetrieveError::NotJson {
+            path: None,
+            message: e.to_string(),
+        })
     }
 }
 
@@ -293,12 +303,9 @@ mod tests {
             .expect("path");
         let canonical_root: PathBuf = root.canonicalize().expect("root");
         let retriever: FileRetriever = FileRetriever::new(&root);
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
-            reason: format!(
-                "{} is outside the file root {}",
-                outside.display(),
-                canonical_root.display()
-            ),
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::OutsideFileRoot {
+            path: outside.clone(),
+            root: canonical_root,
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&outside));
         assert_eq!(expected, actual);
@@ -319,12 +326,9 @@ mod tests {
             file_uri(&canonical_root).expect("file uri")
         );
         let retriever: FileRetriever = FileRetriever::new(&root);
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
-            reason: format!(
-                "{} is outside the file root {}",
-                outside.display(),
-                canonical_root.display()
-            ),
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::OutsideFileRoot {
+            path: outside,
+            root: canonical_root,
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&escaping);
         assert_eq!(expected, actual);
@@ -335,11 +339,9 @@ mod tests {
         let (_dir, root) = tree();
         let path: PathBuf = root.join("bad.json").canonicalize().expect("path");
         let retriever: FileRetriever = FileRetriever::new(&root);
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
-            reason: format!(
-                "{} is not JSON: EOF while parsing an object at line 1 column 1",
-                path.display()
-            ),
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
+            path: Some(path.clone()),
+            message: "EOF while parsing an object at line 1 column 1".to_string(),
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&path));
         assert_eq!(expected, actual);
@@ -351,11 +353,10 @@ mod tests {
         let (_dir, root) = tree();
         let missing: PathBuf = root.canonicalize().expect("root").join("missing.json");
         let retriever: FileRetriever = FileRetriever::new(&root);
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
-            reason: format!(
-                "{} cannot be read: No such file or directory (os error 2)",
-                missing.display()
-            ),
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::Io {
+            path: missing.clone(),
+            kind: std::io::ErrorKind::NotFound,
+            message: "No such file or directory (os error 2)".to_string(),
         });
         let actual: Result<Value, RetrieveError> =
             retriever.retrieve(&file_uri(&missing).expect("file uri"));
@@ -366,7 +367,7 @@ mod tests {
     fn file_retriever_refuses_other_scheme() {
         let (_dir, root) = tree();
         let retriever: FileRetriever = FileRetriever::new(&root);
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::UnsupportedUri {
             reason: "it is not a file: URI".to_string(),
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve("https://example.com/a.json");
@@ -408,7 +409,7 @@ mod tests {
     fn http_retriever_reports_error_status() {
         let url: String = serve_once("404 Not Found", "");
         let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::Http {
             reason: format!(
                 "the request failed: HTTP status client error (404 Not Found) for url ({url})"
             ),
@@ -421,7 +422,7 @@ mod tests {
     #[cfg(feature = "http")]
     fn http_retriever_refuses_other_scheme() {
         let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
-        let expected: Result<Value, RetrieveError> = Err(RetrieveError {
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::UnsupportedUri {
             reason: "it is not an http: or https: URL".to_string(),
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve("file:///a.json");

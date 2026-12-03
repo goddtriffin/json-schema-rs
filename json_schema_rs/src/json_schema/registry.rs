@@ -52,6 +52,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 mod bundle;
@@ -196,15 +197,122 @@ pub(crate) const METASCHEMAS: &[(&str, &str)] = &[
 ];
 
 /// Why a document could not be retrieved.
+///
+/// Match on the variant to tell the reasons apart; `Display` gives the human-readable reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetrieveError {
-    /// Human-readable reason.
-    pub reason: String,
+pub enum RetrieveError {
+    /// Retrieval is off, so no document reaches the registry unless it is given
+    /// ([`OfflineRetriever`]).
+    Disabled {
+        /// The URI asked for.
+        uri: String,
+    },
+    /// The retriever has no document at the URI (an in-memory retriever's missing key).
+    NotFound {
+        /// The URI asked for.
+        uri: String,
+    },
+    /// The retriever does not read this URI: it does not parse, has a scheme the retriever does
+    /// not serve, names a remote host for a local file, or decodes to a path that is not UTF-8.
+    UnsupportedUri {
+        /// Why the URI is not read.
+        reason: String,
+    },
+    /// A `file:` URI names a file outside the retriever's root, after symbolic links and `..`
+    /// are resolved ([`FileRetriever`](super::FileRetriever)).
+    OutsideFileRoot {
+        /// The file, canonical.
+        path: PathBuf,
+        /// The root, canonical.
+        root: PathBuf,
+    },
+    /// The retriever's file root cannot be resolved.
+    FileRootUnreadable {
+        /// The root as configured.
+        root: PathBuf,
+        /// The I/O error's kind.
+        kind: std::io::ErrorKind,
+        /// The I/O error's message.
+        message: String,
+    },
+    /// A file cannot be read (missing, unreadable, not a file).
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The I/O error's kind ([`std::io::ErrorKind::NotFound`] for a missing file).
+        kind: std::io::ErrorKind,
+        /// The I/O error's message.
+        message: String,
+    },
+    /// An HTTP request failed: the client cannot be created, the request or its status failed,
+    /// or the body cannot be read.
+    Http {
+        /// The failure, with the HTTP client's message.
+        reason: String,
+    },
+    /// The document is not JSON.
+    NotJson {
+        /// The file, or `None` for an HTTP response body.
+        path: Option<PathBuf>,
+        /// The JSON parser's message.
+        message: String,
+    },
+    /// Any other reason, for a caller's own retriever.
+    Other {
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+impl RetrieveError {
+    /// A [`RetrieveError::Io`] for `path`.
+    pub(crate) fn io(path: PathBuf, error: &std::io::Error) -> Self {
+        RetrieveError::Io {
+            path,
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for RetrieveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
+        match self {
+            RetrieveError::Disabled { uri } => {
+                write!(
+                    f,
+                    "retrieval is disabled; no document was given for \"{uri}\""
+                )
+            }
+            RetrieveError::NotFound { uri } => write!(f, "no document for \"{uri}\""),
+            RetrieveError::UnsupportedUri { reason }
+            | RetrieveError::Http { reason }
+            | RetrieveError::Other { reason } => f.write_str(reason),
+            RetrieveError::OutsideFileRoot { path, root } => write!(
+                f,
+                "{} is outside the file root {}",
+                path.display(),
+                root.display()
+            ),
+            RetrieveError::FileRootUnreadable { root, message, .. } => {
+                write!(
+                    f,
+                    "the file root {} cannot be read: {message}",
+                    root.display()
+                )
+            }
+            RetrieveError::Io { path, message, .. } => {
+                write!(f, "{} cannot be read: {message}", path.display())
+            }
+            RetrieveError::NotJson {
+                path: Some(path),
+                message,
+            } => write!(f, "{} is not JSON: {message}", path.display()),
+            RetrieveError::NotJson {
+                path: None,
+                message,
+            } => write!(f, "the response is not JSON: {message}"),
+        }
     }
 }
 
@@ -237,8 +345,8 @@ pub struct OfflineRetriever;
 
 impl Retrieve for OfflineRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        Err(RetrieveError {
-            reason: format!("retrieval is disabled; no document was given for \"{uri}\""),
+        Err(RetrieveError::Disabled {
+            uri: uri.to_string(),
         })
     }
 }
@@ -247,18 +355,22 @@ impl Retrieve for OfflineRetriever {
 /// scheme and host, no default port), for tests and callers that load documents themselves.
 impl<S: BuildHasher> Retrieve for HashMap<String, Value, S> {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        self.get(uri).cloned().ok_or_else(|| RetrieveError {
-            reason: format!("no in-memory document for \"{uri}\""),
-        })
+        self.get(uri)
+            .cloned()
+            .ok_or_else(|| RetrieveError::NotFound {
+                uri: uri.to_string(),
+            })
     }
 }
 
 /// An in-memory retriever keyed by absolute URI (without fragment).
 impl Retrieve for BTreeMap<String, Value> {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        self.get(uri).cloned().ok_or_else(|| RetrieveError {
-            reason: format!("no in-memory document for \"{uri}\""),
-        })
+        self.get(uri)
+            .cloned()
+            .ok_or_else(|| RetrieveError::NotFound {
+                uri: uri.to_string(),
+            })
     }
 }
 
@@ -321,7 +433,7 @@ pub enum RegistryError {
         /// The document's URI.
         uri: String,
         /// Why retrieval failed.
-        reason: String,
+        error: RetrieveError,
     },
     /// A referenced document (or a raw value a `$ref` targets) is not a valid schema.
     Parse {
@@ -395,8 +507,8 @@ impl fmt::Display for RegistryError {
                 "$ref \"{ref_str}\" at {} (\"{target}\") points at a value that is not a schema",
                 display_location(location)
             ),
-            RegistryError::Retrieve { uri, reason } => {
-                write!(f, "could not retrieve \"{uri}\": {reason}")
+            RegistryError::Retrieve { uri, error } => {
+                write!(f, "could not retrieve \"{uri}\": {error}")
             }
             RegistryError::Parse { uri, reason } => {
                 write!(f, "\"{uri}\" is not a valid schema: {reason}")
@@ -1191,7 +1303,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             return fallback;
         };
         // The metaschema's own `$schema` decides the base draft (following a chain of custom
-        // metaschemas until a standard one).
+        // metaschemas until a standard one); a chain that never reaches one takes the fallback
+        // draft (`default_spec_version`; DESIGN.md, *Custom metaschemas and `$vocabulary`*).
         let mut base: Option<SpecVersion> = None;
         let mut next: Option<String> = meta.schema.clone();
         let mut seen: Vec<Uri> = vec![meta_uri.clone()];
@@ -1212,8 +1325,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 next = doc.as_object().and_then(|o| o.schema.clone());
             }
         }
-        let mut dialect: Dialect =
-            Dialect::for_spec_version(base.unwrap_or(SpecVersion::Draft202012));
+        let mut dialect: Dialect = Dialect::for_spec_version(base.unwrap_or(fallback.spec_version));
         if let Some(Value::Object(vocabularies)) = meta.extensions.get("$vocabulary") {
             let mut active = super::dialect::VocabularySet::empty();
             for (vocabulary, required) in vocabularies {
@@ -1315,7 +1427,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 .retrieve(uri.as_str())
                 .map_err(|e| RegistryError::Retrieve {
                     uri: uri.to_string(),
-                    reason: e.reason,
+                    error: e,
                 })?
         };
         // A loaded document follows its own `$schema`; without one it takes `draft` (the
@@ -2621,7 +2733,7 @@ mod tests {
     }
     use super::{
         CLASSIFIED_KEYS, DEFAULT_BASE_URI, Registry, RegistryDocumentKind, RegistryError,
-        RegistryErrors, Resolved, Scope, UnknownRef, parse_uri, strict_spelling,
+        RegistryErrors, Resolved, RetrieveError, Scope, UnknownRef, parse_uri, strict_spelling,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::{Dialect, FormatMode, VocabularyKind, VocabularySet};
@@ -2917,7 +3029,9 @@ mod tests {
             target: "https://example.com/e.json".to_string(),
             reason: RegistryError::Retrieve {
                 uri: "https://example.com/e.json".to_string(),
-                reason: "retrieval is disabled; no document was given for \"https://example.com/e.json\"".to_string(),
+                error: RetrieveError::Disabled {
+                    uri: "https://example.com/e.json".to_string(),
+                },
             }
             .to_string(),
         }]);
@@ -2937,7 +3051,9 @@ mod tests {
             target: "https://example.com/c.json".to_string(),
             reason: RegistryError::Retrieve {
                 uri: "https://example.com/c.json".to_string(),
-                reason: "retrieval is disabled; no document was given for \"https://example.com/c.json\"".to_string(),
+                error: RetrieveError::Disabled {
+                    uri: "https://example.com/c.json".to_string(),
+                },
             }
             .to_string(),
         }]);
@@ -2969,7 +3085,9 @@ mod tests {
             target: ref_str.to_string(),
             reason: RegistryError::Retrieve {
                 uri: ref_str.to_string(),
-                reason: format!("retrieval is disabled; no document was given for \"{ref_str}\""),
+                error: RetrieveError::Disabled {
+                    uri: ref_str.to_string(),
+                },
             }
             .to_string(),
         }
@@ -3132,16 +3250,19 @@ mod tests {
     fn entry_of_an_unknown_keyword_misses_a_sibling_id_that_differs() {
         let schema: Value = sibling_by_id("a/r.json", "../b/s.json", "a/b/s.json");
         let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(&schema, &[]);
-        let expected: Result<Vec<bool>, Vec<RegistryError>> = Err(vec![RegistryError::UnresolvableRef {
-            ref_str: "../b/s.json".to_string(),
-            location: "/x/R".to_string(),
-            target: "https://example.com/b/s.json".to_string(),
-            reason: RegistryError::Retrieve {
-                uri: "https://example.com/b/s.json".to_string(),
-                reason: "retrieval is disabled; no document was given for \"https://example.com/b/s.json\"".to_string(),
-            }
-            .to_string(),
-        }]);
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::UnresolvableRef {
+                ref_str: "../b/s.json".to_string(),
+                location: "/x/R".to_string(),
+                target: "https://example.com/b/s.json".to_string(),
+                reason: RegistryError::Retrieve {
+                    uri: "https://example.com/b/s.json".to_string(),
+                    error: RetrieveError::Disabled {
+                        uri: "https://example.com/b/s.json".to_string(),
+                    },
+                }
+                .to_string(),
+            }]);
         assert_eq!(expected, actual);
     }
 
@@ -4671,7 +4792,7 @@ mod tests {
             ref_str: "https://example.com/remote.json".to_string(),
             location: String::new(),
             target: "https://example.com/remote.json".to_string(),
-            reason: "could not retrieve \"https://example.com/remote.json\": no in-memory document for \"https://example.com/remote.json\"".to_string(),
+            reason: "could not retrieve \"https://example.com/remote.json\": no document for \"https://example.com/remote.json\"".to_string(),
         }]);
         assert_eq!(expected, actual);
     }
@@ -6784,6 +6905,211 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// `value` parsed as a root with `settings`.
+    fn parse_with(value: &Value, settings: &JsonSchemaSettings) -> JsonSchema {
+        Schema::new_from_serde_value(value, settings)
+            .expect("parse schema")
+            .into_object()
+            .expect("schema object")
+    }
+
+    /// The root dialect of `root` with the custom metaschemas `documents` (URI, document).
+    fn root_dialect_with_metaschemas(root: &JsonSchema, documents: &[(&str, Value)]) -> Dialect {
+        let registry: Registry<'_> = documents
+            .iter()
+            .fold(Registry::builder(), |builder, (uri, document)| {
+                builder.document(*uri, document.clone())
+            })
+            .build(root)
+            .expect("build registry");
+        registry.dialect(registry.root_scope())
+    }
+
+    #[test]
+    fn custom_metaschema_without_standard_ancestor_takes_default_spec_version() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .default_spec_version(SpecVersion::Draft07)
+            .build();
+        let root: JsonSchema =
+            parse_with(&json!({"$schema": "https://example.com/meta"}), &settings);
+        let actual: Dialect =
+            root_dialect_with_metaschemas(&root, &[("https://example.com/meta", json!({}))]);
+        let expected: Dialect = Dialect::for_spec_version(SpecVersion::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn custom_metaschema_without_standard_ancestor_defaults_to_2020_12() {
+        let root: JsonSchema = parse(&json!({"$schema": "https://example.com/meta"}));
+        let actual: Dialect =
+            root_dialect_with_metaschemas(&root, &[("https://example.com/meta", json!({}))]);
+        let expected: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn custom_metaschema_cycle_without_standard_ancestor_takes_default_spec_version() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .default_spec_version(SpecVersion::Draft06)
+            .build();
+        let root: JsonSchema =
+            parse_with(&json!({"$schema": "https://example.com/meta"}), &settings);
+        let actual: Dialect = root_dialect_with_metaschemas(
+            &root,
+            &[
+                (
+                    "https://example.com/meta",
+                    json!({"$schema": "https://example.com/meta-base"}),
+                ),
+                (
+                    "https://example.com/meta-base",
+                    json!({"$schema": "https://example.com/meta"}),
+                ),
+            ],
+        );
+        let expected: Dialect = Dialect::for_spec_version(SpecVersion::Draft06);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn custom_metaschema_without_standard_ancestor_keeps_its_vocabulary_on_default_spec_version() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .default_spec_version(SpecVersion::Draft201909)
+            .build();
+        let root: JsonSchema =
+            parse_with(&json!({"$schema": "https://example.com/meta"}), &settings);
+        let actual: Dialect = root_dialect_with_metaschemas(
+            &root,
+            &[(
+                "https://example.com/meta",
+                json!({"$vocabulary": {
+                    "https://json-schema.org/draft/2019-09/vocab/core": true,
+                    "https://json-schema.org/draft/2019-09/vocab/applicator": true
+                }}),
+            )],
+        );
+        let expected: Dialect = Dialect {
+            active_vocabularies: [VocabularyKind::Core, VocabularyKind::Applicator]
+                .into_iter()
+                .collect::<VocabularySet>(),
+            ..Dialect::for_spec_version(SpecVersion::Draft201909)
+        };
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 7 ignores a `$ref`'s sibling `type`, 2020-12 applies it: the default draft decides
+    /// how a schema under a custom metaschema without a standard ancestor validates.
+    #[test]
+    fn custom_metaschema_without_standard_ancestor_validates_under_default_spec_version() {
+        let schema: Value = json!({
+            "$schema": "https://example.com/meta",
+            "definitions": {"a": {}},
+            "$ref": "#/definitions/a",
+            "type": "string"
+        });
+        let validate = |settings: &JsonSchemaSettings| -> bool {
+            let root: JsonSchema = parse_with(&schema, settings);
+            let registry: Registry<'_> = Registry::builder()
+                .document("https://example.com/meta", json!({}))
+                .build(&root)
+                .expect("build registry");
+            validate_compiled(&registry, &json!(1)).is_ok()
+        };
+        let draft_07: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .default_spec_version(SpecVersion::Draft07)
+            .build();
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate(&draft_07),
+            validate(&JsonSchemaSettings::default()),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A loaded document falls back like a root, to its referencing resource's draft.
+    #[test]
+    fn loaded_document_custom_metaschema_without_standard_ancestor_takes_referrer_draft() {
+        let root: JsonSchema = parse(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$ref": "https://example.com/doc"
+        }));
+        let registry: Registry<'_> = Registry::builder()
+            .document(
+                "https://example.com/doc",
+                json!({"$schema": "https://example.com/meta"}),
+            )
+            .document("https://example.com/meta", json!({}))
+            .build(&root)
+            .expect("build registry");
+        let scope: Scope = registry
+            .resolve(
+                root_inner_scope(&registry, &root),
+                "https://example.com/doc",
+            )
+            .expect("resolve")
+            .scope;
+        let actual: Dialect = registry.dialect(scope);
+        let expected: Dialect = Dialect::for_spec_version(SpecVersion::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn retrieve_error_display_names_the_reason() {
+        let errors: Vec<RetrieveError> = vec![
+            RetrieveError::Disabled {
+                uri: "https://example.com/a.json".to_string(),
+            },
+            RetrieveError::NotFound {
+                uri: "https://example.com/a.json".to_string(),
+            },
+            RetrieveError::UnsupportedUri {
+                reason: "it is not a file: URI".to_string(),
+            },
+            RetrieveError::OutsideFileRoot {
+                path: std::path::PathBuf::from("/a/b.json"),
+                root: std::path::PathBuf::from("/c"),
+            },
+            RetrieveError::FileRootUnreadable {
+                root: std::path::PathBuf::from("/c"),
+                kind: std::io::ErrorKind::NotFound,
+                message: "gone".to_string(),
+            },
+            RetrieveError::Io {
+                path: std::path::PathBuf::from("/a/b.json"),
+                kind: std::io::ErrorKind::NotFound,
+                message: "gone".to_string(),
+            },
+            RetrieveError::Http {
+                reason: "the request failed: timeout".to_string(),
+            },
+            RetrieveError::NotJson {
+                path: Some(std::path::PathBuf::from("/a/b.json")),
+                message: "EOF".to_string(),
+            },
+            RetrieveError::NotJson {
+                path: None,
+                message: "EOF".to_string(),
+            },
+            RetrieveError::Other {
+                reason: "mine".to_string(),
+            },
+        ];
+        let expected: Vec<&str> = vec![
+            "retrieval is disabled; no document was given for \"https://example.com/a.json\"",
+            "no document for \"https://example.com/a.json\"",
+            "it is not a file: URI",
+            "/a/b.json is outside the file root /c",
+            "the file root /c cannot be read: gone",
+            "/a/b.json cannot be read: gone",
+            "the request failed: timeout",
+            "/a/b.json is not JSON: EOF",
+            "the response is not JSON: EOF",
+            "mine",
+        ];
+        let actual: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn unloadable_custom_metaschema_falls_back_to_default_dialect() {
         let root: JsonSchema = custom_meta_root();
@@ -7400,8 +7726,8 @@ mod tests {
     impl super::Retrieve for CountingRetriever {
         fn retrieve(&self, uri: &str) -> Result<Value, super::RetrieveError> {
             self.calls.set(self.calls.get() + 1);
-            Err(super::RetrieveError {
-                reason: format!("no document for \"{uri}\""),
+            Err(super::RetrieveError::NotFound {
+                uri: uri.to_string(),
             })
         }
     }
