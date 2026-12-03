@@ -2441,8 +2441,9 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
   once per newtype. Read through `read_field`, a schema's newtypes would be most of its instantiations: one copy
   per newtype and format. The derive picks the reader by method lookup on `Reader<FieldType>` (autoref
   specialization): the newtype reader where `Newtype` holds, else `read_field`. Results and errors are the
-  newtype `Deserialize`'s, which reads the same way. Containers (`Vec`, maps) and `deserialize_with` fields read
-  through `read_field`.
+  newtype `Deserialize`'s, which reads the same way. Containers (`Vec`, maps, `Box`) and `deserialize_with`
+  fields read through `read_field`, which reads through `read_raw` too, so a `String` field and a
+  `String`-backed newtype share one copy.
 - **Keys are matched once**, by a non-generic `__field_index` emitted beside the visitor, so each input format
   dispatches on an integer and the key strings are compiled once. `KeySeed` is generic over that function, not a
   `fn` pointer, which is slower on small structs.

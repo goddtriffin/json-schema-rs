@@ -9,6 +9,7 @@
 use json_schema_rs::{EmbeddedDocument, EmbeddedDocumentKind, TypeValidationError, TypeValidators};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::net::Ipv4Addr;
 
@@ -232,26 +233,76 @@ impl<'de> serde::Deserialize<'de> for Via {
     }
 }
 
+/// Another name for [`Via`]: method lookup sees the type, not the name.
+type ViaAlias = Via;
+
 #[derive(Debug, PartialEq, json_schema_rs_macro::Deserialize)]
 struct Readers {
     bare: Via,
     optional: Option<Via>,
+    alias: ViaAlias,
     list: Vec<Via>,
+    map: BTreeMap<String, Via>,
+    optional_list: Option<Vec<Via>>,
+    boxed: Option<Box<Via>>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     with: Via,
 }
 
 #[test]
-fn newtype_and_optional_newtype_fields_read_through_the_check() {
+fn newtype_optional_newtype_and_aliased_newtype_fields_read_through_the_check() {
     let expected: Result<Readers, String> = Ok(Readers {
         bare: Via("check"),
         optional: Some(Via("check")),
+        alias: Via("check"),
         list: vec![Via("Deserialize")],
+        map: BTreeMap::from([("k".to_string(), Via("Deserialize"))]),
+        optional_list: Some(vec![Via("Deserialize")]),
+        boxed: Some(Box::new(Via("Deserialize"))),
         with: Via("Deserialize"),
     });
     let actual: Result<Readers, String> = serde_json::from_str::<Readers>(
-        r#"{"bare": "a", "optional": "b", "list": ["c"], "with": "d"}"#,
+        r#"{"bare": "a", "optional": "b", "alias": "c", "list": ["d"], "map": {"k": "e"}, "optional_list": ["f"], "boxed": "g", "with": "h"}"#,
     )
     .map_err(|error: serde_json::Error| error.to_string());
+    assert_eq!(expected, actual);
+}
+
+#[derive(Debug, json_schema_rs_macro::Deserialize)]
+#[expect(dead_code, reason = "only the error is compared")]
+struct Inner {
+    name: Name,
+    count: u8,
+}
+
+#[derive(Debug, json_schema_rs_macro::Deserialize)]
+#[expect(dead_code, reason = "only the error is compared")]
+struct Outer {
+    inner: Inner,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[expect(dead_code, reason = "only the error is compared")]
+struct SerdeInner {
+    name: Name,
+    count: u8,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[expect(dead_code, reason = "only the error is compared")]
+struct SerdeOuter {
+    inner: SerdeInner,
+}
+
+#[test]
+fn nested_newtype_field_check_error_has_serde_derive_line_and_column() {
+    let text: &str = "{\n  \"inner\": {\n    \"name\": \"A\",\n    \"count\": 1\n  }\n}";
+    let expected: Option<String> = serde_json::from_str::<SerdeOuter>(text)
+        .err()
+        .map(|error: serde_json::Error| format!("{error} ({}:{})", error.line(), error.column()));
+    let actual: Option<String> = serde_json::from_str::<Outer>(text)
+        .err()
+        .map(|error: serde_json::Error| format!("{error} ({}:{})", error.line(), error.column()));
+    assert!(expected.is_some());
     assert_eq!(expected, actual);
 }
