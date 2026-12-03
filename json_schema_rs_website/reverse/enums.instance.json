@@ -1,0 +1,9 @@
+{
+  "background": "red",
+  "shapes": [
+    { "kind": "circle", "radius": 2 },
+    { "kind": "rectangle", "width": 3, "height": 4 }
+  ],
+  "on_click": { "type": "Move", "value": { "x": 1, "y": 2 } },
+  "on_key": { "scale": { "factor": 1.5 } }
+}

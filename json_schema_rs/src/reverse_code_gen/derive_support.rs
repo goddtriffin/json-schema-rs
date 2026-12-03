@@ -103,7 +103,7 @@ pub struct FieldSpec {
     pub max_length: Option<u64>,
     /// `#[json_schema(pattern = "...")]`.
     pub pattern: Option<&'static str>,
-    /// `#[json_schema(deprecated = true)]`: sets `deprecated: true`.
+    /// `#[json_schema(deprecated)]` (or `deprecated = true`): sets `deprecated: true`.
     pub deprecated: bool,
     /// `#[json_schema(default = ...)]`: replaces the type's `default` (a non-finite float
     /// literal removes it).

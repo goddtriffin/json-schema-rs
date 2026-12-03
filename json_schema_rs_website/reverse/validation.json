@@ -1,0 +1,374 @@
+{
+  "generated_by": "make update_reverse_examples",
+  "dialects": {
+    "2019-09": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": 0,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": -1.7976931348623157e+308,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "2020-12": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": 0,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": -1.7976931348623157e+308,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.0": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": true,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": 0,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.1": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": 0,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": -1.7976931348623157e+308,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": true,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": 0,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-06": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": 0,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": -1.7976931348623157e+308,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-07": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "description": "A sign-up form, its rules written beside each field.",
+        "properties": {
+          "age": {
+            "maximum": 130,
+            "minimum": 13,
+            "type": "integer"
+          },
+          "deposit": {
+            "exclusiveMinimum": 0,
+            "maximum": 1.7976931348623157e+308,
+            "minimum": -1.7976931348623157e+308,
+            "multipleOf": 0.01,
+            "type": "number"
+          },
+          "interests": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "referral_code": {
+            "deprecated": true,
+            "type": "string"
+          },
+          "signup_ip": {
+            "description": "A type the library maps gives its `format`.",
+            "format": "ipv4",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 20,
+            "minLength": 3,
+            "pattern": "^[a-z0-9_]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "age",
+          "deposit",
+          "interests",
+          "signup_ip"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

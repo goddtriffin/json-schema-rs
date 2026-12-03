@@ -1,0 +1,346 @@
+{
+  "generated_by": "make update_reverse_examples",
+  "dialects": {
+    "2019-09": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "2020-12": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.0": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.1": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-06": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-07": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
+        "properties": {
+          "deliver_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Product code to quantity.",
+            "type": "object"
+          },
+          "metadata": {
+            "description": "Anything the client sends along."
+          },
+          "placed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "placed_at",
+          "deliver_on",
+          "items",
+          "tags",
+          "metadata"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}
