@@ -773,8 +773,8 @@ impl<'d> Document<'d> {
     }
 }
 
-/// Where `key` holds subschemas, per the keyword table of `source`, then the target's (the
-/// conversion writes `additionalItems`, which 2020-12 lacks).
+/// Where `key` holds subschemas for either reader of a schema written in `source`: see
+/// [`subschema_position`].
 fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<SubschemaPosition> {
     subschema_position(key, source.dialect, target_table)
 }

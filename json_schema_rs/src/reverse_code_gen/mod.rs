@@ -20351,6 +20351,104 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// `root` converted at the root and inlined as the root property `s` on `dialect`: each
+    /// document, and the refs of each that dangle.
+    fn converted_and_inlined(
+        dialect: TargetDialect,
+        root: &serde_json::Value,
+    ) -> [(serde_json::Value, Vec<String>); 2] {
+        let converted: serde_json::Value = SchemaGenerator::new(settings_for(dialect))
+            .into_root_schema(serde_json::from_value(root.clone()).expect("a schema"))
+            .expect("generated")
+            .to_value();
+        let inlined: serde_json::Value =
+            inlined_beside_root_property(dialect, root.clone()).to_value();
+        let converted_dangling: Vec<String> = dangling_refs(&converted);
+        let inlined_dangling: Vec<String> = dangling_refs(&inlined);
+        [(converted, converted_dangling), (inlined, inlined_dangling)]
+    }
+
+    /// A one-schema `prefixItems` in a plain schema, under no unknown keyword, is the target's
+    /// `items` too: its ref into `$defs` follows the container to `definitions` on drafts 4 to
+    /// 7, converted at the root and inlined, and keeps `$defs` on 2019-09.
+    #[test]
+    fn a_prefix_items_written_as_one_schema_in_a_plain_schema_follows_the_container() {
+        let root: serde_json::Value = serde_json::json!({
+            "$defs": {"T": {"type": "string"}},
+            "prefixItems": {"$ref": "#/$defs/T"}
+        });
+        let targets: [(TargetDialect, &str); 4] = [
+            (TargetDialect::Draft201909, "$defs"),
+            (TargetDialect::Draft07, "definitions"),
+            (TargetDialect::Draft06, "definitions"),
+            (TargetDialect::Draft04, "definitions"),
+        ];
+        let expected: Vec<[(serde_json::Value, Vec<String>); 2]> = targets
+            .iter()
+            .map(|(_, container): &(TargetDialect, &str)| {
+                let items: serde_json::Value =
+                    serde_json::json!({"$ref": format!("#/{container}/T")});
+                [(items.clone(), Vec::new()), (items, Vec::new())]
+            })
+            .collect();
+        let actual: Vec<[(serde_json::Value, Vec<String>); 2]> = targets
+            .iter()
+            .map(|(dialect, _): &(TargetDialect, &str)| {
+                let [(converted, converted_dangling), (inlined, inlined_dangling)] =
+                    converted_and_inlined(*dialect, &root);
+                [
+                    (converted["items"].clone(), converted_dangling),
+                    (
+                        inlined["properties"]["s"]["items"].clone(),
+                        inlined_dangling,
+                    ),
+                ]
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A `dependentRequired` under an unknown keyword is part of `dependencies` on drafts 4 to
+    /// 7, a map of subschemas there, so the ref it holds follows `$defs` to `definitions`,
+    /// converted at the root and inlined. 2019-09 keeps the keyword and the ref.
+    #[test]
+    fn a_dependent_required_under_an_unknown_keyword_is_a_dependencies_of_subschemas() {
+        let root: serde_json::Value = serde_json::json!({
+            "$defs": {"T": {"type": "string"}},
+            "x-defs": {"R": {"dependentRequired": {"a": {"$ref": "#/$defs/T"}}}},
+            "properties": {"a": {"$ref": "#/x-defs/R"}}
+        });
+        let targets: [(TargetDialect, &str, &str); 4] = [
+            (TargetDialect::Draft201909, "$defs", "dependentRequired"),
+            (TargetDialect::Draft07, "definitions", "dependencies"),
+            (TargetDialect::Draft06, "definitions", "dependencies"),
+            (TargetDialect::Draft04, "definitions", "dependencies"),
+        ];
+        let expected: Vec<[(serde_json::Value, Vec<String>); 2]> = targets
+            .iter()
+            .map(|(_, container, keyword): &(TargetDialect, &str, &str)| {
+                let written: serde_json::Value =
+                    serde_json::json!({*keyword: {"a": {"$ref": format!("#/{container}/T")}}});
+                [(written.clone(), Vec::new()), (written, Vec::new())]
+            })
+            .collect();
+        let actual: Vec<[(serde_json::Value, Vec<String>); 2]> = targets
+            .iter()
+            .map(|(dialect, container, _): &(TargetDialect, &str, &str)| {
+                let [(converted, converted_dangling), (inlined, inlined_dangling)] =
+                    converted_and_inlined(*dialect, &root);
+                [
+                    (converted["x-defs"]["R"].clone(), converted_dangling),
+                    (
+                        inlined[*container]["Inlined"]["x-defs"]["R"].clone(),
+                        inlined_dangling,
+                    ),
+                ]
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// A ref from a resource under an unknown keyword into that resource's own `$defs` names
     /// the container the target reads (`definitions` on draft 4-7).
     #[test]
