@@ -11490,18 +11490,17 @@ pub struct Root {{
         )
     }
 
-    /// The generated code for `{"$schema": uri, <body>}` under [`default_settings`].
-    fn generated_under(uri: &str, body: &str) -> String {
+    /// The generated code for `{"$schema": uri, <body>}` under `settings`.
+    fn generated_under(uri: &str, body: &str, settings: &CodeGenSettings) -> String {
         let json: String = format!(r#"{{"$schema":"{uri}",{body}}}"#);
         let schema: Schema = serde_json::from_str(&json).unwrap();
-        let output: super::GenerateRustOutput =
-            generate_rust(&[schema], &default_settings()).unwrap();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], settings).unwrap();
         String::from_utf8(output.per_schema[0].clone()).unwrap()
     }
 
     /// Schemas whose `const` decides the type where the draft defines it, each beside the same
     /// schema without `const`.
-    const CONST_BODIES: [(&str, &str); 5] = [
+    const CONST_BODIES: [(&str, &str); 6] = [
         (r#""title":"A","const":"a""#, r#""title":"A""#),
         (
             r#""type":"object","properties":{"kind":{"const":"a"},"n":{"type":"integer","const":3}},"required":["kind"]"#,
@@ -11519,10 +11518,25 @@ pub struct Root {{
             r#""type":"object","properties":{"v":{"oneOf":[{"type":"object","properties":{"k":{"const":"x"}},"required":["k"]},{"type":"object","properties":{"k":{"const":"y"}},"required":["k"]}]}}"#,
             r#""type":"object","properties":{"v":{"oneOf":[{"type":"object","properties":{"k":{}},"required":["k"]},{"type":"object","properties":{"k":{}},"required":["k"]}]}}"#,
         ),
+        (
+            r##""type":"object","const":{"a":1},"oneOf":[{"$ref":"#/definitions/A"},{"$ref":"#/definitions/B"}],"definitions":{"A":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"B":{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}}"##,
+            r##""type":"object","oneOf":[{"$ref":"#/definitions/A"},{"$ref":"#/definitions/B"}],"definitions":{"A":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},"B":{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}}"##,
+        ),
     ];
 
+    /// `code` without the lines that embed a schema document: with self-validation on, each one
+    /// carries its schema verbatim, `const` included.
+    fn without_embedded_documents(code: &str) -> String {
+        code.lines()
+            .filter(|line| !line.trim_start().starts_with("json: r"))
+            .collect::<Vec<&str>>()
+            .join("\n")
+    }
+
     /// Drafts 4 and earlier have no `const` (it arrived in draft 6), and the validator ignores
-    /// it there, so codegen generates exactly the types it generates without the keyword.
+    /// it there, so codegen generates exactly the types and validator entries it generates
+    /// without the keyword, with self-validation on or off (only the embedded schema text,
+    /// which keeps the keyword verbatim, differs).
     #[test]
     fn const_is_ignored_in_drafts_without_it() {
         let uris: [&str; 3] = [
@@ -11532,10 +11546,18 @@ pub struct Root {{
         ];
         let mut expected: Vec<String> = Vec::new();
         let mut actual: Vec<String> = Vec::new();
-        for uri in uris {
-            for (with, without) in CONST_BODIES {
-                expected.push(generated_under(uri, without));
-                actual.push(generated_under(uri, with));
+        let settings: [CodeGenSettings; 2] =
+            [default_settings(), CodeGenSettings::builder().build()];
+        for settings in &settings {
+            for uri in uris {
+                for (with, without) in CONST_BODIES {
+                    expected.push(without_embedded_documents(&generated_under(
+                        uri, without, settings,
+                    )));
+                    actual.push(without_embedded_documents(&generated_under(
+                        uri, with, settings,
+                    )));
+                }
             }
         }
         assert_eq!(expected, actual);
@@ -11566,7 +11588,7 @@ json_schema_rs::string_enum!(A);
         let expected: Vec<&str> = vec![enum_a; uris.len()];
         let actual: Vec<String> = uris
             .iter()
-            .map(|uri| generated_under(uri, r#""title":"A","const":"a""#))
+            .map(|uri| generated_under(uri, r#""title":"A","const":"a""#, &default_settings()))
             .collect();
         assert_eq!(expected, actual);
     }

@@ -319,7 +319,8 @@ impl RawSubschemas {
 fn accepts_any_value(s: &JsonSchema) -> bool {
     s.type_.is_none()
         && s.multiple_of.is_none()
-        && !contributes_besides_type(s, 0)
+        && s.const_value.is_none()
+        && !shapes_besides_type_and_const(s, 0)
         && s.extensions
             .keys()
             .all(|key| ANNOTATION_KEYWORDS.contains(&key.as_str()))
@@ -906,7 +907,7 @@ impl<'r> Builder<'_, 'r> {
                 never |= self.expand_single_entry_unions(&mut c, &mut children);
             }
             let keep: bool = !drop_self
-                && (contributes(s, c.skip)
+                && (contributes(s, c.skip, self.registry.dialect(c.scope))
                     || (is_seed
                         && !had_ref
                         && !c.skips(skip::ANNOTATIONS)
@@ -921,7 +922,7 @@ impl<'r> Builder<'_, 'r> {
                 stack.push((child, false));
             }
         }
-        drop_redundant_type_conjuncts(&mut out);
+        drop_redundant_type_conjuncts(&mut out, self.registry);
         Ok(Flat {
             conjuncts: out,
             never,
@@ -1497,7 +1498,7 @@ impl<'r> Builder<'_, 'r> {
                 c.skip |= skip::ANNOTATIONS | skip::REF | skip::ALL_OF;
                 c
             })
-            .filter(|c| contributes(c.schema, c.skip))
+            .filter(|c| contributes(c.schema, c.skip, self.registry.dialect(c.scope)))
             .collect();
         let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
         let keyword: &str = match kind {
@@ -1962,20 +1963,24 @@ fn non_empty(s: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether `s` has a keyword that shapes the type, ignoring the `skip`ped ones.
-fn contributes(s: &JsonSchema, skip_bits: u8) -> bool {
-    s.type_.is_some() || contributes_besides_type(s, skip_bits)
+/// Whether `s` has a keyword that shapes the type in `dialect`, ignoring the `skip`ped ones.
+fn contributes(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
+    s.type_.is_some() || contributes_besides_type(s, skip_bits, dialect)
 }
 
 /// [`contributes`], not counting `type`.
-fn contributes_besides_type(s: &JsonSchema, skip_bits: u8) -> bool {
+fn contributes_besides_type(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
+    const_in(s, dialect).is_some() || shapes_besides_type_and_const(s, skip_bits)
+}
+
+/// [`contributes_besides_type`], not counting `const`, whose meaning depends on the dialect.
+fn shapes_besides_type_and_const(s: &JsonSchema, skip_bits: u8) -> bool {
     let skipped = |bit: u8| skip_bits & bit != 0;
     !s.properties.is_empty()
         || s.required.as_ref().is_some_and(|r| !r.is_empty())
         || s.additional_properties.is_some()
         || s.items.is_some()
         || s.enum_values.is_some()
-        || s.const_value.is_some()
         || s.minimum.is_some()
         || s.maximum.is_some()
         || s.exclusive_minimum.is_some()
@@ -2083,18 +2088,21 @@ fn id_annotation<'a>(c: &'a Conjunct<'_>, registry: &'a Registry<'_>) -> Option<
         .or_else(|| c.schema.id_in(registry.dialect(c.scope)))
 }
 
-/// Whether `s` contributes only `type` (given `skip_bits`).
-fn contributes_only_type(s: &JsonSchema, skip_bits: u8) -> bool {
-    s.type_.is_some() && !contributes_besides_type(s, skip_bits)
+/// Whether `s` contributes only `type` in `dialect` (given `skip_bits`).
+fn contributes_only_type(s: &JsonSchema, skip_bits: u8, dialect: Dialect) -> bool {
+    s.type_.is_some() && !contributes_besides_type(s, skip_bits, dialect)
 }
 
 /// Drops carried conjuncts (annotations skipped) that only restate `type` already implied by
 /// the others, so `{"type": "object", "oneOf": [{"$ref": "#/$defs/A"}]}`'s variant is `A` itself.
-fn drop_redundant_type_conjuncts(conjuncts: &mut Vec<Conjunct<'_>>) {
+fn drop_redundant_type_conjuncts(conjuncts: &mut Vec<Conjunct<'_>>, registry: &Registry<'_>) {
     let candidates: Vec<usize> = conjuncts
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.skips(skip::ANNOTATIONS) && contributes_only_type(c.schema, c.skip))
+        .filter(|(_, c)| {
+            c.skips(skip::ANNOTATIONS)
+                && contributes_only_type(c.schema, c.skip, registry.dialect(c.scope))
+        })
         .map(|(i, _)| i)
         .collect();
     let mut removed: BTreeSet<usize> = BTreeSet::new();
