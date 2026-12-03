@@ -1929,18 +1929,25 @@ fn same_document_pointer(reference: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 /// The provisional ref of the hoisted entry (`by_pointer`, keyed by `#` and the entry's JSON
 /// Pointer) that holds `pointer`, the deepest one, and the rest of `pointer` below it.
+///
+/// Each prefix of `pointer` that ends at a token boundary is looked up, deepest first, so a
+/// ref costs its own length, not the number of entries.
 fn hoisted_entry<'a, 'p>(
     by_pointer: &'a BTreeMap<String, String>,
     pointer: &'p str,
 ) -> Option<(&'a str, &'p str)> {
-    by_pointer
-        .iter()
-        .filter_map(|(entry, target)| {
-            let rest: &str = pointer.strip_prefix(entry.strip_prefix('#')?)?;
-            (rest.is_empty() || rest.starts_with('/')).then_some((entry, target.as_str(), rest))
+    let mut key: String = String::with_capacity(pointer.len() + 1);
+    std::iter::once(pointer.len())
+        .chain(pointer.rmatch_indices('/').map(|(boundary, _)| boundary))
+        .find_map(|boundary: usize| {
+            key.clear();
+            key.push('#');
+            key.push_str(&pointer[..boundary]);
+            #[cfg(test)]
+            WORK.with(|work| work.pointers_looked_up.update(|steps| steps + 1));
+            let target: &String = by_pointer.get(&key)?;
+            Some((target.as_str(), &pointer[boundary..]))
         })
-        .max_by_key(|(entry, _, _)| entry.len())
-        .map(|(_, target, rest)| (target, rest))
 }
 
 /// Whether `pointer` starts in the root's `$defs` or `definitions`: a ref there that names no
@@ -2715,21 +2722,52 @@ fn report_duplicate_ids(
         1,
     );
     let bases: Placed = resource_uri::placeholder_bases(depth);
+    // Each hand-written `$id` is placed once and looked up by its URI, so the check is linear
+    // in the definitions, not their product.
+    let mut hand_written_by_uri: BTreeMap<Placed, Vec<(&String, &str)>> = BTreeMap::new();
+    for (name, existing_id) in hand_written {
+        #[cfg(test)]
+        WORK.with(|work| work.ids_placed.update(|steps| steps + 1));
+        if let Ok(placed) = resource_uri::place(&bases, existing_id) {
+            hand_written_by_uri
+                .entry(placed)
+                .or_default()
+                .push((name, existing_id));
+        }
+    }
     for (index, id) in generated {
+        #[cfg(test)]
+        WORK.with(|work| work.ids_placed.update(|steps| steps + 1));
         let Ok(placed) = resource_uri::place(&bases, id) else {
             continue;
         };
-        for (name, existing_id) in &hand_written {
-            if resource_uri::place(&bases, existing_id).is_ok_and(|other| other == placed) {
-                errors.push(ReverseCodeGenError::DuplicateResourceId {
-                    first: first(name),
-                    first_id: (*existing_id).to_string(),
-                    second: second(index),
-                    second_id: id.to_string(),
-                });
-            }
+        for (name, existing_id) in hand_written_by_uri.get(&placed).into_iter().flatten() {
+            errors.push(ReverseCodeGenError::DuplicateResourceId {
+                first: first(name),
+                first_id: (*existing_id).to_string(),
+                second: second(index),
+                second_id: id.to_string(),
+            });
         }
     }
+}
+
+/// Steps of the passes over many definitions on this thread, so a test can check that each
+/// grows linearly with the definitions, not with their product.
+#[cfg(test)]
+#[derive(Default)]
+struct Work {
+    /// `$id`s [`report_duplicate_ids`] placed.
+    ids_placed: std::cell::Cell<usize>,
+    /// Definitions [`merge_equal_hoisted_definitions`] compared with a hoisted one.
+    bodies_compared: std::cell::Cell<usize>,
+    /// Entries [`hoisted_entry`] looked up.
+    pointers_looked_up: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK: Work = Work::default();
 }
 
 /// The JSON Pointer of a resource scope's definitions, and of the document's in the default
@@ -3763,6 +3801,24 @@ fn merge_equal_hoisted_definitions(
     if !has_hoisted {
         return;
     }
+    // A target shares the duplicate's name, or, for a duplicate that declares an identifier,
+    // its body and so its `$id`. Neither changes as refs are rewritten, so each duplicate is
+    // compared only with the definitions in its bucket (in index order), not with all of them.
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_id: BTreeMap<Option<String>, Vec<usize>> = BTreeMap::new();
+    for (index, definition) in definitions.iter().enumerate() {
+        by_name
+            .entry(definition.name.clone())
+            .or_default()
+            .push(index);
+        let id: Option<String> = definition
+            .body
+            .as_ref()
+            .and_then(Schema::as_object)
+            .and_then(|object: &JsonSchema| object.id.clone());
+        by_id.entry(id).or_default().push(index);
+    }
+    let no_id: Option<String> = None;
     loop {
         let mut merge: Option<(usize, usize)> = None;
         'search: for duplicate in 0..definitions.len() {
@@ -3774,7 +3830,17 @@ fn merge_equal_hoisted_definitions(
             let Some(duplicate_body) = definitions[duplicate].body.as_ref() else {
                 continue;
             };
-            for target in 0..definitions.len() {
+            let candidates: &[usize] = if definitions[duplicate].declares_identifier {
+                let id: &Option<String> = duplicate_body
+                    .as_object()
+                    .map_or(&no_id, |object: &JsonSchema| &object.id);
+                &by_id[id]
+            } else {
+                &by_name[&definitions[duplicate].name]
+            };
+            for &target in candidates {
+                #[cfg(test)]
+                WORK.with(|work| work.bodies_compared.update(|steps| steps + 1));
                 let is_preferred: bool = match definitions[target].identity {
                     DefinitionIdentity::Type(_) => true,
                     DefinitionIdentity::Hoisted(_) | DefinitionIdentity::Twin(_) => {
@@ -4304,7 +4370,7 @@ mod tests {
     use super::{
         GeneratedSchema, GeneratedSchemaResult, HandWrittenContainers, MetaSchema, ModelAliases,
         NumberFormats, ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings,
-        SchemaGenerator, TargetDialect, ToJsonSchema, alias_resolver, declares_identifier,
+        SchemaGenerator, TargetDialect, ToJsonSchema, WORK, alias_resolver, declares_identifier,
         derive_support, escape_pointer_token, fragment_to_pointer, is_draft_4_to_7,
         pointer_to_fragment, root_schema_for,
     };
@@ -6069,6 +6135,93 @@ mod tests {
             .into_root_schema(reference)
             .map(GeneratedSchema::into_schema);
         assert_eq!(expected, actual);
+    }
+
+    /// A hand-written root with `n` `$id` definitions, beside an inlined standalone schema with
+    /// `n` `$id` definitions in `$defs` and `n` plain ones in `definitions`, each referenced.
+    fn many_id_definitions_root(dialect: TargetDialect, n: usize) -> (SchemaGenerator, JsonSchema) {
+        let mut hand_written: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut definitions: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut properties: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut inlined_properties: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::new();
+        for i in 0..n {
+            let hand_written_id: String = format!("https://example.com/h{i}");
+            hand_written.insert(
+                format!("H{i}"),
+                serde_json::json!({"$id": hand_written_id, "type": "string"}),
+            );
+            properties.insert(
+                format!("h{i}"),
+                serde_json::json!({"$ref": hand_written_id}),
+            );
+            defs.insert(
+                format!("D{i}"),
+                serde_json::json!({"$id": format!("https://example.com/d{i}"), "minimum": i}),
+            );
+            definitions.insert(format!("P{i}"), serde_json::json!({"maximum": i}));
+            inlined_properties.insert(
+                format!("d{i}"),
+                serde_json::json!({"$ref": format!("#/$defs/D{i}")}),
+            );
+            inlined_properties.insert(
+                format!("p{i}"),
+                serde_json::json!({"$ref": format!("#/definitions/P{i}")}),
+            );
+        }
+        let standalone: JsonSchema = serde_json::from_value(serde_json::json!({
+            "$defs": defs,
+            "definitions": definitions,
+            "properties": inlined_properties
+        }))
+        .expect("a schema");
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(dialect));
+        let inlined: JsonSchema = generator.inline_subschema(standalone);
+        properties.insert("s".to_string(), serde_json::json!(inlined));
+        let body: JsonSchema = serde_json::from_value(serde_json::json!({
+            "$defs": hand_written,
+            "properties": properties
+        }))
+        .expect("a schema");
+        (generator, body)
+    }
+
+    #[test]
+    fn many_id_definitions_beside_inlined_definitions_take_linear_work_on_every_target() {
+        let n: usize = 200;
+        // `OpenAPI` 3.1 writes the definitions to `components/schemas`, where the hand-written
+        // `$defs` hold no entry they could collide with.
+        for dialect in JSON_SCHEMA_TARGETS
+            .into_iter()
+            .filter(|dialect: &TargetDialect| *dialect != TargetDialect::OpenApi31)
+        {
+            // Work for `n` and `4n` of each kind of definition: 4 times as much when linear, 16
+            // times when each definition is checked against every other one.
+            let mut work: Vec<[usize; 3]> = Vec::new();
+            for size in [n, 4 * n] {
+                WORK.with(|work| {
+                    work.ids_placed.set(0);
+                    work.bodies_compared.set(0);
+                    work.pointers_looked_up.set(0);
+                });
+                let (generator, body): (SchemaGenerator, JsonSchema) =
+                    many_id_definitions_root(dialect, size);
+                let generated: GeneratedSchemaResult = generator.into_root_schema(body);
+                assert!(generated.is_ok(), "{dialect:?} size={size}: {generated:?}");
+                work.push(WORK.with(|work| {
+                    [
+                        work.ids_placed.get(),
+                        work.bodies_compared.get(),
+                        work.pointers_looked_up.get(),
+                    ]
+                }));
+            }
+            for (small, large) in work[0].iter().zip(&work[1]) {
+                assert!(*small > 0, "{dialect:?}: {work:?}");
+                assert!(*large <= 4 * small, "{dialect:?}: {work:?}");
+            }
+        }
     }
 
     #[test]
