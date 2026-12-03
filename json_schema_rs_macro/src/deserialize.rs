@@ -289,7 +289,7 @@ fn field_tokens(
             // `Reader`'s method lookup picks the newtype reader for a newtype field (or an
             // `Option` of one), else `read_field`.
             quote! {
-                #pattern => (&#private::Reader::<#slot_ty>::new()).read(&mut __map, &mut #slot, #key)?,
+                #pattern => (&#private::Reader::<#slot_ty>(::core::marker::PhantomData)).read(&mut __map, &mut #slot, #key)?,
             }
         },
         value,
@@ -762,7 +762,7 @@ mod tests {
             "while let :: core :: option :: Option :: Some (__key) = ",
             ":: serde :: de :: MapAccess :: next_key_seed (& mut __map , :: json_schema_rs :: generated_serde :: __private :: KeySeed (__field_index) ,) ? { ",
             "match __key { :: json_schema_rs :: generated_serde :: __private :: Key :: Field (__index) => match __index { ",
-            "0usize => (& :: json_schema_rs :: generated_serde :: __private :: Reader :: < String > :: new ()) . read (& mut __map , & mut __field0 , \"name\") ? , ",
+            "0usize => (& :: json_schema_rs :: generated_serde :: __private :: Reader :: < String > (:: core :: marker :: PhantomData)) . read (& mut __map , & mut __field0 , \"name\") ? , ",
             "_ => :: json_schema_rs :: generated_serde :: __private :: read_field (& mut __map , & mut __field1 , \"age-years\") ? , } ",
             ":: json_schema_rs :: generated_serde :: __private :: Key :: Unknown (_) => :: json_schema_rs :: generated_serde :: __private :: skip_value (& mut __map) ? , } } ",
             ":: core :: result :: Result :: Ok (Pet { ",

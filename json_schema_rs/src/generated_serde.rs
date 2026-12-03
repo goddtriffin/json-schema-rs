@@ -258,8 +258,9 @@ pub mod __private {
     /// Reads the value of the known key `key` into its field's `slot`; a key read before is a
     /// `duplicate field` error.
     ///
-    /// Every field that is not a constrained newtype (or an `Option` of one) reads through it (one
-    /// copy per field type and input format), so a struct's `visit_map` is a linear list of calls
+    /// Every field that is not a constrained newtype (or an `Option` of one) reads through it, and
+    /// it reads through [`read_raw`] (one copy per field type and input format, shared with the
+    /// newtypes of that raw type), so a struct's `visit_map` is a linear list of calls
     /// that an optimizing build compiles in linear time; LLVM inlines it where the visitor is
     /// small.
     ///
@@ -271,10 +272,7 @@ pub mod __private {
         slot: &mut Slot<T>,
         key: &'static str,
     ) -> Result<(), A::Error> {
-        if slot.0.is_some() {
-            return Err(de::Error::duplicate_field(key));
-        }
-        slot.0 = Some(map.next_value()?);
+        slot.0 = Some(read_raw(map, slot.0.is_some(), key)?);
         Ok(())
     }
 
@@ -361,24 +359,10 @@ pub mod __private {
     }
 
     /// The field type `T`, as a value whose methods choose how a field of that type is read:
-    /// `(&Reader::<T>::new()).read(map, slot, key)` resolves to [`ReadNewtypeField::read`] when
-    /// `T` is a [`Newtype`] or an `Option` of one, else to [`ReadField::read`] (method lookup
+    /// `(&Reader::<T>(PhantomData)).read(map, slot, key)` resolves to [`ReadNewtypeField::read`]
+    /// when `T` is a [`Newtype`] or an `Option` of one, else to [`ReadField::read`] (method lookup
     /// tries the receiver `&Reader<T>` before autoref'ing it to `&&Reader<T>`).
-    pub struct Reader<T>(PhantomData<T>);
-
-    impl<T> Reader<T> {
-        /// The reader of a field of type `T`.
-        #[must_use]
-        pub const fn new() -> Self {
-            Self(PhantomData)
-        }
-    }
-
-    impl<T> Default for Reader<T> {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
+    pub struct Reader<T>(pub PhantomData<T>);
 
     /// How a field of any type is read: through [`read_field`].
     pub trait ReadField<'de, T> {
@@ -450,7 +434,8 @@ pub mod __private {
     }
 
     /// Reads the value of the known key `key` as `T`; `filled` (its field read before) is a
-    /// `duplicate field` error. A newtype field reads its raw value through it.
+    /// `duplicate field` error. The only reader of a known key's value: [`read_field`] reads
+    /// through it, and a newtype field reads its raw value through it.
     ///
     /// # Errors
     ///
