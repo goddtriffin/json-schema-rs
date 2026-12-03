@@ -545,11 +545,13 @@ RFC 3986 against the referrer's base URI (the input's retrieval URI, or its `$id
   checked; the official suite has no case either way.
 - No limits on document count, size or `$ref` hops.
 - **Retrieval errors are typed.** `RetrieveError` has one variant per reason the built-in retrievers give
-  (`OutsideFileRoot`, `Io` with its `io::ErrorKind`, `NotJson`, ...) plus `Other` for a caller's own, and
+  (`OutsideFileRoot`, `Io` with its `io::ErrorKind`, `Http` with its status, `NotJson`, ...) plus `NotFound`
+  and `Other` for a caller's own, and
   `RegistryError::Retrieve` carries it whole, so a caller (the CLI's `--file-root` hint) matches the reason,
   never the message. Underlying errors are kept as messages, not as `io::Error` or `reqwest::Error`, so it
   stays `Clone` and `Eq`: the codegen cache and the asynchronous rounds hand the same failure to every
-  registry that asks.
+  registry that asks. `RetrieveError` and `RegistryError` are `#[non_exhaustive]` (their variants are not), so
+  a new reason is not a breaking change and a caller's retriever still builds the variants.
 
 #### Bundling
 

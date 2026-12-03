@@ -199,7 +199,9 @@ pub(crate) const METASCHEMAS: &[(&str, &str)] = &[
 /// Why a document could not be retrieved.
 ///
 /// Match on the variant to tell the reasons apart; `Display` gives the human-readable reason.
+/// New reasons may be added, so a `match` needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RetrieveError {
     /// Retrieval is off, so no document reaches the registry unless it is given
     /// ([`OfflineRetriever`]).
@@ -207,7 +209,12 @@ pub enum RetrieveError {
         /// The URI asked for.
         uri: String,
     },
-    /// The retriever has no document at the URI (an in-memory retriever's missing key).
+    /// The retriever has no document at the URI: a key-lookup retriever (an in-memory map, or a
+    /// caller's own) has no entry for it.
+    ///
+    /// The built-in file and HTTP retrievers do not return it: a missing file is
+    /// [`RetrieveError::Io`] with kind [`std::io::ErrorKind::NotFound`], and an HTTP 404 is
+    /// [`RetrieveError::Http`] with status `Some(404)`.
     NotFound {
         /// The URI asked for.
         uri: String,
@@ -247,6 +254,10 @@ pub enum RetrieveError {
     /// An HTTP request failed: the client cannot be created, the request or its status failed,
     /// or the body cannot be read.
     Http {
+        /// The response's HTTP status when the server answered with an error status (`Some(404)`
+        /// for a missing document); `None` when no error status was received (the client cannot
+        /// be created, the connection failed, or the body cannot be read).
+        status: Option<u16>,
         /// The failure, with the HTTP client's message.
         reason: String,
     },
@@ -265,8 +276,10 @@ pub enum RetrieveError {
 }
 
 impl RetrieveError {
-    /// A [`RetrieveError::Io`] for `path`.
-    pub(crate) fn io(path: PathBuf, error: &std::io::Error) -> Self {
+    /// A [`RetrieveError::Io`] for `path` from the I/O error that reading it gave, keeping the
+    /// error's kind and message. For a caller's own file-reading retriever.
+    #[must_use]
+    pub fn io(path: PathBuf, error: &std::io::Error) -> Self {
         RetrieveError::Io {
             path,
             kind: error.kind(),
@@ -286,7 +299,7 @@ impl fmt::Display for RetrieveError {
             }
             RetrieveError::NotFound { uri } => write!(f, "no document for \"{uri}\""),
             RetrieveError::UnsupportedUri { reason }
-            | RetrieveError::Http { reason }
+            | RetrieveError::Http { reason, .. }
             | RetrieveError::Other { reason } => f.write_str(reason),
             RetrieveError::OutsideFileRoot { path, root } => write!(
                 f,
@@ -378,7 +391,10 @@ impl Retrieve for BTreeMap<String, Value> {
 pub type RegistryErrors = ErrorList<RegistryError>;
 
 /// Why a [`Registry`] could not be built.
+///
+/// New reasons may be added, so a `match` needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RegistryError {
     /// A URI is not valid: the builder's base URI or a document URI given to it is not an
     /// absolute URI, or a `$id` is not a valid URI reference, its fragment included (`#a b`).
@@ -7080,6 +7096,7 @@ mod tests {
                 message: "gone".to_string(),
             },
             RetrieveError::Http {
+                status: None,
                 reason: "the request failed: timeout".to_string(),
             },
             RetrieveError::NotJson {

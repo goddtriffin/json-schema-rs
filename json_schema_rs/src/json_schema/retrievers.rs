@@ -125,7 +125,8 @@ impl Retrieve for FileRetriever {
 /// Fetches `http:` and `https:` URLs with a blocking [`reqwest`] client (its default timeout,
 /// redirect policy, proxy and TLS settings). Any other scheme is
 /// [`RetrieveError::UnsupportedUri`], a request that fails or a status that is not a success
-/// [`RetrieveError::Http`], and a body that is not JSON [`RetrieveError::NotJson`].
+/// [`RetrieveError::Http`] (with the status, `Some(404)` for a missing document), and a body that
+/// is not JSON [`RetrieveError::NotJson`].
 ///
 /// Only with the `http` feature. Retrieving a URL a schema names lets that schema make network
 /// requests from the machine running the generator or validator, so enable it only for schemas
@@ -147,6 +148,7 @@ impl HttpRetriever {
         let client: reqwest::blocking::Client = reqwest::blocking::Client::builder()
             .build()
             .map_err(|e| RetrieveError::Http {
+                status: None,
                 reason: format!("the HTTP client cannot be created: {e}"),
             })?;
         Ok(HttpRetriever { client })
@@ -162,7 +164,10 @@ impl HttpRetriever {
 #[cfg(feature = "http")]
 impl Retrieve for HttpRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
-        let http = |reason: String| RetrieveError::Http { reason };
+        let http = |error: &reqwest::Error, reason: String| RetrieveError::Http {
+            status: error.status().map(|status| status.as_u16()),
+            reason,
+        };
         let scheme: String = Iri::parse(uri)
             .map_err(|e| RetrieveError::UnsupportedUri {
                 reason: e.to_string(),
@@ -180,10 +185,10 @@ impl Retrieve for HttpRetriever {
             .get(uri)
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|e| http(format!("the request failed: {e}")))?;
+            .map_err(|e| http(&e, format!("the request failed: {e}")))?;
         let text: String = response
             .text()
-            .map_err(|e| http(format!("the response body cannot be read: {e}")))?;
+            .map_err(|e| http(&e, format!("the response body cannot be read: {e}")))?;
         serde_json::from_str(&text).map_err(|e| RetrieveError::NotJson {
             path: None,
             message: e.to_string(),
@@ -410,11 +415,42 @@ mod tests {
         let url: String = serve_once("404 Not Found", "");
         let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
         let expected: Result<Value, RetrieveError> = Err(RetrieveError::Http {
+            status: Some(404),
             reason: format!(
                 "the request failed: HTTP status client error (404 Not Found) for url ({url})"
             ),
         });
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&url);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[cfg(feature = "http")]
+    fn http_retriever_reports_server_error_status() {
+        let url: String = serve_once("500 Internal Server Error", "");
+        let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
+        let expected: Option<Option<u16>> = Some(Some(500));
+        let actual: Option<Option<u16>> = match retriever.retrieve(&url) {
+            Err(RetrieveError::Http { status, .. }) => Some(status),
+            _ => None,
+        };
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[cfg(feature = "http")]
+    fn http_retriever_reports_no_status_when_connection_fails() {
+        let address: std::net::SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("address");
+        let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
+        let expected: Option<Option<u16>> = Some(None);
+        let actual: Option<Option<u16>> =
+            match retriever.retrieve(&format!("http://{address}/schema.json")) {
+                Err(RetrieveError::Http { status, .. }) => Some(status),
+                _ => None,
+            };
         assert_eq!(expected, actual);
     }
 
