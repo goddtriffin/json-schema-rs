@@ -13912,6 +13912,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: FLATTEN_CLOSED_BODY,
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -13924,6 +13925,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: FLATTEN_CLOSED_BODY,
                 closed: true,
+                denies: false,
             },
         )
     }
@@ -14081,6 +14083,7 @@ mod tests {
                 fields: X_FIELD,
                 flattens: TWICE,
                 closed: false,
+                denies: false,
             },
         );
         let field: JsonSchema = inlined_closed_body(generator);
@@ -14307,6 +14310,7 @@ mod tests {
                     optional: false,
                 }],
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -14326,6 +14330,7 @@ mod tests {
                     optional: false,
                 }],
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -14345,6 +14350,7 @@ mod tests {
                     optional: false,
                 }],
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -14676,6 +14682,7 @@ mod tests {
                 fields: NAME_FIELD,
                 flattens,
                 closed,
+                denies: false,
             },
         )
     }
@@ -15342,6 +15349,7 @@ mod tests {
                 fields: FIELDS,
                 flattens: TWICE,
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -15821,6 +15829,7 @@ mod tests {
                 fields: Q_FIELD,
                 flattens: FLATTENS,
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -15864,6 +15873,7 @@ mod tests {
                 fields: FIELDS,
                 flattens: FLATTENS,
                 closed: false,
+                denies: false,
             },
         )
     }
@@ -15957,6 +15967,7 @@ mod tests {
                     optional: false,
                 }],
                 closed: false,
+                denies: false,
             }),
             untagged: false,
             other: false,
@@ -16133,6 +16144,7 @@ mod tests {
                         fields: R_FIELD,
                         flattens: FLATTENS,
                         closed: false,
+                        denies: false,
                     },
                 )
             },
@@ -17824,6 +17836,7 @@ mod tests {
                         fields: X_FIELD,
                         flattens: FLATTENS,
                         closed: false,
+                        denies: false,
                     },
                 )
             }
@@ -23552,6 +23565,7 @@ mod tests {
                         fields: $fields,
                         flattens: FLATTENS,
                         closed: false,
+                        denies: false,
                     },
                 )
             }
@@ -23642,6 +23656,7 @@ mod tests {
                 fields: OPTIONAL_INTEGER_NAME,
                 flattens: &[],
                 closed: true,
+                denies: false,
             }),
             untagged: false,
             other: false,

@@ -271,6 +271,15 @@ pub struct FlattenedKeys {
     /// of their keys. The type takes none of them from the parent's map (it reads a copy), so
     /// the parent's other readers see every one of them.
     pub nested: Vec<FirstOnlyKeys>,
+    /// Whether the type is `#[serde(deny_unknown_fields)]`, so it rejects every key of a map it
+    /// is handed whole and does not read, as the payload of an internally tagged or untagged
+    /// newtype variant is (serde reads it from a buffered copy of the map).
+    pub denies: bool,
+    /// Whether serde, reading the type under `#[serde(flatten)]`, rejects every key it sees and
+    /// does not read: a `deny_unknown_fields` type that reads the map whole (a struct that
+    /// flattens, an internally tagged or untagged enum whose every variant denies). It sees
+    /// every key no earlier reader took, a later flattened field's included.
+    pub closed: bool,
 }
 
 impl FlattenedKeys {
@@ -279,6 +288,8 @@ impl FlattenedKeys {
         keys: &[],
         first_only: false,
         nested: Vec::new(),
+        denies: false,
+        closed: false,
     };
 }
 
@@ -349,6 +360,8 @@ pub fn object_flattened_keys(
     visiting.truncate(depth);
     FlattenedKeys {
         nested,
+        denies: spec.denies,
+        closed: spec.denies,
         ..FlattenedKeys::NONE
     }
 }
@@ -402,18 +415,32 @@ pub enum VariantReads {
     Newtype(fn(&mut Vec<&'static str>) -> FlattenedKeys),
 }
 
+/// Whether a variant of a derived enum that serde reads from a buffered copy of the map rejects
+/// the keys it does not read (see [`enum_flattened_keys`]).
+#[derive(Debug, Clone, Copy)]
+pub enum VariantClosure {
+    /// Known from the enum: a struct variant of a `#[serde(deny_unknown_fields)]` enum rejects
+    /// them, a unit or tuple variant never does.
+    Fixed(bool),
+    /// A newtype variant: whether its payload type denies them
+    /// ([`FlattenedKeys::denies`] of its `ToJsonSchema::json_schema_flattened_keys`).
+    Newtype(fn(&mut Vec<&'static str>) -> FlattenedKeys),
+}
+
 /// The keys serde takes out of its parent's map when it reads, under `#[serde(flatten)]`, the
 /// derived enum with [`ToJsonSchema::schema_id`](super::ToJsonSchema::schema_id) `id` whose
 /// variants `variants` read a buffered copy of the map: none, but the [`FlattenedKeys::nested`]
 /// enums of each variant, by the path from the variant (`V.e`), less the internal tag (serde
 /// hides it from the variant) and the keys the variant's own fields and earlier flattened fields
 /// take. Each variant reads the whole copy, so the parent's other readers see every key such an
-/// enum may take. `visiting` holds the types on the way, so an enum that holds itself ends the
-/// walk.
+/// enum may take. The enum is [`FlattenedKeys::closed`] when every variant of `closures` (one
+/// per variant serde reads) rejects the keys it does not read. `visiting` holds the types on the
+/// way, so an enum that holds itself ends the walk.
 pub fn enum_flattened_keys(
     visiting: &mut Vec<&'static str>,
     id: &'static str,
     variants: &[VariantKeys],
+    closures: &[VariantClosure],
 ) -> FlattenedKeys {
     if visiting.contains(&id) {
         return FlattenedKeys::NONE;
@@ -438,9 +465,18 @@ pub fn enum_flattened_keys(
             }
         }
     }
+    let closed: bool = !closures.is_empty()
+        && closures
+            .iter()
+            .all(|closure: &VariantClosure| match closure {
+                VariantClosure::Fixed(denies) => *denies,
+                VariantClosure::Newtype(keys) => keys(visiting).denies,
+            });
     visiting.truncate(depth);
     FlattenedKeys {
         nested,
+        denies: closed,
+        closed,
         ..FlattenedKeys::NONE
     }
 }
@@ -471,6 +507,10 @@ pub struct ObjectSpec {
     pub flattens: &'static [FlattenSpec],
     /// Whether keys that no field (and no flattened map) claims are rejected.
     pub closed: bool,
+    /// `#[serde(deny_unknown_fields)]`: beside a flattened field serde rejects every key left
+    /// once the flattened fields have read, and a map or a type that reads the map whole takes
+    /// none, so only the object's own keys and those its flattened fields take are allowed.
+    pub denies: bool,
 }
 
 /// What a derived object says about the keys its fields do not name.
@@ -562,6 +602,14 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     let mut part_hides_map_keys: bool = false;
     // The map checks of merged structs, moved up here (see `take_map_checks`).
     let mut moved_checks: Vec<Schema> = Vec::new();
+    // The closures of merged types serde reads whole and that deny unknown keys (see
+    // `FlattenedKeys::closed`), as checks (see `closure_check`).
+    let mut closures: Vec<Schema> = Vec::new();
+    // The keys a `deny_unknown_fields` object allows: its own and those its flattened fields
+    // take (see `ObjectSpec::denies`), and whether every part takes keys of its own (one that
+    // takes none evaluates keys serde leaves in the buffer).
+    let mut allowed: BTreeSet<String> = taken.clone();
+    let mut parts_take_keys: bool = true;
     for flatten in spec.flattens {
         let inner: JsonSchema = (flatten.schema)(generator);
         let mut inner: JsonSchema = flattened_view(generator, inner);
@@ -576,8 +624,13 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                 .into_iter()
                 .map(|seen: FirstOnlyKeys| (index, seen)),
         );
-        let inner_checks: Vec<Schema> = take_map_checks(&mut inner, &taken);
+        let (inner_closures, inner_checks): (Vec<Schema>, Vec<Schema>) =
+            take_map_checks(&mut inner, &taken)
+                .into_iter()
+                .partition(is_closure_check);
+        allowed.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         if !is_plain_object(&inner) {
+            parts_take_keys &= !keys.is_empty();
             // A part after a map evaluates keys the map read too; a part that takes no key
             // leaves every key it evaluates to the maps, wherever they are.
             part_hides_map_keys |= !maps.is_empty() || keys.is_empty();
@@ -607,6 +660,14 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         reads.push(Reads::of_merged(&inner));
         maps.extend(MapReader::of(&taken, &inner));
         moved_checks.extend(inner_checks);
+        // serde gives an `Option` field `None` when its type rejects a key, so its closure
+        // rejects nothing.
+        if !flatten.optional {
+            closures.extend(inner_closures);
+            if taken_keys.closed && inner.additional_properties == Some(Schema::Bool(false)) {
+                closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
+            }
+        }
         for (key, schema) in inner.properties {
             properties.entry(key).or_insert(schema);
         }
@@ -619,21 +680,56 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     report_key_order(generator, spec.name, &first_only, &reads);
     // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
     let mut checks: Vec<Schema> = aliases;
-    if let Some(map_checks) = map_checks(maps, moved_checks, part_hides_map_keys, &properties) {
+    let map_checks: Option<Vec<Schema>> =
+        map_checks(maps, moved_checks, part_hides_map_keys, &properties);
+    let exact_denial: bool = properties.keys().all(|key: &String| allowed.contains(key))
+        && (parts.is_empty() || parts_take_keys && map_checks.is_none());
+    if let Some(map_checks) = map_checks {
         // With a map no key is left unknown: each map judges the keys it reads.
         checks.extend(map_checks);
         unnamed = Unnamed::Open;
     }
-    let unnamed: Option<Schema> = unnamed.into_schema();
+    if spec.denies && !spec.flattens.is_empty() {
+        unnamed = deny_unknown(exact_denial, &allowed, &mut closures);
+    }
+    checks.extend(closures);
+    if never {
+        checks.push(never_schema());
+    }
+    object_of(properties, required, parts, checks, unnamed.into_schema())
+}
+
+/// The keys a `deny_unknown_fields` object with flattened fields does not name, where serde
+/// rejects every key left in the buffer, whoever read it: closed when `exact` (every key it
+/// names, and every key a part evaluates, is one of `allowed`), otherwise open, with a closure
+/// check of `allowed` joining `closures`. A merged type that reads the map whole names keys serde
+/// still rejects, and a part or a map check evaluates keys `unevaluatedProperties` would then
+/// let through.
+fn deny_unknown(exact: bool, allowed: &BTreeSet<String>, closures: &mut Vec<Schema>) -> Unnamed {
+    if exact {
+        Unnamed::Closed
+    } else {
+        closures.push(closure_check(allowed.iter()));
+        Unnamed::Open
+    }
+}
+
+/// The object of `properties` and `required`, with the `allOf` of `parts` and `checks`, and
+/// `unnamed` the schema of the keys it does not name: `additionalProperties` without parts,
+/// `unevaluatedProperties` (which sees what the parts evaluate) with them.
+fn object_of(
+    properties: BTreeMap<String, Schema>,
+    required: Vec<String>,
+    mut parts: Vec<Schema>,
+    checks: Vec<Schema>,
+    unnamed: Option<Schema>,
+) -> JsonSchema {
     let mut schema: JsonSchema = JsonSchema {
         type_: Some(JsonType::Object.into()),
         properties,
         required: (!required.is_empty()).then_some(required),
         ..JsonSchema::default()
     };
-    if never {
-        checks.push(never_schema());
-    }
     if parts.is_empty() {
         schema.additional_properties = unnamed;
         if !checks.is_empty() {
@@ -757,7 +853,7 @@ fn take_map_checks(inner: &mut JsonSchema, taken: &BTreeSet<String>) -> Vec<Sche
 }
 
 /// Whether `schema` has the shape of [`MapReader::check`]: `properties` of `true` only, and an
-/// `additionalProperties` schema, nothing else.
+/// `additionalProperties` schema (or `false`, see [`closure_check`]), nothing else.
 fn is_map_check(schema: &Schema) -> bool {
     let Schema::Object(check) = schema else {
         return false;
@@ -768,11 +864,30 @@ fn is_map_check(schema: &Schema) -> bool {
         ..(**check).clone()
     };
     rest == JsonSchema::default()
-        && matches!(check.additional_properties, Some(Schema::Object(_)))
+        && matches!(
+            check.additional_properties,
+            Some(Schema::Object(_) | Schema::Bool(false))
+        )
         && check
             .properties
             .values()
             .all(|value: &Schema| *value == Schema::Bool(true))
+}
+
+/// Whether `check`, a map check (see [`is_map_check`]), is a closure (see [`closure_check`]).
+fn is_closure_check(check: &Schema) -> bool {
+    matches!(check, Schema::Object(check) if check.additional_properties == Some(Schema::Bool(false)))
+}
+
+/// The check that rejects every key but `allowed`: a map check (see [`MapReader::check`]) whose
+/// values match nothing. It evaluates no key outside `allowed`, so it holds of the same object
+/// wherever it stands, and it moves up through merged parents like a map's check.
+fn closure_check<'a>(allowed: impl Iterator<Item = &'a String>) -> Schema {
+    MapReader {
+        value: Schema::Bool(false),
+        hidden: allowed.cloned().collect(),
+    }
+    .check()
 }
 
 /// `check`, a map check (see [`is_map_check`]) of a struct merged into a parent after serde
@@ -2652,6 +2767,7 @@ mod tests {
             fields: &[],
             flattens,
             closed: true,
+            denies: false,
         };
         object_schema(&mut SchemaGenerator::default(), &spec)
     }
@@ -2732,6 +2848,7 @@ mod tests {
             fields: &[],
             flattens: &[],
             closed: false,
+            denies: false,
         };
         let expected: JsonSchema = JsonSchema {
             type_: Some(JsonType::Object.into()),
@@ -2767,7 +2884,7 @@ mod tests {
         FlattenedKeys {
             keys: &["a", "b"],
             first_only: true,
-            nested: Vec::new(),
+            ..FlattenedKeys::NONE
         }
     }
 
@@ -2783,6 +2900,7 @@ mod tests {
             fields: &[],
             flattens,
             closed,
+            denies: false,
         };
         let _ = object_schema(&mut generator, &spec);
         std::mem::take(&mut generator.errors)
@@ -2851,6 +2969,7 @@ mod tests {
         fields: &[],
         flattens: FIRST_OF_A_OR_B_AS_E,
         closed: true,
+        denies: false,
     };
 
     const FIRST_OF_A_OR_B_AS_E: &[FlattenSpec] = &[FlattenSpec {
@@ -2876,6 +2995,7 @@ mod tests {
             optional: false,
         }],
         closed: true,
+        denies: false,
     };
 
     /// A struct `C` flattening itself as `next`, then [`a_or_b`] as `e`.
@@ -2897,6 +3017,7 @@ mod tests {
             },
         ],
         closed: true,
+        denies: false,
     };
 
     /// The keys of [`C_SPEC`].
@@ -3004,7 +3125,7 @@ mod tests {
 
     /// The keys of the enum of [`E_VARIANTS`].
     fn e_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
-        enum_flattened_keys(visiting, "E", E_VARIANTS)
+        enum_flattened_keys(visiting, "E", E_VARIANTS, &[])
     }
 
     // `W` never sees its tag `a`, so its enum sees only `b`; `R` ends the walk at `E`.
@@ -3032,7 +3153,7 @@ mod tests {
             reads: VariantReads::Newtype(first_of_a_or_b),
         }];
         let expected: FlattenedKeys = FlattenedKeys::NONE;
-        let actual: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS);
+        let actual: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS, &[]);
         assert_eq!(expected, actual);
     }
 }
