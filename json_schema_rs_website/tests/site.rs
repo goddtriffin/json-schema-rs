@@ -1324,8 +1324,11 @@ async fn phone_tabs_draw_the_unselected_tab_in_full_contrast_text() {
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn codegen_output_shadows_the_edges_it_can_scroll_toward() {
     let css: String = stylesheet().await;
-    let expected: bool = true;
-    let actual: bool = declarations(&css, "", ".results--code")
-        .contains("background-attachment:local,local,scroll,scroll");
+    let expected: (bool, bool) = (true, true);
+    let code: &str = declarations(&css, "", ".results--code");
+    let actual: (bool, bool) = (
+        code.contains("background-attachment:local,local,scroll,scroll"),
+        code.contains("background-repeat:repeat-y,repeat-y,no-repeat,no-repeat"),
+    );
     assert_eq!(expected, actual);
 }

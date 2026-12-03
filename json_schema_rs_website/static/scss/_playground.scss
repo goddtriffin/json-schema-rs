@@ -611,7 +611,8 @@ body:has(.pg) {
 
 // Lines that run past the box's edge get a soft shadow on each side the code can still scroll toward.
 // The two covers scroll with the content (`local`) and hide the shadows (`scroll`, fixed to the box)
-// once that edge is reached; with nothing to scroll, they always cover them. Pure CSS: no script.
+// once that edge is reached; with nothing to scroll, they always cover them. The covers tile down (`repeat-y`), so they still
+// reach every line after scrolling past the first screenful. Pure CSS: no script.
 .results--code {
   padding: 0;
   overflow-wrap: normal;
@@ -621,7 +622,7 @@ body:has(.pg) {
     radial-gradient(farthest-side at 0 50%, var(--scroll-shadow), transparent) left center / 12px 100%,
     radial-gradient(farthest-side at 100% 50%, var(--scroll-shadow), transparent) right center / 12px 100%,
     var(--surface);
-  background-repeat: no-repeat;
+  background-repeat: repeat-y, repeat-y, no-repeat, no-repeat;
   background-attachment: local, local, scroll, scroll;
 }
 
