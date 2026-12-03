@@ -1223,6 +1223,8 @@ impl CompiledSchema {
                 trace.push(TraceKind::Annotation(AnnotationSource::Node(id, index)));
             }
         }
+        #[cfg(test)]
+        self.assert_rendered_locations(trace, unit, location);
         trace.applicators = node_annotations.is_some_and(|a| a.applicators);
         let valid: bool = self.eval_node::<Trace, _>(id, instance, location, cx, evaluated);
         let trace: &mut TraceRecord = cx.trace();
@@ -1236,6 +1238,26 @@ impl CompiledSchema {
             trace.units.truncate(unit);
         }
         valid
+    }
+
+    /// Checks that [`Locator`] renders each unit from `from` on (a subschema unit and its
+    /// annotations, just recorded at `location`) exactly as [`CompiledSchema::locations`] does
+    /// from the live location, so every traced evaluation in the tests checks the lazy rendering.
+    #[cfg(test)]
+    fn assert_rendered_locations(&self, trace: &TraceRecord, from: usize, location: &Location<'_>) {
+        let locator: Locator<'_> = Locator::new(self, trace);
+        for (unit, TraceUnit { kind, .. }) in trace.units.iter().enumerate().skip(from) {
+            let keyword: Option<&str> = match kind {
+                TraceKind::Subschema { .. } => None,
+                TraceKind::Annotation(source) => Some(self.annotation(source).0),
+                TraceKind::Error(_) | TraceKind::Pass(_) => continue,
+            };
+            assert_eq!(
+                locator.locations(unit),
+                self.locations(location, keyword),
+                "unit {unit} renders different locations"
+            );
+        }
     }
 
     /// [`CompiledSchema::eval`] outside the trace's bookkeeping.

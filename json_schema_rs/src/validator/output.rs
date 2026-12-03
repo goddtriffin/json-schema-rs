@@ -1894,6 +1894,30 @@ mod tests {
     }
 
     #[test]
+    fn locations_escape_member_names_through_a_reference() {
+        let expected: Value = noted(&[
+            json!({
+                "valid": true,
+                "keywordLocation": "/properties/a~1b~0c/$ref/title",
+                "absoluteKeywordLocation": "https://example.com/escaped#/$defs/d~1e/title",
+                "instanceLocation": "/a~1b~0c",
+                "annotation": "t"
+            }),
+            note("/properties", "", &json!(["a/b~c"])),
+        ]);
+        let actual: Value = render_annotating(
+            &json!({
+                "$id": "https://example.com/escaped",
+                "properties": {"a/b~c": {"$ref": "#/$defs/d~1e"}},
+                "$defs": {"d/e": {"title": "t"}}
+            }),
+            &json!({"a/b~c": 1}),
+            OutputFormat::Basic,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn pattern_properties_annotates_the_names_it_matched() {
         let expected: Value = noted(&[note("/patternProperties", "", &json!(["x1", "x2"]))]);
         let actual: Value = render_annotating(

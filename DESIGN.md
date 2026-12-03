@@ -1922,10 +1922,12 @@ Spec: [2020-12 core §7.7](https://json-schema.org/draft/2020-12/draft-bhutton-j
 - **Only `verbose` records errors and passing assertions as units** (a runtime flag of the trace): no
   other output reads them.
 - **Outside `verbose`, the trace records only what can be kept.** Those outputs read the record only for a
-  valid instance, and the kept rule drops everything under a failing subschema. So a subschema without
-  annotations below it records no unit, a scope (the whole evaluation or one set-aside branch) stops
-  recording once it has an error, a failing subschema's units are removed when it returns, and errors of a
-  set-aside branch that can never become causes are not built. Each costs one flag check on the hot path.
+  valid instance, and the kept rule drops everything under a failing subschema. So a `propertyNames`
+  subschema (it applies to a name, not the instance, and annotates nothing) records no unit and nor does
+  anything under it, a scope (the whole evaluation or one set-aside branch) stops recording once it has an
+  error, a failing subschema's units are removed when it returns, and errors of a set-aside branch that can
+  never become causes are not built. Each costs one flag check on the hot path. Other subschemas record
+  their unit even when nothing below them annotates.
 - **A unit holds its step, not its locations.** Every subschema is entered exactly one frame below its
   parent's, so a subschema unit stores only that frame's segments (at most one instance segment, two schema
   segments, and a reference's target); a member name is copied into one string arena. Locations are
