@@ -8,8 +8,8 @@
 //! `rename` (string enums) or its own literal (value enums), so what the JSON reads and writes
 //! never changes.
 
-use super::rust_backend::unique_idents;
 use crate::sanitizers::RUST_KEYWORD_TYPE_SELF;
+use crate::sanitizers::unique_idents;
 
 /// Clippy's default `enum-variant-name-threshold`: enums with fewer variants are not checked.
 const THRESHOLD: usize = 3;
@@ -184,7 +184,7 @@ pub(super) fn lint_clean_variant_names(enum_name: &str, names: Vec<String>) -> V
         if cut == names {
             return names;
         }
-        names = unique_idents(&cut, "");
+        names = unique_idents(&cut);
     }
     // Unreachable in practice (every round shortens the names): positional names are always clean.
     (0..names.len()).map(|i| format!("Variant{i}")).collect()

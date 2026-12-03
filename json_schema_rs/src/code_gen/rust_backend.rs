@@ -26,7 +26,7 @@ use crate::json_schema::{IntegerSemantics, JsonSchemaSettings, Registry, Schema}
 use crate::number;
 use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
-    sanitize_struct_name, to_pascal_case,
+    sanitize_struct_name, to_pascal_case, unique_idents,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -909,37 +909,6 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Final names for a list of identifiers that must be unique among themselves (fields of one
-/// struct, variants of one enum): every colliding one gets a numeric suffix, in order.
-pub(super) fn unique_idents(bases: &[String], separator: &str) -> Vec<String> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for base in bases {
-        *counts.entry(base.as_str()).or_insert(0) += 1;
-    }
-    let mut taken: BTreeSet<String> = bases
-        .iter()
-        .filter(|b| counts[b.as_str()] == 1)
-        .cloned()
-        .collect();
-    let mut next: HashMap<&str, usize> = HashMap::new();
-    bases
-        .iter()
-        .map(|base| {
-            if counts[base.as_str()] == 1 {
-                return base.clone();
-            }
-            let counter: &mut usize = next.entry(base.as_str()).or_insert(0);
-            loop {
-                let candidate: String = format!("{base}{separator}{counter}");
-                *counter += 1;
-                if taken.insert(candidate.clone()) {
-                    return candidate;
-                }
-            }
-        })
-        .collect()
-}
-
 /// What a buffer's rendered code needs imported.
 #[derive(Debug, Default)]
 struct Imports {
@@ -1808,7 +1777,7 @@ fn render_fields(
     if object.additional.is_some() {
         bases.push("additional".to_string());
     }
-    let names: Vec<String> = unique_idents(&bases, "");
+    let names: Vec<String> = unique_idents(&bases);
     let members: Vec<(&str, &str)> = object
         .fields
         .iter()
@@ -2680,7 +2649,7 @@ fn render_enum(
     imports: &mut Imports,
 ) -> String {
     let bases: Vec<String> = e.values.iter().map(value_variant_base).collect();
-    let variants: Vec<String> = lint_clean_variant_names(name, unique_idents(&bases, ""));
+    let variants: Vec<String> = lint_clean_variant_names(name, unique_idents(&bases));
     let (mut out, stated): (String, Option<String>) = item_docs(&e.annotations);
     imports.deserialize = true;
     if e.is_string_enum() {
@@ -2817,7 +2786,7 @@ fn render_union(
     let bases: Vec<String> = (0..union.variants.len())
         .map(|i| variant_base(graph, plan, union, i))
         .collect();
-    let names: Vec<String> = lint_clean_variant_names(name, unique_idents(&bases, ""));
+    let names: Vec<String> = lint_clean_variant_names(name, unique_idents(&bases));
     let (mut out, stated): (String, Option<String>) = item_docs(&union.annotations);
     let manual_eq: bool = union
         .variants
@@ -3154,7 +3123,7 @@ fn converted_markers(settings: &CodeGenSettings) -> Vec<(String, String)> {
         .iter()
         .map(|c| external_base(&c.rust_type))
         .collect();
-    unique_idents(&bases, "")
+    unique_idents(&bases)
         .into_iter()
         .zip(&settings.conversions)
         .map(|(name, c)| (name, c.schema.to_string()))
@@ -3474,11 +3443,14 @@ const UNIQUE_ITEMS_OPTIONAL_NULLABLE_INTEGER: &str = "
 mod tests {
     use super::CodeGenError;
     use super::{CodeGenBackend, CodeGenInput, RustBackend, generate_rust};
+    use super::{lint_clean_variant_names, unique_idents, value_variant_base};
     use crate::code_gen::settings::{
         CodeGenSettings, DedupeMode, FormatTypes, MapType, ModelNameSource, TypePatch,
         UniqueItemsType, UnknownProperties, Visibility,
     };
     use crate::json_schema::{JsonSchema, JsonType, RegistryError, Schema};
+    use crate::sanitizers::awkward_names;
+    use serde_json::Value;
 
     /// The defaults with self-validation off: these goldens show the shape of the generated
     /// types; the self-validating output has its own tests (see *Self-validating types*).
@@ -3519,6 +3491,24 @@ mod tests {
                 "required": ["x"]
             }),
         ])
+    }
+
+    #[test]
+    fn enum_variant_names_of_awkward_values_are_valid_and_unique() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = ["Kind", "A", "E", "Value", "Unnamed"]
+            .into_iter()
+            .flat_map(|enum_name: &str| {
+                awkward_names::bad_names(|values: &[String]| {
+                    let bases: Vec<String> = values
+                        .iter()
+                        .map(|v| value_variant_base(&Value::String(v.clone())))
+                        .collect();
+                    lint_clean_variant_names(enum_name, unique_idents(&bases))
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
     }
 
     #[test]
