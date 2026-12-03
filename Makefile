@@ -41,7 +41,7 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 
 # Every feature except `arbitrary-precision`, which changes how every number is parsed and
 # compared (exact beyond 64 bits). `make test` runs the workspace in both builds.
-FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex
+FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex,json-schema-rs-website/chrono,json-schema-rs-website/uuid
 
 .PHONY: test
 test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
@@ -178,6 +178,10 @@ test_json_schema_suite: ## run only the official JSON Schema Test Suite gate in 
 update_suite_xfail: ## rewrite json_schema_rs/tests/suite_xfail.json (and suite_xfail_arbitrary_precision.json) to list exactly the suite tests that fail
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION) --test json_schema_test_suite
 	JSON_SCHEMA_RS_SUITE_XFAIL_UPDATE=1 $(ADMIT) cargo test --all-features --test json_schema_test_suite
+
+.PHONY: update_reverse_examples
+update_reverse_examples: ## rewrite json_schema_rs_website/reverse/*.json: the schemas the reverse codegen page shows, from the derive
+	JSON_SCHEMA_RS_WEBSITE_EXAMPLES_UPDATE=1 $(ADMIT) cargo test -p json-schema-rs-website --features json-schema-rs-website/chrono,json-schema-rs-website/uuid --test reverse_examples
 
 # ---- Website (jsonschemars.com): json_schema_rs_website serves it, json_schema_rs_playground is its core ----------
 #

@@ -697,3 +697,99 @@ body:has(.pg) {
     white-space: nowrap;
   }
 }
+
+// ---- The reverse codegen examples: Rust on the left, the derive's schema on the right, both read-only. ----
+
+.pg--reverse #source-box {
+  flex: 1 1 0;
+}
+
+.pg--reverse .inputs .box__head {
+  container-type: inline-size;
+}
+
+@container (max-width: 520px) {
+  .pg--reverse .inputs .output-action:not(.is-flashing) .output-action__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+.pg--reverse .output-action svg {
+  flex: none;
+}
+
+// The About panel opens under the toolbar's left edge, wherever its button sits, so it stays on screen.
+.pg--reverse .toolbar {
+  position: relative;
+}
+
+.pg--reverse .settings {
+  position: static;
+}
+
+.pg--reverse .settings__panel {
+  left: 12px;
+}
+
+.pg--reverse .toolbar__field {
+  min-width: 0;
+}
+
+.pg--reverse #example {
+  min-width: 0;
+}
+
+.example__blurb {
+  margin: 0;
+  padding: 10px 12px 0;
+  max-width: 60ch;
+  white-space: normal;
+}
+
+.pg--reverse .result {
+  padding: 10px 12px 0;
+}
+
+.toolbar__short {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .toolbar__long {
+    display: none;
+  }
+
+  // The example's title gets a row of its own, so neither select is cut off.
+  .pg--reverse .toolbar {
+    flex-wrap: wrap;
+  }
+
+  .pg--reverse .toolbar__field:first-child {
+    flex: 1 1 100%;
+  }
+
+  .pg--reverse #example {
+    width: 100%;
+  }
+
+  .toolbar__short {
+    display: inline;
+  }
+}
+
+// Held upright, the Rust comes first and the schema it generates below it, each half the screen: the
+// page reads top to bottom, and neither pane is an input to keep tall.
+@media (orientation: portrait) {
+  .pg--reverse .output {
+    order: 0;
+    flex: 1 1 0;
+    max-height: none;
+    border-bottom: 0;
+    border-top: 1px solid var(--border);
+  }
+}

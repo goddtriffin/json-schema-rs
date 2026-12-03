@@ -564,6 +564,68 @@ fn char_end(chars: &[char], from: usize) -> Option<usize> {
     }
 }
 
+/// JSON as escaped HTML, with `<span class="tok-…">` around object keys (`tok-p`), other strings
+/// (`tok-s`), numbers (`tok-n`) and `true`, `false` and `null` (`tok-k`). It reads pretty-printed
+/// JSON; punctuation and anything it does not know are left plain.
+#[must_use]
+pub fn json(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: String = String::with_capacity(text.len() * 2);
+    let mut at: usize = 0;
+    while at < chars.len() {
+        let character: char = chars[at];
+        if character == '"' {
+            let end: usize = json_string_end(&chars, at);
+            let key: bool = chars[end..]
+                .iter()
+                .find(|c: &&char| !c.is_whitespace())
+                .is_some_and(|c: &char| *c == ':');
+            span(
+                &mut out,
+                if key { "tok-p" } else { "tok-s" },
+                &chars[at..end],
+            );
+            at = end;
+        } else if character == '-' || character.is_ascii_digit() {
+            let mut end: usize = at + 1;
+            while chars.get(end).is_some_and(|c: &char| {
+                c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')
+            }) {
+                end += 1;
+            }
+            span(&mut out, "tok-n", &chars[at..end]);
+            at = end;
+        } else if character.is_ascii_alphabetic() {
+            let end: usize = word_end(&chars, at);
+            let word: String = chars[at..end].iter().collect();
+            if matches!(word.as_str(), "true" | "false" | "null") {
+                span(&mut out, "tok-k", &chars[at..end]);
+            } else {
+                push_escaped(&mut out, &chars[at..end]);
+            }
+            at = end;
+        } else {
+            push_escaped(&mut out, &chars[at..=at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The index just past the JSON string opening at `at`, or the text's end when it never closes.
+fn json_string_end(chars: &[char], at: usize) -> usize {
+    let mut end: usize = at + 1;
+    while let Some(c) = chars.get(end) {
+        end += 1;
+        match c {
+            '\\' => end += 1,
+            '"' => return end,
+            _ => {}
+        }
+    }
+    chars.len()
+}
+
 fn span(out: &mut String, class: &str, text: &[char]) {
     let _ = write!(out, "<span class=\"{class}\">");
     push_escaped(out, text);

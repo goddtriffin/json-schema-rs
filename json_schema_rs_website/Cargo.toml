@@ -21,7 +21,14 @@ name = "json-schema-rs-website"
 [lints]
 workspace = true
 
+# The reverse codegen page's `collections` example uses the `chrono` and `uuid` types; its schemas
+# are checked against the derive (`tests/reverse_examples.rs`) only in builds with both.
+[features]
+chrono = ["json-schema-rs/chrono"]
+uuid = ["json-schema-rs/uuid"]
+
 [dependencies]
+json-schema-rs.workspace = true
 json-schema-rs-playground.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,3 +37,7 @@ webserver-base.workspace = true
 # The tests drive the router with `tower::ServiceExt::oneshot`, without a socket.
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
+# The reverse codegen page's examples, compiled with the real derive (`tests/reverse_examples.rs`).
+chrono.workspace = true
+json-schema-rs-macro.workspace = true
+uuid.workspace = true

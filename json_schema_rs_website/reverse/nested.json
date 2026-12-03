@@ -1,0 +1,756 @@
+{
+  "generated_by": "make update_reverse_examples",
+  "dialects": {
+    "2019-09": {
+      "schema": {
+        "$defs": {
+          "File": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/$defs/Person"
+              },
+              "size": {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "size",
+              "owner"
+            ],
+            "type": "object"
+          },
+          "Folder": {
+            "additionalProperties": false,
+            "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/File"
+                },
+                "type": "array"
+              },
+              "folders": {
+                "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                "items": {
+                  "$ref": "#/$defs/Folder"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/$defs/Person"
+              }
+            },
+            "required": [
+              "name",
+              "owner",
+              "files",
+              "folders"
+            ],
+            "type": "object"
+          },
+          "Person": {
+            "additionalProperties": false,
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "email"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "additionalProperties": false,
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/$defs/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/$defs/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "2020-12": {
+      "schema": {
+        "$defs": {
+          "File": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/$defs/Person"
+              },
+              "size": {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "size",
+              "owner"
+            ],
+            "type": "object"
+          },
+          "Folder": {
+            "additionalProperties": false,
+            "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/File"
+                },
+                "type": "array"
+              },
+              "folders": {
+                "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                "items": {
+                  "$ref": "#/$defs/Folder"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/$defs/Person"
+              }
+            },
+            "required": [
+              "name",
+              "owner",
+              "files",
+              "folders"
+            ],
+            "type": "object"
+          },
+          "Person": {
+            "additionalProperties": false,
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "email"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/$defs/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/$defs/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.0": {
+      "schema": {
+        "additionalProperties": false,
+        "components": {
+          "schemas": {
+            "File": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/Person"
+                },
+                "size": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "size",
+                "owner"
+              ],
+              "type": "object"
+            },
+            "Folder": {
+              "additionalProperties": false,
+              "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+              "properties": {
+                "files": {
+                  "items": {
+                    "$ref": "#/components/schemas/File"
+                  },
+                  "type": "array"
+                },
+                "folders": {
+                  "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                  "items": {
+                    "$ref": "#/components/schemas/Folder"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              },
+              "required": [
+                "name",
+                "owner",
+                "files",
+                "folders"
+              ],
+              "type": "object"
+            },
+            "Person": {
+              "additionalProperties": false,
+              "properties": {
+                "email": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "email"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/components/schemas/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.1": {
+      "schema": {
+        "additionalProperties": false,
+        "components": {
+          "schemas": {
+            "File": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/Person"
+                },
+                "size": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "size",
+                "owner"
+              ],
+              "type": "object"
+            },
+            "Folder": {
+              "additionalProperties": false,
+              "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+              "properties": {
+                "files": {
+                  "items": {
+                    "$ref": "#/components/schemas/File"
+                  },
+                  "type": "array"
+                },
+                "folders": {
+                  "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                  "items": {
+                    "$ref": "#/components/schemas/Folder"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              },
+              "required": [
+                "name",
+                "owner",
+                "files",
+                "folders"
+              ],
+              "type": "object"
+            },
+            "Person": {
+              "additionalProperties": false,
+              "properties": {
+                "email": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "email"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/components/schemas/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "File": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              },
+              "size": {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "size",
+              "owner"
+            ],
+            "type": "object"
+          },
+          "Folder": {
+            "additionalProperties": false,
+            "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/definitions/File"
+                },
+                "type": "array"
+              },
+              "folders": {
+                "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                "items": {
+                  "$ref": "#/definitions/Folder"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              }
+            },
+            "required": [
+              "name",
+              "owner",
+              "files",
+              "folders"
+            ],
+            "type": "object"
+          },
+          "Person": {
+            "additionalProperties": false,
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "email"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/definitions/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/definitions/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/definitions/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-06": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "File": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              },
+              "size": {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "size",
+              "owner"
+            ],
+            "type": "object"
+          },
+          "Folder": {
+            "additionalProperties": false,
+            "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/definitions/File"
+                },
+                "type": "array"
+              },
+              "folders": {
+                "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                "items": {
+                  "$ref": "#/definitions/Folder"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              }
+            },
+            "required": [
+              "name",
+              "owner",
+              "files",
+              "folders"
+            ],
+            "type": "object"
+          },
+          "Person": {
+            "additionalProperties": false,
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "email"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/definitions/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/definitions/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/definitions/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-07": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "File": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              },
+              "size": {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "size",
+              "owner"
+            ],
+            "type": "object"
+          },
+          "Folder": {
+            "additionalProperties": false,
+            "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/definitions/File"
+                },
+                "type": "array"
+              },
+              "folders": {
+                "description": "A folder holds folders: a type that holds itself keeps its definition.",
+                "items": {
+                  "$ref": "#/definitions/Folder"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/definitions/Person"
+              }
+            },
+            "required": [
+              "name",
+              "owner",
+              "files",
+              "folders"
+            ],
+            "type": "object"
+          },
+          "Person": {
+            "additionalProperties": false,
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "email"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "A folder tree: each named type becomes a definition, referenced where it is used.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/definitions/File"
+            },
+            "type": "array"
+          },
+          "folders": {
+            "description": "A folder holds folders: a type that holds itself keeps its definition.",
+            "items": {
+              "$ref": "#/definitions/Folder"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/definitions/Person"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "files",
+          "folders"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

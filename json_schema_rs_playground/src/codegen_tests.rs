@@ -697,3 +697,40 @@ fn validator_ignores_codegen_settings() {
     let actual: String = view_text(&playground.report_view(), "summary");
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn json_highlighter_marks_keys_strings_numbers_and_literals() {
+    let rendered: String =
+        html::json("{\n  \"a\\\"b\": \"x<y\",\n  \"n\": -1.5e3,\n  \"l\": [true, false, null]\n}");
+    let expected: Vec<bool> = vec![true; 6];
+    let actual: Vec<bool> = vec![
+        rendered.contains("<span class=\"tok-p\">&quot;a\\&quot;b&quot;</span>: "),
+        rendered.contains("<span class=\"tok-s\">&quot;x&lt;y&quot;</span>"),
+        rendered.contains("<span class=\"tok-n\">-1.5e3</span>"),
+        rendered.contains("<span class=\"tok-k\">true</span>"),
+        rendered.contains("<span class=\"tok-k\">false</span>"),
+        rendered.contains("<span class=\"tok-k\">null</span>"),
+    ];
+    assert_eq!(expected, actual, "{rendered}");
+}
+
+#[test]
+fn json_highlighter_keeps_the_text() {
+    let text: &str = "{\"a\": [1, \"b\"], \"c\": {\"d\": null}}";
+    let rendered: String = html::json(text);
+    let expected: String = html::escape(text);
+    let actual: String = rendered
+        .replace("</span>", "")
+        .split("<span class=\"")
+        .enumerate()
+        .map(|(index, part): (usize, &str)| {
+            if index == 0 {
+                part.to_string()
+            } else {
+                part.split_once("\">")
+                    .map_or_else(String::new, |(_, rest)| rest.to_string())
+            }
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}

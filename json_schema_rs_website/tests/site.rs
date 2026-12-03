@@ -1,7 +1,8 @@
 //! The site, driven through the router `main` serves, without a socket. It serves the built
 //! `bin/` (`make website`, which `make test` runs first), so the hashed assets are real.
 
-use json_schema_rs_website::{CODEGEN_PATH, Settings, VALIDATE_PATH, web_server};
+use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, Generated, SchemaFile};
+use json_schema_rs_website::{CODEGEN_PATH, REVERSE_PATH, Settings, VALIDATE_PATH, web_server};
 use tower::ServiceExt;
 use webserver_base::analytics::AnalyticsConfig;
 use webserver_base::axum::Router;
@@ -52,7 +53,14 @@ async fn text(response: Response) -> String {
 }
 
 /// The site's HTML pages.
-const HTML_PAGES: [&str; 5] = ["/", VALIDATE_PATH, CODEGEN_PATH, "/privacy", "/terms"];
+const HTML_PAGES: [&str; 6] = [
+    "/",
+    VALIDATE_PATH,
+    CODEGEN_PATH,
+    REVERSE_PATH,
+    "/privacy",
+    "/terms",
+];
 
 /// Every value of the header `name`, in order.
 fn values(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
@@ -1203,14 +1211,15 @@ async fn codegen_names_the_hashed_worker_and_wasm() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn every_page_links_both_playgrounds_in_the_header() {
-    let mut expected: Vec<(bool, bool)> = vec![(true, true); HTML_PAGES.len()];
-    let mut actual: Vec<(bool, bool)> = Vec::new();
+async fn every_page_links_every_tool_in_the_header() {
+    let mut expected: Vec<(bool, bool, bool)> = vec![(true, true, true); HTML_PAGES.len()];
+    let mut actual: Vec<(bool, bool, bool)> = Vec::new();
     for path in HTML_PAGES {
         let body: String = text(get(path).await).await;
         actual.push((
             body.contains(&format!("<a class=\"bar__tab\" href=\"{VALIDATE_PATH}\"")),
             body.contains(&format!("<a class=\"bar__tab\" href=\"{CODEGEN_PATH}\"")),
+            body.contains(&format!("<a class=\"bar__tab\" href=\"{REVERSE_PATH}\"")),
         ));
     }
     expected.truncate(actual.len());
@@ -1242,6 +1251,144 @@ async fn home_hero_links_the_codegen_playground() {
 async fn codegen_has_no_inline_styles() {
     let expected: bool = false;
     let actual: bool = text(get(CODEGEN_PATH).await).await.contains(" style=");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_header_tab_is_current_only_on_its_page() {
+    let tab: String =
+        format!("<a class=\"bar__tab\" href=\"{REVERSE_PATH}\" aria-current=\"page\">");
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        text(get(REVERSE_PATH).await).await.contains(&tab),
+        text(get(CODEGEN_PATH).await).await.contains(&tab),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn home_and_codegen_link_the_reverse_examples() {
+    let link: String = format!("href=\"{REVERSE_PATH}\"");
+    let expected: (bool, bool, bool) = (true, true, true);
+    let home: String = text(get("/").await).await;
+    let actual: (bool, bool, bool) = (
+        home.contains(&format!("<a class=\"button\" {link}>Reverse codegen</a>")),
+        home.contains(&format!(
+            "<a {link}>schemas it generates from Rust types</a>"
+        )),
+        text(get(CODEGEN_PATH).await)
+            .await
+            .contains(&format!("<a {link}>")),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_loads_its_script_and_no_wasm() {
+    let body: String = text(get(REVERSE_PATH).await).await;
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        body.contains("/static/script/reverse."),
+        body.contains(".wasm"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_has_no_inline_styles() {
+    let expected: bool = false;
+    let actual: bool = text(get(REVERSE_PATH).await).await.contains(" style=");
+    assert_eq!(expected, actual);
+}
+
+/// The text of the page's code blocks (`<pre class="code">`), tags removed and entities decoded, in page order.
+fn code_texts(body: &str) -> Vec<String> {
+    body.split("<pre class=\"code\"")
+        .skip(1)
+        .filter_map(|part: &str| {
+            part.split_once("<code>")
+                .and_then(|(_, rest): (&str, &str)| rest.split_once("</code>"))
+                .map(|(code, _): (&str, &str)| code)
+        })
+        .map(|code: &str| {
+            let mut plain: String = String::new();
+            let mut in_tag: bool = false;
+            for character in code.chars() {
+                match character {
+                    '<' => in_tag = true,
+                    '>' if in_tag => in_tag = false,
+                    _ if !in_tag => plain.push(character),
+                    _ => {}
+                }
+            }
+            plain
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'")
+                .replace("&amp;", "&")
+        })
+        .filter(|plain: &String| !plain.is_empty())
+        .collect()
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_shows_each_example_source_and_its_committed_schemas() {
+    let body: String = text(get(REVERSE_PATH).await).await;
+    let mut expected: Vec<String> = Vec::new();
+    for example in EXAMPLES {
+        expected.push(example.source.trim_end().to_string());
+    }
+    for example in EXAMPLES {
+        let file: SchemaFile = serde_json::from_str(example.schemas).expect("parses");
+        for dialect in DIALECTS {
+            if let Some(Generated::Schema(schema)) = file.dialects.get(&dialect.to_string()) {
+                expected.push(serde_json::to_string_pretty(schema).expect("serializes"));
+            }
+        }
+    }
+    let actual: Vec<String> = code_texts(&body);
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_first_paint_shows_only_the_first_example_in_the_default_dialect() {
+    let body: String = text(get(REVERSE_PATH).await).await;
+    let first: &str = EXAMPLES[0].slug;
+    let default: String = DIALECTS[0].to_string();
+    // Each pane's opening tag's attributes, from its `data-example` on.
+    let panes = |class: &str| -> Vec<String> {
+        body.split(&format!("<div class=\"{class}\" "))
+            .skip(1)
+            .filter_map(|rest: &str| {
+                rest.split_once('>')
+                    .map(|(attributes, _)| attributes.to_string())
+            })
+            .collect()
+    };
+    let shown = |attributes: &Vec<String>| -> Vec<String> {
+        attributes
+            .iter()
+            .filter(|a: &&String| !a.ends_with(" hidden"))
+            .cloned()
+            .collect()
+    };
+    let expected: (usize, Vec<String>, usize, Vec<String>) = (
+        EXAMPLES.len(),
+        vec![format!("data-example=\"{first}\"")],
+        EXAMPLES.len() * DIALECTS.len(),
+        vec![format!(
+            "data-example=\"{first}\" data-dialect=\"{default}\""
+        )],
+    );
+    let (examples, schemas): (Vec<String>, Vec<String>) = (panes("example"), panes("schema"));
+    let actual: (usize, Vec<String>, usize, Vec<String>) = (
+        examples.len(),
+        shown(&examples),
+        schemas.len(),
+        shown(&schemas),
+    );
     assert_eq!(expected, actual);
 }
 

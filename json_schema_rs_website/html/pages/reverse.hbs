@@ -1,0 +1,79 @@
+{{#*inline "body"}}
+{{> header reverse=true}}
+<main class="pg pg--codegen pg--reverse" id="playground">
+  <h1 class="visually-hidden">Rust to JSON Schema: reverse codegen examples</h1>
+  <div class="toolbar">
+    <label class="toolbar__field">
+      <span class="visually-hidden">Example</span>
+      <select id="example" class="select" title="Example">
+        {{#each app.examples}}
+        <option value="{{slug}}"{{#if selected}} selected{{/if}}>{{title}}</option>
+        {{/each}}
+      </select>
+    </label>
+    <label class="toolbar__field">
+      <span class="visually-hidden">Dialect</span>
+      <select id="dialect" class="select" title="Dialect the schema is written in">
+        {{#each app.dialects}}
+        <option value="{{value}}"{{#if selected}} selected{{/if}} data-validates="{{validates}}">{{value}}</option>
+        {{/each}}
+      </select>
+    </label>
+    <details class="settings" id="about">
+      <summary class="button">About</summary>
+      <div class="settings__panel">
+        <p class="settings__note">These schemas come from <code>#[derive(ToJsonSchema)]</code> at compile time: each one is what the derive writes for the Rust beside it, checked by the website's tests. Add the derive to your own types to get yours; <code>SchemaGenerator</code> with <code>ReverseCodeGenSettings</code> picks the dialect. <a href="https://docs.rs/json-schema-rs-macro/latest/json_schema_rs_macro/derive.ToJsonSchema.html" rel="noopener">Derive docs</a>.</p>
+      </div>
+    </details>
+    <a class="button" id="validate" href="/playground/validate" title="Open this schema in the validator playground"><span class="toolbar__long">Open in the validator</span><span class="toolbar__short">Validate</span></a>
+    <span class="toolbar__space"></span>
+  </div>
+
+  <div class="split" id="split" data-show="schema">
+    <section class="inputs" id="inputs" aria-label="Rust">
+      <div class="box" id="source-box" data-pane="schema">
+        <div class="box__head">
+          <h2 class="box__title">Rust</h2>
+          <span class="box__space"></span>
+          <button type="button" class="icon output-action" id="copy-source" title="Copy the Rust"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3"/></svg><span class="output-action__label">Copy</span></button>
+          <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize Rust" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+        </div>
+        <div class="results results--code" id="sources">
+          {{#each app.examples}}
+          <div class="example" data-example="{{slug}}"{{#unless selected}} hidden{{/unless}}>
+            <p class="note example__blurb">{{blurb}}</p>
+            <pre class="code" data-shakedown-ignore="off-screen" data-shakedown-why="long source lines scroll sideways inside their box"><code>{{{source}}}</code></pre>
+          </div>
+          {{/each}}
+        </div>
+      </div>
+    </section>
+    <div class="divider divider--cols" id="divider-cols" role="separator" aria-orientation="vertical" aria-label="Resize Rust and schema" tabindex="0"></div>
+    <section class="output box" id="output" aria-label="Generated schema">
+      <div class="box__head">
+        <h2 class="box__title">Schema</h2>
+        <button type="button" class="summary summary--valid" id="summary" aria-expanded="false">Generated</button>
+        <span class="box__space"></span>
+        <button type="button" class="icon output-action" id="copy-schema" title="Copy the schema"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3"/></svg><span class="output-action__label">Copy</span></button>
+        <button type="button" class="icon" data-maximize title="Maximize" aria-label="Maximize schema" aria-pressed="false"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg></button>
+      </div>
+      <div class="results results--code" id="schemas">
+        {{#each app.examples}}
+        {{#each outputs}}
+        <div class="schema" data-example="{{../slug}}" data-dialect="{{dialect}}"{{#unless (and ../selected selected)}} hidden{{/unless}}>
+          {{#if errors}}
+          <section class="result result--problem"><h3 class="result__head"><span class="badge badge--problem">{{dialect}}</span><span class="result__name">The derive cannot write this example in {{dialect}}</span></h3>
+            <ol class="errors">{{#each errors}}<li>{{this}}</li>{{/each}}</ol>
+          </section>
+          {{else}}
+          <pre class="code" data-shakedown-ignore="off-screen" data-shakedown-why="long schema lines scroll sideways inside their box"><code>{{{schema}}}</code></pre>
+          {{/if}}
+        </div>
+        {{/each}}
+        {{/each}}
+      </div>
+    </section>
+  </div>
+</main>
+{{/inline}}
+{{> base}}

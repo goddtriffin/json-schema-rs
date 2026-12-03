@@ -43,6 +43,12 @@
   white-space: nowrap;
 }
 
+// A tab's short label replaces its long one on phones. Two spans, not a hidden suffix: an inline-flex
+// tab trims the space at the start of a span, so "Reverse" + " codegen" would read "Reversecodegen".
+.bar__short {
+  display: none;
+}
+
 .bar__tab:hover {
   color: var(--text);
 }
@@ -91,9 +97,23 @@
     display: none;
   }
 
-  // Two playground tabs need the room: the logo alone links home (it keeps its label).
-  .bar__name {
+  // Three tabs need the room: the logo alone links home (it keeps its label), and the reverse
+  // codegen tab reads "Reverse".
+  .bar__name,
+  .bar__long {
     display: none;
+  }
+
+  .bar__short {
+    display: inline;
+  }
+
+  .bar__tabs {
+    gap: 2px;
+  }
+
+  .bar__tab {
+    padding: 0 5px;
   }
 }
 

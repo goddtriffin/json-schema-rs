@@ -7,6 +7,7 @@
 //! Content-Security-Policy and the `/playground` redirect.
 
 pub mod home;
+pub mod reverse;
 
 use json_schema_rs_playground::codegen::{self, CodegenReport, CodegenRequest, CodegenSettings};
 use json_schema_rs_playground::{Dialect, Report, Request, example, html, validate};
@@ -43,6 +44,9 @@ pub const VALIDATE_PATH: &str = "/playground/validate";
 
 /// Where the codegen playground (schema in, Rust out) lives.
 pub const CODEGEN_PATH: &str = "/playground/codegen";
+
+/// Where the reverse codegen examples (Rust in, schema out) live.
+pub const REVERSE_PATH: &str = "/playground/reverse-codegen";
 
 /// The Content-Security-Policy every HTML page is served with. Scripts run only from this
 /// origin or with the response's nonce (the layout's inline theme, analytics and Sentry
@@ -304,6 +308,15 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
                 )
                 .extend_scripts(["static/script/codegen.js"]),
             CodegenPage::new(&codegen::example()),
+        )
+        .static_page(
+            PageTemplateData::new("reverse", "Reverse codegen examples", REVERSE_PATH)
+                .with_description(
+                    "Rust types and the JSON Schemas #[derive(ToJsonSchema)] generates for them, \
+                     in drafts 4, 6, 7, 2019-09 and 2020-12 and OpenAPI 3.0 and 3.1.",
+                )
+                .extend_scripts(["static/script/reverse.js"]),
+            reverse::ReversePage::new(),
         )
         .static_page(PageTemplateData::new("privacy", "Privacy", "/privacy"), ())
         .static_page(PageTemplateData::new("terms", "Terms", "/terms"), ())

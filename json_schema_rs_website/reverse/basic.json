@@ -1,0 +1,241 @@
+{
+  "generated_by": "make update_reverse_examples",
+  "dialects": {
+    "2019-09": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "2020-12": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.0": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.1": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-06": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-07": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "description": "How the server listens.",
+        "properties": {
+          "hostName": {
+            "description": "The host name to bind.",
+            "type": "string"
+          },
+          "maxConnections": {
+            "description": "Requests served at once; the server picks when absent.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The TCP port.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verbose": {
+            "description": "Log every request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostName",
+          "port"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

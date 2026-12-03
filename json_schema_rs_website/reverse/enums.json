@@ -1,0 +1,1143 @@
+{
+  "generated_by": "make update_reverse_examples",
+  "dialects": {
+    "2019-09": {
+      "schema": {
+        "$defs": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "None",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "OpenUrl",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "Move",
+                    "type": "string"
+                  },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "circle",
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "const": "rectangle",
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "additionalProperties": false,
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/$defs/Color"
+          },
+          "on_click": {
+            "$ref": "#/$defs/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/$defs/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "2020-12": {
+      "schema": {
+        "$defs": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "None",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "OpenUrl",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "Move",
+                    "type": "string"
+                  },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "circle",
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "const": "rectangle",
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/$defs/Color"
+          },
+          "on_click": {
+            "$ref": "#/$defs/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/$defs/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.0": {
+      "schema": {
+        "additionalProperties": false,
+        "components": {
+          "schemas": {
+            "Action": {
+              "description": "Adjacently tagged: the tag and the content are two keys.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "None"
+                      ],
+                      "type": "string"
+                    },
+                    "value": {
+                      "enum": [
+                        null
+                      ],
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "OpenUrl"
+                      ],
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "Move"
+                      ],
+                      "type": "string"
+                    },
+                    "value": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x": {
+                          "maximum": 2147483647,
+                          "minimum": -2147483648,
+                          "type": "integer"
+                        },
+                        "y": {
+                          "maximum": 2147483647,
+                          "minimum": -2147483648,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x",
+                        "y"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "Color": {
+              "description": "A unit-only enum is a string enum.",
+              "enum": [
+                "red",
+                "green",
+                "blue"
+              ],
+              "type": "string"
+            },
+            "Shape": {
+              "description": "Internally tagged: the tag sits beside the variant's fields.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "circle"
+                      ],
+                      "type": "string"
+                    },
+                    "radius": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "radius"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "height": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    },
+                    "kind": {
+                      "enum": [
+                        "rectangle"
+                      ],
+                      "type": "string"
+                    },
+                    "width": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "width",
+                    "height"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/components/schemas/Color"
+          },
+          "on_click": {
+            "$ref": "#/components/schemas/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/components/schemas/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "OpenAPI 3.1": {
+      "schema": {
+        "additionalProperties": false,
+        "components": {
+          "schemas": {
+            "Action": {
+              "description": "Adjacently tagged: the tag and the content are two keys.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "None",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "OpenUrl",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "Move",
+                      "type": "string"
+                    },
+                    "value": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x": {
+                          "maximum": 2147483647,
+                          "minimum": -2147483648,
+                          "type": "integer"
+                        },
+                        "y": {
+                          "maximum": 2147483647,
+                          "minimum": -2147483648,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x",
+                        "y"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "Color": {
+              "description": "A unit-only enum is a string enum.",
+              "enum": [
+                "red",
+                "green",
+                "blue"
+              ],
+              "type": "string"
+            },
+            "Shape": {
+              "description": "Internally tagged: the tag sits beside the variant's fields.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "circle",
+                      "type": "string"
+                    },
+                    "radius": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "radius"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "height": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    },
+                    "kind": {
+                      "const": "rectangle",
+                      "type": "string"
+                    },
+                    "width": {
+                      "maximum": 1.7976931348623157e+308,
+                      "minimum": -1.7976931348623157e+308,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "width",
+                    "height"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/components/schemas/Color"
+          },
+          "on_click": {
+            "$ref": "#/components/schemas/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/components/schemas/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-04": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "None"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "OpenUrl"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "Move"
+                    ],
+                    "type": "string"
+                  },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "circle"
+                    ],
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "enum": [
+                      "rectangle"
+                    ],
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/definitions/Color"
+          },
+          "on_click": {
+            "$ref": "#/definitions/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/definitions/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-06": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "None",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "OpenUrl",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "Move",
+                    "type": "string"
+                  },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "circle",
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "const": "rectangle",
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/definitions/Color"
+          },
+          "on_click": {
+            "$ref": "#/definitions/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/definitions/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    },
+    "draft-07": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "Action": {
+            "description": "Adjacently tagged: the tag and the content are two keys.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "None",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "OpenUrl",
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "Move",
+                    "type": "string"
+                  },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      },
+                      "y": {
+                        "maximum": 2147483647,
+                        "minimum": -2147483648,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Color": {
+            "description": "A unit-only enum is a string enum.",
+            "enum": [
+              "red",
+              "green",
+              "blue"
+            ],
+            "type": "string"
+          },
+          "Shape": {
+            "description": "Internally tagged: the tag sits beside the variant's fields.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "circle",
+                    "type": "string"
+                  },
+                  "radius": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "radius"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "height": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  },
+                  "kind": {
+                    "const": "rectangle",
+                    "type": "string"
+                  },
+                  "width": {
+                    "maximum": 1.7976931348623157e+308,
+                    "minimum": -1.7976931348623157e+308,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "width",
+                  "height"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "description": "A drawing: its shapes, in paint order.",
+        "properties": {
+          "background": {
+            "$ref": "#/definitions/Color"
+          },
+          "on_click": {
+            "$ref": "#/definitions/Action"
+          },
+          "shapes": {
+            "items": {
+              "$ref": "#/definitions/Shape"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "background",
+          "shapes",
+          "on_click"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

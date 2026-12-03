@@ -41,12 +41,17 @@ body:not(:has(.pg)) {
   padding: 6px 16px;
 }
 
-// The four buttons sit on one row where they fit. Below that, a wrapping row would leave one alone
-// on the last line, so they go two by two in equal columns, then one per row on the narrowest phones.
+// The five buttons sit on one row where they fit. Below that, a wrapping row would leave one alone
+// on the last line, so Install takes a row of its own and the rest go two by two in equal columns,
+// then one per row on the narrowest phones.
 @media (max-width: 599px) {
   .cta {
     display: grid;
     grid-template-columns: 1fr 1fr;
+  }
+
+  .cta .button--primary {
+    grid-column: 1 / -1;
   }
 
   .cta .button {
