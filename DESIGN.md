@@ -3409,7 +3409,16 @@ from `dist-workspace.toml`; `make release VERSION=x.y.z` makes the tag (`make he
   through GitHub Actions OIDC; ghcr.io uses the run's own `GITHUB_TOKEN`. Only the channels that push to
   another repository (the Homebrew tap, the Scoop bucket, winget-pkgs) need a token.
 - **The version is bumped through a PR.** `main` is never pushed directly, so step 1 opens a release PR and
-  step 2, after it merges, tags `origin/main`. Each step is a dry run unless `RELEASE=1`.
+  step 2, after it merges, tags `origin/main`. Each step is a dry run unless `RELEASE=1`, which runs on `main` only;
+  step 2 also needs CI green on the commit it tags, and the workflow's plan job fails unless that commit is on `main`.
+- **Nothing in the workflow runs unverified code.** Every action is pinned to a commit SHA (dist's through
+  `github-action-commits`), and dist is installed from its release archive checked against a pinned sha256
+  (`scripts/install_dist.sh`), not its piped installer. dist 0.33.1 has no setting for the installer or the `main`
+  check, so `make release_generate` patches them into what dist generates (`scripts/release_generate.sh`, which fails
+  if dist's text changes), `allow-dirty = ["ci"]` lets dist accept the patched file, and `make test` fails if a
+  `uses:` is unpinned or `release.yml` loses a patch (`scripts/check_workflows.sh`).
+- **Publishing reruns cleanly.** `publish-crates.yml` publishes the three crates one at a time and skips any
+  version crates.io already has, so a rerun after a partial failure finishes the rest.
 - **Release binaries carry every feature but two.** `http` brings a TLS stack that builds C code, which every
   cross-compiled target would have to carry (`cargo install --features http` has it); `arbitrary-precision`
   changes how every number compares, which is a choice, not an addition.

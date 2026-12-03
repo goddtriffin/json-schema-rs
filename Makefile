@@ -45,6 +45,7 @@ FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chron
 
 .PHONY: test
 test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
+	./scripts/check_workflows.sh
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
@@ -113,8 +114,12 @@ release_dry_run: ## plans the release for every target and channel, then builds 
 	$(ADMIT) $(DIST) build --artifacts local --target $$(rustc --print host-tuple)
 
 .PHONY: release_generate
-release_generate: ## regenerates .github/workflows/release.yml and the MSI definition from dist-workspace.toml
-	$(DIST) generate
+release_generate: ## regenerates .github/workflows/release.yml and the MSI definition from dist-workspace.toml, then applies the patches dist has no setting for (scripts/release_generate.sh)
+	DIST=$(DIST) ./scripts/release_generate.sh
+
+.PHONY: check_workflows
+check_workflows: ## fails on any GitHub Actions `uses:` not pinned to a commit SHA, or a release.yml without scripts/release_generate.sh's patches (part of make test)
+	./scripts/check_workflows.sh
 
 .PHONY: docker_build
 docker_build: ## builds the CLI's image (a static jsonschemars on an empty base) for the host's platform, or PLATFORM (linux/amd64 or linux/arm64)

@@ -5,7 +5,8 @@
 # multi-platform build needs no emulation. The release build's dependencies are pure Rust (no C), so rustc links a
 # static musl executable itself: rust-lld with the target's self-contained musl CRT.
 
-FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.24 AS builder
+# rust:1.100.0-alpine3.24, pinned to its multi-platform index digest.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builder
 
 ARG TARGETARCH
 

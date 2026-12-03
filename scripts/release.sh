@@ -10,8 +10,9 @@
 #
 # Dry run unless RELEASE=1: each step checks everything and runs `dist plan` for the new tag in a throwaway
 # worktree, then prints what it would do. Nothing is committed, pushed or tagged.
-# Needs: git, cargo, dist (https://github.com/axodotdev/cargo-dist, the version in dist-workspace.toml) and,
-# for step 1 with RELEASE=1, an authenticated gh.
+# Needs: git, cargo, dist (https://github.com/axodotdev/cargo-dist, the version in dist-workspace.toml;
+# scripts/install_dist.sh installs it) and an authenticated gh (step 2, and step 1 with RELEASE=1). RELEASE=1 runs on
+# main only; step 2 also needs CI green on the commit it tags.
 
 set -euo pipefail
 
@@ -27,6 +28,9 @@ die() {
 }
 
 [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "usage: make release VERSION=x.y.z (got '${version}')"
+if [[ "${release}" == "1" && "${branch}" != "main" ]]; then
+  die "RELEASE=1 releases from main only (RELEASE_BRANCH=${branch}): RELEASE_BRANCH is for dry runs"
+fi
 tag="v${version}"
 root="$(git rev-parse --show-toplevel)"
 cd "${root}"
@@ -55,6 +59,16 @@ cd "${work}"
 
 if [[ "${current}" == "${version}" ]]; then
   echo "==> step 2 of 2: ${remote}/${branch} ($(git rev-parse --short HEAD)) is at ${version}; tag it ${tag}"
+  # CI must be green on the commit the tag goes on (the dry run checks it too): every commit status (their combined
+  # state) and every check run.
+  repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+  ci_state="$(gh api "repos/${repo}/commits/${base}/status" --jq 'if .total_count == 0 then "none" else .state end')"
+  ci_failed="$(gh api --paginate "repos/${repo}/commits/${base}/check-runs" \
+    --jq '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not)) | .name')"
+  if [[ "${ci_state}" != "success" || -n "${ci_failed}" ]]; then
+    die "CI on ${remote}/${branch} (${base}) is not green: commit status ${ci_state}${ci_failed:+; check runs not passed: ${ci_failed//$'\n'/, }}"
+  fi
+  echo "==> CI is green on ${base}"
   dist plan --tag="${tag}"
   if [[ "${release}" != "1" ]]; then
     echo "==> dry run: nothing tagged. RELEASE=1 tags ${remote}/${branch} ${tag} and pushes the tag, which starts the release workflow."

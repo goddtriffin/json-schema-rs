@@ -50,6 +50,10 @@ every channel below.
 | Docker | `docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/goddtriffin/jsonschemars validate -s schema.json -p data.json` |
 | MSI, archives | [GitHub Releases](https://github.com/goddtriffin/json-schema-rs/releases) |
 
+Three channels need a one-time manual setup before their first release: the Homebrew tap
+(`goddtriffin/homebrew-tap`) and the Scoop bucket (`goddtriffin/scoop-bucket`) repositories must exist,
+and winget's first version is a manual submission to `microsoft/winget-pkgs`. Each release updates them after that.
+
 The prebuilt CLI has the `chrono`, `uuid`, `indexmap` and `linear-regex` features.
 `--allow-remote-refs` needs the `http` feature: `cargo install --locked jsonschemars --features http`.
 
