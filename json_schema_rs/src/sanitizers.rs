@@ -39,10 +39,12 @@ pub(crate) fn is_rust_keyword(s: &str) -> bool {
 /// Sanitizes a JSON property key to a Rust field identifier (`snake_case`).
 ///
 /// Every character other than an ASCII letter, digit or `_` becomes `_` first. Empty input
-/// becomes `empty`, and a key starting with a digit becomes `field_{key}` with no further change.
-/// Otherwise the result is converted to `snake_case` (heck); one that is left empty becomes
-/// `empty`, one left starting with a digit (heck drops leading `_`: `_1a`) gets the `field_`
-/// prefix, and a Rust keyword gets a trailing `_`. The result is always a valid identifier.
+/// becomes `empty`. A key starting with a digit becomes `field_{key}`, converted to `snake_case`
+/// (heck) only when `field_{key}` is not snake case already (`1A` → `field_1a`, `1_a` →
+/// `field_1_a`). Otherwise the result is converted to `snake_case`; one that is left empty
+/// becomes `empty`, one left starting with a digit (heck drops leading `_`: `_1a`) gets the
+/// `field_` prefix, and a Rust keyword gets a trailing `_`. The result is always a valid
+/// identifier, and snake case as rustc's `non_snake_case` lint reads it.
 #[must_use]
 pub fn sanitize_field_name(key: &str) -> String {
     let s: String = key
@@ -59,7 +61,12 @@ pub fn sanitize_field_name(key: &str) -> String {
         return "empty".to_string();
     }
     if s.starts_with(|c: char| c.is_ascii_digit()) {
-        return format!("field_{s}");
+        let name: String = format!("field_{s}");
+        if is_snake_case(&name) {
+            return name;
+        }
+        // heck keeps the leading digit, so the result still needs the prefix.
+        return format!("field_{}", s.to_snake_case());
     }
     let s: String = s.to_snake_case();
     if s.is_empty() {
@@ -72,6 +79,13 @@ pub fn sanitize_field_name(key: &str) -> String {
         return format!("{s}_");
     }
     s
+}
+
+/// Whether an ASCII identifier passes rustc's `non_snake_case` lint: after trimming leading
+/// and trailing `_`, no uppercase letter and no `__`.
+pub(crate) fn is_snake_case(name: &str) -> bool {
+    let trimmed: &str = name.trim_matches('_');
+    !trimmed.contains("__") && !trimmed.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// Converts a name to `PascalCase` for a struct or enum name (`address` → `Address`), with heck.
@@ -510,6 +524,12 @@ pub(crate) mod awkward_names {
             "1",
             "1a",
             "1A",
+            "1AB",
+            "1aB",
+            "2FaB",
+            "1A_",
+            "1a_",
+            "1__a",
             "1 a",
             "2.b",
             "9 9",
@@ -899,6 +919,17 @@ mod tests {
     }
 
     #[test]
+    fn field_names_of_awkward_keys_are_snake_case() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = awkward_names::awkward_inputs()
+            .iter()
+            .map(|k| sanitize_field_name(k))
+            .filter(|name| !is_snake_case(name))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn variant_names_of_awkward_values_are_valid_and_unique() {
         let expected: Vec<String> = Vec::new();
         let actual: Vec<String> = awkward_names::bad_names(|values: &[String]| {
@@ -1020,9 +1051,58 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_field_name_leading_digit_keeps_case() {
-        let expected: &str = "field_1A";
+    fn sanitize_field_name_leading_digit_uppercase_snake_cased() {
+        let expected: &str = "field_1a";
         let actual: String = sanitize_field_name("1A");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_camel_case_snake_cased() {
+        let expected: &str = "field_1a_bc";
+        let actual: String = sanitize_field_name("1ABc");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_lower_then_upper_snake_cased() {
+        let expected: &str = "field_2fa_b";
+        let actual: String = sanitize_field_name("2FaB");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_double_underscore_snake_cased() {
+        let expected: &str = "field_1_a";
+        let actual: String = sanitize_field_name("1__a");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_snake_case_kept() {
+        let expected: Vec<&str> = vec!["field_1_a", "field_1a_", "field_123", "field_1_"];
+        let actual: Vec<String> = ["1_a", "1a_", "123", "1é"]
+            .iter()
+            .map(|k| sanitize_field_name(k))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_field_name_leading_digit_case_variants_made_unique() {
+        let expected: Vec<String> = strings(&["field_1a0", "field_1a1"]);
+        let actual: Vec<String> =
+            unique_idents(&[sanitize_field_name("1a"), sanitize_field_name("1A")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn is_snake_case_follows_rustc() {
+        let expected: Vec<bool> = vec![true, true, true, true, false, false, false];
+        let actual: Vec<bool> = ["a_b", "_a", "a_", "field_1a", "field_1A", "a__b", "Ab"]
+            .iter()
+            .map(|n| is_snake_case(n))
+            .collect();
         assert_eq!(expected, actual);
     }
 

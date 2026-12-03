@@ -2403,6 +2403,10 @@ lives in `sanitizers.rs`, one source of truth.
   become `_`, so output never needs raw identifiers. Field names are checked again after case conversion, because
   heck drops leading `_` (`_1a` gives `field_1a`, `__` gives `empty`). Case conversion uses heck (as typify does)
   with an explicit keyword set (strict and reserved, from the Rust Reference). schemafy uses Inflector with the same trailing-underscore escape.
+- **Field names are snake case as rustc's `non_snake_case` lint reads it**, so consumer code compiles without
+  warnings. A digit-led key goes through heck only when its `field_` name is not snake case already (`1A` gives
+  `field_1a`, `1a_` keeps `field_1a_`): heck also trims underscores, and a name that is already clean stays as
+  it is.
 - **A `rename` whenever the serde name differs from the JSON key**, so sanitizing never changes the wire format.
 - **Module names are unique where they are declared, and adding a file never renames another.** File stems and
   directory names become modules through `sanitize_module_name`, one `sanitizers::unique_module_names` call per

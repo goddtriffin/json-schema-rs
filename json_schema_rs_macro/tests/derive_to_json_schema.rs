@@ -3206,6 +3206,59 @@ fn single_variant_union_without_flag_emits_one_entry_any_of() {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
 #[serde(untagged)]
+#[json_schema(flatten_single_entry = true)]
+enum FlatCatTrue {
+    Cat(Cat),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(flatten_single_entry = false)]
+enum FlatCatFalse {
+    Cat(Cat),
+}
+
+/// The bare flag and `= true` flatten a one-variant union to its payload's schema; `= false`
+/// keeps the one-entry `anyOf`.
+#[test]
+fn flatten_single_entry_bare_true_and_false_forms() {
+    let cat_defs: serde_json::Value = serde_json::json!({
+        "Cat": {
+            "type": "object",
+            "properties": { "meows": { "type": "boolean" } },
+            "additionalProperties": false,
+            "required": ["meows"]
+        }
+    });
+    let flattened: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/$defs/Cat",
+        "$defs": cat_defs
+    })));
+    let any_of: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [{ "$ref": "#/$defs/Cat" }],
+        "$defs": cat_defs
+    })));
+    let expected: (
+        ReverseCodeGenResult,
+        ReverseCodeGenResult,
+        ReverseCodeGenResult,
+    ) = (flattened.clone(), flattened, any_of);
+    let actual: (
+        ReverseCodeGenResult,
+        ReverseCodeGenResult,
+        ReverseCodeGenResult,
+    ) = (
+        FlatCat::json_schema(),
+        FlatCatTrue::json_schema(),
+        FlatCatFalse::json_schema(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToJsonSchema)]
+#[serde(untagged)]
 #[json_schema(one_of, flatten_single_entry)]
 enum FlatOneOfCat {
     Cat(Cat),

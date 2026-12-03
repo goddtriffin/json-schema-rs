@@ -9,6 +9,8 @@ use std::fmt;
 /// Error when parsing a string as a JSON Pointer (RFC 6901).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonPointerError {
+    /// A non-empty pointer does not start with `/` (RFC 6901 §3): `a` instead of `/a`.
+    MissingLeadingSlash,
     /// Invalid escape: `~` not followed by `0` or `1`.
     InvalidEscape,
     /// Input is not valid UTF-8.
@@ -18,6 +20,9 @@ pub enum JsonPointerError {
 impl fmt::Display for JsonPointerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            JsonPointerError::MissingLeadingSlash => {
+                write!(f, "a non-empty JSON Pointer must start with /")
+            }
             JsonPointerError::InvalidEscape => {
                 write!(
                     f,
@@ -384,7 +389,7 @@ fn try_parse(s: &str) -> Result<JsonPointer, JsonPointerError> {
         return Ok(JsonPointer::root());
     }
     if !s.starts_with('/') {
-        return Err(JsonPointerError::InvalidEscape);
+        return Err(JsonPointerError::MissingLeadingSlash);
     }
     let segments: Vec<String> = s
         .split('/')
@@ -740,8 +745,16 @@ mod tests {
 
     #[test]
     fn try_from_invalid_escape_tilde_only() {
-        let actual = JsonPointer::try_from("~");
-        assert!(matches!(actual, Err(JsonPointerError::InvalidEscape)));
+        let expected = Err(JsonPointerError::InvalidEscape);
+        let actual = JsonPointer::try_from("/~").map(|p| p.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn try_from_tilde_without_leading_slash_rejected() {
+        let expected = Err(JsonPointerError::MissingLeadingSlash);
+        let actual = JsonPointer::try_from("~").map(|p| p.to_string());
+        assert_eq!(expected, actual);
     }
 
     #[test]
@@ -752,8 +765,46 @@ mod tests {
 
     #[test]
     fn try_from_no_leading_slash_rejected() {
-        let actual = JsonPointer::try_from("a");
-        assert!(matches!(actual, Err(JsonPointerError::InvalidEscape)));
+        let expected = Err(JsonPointerError::MissingLeadingSlash);
+        let actual = JsonPointer::try_from("a").map(|p| p.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn try_from_no_leading_slash_rejected_for_every_input_type() {
+        let expected: Vec<Result<String, JsonPointerError>> =
+            vec![Err(JsonPointerError::MissingLeadingSlash); 4];
+        let actual: Vec<Result<String, JsonPointerError>> = vec![
+            JsonPointer::try_from("a/b").map(|p| p.to_string()),
+            JsonPointer::try_from("a/b".to_string()).map(|p| p.to_string()),
+            JsonPointer::try_from("a/b".as_bytes()).map(|p| p.to_string()),
+            JsonPointer::try_from(b"a/b".to_vec()).map(|p| p.to_string()),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn try_from_no_leading_slash_checked_before_escapes() {
+        let expected = Err(JsonPointerError::MissingLeadingSlash);
+        let actual = JsonPointer::try_from("a~2").map(|p| p.to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn error_display_names_the_problem() {
+        let expected = [
+            "a non-empty JSON Pointer must start with /",
+            "invalid JSON Pointer escape: ~ must be followed by 0 or 1",
+            "JSON Pointer is not valid UTF-8",
+        ]
+        .map(str::to_string);
+        let actual = [
+            JsonPointerError::MissingLeadingSlash,
+            JsonPointerError::InvalidEscape,
+            JsonPointerError::InvalidUtf8,
+        ]
+        .map(|e| e.to_string());
+        assert_eq!(expected, actual);
     }
 
     #[test]
