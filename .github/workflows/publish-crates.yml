@@ -1,0 +1,28 @@
+# Publishes the library, the macro and the CLI to crates.io, in that order, through trusted publishing
+# (GitHub Actions OIDC): no long-lived token. Called by release.yml (dist's `publish-jobs`) on a tag push.
+name: Publish crates.io
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup update --no-self-update stable && rustup default stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked --package json-schema-rs --package json-schema-rs-macro --package jsonschemars
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

@@ -1,0 +1,47 @@
+# dist (https://github.com/axodotdev/cargo-dist) builds and publishes the `jsonschemars` CLI on a `v*` tag push:
+# `make release VERSION=x.y.z` pushes the tag, `make release_dry_run` builds the host's artifacts without publishing.
+# After changing this file, run `dist generate` to regenerate .github/workflows/release.yml.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+# 0.33.1, not 0.34.0: 0.34.0 writes custom jobs as `uses: $/.github/workflows/...`, which GitHub rejects.
+cargo-dist-version = "0.33.1"
+ci = "github"
+# Only the CLI ships (jsonschemars/Cargo.toml sets `dist = true`); the other crates with binaries are tooling.
+dist = false
+# Linux gnu and musl, macOS and Windows MSVC, each on x86_64 and aarch64.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
+]
+installers = ["shell", "powershell", "npm", "homebrew", "msi"]
+install-path = "CARGO_HOME"
+install-updater = false
+tap = "goddtriffin/homebrew-tap"
+# Before the GitHub Release: the Homebrew formula, npm, crates.io and the ghcr.io image.
+publish-jobs = ["homebrew", "./publish-npm", "./publish-crates", "./publish-docker"]
+# After it (they read the release's assets): winget and Scoop.
+post-announce-jobs = ["./publish-winget", "./publish-scoop"]
+# The tag push alone runs the workflow; pull requests never do.
+pr-run-mode = "skip"
+
+# Runners dist 0.33.1 would not pick: macOS 15 (dist 0.33.1 picks the older macos-14), and aarch64 Windows cross-compiled
+# with MSVC on a Windows runner (WiX builds its MSI there; dist's default is cargo-xwin on Linux).
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15-intel"
+aarch64-pc-windows-msvc = { runner = "windows-2022", host = "x86_64-pc-windows-msvc" }
+
+[dist.github-custom-job-permissions]
+"publish-npm" = { contents = "read", id-token = "write" }
+"publish-crates" = { contents = "read", id-token = "write" }
+"publish-docker" = { contents = "read", packages = "write" }
+"publish-winget" = {}
+"publish-scoop" = { contents = "read" }
