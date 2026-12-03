@@ -6,9 +6,9 @@
 
 use super::super::compiled::CompiledSchema;
 use super::super::error::{ValidationError, ValidationErrorKind};
-use super::super::eval::{EVALUATIONS, TraceRecord};
+use super::super::eval::{EVALUATIONS, Locator, TraceRecord};
 use super::{
-    Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit, TraceKind,
+    Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit, annotation,
     annotation_unit, basic, branch_unit, detailed, detailed_annotations, kept_annotations,
 };
 use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
@@ -58,9 +58,10 @@ fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: Outpu
                 valid: true,
                 errors: Vec::new(),
                 annotations: reference_trace(compiled, instance).map_or_else(Vec::new, |trace| {
+                    let locator: Locator<'_> = Locator::new(compiled, &trace);
                     kept_annotations(&trace)
                         .into_iter()
-                        .map(|(_, unit)| annotation_unit(unit))
+                        .map(|unit| annotation_unit(&locator, unit))
                         .collect()
                 }),
             }),
@@ -72,7 +73,7 @@ fn reference_evaluate(compiled: &CompiledSchema, instance: &Value, format: Outpu
                     valid: true,
                     ..branch_unit()
                 },
-                |trace| detailed_annotations(&trace),
+                |trace| detailed_annotations(&Locator::new(compiled, &trace)),
             )),
         },
         OutputFormat::Verbose => unreachable!("verbose has no two-pass reference"),
@@ -95,22 +96,10 @@ fn reference_annotations(
     if !valid {
         return compiled.validate_unlimited(instance).map(|()| Vec::new());
     }
+    let locator: Locator<'_> = Locator::new(compiled, &trace);
     Ok(kept_annotations(&trace)
         .into_iter()
-        .filter_map(|(_, unit)| match &unit.kind {
-            TraceKind::Annotation {
-                keyword,
-                value,
-                locations,
-            } => Some(Annotation {
-                keyword: keyword.to_string(),
-                keyword_location: locations.keyword_location.clone(),
-                absolute_keyword_location: locations.absolute_keyword_location.clone(),
-                instance_location: locations.instance_location.clone(),
-                value: value.clone(),
-            }),
-            TraceKind::Subschema { .. } | TraceKind::Error(_) | TraceKind::Pass(_) => None,
-        })
+        .filter_map(|unit| annotation(&locator, unit))
         .collect())
 }
 
