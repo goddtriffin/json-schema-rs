@@ -192,7 +192,8 @@ impl<I: Instance> Hash for JsonEqKey<'_, I> {
 /// The least common multiple of `numbers`, each taken as the decimal it was written as (DESIGN.md,
 /// *multipleOf*): a number is a multiple of every one of them exactly when it is a multiple of
 /// the result. When the result equals one of them, that one is returned as written. `None` for no
-/// numbers, a value that is not positive, or a result beyond `u128` digits.
+/// numbers, a value that is not positive, a result beyond `u128` digits, or one a
+/// [`serde_json::Number`] cannot hold exactly.
 pub(crate) fn least_common_multiple(numbers: &[&serde_json::Number]) -> Option<serde_json::Number> {
     let decimals: Vec<(u128, i64)> = numbers
         .iter()
@@ -221,6 +222,16 @@ pub(crate) fn least_common_multiple(numbers: &[&serde_json::Number]) -> Option<s
         Err(_) => return None,
     };
     let result: serde_json::Number = serde_json::from_str(&text).ok()?;
+    // Without `arbitrary_precision`, parsing rounds to the nearest `f64` (or a `u64` overflows
+    // into one): give no result rather than an inexact one.
+    let (mut mantissa, mut exponent): (u128, i64) = (lcm, scale);
+    while mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        exponent = exponent.checked_add(1)?;
+    }
+    if positive_decimal(&result) != Some((mantissa, exponent)) {
+        return None;
+    }
     Some(
         numbers
             .iter()
@@ -698,6 +709,41 @@ mod tests {
     fn least_common_multiple_rejects_a_non_positive_value() {
         let expected: Option<String> = None;
         let actual: Option<String> = lcm_of(&[json!(2), json!(-3)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// 17 · 1234567890123456789 = 20987654132098765413 overflows `u64`, and an `f64` would round
+    /// it.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn least_common_multiple_beyond_u64_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(17), json!(1_234_567_890_123_456_789_u64)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The exact result is 5250000000000000.7, which an `f64` rounds to 5250000000000001.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn least_common_multiple_beyond_f64_precision_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(0.300_000_000_000_000_04), json!(0.7)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn least_common_multiple_beyond_u64_is_exact() {
+        let expected: Option<String> = Some("20987654132098765413".to_string());
+        let actual: Option<String> = lcm_of(&[json!(17), json!(1_234_567_890_123_456_789_u64)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn least_common_multiple_beyond_f64_precision_is_exact() {
+        let expected: Option<String> = Some("5250000000000000.7".to_string());
+        let actual: Option<String> = lcm_of(&[json!(0.300_000_000_000_000_04), json!(0.7)]);
         assert_eq!(expected, actual);
     }
 
