@@ -78,8 +78,35 @@ struct Request<'r> {
 struct Flat<'r> {
     /// Contributing conjuncts in discovery order (seed first).
     conjuncts: Vec<Conjunct<'r>>,
+    /// Applied subschemas with nothing but annotations (an `allOf` branch such as
+    /// `{"examples": [...]}`), which shape nothing but whose annotations apply: each with the
+    /// number of conjuncts in `conjuncts` whose annotations apply that precede it in discovery
+    /// order. Not part of the node's identity (see [`Builder::flatten`]).
+    annotation_only: Vec<(usize, Conjunct<'r>)>,
     /// A `false` schema is part of the conjunction: nothing is valid.
     never: bool,
+}
+
+impl<'r> Flat<'r> {
+    /// The conjuncts whose annotations apply, in discovery order.
+    fn annotation_sources(&self) -> Vec<&Conjunct<'r>> {
+        let mut out: Vec<&Conjunct<'r>> =
+            Vec::with_capacity(self.conjuncts.len() + self.annotation_only.len());
+        let mut extra = self.annotation_only.iter().peekable();
+        for (index, c) in self
+            .conjuncts
+            .iter()
+            .filter(|c| !c.skips(skip::ANNOTATIONS))
+            .enumerate()
+        {
+            while let Some((_, a)) = extra.next_if(|(before, _)| *before <= index) {
+                out.push(a);
+            }
+            out.push(c);
+        }
+        out.extend(extra.map(|(_, a)| a));
+        out
+    }
 }
 
 /// Identity of a node: sorted conjunct keys plus the type mask.
@@ -352,6 +379,7 @@ fn walk_raw<'a>(
         };
         for keyword in ["then", "else"] {
             if dialect.keyword(keyword).is_some()
+                && has_if(s)
                 && let Some(value) = s.extensions.get(keyword)
             {
                 queue(value);
@@ -371,6 +399,13 @@ fn walk_raw<'a>(
             parameters.iter().for_each(&mut queue);
         }
     }
+}
+
+/// Whether `s` has `if`. Without it, `then` and `else` are ignored ([2020-12 core
+/// §10.2.2.2](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-10.2.2.2)),
+/// as in the validator, so they neither shape the type nor are parsed.
+fn has_if(s: &JsonSchema) -> bool {
+    s.extensions.contains_key("if")
 }
 
 /// The extension naming a subschema's type in an existing crate (see
@@ -793,9 +828,8 @@ impl<'r> Builder<'_, 'r> {
             });
         }
         let title: Option<String> = flat
-            .conjuncts
-            .iter()
-            .filter(|c| !c.skips(skip::ANNOTATIONS))
+            .annotation_sources()
+            .into_iter()
             .find_map(|c| non_empty(c.schema.title.as_deref()));
         if let Some(title) = title {
             let tier: NameTier = match self.settings.model_name_source {
@@ -840,48 +874,44 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// Expands `$ref` and `allOf` of the seed conjuncts into the full conjunction.
+    ///
+    /// A subschema reached with nothing but annotations (an `allOf` branch such as
+    /// `{"description": ...}`) shapes nothing, so it stays out of the node's identity: the
+    /// conjunction `{"allOf": [{"$ref": "#/$defs/Base"}, {"description": ...}]}` is `Base`'s
+    /// node, as `{"$ref": "#/$defs/Base", "description": ...}` is. Its annotations apply only
+    /// when a kept conjunct shares its *group* (the seed or `$ref` target it is reached from
+    /// through `allOf` and one-entry unions alone), the rule `$ref` siblings follow: annotations
+    /// beside a reference to another type do not change that type, while annotations among the
+    /// branches that shape this one describe it. The group's kept conjunct is in the node's
+    /// identity, and the branch is reached from it, so equal identities carry equal annotations.
     fn flatten(&self, seeds: Vec<Conjunct<'r>>) -> CodeGenResult<Flat<'r>> {
         let mut out: Vec<Conjunct<'r>> = Vec::new();
         let mut never: bool = false;
         let mut seen: HashSet<(usize, u8)> = HashSet::new();
-        let mut stack: Vec<(Conjunct<'r>, bool)> =
-            seeds.into_iter().rev().map(|c| (c, true)).collect();
-        while let Some((mut c, is_seed)) = stack.pop() {
+        // Annotation-only subschemas: the conjuncts kept before each whose annotations apply,
+        // the subschema, and its group.
+        let mut annotation_only: Vec<(usize, Conjunct<'r>, usize)> = Vec::new();
+        // Conjuncts kept so far whose annotations apply.
+        let mut annotated: usize = 0;
+        // Groups with a kept conjunct.
+        let mut shaped_groups: HashSet<usize> = HashSet::new();
+        let mut next_group: usize = seeds.len();
+        let mut stack: Vec<(Conjunct<'r>, bool, usize)> = seeds
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(group, c)| (c, true, group))
+            .collect();
+        while let Some((mut c, is_seed, group)) = stack.pop() {
             if !seen.insert(c.key()) {
                 continue;
             }
             let s: &'r JsonSchema = c.schema;
             let mut children: Vec<Conjunct<'r>> = Vec::new();
-            let mut had_ref: bool = false;
-            let mut drop_self: bool = false;
-            if let Some(ref_str) = s.ref_.as_deref()
-                && !c.skips(skip::REF)
-            {
-                had_ref = true;
-                let resolved = self.registry.resolve(c.scope, ref_str).map_err(|e| {
-                    CodeGenError::RefResolution {
-                        ref_str: ref_str.to_string(),
-                        reason: e.to_string(),
-                    }
-                })?;
-                match resolved.schema {
-                    SchemaRef::Bool(true) => {}
-                    SchemaRef::Bool(false) => never = true,
-                    SchemaRef::Object(target) => children.push(Conjunct {
-                        schema: target,
-                        scope: self.registry.enter(resolved.scope, target),
-                        pointer: resolved
-                            .pointer
-                            .iter()
-                            .fold(String::new(), |p, t| pointer_push(&p, t)),
-                        skip: c.skip & skip::ANNOTATIONS,
-                    }),
-                }
-                if self.registry.dialect(c.scope).ref_siblings == RefSiblings::Ignored {
-                    drop_self = true;
-                }
-                c.skip |= skip::REF;
-            }
+            let (had_ref, drop_self): (bool, bool) =
+                self.expand_ref(&mut c, &mut children, &mut never)?;
+            // Leading entries of `children` that are `$ref` targets (each starts a group).
+            let ref_children: usize = children.len();
             if let Some(ref all_of) = s.all_of
                 && !c.skips(skip::ALL_OF)
                 && !drop_self
@@ -916,17 +946,81 @@ impl<'r> Builder<'_, 'r> {
                         && asserts_beyond_shape(s, self.registry.dialect(c.scope)))
                     || (self.rust_types && s.extensions.contains_key(RUST_TYPE)));
             if keep {
+                if !c.skips(skip::ANNOTATIONS) {
+                    annotated += 1;
+                }
+                shaped_groups.insert(group);
                 out.push(c);
+            } else if !drop_self
+                && !had_ref
+                && !c.skips(skip::ANNOTATIONS)
+                && has_annotations(s, id_annotation(&c, self.registry))
+            {
+                annotation_only.push((annotated, c, group));
             }
-            for child in children.into_iter().rev() {
-                stack.push((child, false));
+            for (i, child) in children.into_iter().enumerate().rev() {
+                let child_group: usize = if i < ref_children {
+                    next_group += 1;
+                    next_group
+                } else {
+                    group
+                };
+                stack.push((child, false, child_group));
             }
         }
+        // Only conjuncts whose annotations are skipped are dropped, so `annotation_only`'s
+        // positions stay right.
         drop_redundant_type_conjuncts(&mut out, self.registry);
         Ok(Flat {
             conjuncts: out,
+            annotation_only: annotation_only
+                .into_iter()
+                .filter(|(_, _, group)| shaped_groups.contains(group))
+                .map(|(before, c, _)| (before, c))
+                .collect(),
             never,
         })
+    }
+
+    /// Pushes the target of `c`'s `$ref` (unless consumed) onto `children` and marks the keyword
+    /// consumed; sets `never` for a `false` target. Returns whether `c` has a `$ref` and whether
+    /// its dialect then ignores `c`'s other keywords.
+    fn expand_ref(
+        &self,
+        c: &mut Conjunct<'r>,
+        children: &mut Vec<Conjunct<'r>>,
+        never: &mut bool,
+    ) -> CodeGenResult<(bool, bool)> {
+        let s: &'r JsonSchema = c.schema;
+        let Some(ref_str) = s.ref_.as_deref() else {
+            return Ok((false, false));
+        };
+        if c.skips(skip::REF) {
+            return Ok((false, false));
+        }
+        let resolved =
+            self.registry
+                .resolve(c.scope, ref_str)
+                .map_err(|e| CodeGenError::RefResolution {
+                    ref_str: ref_str.to_string(),
+                    reason: e.to_string(),
+                })?;
+        match resolved.schema {
+            SchemaRef::Bool(true) => {}
+            SchemaRef::Bool(false) => *never = true,
+            SchemaRef::Object(target) => children.push(Conjunct {
+                schema: target,
+                scope: self.registry.enter(resolved.scope, target),
+                pointer: resolved
+                    .pointer
+                    .iter()
+                    .fold(String::new(), |p, t| pointer_push(&p, t)),
+                skip: c.skip & skip::ANNOTATIONS,
+            }),
+        }
+        let drop_self: bool = self.registry.dialect(c.scope).ref_siblings == RefSiblings::Ignored;
+        c.skip |= skip::REF;
+        Ok((true, drop_self))
     }
 
     /// Pushes the entry of each one-entry `anyOf` / `oneOf` of `c` onto `children` and marks the
@@ -1010,21 +1104,17 @@ impl<'r> Builder<'_, 'r> {
         let numbers: NumberConstraints = match node {
             TypeNode::Integer(..) | TypeNode::Number => {
                 let f: Facts<'r> = facts();
-                let mut multiples: Vec<&serde_json::Number> = flat
+                let multiples: Vec<&serde_json::Number> = flat
                     .conjuncts
                     .iter()
                     .filter_map(|c| c.schema.multiple_of.as_ref())
                     .collect();
-                multiples.dedup_by(|a, b| number::cmp_num(a, b) == Ordering::Equal);
                 NumberConstraints {
                     minimum: f.lower,
                     maximum: f.upper,
                     exclusive_minimum: f.exclusive_lower,
                     exclusive_maximum: f.exclusive_upper,
-                    multiple_of: match multiples.as_slice() {
-                        [one] => Some((*one).clone()),
-                        _ => None,
-                    },
+                    multiple_of: number::least_common_multiple(&multiples),
                 }
             }
             _ => NumberConstraints::default(),
@@ -1841,9 +1931,8 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
                 .and_then(|c| definition_name(&c.pointer))
         })
         .or_else(|| {
-            flat.conjuncts
-                .iter()
-                .filter(|c| !c.skips(skip::ANNOTATIONS))
+            flat.annotation_sources()
+                .into_iter()
                 .find_map(|c| non_empty(c.schema.title.as_deref()))
         })
         .unwrap_or_else(|| "Root".to_string())
@@ -1948,9 +2037,8 @@ fn parent_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> S
                 .and_then(|c| definition_name(&c.pointer))
         })
         .or_else(|| {
-            flat.conjuncts
-                .iter()
-                .filter(|c| !c.skips(skip::ANNOTATIONS))
+            flat.annotation_sources()
+                .into_iter()
                 .find_map(|c| non_empty(c.schema.title.as_deref()))
         })
         .or_else(|| context.key_name.clone())
@@ -1996,8 +2084,7 @@ fn shapes_besides_type_and_const(s: &JsonSchema, skip_bits: u8) -> bool {
         || (s.one_of.is_some() && !skipped(skip::ONE_OF))
         || (s.ref_.is_some() && !skipped(skip::REF))
         || (s.all_of.is_some() && !skipped(skip::ALL_OF))
-        || s.extensions.contains_key("then")
-        || s.extensions.contains_key("else")
+        || (has_if(s) && (s.extensions.contains_key("then") || s.extensions.contains_key("else")))
         || s.extensions.contains_key("patternProperties")
 }
 
@@ -2176,15 +2263,12 @@ fn first_union<'r>(flat: &Flat<'r>) -> Option<(usize, UnionKind, &'r [Schema])> 
     })
 }
 
-/// The first non-empty value of each annotation, in conjunction order (the id as each
+/// Each annotation across the conjunction: every conjunct's `examples`, in conjunction order;
+/// `deprecated` per [`merge_deprecated`]; the first non-empty value of the others (the id as each
 /// conjunct's dialect spells it); `default` only with `defaults`.
 fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> Annotations {
     let mut a: Annotations = Annotations::default();
-    for c in flat
-        .conjuncts
-        .iter()
-        .filter(|c| !c.skips(skip::ANNOTATIONS))
-    {
+    for c in flat.annotation_sources() {
         let s: &JsonSchema = c.schema;
         if a.title.is_none() {
             a.title = non_empty(s.title.as_deref());
@@ -2195,12 +2279,12 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
         if a.comment.is_none() {
             a.comment.clone_from(&s.comment);
         }
-        if a.examples.is_none() {
-            a.examples.clone_from(&s.examples);
+        if let Some(examples) = &s.examples {
+            a.examples
+                .get_or_insert_with(Vec::new)
+                .extend(examples.iter().cloned());
         }
-        if a.deprecated.is_none() {
-            a.deprecated = s.deprecated;
-        }
+        a.deprecated = merge_deprecated(a.deprecated, s.deprecated);
         if a.id.is_none() {
             a.id = id_annotation(c, registry).map(str::to_string);
         }
@@ -2209,6 +2293,17 @@ fn annotations_of(flat: &Flat<'_>, registry: &Registry<'_>, defaults: bool) -> A
         }
     }
     a
+}
+
+/// `deprecated` across a conjunction: `true` when any conjunct says `true` ([2020-12 validation
+/// §9.3](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.3)),
+/// else the first value given.
+fn merge_deprecated(so_far: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (so_far, next) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    }
 }
 
 /// One property of an object node, merged across the conjunction.
@@ -2361,9 +2456,7 @@ impl<'r> Facts<'r> {
                         if entry.description.is_none() {
                             entry.description = non_empty(p.description.as_deref());
                         }
-                        if entry.deprecated.is_none() {
-                            entry.deprecated = p.deprecated;
-                        }
+                        entry.deprecated = merge_deprecated(entry.deprecated, p.deprecated);
                         entry.conjuncts.push(Conjunct {
                             schema: p,
                             scope: c.scope,
@@ -2449,7 +2542,7 @@ impl<'r> Facts<'r> {
         // it takes what the base gives any key it does not name (`additionalProperties`, else any
         // value); when the base forbids such keys, it is no field at all.
         for c in &flat.conjuncts {
-            if registry.dialect(c.scope).keyword("then").is_none() {
+            if registry.dialect(c.scope).keyword("then").is_none() || !has_if(c.schema) {
                 continue;
             }
             let s: &'r JsonSchema = c.schema;

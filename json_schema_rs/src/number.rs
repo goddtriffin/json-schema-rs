@@ -189,9 +189,99 @@ impl<I: Instance> Hash for JsonEqKey<'_, I> {
     }
 }
 
+/// The least common multiple of `numbers`, each taken as the decimal it was written as (DESIGN.md,
+/// *multipleOf*): a number is a multiple of every one of them exactly when it is a multiple of
+/// the result. When the result equals one of them, that one is returned as written. `None` for no
+/// numbers, a value that is not positive, a result beyond `u128` digits, or one a
+/// [`serde_json::Number`] cannot hold exactly.
+pub(crate) fn least_common_multiple(numbers: &[&serde_json::Number]) -> Option<serde_json::Number> {
+    let decimals: Vec<(u128, i64)> = numbers
+        .iter()
+        .map(|n| positive_decimal(n))
+        .collect::<Option<_>>()?;
+    let scale: i64 = decimals.iter().map(|&(_, exponent)| exponent).min()?;
+    let mut lcm: u128 = 1;
+    for &(mantissa, exponent) in &decimals {
+        let shift: u32 = u32::try_from(exponent - scale).ok()?;
+        let scaled: u128 = mantissa.checked_mul(10_u128.checked_pow(shift)?)?;
+        lcm = (lcm / gcd(lcm, scaled)).checked_mul(scaled)?;
+    }
+    let digits: String = lcm.to_string();
+    let text: String = match usize::try_from(scale.unsigned_abs()) {
+        Ok(zeros) if scale >= 0 => format!("{digits}{}", "0".repeat(zeros)),
+        Ok(places) => {
+            let padded: String = format!("{digits:0>width$}", width = places + 1);
+            let (whole, fraction) = padded.split_at(padded.len() - places);
+            let fraction: &str = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        Err(_) => return None,
+    };
+    let result: serde_json::Number = serde_json::from_str(&text).ok()?;
+    // Without `arbitrary_precision`, parsing rounds to the nearest `f64` (or a `u64` overflows
+    // into one): give no result rather than an inexact one.
+    let (mut mantissa, mut exponent): (u128, i64) = (lcm, scale);
+    while mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        exponent = exponent.checked_add(1)?;
+    }
+    if positive_decimal(&result) != Some((mantissa, exponent)) {
+        return None;
+    }
+    Some(
+        numbers
+            .iter()
+            .find(|n| cmp_num(n, &result) == Ordering::Equal)
+            .map_or(result, |n| (*n).clone()),
+    )
+}
+
+/// `n` as `mantissa · 10^exponent` with a mantissa not divisible by 10, from the decimal it is
+/// written as; `None` unless it is positive and the mantissa fits in `u128`.
+fn positive_decimal(n: &serde_json::Number) -> Option<(u128, i64)> {
+    let text: String = n.to_string();
+    let (written, mut exponent): (&str, i64) = match text.split_once(['e', 'E']) {
+        Some((written, exponent)) => (written, exponent.parse().ok()?),
+        None => (text.as_str(), 0),
+    };
+    let (whole, fraction): (&str, &str) = written.split_once('.').unwrap_or((written, ""));
+    if !whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut mantissa: u128 = format!("{whole}{fraction}").parse().ok()?;
+    exponent = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    if mantissa == 0 {
+        return None;
+    }
+    while mantissa.is_multiple_of(10) {
+        mantissa /= 10;
+        exponent = exponent.checked_add(1)?;
+    }
+    Some((mantissa, exponent))
+}
+
+/// Greatest common divisor (Euclid).
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{JsonEqKey, cmp_num, is_integer, is_multiple_of, json_equal, json_hash};
+    use super::{
+        JsonEqKey, cmp_num, is_integer, is_multiple_of, json_equal, json_hash,
+        least_common_multiple,
+    };
     use crate::json_schema::IntegerSemantics;
     use serde_json::{Number, Value, json};
     use std::cmp::Ordering;
@@ -551,6 +641,116 @@ mod tests {
             values.iter().map(JsonEqKey).collect();
         let expected: usize = 1;
         let actual: usize = set.len();
+        assert_eq!(expected, actual);
+    }
+
+    fn lcm_of(values: &[Value]) -> Option<String> {
+        let numbers: Vec<&Number> = values.iter().filter_map(Value::as_number).collect();
+        least_common_multiple(&numbers).map(|n| n.to_string())
+    }
+
+    #[test]
+    fn least_common_multiple_of_integers() {
+        let expected: Option<String> = Some("12".to_string());
+        let actual: Option<String> = lcm_of(&[json!(4), json!(6)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_keeps_a_value_that_divides_by_the_others() {
+        let expected: Option<String> = Some("4".to_string());
+        let actual: Option<String> = lcm_of(&[json!(2), json!(4), json!(2)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_one_value_is_itself() {
+        let expected: Option<String> = Some("0.1".to_string());
+        let actual: Option<String> = lcm_of(&[json!(0.1)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_decimals_is_exact() {
+        let expected: Option<String> = Some("1.5".to_string());
+        let actual: Option<String> = lcm_of(&[json!(0.5), json!(0.3)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_decimal_and_integer() {
+        let expected: Option<String> = Some("6".to_string());
+        let actual: Option<String> = lcm_of(&[json!(1.5), json!(2)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_decimals_with_a_whole_result() {
+        let expected: Option<String> = Some("1".to_string());
+        let actual: Option<String> = lcm_of(&[json!(0.2), json!(0.5)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_large_powers_of_ten() {
+        let expected: Option<String> = Some("600".to_string());
+        let actual: Option<String> = lcm_of(&[json!(200), json!(300)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_of_none_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_rejects_a_non_positive_value() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(2), json!(-3)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// 17 · 1234567890123456789 = 20987654132098765413 overflows `u64`, and an `f64` would round
+    /// it.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn least_common_multiple_beyond_u64_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(17), json!(1_234_567_890_123_456_789_u64)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The exact result is 5250000000000000.7, which an `f64` rounds to 5250000000000001.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn least_common_multiple_beyond_f64_precision_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(0.300_000_000_000_000_04), json!(0.7)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn least_common_multiple_beyond_u64_is_exact() {
+        let expected: Option<String> = Some("20987654132098765413".to_string());
+        let actual: Option<String> = lcm_of(&[json!(17), json!(1_234_567_890_123_456_789_u64)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn least_common_multiple_beyond_f64_precision_is_exact() {
+        let expected: Option<String> = Some("5250000000000000.7".to_string());
+        let actual: Option<String> = lcm_of(&[json!(0.300_000_000_000_000_04), json!(0.7)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn least_common_multiple_beyond_u128_is_none() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = lcm_of(&[json!(1e-300), json!(1e300)]);
         assert_eq!(expected, actual);
     }
 }

@@ -780,8 +780,9 @@ Spec: [2020-12 core §10.2.2.1–3](https://json-schema.org/draft/2020-12/draft-
 
 - **Validator:** `if` is evaluated in the verdict mode (its errors are never reported); `then` applies when
   it passes, `else` otherwise, and a missing branch passes. `if`'s annotations count for `unevaluated*`
-  only when it passes. `then` / `else` without `if` do nothing (in codegen they still shape the type;
-  known gap: [#434](https://github.com/goddtriffin/json-schema-rs/issues/434)).
+  only when it passes. `then` / `else` without `if` do nothing, in codegen too
+  ([§10.2.2.2](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-10.2.2.2)):
+  they are not parsed and shape no type.
 - **Codegen: branches add optional fields.** `then` and `else` hold conditionally, so the properties they
   add are optional fields (their `required` does not apply) and the type keeps every field while accepting
   every valid instance. `if` itself adds nothing.
@@ -1341,9 +1342,12 @@ The test is exact, never an epsilon:
   rules).
 - **Codegen.** `multipleOf` does not change the emitted type; the generated type checks it (see
   [Self-validating types](#self-validating-types)). A constrained newtype's `#[json_schema(...)]`
-  attributes carry it only when the conjunction has one value for it; two different values have no
-  single keyword that states both, so the attribute is left out (typify merges by LCM) and schema
-  generation loses both (known gap: [#437](https://github.com/goddtriffin/json-schema-rs/issues/437)).
+  attributes carry one value: across a conjunction, the least common multiple of its values, in the same
+  exact decimal arithmetic (`4` and `6` give `12`, `0.5` and `0.3` give `1.5`; typify merges the same way).
+  A number is a multiple of each value exactly when it is a multiple of their LCM, so schema generation
+  keeps the constraint. When the LCM does not fit in `u128` digits, or a `serde_json::Number` cannot hold it
+  exactly (beyond `u64` or `f64` precision without `arbitrary-precision`), the attribute is left out rather
+  than rounded; the self-validating type still checks every value.
 
 ### Strings
 
@@ -1621,10 +1625,29 @@ still stored).
 | `readOnly`, `writeOnly` | 7 and later |
 | `deprecated` | 2019-09 and later |
 
-Across an `allOf`, codegen takes each annotation from the first schema of the conjunction that has one. Draft
-7 says multiple `examples` that apply to one instance form a flat array; codegen does not merge them and keeps
-only the first conjunct's `examples` (known gap:
-[#437](https://github.com/goddtriffin/json-schema-rs/issues/437)). In deduplication, `DedupeMode::Full`
+Across an `allOf` (and a `$ref` target), codegen collects the annotations of every applied subschema,
+as [2020-12 core §7.7.1](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-7.7.1)
+collects them. A `$ref` names a shared type, so annotations beside it do not re-annotate that type, and a
+branch with nothing but annotations (`{"examples": [...]}`) follows the same rule: it is never part of a
+type's identity, and it applies only beside a branch that shapes the type without a `$ref` in between.
+`{"allOf": [{"$ref": "#/$defs/Base"}, {"description": ...}]}` is plain `Base`, exactly like
+`{"$ref": "#/$defs/Base", "description": ...}`; `Base`'s own annotation-only branches describe it wherever
+it is referenced. Giving each annotated use its own type instead would split one definition into
+renamed copies (`Base0`, `Base1`, ...) that hold the same values, and a title on such a branch cannot
+name a shared type without that split, so it names nothing there.
+
+- `examples`: every subschema's values, concatenated in conjunction order with duplicates kept, the flat array
+  draft 7 ([§10.4](https://json-schema.org/draft-07/draft-handrews-json-schema-validation-01.html#rfc.section.10.4))
+  asks for.
+- `deprecated`: `true` when any subschema says `true`
+  ([2020-12 validation §9.3](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.3)),
+  for types and for a property declared in several conjuncts.
+- `title`, `description`, `$comment`, `default`, `$id`: one value each, and the specification does not say which
+  wins when subschemas disagree. Codegen takes the first in conjunction order (discovery order: the schema
+  itself, then its `$ref` target and `allOf` branches depth first), so the result is deterministic and the
+  outermost schema's wording wins.
+
+In deduplication, `DedupeMode::Full`
 compares every annotation and `Functional` only `title` (see [Codegen](#codegen)); a schema `default` that
 becomes an `impl Default` always takes part.
 
