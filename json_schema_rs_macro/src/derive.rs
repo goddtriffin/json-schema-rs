@@ -2,6 +2,7 @@
 //! it, from its shape and its `serde` and `json_schema` attributes.
 
 use crate::rename_rule::rename_rule_from_attrs;
+use crate::settings::one_of;
 use json_schema_rs::sanitizers::RenameRule;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -65,112 +66,461 @@ fn replace_self(ty: &Type, name: &Ident) -> Type {
     ty
 }
 
-fn container_title(attrs: &[Attribute]) -> SynResult<Option<String>> {
+/// The type of value a `#[json_schema(...)]` key takes.
+#[derive(Debug, Clone, Copy)]
+enum ValueKind {
+    /// `key = "..."`.
+    String,
+    /// `key`, `key = true` or `key = false`.
+    Flag,
+    /// `key = N`, a non-negative integer literal.
+    Count,
+    /// `key = N`, an integer or float literal, optionally negated.
+    Number,
+    /// `key = <literal>`, a string, boolean, integer or float literal.
+    Default,
+    /// `key = <JSON literal>`, read by [`variant_value_tokens`].
+    Json,
+}
+
+const CONTAINER_KEYS: [(&str, ValueKind); 5] = [
+    ("crate", ValueKind::String),
+    ("id", ValueKind::String),
+    ("title", ValueKind::String),
+    ("description", ValueKind::String),
+    ("comment", ValueKind::String),
+];
+
+const NEWTYPE_KEYS: [(&str, ValueKind); 13] = [
+    ("crate", ValueKind::String),
+    ("id", ValueKind::String),
+    ("title", ValueKind::String),
+    ("description", ValueKind::String),
+    ("comment", ValueKind::String),
+    ("minimum", ValueKind::Number),
+    ("maximum", ValueKind::Number),
+    ("exclusive_minimum", ValueKind::Number),
+    ("exclusive_maximum", ValueKind::Number),
+    ("multiple_of", ValueKind::Number),
+    ("min_length", ValueKind::Count),
+    ("max_length", ValueKind::Count),
+    ("pattern", ValueKind::String),
+];
+
+const ENUM_KEYS: [(&str, ValueKind); 7] = [
+    ("crate", ValueKind::String),
+    ("id", ValueKind::String),
+    ("title", ValueKind::String),
+    ("description", ValueKind::String),
+    ("comment", ValueKind::String),
+    ("one_of", ValueKind::Flag),
+    ("flatten_single_entry", ValueKind::Flag),
+];
+
+const FIELD_KEYS: [(&str, ValueKind); 17] = [
+    ("required", ValueKind::Flag),
+    ("with", ValueKind::String),
+    ("schema_with", ValueKind::String),
+    ("description", ValueKind::String),
+    ("default", ValueKind::Default),
+    ("deprecated", ValueKind::Flag),
+    ("minimum", ValueKind::Number),
+    ("maximum", ValueKind::Number),
+    ("exclusive_minimum", ValueKind::Number),
+    ("exclusive_maximum", ValueKind::Number),
+    ("multiple_of", ValueKind::Number),
+    ("min_length", ValueKind::Count),
+    ("max_length", ValueKind::Count),
+    ("pattern", ValueKind::String),
+    ("min_items", ValueKind::Count),
+    ("max_items", ValueKind::Count),
+    ("unique_items", ValueKind::Flag),
+];
+
+/// Where a `#[json_schema(...)]` attribute sits, which decides the keys it takes: exactly the
+/// keys the derive reads there, so a misspelled key or one that would do nothing is an error
+/// instead of a schema silently missing a keyword.
+#[derive(Debug, Clone, Copy)]
+enum Position {
+    /// A struct with named fields, a tuple struct or a unit struct.
+    Struct,
+    /// A newtype struct or a `#[serde(transparent)]` struct.
+    Newtype,
+    Enum,
+    /// A type serde reads through `#[serde(from)]` / `#[serde(try_from)]`: its schema is the
+    /// source type's, so nothing but `crate` applies.
+    Forwarded,
+    /// A named field of a struct or of a struct variant.
+    Field,
+    /// The field of a newtype or `#[serde(transparent)]` struct: the struct carries its keys.
+    NewtypeField,
+    /// A field of a tuple struct.
+    TupleField,
+    /// A field of a newtype or tuple variant.
+    VariantField,
+    Variant,
+}
+
+impl Position {
+    fn keys(self) -> &'static [(&'static str, ValueKind)] {
+        match self {
+            Position::Struct => &CONTAINER_KEYS,
+            Position::Newtype => &NEWTYPE_KEYS,
+            Position::Enum => &ENUM_KEYS,
+            Position::Forwarded => &[("crate", ValueKind::String)],
+            Position::Field => &FIELD_KEYS,
+            Position::NewtypeField | Position::TupleField => &[],
+            Position::VariantField => &[("with", ValueKind::String)],
+            Position::Variant => &[("value", ValueKind::Json)],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Position::Struct => "a struct",
+            Position::Newtype => "a newtype struct",
+            Position::Enum => "an enum",
+            Position::Forwarded => "a type with `#[serde(from)]` or `#[serde(try_from)]`",
+            Position::Field => "a field",
+            Position::NewtypeField => {
+                "the field of a newtype or transparent struct, which takes no keys (put them on the struct)"
+            }
+            Position::TupleField => "a tuple struct field, which takes no keys",
+            Position::VariantField => "a tuple variant's field",
+            Position::Variant => "an enum variant",
+        }
+    }
+}
+
+/// The error for the key `key`, which `position` does not take: the keys it does take and,
+/// for a likely typo, the closest of them.
+fn unknown_key(key: &Ident, position: Position) -> Error {
+    let written: String = key.unraw().to_string();
+    let names: Vec<&str> = position.keys().iter().map(|(name, _)| *name).collect();
+    let message: String = if names.is_empty() {
+        format!("unknown json_schema key `{written}` on {}", position.name())
+    } else {
+        let suggestion: String = closest_key(&written, &names)
+            .map_or_else(String::new, |name: &str| {
+                format!(" (did you mean `{name}`?)")
+            });
+        format!(
+            "unknown json_schema key `{written}` on {}{suggestion}; expected {}",
+            position.name(),
+            one_of(&names)
+        )
+    };
+    Error::new_spanned(key, message)
+}
+
+/// The name in `names` nearest to `written` by [`edit_distance`] (the first on a tie), if it is
+/// near enough to be a typo of it: at most one edit per three characters.
+fn closest_key<'a>(written: &str, names: &[&'a str]) -> Option<&'a str> {
+    let limit: usize = written.chars().count().max(3) / 3;
+    names
+        .iter()
+        .map(|name: &&str| (edit_distance(written, name), *name))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+/// The optimal string alignment distance between `a` and `b`: the fewest insertions, deletions,
+/// substitutions and swaps of two adjacent characters that turn one into the other.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    // Rows i - 2, i - 1 and i of the distance table.
+    let mut before: Vec<usize> = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current: Vec<usize> = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        current[0] = i;
+        for j in 1..=b.len() {
+            let cost: usize = usize::from(a[i - 1] != b[j - 1]);
+            let mut distance: usize = (previous[j] + 1)
+                .min(current[j - 1] + 1)
+                .min(previous[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                distance = distance.min(before[j - 2] + 1);
+            }
+            current[j] = distance;
+        }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+/// The arguments of one `#[json_schema(...)]` attribute.
+fn json_schema_metas(attr: &Attribute) -> SynResult<Punctuated<Meta, Token![,]>> {
+    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+}
+
+/// The `key` argument of the `#[json_schema(...)]` attributes in `attrs`, if present (a key
+/// appears at most once: [`check_attrs`] rejects a repeat).
+fn json_schema_arg(attrs: &[Attribute], key: &str) -> SynResult<Option<Meta>> {
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("title") {
-                continue;
-            }
-            let syn::Expr::Lit(expr_lit) = nv.value else {
-                continue;
-            };
-            let syn::Lit::Str(s) = expr_lit.lit else {
-                continue;
-            };
-            return Ok(Some(s.value()));
+        if let Some(meta) = json_schema_metas(attr)?
+            .into_iter()
+            .find(|meta: &Meta| meta.path().is_ident(key))
+        {
+            return Ok(Some(meta));
         }
     }
     Ok(None)
 }
 
-fn container_id(attrs: &[Attribute]) -> SynResult<Option<String>> {
+/// An error at `meta`'s value (or at `meta` when it has none).
+fn value_error(meta: &Meta, message: String) -> Error {
+    match meta {
+        Meta::NameValue(nv) => Error::new_spanned(&nv.value, message),
+        Meta::Path(_) | Meta::List(_) => Error::new_spanned(meta, message),
+    }
+}
+
+/// The string literal of `key = "..."`.
+fn string_value<'a>(meta: &'a Meta, key: &str) -> SynResult<&'a LitStr> {
+    if let Meta::NameValue(nv) = meta
+        && let Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(lit), ..
+        }) = &nv.value
+    {
+        return Ok(lit);
+    }
+    Err(value_error(
+        meta,
+        format!("json_schema({key} = ...) requires a string literal"),
+    ))
+}
+
+/// The boolean of a flag: the bare `key` means true, `key = true` or `key = false` says which,
+/// and any other form (`key = "yes"`, `key(...)`) is an error.
+fn flag_value(meta: &Meta, key: &str) -> SynResult<bool> {
+    match meta {
+        Meta::Path(_) => Ok(true),
+        Meta::NameValue(nv) => match &nv.value {
+            Expr::Lit(syn::ExprLit {
+                lit: Lit::Bool(b), ..
+            }) => Ok(b.value()),
+            other => Err(Error::new_spanned(
+                other,
+                format!("json_schema({key} = ...) requires a boolean literal (true or false)"),
+            )),
+        },
+        Meta::List(list) => Err(Error::new_spanned(
+            list,
+            format!("json_schema({key}) takes no arguments; write `{key}` or `{key} = true`"),
+        )),
+    }
+}
+
+/// The non-negative integer of `key = N`.
+fn count_value(meta: &Meta, key: &str) -> SynResult<u64> {
+    if let Meta::NameValue(nv) = meta
+        && let Expr::Lit(syn::ExprLit {
+            lit: Lit::Int(lit), ..
+        }) = &nv.value
+    {
+        return lit.base10_parse();
+    }
+    Err(value_error(
+        meta,
+        format!("json_schema({key} = ...) requires a non-negative integer literal"),
+    ))
+}
+
+/// The integer or float literal of `key = N`, optionally negated, as written.
+fn number_value(meta: &Meta, key: &str) -> SynResult<NumericLiteral> {
+    match meta {
+        Meta::NameValue(nv) => numeric_literal(&nv.value, key),
+        Meta::Path(_) | Meta::List(_) => Err(value_error(
+            meta,
+            format!("json_schema({key} = ...) requires an integer or float literal"),
+        )),
+    }
+}
+
+/// `default = <literal>` as a constant expression of the library's `DefaultLiteral`: a
+/// string, a boolean, or an integer or float literal (optionally negated), kept exact
+/// (`18446744073709551615`, `-5`, `2.5`).
+fn default_value(meta: &Meta) -> SynResult<TokenStream2> {
+    let support: TokenStream2 = support();
+    let error = || {
+        value_error(
+            meta,
+            "json_schema(default = ...) requires a string, integer, float, or bool literal"
+                .to_string(),
+        )
+    };
+    let Meta::NameValue(nv) = meta else {
+        return Err(error());
+    };
+    let expr: &Expr = &nv.value;
+    if let Expr::Lit(expr_lit) = expr {
+        match &expr_lit.lit {
+            Lit::Str(lit) => return Ok(quote! { #support::DefaultLiteral::String(#lit) }),
+            Lit::Bool(lit) => return Ok(quote! { #support::DefaultLiteral::Bool(#lit) }),
+            _ => {}
+        }
+    }
+    let number: TokenStream2 = numeric_literal(expr, "default")
+        .map_err(|_| error())?
+        .to_literal_tokens();
+    Ok(quote! { #support::DefaultLiteral::Number(#number) })
+}
+
+/// Checks that `meta`'s value has the type `kind` asks for.
+fn check_value(meta: &Meta, key: &str, kind: ValueKind) -> SynResult<()> {
+    match kind {
+        ValueKind::String => string_value(meta, key).map(drop),
+        ValueKind::Flag => flag_value(meta, key).map(drop),
+        ValueKind::Count => count_value(meta, key).map(drop),
+        ValueKind::Number => number_value(meta, key).map(drop),
+        ValueKind::Default => default_value(meta).map(drop),
+        ValueKind::Json => Ok(()),
+    }
+}
+
+/// Add `error` to `errors`, the errors found so far (each becomes its own compile error).
+fn push_error(errors: &mut Option<Error>, error: Error) {
+    match errors {
+        Some(all) => all.combine(error),
+        None => *errors = Some(error),
+    }
+}
+
+/// Checks the `#[json_schema(...)]` attributes in `attrs` at `position`: each key is one the
+/// position takes (at its span otherwise), appears once, and has a value of its type.
+fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Error>) {
+    let mut seen: Vec<Ident> = Vec::new();
     for attr in attrs {
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("id") {
+        let metas: Punctuated<Meta, Token![,]> = match json_schema_metas(attr) {
+            Ok(metas) => metas,
+            Err(error) => {
+                push_error(errors, error);
                 continue;
             }
-            let syn::Expr::Lit(expr_lit) = nv.value else {
+        };
+        for meta in &metas {
+            let Some(key) = meta.path().get_ident() else {
+                push_error(
+                    errors,
+                    Error::new_spanned(meta.path(), "expected a json_schema key, not a path"),
+                );
                 continue;
             };
-            let syn::Lit::Str(s) = expr_lit.lit else {
+            let Some((name, kind)) = position
+                .keys()
+                .iter()
+                .find(|(name, _)| key == name)
+                .copied()
+            else {
+                push_error(errors, unknown_key(key, position));
                 continue;
             };
-            return Ok(Some(s.value()));
+            if seen.contains(key) {
+                push_error(
+                    errors,
+                    Error::new_spanned(key, format!("json_schema key `{name}` given twice")),
+                );
+                continue;
+            }
+            seen.push(key.clone());
+            if let Err(error) = check_value(meta, name, kind) {
+                push_error(errors, error);
+            }
         }
     }
-    Ok(None)
+}
+
+/// Checks every `#[json_schema(...)]` attribute of `input` (container, fields, variants) against
+/// the keys its position takes, reporting every problem at once.
+fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
+    let mut errors: Option<Error> = None;
+    let forwarded: bool = serde_str(&input.attrs, "from")?.is_some()
+        || serde_str(&input.attrs, "try_from")?.is_some();
+    match &input.data {
+        syn::Data::Struct(data_struct) => {
+            let newtype: bool = serde_flag(&input.attrs, "transparent")?
+                || matches!(&data_struct.fields, Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1);
+            let container: Position = if forwarded {
+                Position::Forwarded
+            } else if newtype {
+                Position::Newtype
+            } else {
+                Position::Struct
+            };
+            check_attrs(&input.attrs, container, &mut errors);
+            let field_position: Position = match &data_struct.fields {
+                _ if newtype => Position::NewtypeField,
+                Fields::Unnamed(_) => Position::TupleField,
+                Fields::Named(_) | Fields::Unit => Position::Field,
+            };
+            for field in &data_struct.fields {
+                check_attrs(&field.attrs, field_position, &mut errors);
+            }
+        }
+        syn::Data::Enum(data_enum) => {
+            let container: Position = if forwarded {
+                Position::Forwarded
+            } else {
+                Position::Enum
+            };
+            check_attrs(&input.attrs, container, &mut errors);
+            for variant in &data_enum.variants {
+                if let Err(error) = variant_value_tokens(variant) {
+                    push_error(&mut errors, error);
+                }
+                let field_position: Position = match &variant.fields {
+                    Fields::Named(_) => Position::Field,
+                    Fields::Unnamed(_) | Fields::Unit => Position::VariantField,
+                };
+                for field in &variant.fields {
+                    check_attrs(&field.attrs, field_position, &mut errors);
+                }
+            }
+        }
+        // `expand_body` rejects a union.
+        syn::Data::Union(_) => {}
+    }
+    errors.map_or(Ok(()), Err)
+}
+
+/// The string literal of the `key = "..."` argument in `attrs`, if present.
+fn str_attr(attrs: &[Attribute], key: &str) -> SynResult<Option<LitStr>> {
+    json_schema_arg(attrs, key)?
+        .map(|meta: Meta| string_value(&meta, key).cloned())
+        .transpose()
+}
+
+fn container_title(attrs: &[Attribute]) -> SynResult<Option<String>> {
+    Ok(str_attr(attrs, "title")?.map(|lit: LitStr| lit.value()))
+}
+
+fn container_id(attrs: &[Attribute]) -> SynResult<Option<String>> {
+    Ok(str_attr(attrs, "id")?.map(|lit: LitStr| lit.value()))
 }
 
 /// Builds the container's `Option<String>` description expression: `description = "..."` from
 /// the `#[json_schema(...)]` attribute if present, else the `///` doc comments (see
 /// [`doc_description_expr`]). The attribute takes precedence; a blank one is no description.
 fn container_description(attrs: &[Attribute]) -> SynResult<TokenStream2> {
-    for attr in attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("description") {
-                continue;
-            }
-            let syn::Expr::Lit(expr_lit) = nv.value else {
-                continue;
-            };
-            let syn::Lit::Str(s) = expr_lit.lit else {
-                continue;
-            };
-            let support: TokenStream2 = support();
-            return Ok(quote! { #support::doc_description(&[#s]) });
-        }
+    if let Some(lit) = str_attr(attrs, "description")? {
+        let support: TokenStream2 = support();
+        return Ok(quote! { #support::doc_description(&[#lit]) });
     }
     Ok(doc_description_expr(&doc_exprs(attrs)))
 }
 
 fn container_comment(attrs: &[Attribute]) -> SynResult<Option<String>> {
-    for attr in attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("comment") {
-                continue;
-            }
-            let syn::Expr::Lit(expr_lit) = nv.value else {
-                continue;
-            };
-            let syn::Lit::Str(s) = expr_lit.lit else {
-                continue;
-            };
-            return Ok(Some(s.value()));
-        }
-    }
-    Ok(None)
+    Ok(str_attr(attrs, "comment")?.map(|lit: LitStr| lit.value()))
 }
 
 /// A numeric attribute value, kept exactly as written: integers stay integers.
@@ -265,23 +615,9 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
 /// Extracts a numeric value (integer or float literal, optionally negated) from
 /// `#[json_schema(key = N)]` on a field, exactly as written.
 fn field_numeric_attr(field: &Field, key: &str) -> SynResult<Option<NumericLiteral>> {
-    for attr in &field.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident(key) {
-                continue;
-            }
-            return numeric_literal(&nv.value, key).map(Some);
-        }
-    }
-    Ok(None)
+    json_schema_arg(&field.attrs, key)?
+        .map(|meta: Meta| number_value(&meta, key))
+        .transpose()
 }
 
 /// A constant `Option<NumberLiteral>` expression for the numeric attribute `key`, `None` when
@@ -311,42 +647,9 @@ fn field_number_expr(field: &Field, key: &str) -> SynResult<TokenStream2> {
 
 /// Extracts an integer value (u64) from `#[json_schema(key = N)]` on a field.
 fn field_u64_attr(field: &Field, key: &str) -> SynResult<Option<u64>> {
-    for attr in &field.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident(key) {
-                continue;
-            }
-            let value: u64 = match &nv.value {
-                Expr::Lit(expr_lit) => match &expr_lit.lit {
-                    Lit::Int(lit_int) => lit_int.base10_parse()?,
-                    _ => {
-                        return Err(Error::new_spanned(
-                            &nv.value,
-                            format!(
-                                "json_schema({key} = ...) requires a non-negative integer literal"
-                            ),
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(Error::new_spanned(
-                        &nv.value,
-                        format!("json_schema({key} = ...) requires a non-negative integer literal"),
-                    ));
-                }
-            };
-            return Ok(Some(value));
-        }
-    }
-    Ok(None)
+    json_schema_arg(&field.attrs, key)?
+        .map(|meta: Meta| count_value(&meta, key))
+        .transpose()
 }
 
 fn field_min_items(field: &Field) -> SynResult<Option<u64>> {
@@ -367,40 +670,7 @@ fn field_max_length(field: &Field) -> SynResult<Option<u64>> {
 
 /// Extracts a string value from `#[json_schema(key = "value")]` on a field.
 fn field_str_attr(field: &Field, key: &str) -> SynResult<Option<String>> {
-    for attr in &field.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident(key) {
-                continue;
-            }
-            let value: String = match &nv.value {
-                Expr::Lit(expr_lit) => match &expr_lit.lit {
-                    Lit::Str(lit_str) => lit_str.value(),
-                    _ => {
-                        return Err(Error::new_spanned(
-                            &nv.value,
-                            format!("json_schema({key} = ...) requires a string literal"),
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(Error::new_spanned(
-                        &nv.value,
-                        format!("json_schema({key} = ...) requires a string literal"),
-                    ));
-                }
-            };
-            return Ok(Some(value));
-        }
-    }
-    Ok(None)
+    Ok(str_attr(&field.attrs, key)?.map(|lit: LitStr| lit.value()))
 }
 
 fn field_pattern(field: &Field) -> SynResult<Option<String>> {
@@ -412,48 +682,12 @@ fn field_deprecated(field: &Field) -> SynResult<bool> {
     json_schema_flag(&field.attrs, "deprecated")
 }
 
-/// Extracts `default = <literal>` from a field's `#[json_schema(...)]` attribute as a constant
-/// expression of the library's `DefaultLiteral`: a string, a boolean, or an integer or float
-/// literal (optionally negated), kept exact (`18446744073709551615`, `-5`, `2.5`).
+/// Extracts `default = <literal>` from a field's `#[json_schema(...)]` attribute (see
+/// [`default_value`]).
 fn field_default(field: &Field) -> SynResult<Option<TokenStream2>> {
-    for attr in &field.attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            let Meta::NameValue(nv) = meta else {
-                continue;
-            };
-            if !nv.path.is_ident("default") {
-                continue;
-            }
-            let expr: &Expr = &nv.value;
-            let support: TokenStream2 = support();
-            if let Expr::Lit(expr_lit) = expr {
-                match &expr_lit.lit {
-                    Lit::Str(lit) => {
-                        return Ok(Some(quote! { #support::DefaultLiteral::String(#lit) }));
-                    }
-                    Lit::Bool(lit) => {
-                        return Ok(Some(quote! { #support::DefaultLiteral::Bool(#lit) }));
-                    }
-                    _ => {}
-                }
-            }
-            let number: TokenStream2 = numeric_literal(expr, "default")
-                .map_err(|_| {
-                    Error::new_spanned(
-                        expr,
-                        "json_schema(default = ...) requires a string, integer, float, or bool literal",
-                    )
-                })?
-                .to_literal_tokens();
-            return Ok(Some(quote! { #support::DefaultLiteral::Number(#number) }));
-        }
-    }
-    Ok(None)
+    json_schema_arg(&field.attrs, "default")?
+        .map(|meta: Meta| default_value(&meta))
+        .transpose()
 }
 
 /// One argument of a `#[serde(...)]` attribute: its name and, for `name = "..."` (or the
@@ -553,48 +787,9 @@ fn serde_skipped(attrs: &[Attribute]) -> SynResult<bool> {
     Ok(serde_has(attrs, "skip")? || serde_has(attrs, "skip_deserializing")?)
 }
 
-/// Whether `attrs` set the boolean `#[json_schema(...)]` argument `flag`: the bare flag
-/// (`#[json_schema(flag)]`) means true, `flag = true` or `flag = false` says which, and any
-/// other form (`flag = "yes"`, `flag(...)`) is an error rather than ignored.
+/// Whether `attrs` set the boolean `#[json_schema(...)]` argument `flag` (see [`flag_value`]).
 fn json_schema_flag(attrs: &[Attribute], flag: &str) -> SynResult<bool> {
-    let mut value: bool = false;
-    for attr in attrs {
-        if !attr.path().is_ident("json_schema") {
-            continue;
-        }
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas: Punctuated<Meta, Token![,]> = attr.parse_args_with(parser)?;
-        for meta in metas {
-            if !meta.path().is_ident(flag) {
-                continue;
-            }
-            value = match meta {
-                Meta::Path(_) => true,
-                Meta::NameValue(nv) => match &nv.value {
-                    Expr::Lit(syn::ExprLit {
-                        lit: Lit::Bool(b), ..
-                    }) => b.value(),
-                    other => {
-                        return Err(Error::new_spanned(
-                            other,
-                            format!(
-                                "json_schema({flag} = ...) requires a boolean literal (true or false)"
-                            ),
-                        ));
-                    }
-                },
-                Meta::List(list) => {
-                    return Err(Error::new_spanned(
-                        list,
-                        format!(
-                            "json_schema({flag}) takes no arguments; write `{flag}` or `{flag} = true`"
-                        ),
-                    ));
-                }
-            };
-        }
-    }
-    Ok(value)
+    json_schema_arg(attrs, flag)?.map_or(Ok(false), |meta: Meta| flag_value(&meta, flag))
 }
 
 /// Returns the JSON property key for a field, as serde names it: its `rename`, else its name
@@ -647,7 +842,7 @@ fn variant_external_name(variant: &Variant, rule: Option<RenameRule>) -> SynResu
 /// The value is any JSON literal in `serde_json::json!` syntax (`"x"`, `1`, `-3`, `1.5`,
 /// `true`, `null`, `[1, 2]`, `{"a": 1}`), so the tokens up to the next top-level comma are
 /// kept as written and expanded through `json!` in the generated code. `value` is the only
-/// argument a variant takes.
+/// argument a variant takes; any other is an error, as is a second `value`.
 fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
     let mut found: Option<TokenStream2> = None;
     for attr in &variant.attrs {
@@ -656,11 +851,14 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
         }
         attr.parse_args_with(|input: syn::parse::ParseStream| {
             while !input.is_empty() {
-                let key: Ident = input.parse()?;
+                let key: Ident = input.call(Ident::parse_any)?;
                 if key != "value" {
+                    return Err(unknown_key(&key, Position::Variant));
+                }
+                if found.is_some() {
                     return Err(Error::new_spanned(
                         &key,
-                        "unsupported json_schema attribute on an enum variant (expected `value = <JSON literal>`)",
+                        "json_schema key `value` given twice",
                     ));
                 }
                 input.parse::<Token![=]>()?;
@@ -743,6 +941,7 @@ fn container_exprs(attrs: &[Attribute]) -> SynResult<ContainerExprs> {
 /// `::json_schema_rs`), as serde does for its own `crate` attribute: every path in the
 /// expansion goes through that one import.
 pub fn expand_to_json_schema(input: DeriveInput) -> SynResult<TokenStream2> {
+    check_input_attrs(&input)?;
     let krate: syn::Path = crate_path(&input.attrs)?;
     let body: TokenStream2 = expand_body(input)?;
     Ok(quote! {
@@ -1862,8 +2061,35 @@ fn value_enum_body(
 
 #[cfg(test)]
 mod tests {
-    use super::expand_to_json_schema;
+    use super::{closest_key, edit_distance, expand_to_json_schema};
     use syn::DeriveInput;
+
+    /// An error's message and the column its span starts at (every source is one line).
+    type Located = (String, usize);
+
+    /// Every error `expand_to_json_schema` gives for `source`, each with where it points.
+    fn expansion_errors(source: &str) -> Vec<Located> {
+        let input: DeriveInput = syn::parse_str(source).expect("derive input");
+        expand_to_json_schema(input)
+            .err()
+            .map_or_else(Vec::new, |errors: syn::Error| {
+                errors
+                    .into_iter()
+                    .map(|error: syn::Error| (error.to_string(), error.span().start().column))
+                    .collect()
+            })
+    }
+
+    /// The column of the first `needle` in `source`.
+    fn column(source: &str, needle: &str) -> usize {
+        source.find(needle).expect("needle in source")
+    }
+
+    const STRUCT_KEYS: &str = "`crate`, `id`, `title`, `description` or `comment`";
+    const FIELD_KEYS: &str = "`required`, `with`, `schema_with`, `description`, `default`, \
+        `deprecated`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, \
+        `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items` or \
+        `unique_items`";
 
     /// The error message `expand_to_json_schema` gives for `source`, or `None` when it expands.
     fn expansion_error(source: &str) -> Option<String> {
@@ -2032,6 +2258,445 @@ mod tests {
         let expected: bool = true;
         let actual: bool = expansion_error(r#"#[serde(from = "not a type")] struct S;"#)
             .is_some_and(|message: String| message.starts_with("serde(from = \"not a type\"): "));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_struct_key_is_an_error_at_the_key() {
+        let source: &str = r#"#[json_schema(colour = "red")] struct S { a: i32 }"#;
+        let expected: Vec<Located> = vec![(
+            format!("unknown json_schema key `colour` on a struct; expected {STRUCT_KEYS}"),
+            column(source, "colour"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_struct_key_suggests_the_closest() {
+        let source: &str = r#"#[json_schema(titel = "x")] struct S { a: i32 }"#;
+        let expected: Vec<Located> = vec![(
+            format!(
+                "unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
+                 {STRUCT_KEYS}"
+            ),
+            column(source, "titel"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ill_typed_container_string_keys_are_errors_at_the_value() {
+        let keys: [&str; 5] = ["crate", "id", "title", "description", "comment"];
+        let sources: Vec<String> = keys
+            .iter()
+            .map(|key: &&str| format!("#[json_schema({key} = 1)] struct S {{ a: i32 }}"))
+            .collect();
+        let expected: Vec<Vec<Located>> = keys
+            .iter()
+            .zip(&sources)
+            .map(|(key, source): (&&str, &String)| {
+                vec![(
+                    format!("json_schema({key} = ...) requires a string literal"),
+                    column(source, "1)"),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<Located>> = sources
+            .iter()
+            .map(|source: &String| expansion_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn string_key_without_a_value_is_an_error() {
+        let source: &str = "#[json_schema(title)] struct S { a: i32 }";
+        let expected: Vec<Located> = vec![(
+            "json_schema(title = ...) requires a string literal".to_string(),
+            column(source, "title"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_only_key_on_a_struct_is_an_error() {
+        let source: &str = "#[json_schema(one_of)] struct S { a: i32 }";
+        let expected: Vec<Located> = vec![(
+            format!("unknown json_schema key `one_of` on a struct; expected {STRUCT_KEYS}"),
+            column(source, "one_of"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn newtype_constraint_on_a_plain_struct_is_an_error() {
+        let source: &str = "#[json_schema(min_length = 1)] struct S { a: String }";
+        let expected: Vec<Located> = vec![(
+            format!("unknown json_schema key `min_length` on a struct; expected {STRUCT_KEYS}"),
+            column(source, "min_length"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_newtype_key_suggests_the_closest() {
+        let source: &str = "#[json_schema(min_lenght = 1)] struct N(String);";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `min_lenght` on a newtype struct (did you mean \
+             `min_length`?); expected `crate`, `id`, `title`, `description`, `comment`, \
+             `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
+             `min_length`, `max_length` or `pattern`"
+                .to_string(),
+            column(source, "min_lenght"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ill_typed_newtype_keys_are_errors_at_the_value() {
+        let source: &str =
+            r#"#[json_schema(pattern = 1, min_length = "1", minimum = "0")] struct N(String);"#;
+        let expected: Vec<Located> = vec![
+            (
+                "json_schema(pattern = ...) requires a string literal".to_string(),
+                column(source, "1,"),
+            ),
+            (
+                "json_schema(min_length = ...) requires a non-negative integer literal".to_string(),
+                column(source, r#""1""#),
+            ),
+            (
+                "json_schema(minimum = ...) requires an integer or float literal".to_string(),
+                column(source, r#""0""#),
+            ),
+        ];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_struct_takes_newtype_keys() {
+        let expected: Vec<Located> = Vec::new();
+        let actual: Vec<Located> = expansion_errors(
+            "#[serde(transparent)] #[json_schema(min_length = 1, maximum = 2)] struct T { a: String }",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_enum_key_suggests_the_closest() {
+        let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `oneof` on an enum (did you mean `one_of`?); expected \
+             `crate`, `id`, `title`, `description`, `comment`, `one_of` or `flatten_single_entry`"
+                .to_string(),
+            column(source, "oneof"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ill_typed_enum_string_key_is_an_error_at_the_value() {
+        let source: &str = "#[json_schema(title = 1)] enum E { A, B }";
+        let expected: Vec<Located> = vec![(
+            "json_schema(title = ...) requires a string literal".to_string(),
+            column(source, "1)"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn forwarded_type_takes_only_crate() {
+        let source: &str =
+            r#"#[serde(from = "u8")] #[json_schema(crate = "jsr", title = "T")] struct S(u8);"#;
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `title` on a type with `#[serde(from)]` or \
+             `#[serde(try_from)]`; expected `crate`"
+                .to_string(),
+            column(source, "title"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_field_key_is_an_error_at_the_key() {
+        let source: &str = "struct S { #[json_schema(format = 1)] a: String }";
+        let expected: Vec<Located> = vec![(
+            format!("unknown json_schema key `format` on a field; expected {FIELD_KEYS}"),
+            column(source, "format"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_field_key_suggests_the_closest() {
+        let source: &str = "struct S { #[json_schema(minLength = 1)] a: String }";
+        let expected: Vec<Located> = vec![(
+            format!(
+                "unknown json_schema key `minLength` on a field (did you mean `min_length`?); \
+                 expected {FIELD_KEYS}"
+            ),
+            column(source, "minLength"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ill_typed_field_string_keys_are_errors_at_the_value() {
+        let keys: [&str; 4] = ["description", "pattern", "with", "schema_with"];
+        let sources: Vec<String> = keys
+            .iter()
+            .map(|key: &&str| format!("struct S {{ #[json_schema({key} = 1)] a: String }}"))
+            .collect();
+        let expected: Vec<Vec<Located>> = keys
+            .iter()
+            .zip(&sources)
+            .map(|(key, source): (&&str, &String)| {
+                vec![(
+                    format!("json_schema({key} = ...) requires a string literal"),
+                    column(source, "1)"),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<Located>> = sources
+            .iter()
+            .map(|source: &String| expansion_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn skipped_field_keys_are_checked() {
+        let source: &str = "struct S { #[serde(skip)] #[json_schema(maximun = 1)] a: i32 }";
+        let expected: Vec<Located> = vec![(
+            format!(
+                "unknown json_schema key `maximun` on a field (did you mean `maximum`?); \
+                 expected {FIELD_KEYS}"
+            ),
+            column(source, "maximun"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_struct_variant_field_key_suggests_the_closest() {
+        let source: &str = "enum E { A { #[json_schema(requird)] a: Option<i32> } }";
+        let expected: Vec<Located> = vec![(
+            format!(
+                "unknown json_schema key `requird` on a field (did you mean `required`?); \
+                 expected {FIELD_KEYS}"
+            ),
+            column(source, "requird"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tuple_variant_field_takes_only_with() {
+        let source: &str = r#"enum E { A(#[json_schema(wiht = "u8")] i32), B(#[json_schema(with = 1)] i32, i32) }"#;
+        let expected: Vec<Located> = vec![
+            (
+                "unknown json_schema key `wiht` on a tuple variant's field (did you mean \
+                 `with`?); expected `with`"
+                    .to_string(),
+                column(source, "wiht"),
+            ),
+            (
+                "json_schema(with = ...) requires a string literal".to_string(),
+                column(source, "1)"),
+            ),
+        ];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn newtype_struct_field_takes_no_keys() {
+        let source: &str = "struct N(#[json_schema(min_length = 1)] String);";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `min_length` on the field of a newtype or transparent \
+             struct, which takes no keys (put them on the struct)"
+                .to_string(),
+            column(source, "min_length"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_struct_field_takes_no_keys() {
+        let source: &str =
+            "#[serde(transparent)] struct T { #[json_schema(min_length = 1)] a: String }";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `min_length` on the field of a newtype or transparent \
+             struct, which takes no keys (put them on the struct)"
+                .to_string(),
+            column(source, "min_length"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tuple_struct_field_takes_no_keys() {
+        let source: &str = "struct P(#[json_schema(minimum = 0)] i32, i32);";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `minimum` on a tuple struct field, which takes no keys"
+                .to_string(),
+            column(source, "minimum"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_variant_key_is_an_error_at_the_key() {
+        let source: &str = "enum E { #[json_schema(title = 1)] A }";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `title` on an enum variant; expected `value`".to_string(),
+            column(source, "title"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn misspelled_variant_key_suggests_the_closest() {
+        let source: &str = "enum E { #[json_schema(valeu = 1)] A }";
+        let expected: Vec<Located> = vec![(
+            "unknown json_schema key `valeu` on an enum variant (did you mean `value`?); \
+             expected `value`"
+                .to_string(),
+            column(source, "valeu"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn repeated_key_is_an_error_at_the_repeat() {
+        let source: &str = r#"#[json_schema(title = "a")] #[json_schema(title = "b")] enum E { #[json_schema(value = 1, value = 2)] A }"#;
+        let expected: Vec<Located> = vec![
+            (
+                "json_schema key `title` given twice".to_string(),
+                column(source, r#"title = "b""#),
+            ),
+            (
+                "json_schema key `value` given twice".to_string(),
+                column(source, "value = 2"),
+            ),
+        ];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_key_is_an_error() {
+        let source: &str = r#"#[json_schema(a::title = "x")] struct S { a: i32 }"#;
+        let expected: Vec<Located> = vec![(
+            "expected a json_schema key, not a path".to_string(),
+            column(source, "a::title"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn every_bad_key_is_reported_at_once() {
+        let source: &str = r#"#[json_schema(titel = "x")] struct S { #[json_schema(min_lenght = 1)] a: String, #[json_schema(pattern = 1)] b: String }"#;
+        let expected: Vec<String> = vec![
+            format!(
+                "unknown json_schema key `titel` on a struct (did you mean `title`?); expected \
+                 {STRUCT_KEYS}"
+            ),
+            format!(
+                "unknown json_schema key `min_lenght` on a field (did you mean `min_length`?); \
+                 expected {FIELD_KEYS}"
+            ),
+            "json_schema(pattern = ...) requires a string literal".to_string(),
+        ];
+        let actual: Vec<String> = expansion_errors(source)
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn every_valid_key_expands_in_its_position() {
+        let expected: Vec<Vec<Located>> = vec![Vec::new(); 5];
+        let actual: Vec<Vec<Located>> = [
+            r#"#[json_schema(crate = "jsr", id = "urn:s", title = "S", description = "d", comment = "c")]
+               struct S {
+                   #[json_schema(required, description = "a", deprecated = false, minimum = -1,
+                       maximum = 2.5, exclusive_minimum = 0, exclusive_maximum = 3,
+                       multiple_of = 0.5, default = 1)]
+                   a: Option<f64>,
+                   #[json_schema(min_length = 1, max_length = 2, pattern = "^a", default = "a")]
+                   b: String,
+                   #[json_schema(min_items = 0, max_items = 3, unique_items = true, with = "Vec<u8>")]
+                   c: Vec<u8>,
+                   #[json_schema(schema_with = "f", default = true)]
+                   d: bool,
+               }"#,
+            r#"#[json_schema(id = "urn:n", title = "N", description = "d", comment = "c",
+                   minimum = 0, maximum = 9, exclusive_minimum = -1, exclusive_maximum = 10,
+                   multiple_of = 1, min_length = 1, max_length = 2, pattern = "^a")]
+               struct N(String);"#,
+            r#"#[serde(untagged)]
+               #[json_schema(id = "urn:e", title = "E", description = "d", comment = "c", one_of,
+                   flatten_single_entry = false)]
+               enum E { A(#[json_schema(with = "u8")] i32), B { #[json_schema(minimum = 0)] b: i32 } }"#,
+            r#"enum V { #[json_schema(value = {"a": [1, null]})] A, #[json_schema(value = -3)] B }"#,
+            r#"#[serde(try_from = "u8")] #[json_schema(crate = "jsr")] struct F(u8);"#,
+        ]
+        .iter()
+        .map(|source: &&str| expansion_errors(source))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn edit_distance_counts_each_edit_once() {
+        let expected: Vec<usize> = vec![0, 1, 1, 1, 1, 2, 3, 5];
+        let actual: Vec<usize> = [
+            ("title", "title"),
+            ("titel", "title"),
+            ("titl", "title"),
+            ("tiitle", "title"),
+            ("tiFle", "title"),
+            ("minLength", "min_length"),
+            ("abc", ""),
+            ("", "title"),
+        ]
+        .iter()
+        .map(|(a, b): &(&str, &str)| edit_distance(a, b))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn closest_key_suggests_only_near_names() {
+        let names: [&str; 4] = ["min_length", "max_length", "minimum", "id"];
+        let expected: Vec<Option<&str>> =
+            vec![Some("min_length"), Some("minimum"), Some("id"), None, None];
+        let actual: Vec<Option<&str>> = ["min_lenght", "minimun", "ib", "length", "zz"]
+            .iter()
+            .map(|written: &&str| closest_key(written, &names))
+            .collect();
         assert_eq!(expected, actual);
     }
 }
