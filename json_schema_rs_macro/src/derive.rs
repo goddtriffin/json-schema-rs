@@ -1541,8 +1541,18 @@ fn expand_newtype_to_json_schema(
         schema.pattern = #pattern_expr.or(schema.pattern);
         schema
     };
-    // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field;
-    // one that holds itself ends the walk there.
+    // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field, so
+    // it has the field's flattened schema. The constraints are left out: what serde reads there
+    // is an object, and they judge only strings and numbers.
+    let flattened_body: TokenStream2 = quote! {
+        let mut schema: __json_schema_rs::JsonSchema =
+            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened(generator);
+        schema.title = #title_expr.or(schema.title);
+        schema.description = #description_expr.or(schema.description);
+        schema.comment = #comment_expr.or(schema.comment);
+        schema
+    };
+    // A newtype that holds itself ends the walk there.
     let flattened_keys: TokenStream2 = quote! {
         let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
         if visiting.contains(&id) {
@@ -1555,7 +1565,7 @@ fn expand_newtype_to_json_schema(
         name,
         id.as_deref(),
         &body,
-        None,
+        Some(&flattened_body),
         Some(&flattened_keys),
     ))
 }
@@ -1567,7 +1577,7 @@ fn expand_newtype_to_json_schema(
 /// it in the generator's `$defs` and returns a `$ref`; `json_schema` builds it as the root
 /// through `json_schema_root` (the generator adds `$schema`); `json_schema_flattened` inlines it
 /// (without `$id`) for `#[serde(flatten)]`, or inlines `flattened_body` when the type reads differently
-/// there (an externally tagged enum's unit variants). The type's identity in the generator is
+/// there (an externally tagged enum's unit variants, a newtype's field). The type's identity in the generator is
 /// its full path (`module_path!()` expands where the type is defined), so same-name types from
 /// different modules get separate `$defs` entries. `flattened_keys`, when given, is the
 /// `json_schema_flattened_keys` expression (the trait's default takes none).

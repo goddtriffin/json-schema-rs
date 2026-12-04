@@ -940,3 +940,221 @@ fn a_struct_that_flattens_stays_closed_where_it_is_not_flattened() {
         }
     }
 }
+
+// --- A newtype is read as its field wherever it stands, so it has the field's schema there ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOther(Oth);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOfNewtypeOther(Box<NewtypeOther>);
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentOther {
+    other: Oth,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/other")]
+#[expect(dead_code)]
+struct ResourceOther(Oth);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionOther(Option<Oth>);
+
+/// `x` and a flattened field, then an internally tagged newtype payload, of the type `$ty`.
+macro_rules! uses_of {
+    ($flattens:ident, $carries:ident, $ty:ty) => {
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct $flattens {
+            x: i64,
+            #[serde(flatten)]
+            inner: $ty,
+        }
+
+        #[derive(Deserialize, ToJsonSchema)]
+        #[serde(tag = "outer")]
+        #[expect(dead_code)]
+        enum $carries {
+            V($ty),
+        }
+    };
+}
+
+uses_of!(FlattensNewtype, CarriesNewtype, NewtypeOther);
+uses_of!(
+    FlattensNewtypeOfNewtype,
+    CarriesNewtypeOfNewtype,
+    NewtypeOfNewtypeOther
+);
+uses_of!(FlattensTransparent, CarriesTransparent, TransparentOther);
+uses_of!(FlattensResource, CarriesResource, ResourceOther);
+
+#[test]
+fn a_flattened_newtype_accepts_what_its_field_accepts() {
+    let instances: Vec<Value> = with_tags(&tags_of_every_type(), &json!({"x": 1}));
+    assert_agrees_where_expressible::<FlattensNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensResource>(&instances, &BUFFERED_TAG_VERDICTS);
+
+    let fields: [Value; 3] = [
+        json!({"kind": "A", "a": 1, "x": 1}),
+        json!({"kind": "A", "x": 1}),
+        json!({"kind": "A", "a": 1}),
+    ];
+    assert_agrees_where_expressible::<FlattensNewtype>(&fields, &[true, false, false]);
+    assert_agrees_where_expressible::<FlattensTransparent>(&fields, &[true, false, false]);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesOptionOther {
+    V(Option<Oth>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesNewtypeOption {
+    V(NewtypeOptionOther),
+}
+
+// serde reads an `Option` payload from the rest of the object, which is never `null`.
+#[test]
+fn an_internally_tagged_payload_accepts_what_its_wrapped_type_accepts() {
+    let instances: Vec<Value> = with_tags(&tags_of_every_type(), &json!({"outer": "V"}));
+    assert_agrees::<CarriesNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesResource>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesOptionOther>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesNewtypeOption>(&instances, &BUFFERED_TAG_VERDICTS);
+}
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentUnit {
+    unit: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesUnits {
+    Unit(()),
+    Optional(Option<()>),
+    Documented(TransparentUnit),
+}
+
+#[test]
+fn an_internally_tagged_unit_payload_accepts_no_key_but_the_tag() {
+    assert_agrees::<CarriesUnits>(
+        &[
+            json!({"outer": "Unit"}),
+            json!({"outer": "Optional"}),
+            json!({"outer": "Documented"}),
+            json!({"outer": "Unit", "x": 1}),
+            json!({"outer": "Optional", "x": 1}),
+            json!({"outer": "Documented", "x": 1}),
+        ],
+        &[true, true, true, false, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+#[expect(dead_code)]
+enum Tree {
+    Node { child: Box<NewtypeTree> },
+    Leaf { v: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeTree(Tree);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensTree {
+    x: i64,
+    #[serde(flatten)]
+    tree: NewtypeTree,
+}
+
+#[test]
+fn a_flattened_recursive_newtype_accepts_every_depth() {
+    assert_agrees_where_expressible::<FlattensTree>(
+        &[
+            json!({"x": 1, "kind": "Leaf", "v": 1}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Leaf", "v": 1}}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Node", "child": {"kind": "Leaf", "v": 1}}}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Leaf"}}),
+            json!({"x": 1, "kind": "Node"}),
+        ],
+        &[true, true, true, false, false],
+    );
+}
+
+/// Holds itself, so no value of it exists; its schema must still end.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsItself(Option<Box<HoldsItself>>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsItself {
+    #[serde(flatten)]
+    inner: HoldsItself,
+}
+
+#[test]
+fn a_flattened_newtype_that_holds_itself_has_a_schema() {
+    for target in UNEVALUATED_TARGETS {
+        let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
+            generated::<FlattensHoldsItself>(target);
+        assert!(actual.is_ok(), "{target:?}: {actual:?}");
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OneField {
+    a: u8,
+}
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DocumentedOneField(OneField);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensDocumentedOneField {
+    x: i64,
+    #[serde(flatten)]
+    inner: DocumentedOneField,
+}
+
+// Merged into the parent like the struct itself, so every target can express it.
+#[test]
+fn a_flattened_newtype_of_a_struct_merges_into_its_parent() {
+    assert_agrees::<FlattensDocumentedOneField>(
+        &[
+            json!({"x": 1, "a": 1}),
+            json!({"x": 1}),
+            json!({"x": 1, "a": "s"}),
+        ],
+        &[true, false, false],
+    );
+}

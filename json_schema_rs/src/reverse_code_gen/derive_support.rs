@@ -2556,10 +2556,10 @@ fn internal_tag_schema(
 /// An internally tagged variant's branch: its fields' object with the tag key added.
 ///
 /// A newtype's payload is read from the same object, so its flattened schema takes the tag
-/// when it is a plain object, and is an `allOf` part beside the tag otherwise. serde takes the
-/// tag out before it reads the fields, so a plain payload or a merged flattened struct that
-/// requires the tag key can never be read, and the branch rejects everything (`{"not": {}}`
-/// joins its `allOf`).
+/// when it is a plain object, and is an `allOf` part beside the tag otherwise; a unit payload
+/// reads an object with no key but the tag. serde takes the tag out before it reads the fields,
+/// so a plain payload or a merged flattened struct that requires the tag key can never be read,
+/// and the branch rejects everything (`{"not": {}}` joins its `allOf`).
 fn internal_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
@@ -2598,7 +2598,8 @@ fn internal_branch(
             if payload.type_ == Some(JsonType::Null.into()) && is_plain_null(&payload) {
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
-                    ..JsonSchema::default()
+                    additional_properties: Some(Schema::Bool(false)),
+                    ..payload
                 }
             } else if is_plain_object(&payload) {
                 JsonSchema {
@@ -2642,11 +2643,15 @@ fn internal_branch(
     object
 }
 
-/// Whether `schema` is `{"type": "null"}` and nothing else (a unit type's payload).
+/// Whether `schema` is `{"type": "null"}` and nothing else but annotations (a unit type's
+/// payload).
 fn is_plain_null(schema: &JsonSchema) -> bool {
     *schema
         == JsonSchema {
             type_: Some(JsonType::Null.into()),
+            title: schema.title.clone(),
+            description: schema.description.clone(),
+            comment: schema.comment.clone(),
             ..JsonSchema::default()
         }
 }

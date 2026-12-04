@@ -95,7 +95,8 @@ pub trait ToJsonSchema {
     /// properties can merge into the parent's.
     ///
     /// The derive returns a struct's or enum's body (an externally tagged enum's unit variants
-    /// as `{"Name": null}` objects, the shape serde reads them in there); the default is
+    /// as `{"Name": null}` objects, the shape serde reads them in there), and for a newtype its
+    /// field's flattened schema; the default is
     /// [`ToJsonSchema::json_schema_with`].
     #[doc(hidden)]
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
@@ -107,16 +108,17 @@ pub trait ToJsonSchema {
     ///
     /// A derived struct with no flattened field of its own takes every name and alias of the
     /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
-    /// struct, a `from` type and a `Box` take what the type they read as takes (`visiting` holds
-    /// the newtypes on the way, so one that holds itself ends the walk). A derived externally
-    /// tagged enum may take any name or alias of the variants it reads, but only one of them:
-    /// `deserialize_enum` takes the entry of the first variant key it finds in map order
-    /// ([`FlattenedKeys::first_only`](derive_support::FlattenedKeys::first_only)). An adjacently
-    /// tagged one takes its tag and content (`deserialize_struct`). Everything else takes none,
-    /// the default: a map, a struct that flattens, an internally tagged or untagged enum and an
-    /// enum with an untagged variant read the map whole (`deserialize_map`, or a buffered copy),
-    /// which takes nothing. A derived struct that flattens, and a derived enum whose variants
-    /// read a buffered copy, still pass up the externally tagged enums flattened inside them
+    /// struct, a `from` type, a `Box` and an `Option` take what the type they read as takes
+    /// (`visiting` holds the newtypes on the way, so one that holds itself ends the walk). A
+    /// derived externally tagged enum may take any name or alias of the variants it reads, but
+    /// only one of them: `deserialize_enum` takes the entry of the first variant key it finds
+    /// in map order ([`FlattenedKeys::first_only`](derive_support::FlattenedKeys::first_only)).
+    /// An adjacently tagged one takes its tag and content (`deserialize_struct`). Everything
+    /// else takes none, the default: a map, a struct that flattens, an internally tagged or
+    /// untagged enum and an enum with an untagged variant read the map whole
+    /// (`deserialize_map`, or a buffered copy), which takes nothing. A derived struct that
+    /// flattens, and a derived enum whose variants read a buffered copy, still pass up the
+    /// externally tagged enums flattened inside them
     /// ([`FlattenedKeys::nested`](derive_support::FlattenedKeys::nested)).
     #[doc(hidden)]
     fn json_schema_flattened_keys(
@@ -4466,6 +4468,18 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
         nullable(T::json_schema_with(generator))
+    }
+
+    /// serde hands a type it reads from its parent's map an object, never `null`, so this reads
+    /// as `T` does.
+    fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+        T::json_schema_flattened(generator)
+    }
+
+    fn json_schema_flattened_keys(
+        visiting: &mut Vec<&'static str>,
+    ) -> derive_support::FlattenedKeys {
+        T::json_schema_flattened_keys(visiting)
     }
 }
 

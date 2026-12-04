@@ -3270,7 +3270,7 @@ Serde reads the parent's own fields first and hands a flattened field only the k
 takes cannot be read off its schema, so the derive asks the type (`json_schema_flattened_keys`):
 
 - a struct read with `deserialize_struct` takes its fields' keys and aliases; an adjacently tagged enum its
-  tag and content; newtype, transparent, `from` and `Box` take what they read as;
+  tag and content; newtype, transparent, `from`, `Box` and `Option` take what they read as;
 - an externally tagged enum takes only the **first** of its variant names and aliases present, in key order;
 - an internally tagged or untagged enum, an enum with an untagged variant, a map, or a struct that flattens
   takes nothing (it reads a buffered copy).
@@ -3368,6 +3368,12 @@ Serde's representations, variants in declaration order.
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
   because its definition also serves the positions serde reads directly, where an integer is an error.
+- **Wrapped payloads.** A newtype or transparent struct has its field's flattened schema under
+  `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.
+  An `Option` there has its inner type's: what serde reads is an object, never `null`. The exception is a
+  flattened newtype over an `Option`, which serde reads as `None` when the inner type does not match; the
+  schema requires the inner type, as the derive sees an `Option` only in the field's own type. An internally
+  tagged unit payload allows no key but the tag, as serde does.
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve
