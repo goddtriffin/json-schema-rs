@@ -25,7 +25,7 @@
 
 use super::error::ReverseCodeGenError;
 use super::escape_pointer_token;
-use super::resource_uri::{Placed, place, placeholder_bases, starts_resource};
+use super::resource_uri::{Placed, parent_segments, place, placeholder_bases, starts_resource};
 use super::settings::TargetDialect;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
@@ -485,11 +485,12 @@ struct Resource {
     parent: usize,
     id: String,
     /// The schemas it identifies, by plain-name fragment: empty for the resource's own root
-    /// (none in the document's root resource, which needs no definition).
+    /// (none in the document's root resource, which needs no definition). None in a resource
+    /// outside the definitions.
     declared: HashMap<String, Declaration>,
 }
 
-/// The schema resources of the definitions, after the document's root resource.
+/// The document's root resource, then those of the definitions, then those embedded in the root.
 struct Resources {
     all: Vec<Resource>,
     /// The URI of the document's root resource, and each resource by its URI. Both are resolved
@@ -522,7 +523,14 @@ impl Resources {
         let root: Placed = placed[0].clone().unwrap_or(bases);
         let mut by_uri: HashMap<Placed, usize> = HashMap::new();
         for (index, uri) in placed.into_iter().enumerate() {
-            if let Some(uri) = uri {
+            let Some(uri) = uri else {
+                continue;
+            };
+            // The registry finds a resource outside the definitions without a pointer, so a ref
+            // to its URI names it, not a definition.
+            if all[index].declared.is_empty() {
+                by_uri.insert(uri, index);
+            } else {
                 by_uri.entry(uri).or_insert(index);
             }
         }
@@ -581,11 +589,6 @@ fn resolve(bases: &Placed, uri: &str) -> Option<Placed> {
     #[cfg(test)]
     super::WORK.with(|work| work.uris_placed.update(|steps| steps + 1));
     place(bases, uri).ok()
-}
-
-/// How many `..` segments the URI reference `uri` can climb at most.
-fn parent_segments(uri: &str) -> usize {
-    uri.matches("..").count()
 }
 
 /// Writes every `$ref` in the document's root resource to a schema that one of `definitions`
@@ -657,8 +660,18 @@ pub(super) fn refs_to_pointers(
     }
     if resources.len() > 1 || !root_id.is_empty() {
         visit_schemas(version, body, "", true, &mut |node, _, place, id| {
-            climbs = climbs.max(node.parent_segments());
-            id.is_none().then_some(place.resource)
+            if let Some(id) = id {
+                resources.push(Resource {
+                    parent: place.resource,
+                    id,
+                    declared: HashMap::new(),
+                });
+                return Some(resources.len() - 1);
+            }
+            if place.resource == 0 {
+                climbs = climbs.max(node.parent_segments());
+            }
+            Some(place.resource)
         });
     }
     let resources: Resources = Resources::new(resources, climbs);

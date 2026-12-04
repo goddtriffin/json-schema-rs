@@ -614,7 +614,7 @@ impl SchemaGenerator {
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
     /// - a [`ReverseCodeGenError::InvalidResourceId`] per type whose `$id` is not a URI
     ///   reference, and a [`ReverseCodeGenError::DuplicateResourceId`] per type whose `$id`
-    ///   resolves to the URI of an earlier one with a different schema;
+    ///   resolves to the URI of an earlier one;
     /// - a [`ReverseCodeGenError::InvalidDefinitionsPath`] for a definitions path the target
     ///   cannot use, a [`ReverseCodeGenError::DefinitionsPathOccupied`] when writing the
     ///   definitions there would overwrite a value, and a
@@ -2195,7 +2195,7 @@ fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
         dialect: Some(Dialect::for_spec_version(SpecVersion::Draft201909)),
         tables: anchors::Tables::for_model(Some(SpecVersion::Draft201909)),
     };
-    let depth: usize = 1 + document.to_string().matches("..").count();
+    let depth: usize = 1 + resource_uri::parent_segments(&document.to_string());
     let mut resources: Vec<Placed> = vec![resource_uri::placeholder_bases(depth)];
     let mut outgoing: Vec<Placed> = Vec::new();
     let root: JsonEntry<'_> = (&document, String::new(), model, None, resources[0].clone());
@@ -2950,8 +2950,8 @@ fn finish_document(
 }
 
 /// Writes each ref to an `$id` or anchor a definition declares (`https://e.com/x`, `#x`) as the
-/// JSON Pointer to that schema (`#/components/schemas/X`) when `target` finds no schemas where the definitions go: the
-/// registry reads one there only once a pointer reaches it.
+/// JSON Pointer to that schema (`#/components/schemas/X`) when `target` finds no schemas where the
+/// definitions go: the registry reads one there only once a pointer reaches it.
 fn enter_definitions(
     target: TargetDialect,
     path: &str,
@@ -11150,6 +11150,53 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// [`ref_verdicts`] of a ref to `https://e.com/x`, the `$id` of a string definition and of a
+    /// schema in the root `root`, wherever the dialect finds no schemas in the definitions.
+    fn shadowed_id_verdicts(root: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {
+        let standalone: serde_json::Value = serde_json::json!({
+            "$defs": {"X": {"$id": "https://e.com/x", "type": "string"}},
+            "properties": {"a": {"$ref": "https://e.com/x"}}
+        });
+        settings_with_default_and_unknown_paths()
+            .into_iter()
+            .filter(|settings: &ReverseCodeGenSettings| {
+                settings.definitions_path.is_some()
+                    || settings.dialect == Some(TargetDialect::OpenApi31)
+            })
+            .map(|settings: ReverseCodeGenSettings| {
+                let generated: GeneratedSchema =
+                    generated_with_inlined(settings, standalone.clone(), root.clone());
+                model_and_document_verdicts(
+                    &generated,
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_to_an_id_that_a_schema_in_the_root_also_has_names_that_schema() {
+        let actual: Vec<Vec<Vec<bool>>> = shadowed_id_verdicts(
+            &serde_json::json!({"properties": {"q": {"$id": "https://e.com/x", "type": "integer"}}}),
+        );
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 2]; 2 * JSON_SCHEMA_TARGETS.len() + 1];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_that_a_schema_in_a_nested_resource_also_has_names_that_schema() {
+        let actual: Vec<Vec<Vec<bool>>> = shadowed_id_verdicts(&serde_json::json!({"properties": {
+            "q": {"$id": "https://e.com/d/n", "items": {"$id": "../x", "type": "integer"}}
+        }}));
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 2]; 2 * JSON_SCHEMA_TARGETS.len() + 1];
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn a_ref_to_an_id_spelled_differently_resolves_on_every_target_and_path() {
         let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
@@ -11280,6 +11327,7 @@ mod tests {
             "dynamic_anchor": {"$dynamicRef": "https://e.com/x#z"},
             "other_document": {"$ref": "https://e.com/other#y"},
             "other_base": {"$ref": "../../../../p"},
+            "other_base_encoded": {"$ref": "%2e%2e/%2E%2E/.%2e/%2E./%2e%2e/%2e%2e/%2e%2e/%2e%2e/p"},
             "missing_anchor": {"$ref": "https://e.com/x#missing"},
             "data": {
                 "const": {"$ref": "https://e.com/x"},

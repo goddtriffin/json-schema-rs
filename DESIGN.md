@@ -3076,6 +3076,8 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   schema. Refs to `$defs` and `definitions` stay as written. A URI names a resource only if it does wherever
   the document is loaded from (see the placeholder bases in `resource_uri.rs`).
   - A ref inside a nested resource stays: `#/..` would resolve against that resource.
+  - A ref to an `$id` that a schema in the root also has stays: the registry finds that schema, and a pointer
+    would make it read both (`DuplicateId`).
   - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
     ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
   - Rejected: pointers only where the ref would dangle. Whether it does depends on which keyword each pointer
