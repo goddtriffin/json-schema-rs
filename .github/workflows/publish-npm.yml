@@ -29,7 +29,16 @@ jobs:
         with:
           node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
+      # Trusted publishing can only be set up on a package that exists, so a package npm has never seen is skipped
+      # (registry 404) and published by hand once (README, Install the CLI). Any other registry answer fails the job.
       - run: |
           for pkg in $(echo "$PLAN" | jq --raw-output '.releases[].artifacts[] | select(endswith("-npm-package.tar.gz"))'); do
-            npm publish --access public "./npm/${pkg}"
+            name="$(tar --extract --gzip --to-stdout --file "./npm/${pkg}" package/package.json | jq --exit-status --raw-output '.name')"
+            status="$(curl --proto '=https' --tlsv1.2 --silent --show-error --location --retry 3 \
+              --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/${name}")"
+            case "$status" in
+              200) npm publish --access public "./npm/${pkg}" ;;
+              404) echo "::notice::npm has no package ${name} yet: skipped. Publish ${pkg} from the GitHub Release by hand once, then set up trusted publishing." ;;
+              *) echo "::error::registry.npmjs.org answered ${status} for ${name}"; exit 1 ;;
+            esac
           done

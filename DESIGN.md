@@ -3578,6 +3578,11 @@ from `dist-workspace.toml`; `make release VERSION=x.y.z` makes the tag (`make he
   `uses:` is unpinned or `release.yml` loses a patch (`scripts/check_workflows.sh`).
 - **Publishing reruns cleanly.** `publish-crates.yml` publishes the three crates one at a time and skips any
   version crates.io already has, so a rerun after a partial failure finishes the rest.
+- **A channel that needs a manual first version is skipped until it has one.** npm trusted publishing can be set up
+  only on a package that exists, and winget-pkgs takes a new package only by hand. `publish-npm.yml` publishes
+  only when the registry has the package (a 404 skips with a notice), and `publish-winget.yml` only when
+  winget-pkgs has its manifests directory; any other answer fails the job. A failed npm job would stop the winget and
+  Scoop jobs, which run only once every publish job passes.
 - **Release binaries carry every feature but two.** `http` brings a TLS stack that builds C code, which every
   cross-compiled target would have to carry (`cargo install --features http` has it); `arbitrary-precision`
   changes how every number compares, which is a choice, not an addition.

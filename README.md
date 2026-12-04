@@ -50,9 +50,13 @@ every channel below.
 | Docker | `docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/goddtriffin/jsonschemars validate -s schema.json -p data.json` |
 | MSI, archives | [GitHub Releases](https://github.com/goddtriffin/json-schema-rs/releases) |
 
-Three channels need a one-time manual setup before their first release: the Homebrew tap
-(`goddtriffin/homebrew-tap`) and the Scoop bucket (`goddtriffin/scoop-bucket`) repositories must exist,
-and winget's first version is a manual submission to `microsoft/winget-pkgs`. Each release updates them after that.
+Some channels need a one-time manual step. Each release updates them after that.
+
+| Channel | One-time step |
+|---|---|
+| npm | Trusted publishing needs a package that exists, so the release skips npm until it does. After the first release, download `jsonschemars-npm-package.tar.gz` from the GitHub Release and run `npm publish --access public ./jsonschemars-npm-package.tar.gz`, then add trusted publishing for `goddtriffin/json-schema-rs`, workflow `release.yml`, on npmjs.com. |
+| winget | The release skips winget until `microsoft/winget-pkgs` has the package. After the first release, submit its first version (`wingetcreate new` with the release's MSI URLs, identifier `goddtriffin.jsonschemars`). |
+| Docker | The first push creates `ghcr.io/goddtriffin/jsonschemars` as a private package; make it public in its package settings. |
 
 The prebuilt CLI has the `chrono`, `uuid`, `indexmap` and `linear-regex` features.
 `--allow-remote-refs` needs the `http` feature: `cargo install --locked jsonschemars --features http`.
