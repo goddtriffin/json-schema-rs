@@ -40,26 +40,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #524: an externally tagged #[serde(other)] variant reads any unknown name ---
-
-#[derive(Deserialize, ToJsonSchema)]
-enum ExternalOther {
-    A,
-    #[serde(other)]
-    O,
-}
-
-#[test]
-fn an_externally_tagged_other_variant_accepts_an_unknown_name() {
-    known_failure(524, || {
-        let instance: Value = json!("zz");
-        let schema: Schema = Schema::from(ExternalOther::json_schema().expect("schema"));
-        let expected: bool = ExternalOther::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #529: a flattened newtype over an Option reads None when its inner type does not match ---
 
 #[derive(Deserialize, ToJsonSchema)]

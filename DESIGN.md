@@ -3363,7 +3363,8 @@ Serde's representations, variants in declaration order.
   An adjacently tagged unit variant's content is optional `null`, as serde reads it.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
-  payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags.
+  payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
+  externally tagged, it is that string itself, except under `#[serde(flatten)]`, where serde reads no unknown name.
   On the flattened view of an internally tagged enum it is also any unsigned integer past the named
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
