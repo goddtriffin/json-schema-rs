@@ -3068,14 +3068,17 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   (keys sorted, where the model serializes in field order), at the cost of one `serde_json::to_value` per
   document and definition, only on converted targets.
 
-- **Anchors in definitions the dialect does not look for.** The registry reads a schema under
+- **Ids and anchors in definitions the dialect does not look for.** The registry reads a schema under
   `components/schemas`, or under a custom definitions path that is no map of schemas (`/x/y`, `/$defs/models`),
   only once a pointer `$ref` enters it (see [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)).
-  So every `$ref` to an anchor there (`#x`) is written as a pointer (`#/components/schemas/X`), in the root and
-  in the definitions. Both forms name the same schema. Anchors in `$defs` and `definitions` stay as written.
+  So every `$ref` in the document's root resource to an `$id` or anchor there (`https://e.com/x`,
+  `https://e.com/x#y`, `#x`) is written as a pointer (`#/components/schemas/X`). Both forms name the same
+  schema. Refs to `$defs` and `definitions` stay as written. A URI names a resource only if it does wherever
+  the document is loaded from (see the placeholder bases in `resource_uri.rs`).
+  - A ref inside a nested resource stays: `#/..` would resolve against that resource.
   - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
     ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
-  - Rejected: pointers only where `#x` would dangle. Whether it does depends on which keyword each pointer
+  - Rejected: pointers only where the ref would dangle. Whether it does depends on which keyword each pointer
     enters: under `/$defs/models` every definition is an unknown keyword of its own, and a definition named
     `enum` makes `components/schemas` read as a schema, whose `enum` is data.
   - Rejected: classifying every unknown keyword up front (extension data would declare anchors and ids).

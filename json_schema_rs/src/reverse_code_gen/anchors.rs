@@ -25,7 +25,7 @@
 
 use super::error::ReverseCodeGenError;
 use super::escape_pointer_token;
-use super::resource_uri::starts_resource;
+use super::resource_uri::{Placed, place, placeholder_bases, starts_resource};
 use super::settings::TargetDialect;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
@@ -74,6 +74,54 @@ impl Node<'_> {
             Node::Typed(schema) => typed_id(schema, key),
             Node::Raw(value) => value.get(key)?.as_str(),
         }
+    }
+
+    /// The value of the keyword `key`, for any keyword the typed model keeps in `extensions`.
+    fn value(&self, key: &str) -> Option<&Value> {
+        match self {
+            Node::Typed(schema) => schema.extensions.get(key),
+            Node::Raw(value) => value.get(key),
+        }
+    }
+
+    fn has_ref(&self) -> bool {
+        match self {
+            Node::Typed(schema) => schema.ref_.is_some(),
+            Node::Raw(value) => value.get("$ref").is_some(),
+        }
+    }
+
+    /// The `$schema` this schema, embedded in a schema of the dialect `enclosing`, is read by: a
+    /// `$schema` switches the draft only at the root of an embedded resource, as the parser and
+    /// the registry read it in the table the schema around it is written in.
+    fn own_schema(&self, enclosing: Dialect) -> Option<&str> {
+        let uri: Option<&str> = match self {
+            Node::Typed(schema) => schema.schema.as_deref(),
+            Node::Raw(value) => value.get("$schema").and_then(Value::as_str),
+        };
+        uri.filter(|_| {
+            opens_embedded_resource(enclosing, self.has_ref(), |key: &str| self.string(key))
+        })
+    }
+
+    /// The identifier that makes this schema, in the place `parent` (its own `$schema` aside), a
+    /// resource of its own. In the model of a draft-4 target `id` may be one, like `$id`.
+    fn resource_id(&self, parent: Place) -> Option<&str> {
+        let enclosing: Dialect = parent.tables.own;
+        if opens_embedded_resource(enclosing, self.has_ref(), |key: &str| self.string(key)) {
+            return self.string(enclosing.id_keyword());
+        }
+        self.string("id")
+            .filter(|id| model_spells_id(parent.version, parent.model) && starts_resource(id))
+    }
+
+    /// The most `..` segments a reference of this schema can climb.
+    fn parent_segments(&mut self) -> usize {
+        ["$ref", "$dynamicRef"]
+            .into_iter()
+            .filter_map(|key: &str| self.reference_mut(key).map(|uri| parent_segments(uri)))
+            .max()
+            .unwrap_or(0)
     }
 
     /// The reference the keyword `key` (`$ref` or `$dynamicRef`) holds.
@@ -301,6 +349,30 @@ struct Place {
     model: bool,
 }
 
+impl Place {
+    /// This place with the draft and tables `node`, the schema at it, is read by: its own
+    /// `$schema`'s in an embedded resource that has one ([`Node::own_schema`]), else the ones
+    /// around it. `None` when `node` is no schema object, or its `$schema` names no known draft.
+    fn read(self, node: &Node<'_>, document_root: bool) -> Option<Place> {
+        if matches!(node, Node::Raw(value) if !value.is_object()) {
+            return None;
+        }
+        match node.own_schema(self.tables.own) {
+            Some(uri) if !document_root => {
+                let version: SpecVersion = SpecVersion::from_schema_uri(uri)
+                    .filter(|version| has_anchor(*version) || fragment_ids_are_anchors(*version))?;
+                Some(Place {
+                    version,
+                    tables: Tables::for_resource(version),
+                    model: false,
+                    ..self
+                })
+            }
+            _ => Some(self),
+        }
+    }
+}
+
 /// A schema still to visit, and where it sits.
 type Pending<'a> = (Node<'a>, Place);
 
@@ -399,12 +471,128 @@ pub(super) fn report_converted_anchors(
     }
 }
 
-/// Writes every `$ref` in the document's root resource to an anchor that one of `definitions`
-/// (whose entries sit under the JSON Pointer `path`) declares there as the JSON Pointer to the
-/// schema that declares it, in `body` and in `definitions`. A `$dynamicRef` becomes one only when
-/// its target is a plain `$anchor`: by pointer, one to a `$dynamicAnchor` would be static
-/// (2020-12 core §8.2.3.2). Runs after [`ids_to_anchors`], so every anchor of the model is an
-/// `$anchor` or a `$dynamicAnchor`.
+/// A schema that a definition declares an identifier for.
+struct Declaration {
+    /// Its JSON Pointer in the document.
+    pointer: String,
+    /// Whether the identifier is a `$dynamicAnchor`.
+    dynamic: bool,
+}
+
+/// A schema resource, and what the definitions declare in it.
+struct Resource {
+    /// The resource it is embedded in (itself for the document's root resource).
+    parent: usize,
+    id: String,
+    /// The schemas it identifies, by plain-name fragment: empty for the resource's own root
+    /// (none in the document's root resource, which needs no definition).
+    declared: HashMap<String, Declaration>,
+}
+
+/// The schema resources of the definitions, after the document's root resource.
+struct Resources {
+    all: Vec<Resource>,
+    /// The URI of the document's root resource, and each resource by its URI. Both are resolved
+    /// under the two placeholder document bases (see [`placeholder_bases`]), so a ref names a
+    /// resource only when it does wherever the document is loaded from.
+    root: Placed,
+    by_uri: HashMap<Placed, usize>,
+}
+
+impl Resources {
+    /// Places `all`, deep enough for refs in the root resource with `climbs` `..` segments.
+    fn new(all: Vec<Resource>, climbs: usize) -> Resources {
+        // A resource comes after the one it is embedded in.
+        let mut depths: Vec<usize> = Vec::with_capacity(all.len());
+        for resource in &all {
+            let parent: usize = depths.get(resource.parent).copied().unwrap_or(0);
+            depths.push(parent + parent_segments(&resource.id));
+        }
+        let deepest: usize = depths.iter().copied().max().unwrap_or(0);
+        let bases: Placed = placeholder_bases(1 + deepest.max(depths[0] + climbs));
+        let mut placed: Vec<Option<Placed>> = Vec::with_capacity(all.len());
+        for (index, resource) in all.iter().enumerate() {
+            let parent: Option<&Placed> = if index == 0 {
+                Some(&bases)
+            } else {
+                placed[resource.parent].as_ref()
+            };
+            placed.push(parent.and_then(|parent| resolve(parent, &resource.id)));
+        }
+        let root: Placed = placed[0].clone().unwrap_or(bases);
+        let mut by_uri: HashMap<Placed, usize> = HashMap::new();
+        for (index, uri) in placed.into_iter().enumerate() {
+            if let Some(uri) = uri {
+                by_uri.entry(uri).or_insert(index);
+            }
+        }
+        Resources { all, root, by_uri }
+    }
+
+    /// The `$ref` by JSON Pointer to the schema of a definition that `reference`, in the
+    /// document's root resource, names by a URI, an anchor or both. `None` for any other ref, and
+    /// for a `$dynamicRef` to a `$dynamicAnchor`.
+    fn pointer_ref(&self, reference: &str, is_dynamic_ref: bool) -> Option<String> {
+        let (uri, fragment) = reference.split_once('#').unwrap_or((reference, ""));
+        let resource: usize = if uri.is_empty() {
+            0
+        } else {
+            *self.by_uri.get(&resolve(&self.root, uri)?)?
+        };
+        let fragment: Cow<'_, str> = fragment_to_pointer(fragment)?;
+        let (name, below): (&str, &str) = if fragment.starts_with('/') {
+            ("", &fragment)
+        } else {
+            (&fragment, "")
+        };
+        let declaration: &Declaration = self.all[resource]
+            .declared
+            .get(name)
+            .filter(|declaration| !(is_dynamic_ref && declaration.dynamic))?;
+        let pointer: String = format!("{}{below}", declaration.pointer);
+        Some(format!("#{}", pointer_to_fragment(&pointer)))
+    }
+}
+
+/// The plain-name anchors `node`, read as `place` says, declares, each with whether it is a
+/// `$dynamicAnchor`.
+fn node_anchors(node: &Node<'_>, place: Place) -> Vec<(String, bool)> {
+    let dialect: Dialect = place.tables.own;
+    // The model declares every anchor as 2020-12 does, whatever its target.
+    let version: SpecVersion = if place.model {
+        SpecVersion::Draft202012
+    } else {
+        place.version
+    };
+    let id: Option<&str> = node.string(id_keyword(version));
+    schema_anchors(version, dialect, id, |key: &str| node.value(key))
+        .into_iter()
+        .flatten()
+        .map(|name: Cow<'_, str>| {
+            let dynamic: bool = dialect.keyword("$dynamicAnchor").is_some()
+                && node.string("$dynamicAnchor") == Some(&*name);
+            (name.into_owned(), dynamic)
+        })
+        .collect()
+}
+
+/// The URI `uri` resolved against `bases`, when it is a URI reference.
+fn resolve(bases: &Placed, uri: &str) -> Option<Placed> {
+    #[cfg(test)]
+    super::WORK.with(|work| work.uris_placed.update(|steps| steps + 1));
+    place(bases, uri).ok()
+}
+
+/// How many `..` segments the URI reference `uri` can climb at most.
+fn parent_segments(uri: &str) -> usize {
+    uri.matches("..").count()
+}
+
+/// Writes every `$ref` in the document's root resource to a schema that one of `definitions`
+/// (whose entries sit under the JSON Pointer `path`) identifies, by `$id`, anchor or both, as the
+/// JSON Pointer to that schema, in `body` and in `definitions`. A `$dynamicRef` becomes one unless
+/// its target is a `$dynamicAnchor`: by pointer, it would be static (2020-12 core §8.2.3.2). Runs
+/// after [`ids_to_anchors`], so every anchor of the model is an `$anchor` or a `$dynamicAnchor`.
 pub(super) fn refs_to_pointers(
     target: TargetDialect,
     body: &mut JsonSchema,
@@ -414,59 +602,94 @@ pub(super) fn refs_to_pointers(
     let Some(version) = target.spec_version() else {
         return;
     };
-    // Each anchor's `$ref` by pointer, and whether it is a `$dynamicAnchor`.
-    let mut pointers: HashMap<String, (String, bool)> = HashMap::new();
+    let root_id: &str = ["$id", id_keyword(version)]
+        .into_iter()
+        .find_map(|key: &str| typed_id(body, key))
+        .unwrap_or_default();
+    let mut resources: Vec<Resource> = vec![Resource {
+        parent: 0,
+        id: root_id.to_string(),
+        declared: HashMap::new(),
+    }];
+    let mut climbs: usize = 0;
     for (name, definition) in definitions.iter_mut() {
         let Some(object) = definition.as_object_mut() else {
             continue;
         };
         let root: String = format!("{path}/{}", escape_pointer_token(name));
-        visit_resource(version, object, &root, false, &mut |node, walk, at| {
-            for (keyword, dynamic) in [("$anchor", false), ("$dynamicAnchor", true)] {
-                if let Some(anchor) = node.string(keyword) {
-                    let pointer: String = walk.pointer(at);
-                    pointers.insert(
-                        anchor.to_string(),
-                        (format!("#{}", pointer_to_fragment(&pointer)), dynamic),
-                    );
+        visit_schemas(
+            version,
+            object,
+            &root,
+            false,
+            &mut |node, walk, place, id| {
+                let mut resource: usize = place.resource;
+                if let Some(id) = id {
+                    resource = resources.len();
+                    let root: Declaration = Declaration {
+                        pointer: walk.pointer(place.at),
+                        dynamic: false,
+                    };
+                    resources.push(Resource {
+                        parent: place.resource,
+                        id,
+                        declared: HashMap::from([(String::new(), root)]),
+                    });
+                } else if resource == 0 {
+                    climbs = climbs.max(node.parent_segments());
                 }
-            }
-        });
+                for (name, dynamic) in node_anchors(node, place) {
+                    let declaration: Declaration = Declaration {
+                        pointer: walk.pointer(place.at),
+                        dynamic,
+                    };
+                    resources[resource].declared.insert(name, declaration);
+                }
+                Some(resource)
+            },
+        );
     }
-    if pointers.is_empty() {
+    if resources
+        .iter()
+        .all(|resource| resource.declared.is_empty())
+    {
         return;
     }
-    let mut rewrite = |node: &mut Node<'_>, _: &Walk<'_>, _: usize| {
+    if resources.len() > 1 || !root_id.is_empty() {
+        visit_schemas(version, body, "", true, &mut |node, _, place, id| {
+            climbs = climbs.max(node.parent_segments());
+            id.is_none().then_some(place.resource)
+        });
+    }
+    let resources: Resources = Resources::new(resources, climbs);
+    let mut rewrite = |node: &mut Node<'_>, _: &Walk<'_>, place: Place, id: Option<String>| {
+        if id.is_some() {
+            return None;
+        }
         for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
-            let Some(reference) = node.reference_mut(keyword) else {
-                continue;
-            };
-            let pointer: Option<&String> = reference
-                .strip_prefix('#')
-                .and_then(fragment_to_pointer)
-                .and_then(|name| pointers.get(name.as_ref()))
-                .filter(|(_, dynamic)| !(is_dynamic_ref && *dynamic))
-                .map(|(pointer, _)| pointer);
-            if let Some(pointer) = pointer {
-                reference.clone_from(pointer);
+            if let Some(reference) = node.reference_mut(keyword)
+                && let Some(pointer) = resources.pointer_ref(reference, is_dynamic_ref)
+            {
+                *reference = pointer;
             }
         }
+        Some(place.resource)
     };
-    visit_resource(version, body, "", true, &mut rewrite);
+    visit_schemas(version, body, "", true, &mut rewrite);
     for object in definitions.values_mut().filter_map(Schema::as_object_mut) {
-        visit_resource(version, object, "", false, &mut rewrite);
+        visit_schemas(version, object, "", false, &mut rewrite);
     }
 }
 
-/// Calls `visit` on `schema`, at the JSON Pointer `root`, and on every schema below it in the same
-/// resource, with its index in the walk. Unless it is the `document_root`, a `schema` that is a
-/// resource of its own is not visited.
-fn visit_resource(
+/// Calls `visit` on `schema`, at the JSON Pointer `root`, and on the schemas below it, each with its
+/// place and, when it is a resource of its own (the `document_root` never is one), its identifier.
+/// `visit` returns the resource of the schema's subschemas, or `None` to skip them.
+fn visit_schemas(
     version: SpecVersion,
     schema: &mut JsonSchema,
     root: &str,
     document_root: bool,
-    visit: &mut impl FnMut(&mut Node<'_>, &Walk<'_>, usize),
+    visit: &mut impl FnMut(&mut Node<'_>, &Walk<'_>, Place, Option<String>) -> Option<usize>,
 ) {
     let mut walk: Walk<'_> = Walk {
         root,
@@ -480,16 +703,21 @@ fn visit_resource(
         model: true,
     };
     let mut stack: Vec<Pending<'_>> = vec![(Node::Typed(schema), place)];
-    while let Some((mut node, place)) = stack.pop() {
-        let opens_resource: bool = ["$id", id_keyword(version)]
-            .into_iter()
-            .any(|key: &str| node.string(key).is_some_and(starts_resource));
-        if opens_resource && !(document_root && place.at == 0) {
+    while let Some((mut node, parent)) = stack.pop() {
+        let is_root: bool = document_root && parent.at == 0;
+        let Some(place) = parent.read(&node, is_root) else {
             continue;
-        }
+        };
         #[cfg(test)]
         super::WORK.with(|work| work.anchor_schemas.update(|steps| steps + 1));
-        visit(&mut node, &walk, place.at);
+        let id: Option<String> = node
+            .resource_id(parent)
+            .filter(|_| !is_root)
+            .map(str::to_string);
+        let Some(resource) = visit(&mut node, &walk, place, id) else {
+            continue;
+        };
+        let place: Place = Place { resource, ..place };
         match node {
             Node::Typed(schema) => push_typed_children(schema, place, &mut walk, &mut stack),
             Node::Raw(Value::Object(map)) => {
@@ -538,34 +766,14 @@ impl Context<'_> {
         let mut stack: Vec<Pending<'_>> = vec![(node, place)];
         while let Some((node, parent)) = stack.pop() {
             let at: usize = parent.at;
-            // A `$schema` switches the draft only at the root of an embedded resource, as the
-            // parser and the registry read it in the table the schema around it is written in.
-            let enclosing: Dialect = parent.tables.own;
-            let own_schema: Option<&str> = match &node {
-                Node::Typed(schema) => schema.schema.as_deref().filter(|_| {
-                    opens_embedded_resource(enclosing, schema.ref_.is_some(), |key: &str| {
-                        typed_id(schema, key)
-                    })
-                }),
-                Node::Raw(Value::Object(map)) => {
-                    map.get("$schema").and_then(Value::as_str).filter(|_| {
-                        opens_embedded_resource(enclosing, map.contains_key("$ref"), |key: &str| {
-                            map.get(key).and_then(Value::as_str)
-                        })
-                    })
-                }
-                Node::Raw(_) => continue,
-            };
-            let (version, tables, model): (SpecVersion, Tables, bool) = match own_schema {
-                Some(uri) if !(document_root && at == 0) => {
-                    match SpecVersion::from_schema_uri(uri).filter(|version| {
-                        has_anchor(*version) || fragment_ids_are_anchors(*version)
-                    }) {
-                        Some(version) => (version, Tables::for_resource(version), false),
-                        None => continue,
-                    }
-                }
-                _ => (parent.version, parent.tables, parent.model),
+            let Some(Place {
+                version,
+                tables,
+                model,
+                ..
+            }) = parent.read(&node, document_root && at == 0)
+            else {
+                continue;
             };
             let dialect: Dialect = Dialect::for_spec_version(version);
             match node {

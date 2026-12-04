@@ -2785,6 +2785,8 @@ struct Work {
     pointers_looked_up: std::cell::Cell<usize>,
     /// Schemas [`anchors::refs_to_pointers`] visited.
     anchor_schemas: std::cell::Cell<usize>,
+    /// URIs [`anchors::refs_to_pointers`] resolved.
+    uris_placed: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -2947,8 +2949,8 @@ fn finish_document(
     )
 }
 
-/// Writes each ref to an anchor a definition declares (`#x`) as the JSON Pointer to that schema
-/// (`#/components/schemas/X`) when `target` finds no schemas where the definitions go: the
+/// Writes each ref to an `$id` or anchor a definition declares (`https://e.com/x`, `#x`) as the
+/// JSON Pointer to that schema (`#/components/schemas/X`) when `target` finds no schemas where the definitions go: the
 /// registry reads one there only once a pointer reaches it.
 fn enter_definitions(
     target: TargetDialect,
@@ -8366,8 +8368,6 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    #[test]
-    fn openapi_31_components_schemas_merges_an_equal_entry() {
     /// The outcome of `settings` with a generated definition `A` beside the hand-written entry `H`
     /// of `container`, both with the `$id` `https://x/a`.
     fn generated_beside_a_hand_written_id(
@@ -8410,6 +8410,8 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn openapi_31_components_schemas_merges_an_equal_entry() {
         let expected: serde_json::Value = serde_json::json!({
             "type": "object",
             "components": {"schemas": {"A": {"type": "string"}}},
@@ -11035,11 +11037,19 @@ mod tests {
     /// `s`, are valid against the model and the document, for each of
     /// [`settings_with_default_and_unknown_paths`].
     fn anchor_ref_verdicts(standalone: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {
+        ref_verdicts(&serde_json::json!({}), standalone)
+    }
+
+    /// [`anchor_ref_verdicts`] with the root `root`.
+    fn ref_verdicts(
+        root: &serde_json::Value,
+        standalone: &serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
         settings_with_default_and_unknown_paths()
             .into_iter()
             .map(|settings: ReverseCodeGenSettings| {
                 let generated: GeneratedSchema =
-                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                    generated_with_inlined(settings, standalone.clone(), root.clone());
                 model_and_document_verdicts(
                     &generated,
                     &[
@@ -11128,6 +11138,240 @@ mod tests {
                 serde_json::json!({"s": {"a": "s"}}),
             ],
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_the_id_of_a_definition_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_spelled_differently_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X ~/%ä": {"$id": "https://e.com/%78#", "type": "integer"}}, "properties": {"a": {"$ref": "HTTPS://E.com/b/../x#"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_relative_ref_to_a_relative_id_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "../x", "type": "integer"}}, "properties": {"a": {"$ref": "./../x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_absolute_ref_to_an_id_relative_to_the_root_id_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/d/r"}),
+            &serde_json::json!({"$defs": {"X": {"$id": "../x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "items": {"$anchor": "y", "type": "integer"}}}, "properties": {"a": {"$ref": "https://e.com/x#%79"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_pointer_in_a_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "$defs": {"q r/s": {"type": "integer"}}}}, "properties": {"a": {"$ref": "https://e.com/x#/$defs/q%20r~1s"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_nested_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$id": "https://e.com/d/x",
+                "properties": {"p": {"$id": "../n", "items": {"$anchor": "y", "type": "integer"}}}
+            }}, "properties": {"a": {"$ref": "https://e.com/n#y"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_absolute_ref_to_an_anchor_of_the_root_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/r"}),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/r#x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_relative_ref_to_an_anchor_of_the_root_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/r"}),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}, "properties": {"a": {"$ref": "r#x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_id_between_definitions_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {
+                "X": {"$ref": "https://e.com/y"},
+                "Y": {"$id": "https://e.com/y", "type": "integer"}
+            },
+            "properties": {"a": {"$ref": "#/$defs/X"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_recursive_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$id": "https://e.com/x", "type": ["integer", "array"], "items": {"$ref": "#"}
+            }}, "properties": {"a": {"$ref": "https://e.com/x"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_draft_07_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://e.com/x",
+                "definitions": {"Q": {"$id": "#y", "type": "integer"}}
+            }}, "properties": {"a": {"$ref": "https://e.com/x#y"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_in_a_draft_04_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "$id": "https://e.com/x",
+                "properties": {"p": {"id": "n", "type": "integer"}}
+            }}, "properties": {"a": {"$ref": "https://e.com/n"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn only_refs_in_the_root_resource_to_schemas_of_definitions_become_pointers_on_openapi_3_1() {
+        let expected: serde_json::Value = serde_json::json!({
+            "id": {"$ref": "#/components/schemas/X"},
+            "anchor": {"$ref": "#/components/schemas/X/items"},
+            "pointer": {"$ref": "#/components/schemas/X/items"},
+            "dynamic": {"$dynamicRef": "#/components/schemas/X"},
+            "dynamic_anchor": {"$dynamicRef": "https://e.com/x#z"},
+            "other_document": {"$ref": "https://e.com/other#y"},
+            "other_base": {"$ref": "../../../../p"},
+            "missing_anchor": {"$ref": "https://e.com/x#missing"},
+            "data": {
+                "const": {"$ref": "https://e.com/x"},
+                "default": {"$ref": "https://e.com/x"},
+                "enum": [{"$ref": "https://e.com/x"}],
+                "examples": [{"$ref": "https://e.com/x"}],
+                "x-foo": {"$ref": "https://e.com/x"}
+            },
+            "$ref": {"type": "string"},
+            "nested": {"$id": "https://e.com/n", "items": {"$ref": "https://e.com/x"}}
+        });
+        let mut properties: serde_json::Value = expected.clone();
+        properties["id"]["$ref"] = serde_json::json!("https://e.com/x");
+        properties["anchor"]["$ref"] = serde_json::json!("https://e.com/x#y");
+        properties["pointer"]["$ref"] = serde_json::json!("https://e.com/x#/items");
+        properties["dynamic"]["$dynamicRef"] = serde_json::json!("https://e.com/x");
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::OpenApi31));
+        generator.inline_subschema(
+            serde_json::from_value(serde_json::json!({"$defs": {
+                "X": {
+                    "$id": "https://e.com/x",
+                    "items": {"$anchor": "y"},
+                    "contains": {"$dynamicAnchor": "z"}
+                },
+                "P": {"$id": "/p"}
+            }}))
+            .expect("a schema"),
+        );
+        let root: JsonSchema =
+            serde_json::from_value(serde_json::json!({"properties": properties}))
+                .expect("a schema");
+        let actual: serde_json::Value = generator
+            .into_root_schema(root)
+            .expect("generated")
+            .to_value()["properties"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_the_id_of_a_definition_is_a_pointer_only_where_the_dialect_finds_no_schemas() {
+        let expected: Vec<serde_json::Value> = vec![
+            serde_json::json!({"a": {"$ref": "https://e.com/x"}}),
+            serde_json::json!({"a": {"$ref": "#/components/schemas/X"}}),
+        ];
+        let actual: Vec<serde_json::Value> = [TargetDialect::Draft202012, TargetDialect::OpenApi31]
+            .into_iter()
+            .map(|target: TargetDialect| {
+                inlined_properties(
+                    settings_for(target),
+                    serde_json::json!({
+                        "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                        "properties": {"a": {"$ref": "https://e.com/x"}}
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_refs_to_ids_in_definitions_take_linear_work_on_openapi_3_1() {
+        let n: usize = 50;
+        // Each definition is read for its identifiers, then left as a resource of its own. The root,
+        // its property `s` and the `n` properties are read for `..` segments, then for refs.
+        let expected: Vec<[usize; 2]> = [n, 4 * n]
+            .map(|size: usize| [2 * size + 2 * (size + 2), 2 * size + 1])
+            .to_vec();
+        let actual: Vec<[usize; 2]> = [n, 4 * n]
+            .into_iter()
+            .map(|size: usize| {
+                let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                let mut properties: serde_json::Map<String, serde_json::Value> =
+                    serde_json::Map::new();
+                for i in 0..size {
+                    defs.insert(format!("D{i}"), serde_json::json!({"$id": format!("d{i}")}));
+                    properties.insert(
+                        format!("p{i}"),
+                        serde_json::json!({"$ref": format!("d{i}")}),
+                    );
+                }
+                WORK.with(|work| work.anchor_schemas.set(0));
+                WORK.with(|work| work.uris_placed.set(0));
+                generated_with_inlined(
+                    settings_for(TargetDialect::OpenApi31),
+                    serde_json::json!({"$defs": defs, "properties": properties}),
+                    serde_json::json!({}),
+                );
+                WORK.with(|work| [work.anchor_schemas.get(), work.uris_placed.get()])
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
