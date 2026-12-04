@@ -116,7 +116,7 @@ pub trait ToJsonSchema {
     ///
     /// A derived struct with no flattened field of its own takes every name and alias of the
     /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
-    /// struct, a `from` type, a `Box` and an `Option` take what the type they read as takes
+    /// struct, a `from` type, a `Box`, an `Option` and a `Nullable` take what the type they read as takes
     /// (`visiting` holds the newtypes on the way, so one that holds itself ends the walk). A
     /// derived externally tagged enum may take any name or alias of the variants it reads, but
     /// only one of them: `deserialize_enum` takes the entry of the first variant key it finds

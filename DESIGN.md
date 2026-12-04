@@ -3244,9 +3244,10 @@ body (`json_schema_flattened`), then:
    everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. A key an earlier flattened
    field reads but leaves in the buffer (an internally tagged enum's tag) has both fields' schemas, in an
    `allOf` when they differ. Only the earlier field's schema applies when the later one may read without the
-   key: an `Option` field, or a type that flattens one. The
-   latter's keys are all treated alike, which accepts some values serde rejects: its schema does not say which
-   of them the `Option` reads. An `Option` field (one whose type serde reads as an `Option`: also an alias, a
+   key: an `Option` field, or a key a type that flattens one may read through it. Such a type lists the keys
+   it always reads (`FlattenedKeys::strict`), as its schema does not say which of them the `Option` reads. Keys
+   after an `Option` that names none of its own (a map, a struct that flattens) are not listed, which accepts
+   some values serde rejects. An `Option` field (one whose type serde reads as an `Option`: also an alias, a
    `Nullable`, and a `Box`, newtype, `transparent`, `from` or `try_from` type over one, at any depth)
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
    It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
@@ -3282,8 +3283,9 @@ flatten](#what-a-flattened-part-sees)).
 
 **The type says that it is an `Option`** (`FlattenedKeys::optional`), since the derive sees only how a field's
 type is written. A type that holds itself with no struct or enum between (`FlattenedKeys::endless`) is none:
-serde never ends on it. Rejected: an `anyOf: [T, true]` in the `Option`'s own flattened schema, as an internally
-tagged payload has that schema too and is never `None`.
+serde never ends on it. A flattened `Nullable` has the same schemas and errors as an `Option`, the
+`FlattenKeyOrder` of an externally tagged enum beside a map included. Rejected: an `anyOf: [T, true]` in the
+`Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.
 
 A type already being inlined falls back to its `$ref`, so self-flattening terminates. **Why not always
 `allOf` + `unevaluatedProperties`:** the merged form is what codegen and readers handle best, works on drafts

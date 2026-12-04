@@ -1213,6 +1213,7 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             closed: false,
             reads_whole: false,
             lenient: false,
+            strict: ::std::collections::BTreeSet::new(),
             optional: false,
             endless: false,
         }

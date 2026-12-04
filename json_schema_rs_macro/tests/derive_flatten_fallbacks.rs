@@ -1530,6 +1530,119 @@ fn a_later_enum_payload_that_flattens_an_option_leaves_the_key_to_the_first() {
 
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
+struct NumKBesideOption {
+    k: u8,
+    #[serde(flatten)]
+    o: Option<NoKey>,
+}
+
+#[test]
+fn a_later_struct_that_flattens_an_option_judges_its_own_key_too() {
+    assert_pair_agrees!(
+        TextK,
+        NumKBesideOption,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNumKBesideOption {
+    #[serde(flatten)]
+    n: NumKBesideOption,
+}
+
+#[test]
+fn a_later_struct_that_flattens_a_struct_with_an_option_judges_its_key_too() {
+    assert_pair_agrees!(
+        TextK,
+        FlattensNumKBesideOption,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionThenNumK {
+    #[serde(flatten)]
+    o: Option<NoKey>,
+    #[serde(flatten)]
+    n: NumK,
+}
+
+#[test]
+fn a_later_struct_that_flattens_a_struct_after_an_option_judges_its_key_too() {
+    assert_pair_agrees!(
+        TextK,
+        OptionThenNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionNumKThenTextK {
+    #[serde(flatten)]
+    n: Option<FlattensNumK>,
+    #[serde(flatten)]
+    text: TextK,
+}
+
+// The schema has the `Option`'s schema for `k`, so it does not say what `text` reads.
+#[test]
+fn a_later_struct_that_flattens_an_option_of_the_same_key_leaves_the_key_to_the_first() {
+    let schema: Value = generated::<TextThenOptionNumKThenTextK>(TargetDialect::Draft202012)
+        .expect("schema")
+        .to_value();
+    let expected: Value = json!({"type": "string"});
+    let actual: &Value = &schema["properties"]["k"];
+    assert_eq!(&expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextThenOptionNumKThenTextK {
+    #[serde(flatten)]
+    first: TextK,
+    #[serde(flatten)]
+    second: OptionNumKThenTextK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedNumKBesideOption {
+    A {
+        k: u8,
+        #[serde(flatten)]
+        o: Option<NoKey>,
+    },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedPayloadBesideOption {
+    A(NumKBesideOption),
+}
+
+#[test]
+fn a_later_enum_variant_that_flattens_an_option_judges_its_own_key_too() {
+    let instances: [Value; 2] = [json!({"t": "A", "k": "A"}), json!({"t": "A", "k": 1})];
+    assert_pair_agrees!(TextK, TaggedNumKBesideOption, &instances, &[false, false]);
+    assert_pair_agrees!(
+        TextK,
+        TaggedPayloadBesideOption,
+        &instances,
+        &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
 struct NumKind {
     kind: u8,
 }
@@ -1961,5 +2074,65 @@ fn a_flattened_enum_whose_payload_is_a_newtype_denies_the_keys_the_payload_denie
         SecondX,
         &[json!({"k": 1, "x": 1}), json!({"k": 1})],
         &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalEnumBesideMap {
+    #[serde(flatten)]
+    e: Option<ExternalKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NullableEnumBesideMap {
+    #[serde(flatten)]
+    e: Nullable<ExternalKOrJ>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[test]
+fn a_flattened_nullable_enum_beside_a_map_is_a_key_order_error_as_the_option_is() {
+    let key_order = |parent: &str| -> ReverseCodeGenError {
+        ReverseCodeGenError::FlattenKeyOrder {
+            parent: parent.to_string(),
+            field: "e".to_string(),
+            keys: vec!["J".to_string(), "K".to_string()],
+        }
+    };
+    let expected: [Vec<ReverseCodeGenError>; 2] = [
+        vec![key_order("OptionalEnumBesideMap")],
+        vec![key_order("NullableEnumBesideMap")],
+    ];
+    let actual: [Vec<ReverseCodeGenError>; 2] = [
+        generated::<OptionalEnumBesideMap>(TargetDialect::Draft202012).expect_err("key order"),
+        generated::<NullableEnumBesideMap>(TargetDialect::Draft202012).expect_err("key order"),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNullableEnum {
+    x: i64,
+    #[serde(flatten)]
+    e: Nullable<ExternalKOrJ>,
+}
+
+#[test]
+fn a_flattened_nullable_enum_needs_unevaluated_properties() {
+    let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
+        generated::<FlattensNullableEnum>(TargetDialect::Draft07);
+    assert!(
+        matches!(
+            actual.as_ref().map_err(Vec::as_slice),
+            Err([ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }])
+                if keyword == "unevaluatedProperties"
+        ),
+        "{actual:?}"
     );
 }
