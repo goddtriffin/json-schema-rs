@@ -614,7 +614,7 @@ impl SchemaGenerator {
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
     /// - a [`ReverseCodeGenError::InvalidResourceId`] per type whose `$id` is not a URI
     ///   reference, and a [`ReverseCodeGenError::DuplicateResourceId`] per type whose `$id`
-    ///   resolves to the URI of an earlier one with a different schema;
+    ///   resolves to the URI of an earlier one;
     /// - a [`ReverseCodeGenError::InvalidDefinitionsPath`] for a definitions path the target
     ///   cannot use, a [`ReverseCodeGenError::DefinitionsPathOccupied`] when writing the
     ///   definitions there would overwrite a value, and a
@@ -1704,7 +1704,7 @@ impl Scope {
                 merged.remove(&index);
             }
         }
-        report_duplicate_ids(&definitions, &canonical, &merged, existing, errors);
+        report_duplicate_ids(&definitions, &canonical, &merged, existing, &body, errors);
         let alias = alias_resolver(aliases, &final_names, &merged, &hand_written);
         let resolve = |reference: &str| -> Option<String> {
             let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
@@ -2195,7 +2195,7 @@ fn recursive_anchor_errors(schema: &JsonSchema) -> Vec<ReverseCodeGenError> {
         dialect: Some(Dialect::for_spec_version(SpecVersion::Draft201909)),
         tables: anchors::Tables::for_model(Some(SpecVersion::Draft201909)),
     };
-    let depth: usize = 1 + document.to_string().matches("..").count();
+    let depth: usize = 1 + resource_uri::parent_segments(&document.to_string());
     let mut resources: Vec<Placed> = vec![resource_uri::placeholder_bases(depth)];
     let mut outgoing: Vec<Placed> = Vec::new();
     let root: JsonEntry<'_> = (&document, String::new(), model, None, resources[0].clone());
@@ -2669,7 +2669,9 @@ fn ref_targets(
 
 /// Reports a [`ReverseCodeGenError::DuplicateResourceId`] for each definition that is not
 /// merged into a hand-written entry yet carries the same resolved `$id` as one, since the
-/// document would hold two resources with one URI (2020-12 core §8.2.1).
+/// document would hold two resources with one URI (2020-12 core §8.2.1). Hand-written entries are
+/// those of `existing`, and those in the `$defs` and `definitions` of `body` wherever the
+/// definitions go.
 ///
 /// A fragment-only `$id` (`#a`) declares an anchor, not a resource, so it is skipped here:
 /// [`anchors::ids_to_anchors`] walks the finished document and reports an anchor that one resource
@@ -2679,12 +2681,29 @@ fn report_duplicate_ids(
     canonical: &[usize],
     merged: &BTreeSet<usize>,
     existing: &ExistingDefinitions,
+    body: &JsonSchema,
     errors: &mut Vec<ReverseCodeGenError>,
 ) {
-    let hand_written_ids: Vec<(&String, &str)> = existing
+    // Each hand-written `$id`, with the container and the name of its entry.
+    let mut hand_written_ids: Vec<(&str, &String, &str)> = existing
         .iter()
-        .filter_map(|(name, entry)| Some((name, entry.value.get("$id")?.as_str()?)))
+        .filter_map(|(name, entry)| {
+            let id: &str = entry.value.get("$id")?.as_str()?;
+            Some((entry.path.as_str(), name, id))
+        })
         .collect();
+    for (container, entries) in [(DEFS_PATH, &body.defs), ("/definitions", &body.definitions)] {
+        for (name, schema) in entries.iter().flatten() {
+            let is_listed: bool = existing
+                .get(name)
+                .is_some_and(|entry: &ExistingEntry| entry.path == container);
+            if let Some(id) = schema.as_object().and_then(|object| object.id.as_deref())
+                && !is_listed
+            {
+                hand_written_ids.push((container, name, id));
+            }
+        }
+    }
     let generated_ids: Vec<(usize, &str)> = definitions
         .iter()
         .enumerate()
@@ -2694,9 +2713,6 @@ fn report_duplicate_ids(
             Some((index, object.id.as_deref()?))
         })
         .collect();
-    let first = |name: &str| -> String {
-        format!("#{}/{}", existing[name].path, escape_pointer_token(name))
-    };
     let second = |index: usize| -> String {
         match &definitions[index].identity {
             DefinitionIdentity::Type(schema_id) => schema_id.clone(),
@@ -2705,9 +2721,9 @@ fn report_duplicate_ids(
             }
         }
     };
-    let hand_written: Vec<(&String, &str)> = hand_written_ids
+    let hand_written: Vec<(&str, &String, &str)> = hand_written_ids
         .into_iter()
-        .filter(|(_, id)| resource_uri::starts_resource(id))
+        .filter(|(_, _, id)| resource_uri::starts_resource(id))
         .collect();
     let generated: Vec<(usize, &str)> = generated_ids
         .into_iter()
@@ -2719,22 +2735,22 @@ fn report_duplicate_ids(
     let depth: usize = resource_uri::placeholder_depth(
         hand_written
             .iter()
-            .map(|(_, id)| *id)
+            .map(|(_, _, id)| *id)
             .chain(generated.iter().map(|(_, id)| *id)),
         1,
     );
     let bases: Placed = resource_uri::placeholder_bases(depth);
     // Each hand-written `$id` is placed once and looked up by its URI, so the check is linear
     // in the definitions, not their product.
-    let mut hand_written_by_uri: BTreeMap<Placed, Vec<(&String, &str)>> = BTreeMap::new();
-    for (name, existing_id) in hand_written {
+    let mut hand_written_by_uri: BTreeMap<Placed, Vec<(&str, &String, &str)>> = BTreeMap::new();
+    for (container, name, existing_id) in hand_written {
         #[cfg(test)]
         WORK.with(|work| work.ids_placed.update(|steps| steps + 1));
         if let Ok(placed) = resource_uri::place(&bases, existing_id) {
             hand_written_by_uri
                 .entry(placed)
                 .or_default()
-                .push((name, existing_id));
+                .push((container, name, existing_id));
         }
     }
     for (index, id) in generated {
@@ -2743,9 +2759,10 @@ fn report_duplicate_ids(
         let Ok(placed) = resource_uri::place(&bases, id) else {
             continue;
         };
-        for (name, existing_id) in hand_written_by_uri.get(&placed).into_iter().flatten() {
+        for (container, name, existing_id) in hand_written_by_uri.get(&placed).into_iter().flatten()
+        {
             errors.push(ReverseCodeGenError::DuplicateResourceId {
-                first: first(name),
+                first: format!("#{container}/{}", escape_pointer_token(name)),
                 first_id: (*existing_id).to_string(),
                 second: second(index),
                 second_id: id.to_string(),
@@ -2768,6 +2785,8 @@ struct Work {
     pointers_looked_up: std::cell::Cell<usize>,
     /// Schemas [`anchors::refs_to_pointers`] visited.
     anchor_schemas: std::cell::Cell<usize>,
+    /// URIs [`anchors::refs_to_pointers`] resolved.
+    uris_placed: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -2930,9 +2949,9 @@ fn finish_document(
     )
 }
 
-/// Writes each ref to an anchor a definition declares (`#x`) as the JSON Pointer to that schema
-/// (`#/components/schemas/X`) when `target` finds no schemas where the definitions go: the
-/// registry reads one there only once a pointer reaches it.
+/// Writes each ref to an `$id` or anchor a definition declares (`https://e.com/x`, `#x`) as the
+/// JSON Pointer to that schema (`#/components/schemas/X`) when `target` finds no schemas where the
+/// definitions go: the registry reads one there only once a pointer reaches it.
 fn enter_definitions(
     target: TargetDialect,
     path: &str,
@@ -8349,6 +8368,48 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The outcome of `settings` with a generated definition `A` beside the hand-written entry `H`
+    /// of `container`, both with the `$id` `https://x/a`.
+    fn generated_beside_a_hand_written_id(
+        settings: ReverseCodeGenSettings,
+        container: &str,
+    ) -> GeneratedSchemaResult {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
+        let reference: JsonSchema = generator.named_subschema("a::A", "A", |_| JsonSchema {
+            id: Some("https://x/a".to_string()),
+            ..string_schema()
+        });
+        let mut body: JsonSchema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            container: {"H": {"$id": "https://x/a", "type": "integer"}}
+        }))
+        .expect("a schema");
+        body.properties
+            .insert("a".to_string(), Schema::from(reference));
+        generator.into_root_schema(body)
+    }
+
+    #[test]
+    fn a_hand_written_id_outside_the_definitions_path_is_a_duplicate_resource_id() {
+        let mut expected: Vec<GeneratedSchemaResult> = Vec::new();
+        let mut actual: Vec<GeneratedSchemaResult> = Vec::new();
+        for settings in settings_with_default_and_unknown_paths() {
+            for container in ["$defs", "definitions"] {
+                expected.push(Err(vec![ReverseCodeGenError::DuplicateResourceId {
+                    first: format!("#/{container}/H"),
+                    first_id: "https://x/a".to_string(),
+                    second: "a::A".to_string(),
+                    second_id: "https://x/a".to_string(),
+                }]));
+                actual.push(generated_beside_a_hand_written_id(
+                    settings.clone(),
+                    container,
+                ));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn openapi_31_components_schemas_merges_an_equal_entry() {
         let expected: serde_json::Value = serde_json::json!({
@@ -10976,11 +11037,19 @@ mod tests {
     /// `s`, are valid against the model and the document, for each of
     /// [`settings_with_default_and_unknown_paths`].
     fn anchor_ref_verdicts(standalone: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {
+        ref_verdicts(&serde_json::json!({}), standalone)
+    }
+
+    /// [`anchor_ref_verdicts`] with the root `root`.
+    fn ref_verdicts(
+        root: &serde_json::Value,
+        standalone: &serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
         settings_with_default_and_unknown_paths()
             .into_iter()
             .map(|settings: ReverseCodeGenSettings| {
                 let generated: GeneratedSchema =
-                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                    generated_with_inlined(settings, standalone.clone(), root.clone());
                 model_and_document_verdicts(
                     &generated,
                     &[
@@ -11069,6 +11138,288 @@ mod tests {
                 serde_json::json!({"s": {"a": "s"}}),
             ],
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_the_id_of_a_definition_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// [`ref_verdicts`] of a ref to `https://e.com/x`, the `$id` of a string definition and of a
+    /// schema in the root `root`, wherever the dialect finds no schemas in the definitions.
+    fn shadowed_id_verdicts(root: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {
+        let standalone: serde_json::Value = serde_json::json!({
+            "$defs": {"X": {"$id": "https://e.com/x", "type": "string"}},
+            "properties": {"a": {"$ref": "https://e.com/x"}}
+        });
+        settings_with_default_and_unknown_paths()
+            .into_iter()
+            .filter(|settings: &ReverseCodeGenSettings| {
+                settings.definitions_path.is_some()
+                    || settings.dialect == Some(TargetDialect::OpenApi31)
+            })
+            .map(|settings: ReverseCodeGenSettings| {
+                let generated: GeneratedSchema =
+                    generated_with_inlined(settings, standalone.clone(), root.clone());
+                model_and_document_verdicts(
+                    &generated,
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_to_an_id_that_a_schema_in_the_root_also_has_names_that_schema() {
+        let actual: Vec<Vec<Vec<bool>>> = shadowed_id_verdicts(
+            &serde_json::json!({"properties": {"q": {"$id": "https://e.com/x", "type": "integer"}}}),
+        );
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 2]; 2 * JSON_SCHEMA_TARGETS.len() + 1];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_that_a_schema_in_a_nested_resource_also_has_names_that_schema() {
+        let actual: Vec<Vec<Vec<bool>>> = shadowed_id_verdicts(&serde_json::json!({"properties": {
+            "q": {"$id": "https://e.com/d/n", "items": {"$id": "../x", "type": "integer"}}
+        }}));
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 2]; 2 * JSON_SCHEMA_TARGETS.len() + 1];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_spelled_differently_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X ~/%ä": {"$id": "https://e.com/%78#", "type": "integer"}}, "properties": {"a": {"$ref": "HTTPS://E.com/b/../x#"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_relative_ref_to_a_relative_id_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "../x", "type": "integer"}}, "properties": {"a": {"$ref": "./../x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_absolute_ref_to_an_id_relative_to_the_root_id_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/d/r"}),
+            &serde_json::json!({"$defs": {"X": {"$id": "../x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "items": {"$anchor": "y", "type": "integer"}}}, "properties": {"a": {"$ref": "https://e.com/x#%79"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_pointer_in_a_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(
+            &serde_json::json!({"$defs": {"X": {"$id": "https://e.com/x", "$defs": {"q r/s": {"type": "integer"}}}}, "properties": {"a": {"$ref": "https://e.com/x#/$defs/q%20r~1s"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_nested_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$id": "https://e.com/d/x",
+                "properties": {"p": {"$id": "../n", "items": {"$anchor": "y", "type": "integer"}}}
+            }}, "properties": {"a": {"$ref": "https://e.com/n#y"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_absolute_ref_to_an_anchor_of_the_root_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/r"}),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}, "properties": {"a": {"$ref": "https://e.com/r#x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_relative_ref_to_an_anchor_of_the_root_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = ref_verdicts(
+            &serde_json::json!({"$id": "https://e.com/r"}),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}, "properties": {"a": {"$ref": "r#x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_id_between_definitions_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {
+                "X": {"$ref": "https://e.com/y"},
+                "Y": {"$id": "https://e.com/y", "type": "integer"}
+            },
+            "properties": {"a": {"$ref": "#/$defs/X"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_recursive_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$id": "https://e.com/x", "type": ["integer", "array"], "items": {"$ref": "#"}
+            }}, "properties": {"a": {"$ref": "https://e.com/x"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_a_draft_07_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://e.com/x",
+                "definitions": {"Q": {"$id": "#y", "type": "integer"}}
+            }}, "properties": {"a": {"$ref": "https://e.com/x#y"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_in_a_draft_04_resource_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "$id": "https://e.com/x",
+                "properties": {"p": {"id": "n", "type": "integer"}}
+            }}, "properties": {"a": {"$ref": "https://e.com/n"}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn only_refs_in_the_root_resource_to_schemas_of_definitions_become_pointers_on_openapi_3_1() {
+        let expected: serde_json::Value = serde_json::json!({
+            "id": {"$ref": "#/components/schemas/X"},
+            "anchor": {"$ref": "#/components/schemas/X/items"},
+            "pointer": {"$ref": "#/components/schemas/X/items"},
+            "dynamic": {"$dynamicRef": "#/components/schemas/X"},
+            "dynamic_anchor": {"$dynamicRef": "https://e.com/x#z"},
+            "other_document": {"$ref": "https://e.com/other#y"},
+            "other_base": {"$ref": "../../../../p"},
+            "other_base_encoded": {"$ref": "%2e%2e/%2E%2E/.%2e/%2E./%2e%2e/%2e%2e/%2e%2e/%2e%2e/p"},
+            "missing_anchor": {"$ref": "https://e.com/x#missing"},
+            "data": {
+                "const": {"$ref": "https://e.com/x"},
+                "default": {"$ref": "https://e.com/x"},
+                "enum": [{"$ref": "https://e.com/x"}],
+                "examples": [{"$ref": "https://e.com/x"}],
+                "x-foo": {"$ref": "https://e.com/x"}
+            },
+            "$ref": {"type": "string"},
+            "nested": {"$id": "https://e.com/n", "items": {"$ref": "https://e.com/x"}}
+        });
+        let mut properties: serde_json::Value = expected.clone();
+        properties["id"]["$ref"] = serde_json::json!("https://e.com/x");
+        properties["anchor"]["$ref"] = serde_json::json!("https://e.com/x#y");
+        properties["pointer"]["$ref"] = serde_json::json!("https://e.com/x#/items");
+        properties["dynamic"]["$dynamicRef"] = serde_json::json!("https://e.com/x");
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::OpenApi31));
+        generator.inline_subschema(
+            serde_json::from_value(serde_json::json!({"$defs": {
+                "X": {
+                    "$id": "https://e.com/x",
+                    "items": {"$anchor": "y"},
+                    "contains": {"$dynamicAnchor": "z"}
+                },
+                "P": {"$id": "/p"}
+            }}))
+            .expect("a schema"),
+        );
+        let root: JsonSchema =
+            serde_json::from_value(serde_json::json!({"properties": properties}))
+                .expect("a schema");
+        let actual: serde_json::Value = generator
+            .into_root_schema(root)
+            .expect("generated")
+            .to_value()["properties"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_the_id_of_a_definition_is_a_pointer_only_where_the_dialect_finds_no_schemas() {
+        let expected: Vec<serde_json::Value> = vec![
+            serde_json::json!({"a": {"$ref": "https://e.com/x"}}),
+            serde_json::json!({"a": {"$ref": "#/components/schemas/X"}}),
+        ];
+        let actual: Vec<serde_json::Value> = [TargetDialect::Draft202012, TargetDialect::OpenApi31]
+            .into_iter()
+            .map(|target: TargetDialect| {
+                inlined_properties(
+                    settings_for(target),
+                    serde_json::json!({
+                        "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                        "properties": {"a": {"$ref": "https://e.com/x"}}
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_refs_to_ids_in_definitions_take_linear_work_on_openapi_3_1() {
+        let n: usize = 50;
+        // Each definition is read for its identifiers, then left as a resource of its own. The root,
+        // its property `s` and the `n` properties are read for `..` segments, then for refs.
+        let expected: Vec<[usize; 2]> = [n, 4 * n]
+            .map(|size: usize| [2 * size + 2 * (size + 2), 2 * size + 1])
+            .to_vec();
+        let actual: Vec<[usize; 2]> = [n, 4 * n]
+            .into_iter()
+            .map(|size: usize| {
+                let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                let mut properties: serde_json::Map<String, serde_json::Value> =
+                    serde_json::Map::new();
+                for i in 0..size {
+                    defs.insert(format!("D{i}"), serde_json::json!({"$id": format!("d{i}")}));
+                    properties.insert(
+                        format!("p{i}"),
+                        serde_json::json!({"$ref": format!("d{i}")}),
+                    );
+                }
+                WORK.with(|work| work.anchor_schemas.set(0));
+                WORK.with(|work| work.uris_placed.set(0));
+                generated_with_inlined(
+                    settings_for(TargetDialect::OpenApi31),
+                    serde_json::json!({"$defs": defs, "properties": properties}),
+                    serde_json::json!({}),
+                );
+                WORK.with(|work| [work.anchor_schemas.get(), work.uris_placed.get()])
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

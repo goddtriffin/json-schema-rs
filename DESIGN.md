@@ -2868,8 +2868,9 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   under the round's own names it never would, since the generated body names itself `Node0`). Under a custom
   path on a converted target the names are reserved but never merged into, since the converter enters a root
   extension only where a ref walks into it, so a merge would make conversion depend on which refs exist. A
-  definition that is not merged but resolves to the same `$id` as a hand-written entry is
-  `DuplicateResourceId`; each `$id` is resolved once and matched by its URI, never pairwise.
+  definition that is not merged but resolves to the same `$id` as a hand-written entry (also one in `$defs` or
+  `definitions` when the definitions go elsewhere) is `DuplicateResourceId`; each `$id` is resolved once and
+  matched by its URI, never pairwise.
 - **Draft 4-7 targets keep definitions in `$defs` in the model.** The 2020-12 model places them in `$defs`
   and writes `#/$defs/..`; the converter moves them to `definitions` and rewrites the refs. A ref may name a
   definition in either container (`#/definitions/N` is the draft-07 habit), so the model rewrites each ref
@@ -3067,14 +3068,19 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   (keys sorted, where the model serializes in field order), at the cost of one `serde_json::to_value` per
   document and definition, only on converted targets.
 
-- **Anchors in definitions the dialect does not look for.** The registry reads a schema under
+- **Ids and anchors in definitions the dialect does not look for.** The registry reads a schema under
   `components/schemas`, or under a custom definitions path that is no map of schemas (`/x/y`, `/$defs/models`),
   only once a pointer `$ref` enters it (see [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)).
-  So every `$ref` to an anchor there (`#x`) is written as a pointer (`#/components/schemas/X`), in the root and
-  in the definitions. Both forms name the same schema. Anchors in `$defs` and `definitions` stay as written.
+  So every `$ref` in the document's root resource to an `$id` or anchor there (`https://e.com/x`,
+  `https://e.com/x#y`, `#x`) is written as a pointer (`#/components/schemas/X`). Both forms name the same
+  schema. Refs to `$defs` and `definitions` stay as written. A URI names a resource only if it does wherever
+  the document is loaded from (see the placeholder bases in `resource_uri.rs`).
+  - A ref inside a nested resource stays: `#/..` would resolve against that resource.
+  - A ref to an `$id` that a schema in the root also has stays: the registry finds that schema, and a pointer
+    would make it read both (`DuplicateId`).
   - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
     ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
-  - Rejected: pointers only where `#x` would dangle. Whether it does depends on which keyword each pointer
+  - Rejected: pointers only where the ref would dangle. Whether it does depends on which keyword each pointer
     enters: under `/$defs/models` every definition is an unknown keyword of its own, and a definition named
     `enum` makes `components/schemas` read as a schema, whose `enum` is data.
   - Rejected: classifying every unknown keyword up front (extension data would declare anchors and ids).

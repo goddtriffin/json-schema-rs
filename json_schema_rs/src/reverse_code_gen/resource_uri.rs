@@ -32,8 +32,17 @@ pub(super) fn placeholder_bases(depth: usize) -> Placed {
 /// Directory depth that keeps every `..` of `ids` (resolved through up to `nesting` levels of
 /// embedding) inside the placeholder bases.
 pub(super) fn placeholder_depth<'a>(ids: impl Iterator<Item = &'a str>, nesting: usize) -> usize {
-    let climbs: usize = ids.map(|id| id.matches("..").count()).sum();
+    let climbs: usize = ids.map(parent_segments).sum();
     1 + climbs * nesting.max(1)
+}
+
+/// How many `..` segments the URI references in `text` can climb at most. A percent-encoded dot
+/// counts as a dot (RFC 3986 §6.2.2.2).
+pub(super) fn parent_segments(text: &str) -> usize {
+    text.to_ascii_lowercase()
+        .replace("%2e", ".")
+        .matches("..")
+        .count()
 }
 
 /// Whether a schema whose `$id` (draft-04 `id`) is `id` is the root of a schema resource of its
@@ -262,6 +271,13 @@ mod tests {
     fn placeholder_depth_covers_every_parent_segment_at_every_nesting_level() {
         let expected: usize = 7;
         let actual: usize = placeholder_depth(["../a", "../../b", "c"].into_iter(), 2);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn placeholder_depth_counts_percent_encoded_parent_segments() {
+        let expected: usize = 5;
+        let actual: usize = placeholder_depth(["%2e%2E/.%2e/a", "%2E./../b"].into_iter(), 1);
         assert_eq!(expected, actual);
     }
 }

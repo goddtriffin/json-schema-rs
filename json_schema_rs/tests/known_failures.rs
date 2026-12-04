@@ -526,3 +526,68 @@ fn idn_hostname_rejects_left_to_right_label_with_right_to_left_letter() {
     let actual: bool = is_valid(IDN_HOSTNAME_SCHEMA, r#""a\u05d0""#);
     assert_eq!(expected, actual);
 }
+
+// --- #535: a ref to a definition the registry never enters ---
+
+/// Whether `{"s": {"a": 1}}` and `{"s": {"a": "s"}}` are valid against the document of the root
+/// `root` whose property `s` is the inlined `standalone`.
+fn inlined_verdicts(
+    settings: ReverseCodeGenSettings,
+    root: serde_json::Value,
+    standalone: serde_json::Value,
+) -> Vec<bool> {
+    let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
+    let inlined: JsonSchema =
+        generator.inline_subschema(serde_json::from_value(standalone).expect("a schema"));
+    let mut body: JsonSchema = serde_json::from_value(root).expect("a schema");
+    body.properties
+        .insert("s".to_string(), Schema::from(inlined));
+    let document: String = generator
+        .into_root_schema(body)
+        .expect("generated")
+        .to_value()
+        .to_string();
+    vec![
+        is_valid(&document, r#"{"s": {"a": 1}}"#),
+        is_valid(&document, r#"{"s": {"a": "s"}}"#),
+    ]
+}
+
+#[test]
+fn a_ref_by_id_inside_a_nested_resource_resolves_under_a_path_that_ends_at_a_schema() {
+    known_failure(535, || {
+        let expected: Vec<bool> = vec![true, false];
+        let actual: Vec<bool> = inlined_verdicts(
+            ReverseCodeGenSettings {
+                definitions_path: Some("/$defs/models".to_string()),
+                ..ReverseCodeGenSettings::default()
+            },
+            json!({}),
+            json!({
+                "$defs": {
+                    "R": {"$id": "https://e.com/r", "$ref": "https://e.com/x"},
+                    "X": {"$id": "https://e.com/x", "type": "integer"}
+                },
+                "properties": {"a": {"$ref": "https://e.com/r"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    });
+}
+
+#[test]
+fn a_ref_by_id_to_a_definition_merged_into_a_hand_written_entry_resolves_on_openapi_3_1() {
+    known_failure(535, || {
+        let x: serde_json::Value = json!({"$id": "https://e.com/x", "type": "integer"});
+        let expected: Vec<bool> = vec![true, false];
+        let actual: Vec<bool> = inlined_verdicts(
+            ReverseCodeGenSettings {
+                dialect: Some(TargetDialect::OpenApi31),
+                ..ReverseCodeGenSettings::default()
+            },
+            json!({"components": {"schemas": {"X": x}}}),
+            json!({"$defs": {"X": x}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    });
+}
