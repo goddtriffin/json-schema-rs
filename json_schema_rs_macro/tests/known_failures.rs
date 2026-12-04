@@ -8,10 +8,11 @@
 //! cannot be shared); a bug that aborts the process needs that file's
 //! `known_failure_in_child_process`.
 
-use json_schema_rs::{Schema, ToJsonSchema};
+use json_schema_rs::{Nullable, Schema, ToJsonSchema};
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// What happened when a known-failing test body ran.
@@ -40,56 +41,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #529: a flattened newtype over an Option reads None when its inner type does not match ---
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct Inner {
-    a: u8,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct NewtypeOption(Option<Inner>);
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensNewtypeOption {
-    x: i64,
-    #[serde(flatten)]
-    inner: NewtypeOption,
-}
-
-#[test]
-fn a_flattened_newtype_over_an_option_accepts_an_object_without_its_keys() {
-    known_failure(529, || {
-        let instance: Value = json!({"x": 1});
-        let schema: Schema = Schema::from(FlattensNewtypeOption::json_schema().expect("schema"));
-        let expected: bool = FlattensNewtypeOption::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensBoxedOption {
-    x: i64,
-    #[serde(flatten)]
-    inner: Box<Option<Inner>>,
-}
-
-#[test]
-fn a_flattened_boxed_option_accepts_an_object_without_its_keys() {
-    known_failure(529, || {
-        let instance: Value = json!({"x": 1});
-        let schema: Schema = Schema::from(FlattensBoxedOption::json_schema().expect("schema"));
-        let expected: bool = FlattensBoxedOption::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #537: a transparent struct is read as its one field without a default ---
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -107,6 +58,140 @@ fn a_transparent_struct_has_the_schema_of_its_field_without_a_default() {
         let instance: Value = json!(1);
         let schema: Schema = Schema::from(TransparentBesideDefault::json_schema().expect("schema"));
         let expected: bool = TransparentBesideDefault::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+// --- #543: a flattened untagged enum whose payload is the type being generated ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsFlattened {
+    a: Vec<HoldsFlattened>,
+    b: Vec<FlattensHolder>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHolder {
+    x: u8,
+    #[serde(flatten)]
+    u: HolderOrQ,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum HolderOrQ {
+    V(HoldsFlattened),
+    W { q: u8 },
+}
+
+#[test]
+fn a_flattened_untagged_payload_that_is_the_type_being_generated_allows_the_parents_keys() {
+    known_failure(543, || {
+        let instance: Value = json!({"a": [], "b": [{"x": 1, "a": [], "b": []}]});
+        let schema: Schema = Schema::from(HoldsFlattened::json_schema().expect("schema"));
+        let expected: bool = HoldsFlattened::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+// --- #544: a defaulted key that an earlier flattened adjacently tagged enum takes ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "c")]
+#[expect(dead_code)]
+enum TakesT {
+    A(u8),
+    B(String),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DefaultsT {
+    #[serde(default)]
+    t: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TakesTThenDefaultsT {
+    #[serde(flatten)]
+    e: TakesT,
+    #[serde(flatten)]
+    z: DefaultsT,
+}
+
+#[test]
+fn a_defaulted_key_that_an_earlier_flattened_enum_takes_has_the_enums_schema() {
+    known_failure(544, || {
+        let instance: Value = json!({"t": "A", "c": 1});
+        let schema: Schema = Schema::from(TakesTThenDefaultsT::json_schema().expect("schema"));
+        let expected: bool = TakesTThenDefaultsT::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+// --- #546: a flattened `Nullable` requires keys serde does not ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ZKey {
+    z: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNullable {
+    #[serde(flatten)]
+    n: Nullable<ZKey>,
+}
+
+#[test]
+fn a_flattened_nullable_requires_none_of_its_keys() {
+    known_failure(546, || {
+        let instance: Value = json!({});
+        let schema: Schema = Schema::from(FlattensNullable::json_schema().expect("schema"));
+        let expected: bool = FlattensNullable::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+// --- #547: a flattened enum whose payload flattens a map of any value ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AnyKeys {
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum AnyKeysOrQ {
+    A(AnyKeys),
+    B { q: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensAnyKeys {
+    #[serde(flatten)]
+    u: AnyKeysOrQ,
+}
+
+#[test]
+fn a_flattened_payload_with_a_map_of_any_value_reads_any_key() {
+    known_failure(547, || {
+        let instance: Value = json!({"x": 1});
+        let schema: Schema = Schema::from(FlattensAnyKeys::json_schema().expect("schema"));
+        let expected: bool = FlattensAnyKeys::deserialize(&instance).is_ok();
         let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
         assert_eq!(expected, actual);
     });

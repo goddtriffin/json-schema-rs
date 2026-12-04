@@ -1213,6 +1213,9 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             closed: false,
             reads_whole: false,
             lenient: false,
+            strict: ::std::collections::BTreeSet::new(),
+            optional: false,
+            endless: false,
         }
     }
 }
@@ -1389,13 +1392,16 @@ fn object_spec<'a>(
             continue;
         }
         if serde_has(&field.attrs, "flatten")? {
-            let optional: bool = is_option_type(&field.ty);
-            let ty: Type = if let Some(with) = field_str_attr(field, "with")? {
-                parse_with(field, &with)?
-            } else if optional {
-                optional_inner_type(&field.ty).clone()
-            } else {
-                field.ty.clone()
+            let ty: Type = match field_str_attr(field, "with")? {
+                Some(with) => {
+                    let with: Type = parse_with(field, &with)?;
+                    if is_option_type(&field.ty) {
+                        syn::parse_quote!(::core::option::Option<#with>)
+                    } else {
+                        with
+                    }
+                }
+                None => field.ty.clone(),
             };
             let ty: Type = replace_self(&ty, name);
             let field_name: String = field
@@ -1407,7 +1413,6 @@ fn object_spec<'a>(
                     field: #field_name,
                     schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
                     keys: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
-                    optional: #optional,
                 }
             });
             continue;
@@ -1661,13 +1666,17 @@ fn expand_newtype_to_json_schema(
         schema
     };
     // A newtype that holds itself ends the walk there.
+    let support: TokenStream2 = support();
     let flattened_keys: TokenStream2 = quote! {
         let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
         if visiting.contains(&id) {
-            return __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys::NONE;
+            return #support::FlattenedKeys::ENDLESS;
         }
         visiting.push(id);
-        <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
+        let keys: #support::FlattenedKeys =
+            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting);
+        visiting.pop();
+        keys
     };
     Ok(named_type_impl(
         name,
@@ -2072,7 +2081,8 @@ fn buffered_payload_type(name: &Ident, field: &Field) -> SynResult<Type> {
 /// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
 /// the map under `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a
 /// struct variant with a flattened field (named by `fields_rule`, `deny_unknown_fields` when
-/// `denies`), or a newtype variant (its payload, `Option`s stripped, may flatten one). An
+/// `denies`), or a newtype variant (its payload, `Option`s stripped, may flatten one). The struct
+/// variant of an enum with no other is there too, for the keys it always reads. An
 /// internally tagged variant reads the copy without the tag, an untagged one reads it whole,
 /// and an externally or adjacently tagged variant reads its payload from under its own key, so
 /// it holds none.
@@ -2097,7 +2107,7 @@ fn buffered_variant_keys(
                     flattens |=
                         !serde_skipped(&field.attrs)? && serde_has(&field.attrs, "flatten")?;
                 }
-                if !flattens {
+                if !flattens && variants.len() > 1 {
                     continue;
                 }
                 let spec: TokenStream2 =

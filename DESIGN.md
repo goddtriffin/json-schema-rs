@@ -3244,12 +3244,15 @@ body (`json_schema_flattened`), then:
    everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. A key an earlier flattened
    field reads but leaves in the buffer (an internally tagged enum's tag) has both fields' schemas, in an
    `allOf` when they differ. Only the earlier field's schema applies when the later one may read without the
-   key: an `Option` (also behind an alias, a `Box` or a newtype), or a type that flattens one. The
-   latter's keys are all treated alike, which accepts some values serde rejects: its schema does not say which
-   of them the `Option` reads. An `Option` field
+   key: an `Option` field, or a key a type that flattens one may read through it. Such a type lists the keys
+   it always reads (`FlattenedKeys::strict`), as its schema does not say which of them the `Option` reads. Keys
+   after an `Option` that names none of its own (a map, a struct that flattens) are not listed, which accepts
+   some values serde rejects. An `Option` field (one whose type serde reads as an `Option`: also an alias, and
+   a `Box`, newtype, `transparent`, `from` or `try_from` type over one, at any depth)
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
    It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
-   after the failing one stay in the buffer. When nothing judges those (the parent is not
+   after the failing one stay in the buffer. When its type takes no key (a map, a struct that flattens), so
+   that the later fields alone judge them, or nothing judges the keys left (the parent is not
    `deny_unknown_fields`, and every later flattened field takes only keys of its own, none of the
    `Option`'s), the field constrains nothing: its properties merge as `true`, its map value and its checks
    are dropped, and only a closed object's `additionalProperties: false` stays (its keys still join the
@@ -3278,6 +3281,15 @@ body (`json_schema_flattened`), then:
 
 A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
 flatten](#what-a-flattened-part-sees)).
+
+**The type says that it is an `Option`** (`FlattenedKeys::optional`), since the derive sees only how a field's
+type is written. A type that holds itself with no struct or enum between (`FlattenedKeys::endless`) is none:
+serde never ends on it. A flattened `Nullable` is not read as an `Option`
+(https://github.com/goddtriffin/json-schema-rs/issues/546): the `Option`'s keys would make errors
+(`FlattenKeyOrder`, `UnrepresentableKeyword`) of types whose schema is right. An `Option` of a map leaves the
+object `additionalProperties: true`, not just open, so that an `unevaluatedProperties` around it sees the keys
+as read. Rejected: an `anyOf: [T, true]` in the
+`Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.
 
 A type already being inlined falls back to its `$ref`, so self-flattening terminates. **Why not always
 `allOf` + `unevaluatedProperties`:** the merged form is what codegen and readers handle best, works on drafts
@@ -3400,9 +3412,8 @@ Serde's representations, variants in declaration order.
   `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.
   An `Option` there has its inner type's: what serde reads is an object, never `null`. It has its keys too, so
   a newtype over an `Option` of an externally tagged enum, flattened beside a map, is a `FlattenKeyOrder`
-  error, as the enum itself is. The exception to the inner type's schema is a flattened newtype over an
-  `Option`, which serde reads as `None` when the inner type does not match; the schema requires the inner
-  type, as the derive sees an `Option` only in the field's own type. An internally tagged unit payload allows
+  error, as the enum itself is. A payload must match the inner type; a flattened field need not, as serde
+  then reads `None` (see [Flattened fields](#flattened-fields)). An internally tagged unit payload allows
   no key but the tag, as serde does.
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is

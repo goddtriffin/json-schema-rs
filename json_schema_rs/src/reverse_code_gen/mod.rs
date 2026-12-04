@@ -4576,8 +4576,8 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
         nullable(T::json_schema_with(generator))
     }
 
-    /// serde hands a type it reads from its parent's map an object, never `null`, so this reads
-    /// as `T` does.
+    /// serde hands a type it reads from its parent's map an object, never `null`, so this is
+    /// `T`'s; its keys say that serde gives `None` when `T` rejects the object.
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
         T::json_schema_flattened(generator)
     }
@@ -4586,7 +4586,7 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
         visiting: &mut Vec<&'static str>,
     ) -> derive_support::FlattenedKeys {
         derive_support::FlattenedKeys {
-            lenient: true,
+            optional: true,
             ..T::json_schema_flattened_keys(visiting)
         }
     }
@@ -15432,7 +15432,6 @@ mod tests {
         field: "f",
         schema: inlined_closed_body,
         keys: derive_support::no_keys,
-        optional: false,
     }];
 
     /// Where a derived object under test sits in the document.
@@ -15648,13 +15647,11 @@ mod tests {
                 field: "f",
                 schema: inlined_closed_body,
                 keys: derive_support::no_keys,
-                optional: false,
             },
             derive_support::FlattenSpec {
                 field: "f",
                 schema: inlined_closed_body,
-                keys: derive_support::no_keys,
-                optional: true,
+                keys: derive_support::no_keys_of_an_option,
             },
         ];
         let mut parent: JsonSchema = derive_support::object_schema(
@@ -15888,7 +15885,6 @@ mod tests {
                     field: "f",
                     schema: inlined_non_plain_body,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }],
                 closed: false,
                 denies: false,
@@ -15908,7 +15904,6 @@ mod tests {
                     field: "f",
                     schema: inlined_non_plain_body_with_an_anchor,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }],
                 closed: false,
                 denies: false,
@@ -15928,7 +15923,6 @@ mod tests {
                     field: "f",
                     schema: inlined_plain_body_with_an_anchor,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }],
                 closed: false,
                 denies: false,
@@ -16277,7 +16271,6 @@ mod tests {
                     field: "f",
                     schema: $schema,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
             }
@@ -16287,7 +16280,6 @@ mod tests {
                     field: "f",
                     schema: $schema,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, true)
             }
@@ -16303,7 +16295,6 @@ mod tests {
                     field: "f",
                     schema: $schema,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }];
                 parent_flattening(generator, FLATTENS, false)
             }
@@ -16910,13 +16901,11 @@ mod tests {
                 field: "f",
                 schema: untagged_enum_of_a_named_closed_object,
                 keys: derive_support::no_keys,
-                optional: false,
             },
             derive_support::FlattenSpec {
                 field: "f",
                 schema: untagged_enum_of_a_named_closed_object,
-                keys: derive_support::no_keys,
-                optional: true,
+                keys: derive_support::no_keys_of_an_option,
             },
         ];
         const FIELDS: &[derive_support::FieldSpec] = &[
@@ -17401,7 +17390,6 @@ mod tests {
             field: "f",
             schema: named_parent_flattening_the_enum,
             keys: derive_support::no_keys,
-            optional: false,
         }];
         derive_support::object_schema(
             generator,
@@ -17445,7 +17433,6 @@ mod tests {
             field: "f",
             schema: untagged_enum_of_a_named_closed_object,
             keys: derive_support::no_keys,
-            optional: false,
         }];
         derive_support::object_schema(
             generator,
@@ -17545,7 +17532,6 @@ mod tests {
                     field: "f",
                     schema: untagged_enum_of_a_named_closed_object,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }],
                 closed: false,
                 denies: false,
@@ -17710,7 +17696,6 @@ mod tests {
             field: "f",
             schema: untagged_enum_of_a_named_closed_object,
             keys: derive_support::no_keys,
-            optional: false,
         }];
         generator.resource_subschema(
             "a::RN",
@@ -19408,7 +19393,6 @@ mod tests {
                     field: "f",
                     schema: $body,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }];
                 derive_support::object_schema(
                     generator,
@@ -25396,7 +25380,6 @@ mod tests {
                     field: "f",
                     schema: $schema,
                     keys: derive_support::no_keys,
-                    optional: false,
                 }];
                 derive_support::object_schema(
                     generator,

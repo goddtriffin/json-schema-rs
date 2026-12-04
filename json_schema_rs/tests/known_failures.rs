@@ -14,9 +14,10 @@
 //! Official-suite failures are tracked separately in `suite_xfail.json`.
 
 use json_schema_rs::{
-    CodeGenSettings, GenerateRustOutput, JsonPointer, JsonSchema, JsonSchemaSettings,
-    ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ValidateError, ValidationError,
-    ValidationErrorKind, generate_rust, validate,
+    CodeGenSettings, GenerateRustOutput, GeneratedSchema, JsonPointer, JsonSchema,
+    JsonSchemaSettings, ReverseCodeGenResult, ReverseCodeGenSettings, Schema, SchemaGenerator,
+    TargetDialect, ToJsonSchema, ValidateError, ValidationError, ValidationErrorKind,
+    generate_rust, validate,
 };
 use serde_json::json;
 use std::io::Read;
@@ -61,10 +62,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
 
 /// Like [`known_failure`], but runs `body` in a child process (this test binary filtered to
 /// `test_name`), so a stack overflow or a hang fails only the child.
-#[expect(
-    dead_code,
-    reason = "no open bug aborts or hangs the process; remove this when adding one"
-)]
 fn known_failure_in_child_process(issue: u32, test_name: &str, body: impl FnOnce()) {
     if std::env::var(CHILD_ENV).is_ok_and(|name| name == test_name) {
         body();
@@ -590,4 +587,52 @@ fn a_ref_by_id_to_a_definition_merged_into_a_hand_written_entry_resolves_on_open
         );
         assert_eq!(expected, actual);
     });
+}
+
+// --- #542: a recursive type inside a hand-written wrapper that only has `json_schema` ---
+
+/// A wrapper with the one method a hand-written impl needs.
+struct Wrapper<T>(std::marker::PhantomData<T>);
+
+impl<T: ToJsonSchema> ToJsonSchema for Wrapper<T> {
+    fn json_schema() -> ReverseCodeGenResult {
+        T::json_schema()
+    }
+}
+
+/// A named type that holds itself through [`Wrapper`], written as the derive writes it.
+struct HoldsItselfWrapped;
+
+impl HoldsItselfWrapped {
+    fn body(generator: &mut SchemaGenerator) -> JsonSchema {
+        JsonSchema {
+            items: Some(Schema::from(
+                Wrapper::<HoldsItselfWrapped>::json_schema_with(generator),
+            )),
+            ..JsonSchema::default()
+        }
+    }
+}
+
+impl ToJsonSchema for HoldsItselfWrapped {
+    fn json_schema() -> ReverseCodeGenResult {
+        SchemaGenerator::default()
+            .into_named_root_schema(Self::schema_id(), "HoldsItselfWrapped", Self::body)
+            .map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        generator.named_subschema(Self::schema_id(), "HoldsItselfWrapped", Self::body)
+    }
+}
+
+#[test]
+fn a_type_that_holds_itself_in_a_hand_written_wrapper_ends_generation() {
+    known_failure_in_child_process(
+        542,
+        "a_type_that_holds_itself_in_a_hand_written_wrapper_ends_generation",
+        || {
+            let _ = HoldsItselfWrapped::json_schema();
+        },
+    );
 }
