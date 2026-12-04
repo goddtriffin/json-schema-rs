@@ -284,6 +284,24 @@ fn load_schemas(
     })
 }
 
+/// A `transparent` type that holds only itself has no value, and does not compile:
+///
+/// ```compile_fail,E0391
+/// #[derive(serde::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+/// #[serde(transparent)]
+/// struct Endless(Box<Endless>);
+/// ```
+///
+/// One that can end does:
+///
+/// ```
+/// #[derive(serde::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+/// #[serde(transparent)]
+/// struct Nested(Vec<Nested>);
+/// ```
+#[cfg(doctest)]
+struct TransparentTypeThatHoldsItself;
+
 /// Implements `json_schema_rs::ToJsonSchema` for a struct or enum: see the [crate docs](crate).
 #[proc_macro_derive(ToJsonSchema, attributes(json_schema))]
 pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {

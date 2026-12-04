@@ -38,6 +38,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Implemented for primitive/standard types (e.g. `String`, `Option<T>`) and for
 /// structs via `#[derive(ToJsonSchema)]` with optional container/field attributes.
 pub trait ToJsonSchema {
+    /// Whether serde reads a struct field of this type when its key is absent, as it does an
+    /// `Option`: a derived struct does not require the key then.
+    ///
+    /// Set it in a hand-written impl for a type whose `Deserialize` reads an `Option`. The derive
+    /// takes it from the type a `transparent`, `from` or `try_from` type reads as.
+    const READS_ABSENT: bool = false;
+
     /// Returns the JSON Schema for this type as a standalone root schema.
     ///
     /// # Errors
@@ -4481,6 +4488,8 @@ fn nullable(schema: JsonSchema) -> JsonSchema {
 /// `Option<Option<T>>` field) or on a field marked `#[json_schema(required)]`. Generated code
 /// uses [`Nullable`](crate::Nullable) for optional nullable fields instead.
 impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
+    const READS_ABSENT: bool = true;
+
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
@@ -4503,6 +4512,8 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
 }
 
 impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
+    const READS_ABSENT: bool = true;
+
     /// `T`'s schema with `null` allowed, as for `Option<T>`; a `Nullable` field is optional.
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
@@ -4609,6 +4620,8 @@ impl<V: ToJsonSchema, S> ToJsonSchema for indexmap::IndexMap<String, V, S> {
 }
 
 impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
+    const READS_ABSENT: bool = T::READS_ABSENT;
+
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
