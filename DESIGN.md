@@ -3194,6 +3194,18 @@ draft 7. The derive emits none of them.
 - `json_schema_rs::Nullable<T>` (what forward codegen emits for an optional nullable property) is optional
   and nullable. `#[json_schema(required)]` on an `Option<T>` field keeps the `Option`: required and
   nullable (codegen pairs it with `deserialize_with = "Option::deserialize"` so a missing key fails).
+- **The type says whether a field may be absent** (`ToJsonSchema::READS_ABSENT`), as serde asks it: an
+  `Option`, a `Nullable`, a `Box` of one, an alias to one, and a `transparent`, `from` or `try_from` type that
+  reads as one. A newtype struct over an `Option` is required. Only a field type written `Option` is stripped;
+  the others are optional and nullable. A hand-written impl sets the constant when its `Deserialize` reads an
+  `Option`.
+  - A field with `#[json_schema(with)]` or `schema_with` may have a type without `ToJsonSchema`, so its type's
+    name decides, through std's wrappers (`Rc<Option<T>>`, `Cell<Option<T>>`).
+  - `try_from` follows its source type; a conversion that rejects `None` is not modelled.
+  - A `transparent`, `from` or `try_from` type that holds only itself (`struct T(Box<T>)`) has no value and is
+    a compile error (a constant that needs itself).
+  - Rejected: matching names alone (misses aliases and user types), and running the type's `Deserialize`
+    while generating the schema (runs user code and compiles more of it).
 
 ### Serde contract
 
@@ -3205,8 +3217,8 @@ eight `rename_all` rules character for character (`rename_rule.rs`), `r#` stripp
 compile error. Errors serde would raise only at run time (an internally tagged tuple variant, `transparent`
 without a read field) are compile errors at the attribute.
 
-- **`deserialize_with` / `with` on an `Option`**: serde does not treat a missing key as `None`, so the
-  field is required unless it has a default.
+- **`deserialize_with` / `with`**: serde does not ask the type about a missing key (an `Option` or
+  `Nullable` too), so the field is required unless it has a default.
 - **`transparent`** is a named newtype of its read field with the container's constraints on top, which
   codegen's constrained newtypes need. **`from` / `try_from`** give the source type's schema with nothing of
   the container on top.
@@ -3225,7 +3237,12 @@ body (`json_schema_flattened`), then:
 
 1. a **plain object** (as a derived struct is) merges its properties into the parent and its `required`
    joins the parent's. A required key the parent or an earlier part already takes makes the object reject
-   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. An `Option` field
+   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. A key an earlier flattened
+   field reads but leaves in the buffer (an internally tagged enum's tag) has both fields' schemas, in an
+   `allOf` when they differ. Only the earlier field's schema applies when the later one may read without the
+   key: an `Option` (also behind an alias, a `Box` or a newtype), or a type that flattens one. The
+   latter's keys are all treated alike, which accepts some values serde rejects: its schema does not say which
+   of them the `Option` reads. An `Option` field
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
    It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
    after the failing one stay in the buffer. When nothing judges those (the parent is not

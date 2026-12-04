@@ -916,6 +916,26 @@ fn is_option_type(ty: &Type) -> bool {
     last_segment_is(ty, "Option")
 }
 
+/// Std's wrappers that serde reads as the type they hold, so an absent key reaches it.
+const WRAPPERS: [&str; 8] = [
+    "Box", "Rc", "Arc", "Cow", "Cell", "RefCell", "Mutex", "RwLock",
+];
+
+/// Whether serde reads a field of type `ty` when its key is absent, judged by its name: an
+/// `Option` or a `Nullable`, in any of the [`WRAPPERS`]. For a field whose schema is not its
+/// type's, so the type may have no `ToJsonSchema` to ask.
+fn name_reads_absent(ty: &Type) -> bool {
+    let mut ty: &Type = ty;
+    while WRAPPERS.iter().any(|name: &&str| last_segment_is(ty, name)) {
+        let inner: &Type = optional_inner_type(ty);
+        if std::ptr::eq(inner, ty) {
+            return false;
+        }
+        ty = inner;
+    }
+    is_option_type(ty) || last_segment_is(ty, "Nullable")
+}
+
 /// Whether `ty` is a path whose last segment is `name` (`Nullable`, `json_schema_rs::Nullable`).
 fn last_segment_is(ty: &Type, name: &str) -> bool {
     let Type::Path(type_path) = ungrouped_type(ty) else {
@@ -986,8 +1006,8 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
     Ok(found)
 }
 
-/// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of a type
-/// [`is_option_type`] accepts.
+/// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of
+/// `Option<T>` or `Cow<'static, T>`.
 fn optional_inner_type(ty: &Type) -> &Type {
     let Type::Path(type_path) = ungrouped_type(ty) else {
         return ty;
@@ -999,13 +1019,13 @@ fn optional_inner_type(ty: &Type) -> &Type {
     let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
         return ty;
     };
-    let Some(first) = args.args.first() else {
-        return ty;
-    };
-    let syn::GenericArgument::Type(t) = first else {
-        return ty;
-    };
-    t
+    args.args
+        .iter()
+        .find_map(|arg: &syn::GenericArgument| match arg {
+            syn::GenericArgument::Type(inner) => Some(inner),
+            _ => None,
+        })
+        .unwrap_or(ty)
 }
 
 /// The container-level `#[json_schema(...)]` values every derived type carries, as
@@ -1096,7 +1116,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         return Ok(forwarding_impl(&name, &ty));
     }
     if let Some(field) = transparent_field(&name, attrs, &input.data)? {
-        return expand_newtype_to_json_schema(&name, attrs, &field);
+        return expand_newtype_to_json_schema(&name, attrs, &field, true);
     }
 
     if let syn::Data::Enum(data_enum) = &input.data {
@@ -1144,7 +1164,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
             }
         }
         Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-            return expand_newtype_to_json_schema(&name, attrs, &unnamed.unnamed[0]);
+            return expand_newtype_to_json_schema(&name, attrs, &unnamed.unnamed[0], false);
         }
         Fields::Unnamed(unnamed) => {
             let items: Vec<Type> = unnamed
@@ -1175,6 +1195,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         &body,
         None,
         flattened_keys.as_ref(),
+        None,
     ))
 }
 
@@ -1191,6 +1212,7 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             denies: #denies,
             closed: false,
             reads_whole: false,
+            lenient: false,
         }
     }
 }
@@ -1291,12 +1313,22 @@ fn transparent_field(
     ))
 }
 
-/// The impl of a type serde reads as another type `ty`: every method is `ty`'s, so the type
+/// The `READS_ABSENT` of a type serde reads as `ty`.
+fn reads_absent_const(ty: &Type) -> TokenStream2 {
+    quote! {
+        const READS_ABSENT: bool = <#ty as __json_schema_rs::ToJsonSchema>::READS_ABSENT;
+    }
+}
+
+/// The impl of a type serde reads as another type `ty`: every item is `ty`'s, so the type
 /// has exactly `ty`'s schema and shares its `$defs` entry.
 fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
+    let reads_absent: TokenStream2 = reads_absent_const(ty);
     quote! {
         #[allow(deprecated)]
         impl __json_schema_rs::ToJsonSchema for #name {
+            #reads_absent
+
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
                 <#ty as __json_schema_rs::ToJsonSchema>::json_schema()
             }
@@ -1406,11 +1438,40 @@ fn schema_type(field: &Field) -> SynResult<Type> {
     }
 }
 
+/// Whether a (non-flattened) field of type `name` is required, as a constant `bool` expression:
+/// by `#[json_schema(required)]` (`is_required`), or because serde does not fill it in when
+/// absent. `own_schema` says that the field has its type's schema, so the type implements
+/// `ToJsonSchema`.
+fn field_required(
+    name: &Ident,
+    field: &Field,
+    is_required: bool,
+    container_default: bool,
+    own_schema: bool,
+) -> SynResult<TokenStream2> {
+    let has_default: bool = container_default || serde_has(&field.attrs, "default")?;
+    // serde asks a field's type about an absent key only through its own deserializer: a field
+    // with `deserialize_with` or `with` is required unless it has a default.
+    let custom_deserializer: bool =
+        serde_has(&field.attrs, "deserialize_with")? || serde_has(&field.attrs, "with")?;
+    Ok(if is_required || has_default || custom_deserializer {
+        let required: bool = is_required || !has_default;
+        quote! { #required }
+    } else if own_schema {
+        let ty: Type = replace_self(&field.ty, name);
+        quote! { !<#ty as __json_schema_rs::ToJsonSchema>::READS_ABSENT }
+    } else {
+        let required: bool = !name_reads_absent(&field.ty);
+        quote! { #required }
+    })
+}
+
 /// The constant `FieldSpec` expression of one (non-flattened) named field of type `name`.
 ///
-/// A field is optional when serde fills it in when absent: an `Option` (one `Option`
-/// stripped from its schema) read by serde's own deserializer, a `Nullable`, or a field with
-/// `#[serde(default)]` (its own or the container's, `container_default`).
+/// A field is optional when serde fills it in when absent: its type reads an absent key
+/// (`ToJsonSchema::READS_ABSENT`: an `Option`, a `Box` of one) through serde's own deserializer,
+/// or it has `#[serde(default)]` (its own or the container's, `container_default`). An optional
+/// field whose type is written `Option` has its inner type's schema.
 /// `#[json_schema(required)]` makes any field required, an `Option` keeping its nullable
 /// schema. `#[json_schema(with = "Type")]` gives the field `Type`'s schema, and
 /// `#[json_schema(schema_with = "path")]` the schema `path(generator)` returns.
@@ -1429,17 +1490,13 @@ fn field_spec(
         .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
     let key_lit: LitStr = LitStr::new(&key, span);
     let is_required: bool = json_schema_flag(&field.attrs, "required")?;
-    // serde fills in an absent `Option` only through its own deserializer: a field with
-    // `deserialize_with` or `with` is required unless it has a default.
-    let custom_deserializer: bool =
-        serde_has(&field.attrs, "deserialize_with")? || serde_has(&field.attrs, "with")?;
-    let has_default: bool = container_default || serde_has(&field.attrs, "default")?;
     let strip_option: bool = is_option_type(ty) && !is_required;
-    // A `Nullable<T>` field is optional and its schema allows `null` (the type's own schema).
-    let is_nullable: bool = last_segment_is(ty, "Nullable") && !is_required;
-    let absent_is_none: bool = strip_option && !custom_deserializer;
-    let required: bool = is_required || (!absent_is_none && !is_nullable && !has_default);
-    let schema_fn: TokenStream2 = if let Some(path) = field_str_attr(field, "schema_with")? {
+    let schema_with: Option<String> = field_str_attr(field, "schema_with")?;
+    let with: Option<String> = field_str_attr(field, "with")?;
+    let own_schema: bool = schema_with.is_none() && with.is_none();
+    let required: TokenStream2 =
+        field_required(name, field, is_required, container_default, own_schema)?;
+    let schema_fn: TokenStream2 = if let Some(path) = schema_with {
         let path: syn::ExprPath = syn::parse_str(&path).map_err(|error: Error| {
             Error::new_spanned(
                 field,
@@ -1448,7 +1505,7 @@ fn field_spec(
         })?;
         quote! { #path }
     } else {
-        let schema_ty: Type = if let Some(with) = field_str_attr(field, "with")? {
+        let schema_ty: Type = if let Some(with) = with {
             parse_with(field, &with)?
         } else if strip_option {
             optional_inner_type(ty).clone()
@@ -1527,11 +1584,13 @@ fn field_spec(
 /// keywords of the container's `#[json_schema(...)]` (`min_length`, `max_length`, `pattern`,
 /// `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`) and its
 /// `title`, `description` (or doc comments), `comment` and `id`. The newtype is a named type,
-/// in `$defs` like a struct.
+/// in `$defs` like a struct. serde reads an absent key as the field's type does only for a
+/// `transparent` struct: a newtype struct is an error there.
 fn expand_newtype_to_json_schema(
     name: &Ident,
     attrs: &[Attribute],
     field: &Field,
+    transparent: bool,
 ) -> SynResult<TokenStream2> {
     let ty: &Type = &field.ty;
     // The constraint attributes are the container's: read them as a field's.
@@ -1613,6 +1672,7 @@ fn expand_newtype_to_json_schema(
         &body,
         Some(&flattened_body),
         Some(&flattened_keys),
+        transparent.then(|| reads_absent_const(ty)).as_ref(),
     ))
 }
 
@@ -1626,7 +1686,8 @@ fn expand_newtype_to_json_schema(
 /// there (an externally tagged enum's unit variants, a newtype's field). The type's identity in the generator is
 /// its full path (`module_path!()` expands where the type is defined), so same-name types from
 /// different modules get separate `$defs` entries. `flattened_keys`, when given, is the
-/// `json_schema_flattened_keys` expression (the trait's default takes none).
+/// `json_schema_flattened_keys` expression (the trait's default takes none). `reads_absent`,
+/// when given, is the `READS_ABSENT` item (the trait's default is `false`).
 ///
 /// A type with `id` is its own schema resource, built through the generator's resource
 /// methods so it carries the `$defs` its refs need and refers to itself as `#`.
@@ -1636,6 +1697,7 @@ fn named_type_impl(
     body: &TokenStream2,
     flattened_body: Option<&TokenStream2>,
     flattened_keys: Option<&TokenStream2>,
+    reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
     let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
     let (root_call, subschema_call): (TokenStream2, TokenStream2) = if let Some(id) = id {
@@ -1707,6 +1769,8 @@ fn named_type_impl(
 
         #[allow(deprecated)]
         impl __json_schema_rs::ToJsonSchema for #name {
+            #reads_absent
+
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
                 <Self as __json_schema_rs::ToJsonSchema>::json_schema_root(
                     __json_schema_rs::SchemaGenerator::default(),
@@ -1829,6 +1893,7 @@ fn expand_enum_to_json_schema(
             &body,
             Some(&with_container(&container, &flattened)),
             Some(&flattened_keys),
+            None,
         ));
     }
     for variant in &variants {
@@ -1873,6 +1938,7 @@ fn expand_enum_to_json_schema(
         &with_container(&container, &body),
         flattened.as_ref(),
         Some(&flattened_keys),
+        None,
     ))
 }
 
