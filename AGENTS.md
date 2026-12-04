@@ -6,8 +6,9 @@ alternatives; the reasons behind the design are in [DESIGN.md](DESIGN.md).
 
 ## Priorities, in order
 
-The roadmap [#476](https://github.com/goddtriffin/json-schema-rs/issues/476) sets the order of
-the work and the rules every issue follows. These priorities decide every trade-off inside it.
+The backlog is the open GitHub issues and their labels; the
+[`/next-issue` command](.claude/commands/next-issue.md) says how to pick one and lists the labels.
+These priorities decide every trade-off.
 
 1. **Spec adherence and correctness.** Behaviour matches the JSON Schema specification for
    every draft we support. Nothing outranks it.
@@ -82,9 +83,9 @@ Backwards compatibility is **not** a priority and **never** a justification (req
    "kept for compatibility" path because it existed before, and never ask whether to keep
    the old behaviour. Backwards compatibility is never a reason for any decision, in code,
    docs, issues or PRs: make the best thing possible. When you notice such a leftover outside
-   your change, file an issue for it in its place in the roadmap (#476). This is about *our
-   own* earlier API; what a JSON Schema draft requires for schema authors (draft-04 `id`,
-   `dependencies` in 2020-12, `definitions`) is spec behaviour and stays.
+   your change, file a labelled issue for it. This is about *our own* earlier API; what a JSON
+   Schema draft requires for schema authors (draft-04 `id`, `dependencies` in 2020-12,
+   `definitions`) is spec behaviour and stays.
 
 ## Documentation
 
@@ -110,7 +111,7 @@ Every piece of knowledge has one home.
 | `COMPARE.md` | How json-schema-rs compares with each other Rust JSON Schema library | Per library: what it does that we don't and the reverse, compliance, speed and memory from the committed results, when to pick it | Design reasoning, numbers not in a committed results file, unstable competitor figures |
 | `DESIGN.md` | Why the code is the way it is | Decisions and their reasons, rejected alternatives, trade-offs, spec quirks and divergences (each linked to its spec section), constraints the code cannot show | Field lists, function walkthroughs, file maps, test matrices, settings tables that rustdoc already has |
 | `AGENTS.md` | Rules for agents and contributors | Priorities, hard requirements, process, these documentation rules | Findings, numbers, backlogs, design reasoning |
-| Skills (`.claude/skills/*/SKILL.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
+| Skills and commands (`.claude/skills/*/SKILL.md`, `.claude/commands/*.md`) | The workflow for one kind of task | Steps, where to look, checklists | Copies of AGENTS.md rules (link them), findings, numbers |
 | Harness READMEs (`json_schema_rs_benchmark/`, `json_schema_rs_differential/`) | How to run a harness and read its output | Setup, prerequisites, methodology | Results (they are in its `results.md`) |
 | `json_schema_rs_website/README.md` | How to build and run jsonschemars.com locally | Prerequisites, make targets, layout, which environment variables it reads | Design reasoning (DESIGN.md), deploy settings, hostnames, secrets (the repo is public; deploys live in the infra repo) |
 | Generated files (`results.{json,md}` of each harness) | A harness's output | Whatever the harness writes, under a header naming the command that generates it | Hand edits |
@@ -171,8 +172,7 @@ Every change goes through a pull request that a human reviews and merges.
    see *Pull request body* below.
 4. **Never merge a PR**, and never push to `main`. Wait for a human reviewer to approve and merge.
 5. **After the PR is merged:** switch to `main`, pull, delete the local feature branch (and the
-   remote one if GitHub did not), and close any related issues that did not close automatically
-   (and tick them off in the roadmap #476).
+   remote one if GitHub did not), and close any related issues that did not close automatically.
 
 ## Dependencies
 
