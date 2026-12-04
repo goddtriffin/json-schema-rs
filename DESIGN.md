@@ -3067,12 +3067,17 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   (keys sorted, where the model serializes in field order), at the cost of one `serde_json::to_value` per
   document and definition, only on converted targets.
 
-- **Anchors in definitions under an unknown keyword.** `components/schemas` and a custom definitions path are
-  read only once a pointer `$ref` enters them (see
-  [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)). When the root has none, its refs to an
-  anchor a definition declares (`#x`) are written as pointers (`#/components/schemas/X`). When it has one, every
-  anchor resolves and the refs stay as written. Rejected: always writing pointers (changes documents that
-  already work); classifying every unknown keyword up front (extension data would declare anchors and ids).
+- **Anchors in definitions the dialect does not look for.** The registry reads a schema under
+  `components/schemas`, or under a custom definitions path that is no map of schemas (`/x/y`, `/$defs/models`),
+  only once a pointer `$ref` enters it (see [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)).
+  So every `$ref` to an anchor there (`#x`) is written as a pointer (`#/components/schemas/X`), in the root and
+  in the definitions. Both forms name the same schema. Anchors in `$defs` and `definitions` stay as written.
+  - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
+    ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
+  - Rejected: pointers only where `#x` would dangle. Whether it does depends on which keyword each pointer
+    enters: under `/$defs/models` every definition is an unknown keyword of its own, and a definition named
+    `enum` makes `components/schemas` read as a schema, whose `enum` is data.
+  - Rejected: classifying every unknown keyword up front (extension data would declare anchors and ids).
 
 #### Conversions
 

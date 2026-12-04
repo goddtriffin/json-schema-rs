@@ -27,7 +27,7 @@ use super::error::ReverseCodeGenError;
 use super::escape_pointer_token;
 use super::resource_uri::starts_resource;
 use super::settings::TargetDialect;
-use crate::json_pointer::fragment_to_pointer;
+use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
     Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition, opens_embedded_resource,
 };
@@ -65,6 +65,33 @@ pub(super) fn is_anchor_name(version: SpecVersion, name: &str) -> Option<bool> {
 enum Node<'a> {
     Typed(&'a mut JsonSchema),
     Raw(&'a mut Value),
+}
+
+impl Node<'_> {
+    /// The string the keyword `key` holds, for any keyword but `$ref`.
+    fn string(&self, key: &str) -> Option<&str> {
+        match self {
+            Node::Typed(schema) => typed_id(schema, key),
+            Node::Raw(value) => value.get(key)?.as_str(),
+        }
+    }
+
+    /// The reference the keyword `key` (`$ref` or `$dynamicRef`) holds.
+    fn reference_mut(&mut self, key: &str) -> Option<&mut String> {
+        let value: Option<&mut Value> = match self {
+            Node::Typed(schema) => {
+                if key == "$ref" {
+                    return schema.ref_.as_mut();
+                }
+                schema.extensions.get_mut(key)
+            }
+            Node::Raw(value) => value.get_mut(key),
+        };
+        match value {
+            Some(Value::String(reference)) => Some(reference),
+            _ => None,
+        }
+    }
 }
 
 /// One step of a JSON Pointer below its parent.
@@ -369,6 +396,109 @@ pub(super) fn report_converted_anchors(
     for (name, definition) in definitions.iter_mut() {
         let root: String = format!("{path}/{}", escape_pointer_token(name));
         context.walk(version, tables, Node::Raw(definition), &root, false);
+    }
+}
+
+/// Writes every `$ref` in the document's root resource to an anchor that one of `definitions`
+/// (whose entries sit under the JSON Pointer `path`) declares there as the JSON Pointer to the
+/// schema that declares it, in `body` and in `definitions`. A `$dynamicRef` becomes one only when
+/// its target is a plain `$anchor`: by pointer, one to a `$dynamicAnchor` would be static
+/// (2020-12 core §8.2.3.2). Runs after [`ids_to_anchors`], so every anchor of the model is an
+/// `$anchor` or a `$dynamicAnchor`.
+pub(super) fn refs_to_pointers(
+    target: TargetDialect,
+    body: &mut JsonSchema,
+    definitions: &mut BTreeMap<String, Schema>,
+    path: &str,
+) {
+    let Some(version) = target.spec_version() else {
+        return;
+    };
+    // Each anchor's `$ref` by pointer, and whether it is a `$dynamicAnchor`.
+    let mut pointers: HashMap<String, (String, bool)> = HashMap::new();
+    for (name, definition) in definitions.iter_mut() {
+        let Some(object) = definition.as_object_mut() else {
+            continue;
+        };
+        let root: String = format!("{path}/{}", escape_pointer_token(name));
+        visit_resource(version, object, &root, false, &mut |node, walk, at| {
+            for (keyword, dynamic) in [("$anchor", false), ("$dynamicAnchor", true)] {
+                if let Some(anchor) = node.string(keyword) {
+                    let pointer: String = walk.pointer(at);
+                    pointers.insert(
+                        anchor.to_string(),
+                        (format!("#{}", pointer_to_fragment(&pointer)), dynamic),
+                    );
+                }
+            }
+        });
+    }
+    if pointers.is_empty() {
+        return;
+    }
+    let mut rewrite = |node: &mut Node<'_>, _: &Walk<'_>, _: usize| {
+        for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
+            let Some(reference) = node.reference_mut(keyword) else {
+                continue;
+            };
+            let pointer: Option<&String> = reference
+                .strip_prefix('#')
+                .and_then(fragment_to_pointer)
+                .and_then(|name| pointers.get(name.as_ref()))
+                .filter(|(_, dynamic)| !(is_dynamic_ref && *dynamic))
+                .map(|(pointer, _)| pointer);
+            if let Some(pointer) = pointer {
+                reference.clone_from(pointer);
+            }
+        }
+    };
+    visit_resource(version, body, "", true, &mut rewrite);
+    for object in definitions.values_mut().filter_map(Schema::as_object_mut) {
+        visit_resource(version, object, "", false, &mut rewrite);
+    }
+}
+
+/// Calls `visit` on `schema`, at the JSON Pointer `root`, and on every schema below it in the same
+/// resource, with its index in the walk. Unless it is the `document_root`, a `schema` that is a
+/// resource of its own is not visited.
+fn visit_resource(
+    version: SpecVersion,
+    schema: &mut JsonSchema,
+    root: &str,
+    document_root: bool,
+    visit: &mut impl FnMut(&mut Node<'_>, &Walk<'_>, usize),
+) {
+    let mut walk: Walk<'_> = Walk {
+        root,
+        steps: vec![(0, Token::Index(0))],
+    };
+    let place: Place = Place {
+        at: 0,
+        version,
+        tables: Tables::for_model(Some(version)),
+        resource: 0,
+        model: true,
+    };
+    let mut stack: Vec<Pending<'_>> = vec![(Node::Typed(schema), place)];
+    while let Some((mut node, place)) = stack.pop() {
+        let opens_resource: bool = ["$id", id_keyword(version)]
+            .into_iter()
+            .any(|key: &str| node.string(key).is_some_and(starts_resource));
+        if opens_resource && !(document_root && place.at == 0) {
+            continue;
+        }
+        #[cfg(test)]
+        super::WORK.with(|work| work.anchor_schemas.update(|steps| steps + 1));
+        visit(&mut node, &walk, place.at);
+        match node {
+            Node::Typed(schema) => push_typed_children(schema, place, &mut walk, &mut stack),
+            Node::Raw(Value::Object(map)) => {
+                for (key, child) in map.iter_mut() {
+                    push_raw(key, child, place, &mut walk, &mut stack);
+                }
+            }
+            Node::Raw(_) => {}
+        }
     }
 }
 
