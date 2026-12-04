@@ -409,6 +409,9 @@ that keyword. Each `$ref` is deferred, parked and reported at most once, and par
 so the cost stays linear. An `$id` that a pointer `$ref` in the documents at hand entered wins over a document
 the builder or retriever has for the same URI, which is then never loaded.
 
+A `$ref` to an anchor its resource does not declare yet (`#x`) is parked the same way, so it too resolves
+whether the entering pointer `$ref` comes before or after it.
+
 **Known order dependence.** When the entering pointer `$ref` sits in a document loaded later *and* the builder
 or retriever also has a document for that URI, the result depends on order: a `$ref` by `$id` taken back first
 loads the builder's or retriever's document, and the `$id` entered afterwards is a `DuplicateId`; in the other
@@ -3063,6 +3066,13 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   2020-12 and OpenAPI 3.1 that is the model itself; otherwise the converted plain JSON is stored beside it
   (keys sorted, where the model serializes in field order), at the cost of one `serde_json::to_value` per
   document and definition, only on converted targets.
+
+- **Anchors in definitions under an unknown keyword.** `components/schemas` and a custom definitions path are
+  read only once a pointer `$ref` enters them (see
+  [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)). When the root has none, its refs to an
+  anchor a definition declares (`#x`) are written as pointers (`#/components/schemas/X`). When it has one, every
+  anchor resolves and the refs stay as written. Rejected: always writing pointers (changes documents that
+  already work); classifying every unknown keyword up front (extension data would declare anchors and ids).
 
 #### Conversions
 

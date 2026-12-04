@@ -2872,6 +2872,7 @@ fn finish_document(
     };
     if !target.needs_conversion() {
         anchors::ids_to_anchors(target, &mut body, &mut definitions, path, errors);
+        enter_definitions(target, model_path, &mut body, &definitions);
         body.schema = schema_uri;
         return GeneratedSchema::native(place_definitions(body, model_path, definitions, errors));
     }
@@ -2879,6 +2880,7 @@ fn finish_document(
     // the converted document below, by the positions it has there (`items/0`, not
     // `prefixItems/0`).
     anchors::ids_to_anchors(target, &mut body, &mut definitions, path, &mut Vec::new());
+    enter_definitions(target, model_path, &mut body, &definitions);
     let anchor_errors_at: usize = errors.len();
     let root_siblings: bool = schema_uri.is_some() || !definitions.is_empty();
     let mut body_json: serde_json::Value = to_json(&body);
@@ -2922,6 +2924,76 @@ fn finish_document(
         place_definitions(body, model_path, definitions, errors),
         target_json,
     )
+}
+
+/// Writes each plain-name `$ref` in `body` to an anchor a definition declares (`#x`) as the JSON
+/// Pointer to that schema (`#/components/schemas/X`), when the definitions go under an unknown
+/// keyword that no reference in `body` points into. The registry reads schemas there only once
+/// a pointer enters the keyword, so the anchor would not be found. Any pointer into it makes every
+/// anchor resolve, and the refs then stay as written.
+fn enter_definitions(
+    target: TargetDialect,
+    path: &str,
+    body: &mut JsonSchema,
+    definitions: &BTreeMap<String, Schema>,
+) {
+    let Some(unknown) = unknown_keyword_prefix(target, path).filter(|_| !definitions.is_empty())
+    else {
+        return;
+    };
+    let mut entered: bool = false;
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let id: Option<String> = body.id.take();
+    for_each_ref(body, true, &mut |reference: &mut String| {
+        let Some(pointer) = reference.strip_prefix('#').and_then(fragment_to_pointer) else {
+            return;
+        };
+        if let Some(rest) = pointer.strip_prefix(unknown) {
+            entered |= rest.is_empty() || rest.starts_with('/');
+        } else if !pointer.is_empty() && !pointer.starts_with('/') {
+            names.insert(pointer.into_owned());
+        }
+    });
+    body.id = id;
+    if entered || names.is_empty() {
+        return;
+    }
+    let definitions: Vec<(String, serde_json::Value)> = definitions
+        .iter()
+        .map(|(name, schema)| (definition_ref(path, name), to_json(schema)))
+        .collect();
+    let pointers: BTreeMap<String, String> = names
+        .into_iter()
+        .filter_map(|name| {
+            let pointer: String = definitions.iter().find_map(|(definition, schema)| {
+                let tail: String = anchored_pointer(schema, &name, false, target.spec_version())?;
+                Some(format!("{definition}{}", pointer_to_fragment(&tail)))
+            })?;
+            Some((name, pointer))
+        })
+        .collect();
+    rewrite_refs_outside_nested_resources(body, &|reference: &str| {
+        let name: std::borrow::Cow<'_, str> = fragment_to_pointer(reference.strip_prefix('#')?)?;
+        pointers.get(name.as_ref()).cloned()
+    });
+}
+
+/// The start of the JSON Pointer `path` up to the first keyword that holds no schemas in
+/// `target`, which the registry reads only when a pointer enters it: `/components` for
+/// `/components/schemas`, none for `/$defs` or `/definitions/a/$defs`.
+fn unknown_keyword_prefix(target: TargetDialect, path: &str) -> Option<&str> {
+    let tables: anchors::Tables = anchors::Tables::for_model(target.spec_version());
+    let mut end: usize = 0;
+    let mut tokens = path.split('/').skip(1);
+    while let Some(keyword) = tokens.next() {
+        end += 1 + keyword.len();
+        match tables.position(keyword) {
+            Some(SubschemaPosition::Map) => end += 1 + tokens.next()?.len(),
+            Some(SubschemaPosition::Single) => {}
+            _ => return Some(&path[..end]),
+        }
+    }
+    None
 }
 
 /// `schema` as JSON.
@@ -4665,7 +4737,7 @@ mod tests {
         NumberFormats, ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings,
         SchemaGenerator, TargetDialect, ToJsonSchema, WORK, alias_resolver, declares_identifier,
         derive_support, escape_pointer_token, fragment_to_pointer, is_draft_4_to_7,
-        pointer_to_fragment, root_schema_for,
+        pointer_to_fragment, root_schema_for, unknown_keyword_prefix,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, TypeSet};
     use std::collections::{BTreeMap, BTreeSet};
@@ -10894,6 +10966,160 @@ mod tests {
         );
         let actual: serde_json::Value =
             inlined_anchor_a_document(settings_for(TargetDialect::OpenApi31));
+        assert_eq!(expected, actual);
+    }
+
+    /// The targets of [`JSON_SCHEMA_TARGETS`] with their default definitions path, then each with
+    /// `/x/y`, whose first keyword is unknown to every dialect.
+    fn settings_with_default_and_unknown_paths() -> Vec<ReverseCodeGenSettings> {
+        [None, Some("/x/y")]
+            .into_iter()
+            .flat_map(|path: Option<&str>| {
+                JSON_SCHEMA_TARGETS.map(|target: TargetDialect| ReverseCodeGenSettings {
+                    definitions_path: path.map(str::to_string),
+                    ..settings_for(target)
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the integer and the string of property `a` of `standalone`, inlined as root property
+    /// `s`, are valid against the model and the document, for each of
+    /// [`settings_with_default_and_unknown_paths`].
+    fn anchor_ref_verdicts(standalone: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {
+        settings_with_default_and_unknown_paths()
+            .into_iter()
+            .map(|settings: ReverseCodeGenSettings| {
+                let generated: GeneratedSchema =
+                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                model_and_document_verdicts(
+                    &generated,
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// What [`anchor_ref_verdicts`] returns when `a` is an integer everywhere.
+    fn only_the_integer_is_valid() -> Vec<Vec<Vec<bool>>> {
+        vec![vec![vec![true, false]; 2]; 2 * JSON_SCHEMA_TARGETS.len()]
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_a_definition_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+            "properties": {"a": {"$ref": "#x"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_below_a_definition_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {"X ä": {"prefixItems": [
+                {"properties": {"q/r": {"$anchor": "x", "type": "integer"}}}
+            ]}},
+            "properties": {"a": {"$ref": "#x"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_recursive_anchor_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {"X": {"$anchor": "x", "type": ["integer", "array"], "items": {"$ref": "#x"}}},
+            "properties": {"a": {"$ref": "#x"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_before_a_pointer_ref_resolves_on_every_target_and_path() {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+            "properties": {"a": {"$ref": "#x"}, "b": {"$ref": "#/$defs/X"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_a_definition_is_a_pointer_only_where_no_pointer_enters_the_definitions()
+     {
+        let expected: Vec<serde_json::Value> = vec![
+            serde_json::json!({"a": {"$ref": "#/components/schemas/X"}}),
+            serde_json::json!({"a": {"$ref": "#x"}, "b": {"$ref": "#/components/schemas/X"}}),
+        ];
+        let actual: Vec<serde_json::Value> = [
+            serde_json::json!({"a": {"$ref": "#x"}}),
+            serde_json::json!({"a": {"$ref": "#x"}, "b": {"$ref": "#/$defs/X"}}),
+        ]
+        .into_iter()
+        .map(|properties: serde_json::Value| {
+            let standalone: serde_json::Value = serde_json::json!({
+                "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+                "properties": properties
+            });
+            generated_with_inlined(
+                settings_for(TargetDialect::OpenApi31),
+                standalone,
+                serde_json::json!({}),
+            )
+            .to_value()["properties"]["s"]["properties"]
+                .clone()
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_ref_to_a_plain_anchor_in_a_definition_resolves_on_openapi_3_1() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+            &generated_with_inlined(
+                settings_for(TargetDialect::OpenApi31),
+                serde_json::json!({
+                    "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+                    "properties": {"a": {"$dynamicRef": "#x"}}
+                }),
+                serde_json::json!({}),
+            ),
+            &[
+                serde_json::json!({"s": {"a": 1}}),
+                serde_json::json!({"s": {"a": "s"}}),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_unknown_keyword_of_a_definitions_path_is_its_first_that_holds_no_schemas() {
+        let expected: Vec<Option<&str>> = vec![
+            None,
+            None,
+            None,
+            Some("/components"),
+            Some("/x"),
+            Some("/$defs/a/x"),
+        ];
+        let actual: Vec<Option<&str>> = [
+            "/$defs",
+            "/definitions",
+            "/$defs/a/$defs",
+            "/components/schemas",
+            "/x/$defs",
+            "/$defs/a/x/y",
+        ]
+        .into_iter()
+        .map(|path: &str| unknown_keyword_prefix(TargetDialect::Draft202012, path))
+        .collect();
         assert_eq!(expected, actual);
     }
 

@@ -1018,7 +1018,8 @@ struct PendingRef {
     origin: RefOrigin,
 }
 
-/// What [`Builder::resolve_pending`] does with a `$ref` to a URI no resource has.
+/// What [`Builder::resolve_pending`] does with a `$ref` to a URI no resource has. One to an
+/// anchor its resource does not declare yet is parked until [`RefStep::Report`].
 #[derive(Clone, Copy)]
 enum RefStep {
     /// Defer it: a pointer `$ref` still queued may enter the unknown keyword that declares it.
@@ -1202,8 +1203,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // in them entering an unknown keyword declares its ids first whatever the order. One
         // whose document cannot be loaded is parked, not reported: a pointer `$ref` in a document
         // loaded later may still declare its URI, which sends it back to `pending`. Those still
-        // parked once nothing else is left are reported, in parking order. Each `$ref` is
-        // deferred, parked and reported at most once.
+        // parked once nothing else is left are reported, in parking order. A `$ref` to an anchor
+        // its resource does not declare yet is parked too, and resolves then if a pointer `$ref`
+        // entered the unknown keyword that declares it. Each `$ref` is deferred, parked and
+        // reported at most once.
         let mut reported: usize = 0;
         loop {
             let (pending, step): (PendingRef, RefStep) =
@@ -1763,7 +1766,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     }
 
     /// Resolves one queued `$ref` (once per resource and `$ref` string). When no resource has
-    /// its URI, `step` says what happens: see [`RefStep`].
+    /// its URI, or the resource does not have its anchor, `step` says what happens: see [`RefStep`].
     fn resolve_pending(&mut self, pending: PendingRef, step: RefStep) -> Result<(), RegistryError> {
         if self.registry.resources[pending.scope.0]
             .refs
@@ -1802,6 +1805,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
             Err(_) => None,
         };
+        // A pointer `$ref` resolved later may enter the unknown keyword that declares the anchor.
+        if !matches!(step, RefStep::Report)
+            && let (Some(scope), Ok(target_uri)) = (known, &target_uri)
+            && self.misses_anchor(scope, target_uri)
+        {
+            self.parked.push(Some(pending));
+            return Ok(());
+        }
         let ref_str: &str = &pending.ref_str;
         // A walk's `$ref` gets its location only if it fails (see `Builder::replay`).
         let location: String = match pending.origin {
@@ -1861,6 +1872,21 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             .refs
             .insert(pending.ref_str, target);
         Ok(())
+    }
+
+    /// Whether the fragment of `target_uri` is a plain name that `resource` declares no anchor for
+    /// so far.
+    fn misses_anchor(&self, resource: Scope, target_uri: &Uri) -> bool {
+        target_uri
+            .fragment()
+            .filter(|fragment| !fragment.as_str().is_empty())
+            .and_then(|fragment| fragment.decode().to_string().ok())
+            .is_some_and(|name| {
+                !name.starts_with('/')
+                    && !self.registry.resources[self.registry.anchor_scope(resource).0]
+                        .anchors
+                        .contains_key(name.as_ref())
+            })
     }
 
     /// Sets aside a deferred `$ref` whose document could not be loaded until a resource with
@@ -3117,6 +3143,40 @@ mod tests {
             target: format!("json-schema:///{ref_str}"),
             reason: "no such location".to_string(),
         }
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_an_unknown_keyword_resolves_before_or_after_the_pointer_ref() {
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![Ok(vec![true, false]); 2];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = [
+            json!([{"$ref": "#a"}, {"$ref": "#/x/A"}]),
+            json!([{"$ref": "#/x/A"}, {"$ref": "#a"}]),
+        ]
+        .into_iter()
+        .map(|all_of: Value| {
+            unknown_keyword_verdicts(
+                &json!({"x": {"A": {"$anchor": "a", "type": "string"}}, "allOf": all_of}),
+                &[json!("s"), json!(1)],
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_an_unknown_keyword_no_pointer_enters_is_unresolvable() {
+        let expected: Result<Vec<bool>, Vec<RegistryError>> =
+            Err(vec![RegistryError::UnresolvableRef {
+                ref_str: "#a".to_string(),
+                location: String::new(),
+                target: "json-schema:///#a".to_string(),
+                reason: "no anchor \"a\" in \"json-schema:///\"".to_string(),
+            }]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(
+            &json!({"x": {"A": {"$anchor": "a", "type": "string"}}, "$ref": "#a"}),
+            &[],
+        );
+        assert_eq!(expected, actual);
     }
 
     #[test]
