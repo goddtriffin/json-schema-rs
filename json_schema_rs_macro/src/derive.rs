@@ -1321,8 +1321,11 @@ fn reads_absent_const(ty: &Type) -> TokenStream2 {
 }
 
 /// The impl of a type serde reads as another type `ty`: every item is `ty`'s, so the type
-/// has exactly `ty`'s schema and shares its `$defs` entry.
+/// has exactly `ty`'s schema and shares its `$defs` entry. Only a type that holds itself with no
+/// named type on the way has an entry of its own (`derive_support::forwarded_schema`).
 fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
     let reads_absent: TokenStream2 = reads_absent_const(ty);
     quote! {
         #[allow(deprecated)]
@@ -1342,19 +1345,19 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
             fn json_schema_with(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
-                <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with(generator)
+                #support::forwarded_schema::<Self, #ty>(generator, #name_lit)
             }
 
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
-                <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened(generator)
+                #support::forwarded_flattened::<Self, #ty>(generator)
             }
 
             fn json_schema_flattened_keys(
                 visiting: &mut ::std::vec::Vec<&'static str>,
-            ) -> __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys {
-                <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
+            ) -> #support::FlattenedKeys {
+                #support::forwarded_flattened_keys::<Self, #ty>(visiting)
             }
 
             fn schema_id() -> &'static str {

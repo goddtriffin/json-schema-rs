@@ -31,6 +31,7 @@ use crate::json_schema::{
     opens_embedded_resource,
 };
 use resource_uri::Placed;
+use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Trait for types that can produce a JSON Schema.
@@ -195,6 +196,9 @@ struct InlinedSchema {
 struct Scope {
     definitions: Vec<Definition>,
     type_definitions: BTreeMap<String, usize>,
+    /// The `from` and `try_from` types that have a definition of their own (see
+    /// [`SchemaGenerator::forwarded_subschema`]).
+    forwarded_definitions: BTreeMap<TypeId, usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
     inlined: Vec<InlinedSchema>,
@@ -225,6 +229,17 @@ struct Scope {
     /// `"$recursiveAnchor": true` can reach this resource, since it captures it
     /// ([`SchemaGenerator::captured_recursive_ref_errors`]).
     captured_recursive_refs: Vec<String>,
+}
+
+/// The `from` and `try_from` types being built since the innermost named type began. One met
+/// again here holds itself with no named type on the way, so nothing else would end the walk. A
+/// named type on the way ends it, with a `$ref` to itself.
+#[derive(Debug, Default)]
+struct Forwarding {
+    /// Read as a value ([`ToJsonSchema::json_schema_with`]).
+    values: BTreeSet<TypeId>,
+    /// Read from a parent's map ([`ToJsonSchema::json_schema_flattened`]).
+    flattened: BTreeSet<TypeId>,
 }
 
 /// What a twin ([`SchemaGenerator::flattened_twin`]) copies: the index of a definition, the
@@ -339,7 +354,8 @@ enum NodeRef {
 ///
 /// Entries are keyed by identity ([`ToJsonSchema::schema_id`] for named types), not by name.
 /// A named type found in the pending set returns its `$ref` immediately, so a cycle of any
-/// length between derived types terminates. Descent depth is bounded by the number of
+/// length between derived types terminates. A `#[serde(from)]` or `try_from` type has no entry
+/// unless it holds itself with no named type on the way. Descent depth is bounded by the number of
 /// distinct named types (each is built at most once per scope) times the number of distinct
 /// `$id` types (each is built at most once per generator), plus the nesting of container types
 /// written in the source.
@@ -369,6 +385,7 @@ pub struct SchemaGenerator {
     /// The named types whose bodies are being inlined ([`SchemaGenerator::inline_named`]), so a
     /// type that flattens itself falls back to a `$ref` instead of recursing forever.
     inlining: BTreeSet<String>,
+    forwarding: Forwarding,
     /// The `$dynamicAnchor`s inlined schemas move into a resource, settled once the document is
     /// finished.
     kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor>,
@@ -439,7 +456,7 @@ impl SchemaGenerator {
         } else {
             let index: usize = scope.push_type_definition(schema_id, name);
             scope.pending.insert(index);
-            let body: JsonSchema = build(self);
+            let body: JsonSchema = self.build_named(build);
             let scope: &mut Scope = self.current_scope();
             scope.pending.remove(&index);
             if inline && !scope.referenced_while_pending.contains(&index) {
@@ -481,8 +498,63 @@ impl SchemaGenerator {
             return fallback(self);
         }
         self.inlining.insert(schema_id.to_string());
-        let body: JsonSchema = inline(self);
+        let body: JsonSchema = self.build_named(inline);
         self.inlining.remove(schema_id);
+        body
+    }
+
+    /// The body `build` returns for a named type, which ends the walk of every type it holds
+    /// (see [`Forwarding`]).
+    fn build_named(&mut self, build: impl FnOnce(&mut Self) -> JsonSchema) -> JsonSchema {
+        let outer: Forwarding = std::mem::take(&mut self.forwarding);
+        let body: JsonSchema = build(self);
+        self.forwarding = outer;
+        body
+    }
+
+    /// Returns the schema `build` gives the `from` or `try_from` type `T`: the schema of the type
+    /// serde reads it as, written in place.
+    ///
+    /// A type that holds itself with no named type on the way (`from = "Vec<Self>"`) has a
+    /// definition of its own instead (preferred `$defs` key `name`), so the recursion is a `$ref`.
+    fn forwarded_subschema<T: 'static>(
+        &mut self,
+        name: &str,
+        build: fn(&mut Self) -> JsonSchema,
+    ) -> JsonSchema {
+        let id: TypeId = TypeId::of::<T>();
+        let scope: &mut Scope = self.current_scope();
+        if let Some(&index) = scope.forwarded_definitions.get(&id) {
+            return ref_schema(provisional_ref(index));
+        }
+        if !self.forwarding.values.insert(id) {
+            let scope: &mut Scope = self.current_scope();
+            let index: usize = scope.push_definition(std::any::type_name::<T>(), name);
+            scope.forwarded_definitions.insert(id, index);
+            return ref_schema(provisional_ref(index));
+        }
+        let body: JsonSchema = build(self);
+        self.forwarding.values.remove(&id);
+        let scope: &mut Scope = self.current_scope();
+        let Some(&index) = scope.forwarded_definitions.get(&id) else {
+            return body;
+        };
+        scope.definitions[index].body = Some(body.into());
+        ref_schema(provisional_ref(index))
+    }
+
+    /// [`SchemaGenerator::forwarded_subschema`] where serde reads the type from its parent's own
+    /// map. A type that holds itself there reads no object: serde never reaches an end.
+    fn forwarded_flattened<T: 'static>(
+        &mut self,
+        build: fn(&mut Self) -> JsonSchema,
+    ) -> JsonSchema {
+        let id: TypeId = TypeId::of::<T>();
+        if !self.forwarding.flattened.insert(id) {
+            return derive_support::never_schema();
+        }
+        let body: JsonSchema = build(self);
+        self.forwarding.flattened.remove(&id);
         body
     }
 
@@ -523,7 +595,7 @@ impl SchemaGenerator {
             resource: Some(schema_id.to_string()),
             ..Scope::default()
         });
-        let body: JsonSchema = build(self);
+        let body: JsonSchema = self.build_named(build);
         let Some(scope) = self.resource_scopes.pop() else {
             unreachable!("`build` returns with the scope stack it was given");
         };
@@ -1565,14 +1637,20 @@ impl Scope {
     }
 
     fn push_type_definition(&mut self, schema_id: &str, name: &str) -> usize {
+        let index: usize = self.push_definition(schema_id, name);
+        self.type_definitions.insert(schema_id.to_string(), index);
+        index
+    }
+
+    /// Adds the definition of the type `identity`, its body to follow.
+    fn push_definition(&mut self, identity: &str, name: &str) -> usize {
         let index: usize = self.definitions.len();
         self.definitions.push(Definition {
-            identity: DefinitionIdentity::Type(schema_id.to_string()),
+            identity: DefinitionIdentity::Type(identity.to_string()),
             name: name.to_string(),
             body: None,
             declares_identifier: false,
         });
-        self.type_definitions.insert(schema_id.to_string(), index);
         index
     }
 

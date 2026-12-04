@@ -3221,7 +3221,11 @@ without a read field) are compile errors at the attribute.
   `Nullable` too), so the field is required unless it has a default.
 - **`transparent`** is a named newtype of its read field with the container's constraints on top, which
   codegen's constrained newtypes need. **`from` / `try_from`** give the source type's schema with nothing of
-  the container on top.
+  the container on top. Such a type has no definition of its own, unless it holds itself with no named type
+  on the way (`from = "Vec<Self>"`): then it has one, named after it, and the recursion is a `$ref` to it.
+  Where several such types hold each other, only the first one met again has a definition.
+  Rejected: a definition for every such type, which would add one to schemas that need none. Flattened, such
+  a type (`from = "Option<Box<Self>>"`) accepts no object: serde calls itself without end on every one.
 - **`alias`:** serde reads a field from any of its names and rejects a second as a duplicate field. So each
   alias is a property with the field's schema, and an `allOf` part enforces at most one name: `oneOf` of
   `required` per name for a required field, `not anyOf` of every pair for an optional one. The parts check

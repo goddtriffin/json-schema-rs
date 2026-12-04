@@ -7,16 +7,60 @@
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, ReverseCodeGenError, SchemaGenerator, TwinKey, declares_identifier,
+    HiddenKeys, ReverseCodeGenError, SchemaGenerator, ToJsonSchema, TwinKey, declares_identifier,
     escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
     raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::marker::PhantomData;
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
+
+/// The `json_schema_with` of the type `T`, derived with the name `name`, that serde reads as `S`
+/// (`#[serde(from = "S")]`, `try_from`): `S`'s schema, unless `T` holds itself with no named type
+/// on the way, which gives it a definition of its own.
+pub fn forwarded_schema<T: 'static, S: ToJsonSchema>(
+    generator: &mut SchemaGenerator,
+    name: &str,
+) -> JsonSchema {
+    generator.forwarded_subschema::<T>(name, S::json_schema_with)
+}
+
+/// The `json_schema_flattened` of the type `T` that serde reads as `S`.
+pub fn forwarded_flattened<T: 'static, S: ToJsonSchema>(
+    generator: &mut SchemaGenerator,
+) -> JsonSchema {
+    generator.forwarded_flattened::<T>(S::json_schema_flattened)
+}
+
+/// Comes before each type [`forwarded_flattened_keys`] adds to `visiting`; no
+/// [`ToJsonSchema::schema_id`] is equal to it.
+const FORWARDED: &str = "from";
+
+/// The `json_schema_flattened_keys` of the type `T` that serde reads as `S`. `visiting` holds the
+/// types on the way, so one that holds itself with no named type between ends the walk; a named
+/// type ends its own.
+pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(
+    visiting: &mut Vec<&'static str>,
+) -> FlattenedKeys {
+    // `PhantomData` keeps the name apart from the `schema_id` of a named type.
+    let entry: [&'static str; 2] = [FORWARDED, std::any::type_name::<PhantomData<T>>()];
+    let holds_itself: bool = visiting
+        .rchunks_exact(entry.len())
+        .take_while(|visited: &&[&'static str]| visited[0] == FORWARDED)
+        .any(|visited: &[&'static str]| visited == entry);
+    if holds_itself {
+        return FlattenedKeys::NONE;
+    }
+    let depth: usize = visiting.len();
+    visiting.extend(entry);
+    let keys: FlattenedKeys = S::json_schema_flattened_keys(visiting);
+    visiting.drain(depth..depth + entry.len());
+    keys
+}
 
 /// A numeric attribute literal, kept exactly as written: integers stay integers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -725,7 +769,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     }
     checks.extend(closures);
     if never {
-        checks.push(never_schema());
+        checks.push(never_schema().into());
     }
     object_of(properties, required, parts, checks, unnamed.into_schema())
 }
@@ -1514,13 +1558,13 @@ fn rejects_all() -> serde_json::Value {
 }
 
 /// [`rejects_all`] as a schema.
-fn never_schema() -> Schema {
+pub(super) fn never_schema() -> JsonSchema {
     let mut never: JsonSchema = JsonSchema::default();
     never.extensions.insert(
         "not".to_string(),
         serde_json::Value::Object(serde_json::Map::new()),
     );
-    Schema::from(never)
+    never
 }
 
 /// Whether `object` closes itself to keys it does not name: an `additionalProperties` or
@@ -2691,7 +2735,7 @@ fn internal_branch(
         object
             .all_of
             .get_or_insert_with(Vec::new)
-            .push(never_schema());
+            .push(never_schema().into());
     }
     object.properties.insert(tag.to_string(), tag_value);
     let mut required: Vec<String> = vec![tag.to_string()];
