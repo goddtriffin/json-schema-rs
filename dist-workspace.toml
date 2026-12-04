@@ -29,6 +29,8 @@ tap = "goddtriffin/homebrew-tap"
 publish-jobs = ["homebrew", "./publish-npm", "./publish-crates", "./publish-docker"]
 # Once all of those pass: winget and Scoop.
 post-announce-jobs = ["./publish-winget", "./publish-scoop"]
+# Updates Rust on every build runner (relative to .github/workflows/).
+github-build-setup = "../release-build-setup.yml"
 # The tag push alone runs the workflow; pull requests never do.
 pr-run-mode = "skip"
 # release.yml carries patches dist has no setting for (scripts/release_generate.sh applies them). Without this,
