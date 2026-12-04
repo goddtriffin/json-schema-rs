@@ -1,7 +1,7 @@
 # Writes the Scoop manifest for the new version (`scoop install goddtriffin/jsonschemars`) from the release's
 # Windows zips and their checksums, and pushes it to the goddtriffin/scoop-bucket repository. Called by
-# release.yml (dist's `post-announce-jobs`) once the GitHub Release is out. SCOOP_BUCKET_TOKEN: a fine-grained token
-# with contents write on that repository only.
+# release.yml (dist's `post-announce-jobs`) once the GitHub Release is out. SCOOP_BUCKET_TOKEN: a classic PAT
+# (public_repo) of an account that can push to that repository.
 name: Publish Scoop
 
 on:

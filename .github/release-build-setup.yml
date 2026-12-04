@@ -1,0 +1,8 @@
+# Steps dist adds to release.yml's build job before it builds (dist-workspace.toml's `github-build-setup`). Not in
+# workflows/: GitHub would read it as a workflow. After changing it, run `make release_generate`.
+#
+# The runner images' preinstalled Rust can be older than Cargo.toml's `rust-version`. dist itself adds the target
+# to this toolchain when it cross-compiles.
+- name: Update Rust to the latest stable
+  shell: bash
+  run: rustup update --no-self-update stable && rustup default stable

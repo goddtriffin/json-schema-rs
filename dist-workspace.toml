@@ -25,10 +25,12 @@ installers = ["shell", "powershell", "npm", "homebrew", "msi"]
 install-path = "CARGO_HOME"
 install-updater = false
 tap = "goddtriffin/homebrew-tap"
-# Before the GitHub Release: the Homebrew formula, npm, crates.io and the ghcr.io image.
+# Once the GitHub Release is out: the Homebrew formula, npm, crates.io and the ghcr.io image.
 publish-jobs = ["homebrew", "./publish-npm", "./publish-crates", "./publish-docker"]
-# After it (they read the release's assets): winget and Scoop.
+# Once all of those pass: winget and Scoop.
 post-announce-jobs = ["./publish-winget", "./publish-scoop"]
+# Updates Rust on every build runner (relative to .github/workflows/).
+github-build-setup = "../release-build-setup.yml"
 # The tag push alone runs the workflow; pull requests never do.
 pr-run-mode = "skip"
 # release.yml carries patches dist has no setting for (scripts/release_generate.sh applies them). Without this,

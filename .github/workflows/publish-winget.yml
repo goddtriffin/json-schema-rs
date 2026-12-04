@@ -16,10 +16,31 @@ jobs:
     if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
     runs-on: ubuntu-24.04
     permissions: {}
+    env:
+      IDENTIFIER: goddtriffin.jsonschemars
     steps:
-      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+      # winget-releaser only updates a package winget-pkgs already has; its first version is a manual submission
+      # (README, Install the CLI). Until it is merged, the job is skipped; any other API answer fails it.
+      - id: exists
+        run: |
+          letter="${IDENTIFIER:0:1}"
+          path="manifests/${letter,,}/${IDENTIFIER//.//}"
+          status="$(curl --proto '=https' --tlsv1.2 --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer ${GH_TOKEN}" --header 'Accept: application/vnd.github+json' \
+            --output /dev/null --write-out '%{http_code}' \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/${path}")"
+          case "$status" in
+            200) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "::notice::microsoft/winget-pkgs has no ${path} yet: skipped. Submit ${IDENTIFIER}'s first version by hand."
+                 echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::api.github.com answered ${status} for microsoft/winget-pkgs/${path}"; exit 1 ;;
+          esac
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      - if: ${{ steps.exists.outputs.exists == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
-          identifier: goddtriffin.jsonschemars
+          identifier: ${{ env.IDENTIFIER }}
           installers-regex: '\.msi$'
           release-tag: ${{ fromJson(inputs.plan).announcement_tag }}
           token: ${{ secrets.WINGET_TOKEN }}
