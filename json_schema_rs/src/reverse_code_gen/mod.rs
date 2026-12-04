@@ -1704,7 +1704,7 @@ impl Scope {
                 merged.remove(&index);
             }
         }
-        report_duplicate_ids(&definitions, &canonical, &merged, existing, errors);
+        report_duplicate_ids(&definitions, &canonical, &merged, existing, &body, errors);
         let alias = alias_resolver(aliases, &final_names, &merged, &hand_written);
         let resolve = |reference: &str| -> Option<String> {
             let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
@@ -2669,7 +2669,9 @@ fn ref_targets(
 
 /// Reports a [`ReverseCodeGenError::DuplicateResourceId`] for each definition that is not
 /// merged into a hand-written entry yet carries the same resolved `$id` as one, since the
-/// document would hold two resources with one URI (2020-12 core §8.2.1).
+/// document would hold two resources with one URI (2020-12 core §8.2.1). Hand-written entries are
+/// those of `existing`, and those in the `$defs` and `definitions` of `body` wherever the
+/// definitions go.
 ///
 /// A fragment-only `$id` (`#a`) declares an anchor, not a resource, so it is skipped here:
 /// [`anchors::ids_to_anchors`] walks the finished document and reports an anchor that one resource
@@ -2679,12 +2681,29 @@ fn report_duplicate_ids(
     canonical: &[usize],
     merged: &BTreeSet<usize>,
     existing: &ExistingDefinitions,
+    body: &JsonSchema,
     errors: &mut Vec<ReverseCodeGenError>,
 ) {
-    let hand_written_ids: Vec<(&String, &str)> = existing
+    // Each hand-written `$id`, with the container and the name of its entry.
+    let mut hand_written_ids: Vec<(&str, &String, &str)> = existing
         .iter()
-        .filter_map(|(name, entry)| Some((name, entry.value.get("$id")?.as_str()?)))
+        .filter_map(|(name, entry)| {
+            let id: &str = entry.value.get("$id")?.as_str()?;
+            Some((entry.path.as_str(), name, id))
+        })
         .collect();
+    for (container, entries) in [(DEFS_PATH, &body.defs), ("/definitions", &body.definitions)] {
+        for (name, schema) in entries.iter().flatten() {
+            let is_listed: bool = existing
+                .get(name)
+                .is_some_and(|entry: &ExistingEntry| entry.path == container);
+            if let Some(id) = schema.as_object().and_then(|object| object.id.as_deref())
+                && !is_listed
+            {
+                hand_written_ids.push((container, name, id));
+            }
+        }
+    }
     let generated_ids: Vec<(usize, &str)> = definitions
         .iter()
         .enumerate()
@@ -2694,9 +2713,6 @@ fn report_duplicate_ids(
             Some((index, object.id.as_deref()?))
         })
         .collect();
-    let first = |name: &str| -> String {
-        format!("#{}/{}", existing[name].path, escape_pointer_token(name))
-    };
     let second = |index: usize| -> String {
         match &definitions[index].identity {
             DefinitionIdentity::Type(schema_id) => schema_id.clone(),
@@ -2705,9 +2721,9 @@ fn report_duplicate_ids(
             }
         }
     };
-    let hand_written: Vec<(&String, &str)> = hand_written_ids
+    let hand_written: Vec<(&str, &String, &str)> = hand_written_ids
         .into_iter()
-        .filter(|(_, id)| resource_uri::starts_resource(id))
+        .filter(|(_, _, id)| resource_uri::starts_resource(id))
         .collect();
     let generated: Vec<(usize, &str)> = generated_ids
         .into_iter()
@@ -2719,22 +2735,22 @@ fn report_duplicate_ids(
     let depth: usize = resource_uri::placeholder_depth(
         hand_written
             .iter()
-            .map(|(_, id)| *id)
+            .map(|(_, _, id)| *id)
             .chain(generated.iter().map(|(_, id)| *id)),
         1,
     );
     let bases: Placed = resource_uri::placeholder_bases(depth);
     // Each hand-written `$id` is placed once and looked up by its URI, so the check is linear
     // in the definitions, not their product.
-    let mut hand_written_by_uri: BTreeMap<Placed, Vec<(&String, &str)>> = BTreeMap::new();
-    for (name, existing_id) in hand_written {
+    let mut hand_written_by_uri: BTreeMap<Placed, Vec<(&str, &String, &str)>> = BTreeMap::new();
+    for (container, name, existing_id) in hand_written {
         #[cfg(test)]
         WORK.with(|work| work.ids_placed.update(|steps| steps + 1));
         if let Ok(placed) = resource_uri::place(&bases, existing_id) {
             hand_written_by_uri
                 .entry(placed)
                 .or_default()
-                .push((name, existing_id));
+                .push((container, name, existing_id));
         }
     }
     for (index, id) in generated {
@@ -2743,9 +2759,10 @@ fn report_duplicate_ids(
         let Ok(placed) = resource_uri::place(&bases, id) else {
             continue;
         };
-        for (name, existing_id) in hand_written_by_uri.get(&placed).into_iter().flatten() {
+        for (container, name, existing_id) in hand_written_by_uri.get(&placed).into_iter().flatten()
+        {
             errors.push(ReverseCodeGenError::DuplicateResourceId {
-                first: first(name),
+                first: format!("#{container}/{}", escape_pointer_token(name)),
                 first_id: (*existing_id).to_string(),
                 second: second(index),
                 second_id: id.to_string(),
@@ -8351,6 +8368,48 @@ mod tests {
 
     #[test]
     fn openapi_31_components_schemas_merges_an_equal_entry() {
+    /// The outcome of `settings` with a generated definition `A` beside the hand-written entry `H`
+    /// of `container`, both with the `$id` `https://x/a`.
+    fn generated_beside_a_hand_written_id(
+        settings: ReverseCodeGenSettings,
+        container: &str,
+    ) -> GeneratedSchemaResult {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
+        let reference: JsonSchema = generator.named_subschema("a::A", "A", |_| JsonSchema {
+            id: Some("https://x/a".to_string()),
+            ..string_schema()
+        });
+        let mut body: JsonSchema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            container: {"H": {"$id": "https://x/a", "type": "integer"}}
+        }))
+        .expect("a schema");
+        body.properties
+            .insert("a".to_string(), Schema::from(reference));
+        generator.into_root_schema(body)
+    }
+
+    #[test]
+    fn a_hand_written_id_outside_the_definitions_path_is_a_duplicate_resource_id() {
+        let mut expected: Vec<GeneratedSchemaResult> = Vec::new();
+        let mut actual: Vec<GeneratedSchemaResult> = Vec::new();
+        for settings in settings_with_default_and_unknown_paths() {
+            for container in ["$defs", "definitions"] {
+                expected.push(Err(vec![ReverseCodeGenError::DuplicateResourceId {
+                    first: format!("#/{container}/H"),
+                    first_id: "https://x/a".to_string(),
+                    second: "a::A".to_string(),
+                    second_id: "https://x/a".to_string(),
+                }]));
+                actual.push(generated_beside_a_hand_written_id(
+                    settings.clone(),
+                    container,
+                ));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
         let expected: serde_json::Value = serde_json::json!({
             "type": "object",
             "components": {"schemas": {"A": {"type": "string"}}},

@@ -2868,8 +2868,9 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   under the round's own names it never would, since the generated body names itself `Node0`). Under a custom
   path on a converted target the names are reserved but never merged into, since the converter enters a root
   extension only where a ref walks into it, so a merge would make conversion depend on which refs exist. A
-  definition that is not merged but resolves to the same `$id` as a hand-written entry is
-  `DuplicateResourceId`; each `$id` is resolved once and matched by its URI, never pairwise.
+  definition that is not merged but resolves to the same `$id` as a hand-written entry (also one in `$defs` or
+  `definitions` when the definitions go elsewhere) is `DuplicateResourceId`; each `$id` is resolved once and
+  matched by its URI, never pairwise.
 - **Draft 4-7 targets keep definitions in `$defs` in the model.** The 2020-12 model places them in `$defs`
   and writes `#/$defs/..`; the converter moves them to `definitions` and rewrites the refs. A ref may name a
   definition in either container (`#/definitions/N` is the draft-07 habit), so the model rewrites each ref
