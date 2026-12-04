@@ -21,6 +21,13 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
+/// The targets with `unevaluatedProperties`, which a struct that flattens an enum needs.
+const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
+    TargetDialect::Draft201909,
+    TargetDialect::Draft202012,
+    TargetDialect::OpenApi31,
+];
+
 /// The schema `T` generates for `target`.
 fn generated<T: ToJsonSchema>(target: TargetDialect, inline_subschemas: bool) -> GeneratedSchema {
     SchemaGenerator::new(ReverseCodeGenSettings {
@@ -367,4 +374,56 @@ fn an_open_struct_that_is_being_generated_merges_into_the_type_that_flattens_it(
     });
     let actual: Value = generated::<Open>(TargetDialect::Draft202012, false).to_value();
     assert_eq!(expected, actual);
+}
+
+#[derive(Serialize, Deserialize, ToJsonSchema)]
+struct Holder {
+    nested: Vec<Holder>,
+    entries: Vec<FlattensHolder>,
+}
+
+#[derive(Serialize, Deserialize, ToJsonSchema)]
+struct FlattensHolder {
+    x: u8,
+    #[serde(flatten)]
+    either: HolderOrQ,
+}
+
+#[derive(Serialize, Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+enum HolderOrQ {
+    Holder(Holder),
+    Q { q: u8 },
+}
+
+#[test]
+fn a_flattened_untagged_payload_that_is_the_type_being_generated_allows_the_parents_keys() {
+    assert_agrees::<Holder>(
+        &UNEVALUATED_TARGETS,
+        &[
+            (
+                json!({"nested": [], "entries": [{"x": 1, "nested": [], "entries": []}]}),
+                true,
+            ),
+            (json!({"nested": [], "entries": [{"x": 1, "q": 2}]}), true),
+            (
+                json!({"nested": [], "entries": [{"x": 1, "nested": []}]}),
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_struct_that_flattens_an_untagged_enum_agrees_with_serde_as_the_root() {
+    assert_agrees::<FlattensHolder>(
+        &UNEVALUATED_TARGETS,
+        &[
+            (
+                json!({"x": 1, "nested": [], "entries": [{"x": 1, "q": 2}]}),
+                true,
+            ),
+            (json!({"x": 1, "nested": []}), false),
+        ],
+    );
 }
