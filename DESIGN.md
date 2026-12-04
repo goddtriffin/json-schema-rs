@@ -409,6 +409,9 @@ that keyword. Each `$ref` is deferred, parked and reported at most once, and par
 so the cost stays linear. An `$id` that a pointer `$ref` in the documents at hand entered wins over a document
 the builder or retriever has for the same URI, which is then never loaded.
 
+A `$ref` to an anchor its resource does not declare yet (`#x`) is parked the same way, so it too resolves
+whether the entering pointer `$ref` comes before or after it.
+
 **Known order dependence.** When the entering pointer `$ref` sits in a document loaded later *and* the builder
 or retriever also has a document for that URI, the result depends on order: a `$ref` by `$id` taken back first
 loads the builder's or retriever's document, and the `$id` entered afterwards is a `DuplicateId`; in the other
@@ -3063,6 +3066,18 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   2020-12 and OpenAPI 3.1 that is the model itself; otherwise the converted plain JSON is stored beside it
   (keys sorted, where the model serializes in field order), at the cost of one `serde_json::to_value` per
   document and definition, only on converted targets.
+
+- **Anchors in definitions the dialect does not look for.** The registry reads a schema under
+  `components/schemas`, or under a custom definitions path that is no map of schemas (`/x/y`, `/$defs/models`),
+  only once a pointer `$ref` enters it (see [Schemas inside unknown keywords](#schemas-inside-unknown-keywords)).
+  So every `$ref` to an anchor there (`#x`) is written as a pointer (`#/components/schemas/X`), in the root and
+  in the definitions. Both forms name the same schema. Anchors in `$defs` and `definitions` stay as written.
+  - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
+    ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
+  - Rejected: pointers only where `#x` would dangle. Whether it does depends on which keyword each pointer
+    enters: under `/$defs/models` every definition is an unknown keyword of its own, and a definition named
+    `enum` makes `components/schemas` read as a schema, whose `enum` is data.
+  - Rejected: classifying every unknown keyword up front (extension data would declare anchors and ids).
 
 #### Conversions
 
