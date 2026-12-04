@@ -2840,7 +2840,13 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   not. A bare `#/$defs/Inner` with no top-level `Inner` resolves to a nested `Inner` only when exactly one
   exists. Before naming, a hoisted entry whose name and body equal another's merges into it, repeated until
   nothing merges; conflicting ones are both kept and suffixed. Inlining an equal standalone again reuses its
-  entries, so a recursive hand-written schema used twice is defined once.
+  entries, so a recursive hand-written schema used twice is defined once. Neither step scans every entry:
+  a ref finds its entry by looking up each prefix of its pointer. Merging files each body under its shape
+  (the body without the indices its refs name, which no merge changes) and the entries its refs name, so an
+  entry meets only equal bodies; a merge refiles only the bodies that refer to the merged entry, and the
+  refs are rewritten once at the end. The result is that of merging the earliest mergeable entry first: a
+  heap holds every entry that can merge, since an entry can only become mergeable when its body changes or a
+  body joins its class, and then it is the body itself or one of the two earliest entries of that class.
 - **A ref into the standalone body itself** (`#`, `#/properties/a`, `#/items`, a pointer into a container that
   is not hoisted) has nowhere to point once the body is inlined: the body may be written at several fields,
   merged into another schema by `flatten`, or moved by the caller. So such a body becomes a definition
@@ -2860,7 +2866,7 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
   path on a converted target the names are reserved but never merged into, since the converter enters a root
   extension only where a ref walks into it, so a merge would make conversion depend on which refs exist. A
   definition that is not merged but resolves to the same `$id` as a hand-written entry is
-  `DuplicateResourceId`.
+  `DuplicateResourceId`; each `$id` is resolved once and matched by its URI, never pairwise.
 - **Draft 4-7 targets keep definitions in `$defs` in the model.** The 2020-12 model places them in `$defs`
   and writes `#/$defs/..`; the converter moves them to `definitions` and rewrites the refs. A ref may name a
   definition in either container (`#/definitions/N` is the draft-07 habit), so the model rewrites each ref
