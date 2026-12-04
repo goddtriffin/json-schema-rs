@@ -70,3 +70,22 @@ fn a_flattened_newtype_over_an_option_accepts_an_object_without_its_keys() {
         assert_eq!(expected, actual);
     });
 }
+
+// --- #534: an absent Box<Option<T>> field reads None ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct BoxedOption {
+    a: Box<Option<u8>>,
+}
+
+#[test]
+fn an_absent_boxed_option_field_is_accepted() {
+    known_failure(534, || {
+        let instance: Value = json!({});
+        let schema: Schema = Schema::from(BoxedOption::json_schema().expect("schema"));
+        let expected: bool = BoxedOption::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}

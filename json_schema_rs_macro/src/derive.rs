@@ -346,10 +346,12 @@ fn ungrouped(mut expr: &Expr) -> &Expr {
     expr
 }
 
-/// [`ungrouped`] for a type (`$t:ty`).
+/// [`ungrouped`] for a type (`$t:ty`), also without the parentheses around it (`(Option<u8>)`).
 fn ungrouped_type(mut ty: &Type) -> &Type {
-    while let Type::Group(group) = ty {
-        ty = &group.elem;
+    while let Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) =
+        ty
+    {
+        ty = elem;
     }
     ty
 }
@@ -852,17 +854,29 @@ fn serde_str(attrs: &[Attribute], key: &str) -> SynResult<Option<String>> {
         .and_then(|arg| arg.value))
 }
 
-/// Every other name serde reads a field or variant by, in order, as string literals: each
-/// `alias`, and each `rename(deserialize = "...")` after the first (which is its name).
-fn serde_aliases(attrs: &[Attribute], span: proc_macro2::Span) -> SynResult<Vec<LitStr>> {
+/// Every other name serde reads the field or variant `name` (as serde names it) by, in order, as
+/// string literals: each `alias`, and each `rename(deserialize = "...")` after the first (which is
+/// its name). serde keeps the names in a set, so a repeated one, or `name` itself, counts once.
+fn serde_aliases(
+    attrs: &[Attribute],
+    name: &str,
+    span: proc_macro2::Span,
+) -> SynResult<Vec<LitStr>> {
     let mut named: bool = false;
-    Ok(serde_args(attrs)?
-        .into_iter()
-        .filter(|arg| {
-            arg.name == "alias" || (arg.name == "rename" && std::mem::replace(&mut named, true))
-        })
-        .filter_map(|arg| arg.value)
-        .map(|alias: String| LitStr::new(&alias, span))
+    let mut aliases: Vec<String> = Vec::new();
+    for arg in serde_args(attrs)? {
+        let is_alias: bool =
+            arg.name == "alias" || (arg.name == "rename" && std::mem::replace(&mut named, true));
+        if let Some(alias) = arg.value.filter(|_| is_alias)
+            && alias != name
+            && !aliases.contains(&alias)
+        {
+            aliases.push(alias);
+        }
+    }
+    Ok(aliases
+        .iter()
+        .map(|alias: &String| LitStr::new(alias, span))
         .collect())
 }
 
@@ -1202,8 +1216,9 @@ fn struct_taken_keys<'a>(
             .ident
             .as_ref()
             .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
-        keys.push(LitStr::new(&field_property_key(field, rule)?, span));
-        keys.extend(serde_aliases(&field.attrs, span)?);
+        let key: String = field_property_key(field, rule)?;
+        keys.push(LitStr::new(&key, span));
+        keys.extend(serde_aliases(&field.attrs, &key, span)?);
     }
     Ok(Some(keys))
 }
@@ -1481,7 +1496,7 @@ fn field_spec(
         },
     );
     let deprecated: bool = field_deprecated(field)?;
-    let aliases: Vec<LitStr> = serde_aliases(&field.attrs, span)?;
+    let aliases: Vec<LitStr> = serde_aliases(&field.attrs, &key, span)?;
     let default: TokenStream2 =
         field_default(field)?.map_or_else(|| quote! { None }, |d| quote! { Some(#d) });
     Ok(quote! {
@@ -1907,8 +1922,9 @@ fn enum_taken_keys(
                     continue;
                 }
                 let span: proc_macro2::Span = variant.ident.span();
-                keys.push(LitStr::new(&variant_external_name(variant, rule)?, span));
-                keys.extend(serde_aliases(&variant.attrs, span)?);
+                let variant_name: String = variant_external_name(variant, rule)?;
+                keys.push(LitStr::new(&variant_name, span));
+                keys.extend(serde_aliases(&variant.attrs, &variant_name, span)?);
             }
             Ok((keys, true))
         }
@@ -2141,7 +2157,8 @@ fn enum_spec_body(
         };
         let untagged: bool = serde_has(&variant.attrs, "untagged")?;
         let other: bool = serde_has(&variant.attrs, "other")?;
-        let aliases: Vec<LitStr> = serde_aliases(&variant.attrs, variant.ident.span())?;
+        let aliases: Vec<LitStr> =
+            serde_aliases(&variant.attrs, &variant_name, variant.ident.span())?;
         specs.push(quote! {
             #support::VariantSpec {
                 name: #name_lit,
@@ -2198,7 +2215,7 @@ fn value_enum_body(
             let external: String = variant_external_name(variant, rule)?;
             let lit: LitStr = LitStr::new(&external, variant.ident.span());
             values.push(quote! { #support::EnumValue::Name(#lit) });
-            for alias in serde_aliases(&variant.attrs, variant.ident.span())? {
+            for alias in serde_aliases(&variant.attrs, &external, variant.ident.span())? {
                 values.push(quote! { #support::EnumValue::Name(#alias) });
             }
         }
