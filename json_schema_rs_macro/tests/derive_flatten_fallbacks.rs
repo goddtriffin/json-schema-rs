@@ -705,6 +705,195 @@ fn issue_509_an_other_variant_accepts_an_unknown_tag() {
     );
 }
 
+/// One instance per tag: `kind` set to it, beside the entries of `rest`.
+fn with_tags(tags: &[Value], rest: &Value) -> Vec<Value> {
+    tags.iter()
+        .map(|tag: &Value| {
+            let mut instance: Value = rest.clone();
+            instance["kind"] = tag.clone();
+            instance
+        })
+        .collect()
+}
+
+/// A tag of every JSON type; with the variants of [`Oth`], the index of `A`, then indexes past it.
+fn tags_of_every_type() -> Vec<Value> {
+    vec![
+        json!("zz"),
+        json!(0),
+        json!(1),
+        json!(7),
+        json!(u64::MAX),
+        json!(-1),
+        json!(1.5),
+        json!(1e30),
+        json!(true),
+        json!(null),
+        json!([]),
+        json!([1]),
+        json!({}),
+        json!({"A": 1}),
+    ]
+}
+
+/// serde's verdicts on [`tags_of_every_type`] where it reads the tag from a buffered copy: an
+/// unsigned integer is a variant's index, and one no named variant has reaches `O`. (Index 0 is
+/// `A`, whose `a` is missing.)
+const BUFFERED_TAG_VERDICTS: [bool; 14] = [
+    true, false, true, true, true, false, false, false, false, false, false, false, false, false,
+];
+
+/// serde's verdicts on [`tags_of_every_type`] where it reads the tag from the format itself.
+const DIRECT_TAG_VERDICTS: [bool; 14] = [
+    true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+];
+
+#[test]
+fn a_flattened_other_variant_accepts_the_tags_of_every_type_serde_reads() {
+    assert_agrees_where_expressible::<OtherThenX>(
+        &with_tags(&tags_of_every_type(), &json!({"x": 1})),
+        &BUFFERED_TAG_VERDICTS,
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesOther {
+    V(Oth),
+}
+
+// An internally tagged newtype's payload is read from a buffered copy too.
+#[test]
+fn an_other_variant_inside_an_internally_tagged_newtype_accepts_the_tags_serde_reads() {
+    assert_agrees::<CarriesOther>(
+        &with_tags(&tags_of_every_type(), &json!({"outer": "V"})),
+        &BUFFERED_TAG_VERDICTS,
+    );
+}
+
+#[test]
+fn an_other_variant_that_is_not_flattened_accepts_string_tags_only() {
+    assert_agrees::<Oth>(
+        &with_tags(&tags_of_every_type(), &json!({})),
+        &DIRECT_TAG_VERDICTS,
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind", content = "c")]
+#[expect(dead_code)]
+enum AdjacentOther {
+    A {
+        a: u8,
+    },
+    #[serde(other)]
+    O,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct AdjacentOtherBesideX {
+    x: i64,
+    #[serde(flatten)]
+    adjacent: AdjacentOther,
+}
+
+#[test]
+fn an_adjacently_tagged_other_variant_accepts_string_tags_only() {
+    assert_agrees::<AdjacentOther>(
+        &with_tags(&tags_of_every_type(), &json!({})),
+        &DIRECT_TAG_VERDICTS,
+    );
+}
+
+#[test]
+fn a_flattened_adjacently_tagged_other_variant_accepts_string_tags_only() {
+    assert_agrees_where_expressible::<AdjacentOtherBesideX>(
+        &with_tags(&tags_of_every_type(), &json!({"x": 1})),
+        &DIRECT_TAG_VERDICTS,
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+#[expect(dead_code)]
+enum IndexedOther {
+    #[serde(skip_deserializing)]
+    Skipped,
+    #[serde(alias = "b", alias = "c")]
+    A {
+        a: u8,
+    },
+    B {
+        b: u8,
+    },
+    #[serde(other)]
+    O,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesIndexedOther {
+    V(IndexedOther),
+}
+
+// serde numbers the variants it reads: a skipped one has no index, an alias none of its own.
+#[test]
+fn a_skipped_variant_and_an_alias_take_no_index() {
+    assert_agrees::<CarriesIndexedOther>(
+        &with_tags(
+            &[json!(0), json!(1), json!(2), json!("Skipped"), json!("c")],
+            &json!({"outer": "V"}),
+        ),
+        &[false, false, true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+enum OnlyOther {
+    #[serde(other)]
+    O,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+enum CarriesOnlyOther {
+    V(OnlyOther),
+}
+
+#[test]
+fn an_enum_of_only_an_other_variant_accepts_every_index() {
+    assert_agrees::<CarriesOnlyOther>(
+        &with_tags(&[json!(0), json!(1), json!(-1)], &json!({"outer": "V"})),
+        &[true, true, false],
+    );
+}
+
+// OpenAPI 3.0 has no type arrays, and the validator does not read its documents.
+#[test]
+fn the_tag_of_a_flattened_other_variant_is_an_any_of_in_openapi_30() {
+    let expected: Value = json!({
+        "type": "object",
+        "properties": {
+            "outer": { "type": "string", "enum": ["V"] },
+            "kind": {
+                "anyOf": [
+                    { "type": "integer", "minimum": 0, "maximum": u64::MAX },
+                    { "type": "string", "minimum": 0, "maximum": u64::MAX }
+                ]
+            }
+        },
+        "required": ["outer", "kind"]
+    });
+    let actual: Value = generated::<CarriesOnlyOther>(TargetDialect::OpenApi30)
+        .expect("schema")
+        .to_value();
+    assert_eq!(expected, actual);
+}
+
 // --- #406: only a flattened view leaves unknown keys ---
 
 #[derive(Deserialize, ToJsonSchema)]

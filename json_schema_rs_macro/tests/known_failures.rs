@@ -8,6 +8,10 @@
 //! cannot be shared); a bug that aborts the process needs that file's
 //! `known_failure_in_child_process`.
 
+use json_schema_rs::{Schema, ToJsonSchema};
+use json_schema_rs_macro::ToJsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// What happened when a known-failing test body ran.
@@ -27,10 +31,6 @@ fn unexpected_pass_message(issue: u32) -> String {
 }
 
 /// Runs `body`, which asserts the correct behaviour for `issue`; passes while `body` panics.
-#[expect(
-    dead_code,
-    reason = "no open derive bug has a known-failing test; remove this when adding one"
-)]
 fn known_failure(issue: u32, body: impl FnOnce()) {
     let expected: Outcome = Outcome::Failed;
     let actual: Outcome = match catch_unwind(AssertUnwindSafe(body)) {
@@ -38,4 +38,24 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
         Err(_) => Outcome::Failed,
     };
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
+}
+
+// --- #524: an externally tagged #[serde(other)] variant reads any unknown name ---
+
+#[derive(Deserialize, ToJsonSchema)]
+enum ExternalOther {
+    A,
+    #[serde(other)]
+    O,
+}
+
+#[test]
+fn an_externally_tagged_other_variant_accepts_an_unknown_name() {
+    known_failure(524, || {
+        let instance: Value = json!("zz");
+        let schema: Schema = Schema::from(ExternalOther::json_schema().expect("schema"));
+        let expected: bool = ExternalOther::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
 }

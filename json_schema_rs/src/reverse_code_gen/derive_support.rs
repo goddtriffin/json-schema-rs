@@ -11,7 +11,7 @@ use super::{
     escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
     raw_declares_identifier, resource_uri,
 };
-use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition};
+use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2512,7 +2512,7 @@ fn variant_names(variant: &VariantSpec) -> impl Iterator<Item = serde_json::Valu
 }
 
 /// The schema of a tag key's value: the variant's name, or for `#[serde(other)]` any string
-/// that names no other variant.
+/// that names no other variant (`other_names`).
 fn tag_schema(variant: &VariantSpec, other_names: &[serde_json::Value]) -> JsonSchema {
     if variant.other {
         let mut schema: JsonSchema = JsonSchema {
@@ -2531,6 +2531,28 @@ fn tag_schema(variant: &VariantSpec, other_names: &[serde_json::Value]) -> JsonS
     }
 }
 
+/// [`tag_schema`] for an internal tag. serde reads the tag of a flattened enum from a buffered
+/// copy, where an unsigned integer is a variant's index, so an index past the named variants also
+/// reaches the `#[serde(other)]` variant.
+fn internal_tag_schema(
+    spec: &EnumSpec,
+    variant: &VariantSpec,
+    other_names: &[serde_json::Value],
+) -> JsonSchema {
+    let mut schema: JsonSchema = tag_schema(variant, other_names);
+    if variant.other && spec.flattened {
+        let named: usize = spec
+            .variants
+            .iter()
+            .filter(|variant: &&VariantSpec| !variant.other)
+            .count();
+        schema.type_ = Some(TypeSet::from(JsonType::String).with(JsonType::Integer));
+        schema.minimum = Some(serde_json::Number::from(named));
+        schema.maximum = Some(serde_json::Number::from(u64::MAX));
+    }
+    schema
+}
+
 /// An internally tagged variant's branch: its fields' object with the tag key added.
 ///
 /// A newtype's payload is read from the same object, so its flattened schema takes the tag
@@ -2545,7 +2567,7 @@ fn internal_branch(
     (tag, open): (&str, bool),
     other_names: &[serde_json::Value],
 ) -> JsonSchema {
-    let tag_value: Schema = Schema::from(tag_schema(variant, other_names));
+    let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
     let mut object: JsonSchema = match variant.shape {
         VariantShape::Unit | VariantShape::Tuple(_) => JsonSchema {
             type_: Some(JsonType::Object.into()),
