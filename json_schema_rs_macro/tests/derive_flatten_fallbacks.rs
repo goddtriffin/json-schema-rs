@@ -1352,6 +1352,200 @@ fn an_optional_later_struct_leaves_the_key_to_the_tag() {
     );
 }
 
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NoKey {
+    z: Option<u8>,
+}
+
+/// Reads `k` as a string from the whole map, so it leaves it to the next field.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextK {
+    k: String,
+    #[serde(flatten)]
+    z: NoKey,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NumK {
+    k: u8,
+}
+
+type MaybeNumK = Option<NumK>;
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeNumK(Option<NumK>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentNumK {
+    inner: Option<NumK>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNumK {
+    #[serde(flatten)]
+    n: Option<NumK>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensAliasedNumK {
+    #[serde(flatten)]
+    n: MaybeNumK,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedNumK {
+    A {
+        #[serde(flatten)]
+        n: Option<NumK>,
+        #[serde(flatten)]
+        rest: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedNewtypeNumK {
+    A(FlattensNumK),
+}
+
+/// Asserts, on every target, that `{first, second}` (both flattened) agrees with serde.
+macro_rules! assert_pair_agrees {
+    ($first:ty, $second:ty, $instances:expr, $expected:expr) => {{
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct Pair {
+            #[serde(flatten)]
+            first: $first,
+            #[serde(flatten)]
+            second: $second,
+        }
+        assert_agrees::<Pair>($instances, $expected);
+    }};
+}
+
+#[test]
+fn a_later_struct_that_must_read_the_key_judges_it_too() {
+    assert_pair_agrees!(
+        TextK,
+        NumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[false, false]
+    );
+}
+
+#[test]
+fn a_later_alias_of_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        MaybeNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_boxed_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        Box<Option<NumK>>,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_newtype_over_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        NewtypeNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_transparent_struct_over_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        TransparentNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_struct_that_flattens_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        FlattensNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_struct_that_flattens_an_alias_of_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        FlattensAliasedNumK,
+        &[json!({"k": "A"}), json!({"k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_enum_variant_that_flattens_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        TaggedNumK,
+        &[json!({"t": "A", "k": "A"}), json!({"t": "A", "k": 1})],
+        &[true, false]
+    );
+}
+
+#[test]
+fn a_later_enum_payload_that_flattens_an_option_leaves_the_key_to_the_first() {
+    assert_pair_agrees!(
+        TextK,
+        TaggedNewtypeNumK,
+        &[json!({"t": "A", "k": "A"}), json!({"t": "A", "k": 1})],
+        &[true, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NumKind {
+    kind: u8,
+}
+
+type MaybeNumKind = Option<NumKind>;
+
+#[test]
+fn a_later_alias_of_an_option_leaves_the_key_to_a_tag() {
+    assert_pair_agrees!(
+        OnlyA,
+        MaybeNumKind,
+        &[json!({"kind": "A"}), json!({"kind": 1})],
+        &[true, false]
+    );
+}
+
 #[test]
 fn openapi_30_joins_both_schemas_of_the_key() {
     let schema: Value = generated::<LongKind>(TargetDialect::OpenApi30)

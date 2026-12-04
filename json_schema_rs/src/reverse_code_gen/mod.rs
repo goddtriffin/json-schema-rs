@@ -4507,7 +4507,10 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     fn json_schema_flattened_keys(
         visiting: &mut Vec<&'static str>,
     ) -> derive_support::FlattenedKeys {
-        T::json_schema_flattened_keys(visiting)
+        derive_support::FlattenedKeys {
+            lenient: true,
+            ..T::json_schema_flattened_keys(visiting)
+        }
     }
 }
 

@@ -1212,6 +1212,7 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             denies: #denies,
             closed: false,
             reads_whole: false,
+            lenient: false,
         }
     }
 }
