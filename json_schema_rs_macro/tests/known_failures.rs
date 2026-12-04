@@ -61,3 +61,39 @@ fn a_transparent_struct_has_the_schema_of_its_field_without_a_default() {
         assert_eq!(expected, actual);
     });
 }
+
+// --- #543: a flattened untagged enum whose payload is the type being generated ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsFlattened {
+    a: Vec<HoldsFlattened>,
+    b: Vec<FlattensHolder>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHolder {
+    x: u8,
+    #[serde(flatten)]
+    u: HolderOrQ,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum HolderOrQ {
+    V(HoldsFlattened),
+    W { q: u8 },
+}
+
+#[test]
+fn a_flattened_untagged_payload_that_is_the_type_being_generated_allows_the_parents_keys() {
+    known_failure(543, || {
+        let instance: Value = json!({"a": [], "b": [{"x": 1, "a": [], "b": []}]});
+        let schema: Schema = Schema::from(HoldsFlattened::json_schema().expect("schema"));
+        let expected: bool = HoldsFlattened::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
