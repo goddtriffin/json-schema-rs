@@ -13,7 +13,7 @@ use super::{
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
@@ -679,9 +679,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                 closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
             }
         }
-        for (key, schema) in inner.properties {
-            properties.entry(key).or_insert(schema);
-        }
+        merge_properties(&mut properties, inner.properties, flatten.optional, &taken);
         taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
     }
@@ -756,6 +754,44 @@ fn merge_optional(properties: &mut BTreeMap<String, Schema>, inner: JsonSchema) 
     match inner.additional_properties {
         Some(Schema::Bool(false)) => Some(Schema::Bool(false)),
         _ => None,
+    }
+}
+
+/// Merges the properties `inner` of a flattened field into `properties`. Two fields read a key
+/// that is there but not in `taken` (the first one left it in the buffer), so both schemas judge
+/// it, unless the second is an `Option` (`optional`), which reads `None` when its own rejects the
+/// value. Otherwise the schema that is there stays: serde gives the key to its reader alone.
+fn merge_properties(
+    properties: &mut BTreeMap<String, Schema>,
+    inner: BTreeMap<String, Schema>,
+    optional: bool,
+    taken: &BTreeSet<String>,
+) {
+    for (key, schema) in inner {
+        match properties.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(schema);
+            }
+            Entry::Occupied(mut entry) if !optional && !taken.contains(entry.key()) => {
+                let first: Schema = entry.insert(Schema::Bool(true));
+                entry.insert(both(first, schema));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+}
+
+/// The schema of a value that `first` and `second` both accept.
+fn both(first: Schema, second: Schema) -> Schema {
+    if first == second || second == Schema::Bool(true) {
+        first
+    } else if first == Schema::Bool(true) {
+        second
+    } else {
+        Schema::from(JsonSchema {
+            all_of: Some(vec![first, second]),
+            ..JsonSchema::default()
+        })
     }
 }
 

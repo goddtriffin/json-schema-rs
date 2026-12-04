@@ -3237,7 +3237,9 @@ body (`json_schema_flattened`), then:
 
 1. a **plain object** (as a derived struct is) merges its properties into the parent and its `required`
    joins the parent's. A required key the parent or an earlier part already takes makes the object reject
-   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. An `Option` field
+   everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. A key an earlier flattened
+   field reads but leaves in the buffer (an internally tagged enum's tag) has both fields' schemas, in an
+   `allOf` when they differ. An `Option` field
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
    It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
    after the failing one stay in the buffer. When nothing judges those (the parent is not

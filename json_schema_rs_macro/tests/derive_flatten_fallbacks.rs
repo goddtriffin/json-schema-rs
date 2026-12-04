@@ -1279,3 +1279,85 @@ fn a_newtype_over_an_optional_external_enum_beside_a_map_is_a_key_order_error() 
         assert_eq!(expected, actual, "{target:?}");
     }
 }
+
+// --- Two merged fields that read one key ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+enum AnyKind {
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextKind {
+    kind: String,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct LongKind {
+    #[serde(flatten)]
+    any: AnyKind,
+    #[serde(flatten)]
+    text: TextKind,
+}
+
+#[test]
+fn a_key_a_tag_leaves_is_judged_by_the_later_struct_too() {
+    assert_agrees::<LongKind>(
+        &[json!({"kind": "a"}), json!({"kind": 7}), json!({})],
+        &[true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+enum OnlyA {
+    A,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TwoTags {
+    #[serde(flatten)]
+    any: AnyKind,
+    #[serde(flatten)]
+    only: OnlyA,
+}
+
+#[test]
+fn two_enums_with_one_tag_both_judge_it() {
+    assert_agrees::<TwoTags>(
+        &[json!({"kind": "A"}), json!({"kind": "B"}), json!({})],
+        &[true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextKindFirst {
+    #[serde(flatten)]
+    only: OnlyA,
+    #[serde(flatten)]
+    text: Option<TextKind>,
+}
+
+#[test]
+fn an_optional_later_struct_leaves_the_key_to_the_tag() {
+    assert_agrees::<TextKindFirst>(
+        &[json!({"kind": "A"}), json!({"kind": "B"})],
+        &[true, false],
+    );
+}
+
+#[test]
+fn openapi_30_joins_both_schemas_of_the_key() {
+    let schema: Value = generated::<LongKind>(TargetDialect::OpenApi30)
+        .expect("schema")
+        .to_value();
+    let expected: Value = json!({"type": "string"});
+    let actual: &Value = &schema["properties"]["kind"]["allOf"][1];
+    assert_eq!(&expected, actual);
+}
