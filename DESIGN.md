@@ -2802,6 +2802,17 @@ the library never depends on schemars ([Architecture](#crates)); comparisons for
   problem); `json_schema_with(generator)` returns the schema as a subschema of the document being built. The
   default `json_schema_with` inlines `json_schema()` through `SchemaGenerator::inline_subschema`, so a
   hand-written impl needs only `json_schema`.
+- **Recursion through a hand-written `json_schema`.** `json_schema()` takes no generator, so in a
+  `struct Node { next: Option<Wrapper<Node>> }` the wrapper's `T::json_schema()` starts a new generator that
+  does not know `Node` is pending. A thread-local therefore holds the types whose `json_schema` is running
+  (through the default `json_schema_with`, or for a `#[serde(from)]` type). One met again is a provisional
+  `$ref`, and the outermost call turns each type such a ref names into a definition (`#/$defs/Wrapper`). Each
+  type that reaches the recursion is built once, so types that all hold each other cost no more than their
+  number. A type that reaches none is written in place, exactly as without the thread-local. Types are told
+  apart by `std::any::type_name`, like the default `schema_id`. `RecursiveJsonSchema` names the hand-written
+  type where no `$ref` can stand for it: it flattens itself (`#[serde(flatten)]` needs its body), or the
+  recursion passes a type with `$id` (a `#/$defs/..` ref inside a resource does not leave it). Overriding
+  `json_schema_with` solves both.
 - **Named types and cycles.** Every derived struct and enum is a named type: `named_subschema` returns a
   `$ref` and builds the body the first time its identity is seen. An identity already in the generator's
   **pending set** returns its `$ref` unbuilt, so a cycle of any length terminates and each body is built at

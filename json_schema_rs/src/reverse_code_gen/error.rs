@@ -159,6 +159,15 @@ pub enum ReverseCodeGenError {
         /// JSON Pointer of the schema whose reference it would capture.
         other: String,
     },
+    /// A type holds itself through a hand-written type that implements only
+    /// [`ToJsonSchema::json_schema`](super::ToJsonSchema::json_schema), where no `$ref` can stand
+    /// for that type: under `#[serde(flatten)]`, or inside a schema resource (a type with `$id`).
+    /// Implementing [`ToJsonSchema::json_schema_with`](super::ToJsonSchema::json_schema_with) for
+    /// it solves both.
+    RecursiveJsonSchema {
+        /// The hand-written type ([`std::any::type_name`]).
+        type_name: String,
+    },
 }
 
 impl fmt::Display for ReverseCodeGenError {
@@ -246,6 +255,11 @@ impl fmt::Display for ReverseCodeGenError {
                 "the $dynamicAnchor {anchor:?} at {kept:?} must stay dynamic for the schema \
                  inlined there, but the reference at {other:?} would then resolve to it"
             ),
+            ReverseCodeGenError::RecursiveJsonSchema { type_name } => write!(
+                f,
+                "`{type_name}` holds itself and implements only `json_schema`, which cannot refer \
+                 back to it here; implement `json_schema_with` for it"
+            ),
         }
     }
 }
@@ -318,6 +332,19 @@ mod tests {
             dialect: TargetDialect::Draft07,
             keyword: "unevaluatedProperties".to_string(),
             pointer: "/allOf/0".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn recursive_json_schema_display_names_the_type_and_a_next_step() {
+        let expected: String = "`a::Wrapper<a::Node>` holds itself and implements only \
+                                `json_schema`, which cannot refer back to it here; implement \
+                                `json_schema_with` for it"
+            .to_string();
+        let actual: String = ReverseCodeGenError::RecursiveJsonSchema {
+            type_name: "a::Wrapper<a::Node>".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

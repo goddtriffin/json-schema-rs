@@ -7,9 +7,9 @@
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, ReverseCodeGenError, SchemaGenerator, ToJsonSchema, TwinKey, declares_identifier,
-    escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
-    raw_declares_identifier, resource_uri,
+    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, ToJsonSchema, TwinKey,
+    declares_identifier, escape_pointer_token, parse_provisional_ref, pointer_to_fragment,
+    provisional_ref, raw_declares_identifier, resource_uri, standalone,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
@@ -18,6 +18,15 @@ use std::marker::PhantomData;
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
+
+/// The `json_schema` of a type serde reads as `S`.
+///
+/// # Errors
+///
+/// See [`ToJsonSchema::json_schema`].
+pub fn forwarded_root<S: ToJsonSchema>() -> ReverseCodeGenResult {
+    standalone::root::<S>()
+}
 
 /// The `json_schema_with` of the type `T`, derived with the name `name`, that serde reads as `S`
 /// (`#[serde(from = "S")]`, `try_from`): `S`'s schema, unless `T` holds itself with no named type
@@ -2238,6 +2247,10 @@ fn flattened_ref_target(
     generator: &mut SchemaGenerator,
     reference: &str,
 ) -> Option<(usize, String)> {
+    if let Some(error) = standalone::unreadable_marker(reference) {
+        report_once(generator, error);
+        return None;
+    }
     match generator.resource_view(reference) {
         Some(Ok(copy)) => Some((copy, String::new())),
         Some(Err(error)) => {

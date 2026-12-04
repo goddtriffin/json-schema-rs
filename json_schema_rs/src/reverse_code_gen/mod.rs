@@ -15,6 +15,7 @@ mod recursive_refs;
 mod ref_tails;
 mod resource_uri;
 mod settings;
+mod standalone;
 mod unknown_keywords;
 mod upgrade;
 
@@ -62,14 +63,15 @@ pub trait ToJsonSchema {
     /// default inlines [`ToJsonSchema::json_schema`], hoisting any `$defs` it carries into the
     /// generator, so a hand-written impl only needs `json_schema`; its errors are reported to
     /// the generator.
+    ///
+    /// A type that holds itself through such an impl (a `Node` with a `Wrapper<Node>` field) gets
+    /// a definition for the wrapper, so the recursion is a `$ref`. `json_schema` then sees
+    /// provisional `$ref`s that only resolve in the document being built, so it must not cache
+    /// its schema. Where no `$ref` can stand for the wrapper (it flattens itself, or the recursion
+    /// passes a type with `$id`), generation fails with
+    /// [`ReverseCodeGenError::RecursiveJsonSchema`]: override this method to pass `generator` on.
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        match Self::json_schema() {
-            Ok(schema) => generator.inline_subschema(schema),
-            Err(errors) => {
-                generator.report_errors(errors);
-                JsonSchema::default()
-            }
-        }
+        standalone::subschema::<Self>(generator)
     }
 
     /// Identity of this type in a [`SchemaGenerator`]: two types with the same `schema_id`
@@ -108,7 +110,8 @@ pub trait ToJsonSchema {
     /// [`ToJsonSchema::json_schema_with`].
     #[doc(hidden)]
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-        Self::json_schema_with(generator)
+        let schema: JsonSchema = Self::json_schema_with(generator);
+        standalone::flattened(generator, schema)
     }
 
     /// The keys serde takes out of the parent's map when it reads this type under
@@ -199,6 +202,9 @@ struct Scope {
     /// The `from` and `try_from` types that have a definition of their own (see
     /// [`SchemaGenerator::forwarded_subschema`]).
     forwarded_definitions: BTreeMap<TypeId, usize>,
+    /// The types with only [`ToJsonSchema::json_schema`] that have a definition of their own, by
+    /// type name (see [`standalone`]).
+    standalone_definitions: BTreeMap<&'static str, usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
     inlined: Vec<InlinedSchema>,
@@ -687,7 +693,9 @@ impl SchemaGenerator {
     /// Every problem found, one per instance:
     ///
     /// - each error reported while building: with [`SchemaGenerator::report_errors`], by the
-    ///   derive ([`ReverseCodeGenError::UnflattenableReference`],
+    ///   default [`ToJsonSchema::json_schema_with`]
+    ///   ([`ReverseCodeGenError::RecursiveJsonSchema`]), by the derive
+    ///   ([`ReverseCodeGenError::UnflattenableReference`],
     ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
     ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
