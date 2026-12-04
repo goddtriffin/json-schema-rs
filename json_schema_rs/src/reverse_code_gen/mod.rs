@@ -413,9 +413,12 @@ pub struct SchemaGenerator {
     root_resource: Option<usize>,
     /// Problems reported while building, returned by [`SchemaGenerator::into_root_schema`].
     errors: Vec<ReverseCodeGenError>,
-    /// The named types whose bodies are being inlined ([`SchemaGenerator::inline_named`]), so a
-    /// type that flattens itself falls back to a `$ref` instead of recursing forever.
+    /// The named types whose bodies are being inlined ([`SchemaGenerator::inline_named`]), other
+    /// than those whose definitions were still being built.
     inlining: BTreeSet<String>,
+    /// The named types serde reads from the map it is reading: the value's own type and the types
+    /// flattened into it. One that comes up again flattens itself, so it is a `$ref`.
+    same_map: BTreeSet<String>,
     forwarding: Forwarding,
     /// The `$dynamicAnchor`s inlined schemas move into a resource, settled once the document is
     /// finished.
@@ -487,7 +490,7 @@ impl SchemaGenerator {
         } else {
             let index: usize = scope.push_type_definition(schema_id, name);
             scope.pending.insert(index);
-            let body: JsonSchema = self.build_named(build);
+            let body: JsonSchema = self.build_value(schema_id, build);
             let scope: &mut Scope = self.current_scope();
             scope.pending.remove(&index);
             if inline && !scope.referenced_while_pending.contains(&index) {
@@ -508,8 +511,10 @@ impl SchemaGenerator {
     /// that needs the schema rather than a `$ref` to it (a `#[serde(flatten)]` field merges the
     /// body's properties into its parent).
     ///
-    /// When the type is already being built or inlined (a type that flattens itself), this is
-    /// `fallback` (the type's `$ref`) instead, so building always ends.
+    /// This is `fallback` (the type's `$ref`) instead when serde already reads the type from the
+    /// same map (a type that flattens itself), so building always ends, or when the type is being
+    /// inlined further out and its definition can be finished now. A definition still being built
+    /// is inlined: its `$ref` would reject the parent's keys.
     pub fn inline_named(
         &mut self,
         schema_id: &str,
@@ -525,12 +530,33 @@ impl SchemaGenerator {
             .resource_indices
             .get(schema_id)
             .is_some_and(|&index| self.resources[index].built.is_none());
-        if pending_definition || pending_resource || self.inlining.contains(schema_id) {
+        let pending: bool = pending_definition || pending_resource;
+        if self.same_map.contains(schema_id) || (!pending && self.inlining.contains(schema_id)) {
             return fallback(self);
         }
-        self.inlining.insert(schema_id.to_string());
+        self.same_map.insert(schema_id.to_string());
+        if !pending {
+            self.inlining.insert(schema_id.to_string());
+        }
         let body: JsonSchema = self.build_named(inline);
-        self.inlining.remove(schema_id);
+        if !pending {
+            self.inlining.remove(schema_id);
+        }
+        self.same_map.remove(schema_id);
+        body
+    }
+
+    /// The body `build` returns for the named type `schema_id` as a value, which serde reads from a
+    /// map of its own.
+    fn build_value(
+        &mut self,
+        schema_id: &str,
+        build: impl FnOnce(&mut Self) -> JsonSchema,
+    ) -> JsonSchema {
+        let own_map: BTreeSet<String> = BTreeSet::from([schema_id.to_string()]);
+        let outer: BTreeSet<String> = std::mem::replace(&mut self.same_map, own_map);
+        let body: JsonSchema = self.build_named(build);
+        self.same_map = outer;
         body
     }
 
@@ -626,7 +652,7 @@ impl SchemaGenerator {
             resource: Some(schema_id.to_string()),
             ..Scope::default()
         });
-        let body: JsonSchema = self.build_named(build);
+        let body: JsonSchema = self.build_value(schema_id, build);
         let Some(scope) = self.resource_scopes.pop() else {
             unreachable!("`build` returns with the scope stack it was given");
         };
@@ -654,7 +680,7 @@ impl SchemaGenerator {
             None => self.document.push_type_definition(schema_id, name),
         };
         self.document.pending.insert(index);
-        let body: JsonSchema = build(&mut self);
+        let body: JsonSchema = self.build_value(schema_id, build);
         self.document.pending.remove(&index);
         if self.document.referenced_while_pending.contains(&index) {
             self.document.definitions[index].body = Some(body.clone().into());
@@ -684,7 +710,7 @@ impl SchemaGenerator {
         if resource_uri::starts_resource(id) {
             self.root_resource = Some(self.push_resource(schema_id, name, id));
         }
-        let body: JsonSchema = build(&mut self);
+        let body: JsonSchema = self.build_value(schema_id, build);
         self.into_root_schema(body)
     }
 

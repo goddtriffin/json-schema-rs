@@ -63,42 +63,6 @@ fn a_transparent_struct_has_the_schema_of_its_field_without_a_default() {
     });
 }
 
-// --- #543: a flattened untagged enum whose payload is the type being generated ---
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct HoldsFlattened {
-    a: Vec<HoldsFlattened>,
-    b: Vec<FlattensHolder>,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensHolder {
-    x: u8,
-    #[serde(flatten)]
-    u: HolderOrQ,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(untagged)]
-#[expect(dead_code)]
-enum HolderOrQ {
-    V(HoldsFlattened),
-    W { q: u8 },
-}
-
-#[test]
-fn a_flattened_untagged_payload_that_is_the_type_being_generated_allows_the_parents_keys() {
-    known_failure(543, || {
-        let instance: Value = json!({"a": [], "b": [{"x": 1, "a": [], "b": []}]});
-        let schema: Schema = Schema::from(HoldsFlattened::json_schema().expect("schema"));
-        let expected: bool = HoldsFlattened::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #544: a defaulted key that an earlier flattened adjacently tagged enum takes ---
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -192,33 +156,6 @@ fn a_flattened_payload_with_a_map_of_any_value_reads_any_key() {
         let instance: Value = json!({"x": 1});
         let schema: Schema = Schema::from(FlattensAnyKeys::json_schema().expect("schema"));
         let expected: bool = FlattensAnyKeys::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
-// --- #548: a flattened struct that is the type being generated ---
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct HoldsEntries {
-    entries: Vec<FlattensHoldsEntries>,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensHoldsEntries {
-    name: String,
-    #[serde(flatten)]
-    folder: Box<HoldsEntries>,
-}
-
-#[test]
-fn a_flattened_struct_that_is_the_type_being_generated_allows_the_parents_keys() {
-    known_failure(548, || {
-        let instance: Value = json!({"entries": [{"name": "a", "entries": []}]});
-        let schema: Schema = Schema::from(HoldsEntries::json_schema().expect("schema"));
-        let expected: bool = HoldsEntries::deserialize(&instance).is_ok();
         let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
         assert_eq!(expected, actual);
     });

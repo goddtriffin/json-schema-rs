@@ -3297,7 +3297,16 @@ object `additionalProperties: true`, not just open, so that an `unevaluatedPrope
 as read. Rejected: an `anyOf: [T, true]` in the
 `Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.
 
-A type already being inlined falls back to its `$ref`, so self-flattening terminates. **Why not always
+**A type still being generated** (`Folder` holds `Vec<Entry>`, `Entry` flattens `Folder`) merges like any
+other: its definition has no body to copy yet, so its body is built again for that position. Only a type serde
+already reads from the same map (it flattens itself) falls back to its `$ref`, so building ends; a value starts
+a map of its own. The result has the same meaning whichever type is the root. A type that is open through a
+flattened map merges too, where a `$ref` would be right as well. Rejected: the `$ref` for every type being
+built (a closed body rejects the parent's keys); keeping that `$ref` for open bodies only (a special case, and
+what serde writes for a type that flattens one was still rejected). Cost: types that flatten each other along
+many paths repeat their bodies per path.
+
+**Why not always
 `allOf` + `unevaluatedProperties`:** the merged form is what codegen and readers handle best, works on drafts
 4-7, and is what schemars emits for the common case.
 
