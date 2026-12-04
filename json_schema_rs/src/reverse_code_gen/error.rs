@@ -159,6 +159,14 @@ pub enum ReverseCodeGenError {
         /// JSON Pointer of the schema whose reference it would capture.
         other: String,
     },
+    /// A type holds itself through a hand-written type that implements only
+    /// [`ToJsonSchema::json_schema`](super::ToJsonSchema::json_schema), which would never end. See
+    /// [`ToJsonSchema::json_schema_with`](super::ToJsonSchema::json_schema_with) for what to
+    /// implement instead.
+    RecursiveJsonSchema {
+        /// The hand-written type ([`std::any::type_name`]).
+        type_name: String,
+    },
 }
 
 impl fmt::Display for ReverseCodeGenError {
@@ -246,6 +254,12 @@ impl fmt::Display for ReverseCodeGenError {
                 "the $dynamicAnchor {anchor:?} at {kept:?} must stay dynamic for the schema \
                  inlined there, but the reference at {other:?} would then resolve to it"
             ),
+            ReverseCodeGenError::RecursiveJsonSchema { type_name } => write!(
+                f,
+                "`{type_name}` holds itself, and its `json_schema` cannot refer back to it; \
+                 implement `json_schema_with` for it, and build `json_schema` from that with \
+                 `SchemaGenerator::into_root_schema_for`"
+            ),
         }
     }
 }
@@ -318,6 +332,20 @@ mod tests {
             dialect: TargetDialect::Draft07,
             keyword: "unevaluatedProperties".to_string(),
             pointer: "/allOf/0".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn recursive_json_schema_display_names_the_type_and_a_next_step() {
+        let expected: String = "`a::My<a::Node>` holds itself, and its `json_schema` cannot refer \
+                                back to it; implement `json_schema_with` for it, and build \
+                                `json_schema` from that with \
+                                `SchemaGenerator::into_root_schema_for`"
+            .to_string();
+        let actual: String = ReverseCodeGenError::RecursiveJsonSchema {
+            type_name: "a::My<a::Node>".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

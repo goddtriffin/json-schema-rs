@@ -1336,7 +1336,7 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
             #reads_absent
 
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
-                <#ty as __json_schema_rs::ToJsonSchema>::json_schema()
+                #support::standalone_schema::<#ty>()
             }
 
             fn json_schema_root(

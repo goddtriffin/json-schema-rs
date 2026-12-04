@@ -196,3 +196,30 @@ fn a_flattened_payload_with_a_map_of_any_value_reads_any_key() {
         assert_eq!(expected, actual);
     });
 }
+
+// --- #548: a flattened struct that is the type being generated ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsEntries {
+    entries: Vec<FlattensHoldsEntries>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsEntries {
+    name: String,
+    #[serde(flatten)]
+    folder: Box<HoldsEntries>,
+}
+
+#[test]
+fn a_flattened_struct_that_is_the_type_being_generated_allows_the_parents_keys() {
+    known_failure(548, || {
+        let instance: Value = json!({"entries": [{"name": "a", "entries": []}]});
+        let schema: Schema = Schema::from(HoldsEntries::json_schema().expect("schema"));
+        let expected: bool = HoldsEntries::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}

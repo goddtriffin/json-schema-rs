@@ -62,8 +62,39 @@ pub trait ToJsonSchema {
     /// default inlines [`ToJsonSchema::json_schema`], hoisting any `$defs` it carries into the
     /// generator, so a hand-written impl only needs `json_schema`; its errors are reported to
     /// the generator.
+    ///
+    /// A generic type should override it and pass `generator` on to its type parameters: a type
+    /// that holds itself through the default (a `Node` with an `Option<My<Node>>` field) is a
+    /// [`ReverseCodeGenError::RecursiveJsonSchema`], where the override makes it a `$ref`.
+    ///
+    /// ```
+    /// use json_schema_rs::{
+    ///     GeneratedSchema, JsonSchema, ReverseCodeGenResult, SchemaGenerator, ToJsonSchema,
+    /// };
+    ///
+    /// struct My<T>(Box<T>);
+    ///
+    /// impl<T: ToJsonSchema> ToJsonSchema for My<T> {
+    ///     fn json_schema() -> ReverseCodeGenResult {
+    ///         SchemaGenerator::default()
+    ///             .into_root_schema_for::<Self>()
+    ///             .map(GeneratedSchema::into_schema)
+    ///     }
+    ///
+    ///     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+    ///         T::json_schema_with(generator)
+    ///     }
+    /// }
+    /// ```
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        match Self::json_schema() {
+        // The document fails anyway. Going on would take every path through types that all hold
+        // each other.
+        if generator.errors.iter().any(|error: &ReverseCodeGenError| {
+            matches!(error, ReverseCodeGenError::RecursiveJsonSchema { .. })
+        }) {
+            return JsonSchema::default();
+        }
+        match derive_support::standalone_schema::<Self>() {
             Ok(schema) => generator.inline_subschema(schema),
             Err(errors) => {
                 generator.report_errors(errors);
@@ -687,7 +718,9 @@ impl SchemaGenerator {
     /// Every problem found, one per instance:
     ///
     /// - each error reported while building: with [`SchemaGenerator::report_errors`], by the
-    ///   derive ([`ReverseCodeGenError::UnflattenableReference`],
+    ///   default [`ToJsonSchema::json_schema_with`] (which stops at the first
+    ///   [`ReverseCodeGenError::RecursiveJsonSchema`]), by the derive
+    ///   ([`ReverseCodeGenError::UnflattenableReference`],
     ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
     ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
@@ -4385,12 +4418,21 @@ fn name_groups(
     }
 }
 
+/// The schema that only constrains by `type`.
+fn type_schema(type_: JsonType) -> JsonSchema {
+    JsonSchema {
+        type_: Some(type_.into()),
+        ..Default::default()
+    }
+}
+
 impl ToJsonSchema for String {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            type_: Some(JsonType::String.into()),
-            ..Default::default()
-        })
+        Ok(type_schema(JsonType::String))
+    }
+
+    fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+        type_schema(JsonType::String)
     }
 }
 
@@ -4404,10 +4446,11 @@ impl ToJsonSchema for serde_json::Value {
 
 impl ToJsonSchema for bool {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            type_: Some(JsonType::Boolean.into()),
-            ..Default::default()
-        })
+        Ok(type_schema(JsonType::Boolean))
+    }
+
+    fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+        type_schema(JsonType::Boolean)
     }
 }
 
@@ -4523,10 +4566,7 @@ impl ToJsonSchema for () {
 
 /// The schema `{"type": "null"}`.
 fn null_schema() -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::Null.into()),
-        ..Default::default()
-    }
+    type_schema(JsonType::Null)
 }
 
 /// `schema` widened to also accept `null`.

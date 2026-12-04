@@ -2802,6 +2802,12 @@ the library never depends on schemars ([Architecture](#crates)); comparisons for
   problem); `json_schema_with(generator)` returns the schema as a subschema of the document being built. The
   default `json_schema_with` inlines `json_schema()` through `SchemaGenerator::inline_subschema`, so a
   hand-written impl needs only `json_schema`.
+- **Recursion through a hand-written `json_schema` is an error.** `json_schema()` takes no generator, so a
+  type that holds itself through one starts over without end. A thread-local holds the `json_schema` functions
+  being called through the library, and meeting one again is `RecursiveJsonSchema`. Function pointers tell
+  them apart, since two types can share a `type_name`. Making the recursion a `$ref` instead was rejected:
+  only a generator knows which document a `$ref` resolves in, so a schema that the impl caches, or one whose
+  type shares its name, would silently be wrong. An impl that passes the generator on gets the `$ref`.
 - **Named types and cycles.** Every derived struct and enum is a named type: `named_subschema` returns a
   `$ref` and builds the body the first time its identity is seen. An identity already in the generator's
   **pending set** returns its `$ref` unbuilt, so a cycle of any length terminates and each body is built at
