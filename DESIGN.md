@@ -3398,6 +3398,13 @@ Serde's representations, variants in declaration order.
   so a typo fails even where it would have no effect today. The `Deserialize` derive shares the attribute,
   reads only `crate` and leaves the rest to `ToJsonSchema`, since a type usually derives both.
 
+### `macro_rules!` fragments and `#[serde]` values
+
+A `$t:literal`, `$e:expr` or `$t:ty` fragment reaches a derive inside an invisible group (several when macros
+nest), which the derive looks through, so a type written by a macro has the schema of the same type written
+by hand. A `#[serde]` value the derive reads takes only the forms serde takes; any other is a compile error
+at the value. Rejected: skipping what it cannot read (serde reads it, so the schema is silently wrong).
+
 ### Expansion shape: constant code per type
 
 Forward codegen puts the derive on every generated type, and generated objects can be very wide, so the

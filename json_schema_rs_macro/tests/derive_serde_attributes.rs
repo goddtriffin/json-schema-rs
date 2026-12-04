@@ -255,6 +255,25 @@ fn externally_tagged_enum_schema_agrees_with_serde() {
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct RenamedTwice {
+    #[serde(rename(deserialize = "a", deserialize = "b"))]
+    x: i32,
+}
+
+#[test]
+fn further_deserialize_renames_are_aliases_as_in_serde() {
+    let instances: Vec<serde_json::Value> = vec![
+        serde_json::json!({"a": 1}),
+        serde_json::json!({"b": 1}),
+        serde_json::json!({"x": 1}),
+    ];
+    let expected: Vec<bool> = serde_accepts::<RenamedTwice>(&instances);
+    let actual: Vec<bool> = schema_accepts::<RenamedTwice>(&instances);
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
 #[serde(tag = "kind")]
 #[expect(dead_code)]
 enum WithOther {
