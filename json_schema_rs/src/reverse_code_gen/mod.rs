@@ -116,7 +116,7 @@ pub trait ToJsonSchema {
     ///
     /// A derived struct with no flattened field of its own takes every name and alias of the
     /// fields it reads (serde reads it with `deserialize_struct`); a newtype, a transparent
-    /// struct, a `from` type, a `Box`, an `Option` and a `Nullable` take what the type they read as takes
+    /// struct, a `from` type, a `Box` and an `Option` take what the type they read as takes
     /// (`visiting` holds the newtypes on the way, so one that holds itself ends the walk). A
     /// derived externally tagged enum may take any name or alias of the variants it reads, but
     /// only one of them: `deserialize_enum` takes the entry of the first variant key it finds
@@ -4602,17 +4602,6 @@ impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
         nullable(T::json_schema_with(generator))
-    }
-
-    /// serde reads a `Nullable<T>` as an `Option<T>`.
-    fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-        Option::<T>::json_schema_flattened(generator)
-    }
-
-    fn json_schema_flattened_keys(
-        visiting: &mut Vec<&'static str>,
-    ) -> derive_support::FlattenedKeys {
-        Option::<T>::json_schema_flattened_keys(visiting)
     }
 }
 

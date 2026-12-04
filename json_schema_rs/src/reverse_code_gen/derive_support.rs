@@ -558,10 +558,17 @@ pub fn enum_flattened_keys(
     let mut nested: Vec<FirstOnlyKeys> = Vec::new();
     let mut lenient: bool = false;
     let mut strict: BTreeSet<&'static str> = BTreeSet::new();
+    // `variants` holds the payload of every `VariantClosure::Newtype`, so this one walk answers for
+    // `closures` too: a second would double the work at each enum on the way down.
+    let mut payloads_deny: bool = true;
     for variant in variants {
         let inner: FlattenedKeys = match variant.reads {
             VariantReads::Struct(spec) => object_nested(visiting, &spec),
-            VariantReads::Newtype(keys) => keys(visiting),
+            VariantReads::Newtype(keys) => {
+                let keys: FlattenedKeys = keys(visiting);
+                payloads_deny &= keys.denies;
+                keys
+            }
         };
         lenient |= inner.lenient;
         // Only an enum of one variant is a plain object, whose keys merge into the parent's.
@@ -581,12 +588,10 @@ pub fn enum_flattened_keys(
         }
     }
     let closed: bool = !closures.is_empty()
+        && payloads_deny
         && closures
             .iter()
-            .all(|closure: &VariantClosure| match closure {
-                VariantClosure::Fixed(denies) => *denies,
-                VariantClosure::Newtype(keys) => keys(visiting).denies,
-            });
+            .all(|closure: &VariantClosure| !matches!(closure, VariantClosure::Fixed(false)));
     visiting.truncate(depth);
     FlattenedKeys {
         nested,
@@ -633,6 +638,9 @@ enum Unnamed {
     Closed,
     /// Accepted, whatever their values.
     Open,
+    /// Read by an `Option` of a map, whatever their values: an `unevaluatedProperties` around the
+    /// object must see them as evaluated.
+    Read,
     /// Accepted when their values match the schema (a flattened map's value schema).
     Schema(Schema),
 }
@@ -643,6 +651,7 @@ impl Unnamed {
         match self {
             Unnamed::Closed => Some(Schema::Bool(false)),
             Unnamed::Open => None,
+            Unnamed::Read => Some(Schema::Bool(true)),
             Unnamed::Schema(schema) => Some(schema),
         }
     }
@@ -767,8 +776,10 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             continue;
         }
         reads.push(Reads::of_merged(&inner));
-        if optional && leftovers_unjudged(spec, index, keys) {
-            unnamed = merge_unnamed(unnamed, merge_optional(&mut properties, inner));
+        // An `Option` whose type takes no key leaves every key to the later readers, and rejects
+        // none itself.
+        if optional && (keys.is_empty() || leftovers_unjudged(spec, index, keys)) {
+            unnamed = merge_optional(&mut properties, inner, unnamed);
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
@@ -851,18 +862,24 @@ fn leftovers_unjudged(spec: &ObjectSpec, index: usize, keys: &[&str]) -> bool {
 }
 
 /// Merges the properties of `inner`, the plain object of an `Option` flattened field, into
-/// `properties`, and returns what it says of the keys it does not name, where no reader judges
-/// the keys it leaves (see [`leftovers_unjudged`]). serde gives the field `None` when its type
-/// rejects the object, so the field's keys may hold any value, and it rejects
-/// nothing: no check of its own (a map's, a closure, a presence check) moves up, and a map types
-/// no key. A closed object still names every key it allows.
-fn merge_optional(properties: &mut BTreeMap<String, Schema>, inner: JsonSchema) -> Option<Schema> {
+/// `properties`, and returns what the parent does with the keys no field names (`unnamed` so far).
+/// Only for a field whose leftover keys no reader judges (see [`leftovers_unjudged`]), or whose
+/// type takes no key. serde gives the field `None` when its type rejects the object, so the field's
+/// keys may hold any value, and it rejects nothing: no check of its own (a map's, a closure, a
+/// presence check) moves up, and a map types no key. A closed object still names every key it
+/// allows.
+fn merge_optional(
+    properties: &mut BTreeMap<String, Schema>,
+    inner: JsonSchema,
+    unnamed: Unnamed,
+) -> Unnamed {
     for key in inner.properties.into_keys() {
         properties.entry(key).or_insert(Schema::Bool(true));
     }
-    match inner.additional_properties {
-        Some(Schema::Bool(false)) => Some(Schema::Bool(false)),
-        _ => None,
+    match (inner.additional_properties, unnamed) {
+        (Some(Schema::Bool(false)), unnamed) => unnamed,
+        (Some(_), Unnamed::Closed | Unnamed::Open) => Unnamed::Read,
+        (_, unnamed) => open_unless_typed(unnamed),
     }
 }
 
@@ -946,27 +963,23 @@ fn object_of(
     checks: Vec<Schema>,
     unnamed: Option<Schema>,
 ) -> JsonSchema {
+    let without_parts: bool = parts.is_empty();
     let mut schema: JsonSchema = JsonSchema {
         type_: Some(JsonType::Object.into()),
         properties,
         required: (!required.is_empty()).then_some(required),
         ..JsonSchema::default()
     };
-    if parts.is_empty() {
+    parts.extend(checks);
+    if without_parts || unnamed == Some(Schema::Bool(true)) {
         schema.additional_properties = unnamed;
-        if !checks.is_empty() {
-            schema.all_of = Some(checks);
-        }
-    } else {
-        parts.extend(checks);
-        schema.all_of = Some(parts);
-        if let Some(unnamed) = unnamed {
-            schema.extensions.insert(
-                "unevaluatedProperties".to_string(),
-                serde_json::to_value(unnamed).unwrap_or(serde_json::Value::Bool(false)),
-            );
-        }
+    } else if let Some(unnamed) = unnamed {
+        schema.extensions.insert(
+            "unevaluatedProperties".to_string(),
+            serde_json::to_value(unnamed).unwrap_or(serde_json::Value::Bool(false)),
+        );
     }
+    schema.all_of = (!parts.is_empty()).then_some(parts);
     schema
 }
 
@@ -1279,7 +1292,7 @@ fn merge_unnamed(unnamed: Unnamed, additional: Option<Schema>) -> Unnamed {
         }
         // Every flattened map sees every key no field claims: the values match all.
         Some(value) => match unnamed {
-            Unnamed::Closed | Unnamed::Open => Unnamed::Schema(value),
+            Unnamed::Closed | Unnamed::Open | Unnamed::Read => Unnamed::Schema(value),
             Unnamed::Schema(previous) => Unnamed::Schema(Schema::from(JsonSchema {
                 all_of: Some(vec![previous, value]),
                 ..JsonSchema::default()
@@ -2850,13 +2863,14 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys,
-        NumberLiteral, ObjectSpec, VariantKeys, VariantReads, doc_description, enum_flattened_keys,
-        no_keys, no_keys_of_an_option, object_flattened_keys, object_properties, object_schema,
-        value_enum_keywords,
+        NumberLiteral, ObjectSpec, VariantClosure, VariantKeys, VariantReads, doc_description,
+        enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
+        object_properties, object_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::SchemaGenerator;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type Properties = (BTreeMap<String, Schema>, Option<Vec<String>>);
 
@@ -3568,6 +3582,28 @@ mod tests {
         );
         let actual: FlattenedKeys = e_keys(&mut visiting);
         assert_eq!(expected, (actual, visiting));
+    }
+
+    #[test]
+    fn enum_flattened_keys_asks_each_payload_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(_: &mut Vec<&'static str>) -> FlattenedKeys {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            FlattenedKeys {
+                denies: true,
+                ..FlattenedKeys::NONE
+            }
+        }
+        const VARIANTS: &[VariantKeys] = &[VariantKeys {
+            variant: "A",
+            tag: None,
+            reads: VariantReads::Newtype(counted),
+        }];
+        let closures: [VariantClosure; 1] = [VariantClosure::Newtype(counted)];
+        let keys: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS, &closures);
+        let expected: (bool, usize) = (true, 1);
+        let actual: (bool, usize) = (keys.closed, CALLS.load(Ordering::Relaxed));
+        assert_eq!(expected, actual);
     }
 
     // A newtype payload that is itself the enum: only its nested enums count, never its own

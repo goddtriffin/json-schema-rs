@@ -1874,7 +1874,6 @@ macro_rules! assert_reads_as_an_option {
         assert_eq!(expected, parents_of!($module::Alias), "alias");
         assert_eq!(expected, parents_of!(Box<$module::Alias>), "box");
         assert_eq!(expected, parents_of!(Option<$module::Alias>), "option");
-        assert_eq!(expected, parents_of!(Nullable<$module::Inner>), "nullable");
         assert_eq!(expected, parents_of!($module::Newtype), "newtype");
         assert_eq!(expected, parents_of!($module::NewtypeOfBox), "boxes");
         assert_eq!(expected, parents_of!($module::Transparent), "transparent");
@@ -2077,62 +2076,268 @@ fn a_flattened_enum_whose_payload_is_a_newtype_denies_the_keys_the_payload_denie
     );
 }
 
+// --- An `Option` of a type that reads the whole map takes no key, so it judges none ---
+
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
-struct OptionalEnumBesideMap {
-    #[serde(flatten)]
-    e: Option<ExternalKOrJ>,
-    #[serde(flatten)]
-    rest: BTreeMap<String, Value>,
+struct ZKey {
+    z: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedK {
+    A { k: u8 },
 }
 
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
-struct NullableEnumBesideMap {
+struct NumTBesideOption {
+    t: u8,
     #[serde(flatten)]
-    e: Nullable<ExternalKOrJ>,
+    n: Option<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NumTBesideNullable {
+    t: u8,
     #[serde(flatten)]
-    rest: BTreeMap<String, Value>,
+    n: Nullable<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionThenTag {
+    #[serde(flatten)]
+    a: Option<NumTBesideOption>,
+    #[serde(flatten)]
+    b: TaggedK,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionOfNullableThenTag {
+    #[serde(flatten)]
+    a: Option<NumTBesideNullable>,
+    #[serde(flatten)]
+    b: TaggedK,
 }
 
 #[test]
-fn a_flattened_nullable_enum_beside_a_map_is_a_key_order_error_as_the_option_is() {
-    let key_order = |parent: &str| -> ReverseCodeGenError {
-        ReverseCodeGenError::FlattenKeyOrder {
-            parent: parent.to_string(),
-            field: "e".to_string(),
-            keys: vec!["J".to_string(), "K".to_string()],
-        }
-    };
-    let expected: [Vec<ReverseCodeGenError>; 2] = [
-        vec![key_order("OptionalEnumBesideMap")],
-        vec![key_order("NullableEnumBesideMap")],
-    ];
-    let actual: [Vec<ReverseCodeGenError>; 2] = [
-        generated::<OptionalEnumBesideMap>(TargetDialect::Draft202012).expect_err("key order"),
-        generated::<NullableEnumBesideMap>(TargetDialect::Draft202012).expect_err("key order"),
-    ];
-    assert_eq!(expected, actual);
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensNullableEnum {
-    x: i64,
-    #[serde(flatten)]
-    e: Nullable<ExternalKOrJ>,
-}
-
-#[test]
-fn a_flattened_nullable_enum_needs_unevaluated_properties() {
-    let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
-        generated::<FlattensNullableEnum>(TargetDialect::Draft07);
-    assert!(
-        matches!(
-            actual.as_ref().map_err(Vec::as_slice),
-            Err([ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }])
-                if keyword == "unevaluatedProperties"
-        ),
-        "{actual:?}"
+fn a_later_tag_alone_judges_the_key_an_optional_whole_map_reader_leaves() {
+    assert_agrees::<OptionThenTag>(
+        &[json!({"t": "A", "k": 1}), json!({"t": 1, "k": 1})],
+        &[true, false],
     );
+}
+
+#[test]
+fn a_later_tag_alone_judges_the_key_an_optional_reader_with_a_nullable_leaves() {
+    assert_agrees_on::<OptionOfNullableThenTag>(
+        &UNEVALUATED_TARGETS,
+        &[json!({"t": "A", "k": 1}), json!({"t": 1, "k": 1})],
+        &[true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextJBesideOption {
+    j: String,
+    #[serde(flatten)]
+    n: Option<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextJBesideNullable {
+    j: String,
+    #[serde(flatten)]
+    n: Nullable<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionThenNumbers {
+    #[serde(flatten)]
+    a: Option<TextJBesideOption>,
+    #[serde(flatten)]
+    m: BTreeMap<String, u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionOfNullableThenNumbers {
+    #[serde(flatten)]
+    a: Option<TextJBesideNullable>,
+    #[serde(flatten)]
+    m: BTreeMap<String, u8>,
+}
+
+#[test]
+fn a_later_map_alone_judges_the_key_an_optional_whole_map_reader_leaves() {
+    assert_agrees::<OptionThenNumbers>(
+        &[json!({"j": 1}), json!({"j": "s"}), json!({})],
+        &[true, false, true],
+    );
+}
+
+#[test]
+fn a_later_map_alone_judges_the_key_an_optional_reader_with_a_nullable_leaves() {
+    assert_agrees_on::<OptionOfNullableThenNumbers>(
+        &UNEVALUATED_TARGETS,
+        &[json!({"j": 1}), json!({"j": "s"}), json!({})],
+        &[true, false, true],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NumKBesideZ {
+    k: u8,
+    #[serde(flatten)]
+    p: ZKey,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextKBesideOptionalZ {
+    k: String,
+    #[serde(flatten)]
+    p: Option<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionThenTextK {
+    #[serde(flatten)]
+    a: Option<NumKBesideZ>,
+    #[serde(flatten)]
+    b: TextKBesideOptionalZ,
+}
+
+#[test]
+fn a_later_struct_alone_judges_the_key_an_optional_whole_map_reader_leaves() {
+    assert_agrees::<OptionThenTextK>(
+        &[json!({"k": "s"}), json!({"k": 1}), json!({})],
+        &[true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TagBesideOption {
+    #[serde(flatten)]
+    e: TaggedK,
+    #[serde(flatten)]
+    o: Option<ZKey>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextKOnly {
+    k: String,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsTextK {
+    #[serde(flatten)]
+    g: TextKOnly,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TextKThenTag {
+    #[serde(flatten)]
+    h: HoldsTextK,
+    #[serde(flatten)]
+    e: TagBesideOption,
+}
+
+#[test]
+fn a_one_variant_enum_beside_an_option_judges_its_key_too() {
+    assert_agrees::<TextKThenTag>(
+        &[json!({"k": "A", "t": "A"}), json!({"k": 1, "t": "A"})],
+        &[false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeNumbers(Option<BTreeMap<String, u8>>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntaggedK {
+    A { k: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalUntaggedBesideNumbers {
+    #[serde(flatten)]
+    a: Option<UntaggedK>,
+    #[serde(flatten)]
+    m: NewtypeNumbers,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensOptionalNumbers {
+    #[serde(flatten)]
+    a: OptionalUntaggedBesideNumbers,
+}
+
+#[test]
+fn an_optional_map_of_a_flattened_struct_reads_any_key() {
+    assert_agrees_where_expressible::<FlattensOptionalNumbers>(
+        &[json!({"x": 1}), json!({"x": "s"})],
+        &[true, true],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(non_camel_case_types, dead_code)]
+enum LowerKOrJ {
+    k(u8),
+    j(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct LowerKAndJ {
+    k: u8,
+    j: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NullableEnumThenBoth {
+    #[serde(flatten)]
+    a: Nullable<LowerKOrJ>,
+    #[serde(flatten)]
+    b: LowerKAndJ,
+}
+
+#[test]
+fn a_flattened_nullable_enum_is_no_key_order_error_where_no_order_reads() {
+    let texts: [&str; 5] = [
+        r#"{"k": 1, "j": 1}"#,
+        r#"{"j": 1, "k": 1}"#,
+        r#"{"k": 1}"#,
+        r#"{"j": 1}"#,
+        "{}",
+    ];
+    let serde: [bool; 5] =
+        texts.map(|text: &str| serde_json::from_str::<NullableEnumThenBoth>(text).is_ok());
+    let schema: Schema = Schema::from(NullableEnumThenBoth::json_schema().expect("schema"));
+    let actual: [bool; 5] = texts.map(|text: &str| {
+        let instance: Value = serde_json::from_str(text).expect("JSON");
+        json_schema_rs::validate(&schema, &instance).is_ok()
+    });
+    assert_eq!(([false; 5], [false; 5]), (serde, actual));
 }

@@ -3247,11 +3247,12 @@ body (`json_schema_flattened`), then:
    key: an `Option` field, or a key a type that flattens one may read through it. Such a type lists the keys
    it always reads (`FlattenedKeys::strict`), as its schema does not say which of them the `Option` reads. Keys
    after an `Option` that names none of its own (a map, a struct that flattens) are not listed, which accepts
-   some values serde rejects. An `Option` field (one whose type serde reads as an `Option`: also an alias, a
-   `Nullable`, and a `Box`, newtype, `transparent`, `from` or `try_from` type over one, at any depth)
+   some values serde rejects. An `Option` field (one whose type serde reads as an `Option`: also an alias, and
+   a `Box`, newtype, `transparent`, `from` or `try_from` type over one, at any depth)
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
    It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
-   after the failing one stay in the buffer. When nothing judges those (the parent is not
+   after the failing one stay in the buffer. When its type takes no key (a map, a struct that flattens), so
+   that the later fields alone judge them, or nothing judges the keys left (the parent is not
    `deny_unknown_fields`, and every later flattened field takes only keys of its own, none of the
    `Option`'s), the field constrains nothing: its properties merge as `true`, its map value and its checks
    are dropped, and only a closed object's `additionalProperties: false` stays (its keys still join the
@@ -3283,8 +3284,11 @@ flatten](#what-a-flattened-part-sees)).
 
 **The type says that it is an `Option`** (`FlattenedKeys::optional`), since the derive sees only how a field's
 type is written. A type that holds itself with no struct or enum between (`FlattenedKeys::endless`) is none:
-serde never ends on it. A flattened `Nullable` has the same schemas and errors as an `Option`, the
-`FlattenKeyOrder` of an externally tagged enum beside a map included. Rejected: an `anyOf: [T, true]` in the
+serde never ends on it. A flattened `Nullable` is not read as an `Option`
+(https://github.com/goddtriffin/json-schema-rs/issues/546): the `Option`'s keys would make errors
+(`FlattenKeyOrder`, `UnrepresentableKeyword`) of types whose schema is right. An `Option` of a map leaves the
+object `additionalProperties: true`, not just open, so that an `unevaluatedProperties` around it sees the keys
+as read. Rejected: an `anyOf: [T, true]` in the
 `Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.
 
 A type already being inlined falls back to its `$ref`, so self-flattening terminates. **Why not always

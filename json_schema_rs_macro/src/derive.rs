@@ -2081,7 +2081,8 @@ fn buffered_payload_type(name: &Ident, field: &Field) -> SynResult<Type> {
 /// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
 /// the map under `#[serde(flatten)]` and that may hold a flattened externally tagged enum: a
 /// struct variant with a flattened field (named by `fields_rule`, `deny_unknown_fields` when
-/// `denies`), or a newtype variant (its payload, `Option`s stripped, may flatten one). An
+/// `denies`), or a newtype variant (its payload, `Option`s stripped, may flatten one). The struct
+/// variant of an enum with no other is there too, for the keys it always reads. An
 /// internally tagged variant reads the copy without the tag, an untagged one reads it whole,
 /// and an externally or adjacently tagged variant reads its payload from under its own key, so
 /// it holds none.
@@ -2106,7 +2107,7 @@ fn buffered_variant_keys(
                     flattens |=
                         !serde_skipped(&field.attrs)? && serde_has(&field.attrs, "flatten")?;
                 }
-                if !flattens {
+                if !flattens && variants.len() > 1 {
                     continue;
                 }
                 let spec: TokenStream2 =
