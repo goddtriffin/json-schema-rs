@@ -59,3 +59,34 @@ fn an_externally_tagged_other_variant_accepts_an_unknown_name() {
         assert_eq!(expected, actual);
     });
 }
+
+// --- #529: a flattened newtype over an Option reads None when its inner type does not match ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Inner {
+    a: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOption(Option<Inner>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNewtypeOption {
+    x: i64,
+    #[serde(flatten)]
+    inner: NewtypeOption,
+}
+
+#[test]
+fn a_flattened_newtype_over_an_option_accepts_an_object_without_its_keys() {
+    known_failure(529, || {
+        let instance: Value = json!({"x": 1});
+        let schema: Schema = Schema::from(FlattensNewtypeOption::json_schema().expect("schema"));
+        let expected: bool = FlattensNewtypeOption::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}

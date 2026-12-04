@@ -940,3 +940,295 @@ fn a_struct_that_flattens_stays_closed_where_it_is_not_flattened() {
         }
     }
 }
+
+// --- A newtype is read as its field wherever it stands, so it has the field's schema there ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOther(Oth);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOfNewtypeOther(Box<NewtypeOther>);
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentOther {
+    other: Oth,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/other")]
+#[expect(dead_code)]
+struct ResourceOther(Oth);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionOther(Option<Oth>);
+
+/// `x` and a flattened field, then an internally tagged newtype payload, of the type `$ty`.
+macro_rules! uses_of {
+    ($flattens:ident, $carries:ident, $ty:ty) => {
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct $flattens {
+            x: i64,
+            #[serde(flatten)]
+            inner: $ty,
+        }
+
+        #[derive(Deserialize, ToJsonSchema)]
+        #[serde(tag = "outer")]
+        #[expect(dead_code)]
+        enum $carries {
+            V($ty),
+        }
+    };
+}
+
+uses_of!(FlattensNewtype, CarriesNewtype, NewtypeOther);
+uses_of!(
+    FlattensNewtypeOfNewtype,
+    CarriesNewtypeOfNewtype,
+    NewtypeOfNewtypeOther
+);
+uses_of!(FlattensTransparent, CarriesTransparent, TransparentOther);
+uses_of!(FlattensResource, CarriesResource, ResourceOther);
+
+#[test]
+fn a_flattened_newtype_accepts_what_its_field_accepts() {
+    let instances: Vec<Value> = with_tags(&tags_of_every_type(), &json!({"x": 1}));
+    assert_agrees_where_expressible::<FlattensNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees_where_expressible::<FlattensResource>(&instances, &BUFFERED_TAG_VERDICTS);
+
+    let fields: [Value; 3] = [
+        json!({"kind": "A", "a": 1, "x": 1}),
+        json!({"kind": "A", "x": 1}),
+        json!({"kind": "A", "a": 1}),
+    ];
+    assert_agrees_where_expressible::<FlattensNewtype>(&fields, &[true, false, false]);
+    assert_agrees_where_expressible::<FlattensTransparent>(&fields, &[true, false, false]);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesOptionOther {
+    V(Option<Oth>),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesNewtypeOption {
+    V(NewtypeOptionOther),
+}
+
+// serde reads an `Option` payload from the rest of the object, which is never `null`.
+#[test]
+fn an_internally_tagged_payload_accepts_what_its_wrapped_type_accepts() {
+    let instances: Vec<Value> = with_tags(&tags_of_every_type(), &json!({"outer": "V"}));
+    assert_agrees::<CarriesNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesResource>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesOptionOther>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<CarriesNewtypeOption>(&instances, &BUFFERED_TAG_VERDICTS);
+}
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct TransparentUnit {
+    unit: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer")]
+#[expect(dead_code)]
+enum CarriesUnits {
+    Unit(()),
+    Optional(Option<()>),
+    Documented(TransparentUnit),
+}
+
+#[test]
+fn an_internally_tagged_unit_payload_accepts_no_key_but_the_tag() {
+    assert_agrees::<CarriesUnits>(
+        &[
+            json!({"outer": "Unit"}),
+            json!({"outer": "Optional"}),
+            json!({"outer": "Documented"}),
+            json!({"outer": "Unit", "x": 1}),
+            json!({"outer": "Optional", "x": 1}),
+            json!({"outer": "Documented", "x": 1}),
+        ],
+        &[true, true, true, false, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "kind")]
+#[expect(dead_code)]
+enum Tree {
+    Node { child: Box<NewtypeTree> },
+    Leaf { v: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeTree(Tree);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensTree {
+    x: i64,
+    #[serde(flatten)]
+    tree: NewtypeTree,
+}
+
+#[test]
+fn a_flattened_recursive_newtype_accepts_every_depth() {
+    assert_agrees_where_expressible::<FlattensTree>(
+        &[
+            json!({"x": 1, "kind": "Leaf", "v": 1}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Leaf", "v": 1}}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Node", "child": {"kind": "Leaf", "v": 1}}}),
+            json!({"x": 1, "kind": "Node", "child": {"kind": "Leaf"}}),
+            json!({"x": 1, "kind": "Node"}),
+        ],
+        &[true, true, true, false, false],
+    );
+}
+
+/// Holds itself, so no value of it exists; its schema must still end.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsItself(Option<Box<HoldsItself>>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsItself {
+    #[serde(flatten)]
+    inner: HoldsItself,
+}
+
+#[test]
+fn a_flattened_newtype_that_holds_itself_has_a_schema() {
+    for target in UNEVALUATED_TARGETS {
+        let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
+            generated::<FlattensHoldsItself>(target);
+        assert!(actual.is_ok(), "{target:?}: {actual:?}");
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OneField {
+    a: u8,
+}
+
+/// Documented, so the schema carries an annotation.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DocumentedOneField(OneField);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensDocumentedOneField {
+    x: i64,
+    #[serde(flatten)]
+    inner: DocumentedOneField,
+}
+
+// Merged into the parent like the struct itself, so every target can express it.
+#[test]
+fn a_flattened_newtype_of_a_struct_merges_into_its_parent() {
+    assert_agrees::<FlattensDocumentedOneField>(
+        &[
+            json!({"x": 1, "a": 1}),
+            json!({"x": 1}),
+            json!({"x": 1, "a": "s"}),
+        ],
+        &[true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionExternal(Option<ExternalKOrJ>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideNewtypeOptionExternal {
+    x: u8,
+    #[serde(flatten)]
+    inner: NewtypeOptionExternal,
+}
+
+#[test]
+fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_agrees_where_expressible() {
+    assert_agrees_where_expressible::<DeniesBesideNewtypeOptionExternal>(
+        &[
+            json!({"x": 1, "K": 1}),
+            json!({"x": 1, "J": 1}),
+            json!({"x": 1, "K": 1, "J": 1}),
+            json!({"x": 1, "K": 1, "zz": 1}),
+        ],
+        &[true, true, false, false],
+    );
+}
+
+#[test]
+fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_is_an_error_in_openapi_30() {
+    let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
+        generated::<DeniesBesideNewtypeOptionExternal>(TargetDialect::OpenApi30);
+    assert!(
+        matches!(
+            actual.as_ref().map_err(Vec::as_slice),
+            Err([ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }])
+                if keyword == "unevaluatedProperties"
+        ),
+        "{actual:?}"
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionExternalBesideMap {
+    #[serde(flatten)]
+    inner: NewtypeOptionExternal,
+    #[serde(flatten)]
+    rest: BTreeMap<String, u8>,
+}
+
+// The map may read the enum's keys too, as beside the enum itself. Drafts 4-7 and OpenAPI 3.0 also
+// report the parent's `unevaluatedProperties`, which they lack.
+#[test]
+fn a_newtype_over_an_optional_external_enum_beside_a_map_is_a_key_order_error() {
+    let expected: Vec<ReverseCodeGenError> = vec![ReverseCodeGenError::FlattenKeyOrder {
+        parent: "NewtypeOptionExternalBesideMap".to_string(),
+        field: "inner".to_string(),
+        keys: vec!["J".to_string(), "K".to_string()],
+    }];
+    for target in EVERY_TARGET.into_iter().chain([TargetDialect::OpenApi30]) {
+        let actual: Vec<ReverseCodeGenError> = generated::<NewtypeOptionExternalBesideMap>(target)
+            .expect_err("key order")
+            .into_iter()
+            .filter(|error: &ReverseCodeGenError| {
+                !matches!(
+                    error,
+                    ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }
+                        if keyword == "unevaluatedProperties"
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual, "{target:?}");
+    }
+}
