@@ -2368,7 +2368,9 @@ fn variant_branch(
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
     match tagging {
-        Some(Tagging::External) => external_branch(generator, spec, variant, unit_names),
+        Some(Tagging::External) => {
+            external_branch(generator, spec, variant, other_names, unit_names)
+        }
         Some(Tagging::Internal { tag }) => Some(internal_branch(
             generator,
             spec,
@@ -2478,14 +2480,19 @@ fn single_key_object(key: &str, value: JsonSchema) -> JsonSchema {
 }
 
 /// An externally tagged variant's branch, or `None` for a unit variant, whose name joins
-/// `unit_names` (outside `#[serde(flatten)]`).
+/// `unit_names` (outside `#[serde(flatten)]`, where the `#[serde(other)]` variant also reads any
+/// string that names no other variant).
 fn external_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
+    other_names: &[serde_json::Value],
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
     if matches!(variant.shape, VariantShape::Unit) && !spec.flattened {
+        if variant.other {
+            return Some(tag_schema(variant, other_names));
+        }
         unit_names.extend(variant_names(variant));
         return None;
     }

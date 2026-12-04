@@ -3363,7 +3363,8 @@ Serde's representations, variants in declaration order.
   An adjacently tagged unit variant's content is optional `null`, as serde reads it.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
-  payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags.
+  payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
+  externally tagged, it is that string itself, except under `#[serde(flatten)]`, where serde reads no unknown name.
   On the flattened view of an internally tagged enum it is also any unsigned integer past the named
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
@@ -3397,6 +3398,13 @@ Serde's representations, variants in declaration order.
 - **Checked by syntax, not by use**: a field serde skips or a `from` type's field is checked like any other,
   so a typo fails even where it would have no effect today. The `Deserialize` derive shares the attribute,
   reads only `crate` and leaves the rest to `ToJsonSchema`, since a type usually derives both.
+
+### `macro_rules!` fragments and `#[serde]` values
+
+A `$t:literal`, `$e:expr` or `$t:ty` fragment reaches a derive inside an invisible group (several when macros
+nest), which the derive looks through, so a type written by a macro has the schema of the same type written
+by hand. A `#[serde]` value the derive reads takes only the forms serde takes; any other is a compile error
+at the value. Rejected: skipping what it cannot read (serde reads it, so the schema is silently wrong).
 
 ### Expansion shape: constant code per type
 

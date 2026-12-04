@@ -255,6 +255,158 @@ fn externally_tagged_enum_schema_agrees_with_serde() {
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct RenamedTwice {
+    #[serde(rename(deserialize = "a", deserialize = "b"))]
+    x: i32,
+}
+
+#[test]
+fn further_deserialize_renames_are_aliases_as_in_serde() {
+    let instances: Vec<serde_json::Value> = vec![
+        serde_json::json!({"a": 1}),
+        serde_json::json!({"b": 1}),
+        serde_json::json!({"x": 1}),
+    ];
+    let expected: Vec<bool> = serde_accepts::<RenamedTwice>(&instances);
+    let actual: Vec<bool> = schema_accepts::<RenamedTwice>(&instances);
+    assert_eq!(expected, actual);
+}
+
+/// Each field repeats its own name: written, from `rename_all`, or as an earlier alias.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, clippy::duplicated_attributes)]
+struct RepeatedFieldNames {
+    #[serde(rename(deserialize = "a", deserialize = "a"))]
+    renamed: u8,
+    #[serde(alias = "byRule")]
+    by_rule: u8,
+    #[serde(alias = "c", alias = "c")]
+    aliased: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensRepeatedFieldNames {
+    #[serde(flatten)]
+    fields: RepeatedFieldNames,
+    #[serde(flatten)]
+    rest: BTreeMap<String, u8>,
+}
+
+#[test]
+fn repeated_field_names_count_once_as_in_serde() {
+    let instances: Vec<serde_json::Value> = vec![
+        serde_json::json!({"a": 1, "byRule": 1, "aliased": 1}),
+        serde_json::json!({"a": 1, "byRule": 1, "c": 1}),
+        serde_json::json!({"a": 1, "byRule": 1, "aliased": 1, "c": 1}),
+        serde_json::json!({"a": 1, "by_rule": 1, "c": 1}),
+        serde_json::json!({"byRule": 1, "c": 1}),
+    ];
+    let expected: [Vec<bool>; 2] = [
+        serde_accepts::<RepeatedFieldNames>(&instances),
+        serde_accepts::<FlattensRepeatedFieldNames>(&instances),
+    ];
+    let actual: [Vec<bool>; 2] = [
+        schema_accepts::<RepeatedFieldNames>(&instances),
+        schema_accepts::<FlattensRepeatedFieldNames>(&instances),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// Each variant, and the field of `ByRule`, repeats its own name.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[expect(dead_code, clippy::duplicated_attributes)]
+enum RepeatedVariantNames {
+    #[serde(rename = "a", rename(deserialize = "a"))]
+    Renamed(u8),
+    #[serde(alias = "by_rule")]
+    ByRule {
+        #[serde(alias = "fieldName")]
+        field_name: u8,
+    },
+    #[serde(alias = "c", alias = "c")]
+    Aliased(u8),
+    #[serde(alias = "unit")]
+    Unit,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensRepeatedVariantNames {
+    #[serde(flatten)]
+    variant: RepeatedVariantNames,
+}
+
+#[test]
+fn repeated_variant_names_count_once_as_in_serde() {
+    let instances: Vec<serde_json::Value> = vec![
+        serde_json::json!({"a": 1}),
+        serde_json::json!({"by_rule": {"fieldName": 1}}),
+        serde_json::json!({"by_rule": {"field_name": 1}}),
+        serde_json::json!({"ByRule": {"fieldName": 1}}),
+        serde_json::json!({"aliased": 1}),
+        serde_json::json!({"c": 1}),
+        serde_json::json!("unit"),
+        serde_json::json!("Unit"),
+    ];
+    let expected: [Vec<bool>; 2] = [
+        serde_accepts::<RepeatedVariantNames>(&instances),
+        serde_accepts::<FlattensRepeatedVariantNames>(&instances),
+    ];
+    let actual: [Vec<bool>; 2] = [
+        schema_accepts::<RepeatedVariantNames>(&instances),
+        schema_accepts::<FlattensRepeatedVariantNames>(&instances),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(clippy::duplicated_attributes)]
+enum RepeatedUnitNames {
+    #[serde(alias = "a", alias = "b", alias = "b")]
+    A,
+}
+
+#[test]
+fn repeated_value_enum_names_are_listed_once() {
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "string",
+        "enum": ["a", "b"]
+    })));
+    let actual: ReverseCodeGenResult = RepeatedUnitNames::json_schema();
+    assert_eq!(expected, actual);
+}
+
+/// The derived code repeats the field's type, so the lint is off for the whole module.
+#[expect(unused_parens)]
+mod parenthesized {
+    use super::{Deserialize, ToJsonSchema};
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct ParenthesizedOption {
+        a: (Option<u8>),
+    }
+}
+
+#[test]
+fn a_parenthesized_option_is_an_optional_field() {
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": { "a": { "type": "integer", "minimum": 0, "maximum": 255 } },
+        "additionalProperties": false
+    })));
+    let actual: ReverseCodeGenResult = parenthesized::ParenthesizedOption::json_schema();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
 #[serde(tag = "kind")]
 #[expect(dead_code)]
 enum WithOther {

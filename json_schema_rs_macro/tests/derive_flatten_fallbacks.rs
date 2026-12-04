@@ -816,6 +816,53 @@ fn a_flattened_adjacently_tagged_other_variant_accepts_string_tags_only() {
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalOther {
+    A,
+    #[serde(alias = "c")]
+    B(u8),
+    #[serde(skip_deserializing)]
+    Skipped,
+    #[serde(other)]
+    O,
+}
+
+// serde reads the name of a variant with a payload as that variant, which a string does not give.
+#[test]
+fn an_externally_tagged_other_variant_accepts_every_name_no_variant_has() {
+    assert_agrees::<ExternalOther>(
+        &[
+            json!("A"),
+            json!("O"),
+            json!("zz"),
+            json!("Skipped"),
+            json!({"B": 1}),
+            json!("B"),
+            json!("c"),
+            json!(1),
+            json!({"zz": 1}),
+        ],
+        &[true, true, true, true, true, false, false, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ExternalOtherBesideX {
+    x: i64,
+    #[serde(flatten)]
+    external: ExternalOther,
+}
+
+#[test]
+fn a_flattened_externally_tagged_other_variant_rejects_an_unknown_name() {
+    assert_agrees_where_expressible::<ExternalOtherBesideX>(
+        &[json!({"x": 1, "B": 1}), json!({"x": 1, "zz": null})],
+        &[true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
 #[serde(tag = "kind")]
 #[expect(dead_code)]
 enum IndexedOther {

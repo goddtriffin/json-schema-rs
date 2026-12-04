@@ -40,26 +40,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #524: an externally tagged #[serde(other)] variant reads any unknown name ---
-
-#[derive(Deserialize, ToJsonSchema)]
-enum ExternalOther {
-    A,
-    #[serde(other)]
-    O,
-}
-
-#[test]
-fn an_externally_tagged_other_variant_accepts_an_unknown_name() {
-    known_failure(524, || {
-        let instance: Value = json!("zz");
-        let schema: Schema = Schema::from(ExternalOther::json_schema().expect("schema"));
-        let expected: bool = ExternalOther::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #529: a flattened newtype over an Option reads None when its inner type does not match ---
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -86,6 +66,25 @@ fn a_flattened_newtype_over_an_option_accepts_an_object_without_its_keys() {
         let instance: Value = json!({"x": 1});
         let schema: Schema = Schema::from(FlattensNewtypeOption::json_schema().expect("schema"));
         let expected: bool = FlattensNewtypeOption::deserialize(&instance).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+// --- #534: an absent Box<Option<T>> field reads None ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct BoxedOption {
+    a: Box<Option<u8>>,
+}
+
+#[test]
+fn an_absent_boxed_option_field_is_accepted() {
+    known_failure(534, || {
+        let instance: Value = json!({});
+        let schema: Schema = Schema::from(BoxedOption::json_schema().expect("schema"));
+        let expected: bool = BoxedOption::deserialize(&instance).is_ok();
         let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
         assert_eq!(expected, actual);
     });

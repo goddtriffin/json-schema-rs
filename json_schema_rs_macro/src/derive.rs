@@ -337,12 +337,31 @@ fn value_error(meta: &Meta, message: String) -> Error {
     }
 }
 
+/// `expr` without the invisible groups around it: a `macro_rules!` fragment (`$t:literal`,
+/// `$e:expr`) reaches a derive inside one, or several when macros nest.
+fn ungrouped(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(group) = expr {
+        expr = &group.expr;
+    }
+    expr
+}
+
+/// [`ungrouped`] for a type (`$t:ty`), also without the parentheses around it (`(Option<u8>)`).
+fn ungrouped_type(mut ty: &Type) -> &Type {
+    while let Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) =
+        ty
+    {
+        ty = elem;
+    }
+    ty
+}
+
 /// The string literal of `key = "..."`.
 fn string_value<'a>(meta: &'a Meta, key: &str) -> SynResult<&'a LitStr> {
     if let Meta::NameValue(nv) = meta
         && let Expr::Lit(syn::ExprLit {
             lit: Lit::Str(lit), ..
-        }) = &nv.value
+        }) = ungrouped(&nv.value)
     {
         return Ok(lit);
     }
@@ -357,7 +376,7 @@ fn string_value<'a>(meta: &'a Meta, key: &str) -> SynResult<&'a LitStr> {
 fn flag_value(meta: &Meta, key: &str) -> SynResult<bool> {
     match meta {
         Meta::Path(_) => Ok(true),
-        Meta::NameValue(nv) => match &nv.value {
+        Meta::NameValue(nv) => match ungrouped(&nv.value) {
             Expr::Lit(syn::ExprLit {
                 lit: Lit::Bool(b), ..
             }) => Ok(b.value()),
@@ -378,7 +397,7 @@ fn count_value(meta: &Meta, key: &str) -> SynResult<u64> {
     if let Meta::NameValue(nv) = meta
         && let Expr::Lit(syn::ExprLit {
             lit: Lit::Int(lit), ..
-        }) = &nv.value
+        }) = ungrouped(&nv.value)
     {
         return lit.base10_parse();
     }
@@ -414,7 +433,7 @@ fn default_value(meta: &Meta) -> SynResult<TokenStream2> {
     let Meta::NameValue(nv) = meta else {
         return Err(error());
     };
-    let expr: &Expr = &nv.value;
+    let expr: &Expr = ungrouped(&nv.value);
     if let Expr::Lit(expr_lit) = expr {
         match &expr_lit.lit {
             Lit::Str(lit) => return Ok(quote! { #support::DefaultLiteral::String(#lit) }),
@@ -503,7 +522,7 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
         || serde_str(&input.attrs, "try_from")?.is_some();
     match &input.data {
         syn::Data::Struct(data_struct) => {
-            let newtype: bool = serde_flag(&input.attrs, "transparent")?
+            let newtype: bool = serde_has(&input.attrs, "transparent")?
                 || matches!(&data_struct.fields, Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1);
             let container: Position = if forwarded {
                 Position::Forwarded
@@ -526,7 +545,7 @@ fn check_input_attrs(input: &DeriveInput) -> SynResult<()> {
         syn::Data::Enum(data_enum) => {
             let container: Position = if forwarded {
                 Position::Forwarded
-            } else if serde_flag(&input.attrs, "untagged")? {
+            } else if serde_has(&input.attrs, "untagged")? {
                 Position::UntaggedEnum
             } else {
                 Position::Enum
@@ -630,13 +649,13 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
             format!("json_schema({key} = ...) requires an integer or float literal"),
         )
     };
-    let (negative, lit): (bool, &Lit) = match expr {
+    let (negative, lit): (bool, &Lit) = match ungrouped(expr) {
         Expr::Lit(expr_lit) => (false, &expr_lit.lit),
         Expr::Unary(syn::ExprUnary {
             op: syn::UnOp::Neg(_),
             expr: inner,
             ..
-        }) => match inner.as_ref() {
+        }) => match ungrouped(inner) {
             Expr::Lit(expr_lit) => (true, &expr_lit.lit),
             _ => return Err(error()),
         },
@@ -748,20 +767,33 @@ fn field_default(field: &Field) -> SynResult<Option<TokenStream2>> {
         .transpose()
 }
 
-/// One argument of a `#[serde(...)]` attribute: its name and, for `name = "..."` (or the
-/// `deserialize = "..."` of `name(...)`), the string.
+/// One argument of a `#[serde(...)]` attribute: its name and, for the arguments whose string this
+/// derive reads, that string.
 struct SerdeArg {
     name: String,
     value: Option<String>,
 }
 
+/// The string of the serde argument `name = "..."`; any other value is an error at the value.
+fn serde_string(meta: &syn::meta::ParseNestedMeta, name: &str) -> SynResult<String> {
+    let expr: Expr = meta.value()?.parse()?;
+    if let Expr::Lit(syn::ExprLit {
+        lit: Lit::Str(lit), ..
+    }) = ungrouped(&expr)
+    {
+        return Ok(lit.value());
+    }
+    Err(Error::new_spanned(
+        &expr,
+        format!("serde({name} = ...) requires a string literal"),
+    ))
+}
+
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, in order.
 ///
-/// Serde attributes combine several arguments in one attribute
-/// (`#[serde(rename = "k", default = "f", skip_serializing_if = "Option::is_none")]`), and an
-/// argument may be a bare flag (`flatten`), take a value of any expression form, or take a
-/// parenthesized list (`rename(serialize = "a")`). Every form is read so the arguments this
-/// derive does not use are skipped without error; serde itself validates them.
+/// Each argument whose value this derive reads takes the forms serde takes, and any other form is
+/// an error, never an argument silently without its value. The arguments whose value it does not
+/// use (`bound(...)`, `default = "f"`) are skipped in every form; serde itself validates them.
 fn serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
     let mut args: Vec<SerdeArg> = Vec::new();
     for attr in attrs {
@@ -771,37 +803,41 @@ fn serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
         attr.parse_nested_meta(|meta| {
             let name: String = meta.path.get_ident().map_or_default(ToString::to_string);
             let mut value: Option<String> = None;
-            if meta.input.peek(Token![=]) {
-                let expr: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(lit_str),
-                    ..
-                }) = expr
-                {
-                    value = Some(lit_str.value());
-                }
-            } else if meta.input.peek(syn::token::Paren) {
-                // `rename(serialize = "a", deserialize = "b")`: the deserialize value names
-                // what serde reads; other list forms (`bound(...)`) carry no value used here.
-                let mut deserialize: Option<String> = None;
-                let parsed: SynResult<()> = meta.parse_nested_meta(|inner| {
-                    if inner.input.peek(Token![=]) {
-                        let expr: Expr = inner.value()?.parse()?;
-                        if inner.path.is_ident("deserialize")
-                            && let Expr::Lit(syn::ExprLit {
-                                lit: Lit::Str(lit_str),
-                                ..
-                            }) = expr
-                        {
-                            deserialize = Some(lit_str.value());
+            match name.as_str() {
+                // `rename(serialize = "a", deserialize = "b")`: the deserialize values name what
+                // serde reads.
+                "rename" if meta.input.peek(syn::token::Paren) => {
+                    return meta.parse_nested_meta(|inner| {
+                        let written: String = serde_string(&inner, "rename")?;
+                        if inner.path.is_ident("deserialize") {
+                            args.push(SerdeArg {
+                                name: name.clone(),
+                                value: Some(written),
+                            });
                         }
-                    }
-                    Ok(())
-                });
-                if parsed.is_err() {
-                    deserialize = None;
+                        Ok(())
+                    });
                 }
-                value = deserialize;
+                "rename" | "alias" | "tag" | "content" | "from" | "try_from" => {
+                    value = Some(serde_string(&meta, &name)?);
+                }
+                // Flags take no value: one left unread is an error.
+                "flatten"
+                | "untagged"
+                | "transparent"
+                | "deny_unknown_fields"
+                | "other"
+                | "skip"
+                | "skip_deserializing" => {}
+                _ if meta.input.peek(Token![=]) => {
+                    let _: Expr = meta.value()?.parse()?;
+                }
+                _ if meta.input.peek(syn::token::Paren) => {
+                    let content;
+                    syn::parenthesized!(content in meta.input);
+                    let _: TokenStream2 = content.parse()?;
+                }
+                _ => {}
             }
             args.push(SerdeArg { name, value });
             Ok(())
@@ -818,24 +854,33 @@ fn serde_str(attrs: &[Attribute], key: &str) -> SynResult<Option<String>> {
         .and_then(|arg| arg.value))
 }
 
-/// Every `#[serde(alias = "...")]` in `attrs`, in order, as string literals.
-fn serde_aliases(attrs: &[Attribute], span: proc_macro2::Span) -> SynResult<Vec<LitStr>> {
-    Ok(serde_args(attrs)?
-        .into_iter()
-        .filter(|arg| arg.name == "alias")
-        .filter_map(|arg| arg.value)
-        .map(|alias: String| LitStr::new(&alias, span))
+/// Every other name serde reads the field or variant `name` (as serde names it) by, in order, as
+/// string literals: each `alias`, and each `rename(deserialize = "...")` after the first (which is
+/// its name). serde keeps the names in a set, so a repeated one, or `name` itself, counts once.
+fn serde_aliases(
+    attrs: &[Attribute],
+    name: &str,
+    span: proc_macro2::Span,
+) -> SynResult<Vec<LitStr>> {
+    let mut named: bool = false;
+    let mut aliases: Vec<String> = Vec::new();
+    for arg in serde_args(attrs)? {
+        let is_alias: bool =
+            arg.name == "alias" || (arg.name == "rename" && std::mem::replace(&mut named, true));
+        if let Some(alias) = arg.value.filter(|_| is_alias)
+            && alias != name
+            && !aliases.contains(&alias)
+        {
+            aliases.push(alias);
+        }
+    }
+    Ok(aliases
+        .iter()
+        .map(|alias: &String| LitStr::new(alias, span))
         .collect())
 }
 
-/// Whether `attrs` carry the bare serde flag `#[serde(flag)]` (e.g. `flatten`, `untagged`).
-fn serde_flag(attrs: &[Attribute], flag: &str) -> SynResult<bool> {
-    Ok(serde_args(attrs)?
-        .iter()
-        .any(|arg| arg.name == flag && arg.value.is_none()))
-}
-
-/// Whether `attrs` carry the serde argument `name` in any form (`default`, `default = "f"`).
+/// Whether `attrs` carry the serde argument `name` (`flatten`, `default`, `default = "f"`).
 fn serde_has(attrs: &[Attribute], name: &str) -> SynResult<bool> {
     Ok(serde_args(attrs)?.iter().any(|arg| arg.name == name))
 }
@@ -873,7 +918,7 @@ fn is_option_type(ty: &Type) -> bool {
 
 /// Whether `ty` is a path whose last segment is `name` (`Nullable`, `json_schema_rs::Nullable`).
 fn last_segment_is(ty: &Type, name: &str) -> bool {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped_type(ty) else {
         return false;
     };
     type_path
@@ -944,7 +989,7 @@ fn variant_value_tokens(variant: &Variant) -> SynResult<Option<TokenStream2>> {
 /// The first type argument of `ty`'s last path segment, else `ty` itself: the `T` of a type
 /// [`is_option_type`] accepts.
 fn optional_inner_type(ty: &Type) -> &Type {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped_type(ty) else {
         return ty;
     };
     let path = &type_path.path;
@@ -1066,7 +1111,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     };
     let container: ContainerExprs = container_exprs(attrs)?;
     let support: TokenStream2 = support();
-    let denies: bool = serde_flag(attrs, "deny_unknown_fields")?;
+    let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     let mut flattened_keys: Option<TokenStream2> = None;
     let schema_expr: TokenStream2 = match &data_struct.fields {
         Fields::Named(named) => {
@@ -1164,15 +1209,16 @@ fn struct_taken_keys<'a>(
         if serde_skipped(&field.attrs)? {
             continue;
         }
-        if serde_flag(&field.attrs, "flatten")? {
+        if serde_has(&field.attrs, "flatten")? {
             return Ok(None);
         }
         let span = field
             .ident
             .as_ref()
             .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
-        keys.push(LitStr::new(&field_property_key(field, rule)?, span));
-        keys.extend(serde_aliases(&field.attrs, span)?);
+        let key: String = field_property_key(field, rule)?;
+        keys.push(LitStr::new(&key, span));
+        keys.extend(serde_aliases(&field.attrs, &key, span)?);
     }
     Ok(Some(keys))
 }
@@ -1222,7 +1268,7 @@ fn transparent_field(
     attrs: &[Attribute],
     data: &syn::Data,
 ) -> SynResult<Option<Field>> {
-    if !serde_flag(attrs, "transparent")? {
+    if !serde_has(attrs, "transparent")? {
         return Ok(None);
     }
     let syn::Data::Struct(data_struct) = data else {
@@ -1307,7 +1353,7 @@ fn object_spec<'a>(
         if serde_skipped(&field.attrs)? {
             continue;
         }
-        if serde_flag(&field.attrs, "flatten")? {
+        if serde_has(&field.attrs, "flatten")? {
             let optional: bool = is_option_type(&field.ty);
             let ty: Type = if let Some(with) = field_str_attr(field, "with")? {
                 parse_with(field, &with)?
@@ -1450,7 +1496,7 @@ fn field_spec(
         },
     );
     let deprecated: bool = field_deprecated(field)?;
-    let aliases: Vec<LitStr> = serde_aliases(&field.attrs, span)?;
+    let aliases: Vec<LitStr> = serde_aliases(&field.attrs, &key, span)?;
     let default: TokenStream2 =
         field_default(field)?.map_or_else(|| quote! { None }, |d| quote! { Some(#d) });
     Ok(quote! {
@@ -1732,8 +1778,8 @@ fn expand_enum_to_json_schema(
     let fields_rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all_fields")?;
     let tag: Option<String> = serde_str(attrs, "tag")?;
     let content: Option<String> = serde_str(attrs, "content")?;
-    let untagged: bool = serde_flag(attrs, "untagged")?;
-    let denies: bool = serde_flag(attrs, "deny_unknown_fields")?;
+    let untagged: bool = serde_has(attrs, "untagged")?;
+    let denies: bool = serde_has(attrs, "deny_unknown_fields")?;
     let one_of: bool = json_schema_flag(attrs, "one_of")?;
     let flatten_single_entry: bool = json_schema_flag(attrs, "flatten_single_entry")?;
     let tagging: TokenStream2 = match (&tag, &content, untagged) {
@@ -1763,8 +1809,8 @@ fn expand_enum_to_json_schema(
     let mut value_enum: bool = tag.is_none() && !untagged;
     for variant in &variants {
         value_enum &= matches!(variant.fields, Fields::Unit)
-            && !serde_flag(&variant.attrs, "untagged")?
-            && !serde_flag(&variant.attrs, "other")?;
+            && !serde_has(&variant.attrs, "untagged")?
+            && !serde_has(&variant.attrs, "other")?;
     }
     if value_enum {
         let body: TokenStream2 = value_enum_body(&container, &variants, rule)?;
@@ -1793,7 +1839,7 @@ fn expand_enum_to_json_schema(
             ));
         }
         if internal
-            && !serde_flag(&variant.attrs, "untagged")?
+            && !serde_has(&variant.attrs, "untagged")?
             && matches!(&variant.fields, Fields::Unnamed(unnamed) if unnamed.unnamed.len() > 1)
         {
             return Err(Error::new_spanned(
@@ -1858,7 +1904,7 @@ fn enum_taken_keys(
 ) -> SynResult<(Vec<LitStr>, bool)> {
     let span: proc_macro2::Span = proc_macro2::Span::call_site();
     for variant in &data_enum.variants {
-        if serde_flag(&variant.attrs, "untagged")? {
+        if serde_has(&variant.attrs, "untagged")? {
             return Ok((Vec::new(), false));
         }
     }
@@ -1876,8 +1922,9 @@ fn enum_taken_keys(
                     continue;
                 }
                 let span: proc_macro2::Span = variant.ident.span();
-                keys.push(LitStr::new(&variant_external_name(variant, rule)?, span));
-                keys.extend(serde_aliases(&variant.attrs, span)?);
+                let variant_name: String = variant_external_name(variant, rule)?;
+                keys.push(LitStr::new(&variant_name, span));
+                keys.extend(serde_aliases(&variant.attrs, &variant_name, span)?);
             }
             Ok((keys, true))
         }
@@ -1901,7 +1948,7 @@ fn enum_flattened_keys_expr(
     let internal_tag: Option<&str> = tag.filter(|_| content.is_none() && !untagged);
     let mut buffers: bool = untagged || internal_tag.is_some();
     for variant in &data_enum.variants {
-        buffers |= serde_flag(&variant.attrs, "untagged")?;
+        buffers |= serde_has(&variant.attrs, "untagged")?;
     }
     if !buffers {
         let (keys, first_only): (Vec<LitStr>, bool) =
@@ -1933,7 +1980,7 @@ fn buffered_variant_tag(
     internal_tag: Option<&str>,
     untagged: bool,
 ) -> SynResult<Option<TokenStream2>> {
-    Ok(if untagged || serde_flag(&variant.attrs, "untagged")? {
+    Ok(if untagged || serde_has(&variant.attrs, "untagged")? {
         Some(quote! { ::core::option::Option::None })
     } else {
         internal_tag.map(|tag: &str| quote! { ::core::option::Option::Some(#tag) })
@@ -1979,7 +2026,7 @@ fn buffered_variant_keys(
                 let mut flattens: bool = false;
                 for field in &named.named {
                     flattens |=
-                        !serde_skipped(&field.attrs)? && serde_flag(&field.attrs, "flatten")?;
+                        !serde_skipped(&field.attrs)? && serde_has(&field.attrs, "flatten")?;
                 }
                 if !flattens {
                     continue;
@@ -2108,9 +2155,10 @@ fn enum_spec_body(
                 quote! { #support::VariantShape::Struct(#spec) }
             }
         };
-        let untagged: bool = serde_flag(&variant.attrs, "untagged")?;
-        let other: bool = serde_flag(&variant.attrs, "other")?;
-        let aliases: Vec<LitStr> = serde_aliases(&variant.attrs, variant.ident.span())?;
+        let untagged: bool = serde_has(&variant.attrs, "untagged")?;
+        let other: bool = serde_has(&variant.attrs, "other")?;
+        let aliases: Vec<LitStr> =
+            serde_aliases(&variant.attrs, &variant_name, variant.ident.span())?;
         specs.push(quote! {
             #support::VariantSpec {
                 name: #name_lit,
@@ -2167,7 +2215,7 @@ fn value_enum_body(
             let external: String = variant_external_name(variant, rule)?;
             let lit: LitStr = LitStr::new(&external, variant.ident.span());
             values.push(quote! { #support::EnumValue::Name(#lit) });
-            for alias in serde_aliases(&variant.attrs, variant.ident.span())? {
+            for alias in serde_aliases(&variant.attrs, &external, variant.ident.span())? {
                 values.push(quote! { #support::EnumValue::Name(#alias) });
             }
         }
@@ -2405,6 +2453,64 @@ mod tests {
         let expected: bool = true;
         let actual: bool = expansion_error(r#"#[serde(from = "not a type")] struct S;"#)
             .is_some_and(|message: String| message.starts_with("serde(from = \"not a type\"): "));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn serde_values_that_are_not_strings_are_errors_at_the_value() {
+        let keys: [&str; 6] = ["rename", "alias", "tag", "content", "from", "try_from"];
+        let sources: Vec<String> = keys
+            .iter()
+            .map(|key: &&str| format!("#[serde({key} = 1)] enum E {{ A {{ v: u8 }} }}"))
+            .collect();
+        let expected: Vec<Vec<Located>> = keys
+            .iter()
+            .zip(&sources)
+            .map(|(key, source): (&&str, &String)| {
+                vec![(
+                    format!("serde({key} = ...) requires a string literal"),
+                    column(source, "1)"),
+                )]
+            })
+            .collect();
+        let actual: Vec<Vec<Located>> = sources
+            .iter()
+            .map(|source: &String| expansion_errors(source))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn serde_rename_list_value_that_is_not_a_string_is_an_error_at_the_value() {
+        let source: &str = "struct S { #[serde(rename(deserialize = 1))] a: i32 }";
+        let expected: Vec<Located> = vec![(
+            "serde(rename = ...) requires a string literal".to_string(),
+            column(source, "1)"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn serde_string_argument_without_a_value_is_an_error() {
+        let expected: Option<String> = Some("expected `=`".to_string());
+        let actual: Option<String> = expansion_error("#[serde(tag)] enum E { A { v: u8 } }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn serde_tag_in_the_list_form_is_an_error() {
+        let expected: Option<String> = Some("expected `=`".to_string());
+        let actual: Option<String> =
+            expansion_error(r#"#[serde(tag(deserialize = "t"))] enum E { A { v: u8 } }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn serde_flag_with_a_value_is_an_error() {
+        let expected: Option<String> = Some("expected `,`".to_string());
+        let actual: Option<String> =
+            expansion_error("#[serde(untagged = true)] enum E { A { v: u8 } }");
         assert_eq!(expected, actual);
     }
 
