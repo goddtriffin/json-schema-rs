@@ -1,87 +1,47 @@
-//! Integration test: a derived type that holds itself through a hand-written generic type that
-//! implements only `json_schema`. The schema is finite and accepts what serde reads on every
-//! target, or generation fails with an error naming the hand-written type.
+//! Integration test: a derived type that holds itself through a hand-written generic type. One that
+//! implements only `json_schema` is an error naming it; one that passes the generator on gives a
+//! finite schema.
 
 use json_schema_rs::{
-    JsonSchema, ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
-    SchemaGenerator, TargetDialect, ToJsonSchema,
+    GeneratedSchema, JsonSchema, ReverseCodeGenError, ReverseCodeGenResult, Schema,
+    SchemaGenerator, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Every target whose documents the validator reads.
-const EVERY_TARGET: [TargetDialect; 6] = [
-    TargetDialect::Draft04,
-    TargetDialect::Draft06,
-    TargetDialect::Draft07,
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
-/// The document `T` generates for `target`.
-fn generated<T: ToJsonSchema>(target: TargetDialect) -> Result<Value, Vec<ReverseCodeGenError>> {
-    SchemaGenerator::new(ReverseCodeGenSettings {
-        dialect: Some(target),
-        ..ReverseCodeGenSettings::default()
-    })
-    .into_root_schema_for::<T>()
-    .map(|schema| schema.to_value())
+/// The document of `T`.
+fn generated<T: ToJsonSchema>() -> Result<Value, Vec<ReverseCodeGenError>> {
+    T::json_schema().map(|schema: JsonSchema| serde_json::to_value(schema).expect("JSON"))
 }
 
-/// Whether the schema document `schema` accepts `instance`.
-fn accepts(schema: &Value, instance: &Value) -> bool {
-    let schema: Schema = Schema::try_from(schema.to_string().as_str()).expect("parse");
-    json_schema_rs::validate(&schema, instance).is_ok()
+/// The document whose root is `root`.
+fn document(mut root: Value) -> Value {
+    root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    root
 }
 
-/// Asserts that serde reads `T` from `instances` as `expected` says, and that the document of `T`
-/// accepts the same ones on every target, and as `T::json_schema` returns it.
-fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(
-    instances: &[Value],
-    expected: &[bool],
-) {
-    let serde: Vec<bool> = instances
-        .iter()
-        .map(|instance: &Value| T::deserialize(instance).is_ok())
-        .collect();
-    assert_eq!(expected, serde.as_slice(), "serde's verdicts");
-    let mut documents: Vec<Value> = EVERY_TARGET
-        .into_iter()
-        .map(|target: TargetDialect| generated::<T>(target).expect("schema"))
-        .collect();
-    documents.push(serde_json::to_value(T::json_schema().expect("schema")).expect("JSON"));
-    for document in documents {
-        let actual: Vec<bool> = instances
-            .iter()
-            .map(|instance: &Value| accepts(&document, instance))
-            .collect();
-        assert_eq!(serde, actual, "{document}");
-    }
+/// The errors of a document that holds `T` in itself.
+fn refused<T>() -> Result<Value, Vec<ReverseCodeGenError>> {
+    Err(vec![ReverseCodeGenError::RecursiveJsonSchema {
+        type_name: std::any::type_name::<T>().to_string(),
+    }])
 }
 
 /// A wrapper with the schema of the type it holds.
 #[derive(Deserialize)]
-#[serde(transparent)]
-struct Wrapper<T> {
-    #[expect(dead_code)]
-    inner: Box<T>,
-}
+#[expect(dead_code)]
+struct My<T>(Box<T>);
 
-impl<T: ToJsonSchema> ToJsonSchema for Wrapper<T> {
+impl<T: ToJsonSchema> ToJsonSchema for My<T> {
     fn json_schema() -> ReverseCodeGenResult {
         T::json_schema()
     }
 }
 
-/// A second wrapper, distinct from [`Wrapper`].
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Other<T> {
-    #[expect(dead_code)]
-    inner: Box<T>,
-}
+/// A second wrapper, distinct from [`My`].
+#[expect(dead_code)]
+struct Other<T>(Box<T>);
 
 impl<T: ToJsonSchema> ToJsonSchema for Other<T> {
     fn json_schema() -> ReverseCodeGenResult {
@@ -89,216 +49,143 @@ impl<T: ToJsonSchema> ToJsonSchema for Other<T> {
     }
 }
 
-#[derive(Deserialize, ToJsonSchema)]
+/// [`My`] written as `RecursiveJsonSchema` says.
+#[derive(Deserialize)]
+#[expect(dead_code)]
+struct PassesGenerator<T>(Box<T>);
+
+impl<T: ToJsonSchema> ToJsonSchema for PassesGenerator<T> {
+    fn json_schema() -> ReverseCodeGenResult {
+        SchemaGenerator::default()
+            .into_root_schema_for::<Self>()
+            .map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        T::json_schema_with(generator)
+    }
+}
+
+#[derive(ToJsonSchema)]
 #[expect(dead_code)]
 struct Node {
-    value: u8,
-    next: Option<Wrapper<Node>>,
+    a: My<Node>,
 }
 
 #[test]
-fn a_type_that_holds_itself_in_a_wrapper_refers_to_the_wrappers_definition() {
-    let body: Value = json!({
-        "type": "object",
-        "properties": {
-            "value": {"type": "integer", "minimum": 0, "maximum": 255},
-            "next": {"$ref": "#/$defs/Wrapper"}
-        },
-        "additionalProperties": false,
-        "required": ["value"]
-    });
-    let mut expected: Value = body.clone();
-    expected["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
-    expected["$defs"] = json!({"Wrapper": body});
-    let actual: Value = generated::<Node>(TargetDialect::Draft202012).expect("schema");
+fn a_type_that_holds_itself_in_a_wrapper_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<Node>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Node>();
     assert_eq!(expected, actual);
 }
 
 #[test]
-fn a_type_that_holds_itself_in_a_wrapper_accepts_what_serde_reads() {
-    assert_agrees::<Node>(
-        &[
-            json!({"value": 1, "next": {"value": 2, "next": {"value": 3}}}),
-            json!({"value": 1, "next": {"value": 2, "next": {"value": "3"}}}),
-        ],
-        &[true, false],
-    );
+fn a_wrapper_of_a_type_that_holds_it_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<Node>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<My<Node>>();
+    assert_eq!(expected, actual);
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct Linked {
+    a: PassesGenerator<Linked>,
 }
 
 #[test]
-fn a_wrapper_of_a_recursive_type_accepts_what_serde_reads() {
-    assert_agrees::<Wrapper<Node>>(
-        &[
-            json!({"value": 1, "next": {"value": 2}}),
-            json!({"value": 1, "next": {"value": "2"}}),
-        ],
-        &[true, false],
-    );
+fn a_type_that_holds_itself_in_a_wrapper_that_passes_the_generator_refers_to_itself() {
+    let body: Value = json!({
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/Linked"}},
+        "additionalProperties": false,
+        "required": ["a"]
+    });
+    let mut root: Value = body.clone();
+    root["$defs"] = json!({"Linked": body});
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(document(root));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Linked>();
+    assert_eq!(expected, actual);
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[serde(from = "My<Self>")]
+struct FromMy;
+
+impl From<My<FromMy>> for FromMy {
+    fn from(_: My<FromMy>) -> Self {
+        FromMy
+    }
+}
+
+#[test]
+fn a_type_read_from_a_wrapper_of_itself_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<FromMy>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<FromMy>();
+    assert_eq!(expected, actual);
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsFromMy {
+    field: FromMy,
+}
+
+#[test]
+fn a_field_of_a_type_read_from_a_wrapper_of_itself_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<FromMy>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<HoldsFromMy>();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(from = "PassesGenerator<Vec<Self>>")]
+struct Nested;
+
+impl From<PassesGenerator<Vec<Nested>>> for Nested {
+    fn from(_: PassesGenerator<Vec<Nested>>) -> Self {
+        Nested
+    }
+}
+
+#[test]
+fn a_type_read_from_a_wrapper_that_passes_the_generator_refers_to_itself() {
+    let schema: Schema = Schema::from(Nested::json_schema().expect("schema"));
+    let expected: [bool; 2] = [true, false];
+    let actual: [bool; 2] = [json!([[], [[]]]), json!([[1]])]
+        .map(|instance: Value| json_schema_rs::validate(&schema, &instance).is_ok());
+    assert_eq!(expected, actual);
+}
+
+#[derive(ToJsonSchema)]
 #[expect(dead_code)]
 struct Even {
-    even: bool,
-    odd: Option<Wrapper<Odd>>,
+    odd: Option<My<Odd>>,
 }
 
-#[derive(Deserialize, ToJsonSchema)]
+#[derive(ToJsonSchema)]
 #[expect(dead_code)]
 struct Odd {
-    odd: bool,
     even: Option<Other<Even>>,
 }
 
 #[test]
-fn types_that_hold_each_other_in_two_wrappers_accept_what_serde_reads() {
-    assert_agrees::<Even>(
-        &[
-            json!({"even": true, "odd": {"odd": true, "even": {"even": true}}}),
-            json!({"even": true, "odd": {"odd": true, "even": {"odd": true}}}),
-        ],
-        &[true, false],
-    );
+fn types_that_hold_each_other_in_two_wrappers_are_an_error_naming_the_first() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<Odd>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Even>();
+    assert_eq!(expected, actual);
 }
 
-#[derive(Deserialize, ToJsonSchema)]
+#[derive(ToJsonSchema)]
 #[expect(dead_code)]
 struct Tree {
-    children: Vec<Wrapper<Tree>>,
-    byname: std::collections::BTreeMap<String, Other<Tree>>,
+    children: Vec<My<Tree>>,
 }
 
 #[test]
-fn wrappers_inside_containers_accept_what_serde_reads() {
-    let leaf: Value = json!({"children": [], "byname": {}});
-    assert_agrees::<Tree>(
-        &[
-            json!({"children": [leaf], "byname": {"a": leaf}}),
-            json!({"children": [leaf], "byname": {"a": {"children": [1], "byname": {}}}}),
-        ],
-        &[true, false],
-    );
-}
-
-/// The type it holds with a `tag` beside its own fields.
-#[derive(Deserialize)]
-#[expect(dead_code)]
-struct Tagged<T> {
-    tag: String,
-    #[serde(flatten)]
-    inner: Box<T>,
-}
-
-impl<T: ToJsonSchema> ToJsonSchema for Tagged<T> {
-    fn json_schema() -> ReverseCodeGenResult {
-        let mut schema: JsonSchema = T::json_schema()?;
-        schema
-            .properties
-            .insert("tag".to_string(), Schema::from(String::json_schema()?));
-        schema
-            .required
-            .get_or_insert_default()
-            .push("tag".to_string());
-        Ok(schema)
-    }
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct HoldsTagged {
-    value: u8,
-    next: Option<Tagged<HoldsTagged>>,
-}
-
-#[test]
-fn a_wrapper_that_adds_to_the_inner_schema_accepts_what_serde_reads() {
-    assert_agrees::<HoldsTagged>(
-        &[
-            json!({"value": 1, "next": {"tag": "a", "value": 2, "next": {"tag": "b", "value": 3}}}),
-            json!({"value": 1, "next": {"tag": "a", "value": 2, "next": {"value": 3}}}),
-            json!({"value": 1, "next": {"tag": "a", "value": 2, "next": {"tag": "b"}}}),
-        ],
-        &[true, false, false],
-    );
-}
-
-/// A list written by hand.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct List<T> {
-    #[expect(dead_code)]
-    items: Vec<T>,
-}
-
-impl<T: ToJsonSchema> ToJsonSchema for List<T> {
-    fn json_schema() -> ReverseCodeGenResult {
-        let mut schema: JsonSchema = Vec::<Value>::json_schema()?;
-        schema.items = Some(Schema::from(T::json_schema()?));
-        Ok(schema)
-    }
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(from = "List<Nested>")]
-struct Nested {
-    #[expect(dead_code)]
-    items: List<Nested>,
-}
-
-impl From<List<Nested>> for Nested {
-    fn from(items: List<Nested>) -> Self {
-        Nested { items }
-    }
-}
-
-#[test]
-fn a_type_read_from_a_wrapper_of_itself_accepts_what_serde_reads() {
-    assert_agrees::<Nested>(&[json!([[], [[]]]), json!([[1]])], &[true, false]);
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct Extra {
-    extra: u8,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensWrapper {
-    next: Option<Wrapper<FlattensWrapper>>,
-    #[serde(flatten)]
-    extra: Wrapper<Extra>,
-}
-
-#[test]
-fn a_recursive_type_that_flattens_a_wrapper_of_another_type_accepts_what_serde_reads() {
-    assert_agrees::<FlattensWrapper>(
-        &[
-            json!({"extra": 1, "next": {"extra": 2}}),
-            json!({"extra": 1, "next": {}}),
-        ],
-        &[true, false],
-    );
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct FlattensRecursive {
-    name: String,
-    #[serde(flatten)]
-    node: Wrapper<Node>,
-}
-
-#[test]
-fn a_type_that_flattens_a_wrapper_of_a_recursive_type_accepts_what_serde_reads() {
-    assert_agrees::<FlattensRecursive>(
-        &[
-            json!({"name": "a", "value": 1, "next": {"value": 2}}),
-            json!({"name": "a", "value": 1, "next": {"value": "2"}}),
-            json!({"name": "a"}),
-        ],
-        &[true, false, false],
-    );
+fn a_type_that_holds_itself_in_a_container_of_wrappers_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<Tree>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Tree>();
+    assert_eq!(expected, actual);
 }
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -312,70 +199,50 @@ struct Folder {
 struct Entry {
     name: String,
     #[serde(flatten)]
-    folder: Wrapper<Folder>,
-}
-
-/// The errors of a document that cannot refer back to `T`.
-fn refused<T>() -> Result<Value, Vec<ReverseCodeGenError>> {
-    Err(vec![ReverseCodeGenError::RecursiveJsonSchema {
-        type_name: std::any::type_name::<T>().to_string(),
-    }])
+    folder: My<Folder>,
 }
 
 #[test]
 fn a_flattened_wrapper_that_holds_itself_is_an_error_naming_the_wrapper() {
-    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<Wrapper<Folder>>();
-    let actual: Result<Value, Vec<ReverseCodeGenError>> =
-        generated::<Folder>(TargetDialect::Draft202012);
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<Folder>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Folder>();
     assert_eq!(expected, actual);
 }
 
-#[derive(ToJsonSchema)]
-#[json_schema(id = "https://example.com/resource")]
+/// The type it holds with a `tag` beside its own fields.
 #[expect(dead_code)]
-struct Resource {
-    next: Option<Wrapper<Resource>>,
-}
+struct Tagged<T>(Box<T>);
 
-#[test]
-fn a_type_with_an_id_that_holds_itself_in_a_wrapper_is_an_error_naming_the_wrapper() {
-    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<Wrapper<Resource>>();
-    let actual: Result<Value, Vec<ReverseCodeGenError>> =
-        generated::<Resource>(TargetDialect::Draft202012);
-    assert_eq!(expected, actual);
+impl<T: ToJsonSchema> ToJsonSchema for Tagged<T> {
+    fn json_schema() -> ReverseCodeGenResult {
+        let mut schema: JsonSchema = T::json_schema()?;
+        schema
+            .properties
+            .insert("tag".to_string(), Schema::from(String::json_schema()?));
+        Ok(schema)
+    }
 }
 
 #[derive(ToJsonSchema)]
 #[expect(dead_code)]
-struct HoldsPlain {
-    plain: Wrapper<Extra>,
+struct HoldsTagged {
+    next: Option<Tagged<HoldsTagged>>,
 }
 
 #[test]
-fn a_wrapper_of_a_type_that_is_not_recursive_is_written_in_place() {
-    let expected: Value = json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {"plain": {
-            "type": "object",
-            "properties": {"extra": {"type": "integer", "minimum": 0, "maximum": 255}},
-            "additionalProperties": false,
-            "required": ["extra"]
-        }},
-        "additionalProperties": false,
-        "required": ["plain"]
-    });
-    let actual: Value = generated::<HoldsPlain>(TargetDialect::Draft202012).expect("schema");
+fn a_wrapper_that_adds_to_the_schema_that_holds_it_is_an_error_naming_the_wrapper() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<Tagged<HoldsTagged>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<HoldsTagged>();
     assert_eq!(expected, actual);
 }
 
-/// Declares types that each hold every one of them in a [`Wrapper`].
+/// Declares types that each hold every one of them in a [`My`].
 macro_rules! hold_each_other {
     ($($name:ident: $fields:tt),*) => {$(hold_each_other!(@ $name $fields);)*};
     (@ $name:ident { $($field:ident: $ty:ident),* }) => {
         #[derive(ToJsonSchema)]
         #[expect(dead_code)]
-        struct $name { $($field: Option<Wrapper<$ty>>),* }
+        struct $name { $($field: Option<My<$ty>>),* }
     };
 }
 
@@ -395,53 +262,120 @@ hold_each_other!(
 );
 
 #[test]
-fn types_that_all_hold_each_other_in_wrappers_have_one_definition_per_wrapper() {
-    let expected: usize = 12;
-    let document: Value = generated::<A0>(TargetDialect::Draft202012).expect("schema");
-    let actual: usize = document["$defs"].as_object().expect("definitions").len();
+fn types_that_all_hold_each_other_in_wrappers_are_one_error() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = refused::<My<A0>>();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<A0>();
     assert_eq!(expected, actual);
 }
 
-/// A type whose `json_schema` panics after it has asked for a recursive type's schema.
-struct Panics;
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct Leaf {
+    x: u8,
+}
 
-impl ToJsonSchema for Panics {
-    fn json_schema() -> ReverseCodeGenResult {
-        let _ = Node::json_schema();
-        panic!("json_schema failed");
-    }
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsLeaf {
+    first: My<Leaf>,
+    second: My<Leaf>,
+}
+
+/// The document of [`HoldsLeaf`], which is not recursive.
+fn holds_leaf() -> Value {
+    let leaf: Value = json!({
+        "type": "object",
+        "properties": {"x": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "additionalProperties": false,
+        "required": ["x"]
+    });
+    json!({
+        "type": "object",
+        "properties": {"first": leaf, "second": leaf},
+        "additionalProperties": false,
+        "required": ["first", "second"]
+    })
 }
 
 #[test]
-fn a_panic_in_json_schema_leaves_later_documents_unchanged() {
-    let expected: Result<Value, Vec<ReverseCodeGenError>> =
-        std::thread::spawn(|| generated::<Node>(TargetDialect::Draft202012))
-            .join()
-            .expect("thread");
-    let panicked: std::thread::Result<JsonSchema> =
-        std::panic::catch_unwind(|| Panics::json_schema_with(&mut SchemaGenerator::default()));
-    assert!(panicked.is_err(), "json_schema panics");
-    let actual: Result<Value, Vec<ReverseCodeGenError>> =
-        generated::<Node>(TargetDialect::Draft202012);
+fn a_wrapper_that_is_not_recursive_is_written_in_place_each_time() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(document(holds_leaf()));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<HoldsLeaf>();
     assert_eq!(expected, actual);
 }
 
-/// A type whose `json_schema` asks for the schema of a recursive type and drops it.
-struct Unrelated;
+#[test]
+fn an_error_leaves_later_documents_unchanged() {
+    let expected: [Result<Value, Vec<ReverseCodeGenError>>; 3] = [
+        refused::<My<Node>>(),
+        refused::<My<Node>>(),
+        Ok(document(holds_leaf())),
+    ];
+    let actual: [Result<Value, Vec<ReverseCodeGenError>>; 3] = [
+        generated::<Node>(),
+        generated::<Node>(),
+        generated::<HoldsLeaf>(),
+    ];
+    assert_eq!(expected, actual);
+}
 
-impl ToJsonSchema for Unrelated {
+thread_local! {
+    static FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// A type whose `json_schema` panics the first time.
+struct PanicsOnce;
+
+impl ToJsonSchema for PanicsOnce {
     fn json_schema() -> ReverseCodeGenResult {
-        let _ = Node::json_schema()?;
+        assert!(!FAILS.replace(false), "json_schema failed");
         bool::json_schema()
     }
 }
 
 #[test]
-fn a_recursive_schema_that_is_not_used_leaves_no_definition_behind() {
-    let expected: Value = json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "boolean"
-    });
-    let actual: Value = generated::<Unrelated>(TargetDialect::Draft202012).expect("schema");
+fn a_panic_in_json_schema_leaves_later_documents_unchanged() {
+    let panicked: std::thread::Result<Result<Value, Vec<ReverseCodeGenError>>> =
+        std::panic::catch_unwind(generated::<Vec<PanicsOnce>>);
+    assert!(panicked.is_err(), "json_schema panics");
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(document(
+        json!({"type": "array", "items": {"type": "boolean"}}),
+    ));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = generated::<Vec<PanicsOnce>>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn types_with_the_same_name_are_told_apart() {
+    #[derive(ToJsonSchema)]
+    #[expect(dead_code)]
+    struct Item {
+        x: u8,
+    }
+    type Inner = Item;
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = {
+        #[derive(ToJsonSchema)]
+        #[expect(dead_code)]
+        struct Item {
+            inner: My<Inner>,
+        }
+        #[derive(ToJsonSchema)]
+        #[expect(dead_code)]
+        struct Holder {
+            item: My<Item>,
+        }
+        generated::<Holder>()
+    };
+    let object = |name: &str, property: Value| -> Value {
+        json!({
+            "type": "object",
+            "properties": {name: property},
+            "additionalProperties": false,
+            "required": [name]
+        })
+    };
+    let x: Value = json!({"type": "integer", "minimum": 0, "maximum": 255});
+    let expected: Result<Value, Vec<ReverseCodeGenError>> =
+        Ok(document(object("item", object("inner", object("x", x)))));
     assert_eq!(expected, actual);
 }

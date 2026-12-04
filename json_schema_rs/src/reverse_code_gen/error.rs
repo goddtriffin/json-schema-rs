@@ -160,10 +160,9 @@ pub enum ReverseCodeGenError {
         other: String,
     },
     /// A type holds itself through a hand-written type that implements only
-    /// [`ToJsonSchema::json_schema`](super::ToJsonSchema::json_schema), where no `$ref` can stand
-    /// for that type: under `#[serde(flatten)]`, or inside a schema resource (a type with `$id`).
-    /// Implementing [`ToJsonSchema::json_schema_with`](super::ToJsonSchema::json_schema_with) for
-    /// it solves both.
+    /// [`ToJsonSchema::json_schema`](super::ToJsonSchema::json_schema), which would never end. See
+    /// [`ToJsonSchema::json_schema_with`](super::ToJsonSchema::json_schema_with) for what to
+    /// implement instead.
     RecursiveJsonSchema {
         /// The hand-written type ([`std::any::type_name`]).
         type_name: String,
@@ -257,8 +256,9 @@ impl fmt::Display for ReverseCodeGenError {
             ),
             ReverseCodeGenError::RecursiveJsonSchema { type_name } => write!(
                 f,
-                "`{type_name}` holds itself and implements only `json_schema`, which cannot refer \
-                 back to it here; implement `json_schema_with` for it"
+                "`{type_name}` holds itself, and its `json_schema` cannot refer back to it; \
+                 implement `json_schema_with` for it, and build `json_schema` from that with \
+                 `SchemaGenerator::into_root_schema_for`"
             ),
         }
     }
@@ -339,12 +339,13 @@ mod tests {
 
     #[test]
     fn recursive_json_schema_display_names_the_type_and_a_next_step() {
-        let expected: String = "`a::Wrapper<a::Node>` holds itself and implements only \
-                                `json_schema`, which cannot refer back to it here; implement \
-                                `json_schema_with` for it"
+        let expected: String = "`a::My<a::Node>` holds itself, and its `json_schema` cannot refer \
+                                back to it; implement `json_schema_with` for it, and build \
+                                `json_schema` from that with \
+                                `SchemaGenerator::into_root_schema_for`"
             .to_string();
         let actual: String = ReverseCodeGenError::RecursiveJsonSchema {
-            type_name: "a::Wrapper<a::Node>".to_string(),
+            type_name: "a::My<a::Node>".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

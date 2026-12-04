@@ -9,23 +9,54 @@ use super::anchors::Tables;
 use super::{
     HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, ToJsonSchema, TwinKey,
     declares_identifier, escape_pointer_token, parse_provisional_ref, pointer_to_fragment,
-    provisional_ref, raw_declares_identifier, resource_uri, standalone,
+    provisional_ref, raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::marker::PhantomData;
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
 
-/// The `json_schema` of a type serde reads as `S`.
+thread_local! {
+    /// The `json_schema` functions [`standalone_schema`] is inside of, outermost first.
+    static RUNNING: RefCell<Vec<fn() -> ReverseCodeGenResult>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Removes the innermost function from [`RUNNING`] when dropped, also when it panicked.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.with_borrow_mut(Vec::pop);
+    }
+}
+
+/// `T::json_schema()`, which takes no generator that could tell that `T` is already being built.
 ///
 /// # Errors
 ///
-/// See [`ToJsonSchema::json_schema`].
-pub fn forwarded_root<S: ToJsonSchema>() -> ReverseCodeGenResult {
-    standalone::root::<S>()
+/// [`ReverseCodeGenError::RecursiveJsonSchema`] inside a call of the same function, which would
+/// never end; else see [`ToJsonSchema::json_schema`].
+pub fn standalone_schema<T: ToJsonSchema + ?Sized>() -> ReverseCodeGenResult {
+    let function: fn() -> ReverseCodeGenResult = T::json_schema;
+    // A function may have several addresses (one per codegen unit): the recursion then ends when
+    // one comes up again.
+    let recursive: bool = RUNNING.with_borrow(|running| {
+        running
+            .iter()
+            .any(|outer| std::ptr::fn_addr_eq(*outer, function))
+    });
+    if recursive {
+        return Err(vec![ReverseCodeGenError::RecursiveJsonSchema {
+            type_name: std::any::type_name::<T>().to_string(),
+        }]);
+    }
+    RUNNING.with_borrow_mut(|running| running.push(function));
+    let _running: Running = Running;
+    function()
 }
 
 /// The `json_schema_with` of the type `T`, derived with the name `name`, that serde reads as `S`
@@ -2247,10 +2278,6 @@ fn flattened_ref_target(
     generator: &mut SchemaGenerator,
     reference: &str,
 ) -> Option<(usize, String)> {
-    if let Some(error) = standalone::unreadable_marker(reference) {
-        report_once(generator, error);
-        return None;
-    }
     match generator.resource_view(reference) {
         Some(Ok(copy)) => Some((copy, String::new())),
         Some(Err(error)) => {
