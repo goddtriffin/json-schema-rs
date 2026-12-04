@@ -4418,12 +4418,21 @@ fn name_groups(
     }
 }
 
+/// The schema that only constrains by `type`.
+fn type_schema(type_: JsonType) -> JsonSchema {
+    JsonSchema {
+        type_: Some(type_.into()),
+        ..Default::default()
+    }
+}
+
 impl ToJsonSchema for String {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            type_: Some(JsonType::String.into()),
-            ..Default::default()
-        })
+        Ok(type_schema(JsonType::String))
+    }
+
+    fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+        type_schema(JsonType::String)
     }
 }
 
@@ -4437,10 +4446,11 @@ impl ToJsonSchema for serde_json::Value {
 
 impl ToJsonSchema for bool {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            type_: Some(JsonType::Boolean.into()),
-            ..Default::default()
-        })
+        Ok(type_schema(JsonType::Boolean))
+    }
+
+    fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+        type_schema(JsonType::Boolean)
     }
 }
 
@@ -4556,10 +4566,7 @@ impl ToJsonSchema for () {
 
 /// The schema `{"type": "null"}`.
 fn null_schema() -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::Null.into()),
-        ..Default::default()
-    }
+    type_schema(JsonType::Null)
 }
 
 /// `schema` widened to also accept `null`.
