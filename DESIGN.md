@@ -3370,10 +3370,12 @@ Serde's representations, variants in declaration order.
   because its definition also serves the positions serde reads directly, where an integer is an error.
 - **Wrapped payloads.** A newtype or transparent struct has its field's flattened schema under
   `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.
-  An `Option` there has its inner type's: what serde reads is an object, never `null`. The exception is a
-  flattened newtype over an `Option`, which serde reads as `None` when the inner type does not match; the
-  schema requires the inner type, as the derive sees an `Option` only in the field's own type. An internally
-  tagged unit payload allows no key but the tag, as serde does.
+  An `Option` there has its inner type's: what serde reads is an object, never `null`. It has its keys too, so
+  a newtype over an `Option` of an externally tagged enum, flattened beside a map, is a `FlattenKeyOrder`
+  error, as the enum itself is. The exception to the inner type's schema is a flattened newtype over an
+  `Option`, which serde reads as `None` when the inner type does not match; the schema requires the inner
+  type, as the derive sees an `Option` only in the field's own type. An internally tagged unit payload allows
+  no key but the tag, as serde does.
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve

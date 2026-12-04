@@ -1158,3 +1158,77 @@ fn a_flattened_newtype_of_a_struct_merges_into_its_parent() {
         &[true, false, false],
     );
 }
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionExternal(Option<ExternalKOrJ>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideNewtypeOptionExternal {
+    x: u8,
+    #[serde(flatten)]
+    inner: NewtypeOptionExternal,
+}
+
+#[test]
+fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_agrees_where_expressible() {
+    assert_agrees_where_expressible::<DeniesBesideNewtypeOptionExternal>(
+        &[
+            json!({"x": 1, "K": 1}),
+            json!({"x": 1, "J": 1}),
+            json!({"x": 1, "K": 1, "J": 1}),
+            json!({"x": 1, "K": 1, "zz": 1}),
+        ],
+        &[true, true, false, false],
+    );
+}
+
+#[test]
+fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_is_an_error_in_openapi_30() {
+    let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
+        generated::<DeniesBesideNewtypeOptionExternal>(TargetDialect::OpenApi30);
+    assert!(
+        matches!(
+            actual.as_ref().map_err(Vec::as_slice),
+            Err([ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }])
+                if keyword == "unevaluatedProperties"
+        ),
+        "{actual:?}"
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeOptionExternalBesideMap {
+    #[serde(flatten)]
+    inner: NewtypeOptionExternal,
+    #[serde(flatten)]
+    rest: BTreeMap<String, u8>,
+}
+
+// The map may read the enum's keys too, as beside the enum itself. Drafts 4-7 and OpenAPI 3.0 also
+// report the parent's `unevaluatedProperties`, which they lack.
+#[test]
+fn a_newtype_over_an_optional_external_enum_beside_a_map_is_a_key_order_error() {
+    let expected: Vec<ReverseCodeGenError> = vec![ReverseCodeGenError::FlattenKeyOrder {
+        parent: "NewtypeOptionExternalBesideMap".to_string(),
+        field: "inner".to_string(),
+        keys: vec!["J".to_string(), "K".to_string()],
+    }];
+    for target in EVERY_TARGET.into_iter().chain([TargetDialect::OpenApi30]) {
+        let actual: Vec<ReverseCodeGenError> = generated::<NewtypeOptionExternalBesideMap>(target)
+            .expect_err("key order")
+            .into_iter()
+            .filter(|error: &ReverseCodeGenError| {
+                !matches!(
+                    error,
+                    ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }
+                        if keyword == "unevaluatedProperties"
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual, "{target:?}");
+    }
+}
