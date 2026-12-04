@@ -3364,6 +3364,10 @@ Serde's representations, variants in declaration order.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags.
+  On the flattened view of an internally tagged enum it is also any unsigned integer past the named
+  variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
+  index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
+  because its definition also serves the positions serde reads directly, where an integer is an error.
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve
