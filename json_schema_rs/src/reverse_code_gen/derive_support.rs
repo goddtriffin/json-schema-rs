@@ -53,7 +53,7 @@ pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(
         .take_while(|visited: &&[&'static str]| visited[0] == FORWARDED)
         .any(|visited: &[&'static str]| visited == entry);
     if holds_itself {
-        return FlattenedKeys::NONE;
+        return FlattenedKeys::ENDLESS;
     }
     let depth: usize = visiting.len();
     visiting.extend(entry);
@@ -332,10 +332,18 @@ pub struct FlattenedKeys {
     /// `#[serde(flatten)]` from the whole map, ignoring the keys it does not read unless
     /// `denies`: its `allOf` part then leaves them to the parent.
     pub reads_whole: bool,
-    /// Whether serde may read the type without reading every key its schema names: an `Option`
-    /// reads `None` when its type rejects the map, and so does one flattened inside the type, at
-    /// any depth.
+    /// Whether a field flattened inside the type, at any depth, is [`FlattenedKeys::optional`], so
+    /// serde may read the type without reading every key its schema names.
     pub lenient: bool,
+    /// Whether serde reads the type as an `Option`, itself or inside a `Box`, a newtype, a
+    /// transparent struct or a `from` type: it gives `None` when the inner type rejects the map.
+    /// The payload of an internally tagged or untagged newtype variant is never `None`, as serde
+    /// reads it from a value that is there.
+    pub optional: bool,
+    /// Whether the type holds itself with no struct or enum between, so that serde, reading it
+    /// from a map, never ends: not even an `Option` gives `None`. Meaningful only in the keys of
+    /// a type read on its own, as a type on the way may also end the walk of one that holds it.
+    pub endless: bool,
 }
 
 impl FlattenedKeys {
@@ -348,6 +356,15 @@ impl FlattenedKeys {
         closed: false,
         reads_whole: false,
         lenient: false,
+        optional: false,
+        endless: false,
+    };
+
+    /// A type that holds itself, where the walk ends.
+    pub const ENDLESS: FlattenedKeys = {
+        let mut keys: FlattenedKeys = FlattenedKeys::NONE;
+        keys.endless = true;
+        keys
     };
 }
 
@@ -363,9 +380,9 @@ pub struct FirstOnlyKeys {
     pub keys: BTreeSet<&'static str>,
 }
 
-/// The [`FirstOnlyKeys`] of the flattened field `flatten`, whose type takes `keys`, beside the
+/// The [`FirstOnlyKeys`] of the flattened field `field`, whose type takes `keys`, beside the
 /// keys `taken` before it: the field itself when it is an externally tagged enum, and the enums
-/// nested inside it unless the field is an `Option`, each left with the keys not `taken`, and
+/// nested inside it unless the field is [`FlattenedKeys::optional`], each left with the keys not `taken`, and
 /// dropped when fewer than two remain (one key leaves no choice to the order).
 ///
 /// A nested enum takes its key from the type's own copy of the map, so the order decides only
@@ -373,11 +390,10 @@ pub struct FirstOnlyKeys {
 /// parent reads either order. The field's own enum takes its key from this map, which changes
 /// what the other readers see, `Option` or not.
 fn first_only_within(
-    flatten: &FlattenSpec,
+    field: &str,
     keys: &FlattenedKeys,
     taken: impl Fn(&str) -> bool,
 ) -> Vec<FirstOnlyKeys> {
-    let field: &str = flatten.field;
     let left = |candidates: &mut dyn Iterator<Item = &'static str>| -> BTreeSet<&'static str> {
         candidates.filter(|key: &&str| !taken(key)).collect()
     };
@@ -388,7 +404,7 @@ fn first_only_within(
             keys: left(&mut keys.keys.iter().copied()),
         });
     }
-    for inner in keys.nested.iter().filter(|_| !flatten.optional) {
+    for inner in keys.nested.iter().filter(|_| !keys.optional) {
         found.push(FirstOnlyKeys {
             field: format!("{field}.{}", inner.field),
             keys: left(&mut inner.keys.iter().copied()),
@@ -431,7 +447,7 @@ pub fn object_flattened_keys(
 /// keys its own fields and its earlier flattened fields take. An `Option` field passes up none:
 /// each of its enums, its own included, takes its key from the object's copy of the map, where
 /// the order decides only whether the field reads, and serde gives it `None` when it does not.
-/// The `bool` is whether a flattened field is an `Option` or [`FlattenedKeys::lenient`].
+/// The `bool` is the object's [`FlattenedKeys::lenient`].
 fn object_nested(
     visiting: &mut Vec<&'static str>,
     spec: &ObjectSpec,
@@ -447,9 +463,9 @@ fn object_nested(
     let mut lenient: bool = false;
     for flatten in spec.flattens {
         let keys: FlattenedKeys = (flatten.keys)(visiting);
-        lenient |= flatten.optional || keys.lenient;
-        if !flatten.optional {
-            nested.extend(first_only_within(flatten, &keys, |key: &str| {
+        lenient |= keys.optional || keys.lenient;
+        if !keys.optional {
+            nested.extend(first_only_within(flatten.field, &keys, |key: &str| {
                 taken.contains(key)
             }));
         }
@@ -560,14 +576,11 @@ pub fn enum_flattened_keys(
 pub struct FlattenSpec {
     /// The field's Rust name, for errors.
     pub field: &'static str,
-    /// The field type's `ToJsonSchema::json_schema_flattened` (one `Option` stripped).
+    /// The field type's `ToJsonSchema::json_schema_flattened`.
     pub schema: SchemaFn,
     /// The field type's `ToJsonSchema::json_schema_flattened_keys`: the keys serde takes out
-    /// of the parent's map when it reads the field.
+    /// of the parent's map when it reads the field, and whether it is an `Option`.
     pub keys: fn(&mut Vec<&'static str>) -> FlattenedKeys,
-    /// Whether the field is an `Option`: serde reads `None` when its keys do not match, so
-    /// none of them is required.
-    pub optional: bool,
 }
 
 /// The object a derived struct (or struct variant) deserializes from.
@@ -694,9 +707,10 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         // (a struct that flattens takes none of its own).
         let taken_keys: FlattenedKeys = (flatten.keys)(&mut Vec::new());
         let keys: &[&str] = taken_keys.keys;
+        let optional: bool = taken_keys.optional && !taken_keys.endless;
         let index: usize = reads.len();
         first_only.extend(
-            first_only_within(flatten, &taken_keys, |key: &str| taken.contains(key))
+            first_only_within(flatten.field, &taken_keys, |key: &str| taken.contains(key))
                 .into_iter()
                 .map(|seen: FirstOnlyKeys| (index, seen)),
         );
@@ -721,12 +735,12 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             }
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
-            parts.push(flattened_part(inner, flatten.optional));
+            parts.push(flattened_part(inner, optional));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
         reads.push(Reads::of_merged(&inner));
-        if flatten.optional && leftovers_unjudged(spec, index, keys) {
+        if optional && leftovers_unjudged(spec, index, keys) {
             unnamed = merge_unnamed(unnamed, merge_optional(&mut properties, inner));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
@@ -735,7 +749,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         moved_checks.extend(inner_checks);
         // serde gives an `Option` field `None` when its keys are missing or its type rejects
         // them: none is required, and its checks and closures reject nothing.
-        if !flatten.optional {
+        if !optional {
             never |= merge_required(&mut required, inner.required.take(), &taken);
             presence.extend(inner_presence);
             closures.extend(inner_closures);
@@ -743,7 +757,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
                 closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
             }
         }
-        let lenient: bool = flatten.optional || taken_keys.lenient;
+        let lenient: bool = optional || taken_keys.lenient;
         merge_properties(&mut properties, inner.properties, lenient, &taken);
         taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
@@ -1257,6 +1271,15 @@ fn open_unless_typed(unnamed: Unnamed) -> Unnamed {
 #[cfg(test)]
 pub(super) fn no_keys(_: &mut Vec<&'static str>) -> FlattenedKeys {
     FlattenedKeys::NONE
+}
+
+/// [`no_keys`] of an `Option`.
+#[cfg(test)]
+pub(super) fn no_keys_of_an_option(_: &mut Vec<&'static str>) -> FlattenedKeys {
+    FlattenedKeys {
+        optional: true,
+        ..FlattenedKeys::NONE
+    }
 }
 
 /// The schema a flattened position (a `#[serde(flatten)]` field, an internally tagged newtype's
@@ -2799,7 +2822,8 @@ mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys,
         NumberLiteral, ObjectSpec, VariantKeys, VariantReads, doc_description, enum_flattened_keys,
-        no_keys, object_flattened_keys, object_properties, object_schema, value_enum_keywords,
+        no_keys, no_keys_of_an_option, object_flattened_keys, object_properties, object_schema,
+        value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::SchemaGenerator;
@@ -3147,7 +3171,6 @@ mod tests {
             field: "f",
             schema: closed_object,
             keys: no_keys,
-            optional: false,
         }]);
         assert_eq!(expected, actual);
     }
@@ -3159,7 +3182,6 @@ mod tests {
             field: "f",
             schema: open_object,
             keys: no_keys,
-            optional: false,
         }]);
         assert_eq!(expected, actual);
     }
@@ -3179,8 +3201,7 @@ mod tests {
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
             schema: closed_object,
-            keys: no_keys,
-            optional: true,
+            keys: no_keys_of_an_option,
         }]);
         assert_eq!(expected, actual);
     }
@@ -3203,13 +3224,11 @@ mod tests {
                 field: "f",
                 schema: string_map,
                 keys: no_keys,
-                optional: false,
             },
             FlattenSpec {
                 field: "f",
                 schema: integer_map,
                 keys: no_keys,
-                optional: false,
             },
         ]);
         assert_eq!(expected, actual);
@@ -3284,7 +3303,6 @@ mod tests {
         field: "f",
         schema: a_or_b,
         keys: first_of_a_or_b,
-        optional: false,
     }];
 
     #[test]
@@ -3316,13 +3334,11 @@ mod tests {
                 field: "f",
                 schema: a_or_b,
                 keys: first_of_a_or_b,
-                optional: false,
             },
             FlattenSpec {
                 field: "f",
                 schema: closed_object,
                 keys: no_keys,
-                optional: false,
             },
         ];
         let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = vec![
@@ -3350,7 +3366,6 @@ mod tests {
         field: "e",
         schema: a_or_b,
         keys: first_of_a_or_b,
-        optional: false,
     }];
 
     /// The keys of [`P_SPEC`].
@@ -3366,7 +3381,6 @@ mod tests {
             field: "p",
             schema: a_or_b,
             keys: p_keys,
-            optional: false,
         }],
         closed: true,
         denies: false,
@@ -3380,14 +3394,12 @@ mod tests {
             FlattenSpec {
                 field: "next",
                 schema: a_or_b,
-                keys: c_keys,
-                optional: true,
+                keys: optional_c_keys,
             },
             FlattenSpec {
                 field: "e",
                 schema: a_or_b,
                 keys: first_of_a_or_b,
-                optional: false,
             },
         ],
         closed: true,
@@ -3397,6 +3409,14 @@ mod tests {
     /// The keys of [`C_SPEC`].
     fn c_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
         object_flattened_keys(visiting, "C", &C_SPEC)
+    }
+
+    /// The keys of an `Option` of [`C_SPEC`].
+    fn optional_c_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+        FlattenedKeys {
+            optional: true,
+            ..c_keys(visiting)
+        }
     }
 
     /// The nested enum `field`, seeing `a` and `b`.
@@ -3451,13 +3471,11 @@ mod tests {
                 field: "q",
                 schema: a_or_b,
                 keys: q_keys,
-                optional: false,
             },
             FlattenSpec {
                 field: "f",
                 schema: closed_object,
                 keys: no_keys,
-                optional: false,
             },
         ];
         fn q_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {

@@ -1213,6 +1213,8 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             closed: false,
             reads_whole: false,
             lenient: false,
+            optional: false,
+            endless: false,
         }
     }
 }
@@ -1389,13 +1391,16 @@ fn object_spec<'a>(
             continue;
         }
         if serde_has(&field.attrs, "flatten")? {
-            let optional: bool = is_option_type(&field.ty);
-            let ty: Type = if let Some(with) = field_str_attr(field, "with")? {
-                parse_with(field, &with)?
-            } else if optional {
-                optional_inner_type(&field.ty).clone()
-            } else {
-                field.ty.clone()
+            let ty: Type = match field_str_attr(field, "with")? {
+                Some(with) => {
+                    let with: Type = parse_with(field, &with)?;
+                    if is_option_type(&field.ty) {
+                        syn::parse_quote!(::core::option::Option<#with>)
+                    } else {
+                        with
+                    }
+                }
+                None => field.ty.clone(),
             };
             let ty: Type = replace_self(&ty, name);
             let field_name: String = field
@@ -1407,7 +1412,6 @@ fn object_spec<'a>(
                     field: #field_name,
                     schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
                     keys: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
-                    optional: #optional,
                 }
             });
             continue;
@@ -1661,13 +1665,17 @@ fn expand_newtype_to_json_schema(
         schema
     };
     // A newtype that holds itself ends the walk there.
+    let support: TokenStream2 = support();
     let flattened_keys: TokenStream2 = quote! {
         let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
         if visiting.contains(&id) {
-            return __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys::NONE;
+            return #support::FlattenedKeys::ENDLESS;
         }
         visiting.push(id);
-        <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting)
+        let keys: #support::FlattenedKeys =
+            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting);
+        visiting.pop();
+        keys
     };
     Ok(named_type_impl(
         name,

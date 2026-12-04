@@ -8,8 +8,8 @@
 //! schema, for the model (`schema()`) and the target document (`to_value()`) alike.
 
 use json_schema_rs::{
-    GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, Schema, SchemaGenerator,
-    TargetDialect, ToJsonSchema,
+    GeneratedSchema, Nullable, ReverseCodeGenError, ReverseCodeGenSettings, Schema,
+    SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
@@ -1554,4 +1554,412 @@ fn openapi_30_joins_both_schemas_of_the_key() {
     let expected: Value = json!({"type": "string"});
     let actual: &Value = &schema["properties"]["kind"]["allOf"][1];
     assert_eq!(&expected, actual);
+}
+
+// --- An `Option` anywhere in a flattened field's type reads as one the field names itself ---
+
+/// An `Option` of `$inner`, and every type serde reads as one.
+macro_rules! options_of {
+    ($module:ident, $inner:ty) => {
+        mod $module {
+            use super::*;
+
+            pub type Inner = $inner;
+            pub type Alias = Option<$inner>;
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[expect(dead_code)]
+            pub struct Newtype(Option<$inner>);
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[expect(dead_code)]
+            pub struct NewtypeOfBox(Box<Option<Box<$inner>>>);
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[serde(transparent)]
+            #[expect(dead_code)]
+            pub struct Transparent {
+                inner: Option<$inner>,
+            }
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[expect(dead_code)]
+            pub struct NewtypeOfTransparent(Transparent);
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[serde(from = "Option<Inner>")]
+            pub struct From;
+
+            impl std::convert::From<Option<Inner>> for From {
+                fn from(_: Option<Inner>) -> Self {
+                    From
+                }
+            }
+
+            #[derive(Deserialize, ToJsonSchema)]
+            #[serde(try_from = "Newtype")]
+            pub struct TryFrom;
+
+            impl std::convert::TryFrom<Newtype> for TryFrom {
+                type Error = String;
+
+                fn try_from(_: Newtype) -> Result<Self, Self::Error> {
+                    Ok(TryFrom)
+                }
+            }
+        }
+    };
+}
+
+options_of!(optional_struct, NumK);
+options_of!(optional_external, ExternalKOrJ);
+options_of!(optional_flattening, FlatteningKOrJ);
+options_of!(optional_internal, TaggedNumK);
+options_of!(optional_untagged, UntaggedAB);
+options_of!(optional_map, BTreeMap<String, u8>);
+
+/// What serde and a target's document say of each instance, or the errors the target reports.
+type Verdicts = Result<(Vec<bool>, Vec<bool>, String), Vec<ReverseCodeGenError>>;
+
+/// The [`Verdicts`] on each target of `T`, whose fields are all read by serde.
+fn verdicts<T: ToJsonSchema + for<'de> Deserialize<'de>>(instances: &[Value]) -> Vec<Verdicts> {
+    let serde: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| T::deserialize(instance).is_ok())
+        .collect();
+    EVERY_TARGET
+        .into_iter()
+        .chain([TargetDialect::OpenApi30])
+        .map(|target: TargetDialect| {
+            generated::<T>(target).map(|generated: GeneratedSchema| {
+                let model: Schema = Schema::from(generated.schema().clone());
+                (
+                    serde.clone(),
+                    accepts(&model, instances),
+                    generated.to_value().to_string(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The [`verdicts`] of every kind of parent that flattens a `$ty`.
+macro_rules! parents_of {
+    ($ty:ty) => {{
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct Open {
+            x: u8,
+            #[serde(flatten)]
+            inner: $ty,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code)]
+        struct Denies {
+            x: u8,
+            #[serde(flatten)]
+            inner: $ty,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct BesideMap {
+            x: u8,
+            #[serde(flatten)]
+            inner: $ty,
+            #[serde(flatten)]
+            rest: BTreeMap<String, Value>,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code)]
+        struct DeniesBesideMap {
+            #[serde(flatten)]
+            inner: $ty,
+            #[serde(flatten)]
+            rest: BTreeMap<String, Value>,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct AfterReader {
+            #[serde(flatten)]
+            text: TextK,
+            #[serde(flatten)]
+            inner: $ty,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct BeforeReader {
+            #[serde(flatten)]
+            inner: $ty,
+            #[serde(flatten)]
+            x: SecondX,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[expect(dead_code)]
+        struct Nested {
+            #[serde(flatten)]
+            open: Open,
+            #[serde(flatten)]
+            rest: BTreeMap<String, Value>,
+        }
+        #[derive(Deserialize, ToJsonSchema)]
+        #[serde(tag = "outer")]
+        #[expect(dead_code)]
+        enum InVariant {
+            V {
+                #[serde(flatten)]
+                inner: $ty,
+            },
+        }
+        let instances: Vec<Value> = flattened_instances();
+        [
+            verdicts::<Open>(&instances),
+            verdicts::<Denies>(&instances),
+            verdicts::<BesideMap>(&instances),
+            verdicts::<DeniesBesideMap>(&instances),
+            verdicts::<AfterReader>(&instances),
+            verdicts::<BeforeReader>(&instances),
+            verdicts::<Nested>(&instances),
+            verdicts::<InVariant>(&instances),
+        ]
+    }};
+}
+
+/// Objects that each type of [`options_of`] reads, reads as `None`, or leaves in part.
+fn flattened_instances() -> Vec<Value> {
+    let mut instances: Vec<Value> = Vec::new();
+    for inner in [
+        json!({}),
+        json!({"k": 1}),
+        json!({"k": "s"}),
+        json!({"K": 1}),
+        json!({"K": "s"}),
+        json!({"J": 1, "K": "s"}),
+        json!({"t": "A", "k": 1}),
+        json!({"t": "B"}),
+        json!({"a": 1}),
+        json!({"b": "s"}),
+        json!({"z": 300}),
+    ] {
+        for with in [json!({}), json!({"x": 1}), json!({"outer": "V"})] {
+            let mut instance: Value = inner.clone();
+            if let (Value::Object(instance), Value::Object(with)) = (&mut instance, with) {
+                instance.extend(with);
+            }
+            instances.push(instance);
+        }
+    }
+    instances
+}
+
+/// Asserts that every parent of each type in `$module` has the schema, the errors and serde's
+/// verdicts of the parent whose field names the `Option` itself.
+macro_rules! assert_reads_as_an_option {
+    ($module:ident) => {{
+        let expected: [Vec<Verdicts>; 8] = parents_of!(Option<$module::Inner>);
+        assert_eq!(expected, parents_of!($module::Alias), "alias");
+        assert_eq!(expected, parents_of!(Box<$module::Alias>), "box");
+        assert_eq!(expected, parents_of!(Option<$module::Alias>), "option");
+        assert_eq!(expected, parents_of!(Nullable<$module::Inner>), "nullable");
+        assert_eq!(expected, parents_of!($module::Newtype), "newtype");
+        assert_eq!(expected, parents_of!($module::NewtypeOfBox), "boxes");
+        assert_eq!(expected, parents_of!($module::Transparent), "transparent");
+        assert_eq!(
+            expected,
+            parents_of!($module::NewtypeOfTransparent),
+            "newtype of transparent"
+        );
+        assert_eq!(expected, parents_of!($module::From), "from");
+        assert_eq!(expected, parents_of!($module::TryFrom), "try_from");
+    }};
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_struct);
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_external);
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_flattening);
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_internal);
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_untagged);
+}
+
+#[test]
+fn a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option() {
+    assert_reads_as_an_option!(optional_map);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensNewtypeNumK {
+    x: i64,
+    #[serde(flatten)]
+    inner: NewtypeNumK,
+}
+
+#[test]
+fn a_flattened_newtype_over_an_option_accepts_an_object_without_its_keys() {
+    assert_agrees::<FlattensNewtypeNumK>(
+        &[
+            json!({"x": 1}),
+            json!({"x": 1, "k": 1}),
+            json!({"x": 1, "k": "s"}),
+            json!({"k": 1}),
+        ],
+        &[true, true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensBoxedOption {
+    x: i64,
+    #[serde(flatten)]
+    inner: Box<Option<NumK>>,
+}
+
+#[test]
+fn a_flattened_boxed_option_accepts_an_object_without_its_keys() {
+    assert_agrees::<FlattensBoxedOption>(
+        &[json!({"x": 1}), json!({"x": 1, "k": 1}), json!({"k": 1})],
+        &[true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensFromOptionMap {
+    x: i64,
+    #[serde(flatten)]
+    inner: optional_map::From,
+}
+
+#[test]
+fn a_flattened_type_read_from_an_optional_map_accepts_any_value() {
+    assert_agrees::<FlattensFromOptionMap>(
+        &[
+            json!({"x": 1}),
+            json!({"x": 1, "k": 1}),
+            json!({"x": 1, "k": "s"}),
+            json!({"k": 1}),
+        ],
+        &[true, true, true, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeFlatteningKOrJ(Option<FlatteningKOrJ>);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeFlatteningBesideMap {
+    #[serde(flatten)]
+    n: NewtypeFlatteningKOrJ,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+// serde gives `None` when the first key does not match, so the order decides nothing.
+#[test]
+fn a_newtype_over_an_optional_flattening_struct_beside_a_map_accepts_either_key_order() {
+    assert_agrees_on::<NewtypeFlatteningBesideMap>(
+        &UNEVALUATED_TARGETS,
+        &[
+            json!({"J": 1, "K": "s"}),
+            json!({"K": "s", "J": 1}),
+            json!({"z": 1}),
+        ],
+        &[true, true, true],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OverriddenOption {
+    x: i64,
+    #[serde(flatten)]
+    #[json_schema(with = "NumK")]
+    inner: Option<SecondX>,
+}
+
+#[test]
+fn a_flattened_option_with_the_schema_of_another_type_requires_none_of_its_keys() {
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "k": true,
+            "x": {"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX}
+        },
+        "required": ["x"],
+        "additionalProperties": false
+    });
+    let actual: Value = generated::<OverriddenOption>(TargetDialect::Draft202012)
+        .expect("schema")
+        .to_value();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedOptionalNumK {
+    A(NewtypeNumK),
+}
+
+// serde reads the payload from a value that is there, so it is never `None`.
+#[test]
+fn a_later_enum_payload_that_is_a_newtype_over_an_option_judges_the_key_too() {
+    assert_pair_agrees!(
+        TextK,
+        TaggedOptionalNumK,
+        &[json!({"t": "A", "k": "A"}), json!({"t": "A", "k": 1})],
+        &[false, false]
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesAllButK {
+    k: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct NewtypeDeniesAllButK(DeniesAllButK);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(flatten_single_entry)]
+#[expect(dead_code)]
+enum OnlyNewtypeDenies {
+    A(NewtypeDeniesAllButK),
+}
+
+#[test]
+fn a_flattened_enum_whose_payload_is_a_newtype_denies_the_keys_the_payload_denies() {
+    assert_pair_agrees!(
+        OnlyNewtypeDenies,
+        SecondX,
+        &[json!({"k": 1, "x": 1}), json!({"k": 1})],
+        &[false, false]
+    );
 }
