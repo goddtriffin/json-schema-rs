@@ -1287,7 +1287,9 @@ fn forwarded_type(name: &Ident, attrs: &[Attribute]) -> SynResult<Option<Type>> 
 
 /// The one read field of a `#[serde(transparent)]` struct: serde reads the struct as that
 /// field, so it is a newtype of the field's type (a named type carrying the container's
-/// constraints and annotations).
+/// constraints and annotations). It is picked as `serde_derive`'s `check_transparent` picks it,
+/// with its errors: the one field that is not `skip` / `skip_deserializing`, has no field-level
+/// `default` and is not a `PhantomData`. serde fills every other field from its default.
 fn transparent_field(
     name: &Ident,
     attrs: &[Attribute],
@@ -1299,21 +1301,59 @@ fn transparent_field(
     let syn::Data::Struct(data_struct) = data else {
         return Err(Error::new_spanned(
             name,
-            "#[serde(transparent)] applies to structs only",
+            "#[serde(transparent)] is not allowed on an enum",
         ));
     };
-    for field in &data_struct.fields {
-        if !serde_skipped(&field.attrs)? {
-            return Ok(Some(Field {
-                ty: replace_self(&field.ty, name),
-                ..field.clone()
-            }));
-        }
+    if matches!(data_struct.fields, Fields::Unit) {
+        return Err(Error::new_spanned(
+            name,
+            "#[serde(transparent)] is not allowed on a unit struct",
+        ));
     }
-    Err(Error::new_spanned(
-        name,
-        "#[serde(transparent)] needs one field that is not skipped",
-    ))
+    let mut read: Option<&Field> = None;
+    for field in &data_struct.fields {
+        if !serde_reads_transparent(field)? {
+            continue;
+        }
+        if read.is_some() {
+            return Err(Error::new_spanned(
+                name,
+                "#[serde(transparent)] requires struct to have at most one transparent field",
+            ));
+        }
+        read = Some(field);
+    }
+    let Some(field) = read else {
+        return Err(Error::new_spanned(
+            name,
+            "#[serde(transparent)] requires at least one field that is neither skipped nor has a \
+             default",
+        ));
+    };
+    Ok(Some(Field {
+        ty: replace_self(&field.ty, name),
+        ..field.clone()
+    }))
+}
+
+/// Whether serde can read a `transparent` struct as `field` (`serde_derive`'s `allow_transparent`
+/// for `Deserialize`). A container `default` does not count: serde gives it to no field here.
+fn serde_reads_transparent(field: &Field) -> SynResult<bool> {
+    // serde matches the last path segment by name, through invisible groups only.
+    let mut ty: &Type = &field.ty;
+    while let Type::Group(syn::TypeGroup { elem, .. }) = ty {
+        ty = elem;
+    }
+    if let Type::Path(path) = ty
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment: &syn::PathSegment| segment.ident == "PhantomData")
+    {
+        return Ok(false);
+    }
+    Ok(!serde_skipped(&field.attrs)? && !serde_has(&field.attrs, "default")?)
 }
 
 /// The `READS_ABSENT` of a type serde reads as `ty`.
@@ -2425,8 +2465,11 @@ mod tests {
 
     #[test]
     fn transparent_without_a_read_field_is_an_error() {
-        let expected: Option<String> =
-            Some("#[serde(transparent)] needs one field that is not skipped".to_string());
+        let expected: Option<String> = Some(
+            "#[serde(transparent)] requires at least one field that is neither skipped nor \
+                 has a default"
+                .to_string(),
+        );
         let actual: Option<String> =
             expansion_error("#[serde(transparent)] struct S { #[serde(skip)] a: i32 }");
         assert_eq!(expected, actual);
@@ -2435,8 +2478,71 @@ mod tests {
     #[test]
     fn transparent_enum_is_an_error() {
         let expected: Option<String> =
-            Some("#[serde(transparent)] applies to structs only".to_string());
+            Some("#[serde(transparent)] is not allowed on an enum".to_string());
         let actual: Option<String> = expansion_error("#[serde(transparent)] enum E { A }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_unit_struct_is_an_error() {
+        let expected: Option<String> =
+            Some("#[serde(transparent)] is not allowed on a unit struct".to_string());
+        let actual: Option<String> = expansion_error("#[serde(transparent)] struct S;");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_without_a_field_that_serde_reads_is_an_error() {
+        let no_read_field: String =
+            "#[serde(transparent)] requires at least one field that is neither skipped nor has a \
+             default"
+                .to_string();
+        let expected: Vec<Option<String>> = vec![Some(no_read_field); 7];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S {}",
+            "#[serde(transparent)] struct S();",
+            "#[serde(transparent)] struct S { #[serde(skip_deserializing)] a: i32 }",
+            "#[serde(transparent)] struct S { #[serde(default)] a: i32 }",
+            r#"#[serde(transparent)] struct S { #[serde(default = "f")] a: i32 }"#,
+            "#[serde(transparent)] struct S { a: PhantomData<i32> }",
+            "#[serde(transparent, default)] struct S(#[serde(default)] i32, std::marker::PhantomData<u8>);",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_with_two_fields_that_serde_reads_is_an_error() {
+        let two_read_fields: String =
+            "#[serde(transparent)] requires struct to have at most one transparent field"
+                .to_string();
+        let expected: Vec<Option<String>> = vec![Some(two_read_fields); 3];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S { a: i32, b: i32 }",
+            "#[serde(transparent)] struct S(i32, #[serde(skip_serializing)] i32);",
+            "#[serde(transparent, default)] struct S { #[serde(default)] a: i32, b: i32, c: i32 }",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_with_one_field_that_serde_reads_expands() {
+        let expected: Vec<Option<String>> = vec![None; 5];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S { #[serde(default)] a: i32, b: i32 }",
+            "#[serde(transparent)] struct S { #[serde(skip)] a: i32, b: i32 }",
+            "#[serde(transparent)] struct S(PhantomData<i32>, i32);",
+            "#[serde(transparent)] struct S { a: core::marker::PhantomData<i32>, b: i32 }",
+            "#[serde(transparent, default)] struct S { a: i32 }",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
         assert_eq!(expected, actual);
     }
 
