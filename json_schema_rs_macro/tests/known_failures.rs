@@ -41,28 +41,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #537: a transparent struct is read as its one field without a default ---
-
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(transparent)]
-#[expect(dead_code)]
-struct TransparentBesideDefault {
-    #[serde(default)]
-    a: String,
-    b: u8,
-}
-
-#[test]
-fn a_transparent_struct_has_the_schema_of_its_field_without_a_default() {
-    known_failure(537, || {
-        let instance: Value = json!(1);
-        let schema: Schema = Schema::from(TransparentBesideDefault::json_schema().expect("schema"));
-        let expected: bool = TransparentBesideDefault::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #543: a flattened untagged enum whose payload is the type being generated ---
 
 #[derive(Deserialize, ToJsonSchema)]

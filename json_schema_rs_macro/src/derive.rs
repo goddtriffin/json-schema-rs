@@ -1287,7 +1287,11 @@ fn forwarded_type(name: &Ident, attrs: &[Attribute]) -> SynResult<Option<Type>> 
 
 /// The one read field of a `#[serde(transparent)]` struct: serde reads the struct as that
 /// field, so it is a newtype of the field's type (a named type carrying the container's
-/// constraints and annotations).
+/// constraints and annotations). It is picked as `serde_derive`'s `check_transparent` picks it:
+/// the one field that is not `skip` / `skip_deserializing`, has no field-level `default` and is
+/// not a `PhantomData`. serde fills every other field from its default. Where no field or more
+/// than one qualifies, serde's `Deserialize` derive rejects the type itself, and a type without
+/// `Deserialize` is valid serde: the first field that is not skipped is read then.
 fn transparent_field(
     name: &Ident,
     attrs: &[Attribute],
@@ -1302,18 +1306,53 @@ fn transparent_field(
             "#[serde(transparent)] applies to structs only",
         ));
     };
+    let mut read: Vec<&Field> = Vec::new();
     for field in &data_struct.fields {
-        if !serde_skipped(&field.attrs)? {
-            return Ok(Some(Field {
-                ty: replace_self(&field.ty, name),
-                ..field.clone()
-            }));
+        if serde_reads_transparent(field)? {
+            read.push(field);
         }
     }
-    Err(Error::new_spanned(
-        name,
-        "#[serde(transparent)] needs one field that is not skipped",
-    ))
+    let field: &Field = if let [field] = read.as_slice() {
+        field
+    } else {
+        let mut first_kept: Option<&Field> = None;
+        for field in &data_struct.fields {
+            if !serde_skipped(&field.attrs)? {
+                first_kept = Some(field);
+                break;
+            }
+        }
+        first_kept.ok_or_else(|| {
+            Error::new_spanned(
+                name,
+                "#[serde(transparent)] needs one field that is not skipped",
+            )
+        })?
+    };
+    Ok(Some(Field {
+        ty: replace_self(&field.ty, name),
+        ..field.clone()
+    }))
+}
+
+/// Whether serde can read a `transparent` struct as `field` (`serde_derive`'s `allow_transparent`
+/// for `Deserialize`). A container `default` does not count: serde gives it to no field here.
+fn serde_reads_transparent(field: &Field) -> SynResult<bool> {
+    // serde matches the last path segment by name, through invisible groups only.
+    let mut ty: &Type = &field.ty;
+    while let Type::Group(syn::TypeGroup { elem, .. }) = ty {
+        ty = elem;
+    }
+    if let Type::Path(path) = ty
+        && path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment: &syn::PathSegment| segment.ident == "PhantomData")
+    {
+        return Ok(false);
+    }
+    Ok(!serde_skipped(&field.attrs)? && !serde_has(&field.attrs, "default")?)
 }
 
 /// The `READS_ABSENT` of a type serde reads as `ty`.
@@ -2424,11 +2463,20 @@ mod tests {
     }
 
     #[test]
-    fn transparent_without_a_read_field_is_an_error() {
-        let expected: Option<String> =
-            Some("#[serde(transparent)] needs one field that is not skipped".to_string());
-        let actual: Option<String> =
-            expansion_error("#[serde(transparent)] struct S { #[serde(skip)] a: i32 }");
+    fn transparent_without_a_field_that_is_not_skipped_is_an_error() {
+        let no_field: String =
+            "#[serde(transparent)] needs one field that is not skipped".to_string();
+        let expected: Vec<Option<String>> = vec![Some(no_field); 5];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S { #[serde(skip)] a: i32 }",
+            "#[serde(transparent)] struct S { #[serde(skip_deserializing)] a: i32 }",
+            "#[serde(transparent)] struct S {}",
+            "#[serde(transparent)] struct S();",
+            "#[serde(transparent)] struct S;",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
         assert_eq!(expected, actual);
     }
 
@@ -2437,6 +2485,42 @@ mod tests {
         let expected: Option<String> =
             Some("#[serde(transparent)] applies to structs only".to_string());
         let actual: Option<String> = expansion_error("#[serde(transparent)] enum E { A }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transparent_with_one_field_that_serde_reads_expands() {
+        let expected: Vec<Option<String>> = vec![None; 5];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S { #[serde(default)] a: i32, b: i32 }",
+            "#[serde(transparent)] struct S { #[serde(skip)] a: i32, b: i32 }",
+            "#[serde(transparent)] struct S(PhantomData<i32>, i32);",
+            "#[serde(transparent)] struct S { a: core::marker::PhantomData<i32>, b: i32 }",
+            "#[serde(transparent, default)] struct S { a: i32 }",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// serde's `Deserialize` derive rejects these, but a type that derives only `Serialize` (or
+    /// no serde trait) is valid, so the derive expands them, reading the first kept field.
+    #[test]
+    fn transparent_without_exactly_one_field_that_serde_reads_expands() {
+        let expected: Vec<Option<String>> = vec![None; 7];
+        let actual: Vec<Option<String>> = [
+            "#[serde(transparent)] struct S { #[serde(default)] a: i32 }",
+            r#"#[serde(transparent)] struct S { #[serde(default = "f")] a: i32 }"#,
+            "#[serde(transparent)] struct S { a: PhantomData<i32> }",
+            "#[serde(transparent, default)] struct S(#[serde(default)] i32, std::marker::PhantomData<u8>);",
+            "#[serde(transparent)] struct S { a: i32, b: i32 }",
+            "#[serde(transparent)] struct S(i32, #[serde(skip_serializing)] i32);",
+            "#[serde(transparent, default)] struct S { #[serde(default)] a: i32, b: i32, c: i32 }",
+        ]
+        .into_iter()
+        .map(expansion_error)
+        .collect();
         assert_eq!(expected, actual);
     }
 
