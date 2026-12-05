@@ -2936,9 +2936,16 @@ as a separate document.
   `DuplicateResourceId` naming both. An `$id` is never renamed. No surveyed type-to-schema generator handles
   this (schemars and pydantic pass them through, jsonschema-rs's bundler keeps one silently,
   json-everything never embeds `$id` types); validators (boon, ajv) reject them, and so do we.
-- **Hand-written resources.** `inline_subschema` embeds a schema with `$id` whole, at every use, and rewrites
-  no `$ref` inside an embedded resource (it resolves against that resource). A fragment-only `$id` starts no
-  resource and is hoisted like a schema without one; `https://x/y#` (empty fragment) starts one.
+- **Hand-written resources.** `inline_subschema` embeds a schema with `$id` whole and rewrites no `$ref`
+  inside an embedded resource (it resolves against that resource). A standalone that is itself a resource and
+  is used once is written in place, with the keys a field or variant sets on it (a doc comment, `deprecated`);
+  an equal one inlined again in the same scope makes it one `Inlined` definition that every use refers to, each
+  use's keys beside its `$ref`, since a second copy would declare its URI twice (the registry's
+  `DuplicateId`). A flattened position applies that definition whole (`allOf`), as it would the resource in
+  place, instead of copying its keys. Rejected: a `$ref` by URI from the second use (it dangles when the
+  first use is dropped or sits in another resource) and always a definition (it changes the document of
+  every single use). A fragment-only `$id` starts no resource and is hoisted like a schema without one;
+  `https://x/y#` (empty fragment) starts one.
 - **Duplicate anchors.** One walk of the finished document reports an anchor two schemas of one resource
   declare as `DuplicateAnchor`, with both places as JSON Pointers into the document the target gets (so on
   draft 4-7 they read `items/0`, `definitions/A`, not the model's `prefixItems/0`, `$defs/A`).

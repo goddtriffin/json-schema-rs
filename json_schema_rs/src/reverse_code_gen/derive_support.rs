@@ -1414,7 +1414,8 @@ pub(super) fn no_keys_of_an_option(_: &mut KeyWalk) -> FlattenedKeys {
 /// schema inside one by pointer or anchor), which is read as a copy of that schema so it merges as
 /// it would in place (a `$ref` to a closed body would reject the parent's keys). A copy that is
 /// itself such a `$ref` is read the same way, until a schema repeats. The copy's refs already point
-/// into the definitions, which stay.
+/// into the definitions, which stay. A `$ref` to a standalone resource
+/// ([`SchemaGenerator::names_inlined_resource`]) is kept, as the resource is applied whole.
 ///
 /// A body that is a plain object (see [`is_plain_object`]) or declares an identifier (see
 /// [`declares_identifier`]) is copied by [`refer_to_body`], so that no `$id` or anchor in it is
@@ -1429,6 +1430,10 @@ fn flattened_view(generator: &mut SchemaGenerator, mut schema: JsonSchema) -> Js
                 ..JsonSchema::default()
             })
         {
+            break;
+        }
+        // A standalone resource stays whole, as it would in place: the parent applies it.
+        if generator.names_inlined_resource(reference) {
             break;
         }
         let Some((index, pointer)) = generator.ref_target(reference, false) else {
@@ -2467,7 +2472,8 @@ pub struct EnumSpec {
 /// The `#[serde(untagged)]` variants, which serde tries after the tagged ones, follow that group
 /// under an `anyOf`. An untagged enum's branches sit under `anyOf`, or `oneOf` with
 /// `#[json_schema(one_of)]`; with `#[json_schema(flatten_single_entry)]`, a single branch that
-/// is no schema resource is the schema itself.
+/// is no schema resource (nor a `$ref` to one, [`SchemaGenerator::names_inlined_resource`]) is
+/// the schema itself.
 pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSchema {
     enum_schema_reading(generator, spec, None)
 }
@@ -2570,6 +2576,10 @@ fn enum_schema_reading(
     if flatten_single_entry
         && let [Schema::Object(branch)] = branches.as_slice()
         && !super::resource_uri::is_resource(branch)
+        && !branch
+            .ref_
+            .as_deref()
+            .is_some_and(|reference: &str| generator.names_inlined_resource(reference))
     {
         let Some(Schema::Object(branch)) = branches.pop() else {
             unreachable!("matched one object branch");
