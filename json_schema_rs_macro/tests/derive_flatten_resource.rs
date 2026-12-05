@@ -117,7 +117,6 @@ fn flatten_of_an_enum_over_a_closed_resource_points_at_its_twin() {
         "properties": {"name": {"type": "string"}},
         "required": ["name"],
         "allOf": [{"anyOf": [{"$ref": "#/$defs/ResourceFlattened"}]}],
-        "unevaluatedProperties": false,
         "$defs": {
             "ResourceFlattened": {
                 "type": "object",

@@ -1211,7 +1211,7 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
             nested: ::std::vec::Vec::new(),
             denies: #denies,
             closed: false,
-            reads_whole: false,
+            reads_unnamed: false,
             lenient: false,
             strict: ::std::collections::BTreeSet::new(),
             optional: false,
@@ -1463,7 +1463,6 @@ fn object_spec<'a>(
             name: #label,
             fields: &[#(#field_specs),*],
             flattens: &[#(#flattens),*],
-            closed: true,
             denies: #denies,
         }
     })
@@ -1939,7 +1938,7 @@ fn expand_enum_to_json_schema(
             &quote! { #support::Tagging::External },
             rule,
             (fields_rule, denies),
-            Some(&[]),
+            true,
         )?;
         return Ok(named_type_impl(
             name,
@@ -1967,24 +1966,19 @@ fn expand_enum_to_json_schema(
             ));
         }
     }
-    let body: TokenStream2 =
-        enum_spec_body(name, &variants, &tagging, rule, (fields_rule, denies), None)?;
+    let body: TokenStream2 = enum_spec_body(
+        name,
+        &variants,
+        &tagging,
+        rule,
+        (fields_rule, denies),
+        false,
+    )?;
     // Under `#[serde(flatten)]` an externally tagged unit variant is its key with a `null`
-    // value, and a variant serde reads from a buffered copy of the map leaves the keys it does
-    // not read to the parent unless it denies them.
-    let internal_tag: Option<&str> = tag.as_deref().filter(|_| internal);
-    let closures: Vec<TokenStream2> =
-        variant_closures(name, &variants, internal_tag, untagged, denies)?;
+    // value.
     let flattened: Option<TokenStream2> = Some(with_container(
         &container,
-        &enum_spec_body(
-            name,
-            &variants,
-            &tagging,
-            rule,
-            (fields_rule, denies),
-            Some(&closures),
-        )?,
+        &enum_spec_body(name, &variants, &tagging, rule, (fields_rule, denies), true)?,
     ));
     Ok(named_type_impl(
         name,
@@ -2230,17 +2224,15 @@ fn variant_object_spec(
 }
 
 /// Statements building the enum's schema through the library's `enum_schema` from a static
-/// `EnumSpec`; `closures` (each variant's `VariantClosure`), or `Some(&[])` for a value enum,
-/// selects the shape serde reads under `#[serde(flatten)]` (`flattened_enum_schema`).
+/// `EnumSpec`; `flattened` selects the shape serde reads under `#[serde(flatten)]`.
 fn enum_spec_body(
     name: &Ident,
     variants: &[&Variant],
     tagging: &TokenStream2,
     rule: Option<RenameRule>,
     (fields_rule, denies): (Option<RenameRule>, bool),
-    closures: Option<&[TokenStream2]>,
+    flattened: bool,
 ) -> SynResult<TokenStream2> {
-    let flattened: bool = closures.is_some();
     let support: TokenStream2 = support();
     let mut specs: Vec<TokenStream2> = Vec::new();
     for variant in variants {
@@ -2291,22 +2283,14 @@ fn enum_spec_body(
             }
         });
     }
-    let build: TokenStream2 = if let Some(closures) = closures {
-        quote! {
-            static CLOSURES: &[#support::VariantClosure] = &[#(#closures),*];
-            #support::flattened_enum_schema(generator, &SPEC, CLOSURES)
-        }
-    } else {
-        quote! { #support::enum_schema(generator, &SPEC) }
-    };
     Ok(quote! {
         static SPEC: #support::EnumSpec = #support::EnumSpec {
             tagging: #tagging,
             variants: &[#(#specs),*],
-            closed: true,
+            denies: #denies,
             flattened: #flattened,
         };
-        #build
+        #support::enum_schema(generator, &SPEC)
     })
 }
 

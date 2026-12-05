@@ -97,7 +97,6 @@ fn a_type_that_holds_itself_in_a_wrapper_that_passes_the_generator_refers_to_its
     let body: Value = json!({
         "type": "object",
         "properties": {"a": {"$ref": "#/$defs/Linked"}},
-        "additionalProperties": false,
         "required": ["a"]
     });
     let mut root: Value = body.clone();
@@ -286,13 +285,11 @@ fn holds_leaf() -> Value {
     let leaf: Value = json!({
         "type": "object",
         "properties": {"x": {"type": "integer", "minimum": 0, "maximum": 255}},
-        "additionalProperties": false,
         "required": ["x"]
     });
     json!({
         "type": "object",
         "properties": {"first": leaf, "second": leaf},
-        "additionalProperties": false,
         "required": ["first", "second"]
     })
 }
@@ -370,7 +367,6 @@ fn types_with_the_same_name_are_told_apart() {
         json!({
             "type": "object",
             "properties": {name: property},
-            "additionalProperties": false,
             "required": [name]
         })
     };

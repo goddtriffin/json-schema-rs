@@ -4,7 +4,6 @@
     "2019-09": {
       "schema": {
         "$schema": "https://json-schema.org/draft/2019-09/schema",
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -53,7 +52,6 @@
     "2020-12": {
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -101,7 +99,6 @@
     },
     "OpenAPI 3.0": {
       "schema": {
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -149,7 +146,6 @@
     },
     "OpenAPI 3.1": {
       "schema": {
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -198,7 +194,6 @@
     "draft-04": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -247,7 +242,6 @@
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {
@@ -296,7 +290,6 @@
     "draft-07": {
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "additionalProperties": false,
         "description": "An order: maps, sets, and the `chrono` and `uuid` types (features of the same name).",
         "properties": {
           "deliver_on": {

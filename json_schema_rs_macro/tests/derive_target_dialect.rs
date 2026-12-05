@@ -100,6 +100,7 @@ struct Orchard {
 }
 
 #[derive(ToJsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[expect(dead_code)]
 struct Flat {
     a: u8,
@@ -141,7 +142,6 @@ fn address_schema() -> Value {
     json!({
         "type": "object",
         "properties": {"city": {"type": "string"}},
-        "additionalProperties": false,
         "required": ["city"]
     })
 }
@@ -168,7 +168,6 @@ fn order_in_2020_12() {
             "buyer": {"$ref": "#/$defs/Address"},
             "backup": {"$ref": "#/$defs/Address", "deprecated": true}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -189,7 +188,6 @@ fn order_in_2019_09() {
             "buyer": {"$ref": "#/$defs/Address"},
             "backup": {"$ref": "#/$defs/Address", "deprecated": true}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -210,7 +208,6 @@ fn order_in_draft_07() {
             "buyer": {"$ref": "#/definitions/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/definitions/Address"}]}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -231,7 +228,6 @@ fn order_in_draft_06() {
             "buyer": {"$ref": "#/definitions/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/definitions/Address"}]}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -252,7 +248,6 @@ fn order_in_draft_04() {
             "buyer": {"$ref": "#/definitions/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/definitions/Address"}]}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -271,7 +266,6 @@ fn order_in_openapi_30() {
             "buyer": {"$ref": "#/components/schemas/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/components/schemas/Address"}]}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"],
         "components": {"schemas": {"Address": address_schema()}}
     }));
@@ -291,7 +285,6 @@ fn order_in_openapi_31() {
             "buyer": {"$ref": "#/components/schemas/Address"},
             "backup": {"$ref": "#/components/schemas/Address", "deprecated": true}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"],
         "components": {"schemas": {"Address": address_schema()}}
     }));
@@ -660,7 +653,6 @@ fn a_nullable_ref_is_a_nullable_null_enum_branch_in_openapi_30() {
                 }
             }
         },
-        "additionalProperties": false,
         "required": ["pickers"],
         "components": {"schemas": {"Address": address_schema()}}
     }));
@@ -681,7 +673,6 @@ fn a_nullable_ref_is_fine_in_draft_07() {
                 "items": {"anyOf": [{"$ref": "#/definitions/Address"}, {"type": "null"}]}
             }
         },
-        "additionalProperties": false,
         "required": ["pickers"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -690,7 +681,8 @@ fn a_nullable_ref_is_fine_in_draft_07() {
 }
 
 #[test]
-fn a_flattened_enum_needs_unevaluated_properties_which_older_dialects_lack() {
+fn a_deny_unknown_fields_struct_flattening_an_enum_needs_unevaluated_properties_which_older_dialects_lack()
+ {
     let unevaluated = |dialect: TargetDialect| ReverseCodeGenError::UnrepresentableKeyword {
         dialect,
         keyword: "unevaluatedProperties".to_string(),
@@ -710,7 +702,7 @@ fn a_flattened_enum_needs_unevaluated_properties_which_older_dialects_lack() {
 }
 
 #[test]
-fn a_flattened_enum_keeps_unevaluated_properties_in_2019_09() {
+fn a_deny_unknown_fields_struct_flattening_an_enum_keeps_unevaluated_properties_in_2019_09() {
     let schema: Value = written_in::<Flat>(TargetDialect::Draft201909).expect("2019-09 schema");
     let expected: Value = json!(false);
     let actual: Value = schema["unevaluatedProperties"].clone();
@@ -725,7 +717,6 @@ fn a_resource_id_is_id_in_draft_04_and_dollar_id_in_draft_07() {
         json!({
             "type": "object",
             "properties": {"v": {"type": "integer", "minimum": 0, "maximum": 255}},
-            "additionalProperties": false,
             "required": ["v"],
             id_keyword: "https://example.com/leaf.json"
         })
@@ -736,7 +727,6 @@ fn a_resource_id_is_id_in_draft_04_and_dollar_id_in_draft_07() {
             "type": "object",
             "definitions": {"Leaf": leaf("id")},
             "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-            "additionalProperties": false,
             "required": ["leaf"]
         })),
         Ok(json!({
@@ -744,7 +734,6 @@ fn a_resource_id_is_id_in_draft_04_and_dollar_id_in_draft_07() {
             "type": "object",
             "definitions": {"Leaf": leaf("$id")},
             "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-            "additionalProperties": false,
             "required": ["leaf"]
         })),
     ];
@@ -797,12 +786,10 @@ fn inline_subschemas_writes_nested_types_in_place() {
             "backup": {
                 "type": "object",
                 "properties": {"city": {"type": "string"}},
-                "additionalProperties": false,
                 "required": ["city"],
                 "deprecated": true
             }
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -821,7 +808,6 @@ fn inline_subschemas_keeps_a_definition_for_a_recursive_type() {
             "next": {"$ref": "#/$defs/Node"},
             "address": address_schema()
         },
-        "additionalProperties": false,
         "required": ["address"]
     });
     let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
@@ -832,7 +818,6 @@ fn inline_subschemas_keeps_a_definition_for_a_recursive_type() {
             "next": {"$ref": "#/$defs/Node"},
             "address": address_schema()
         },
-        "additionalProperties": false,
         "required": ["address"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> = written::<Node>(ReverseCodeGenSettings {
@@ -854,7 +839,6 @@ fn a_definitions_path_places_definitions_and_refs_like_pydantic_and_openapi_do()
             "buyer": {"$ref": "#/components/schemas/Address"},
             "backup": {"$ref": "#/components/schemas/Address", "deprecated": true}
         },
-        "additionalProperties": false,
         "required": ["quantity", "nicknames", "buyer", "backup"],
         "components": {"schemas": {"Address": address_schema()}}
     }));
@@ -914,7 +898,6 @@ fn openapi_number_formats_are_written_on_number_fields() {
                 "format": "double"
             }
         },
-        "additionalProperties": false,
         "required": ["small", "wide", "unsigned", "single", "double"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -961,7 +944,6 @@ fn the_readme_migration_example_writes_a_draft_07_schema() {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {"city": {"type": "string"}},
-        "additionalProperties": false,
         "required": ["city"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
@@ -982,7 +964,6 @@ fn the_readme_schemars_options_map_one_to_one() {
     let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
         "type": "object",
         "properties": {"city": {"type": "string"}},
-        "additionalProperties": false,
         "required": ["city"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> = written::<Address>(settings);
@@ -1009,7 +990,6 @@ fn a_newtype_with_an_id_stays_a_resource_on_draft_07() {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {"w": {"$ref": "#/definitions/WrappedAddress"}},
-        "additionalProperties": false,
         "required": ["w"],
         "definitions": {"WrappedAddress": {
             "$id": "https://example.com/wrapped.json",
@@ -1052,7 +1032,6 @@ fn a_derived_schema_returned_by_a_hand_written_impl_keeps_its_id_on_draft_07() {
             "allOf": [{"$ref": "#/definitions/Address"}],
             "definitions": {"Address": address_schema()}
         }},
-        "additionalProperties": false,
         "required": ["w"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =

@@ -13848,7 +13848,7 @@ mod tests {
                 flatten_single_entry: true,
             },
             variants,
-            closed: false,
+            denies: false,
             flattened: false,
         };
         let reference: JsonSchema = generator.named_subschema("e::E", "E", |generator| {
@@ -15849,30 +15849,14 @@ mod tests {
                 name: "T",
                 fields: X_FIELD,
                 flattens: FLATTEN_CLOSED_BODY,
-                closed: false,
                 denies: false,
             },
         )
     }
 
-    fn closed_parent_flattening_the_closed_body(generator: &mut SchemaGenerator) -> JsonSchema {
-        derive_support::object_schema(
-            generator,
-            &derive_support::ObjectSpec {
-                name: "T",
-                fields: X_FIELD,
-                flattens: FLATTEN_CLOSED_BODY,
-                closed: true,
-                denies: false,
-            },
-        )
-    }
-
-    /// The open and the closed parent, each flattening [`inlined_closed_body`].
-    const FLATTENING_PARENTS: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
-        open_parent_flattening_the_closed_body,
-        closed_parent_flattening_the_closed_body,
-    ];
+    /// The parents flattening [`inlined_closed_body`].
+    const FLATTENING_PARENTS: [fn(&mut SchemaGenerator) -> JsonSchema; 1] =
+        [open_parent_flattening_the_closed_body];
 
     #[test]
     fn a_flattened_inlined_body_merges_its_properties_as_refs_into_the_body_definition() {
@@ -15893,44 +15877,6 @@ mod tests {
         )
         .expect("generated")
         .to_value();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn a_closed_parent_flattening_an_inlined_body_stays_closed_with_additional_properties_on_draft_07()
-     {
-        let expected: [serde_json::Value; 2] = [
-            serde_json::json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer"},
-                    "a": {"$ref": "#/$defs/Inlined/properties/a"},
-                    "b": {"$ref": "#/$defs/Inlined/properties/b"}
-                },
-                "additionalProperties": false,
-                "$defs": {"Inlined": closed_body_definition("#/$defs/Inlined")}
-            }),
-            serde_json::json!({
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer"},
-                    "a": {"$ref": "#/definitions/Inlined/properties/a"},
-                    "b": {"$ref": "#/definitions/Inlined/properties/b"}
-                },
-                "additionalProperties": false,
-                "definitions": {"Inlined": closed_body_definition("#/definitions/Inlined")}
-            }),
-        ];
-        let actual: [serde_json::Value; 2] = model_and_document(
-            &placed_document(
-                TargetDialect::Draft07,
-                Placement::Root,
-                closed_parent_flattening_the_closed_body,
-            )
-            .expect("generated"),
-        );
         assert_eq!(expected, actual);
     }
 
@@ -15976,8 +15922,10 @@ mod tests {
 
     #[test]
     fn a_flattened_inlined_body_leaves_no_bad_ref_on_every_target_parent_and_placement() {
-        let expected: Vec<Result<[Vec<String>; 2], Vec<ReverseCodeGenError>>> =
-            vec![Ok([Vec::new(), Vec::new()]); JSON_SCHEMA_TARGETS.len() * 2 * PLACEMENTS.len()];
+        let expected: Vec<Result<[Vec<String>; 2], Vec<ReverseCodeGenError>>> = vec![
+                Ok([Vec::new(), Vec::new()]);
+                JSON_SCHEMA_TARGETS.len() * FLATTENING_PARENTS.len() * PLACEMENTS.len()
+            ];
         let actual: Vec<Result<[Vec<String>; 2], Vec<ReverseCodeGenError>>> = JSON_SCHEMA_TARGETS
             .iter()
             .flat_map(|target: &TargetDialect| {
@@ -16018,7 +15966,6 @@ mod tests {
                 name: "T",
                 fields: X_FIELD,
                 flattens: TWICE,
-                closed: false,
                 denies: false,
             },
         );
@@ -16089,7 +16036,7 @@ mod tests {
     /// type returning [`inlined_closed_body`].
     fn internally_tagged_newtype_of_the_body(
         generator: &mut SchemaGenerator,
-        closed: bool,
+        denies: bool,
     ) -> JsonSchema {
         const VARIANTS: &[derive_support::VariantSpec] = &[derive_support::VariantSpec {
             name: "V",
@@ -16107,7 +16054,7 @@ mod tests {
             &derive_support::EnumSpec {
                 tagging: derive_support::Tagging::Internal { tag: "t" },
                 variants: VARIANTS,
-                closed,
+                denies,
                 flattened: false,
             },
         )
@@ -16244,7 +16191,6 @@ mod tests {
                     schema: inlined_non_plain_body,
                     keys: derive_support::no_keys,
                 }],
-                closed: false,
                 denies: false,
             },
         )
@@ -16263,7 +16209,6 @@ mod tests {
                     schema: inlined_non_plain_body_with_an_anchor,
                     keys: derive_support::no_keys,
                 }],
-                closed: false,
                 denies: false,
             },
         )
@@ -16282,7 +16227,6 @@ mod tests {
                     schema: inlined_plain_body_with_an_anchor,
                     keys: derive_support::no_keys,
                 }],
-                closed: false,
                 denies: false,
             },
         )
@@ -16523,7 +16467,7 @@ mod tests {
                     flatten_single_entry: false,
                 },
                 variants: VARIANTS,
-                closed: false,
+                denies: false,
                 flattened: true,
             },
         )
@@ -16550,7 +16494,7 @@ mod tests {
             &derive_support::EnumSpec {
                 tagging: derive_support::Tagging::Internal { tag: "t" },
                 variants: VARIANTS,
-                closed: true,
+                denies: true,
                 flattened: false,
             },
         )
@@ -16606,7 +16550,7 @@ mod tests {
     fn parent_flattening(
         generator: &mut SchemaGenerator,
         flattens: &'static [derive_support::FlattenSpec],
-        closed: bool,
+        denies: bool,
     ) -> JsonSchema {
         derive_support::object_schema(
             generator,
@@ -16614,8 +16558,7 @@ mod tests {
                 name: "T",
                 fields: NAME_FIELD,
                 flattens,
-                closed,
-                denies: false,
+                denies,
             },
         )
     }
@@ -16781,7 +16724,6 @@ mod tests {
     }
 
     const OPEN_PARENT_VERDICTS: [bool; 4] = [true, true, false, true];
-    const CLOSED_PARENT_VERDICTS: [bool; 4] = [true, false, false, true];
 
     #[test]
     fn a_flattened_ref_to_a_closed_defs_entry_merges_its_properties_as_refs_into_the_entry() {
@@ -16806,43 +16748,6 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_parent_flattening_a_ref_to_a_closed_definitions_entry_stays_closed_on_draft_07() {
-        let expected: [serde_json::Value; 2] = [
-            serde_json::json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "a": {"$ref": "#/$defs/Closed/properties/a"},
-                    "b": {"$ref": "#/$defs/Closed/properties/b"}
-                },
-                "additionalProperties": false,
-                "$defs": {"Closed": closed_body_definition("#/$defs/Closed")}
-            }),
-            serde_json::json!({
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "a": {"$ref": "#/definitions/Closed/properties/a"},
-                    "b": {"$ref": "#/definitions/Closed/properties/b"}
-                },
-                "additionalProperties": false,
-                "definitions": {"Closed": closed_body_definition("#/definitions/Closed")}
-            }),
-        ];
-        let actual: [serde_json::Value; 2] = model_and_document(
-            &placed_document(
-                TargetDialect::Draft07,
-                Placement::Root,
-                closed_parent_flattening_a_ref_to_a_closed_definitions_entry,
-            )
-            .expect("generated"),
-        );
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn an_open_parent_flattening_a_ref_to_a_closed_entry_accepts_its_keys_on_every_target() {
         let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 3] = [
             open_parent_flattening_a_ref_to_a_closed_defs_entry,
@@ -16851,29 +16756,6 @@ mod tests {
         ];
         let expected: Vec<Vec<PlacedVerdicts>> = parents
             .map(|_| expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &OPEN_PARENT_VERDICTS))
-            .to_vec();
-        let actual: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|parent| {
-                placed_verdicts(
-                    &JSON_SCHEMA_TARGETS,
-                    parent,
-                    &parent_and_closed_entry_instances(),
-                )
-            })
-            .to_vec();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn a_closed_parent_flattening_a_ref_to_a_closed_entry_rejects_only_unknown_keys_on_every_target()
-     {
-        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 3] = [
-            closed_parent_flattening_a_ref_to_a_closed_defs_entry,
-            closed_parent_flattening_a_ref_to_a_closed_definitions_entry,
-            closed_parent_flattening_a_ref_through_an_alias,
-        ];
-        let expected: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|_| expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &CLOSED_PARENT_VERDICTS))
             .to_vec();
         let actual: Vec<Vec<PlacedVerdicts>> = parents
             .map(|parent| {
@@ -16998,7 +16880,6 @@ mod tests {
             "type": "object",
             "properties": {"name": {"type": "string"}},
             "allOf": [{"$ref": "#/$defs/ClosedFlattened", "required": ["a"]}],
-            "unevaluatedProperties": false,
             "$defs": {
                 "Closed": closed_body_definition("#/$defs/Closed"),
                 "ClosedFlattened": opened_closed_body_definition("#/$defs/Closed")
@@ -17007,7 +16888,7 @@ mod tests {
         let actual: serde_json::Value = placed_document(
             TargetDialect::Draft202012,
             Placement::Root,
-            closed_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry,
+            open_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry,
         )
         .expect("generated")
         .to_value();
@@ -17042,37 +16923,15 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_parent_flattening_an_any_of_a_ref_to_a_closed_entry_rejects_unevaluated_keys() {
+    fn a_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry_accepts_only_its_keys() {
+        // `required: ["a"]` rejects an object without `a`.
         let expected: Vec<PlacedVerdicts> =
-            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false, true]);
+            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false]);
         let actual: Vec<PlacedVerdicts> = placed_verdicts(
             &UNEVALUATED_TARGETS,
-            closed_parent_flattening_an_any_of_a_ref_to_a_closed_entry,
-            &parent_and_any_of_instances(),
-        );
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn a_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry_accepts_only_its_keys() {
-        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
             open_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry,
-            closed_parent_flattening_a_ref_with_a_sibling_to_a_closed_entry,
-        ];
-        let expected: Vec<Vec<PlacedVerdicts>> = vec![
-            // `required: ["a"]` rejects an object without `a`.
-            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false]),
-            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false]),
-        ];
-        let actual: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|parent| {
-                placed_verdicts(
-                    &UNEVALUATED_TARGETS,
-                    parent,
-                    &parent_and_closed_entry_instances(),
-                )
-            })
-            .to_vec();
+            &parent_and_closed_entry_instances(),
+        );
         assert_eq!(expected, actual);
     }
 
@@ -17171,7 +17030,6 @@ mod tests {
             "type": "object",
             "properties": {"name": {"type": "string"}},
             "allOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened"}]}],
-            "unevaluatedProperties": false,
             "$defs": {
                 "C": {
                     "type": "object",
@@ -17188,7 +17046,7 @@ mod tests {
         let actual: serde_json::Value = placed_document(
             TargetDialect::Draft202012,
             Placement::Root,
-            closed_parent_flattening_an_untagged_enum_of_a_named_closed_object,
+            open_parent_flattening_an_untagged_enum_of_a_named_closed_object,
         )
         .expect("generated")
         .to_value();
@@ -17205,23 +17063,15 @@ mod tests {
             serde_json::json!({"name": "n", "a": "s"}),
             serde_json::json!({"name": "n", "a": "s", "y": 1}),
         ];
-        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
+        let expected: Vec<PlacedVerdicts> = expected_placed_verdicts(
+            &UNEVALUATED_TARGETS,
+            &[true, false, false, true, true, false],
+        );
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &UNEVALUATED_TARGETS,
             open_parent_flattening_an_untagged_enum_of_a_named_closed_object,
-            closed_parent_flattening_an_untagged_enum_of_a_named_closed_object,
-        ];
-        let expected: Vec<Vec<PlacedVerdicts>> = vec![
-            expected_placed_verdicts(
-                &UNEVALUATED_TARGETS,
-                &[true, false, false, true, true, false],
-            ),
-            expected_placed_verdicts(
-                &UNEVALUATED_TARGETS,
-                &[true, false, false, true, true, false],
-            ),
-        ];
-        let actual: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|parent| placed_verdicts(&UNEVALUATED_TARGETS, parent, &instances))
-            .to_vec();
+            &instances,
+        );
         assert_eq!(expected, actual);
     }
 
@@ -17276,7 +17126,6 @@ mod tests {
                 name: "T",
                 fields: FIELDS,
                 flattens: TWICE,
-                closed: false,
                 denies: false,
             },
         )
@@ -17755,7 +17604,6 @@ mod tests {
                 name: "T",
                 fields: Q_FIELD,
                 flattens: FLATTENS,
-                closed: false,
                 denies: false,
             },
         )
@@ -17798,7 +17646,6 @@ mod tests {
                 name: "T",
                 fields: FIELDS,
                 flattens: FLATTENS,
-                closed: false,
                 denies: false,
             },
         )
@@ -17891,7 +17738,6 @@ mod tests {
                     schema: untagged_enum_of_a_named_closed_object,
                     keys: derive_support::no_keys,
                 }],
-                closed: false,
                 denies: false,
             }),
             untagged: false,
@@ -17902,7 +17748,7 @@ mod tests {
             &derive_support::EnumSpec {
                 tagging: derive_support::Tagging::Internal { tag: "t" },
                 variants: VARIANTS,
-                closed: false,
+                denies: false,
                 flattened: false,
             },
         )
@@ -18067,7 +17913,6 @@ mod tests {
                         name: "T",
                         fields: R_FIELD,
                         flattens: FLATTENS,
-                        closed: false,
                         denies: false,
                     },
                 )
@@ -18113,7 +17958,7 @@ mod tests {
                             flatten_single_entry: false,
                         },
                         variants: VARIANTS,
-                        closed: false,
+                        denies: false,
                         flattened: true,
                     },
                 )
@@ -18139,24 +17984,20 @@ mod tests {
         closed_resource_with_an_anchor
     );
 
-    flattening_parents!(
+    open_flattening_parent!(
         open_parent_flattening_an_untagged_enum_of_a_resource,
-        closed_parent_flattening_an_untagged_enum_of_a_resource,
         untagged_enum_of_a_resource
     );
-    flattening_parents!(
+    open_flattening_parent!(
         open_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
-        closed_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
         untagged_enum_of_an_alias_of_a_resource
     );
-    flattening_parents!(
+    open_flattening_parent!(
         open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
-        closed_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
         untagged_enum_of_a_self_referring_resource
     );
-    flattening_parents!(
+    open_flattening_parent!(
         open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
-        closed_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
         untagged_enum_of_a_resource_flattening_a_closed_object
     );
     open_flattening_parent!(
@@ -18199,24 +18040,6 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_parent_flattening_a_closed_resource_accepts_only_the_parent_keys() {
-        let instances: [serde_json::Value; 6] = parent_and_closed_resource_instances();
-        let parents: [fn(&mut SchemaGenerator) -> JsonSchema; 2] = [
-            closed_parent_flattening_an_untagged_enum_of_a_resource,
-            closed_parent_flattening_an_untagged_enum_of_an_alias_of_a_resource,
-        ];
-        let expected: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|_| {
-                expected_placed_verdicts(&UNEVALUATED_TARGETS, &PARENT_AND_CLOSED_RESOURCE_VERDICTS)
-            })
-            .to_vec();
-        let actual: Vec<Vec<PlacedVerdicts>> = parents
-            .map(|parent| placed_verdicts(&UNEVALUATED_TARGETS, parent, &instances))
-            .to_vec();
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn a_flattened_self_referring_resource_keeps_its_ref_to_the_closed_resource() {
         let instances: [serde_json::Value; 4] = [
             serde_json::json!({"name": "n", "a": "s", "next": {"a": "t"}}),
@@ -18224,22 +18047,13 @@ mod tests {
             serde_json::json!({"name": "n", "a": "s", "next": {"a": "t", "name": "x"}}),
             serde_json::json!({"name": "n", "a": "s", "next": {"a": 5}}),
         ];
-        let expected: Vec<Vec<PlacedVerdicts>> = vec![
-            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false, false]),
-            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, true, false, false]),
-        ];
-        let actual: Vec<Vec<PlacedVerdicts>> = vec![
-            placed_verdicts(
-                &JSON_SCHEMA_TARGETS,
-                open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
-                &instances,
-            ),
-            placed_verdicts(
-                &UNEVALUATED_TARGETS,
-                closed_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
-                &instances,
-            ),
-        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, true, false, false]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            open_parent_flattening_an_untagged_enum_of_a_self_referring_resource,
+            &instances,
+        );
         assert_eq!(expected, actual);
     }
 
@@ -18252,22 +18066,13 @@ mod tests {
             serde_json::json!({"name": "n", "a": 5}),
             serde_json::json!({}),
         ];
-        let expected: Vec<Vec<PlacedVerdicts>> = vec![
-            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, false, false, true]),
-            expected_placed_verdicts(&UNEVALUATED_TARGETS, &[true, false, false, false, true]),
-        ];
-        let actual: Vec<Vec<PlacedVerdicts>> = vec![
-            placed_verdicts(
-                &JSON_SCHEMA_TARGETS,
-                open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
-                &instances,
-            ),
-            placed_verdicts(
-                &UNEVALUATED_TARGETS,
-                closed_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
-                &instances,
-            ),
-        ];
+        let expected: Vec<PlacedVerdicts> =
+            expected_placed_verdicts(&JSON_SCHEMA_TARGETS, &[true, false, false, false, true]);
+        let actual: Vec<PlacedVerdicts> = placed_verdicts(
+            &JSON_SCHEMA_TARGETS,
+            open_parent_flattening_an_untagged_enum_of_a_resource_flattening_a_closed_object,
+            &instances,
+        );
         assert_eq!(expected, actual);
     }
 
@@ -18351,7 +18156,7 @@ mod tests {
             &derive_support::EnumSpec {
                 tagging: derive_support::Tagging::Internal { tag: "t" },
                 variants: VARIANTS,
-                closed: false,
+                denies: false,
                 flattened: false,
             },
         )
@@ -19950,7 +19755,6 @@ mod tests {
                         name: "T",
                         fields: X_FIELD,
                         flattens: FLATTENS,
-                        closed: false,
                         denies: false,
                     },
                 )
@@ -19996,7 +19800,7 @@ mod tests {
                     &derive_support::EnumSpec {
                         tagging: derive_support::Tagging::Internal { tag: "t" },
                         variants: VARIANTS,
-                        closed: $closed,
+                        denies: $closed,
                         flattened: false,
                     },
                 )
@@ -25937,7 +25741,6 @@ mod tests {
                         name: "T",
                         fields: $fields,
                         flattens: FLATTENS,
-                        closed: false,
                         denies: false,
                     },
                 )
@@ -26028,8 +25831,7 @@ mod tests {
                 name: "T",
                 fields: OPTIONAL_INTEGER_NAME,
                 flattens: &[],
-                closed: true,
-                denies: false,
+                denies: true,
             }),
             untagged: false,
             other: false,
@@ -26042,7 +25844,7 @@ mod tests {
                     flatten_single_entry: false,
                 },
                 variants: VARIANTS,
-                closed: true,
+                denies: true,
                 flattened: true,
             },
         )
@@ -26180,7 +25982,7 @@ mod tests {
             &derive_support::EnumSpec {
                 tagging: derive_support::Tagging::Internal { tag: "t" },
                 variants: VARIANTS,
-                closed: false,
+                denies: false,
                 flattened: false,
             },
         )

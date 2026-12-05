@@ -205,8 +205,7 @@ fn a_resource_at_two_fields_is_one_shared_definition() {
             "a": {"$ref": "#/$defs/Inlined"},
             "b": {"$ref": "#/$defs/Inlined"}
         },
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     });
     let [actual, _] = generated::<Two>(TargetDialect::Draft202012);
     assert_eq!(expected, actual.to_value());
@@ -223,8 +222,7 @@ fn a_resource_flattened_once_is_applied_in_place() {
             "properties": {"k": {"type": "string"}},
             "required": ["k"]
         }],
-        "properties": {"x": {"type": "string"}},
-        "unevaluatedProperties": false
+        "properties": {"x": {"type": "string"}}
     });
     let [actual, _] = generated::<FlattenedOnce>(TargetDialect::Draft202012);
     assert_eq!(expected, actual.to_value());
@@ -270,8 +268,7 @@ fn a_documented_resource_used_once_is_written_in_place_with_its_field_keys() {
                 "properties": {"k": {"type": "string"}},
                 "required": ["k"]
             }},
-            "required": ["a"],
-            "additionalProperties": false
+            "required": ["a"]
         }),
         json!({
             "$schema": "http://json-schema.org/draft-04/schema#",
@@ -284,8 +281,7 @@ fn a_documented_resource_used_once_is_written_in_place_with_its_field_keys() {
                 "properties": {"k": {"type": "string"}},
                 "required": ["k"]
             }},
-            "required": ["a"],
-            "additionalProperties": false
+            "required": ["a"]
         }),
     ];
     let actual: [Value; 2] =
@@ -312,8 +308,7 @@ fn a_documented_resource_at_two_fields_keeps_each_fields_keys() {
             "a": {"$ref": "#/$defs/Inlined", "description": "First."},
             "b": {"$ref": "#/$defs/Inlined", "description": "Second.", "deprecated": true}
         },
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     });
     let [actual, _] = generated::<DocumentedTwice>(TargetDialect::Draft202012);
     assert_eq!(expected, actual.to_value());

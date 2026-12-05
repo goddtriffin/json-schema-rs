@@ -56,7 +56,6 @@ fn internally_tagged_enum_merges_the_tag_into_each_variant_object() {
                     "type": { "type": "string", "const": "Circle" },
                     "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                 },
-                "additionalProperties": false,
                 "required": ["type", "radius"]
             },
             {
@@ -65,13 +64,11 @@ fn internally_tagged_enum_merges_the_tag_into_each_variant_object() {
                     "type": { "type": "string", "const": "Square" },
                     "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                 },
-                "additionalProperties": false,
                 "required": ["type", "side"]
             },
             {
                 "type": "object",
                 "properties": { "type": { "type": "string", "const": "Empty" } },
-                "additionalProperties": false,
                 "required": ["type"]
             }
         ]
@@ -114,7 +111,6 @@ fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
             {
                 "type": "object",
                 "properties": { "t": { "type": "string", "const": "A" }, "c": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["t", "c"]
             },
             {
@@ -124,17 +120,14 @@ fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
                     "c": {
                         "type": "object",
                         "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                        "additionalProperties": false,
                         "required": ["x"]
                     }
                 },
-                "additionalProperties": false,
                 "required": ["t", "c"]
             },
             {
                 "type": "object",
                 "properties": { "t": { "type": "string", "const": "C" }, "c": { "type": "null" } },
-                "additionalProperties": false,
                 "required": ["t"]
             },
             {
@@ -151,7 +144,6 @@ fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
                         "maxItems": 2
                     }
                 },
-                "additionalProperties": false,
                 "required": ["t", "c"]
             }
         ]
@@ -208,7 +200,6 @@ fn externally_tagged_enum_lists_unit_variants_as_strings_and_wraps_the_others() 
                     "B": {
                         "type": "object",
                         "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                        "additionalProperties": false,
                         "required": ["x"]
                     }
                 },
@@ -399,8 +390,7 @@ fn a_parenthesized_option_is_an_optional_field() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "properties": { "a": { "type": "integer", "minimum": 0, "maximum": 255 } },
-        "additionalProperties": false
+        "properties": { "a": { "type": "integer", "minimum": 0, "maximum": 255 } }
     })));
     let actual: ReverseCodeGenResult = parenthesized::ParenthesizedOption::json_schema();
     assert_eq!(expected, actual);
@@ -428,13 +418,11 @@ fn other_variant_accepts_every_tag_no_variant_names() {
                     "kind": { "type": "string", "const": "A" },
                     "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }
                 },
-                "additionalProperties": false,
                 "required": ["kind", "x"]
             },
             {
                 "type": "object",
                 "properties": { "kind": { "type": "string", "not": { "enum": ["A"] } } },
-                "additionalProperties": false,
                 "required": ["kind"]
             }
         ]
@@ -484,8 +472,7 @@ fn container_default_skip_and_deserialize_renames_shape_the_object() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "properties": { "first-name": { "type": "string" }, "LAST": { "type": "string" } },
-        "additionalProperties": false
+        "properties": { "first-name": { "type": "string" }, "LAST": { "type": "string" } }
     })));
     let actual: ReverseCodeGenResult = Defaults::json_schema();
     assert_eq!(expected, actual);
@@ -518,7 +505,6 @@ fn field_default_is_optional_and_custom_deserializer_option_is_required() {
             "defaulted": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX },
             "custom": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }
         },
-        "additionalProperties": false,
         "required": ["custom"]
     })));
     let actual: ReverseCodeGenResult = FieldDefaults::json_schema();
@@ -564,7 +550,6 @@ fn flattened_structs_merge_their_properties_and_an_optional_ones_take_any_value(
             "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX },
             "y": true
         },
-        "additionalProperties": false,
         "required": ["id", "side"]
     })));
     let actual: ReverseCodeGenResult = FlattenStructs::json_schema();
@@ -610,8 +595,7 @@ fn flattened_enum_is_an_all_of_part_closed_by_unevaluated_properties() {
                     "required": ["type"]
                 }
             ]
-        }],
-        "unevaluatedProperties": false
+        }]
     })));
     let actual: ReverseCodeGenResult = FlattenTagged::json_schema();
     assert_eq!(expected, actual);
@@ -702,8 +686,7 @@ fn optional_flattened_enum_also_accepts_none_of_its_variants() {
                 },
                 true
             ]
-        }],
-        "unevaluatedProperties": false
+        }]
     })));
     let actual: ReverseCodeGenResult = FlattenOptionalEnum::json_schema();
     assert_eq!(expected, actual);
@@ -730,7 +713,6 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                         "B": {
                             "type": "object",
                             "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                            "additionalProperties": false,
                             "required": ["x"]
                         },
                         "A": false, "C": false, "D": false, "e": false
@@ -756,8 +738,7 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                 },
                 { "type": "object", "properties": { "e": { "type": "null" }, "A": false, "B": false, "C": false, "D": false }, "required": ["e"] }
             ]
-        }],
-        "unevaluatedProperties": false
+        }]
     })));
     let actual: ReverseCodeGenResult = FlattenExternal::json_schema();
     assert_eq!(expected, actual);
@@ -806,8 +787,7 @@ fn flattened_unit_enum_reads_each_variant_as_a_key_with_null() {
                 },
                 { "type": "object", "properties": { "A": false, "C": { "type": "null" } }, "required": ["C"] }
             ]
-        }],
-        "unevaluatedProperties": false
+        }]
     })));
     let actual: ReverseCodeGenResult = FlattenUnits::json_schema();
     assert_eq!(expected, actual);
@@ -842,14 +822,12 @@ fn self_flatten_refers_to_the_type_instead_of_inlining_forever() {
         "properties": { "v": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
         "required": ["v"],
         "allOf": [{ "anyOf": [{ "$ref": "#/$defs/Chain" }, true] }],
-        "unevaluatedProperties": false,
         "$defs": {
             "Chain": {
                 "type": "object",
                 "properties": { "v": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
                 "required": ["v"],
-                "allOf": [{ "anyOf": [{ "$ref": "#/$defs/Chain" }, true] }],
-                "unevaluatedProperties": false
+                "allOf": [{ "anyOf": [{ "$ref": "#/$defs/Chain" }, true] }]
             }
         }
     })));
@@ -881,7 +859,6 @@ fn rename_all_fields_renames_variant_fields_unless_the_variant_has_its_own_rule(
                     "V": {
                         "type": "object",
                         "properties": { "someField": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                        "additionalProperties": false,
                         "required": ["someField"]
                     }
                 },
@@ -894,7 +871,6 @@ fn rename_all_fields_renames_variant_fields_unless_the_variant_has_its_own_rule(
                     "W": {
                         "type": "object",
                         "properties": { "OTHER_FIELD": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                        "additionalProperties": false,
                         "required": ["OTHER_FIELD"]
                     }
                 },
@@ -925,8 +901,7 @@ fn transparent_struct_is_a_newtype_of_its_field() {
                 "properties": {
                     "side": {"type": "number", "minimum": f64::MIN, "maximum": f64::MAX}
                 },
-                "required": ["side"],
-                "additionalProperties": false
+                "required": ["side"]
             }
         }
     })));
@@ -1031,7 +1006,6 @@ fn field_with_and_schema_with_replace_the_field_schema() {
             "as_string": { "type": "string" },
             "custom": { "description": "any value" }
         },
-        "additionalProperties": false,
         "required": ["as_string", "custom"]
     })));
     let actual: ReverseCodeGenResult = Overrides::json_schema();
@@ -1056,7 +1030,6 @@ fn variant_doc_comment_describes_its_branch() {
             "type": { "type": "string", "const": "Circle" },
             "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
         },
-        "additionalProperties": false,
         "required": ["type", "radius"]
     })));
     let actual: ReverseCodeGenResult = Documented::json_schema();
@@ -1102,7 +1075,6 @@ fn named_types_inside_prefix_items_are_shared_definitions() {
             "Side": {
                 "type": "object",
                 "properties": { "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX } },
-                "additionalProperties": false,
                 "required": ["side"]
             }
         }
@@ -1208,13 +1180,11 @@ fn variant_alias_joins_the_tag_values() {
                     "kind": { "type": "string", "enum": ["Dog", "Puppy"] },
                     "name": { "type": "string" }
                 },
-                "additionalProperties": false,
                 "required": ["kind", "name"]
             },
             {
                 "type": "object",
                 "properties": { "kind": { "type": "string", "const": "Cat" } },
-                "additionalProperties": false,
                 "required": ["kind"]
             }
         ]

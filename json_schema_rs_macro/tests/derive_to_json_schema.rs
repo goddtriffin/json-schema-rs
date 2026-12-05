@@ -107,7 +107,6 @@ fn derive_root_json_schema() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["id".to_string()]),
         title: Some("Root".to_string()),
         ..Default::default()
@@ -133,7 +132,6 @@ fn derive_address_json_schema() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["city".to_string(), "street".to_string()]),
         ..Default::default()
     });
@@ -143,7 +141,7 @@ fn derive_address_json_schema() {
 
 #[test]
 fn derive_struct_serializes_closed_shape_as_additional_properties_false() {
-    let expected: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"city":{"type":"string"},"street":{"type":"string"}},"additionalProperties":false,"required":["city","street"]}"#;
+    let expected: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"city":{"type":"string"},"street":{"type":"string"}},"required":["city","street"]}"#;
     let actual: String = (&Address::json_schema().expect("schema"))
         .try_into()
         .expect("serialize");
@@ -164,7 +162,6 @@ fn derive_nested_struct_emits_defs_and_ref() {
                 String::json_schema().expect("schema").into(),
             ),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["city".to_string(), "street".to_string()]),
         ..Default::default()
     };
@@ -188,7 +185,6 @@ fn derive_nested_struct_emits_defs_and_ref() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["address".to_string()]),
         ..Default::default()
     });
@@ -210,7 +206,6 @@ fn derive_two_fields_same_type_one_defs_entry() {
                 String::json_schema().expect("schema").into(),
             ),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["city".to_string(), "street".to_string()]),
         ..Default::default()
     };
@@ -242,7 +237,6 @@ fn derive_two_fields_same_type_one_defs_entry() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["addr1".to_string(), "addr2".to_string()]),
         ..Default::default()
     });
@@ -273,7 +267,6 @@ fn derive_recursive_type_emits_defs_and_ref_no_stack_overflow() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["children".to_string()]),
         ..Default::default()
     };
@@ -304,7 +297,6 @@ fn derive_recursive_type_emits_defs_and_ref_no_stack_overflow() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["children".to_string()]),
         ..Default::default()
     });
@@ -326,7 +318,6 @@ fn derive_option_nested_struct_emits_defs() {
                 String::json_schema().expect("schema").into(),
             ),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["city".to_string(), "street".to_string()]),
         ..Default::default()
     };
@@ -350,7 +341,6 @@ fn derive_option_nested_struct_emits_defs() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: None,
         ..Default::default()
     });
@@ -372,7 +362,6 @@ fn derive_vec_nested_struct_emits_defs() {
                 String::json_schema().expect("schema").into(),
             ),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["city".to_string(), "street".to_string()]),
         ..Default::default()
     };
@@ -403,7 +392,6 @@ fn derive_vec_nested_struct_emits_defs() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["addresses".to_string()]),
         ..Default::default()
     });
@@ -419,7 +407,6 @@ fn derive_three_level_nested_emits_flat_defs() {
             "x".to_string(),
             String::json_schema().expect("schema").into(),
         )]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["x".to_string()]),
         ..Default::default()
     };
@@ -433,7 +420,6 @@ fn derive_three_level_nested_emits_flat_defs() {
             }
             .into(),
         )]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["b".to_string()]),
         ..Default::default()
     };
@@ -458,7 +444,6 @@ fn derive_three_level_nested_emits_flat_defs() {
             );
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["a".to_string()]),
         ..Default::default()
     });
@@ -516,13 +501,11 @@ fn derive_id_resource_as_root_keeps_its_defs_at_its_own_root() {
         "$id": "https://example.com/with-dep",
         "type": "object",
         "properties": { "leaf": { "$ref": "#/$defs/ResourceLeaf" } },
-        "additionalProperties": false,
         "required": ["leaf"],
         "$defs": {
             "ResourceLeaf": {
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -537,14 +520,12 @@ fn derive_nested_id_resource_without_named_dependencies() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "inner": { "$ref": "#/$defs/ResourceNoDep" } },
-        "additionalProperties": false,
         "required": ["inner"],
         "$defs": {
             "ResourceNoDep": {
                 "$id": "https://example.com/no-dep",
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -565,20 +546,17 @@ fn nested_id_resource_carries_the_defs_its_refs_need() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "inner": { "$ref": "#/$defs/ResourceWithDep" } },
-        "additionalProperties": false,
         "required": ["inner"],
         "$defs": {
             "ResourceWithDep": {
                 "$id": "https://example.com/with-dep",
                 "type": "object",
                 "properties": { "leaf": { "$ref": "#/$defs/ResourceLeaf" } },
-                "additionalProperties": false,
                 "required": ["leaf"],
                 "$defs": {
                     "ResourceLeaf": {
                         "type": "object",
                         "properties": { "x": { "type": "string" } },
-                        "additionalProperties": false,
                         "required": ["x"]
                     }
                 }
@@ -609,7 +587,6 @@ fn nested_recursive_id_resource_refers_to_its_own_root() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "node": { "$ref": "#/$defs/ResourceNode" } },
-        "additionalProperties": false,
         "required": ["node"],
         "$defs": {
             "ResourceNode": {
@@ -619,7 +596,6 @@ fn nested_recursive_id_resource_refers_to_its_own_root() {
                     "next": { "$ref": "#" },
                     "x": { "type": "string" }
                 },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -638,7 +614,6 @@ fn recursive_id_resource_as_root_refers_to_itself_as_hash() {
             "next": { "$ref": "#" },
             "x": { "type": "string" }
         },
-        "additionalProperties": false,
         "required": ["x"]
     })));
     let actual: ReverseCodeGenResult = ResourceNode::json_schema();
@@ -672,7 +647,6 @@ fn nested_id_resource_dependency_refers_back_to_the_resource_as_hash() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "tree": { "$ref": "#/$defs/ResourceTree" } },
-        "additionalProperties": false,
         "required": ["tree"],
         "$defs": {
             "ResourceTree": {
@@ -681,13 +655,11 @@ fn nested_id_resource_dependency_refers_back_to_the_resource_as_hash() {
                 "properties": {
                     "branches": { "type": "array", "items": { "$ref": "#/$defs/ResourceBranch" } }
                 },
-                "additionalProperties": false,
                 "required": ["branches"],
                 "$defs": {
                     "ResourceBranch": {
                         "type": "object",
-                        "properties": { "subtree": { "$ref": "#" } },
-                        "additionalProperties": false
+                        "properties": { "subtree": { "$ref": "#" } }
                     }
                 }
             }
@@ -725,7 +697,6 @@ fn hand_written_id_resource_keeps_its_own_defs() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "hand": HandWrittenResource::json_schema().expect("schema") },
-        "additionalProperties": false,
         "required": ["hand"]
     })));
     let actual: ReverseCodeGenResult = HoldsHandWrittenResource::json_schema();
@@ -760,20 +731,17 @@ fn mutually_referencing_id_resources_refer_to_each_other_by_id() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "ping": { "$ref": "#/$defs/ResourcePing" } },
-        "additionalProperties": false,
         "required": ["ping"],
         "$defs": {
             "ResourcePing": {
                 "$id": "https://example.com/ping",
                 "type": "object",
-                "properties": { "pong": { "$ref": "https://example.com/pong" } },
-                "additionalProperties": false
+                "properties": { "pong": { "$ref": "https://example.com/pong" } }
             },
             "ResourcePong": {
                 "$id": "https://example.com/pong",
                 "type": "object",
-                "properties": { "ping": { "$ref": "https://example.com/ping" } },
-                "additionalProperties": false
+                "properties": { "ping": { "$ref": "https://example.com/ping" } }
             }
         }
     })));
@@ -788,13 +756,11 @@ fn mutually_referencing_id_resource_as_root_embeds_the_other_in_its_defs() {
         "$id": "https://example.com/ping",
         "type": "object",
         "properties": { "pong": { "$ref": "#/$defs/ResourcePong" } },
-        "additionalProperties": false,
         "$defs": {
             "ResourcePong": {
                 "$id": "https://example.com/pong",
                 "type": "object",
-                "properties": { "ping": { "$ref": "https://example.com/ping" } },
-                "additionalProperties": false
+                "properties": { "ping": { "$ref": "https://example.com/ping" } }
             }
         }
     })));
@@ -1017,20 +983,17 @@ fn relative_id_resources_in_one_directory_refer_to_each_other_by_id() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "a": { "$ref": "#/$defs/SameDirA" } },
-        "additionalProperties": false,
         "required": ["a"],
         "$defs": {
             "SameDirA": {
                 "$id": "a.json",
                 "type": "object",
-                "properties": { "b": { "$ref": "b.json" } },
-                "additionalProperties": false
+                "properties": { "b": { "$ref": "b.json" } }
             },
             "SameDirB": {
                 "$id": "b.json",
                 "type": "object",
-                "properties": { "a": { "$ref": "a.json" } },
-                "additionalProperties": false
+                "properties": { "a": { "$ref": "a.json" } }
             }
         }
     })));
@@ -1044,20 +1007,17 @@ fn relative_id_resource_refers_to_a_relative_id_in_another_directory() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "ping": { "$ref": "#/$defs/NestedDirPing" } },
-        "additionalProperties": false,
         "required": ["ping"],
         "$defs": {
             "NestedDirPing": {
                 "$id": "a/ping.json",
                 "type": "object",
-                "properties": { "pong": { "$ref": "../pong.json" } },
-                "additionalProperties": false
+                "properties": { "pong": { "$ref": "../pong.json" } }
             },
             "NestedDirPong": {
                 "$id": "pong.json",
                 "type": "object",
-                "properties": { "ping": { "$ref": "a/ping.json" } },
-                "additionalProperties": false
+                "properties": { "ping": { "$ref": "a/ping.json" } }
             }
         }
     })));
@@ -1073,20 +1033,17 @@ fn absolute_id_resource_embeds_the_relative_id_resource_it_refers_to() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "ping": { "$ref": "#/$defs/AbsolutePing" } },
-        "additionalProperties": false,
         "required": ["ping"],
         "$defs": {
             "AbsolutePing": {
                 "$id": "https://example.com/ping",
                 "type": "object",
                 "properties": { "pong": { "$ref": "pong.json" } },
-                "additionalProperties": false,
                 "$defs": {
                     "RelativePong": {
                         "$id": "pong.json",
                         "type": "object",
-                        "properties": { "ping": { "$ref": "https://example.com/ping" } },
-                        "additionalProperties": false
+                        "properties": { "ping": { "$ref": "https://example.com/ping" } }
                     }
                 }
             }
@@ -1105,28 +1062,24 @@ fn relative_id_resource_used_from_the_root_and_an_absolute_id_resource_is_embedd
             "ping": { "$ref": "#/$defs/AbsolutePing" },
             "pong": { "$ref": "#/$defs/RelativePong" }
         },
-        "additionalProperties": false,
         "required": ["ping", "pong"],
         "$defs": {
             "AbsolutePing": {
                 "$id": "https://example.com/ping",
                 "type": "object",
                 "properties": { "pong": { "$ref": "pong.json" } },
-                "additionalProperties": false,
                 "$defs": {
                     "RelativePong": {
                         "$id": "pong.json",
                         "type": "object",
-                        "properties": { "ping": { "$ref": "https://example.com/ping" } },
-                        "additionalProperties": false
+                        "properties": { "ping": { "$ref": "https://example.com/ping" } }
                     }
                 }
             },
             "RelativePong": {
                 "$id": "pong.json",
                 "type": "object",
-                "properties": { "ping": { "$ref": "https://example.com/ping" } },
-                "additionalProperties": false
+                "properties": { "ping": { "$ref": "https://example.com/ping" } }
             }
         }
     })));
@@ -1140,21 +1093,18 @@ fn relative_id_resource_refers_to_an_absolute_id_by_id() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "rel": { "$ref": "#/$defs/RelativeToAbsolute" } },
-        "additionalProperties": false,
         "required": ["rel"],
         "$defs": {
             "AbsoluteFromRelative": {
                 "$id": "https://example.com/abs",
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             },
             "RelativeToAbsolute": {
                 "$id": "rel.json",
                 "type": "object",
-                "properties": { "abs": { "$ref": "https://example.com/abs" } },
-                "additionalProperties": false
+                "properties": { "abs": { "$ref": "https://example.com/abs" } }
             }
         }
     })));
@@ -1171,19 +1121,16 @@ fn absolute_id_root_refers_to_relative_id_resources_by_relative_path() {
         "$id": "https://example.com/schemas/root.json",
         "type": "object",
         "properties": { "ping": { "$ref": "#/$defs/AbsoluteRootPing" } },
-        "additionalProperties": false,
         "$defs": {
             "AbsoluteRootPing": {
                 "$id": "a/ping.json",
                 "type": "object",
-                "properties": { "pong": { "$ref": "../pong.json" } },
-                "additionalProperties": false
+                "properties": { "pong": { "$ref": "../pong.json" } }
             },
             "AbsoluteRootPong": {
                 "$id": "pong.json",
                 "type": "object",
-                "properties": { "ping": { "$ref": "a/ping.json" } },
-                "additionalProperties": false
+                "properties": { "ping": { "$ref": "a/ping.json" } }
             }
         }
     })));
@@ -1198,13 +1145,11 @@ fn relative_id_root_is_referred_to_by_relative_path() {
         "$id": "root.json",
         "type": "object",
         "properties": { "child": { "$ref": "#/$defs/RelativeRootChild" } },
-        "additionalProperties": false,
         "$defs": {
             "RelativeRootChild": {
                 "$id": "a/child.json",
                 "type": "object",
-                "properties": { "root": { "$ref": "../root.json" } },
-                "additionalProperties": false
+                "properties": { "root": { "$ref": "../root.json" } }
             }
         }
     })));
@@ -1221,28 +1166,24 @@ fn parent_segment_id_resource_embeds_the_relative_id_resource_it_refers_to() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "user": { "$ref": "#/$defs/ParentSegmentUser" } },
-        "additionalProperties": false,
         "required": ["user"],
         "$defs": {
             "ParentSegmentAddress": {
                 "$id": "../common/address.json",
                 "type": "object",
                 "properties": { "user": { "$ref": "users/user.json" } },
-                "additionalProperties": false,
                 "$defs": {
                     "ParentSegmentUser": {
                         "$id": "users/user.json",
                         "type": "object",
-                        "properties": { "address": { "$ref": "../address.json" } },
-                        "additionalProperties": false
+                        "properties": { "address": { "$ref": "../address.json" } }
                     }
                 }
             },
             "ParentSegmentUser": {
                 "$id": "users/user.json",
                 "type": "object",
-                "properties": { "address": { "$ref": "../../common/address.json" } },
-                "additionalProperties": false
+                "properties": { "address": { "$ref": "../../common/address.json" } }
             }
         }
     })));
@@ -1259,14 +1200,12 @@ fn id_resources_with_one_id_and_identical_schemas_are_merged() {
             "first": { "$ref": "#/$defs/SameIdResource" },
             "second": { "$ref": "#/$defs/SameIdResource" }
         },
-        "additionalProperties": false,
         "required": ["first", "second"],
         "$defs": {
             "SameIdResource": {
                 "$id": "https://example.com/same",
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -1336,21 +1275,18 @@ fn shared_resource_expected_schema() -> JsonSchema {
             "direct": { "$ref": "#/$defs/SharedResource" },
             "via": { "$ref": "#/$defs/UsesSharedResource" }
         },
-        "additionalProperties": false,
         "required": ["direct", "via"],
         "$defs": {
             "SharedResource": {
                 "$id": "https://example.com/shared",
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             },
             "UsesSharedResource": {
                 "$id": "https://example.com/uses-shared",
                 "type": "object",
                 "properties": { "shared": { "$ref": "https://example.com/shared" } },
-                "additionalProperties": false,
                 "required": ["shared"]
             }
         }
@@ -1503,7 +1439,6 @@ fn derive_field_minimum_maximum_integer() {
             m.insert("byte".to_string(), byte_schema.into());
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["byte".to_string()]),
         ..Default::default()
     });
@@ -1531,7 +1466,6 @@ fn derive_field_minimum_maximum_float() {
             m.insert("score".to_string(), score_schema.into());
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["score".to_string()]),
         ..Default::default()
     });
@@ -1580,7 +1514,6 @@ fn derive_field_only_minimum() {
             m.insert("value".to_string(), value_schema.into());
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["value".to_string()]),
         ..Default::default()
     });
@@ -1607,7 +1540,6 @@ fn derive_field_only_maximum() {
             m.insert("value".to_string(), value_schema.into());
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["value".to_string()]),
         ..Default::default()
     });
@@ -1626,7 +1558,7 @@ struct WithExactBounds {
 
 #[test]
 fn derive_numeric_attributes_are_exact() {
-    let expected: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"fine":{"type":"number","minimum":-1.7976931348623157e+308,"maximum":1.7976931348623157e+308,"exclusiveMinimum":-1.5,"exclusiveMaximum":9007199254740993,"multipleOf":0.25},"wide":{"type":"integer","minimum":-9223372036854775808,"maximum":18446744073709551615}},"additionalProperties":false,"required":["wide","fine"]}"#;
+    let expected: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"fine":{"type":"number","minimum":-1.7976931348623157e+308,"maximum":1.7976931348623157e+308,"exclusiveMinimum":-1.5,"exclusiveMaximum":9007199254740993,"multipleOf":0.25},"wide":{"type":"integer","minimum":-9223372036854775808,"maximum":18446744073709551615}},"required":["wide","fine"]}"#;
     let actual: String = (&WithExactBounds::json_schema().expect("schema"))
         .try_into()
         .expect("serialize");
@@ -2110,7 +2042,6 @@ fn derive_field_deprecated_emits_deprecated_in_schema() {
             m.insert("legacy".to_string(), legacy_schema.into());
             m
         },
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["legacy".to_string()]),
         ..Default::default()
     });
@@ -2203,7 +2134,6 @@ fn one_property_body(key: &str, property: JsonSchema) -> JsonSchema {
     JsonSchema {
         type_: Some(JsonType::Object.into()),
         properties: BTreeMap::from([(key.to_string(), property.into())]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec![key.to_string()]),
         ..Default::default()
     }
@@ -2309,7 +2239,6 @@ fn derive_field_override_on_named_type_is_ref_sibling() {
                         String::json_schema().expect("schema").into(),
                     ),
                 ]),
-                additional_properties: Some(Schema::Bool(false)),
                 required: Some(vec!["city".to_string(), "street".to_string()]),
                 ..Default::default()
             }
@@ -2377,7 +2306,6 @@ fn derive_struct_without_fields_json_schema() {
     let expected: ReverseCodeGenResult = Ok(JsonSchema {
         schema: Some("https://json-schema.org/draft/2020-12/schema".to_string()),
         type_: Some(JsonType::Object.into()),
-        additional_properties: Some(Schema::Bool(false)),
         ..Default::default()
     });
     let actual: ReverseCodeGenResult = Empty::json_schema();
@@ -2447,7 +2375,6 @@ fn derive_same_name_types_get_suffixed_defs_entries() {
             ("a".to_string(), ref_to("Config0").into()),
             ("b".to_string(), ref_to("Config1").into()),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["a".to_string(), "b".to_string()]),
         ..Default::default()
     });
@@ -2475,7 +2402,6 @@ fn derive_same_name_type_used_twice_shares_one_suffixed_entry() {
             ("b".to_string(), ref_to("Config1").into()),
             ("c".to_string(), ref_to("Config0").into()),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
         ..Default::default()
     });
@@ -2544,7 +2470,6 @@ fn derive_user_type_named_uuid_gets_defs_entry_beside_inlined_library_uuid() {
                 .into(),
             ),
         ]),
-        additional_properties: Some(Schema::Bool(false)),
         required: Some(vec!["id".to_string(), "library_id".to_string()]),
         ..Default::default()
     });
@@ -2713,7 +2638,6 @@ fn derive_field_doc_comment_on_named_type_is_ref_sibling() {
                         String::json_schema().expect("schema").into(),
                     ),
                 ]),
-                additional_properties: Some(Schema::Bool(false)),
                 required: Some(vec!["city".to_string(), "street".to_string()]),
                 ..Default::default()
             }
@@ -2860,7 +2784,6 @@ fn derive_option_fields_emit_optional_required_nullable_and_renamed_properties()
             "renamed-key": { "type": "string" },
             "nullable_items": { "type": "array", "items": { "type": ["null", "string"] } }
         },
-        "additionalProperties": false,
         "required": ["plain", "required_nullable", "nullable_items"]
     })));
     let actual: ReverseCodeGenResult = NullableFields::json_schema();
@@ -2883,7 +2806,6 @@ fn derive_nullable_field_is_optional_and_allows_null() {
             "name": { "type": "string" },
             "owner": { "type": ["null", "string"] }
         },
-        "additionalProperties": false,
         "required": ["name"]
     })));
     let actual: ReverseCodeGenResult = NullableWrapperField::json_schema();
@@ -2910,13 +2832,11 @@ fn derive_required_nullable_named_field_is_any_of_ref_and_null() {
         "properties": {
             "leaf": { "anyOf": [{ "$ref": "#/$defs/NullableLeaf" }, { "type": "null" }] }
         },
-        "additionalProperties": false,
         "required": ["leaf"],
         "$defs": {
             "NullableLeaf": {
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -2961,7 +2881,6 @@ fn derive_flattened_map_of_named_type_refs_defs_entry() {
             "NullableLeaf": {
                 "type": "object",
                 "properties": { "x": { "type": "string" } },
-                "additionalProperties": false,
                 "required": ["x"]
             }
         }
@@ -3007,13 +2926,11 @@ fn derive_untagged_enum_emits_any_of_of_variant_payloads() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             },
             "Dog": {
                 "type": "object",
                 "properties": { "barks": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["barks"]
             }
         }
@@ -3039,13 +2956,11 @@ fn derive_untagged_enum_with_one_of_attribute_emits_one_of() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             },
             "Dog": {
                 "type": "object",
                 "properties": { "barks": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["barks"]
             }
         }
@@ -3072,7 +2987,6 @@ fn derive_recursive_untagged_enum_refers_to_its_defs_entry() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "value": { "$ref": "#/$defs/RecursiveUnion" } },
-        "additionalProperties": false,
         "required": ["value"],
         "$defs": {
             "RecursiveUnion": {
@@ -3170,7 +3084,6 @@ fn flatten_single_entry_union_with_named_payload_is_the_payload_schema() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             }
         }
@@ -3195,7 +3108,6 @@ fn single_variant_union_without_flag_emits_one_entry_any_of() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             }
         }
@@ -3226,7 +3138,6 @@ fn flatten_single_entry_bare_true_and_false_forms() {
         "Cat": {
             "type": "object",
             "properties": { "meows": { "type": "boolean" } },
-            "additionalProperties": false,
             "required": ["meows"]
         }
     });
@@ -3274,7 +3185,6 @@ fn flatten_single_entry_one_of_union_is_the_payload_schema() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             }
         }
@@ -3353,7 +3263,6 @@ fn flatten_single_entry_union_as_field_has_flattened_defs_entry() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "name": { "$ref": "#/$defs/FlatName" } },
-        "additionalProperties": false,
         "required": ["name"],
         "$defs": {
             "FlatName": {
@@ -3385,13 +3294,11 @@ fn flatten_single_entry_two_variant_union_keeps_any_of() {
             "Cat": {
                 "type": "object",
                 "properties": { "meows": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["meows"]
             },
             "Dog": {
                 "type": "object",
                 "properties": { "barks": { "type": "boolean" } },
-                "additionalProperties": false,
                 "required": ["barks"]
             }
         }
@@ -3451,7 +3358,7 @@ struct WithNewtypes {
 #[test]
 fn derive_newtype_fields_refer_to_their_defs_entries() {
     let expected: Result<String, Vec<ReverseCodeGenError>> = Ok(
-        r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"Code":{"type":"string","title":"Code","description":"A lowercase code.","minLength":1,"maxLength":3,"pattern":"^[a-z]+$"},"Step":{"type":"integer","minimum":1,"maximum":255,"exclusiveMaximum":100,"multipleOf":5}},"properties":{"code":{"$ref":"#/$defs/Code"},"step":{"$ref":"#/$defs/Step"}},"additionalProperties":false,"required":["code"]}"##.to_string(),
+        r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"Code":{"type":"string","title":"Code","description":"A lowercase code.","minLength":1,"maxLength":3,"pattern":"^[a-z]+$"},"Step":{"type":"integer","minimum":1,"maximum":255,"exclusiveMaximum":100,"multipleOf":5}},"properties":{"code":{"$ref":"#/$defs/Code"},"step":{"$ref":"#/$defs/Step"}},"required":["code"]}"##.to_string(),
     );
     let actual: Result<String, Vec<ReverseCodeGenError>> = WithNewtypes::json_schema()
         .map(|schema: JsonSchema| serde_json::to_string(&schema).expect("serialize"));
@@ -3469,12 +3376,10 @@ fn derive_field_type_naming_self_refers_to_the_struct() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "next": { "$ref": "#/$defs/SelfNode" } },
-        "additionalProperties": false,
         "$defs": {
             "SelfNode": {
                 "type": "object",
-                "properties": { "next": { "$ref": "#/$defs/SelfNode" } },
-                "additionalProperties": false
+                "properties": { "next": { "$ref": "#/$defs/SelfNode" } }
             }
         }
     })));
@@ -3501,7 +3406,6 @@ fn derive_union_payload_naming_self_refers_to_the_enum() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "value": { "$ref": "#/$defs/SelfUnion" } },
-        "additionalProperties": false,
         "required": ["value"],
         "$defs": {
             "SelfUnion": {
@@ -3540,7 +3444,6 @@ fn derive_struct_names_properties_by_rename_all_and_member_rename() {
             "max-retries": { "type": "integer", "minimum": 0, "maximum": 255 },
             "retryDelayMs": { "type": "integer", "minimum": 0, "maximum": 255 }
         },
-        "additionalProperties": false,
         "required": ["logLevel", "type", "max-retries"]
     })));
     let actual: ReverseCodeGenResult = CamelCaseFields::json_schema();
@@ -3573,7 +3476,6 @@ fn derive_raw_identifier_field_is_named_without_r_hash() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "type": { "type": "string" } },
-        "additionalProperties": false,
         "required": ["type"]
     })));
     let actual: ReverseCodeGenResult = RawIdentifierField::json_schema();

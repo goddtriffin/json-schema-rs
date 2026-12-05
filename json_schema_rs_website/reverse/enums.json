@@ -8,7 +8,6 @@
             "description": "Adjacently tagged: the tag and the content are two keys.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "None",
@@ -24,7 +23,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "OpenUrl",
@@ -41,14 +39,12 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "Move",
                     "type": "string"
                   },
                   "value": {
-                    "additionalProperties": false,
                     "properties": {
                       "x": {
                         "maximum": 2147483647,
@@ -110,7 +106,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "scale": {
-                    "additionalProperties": false,
                     "properties": {
                       "factor": {
                         "maximum": 1.7976931348623157e+308,
@@ -135,7 +130,6 @@
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "const": "circle",
@@ -154,7 +148,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "height": {
                     "maximum": 1.7976931348623157e+308,
@@ -182,7 +175,6 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2019-09/schema",
-        "additionalProperties": false,
         "description": "A drawing: its shapes, in paint order.",
         "properties": {
           "background": {
@@ -217,7 +209,6 @@
             "description": "Adjacently tagged: the tag and the content are two keys.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "None",
@@ -233,7 +224,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "OpenUrl",
@@ -250,14 +240,12 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "Move",
                     "type": "string"
                   },
                   "value": {
-                    "additionalProperties": false,
                     "properties": {
                       "x": {
                         "maximum": 2147483647,
@@ -319,7 +307,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "scale": {
-                    "additionalProperties": false,
                     "properties": {
                       "factor": {
                         "maximum": 1.7976931348623157e+308,
@@ -344,7 +331,6 @@
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "const": "circle",
@@ -363,7 +349,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "height": {
                     "maximum": 1.7976931348623157e+308,
@@ -391,7 +376,6 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
         "description": "A drawing: its shapes, in paint order.",
         "properties": {
           "background": {
@@ -421,14 +405,12 @@
     },
     "OpenAPI 3.0": {
       "schema": {
-        "additionalProperties": false,
         "components": {
           "schemas": {
             "Action": {
               "description": "Adjacently tagged: the tag and the content are two keys.",
               "oneOf": [
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "enum": [
@@ -449,7 +431,6 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "enum": [
@@ -468,7 +449,6 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "enum": [
@@ -477,7 +457,6 @@
                       "type": "string"
                     },
                     "value": {
-                      "additionalProperties": false,
                       "properties": {
                         "x": {
                           "maximum": 2147483647,
@@ -541,7 +520,6 @@
                   "additionalProperties": false,
                   "properties": {
                     "scale": {
-                      "additionalProperties": false,
                       "properties": {
                         "factor": {
                           "maximum": 1.7976931348623157e+308,
@@ -566,7 +544,6 @@
               "description": "Internally tagged: the tag sits beside the variant's fields.",
               "oneOf": [
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "kind": {
                       "enum": [
@@ -587,7 +564,6 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "height": {
                       "maximum": 1.7976931348623157e+308,
@@ -646,14 +622,12 @@
     },
     "OpenAPI 3.1": {
       "schema": {
-        "additionalProperties": false,
         "components": {
           "schemas": {
             "Action": {
               "description": "Adjacently tagged: the tag and the content are two keys.",
               "oneOf": [
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "const": "None",
@@ -669,7 +643,6 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "const": "OpenUrl",
@@ -686,14 +659,12 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "type": {
                       "const": "Move",
                       "type": "string"
                     },
                     "value": {
-                      "additionalProperties": false,
                       "properties": {
                         "x": {
                           "maximum": 2147483647,
@@ -755,7 +726,6 @@
                   "additionalProperties": false,
                   "properties": {
                     "scale": {
-                      "additionalProperties": false,
                       "properties": {
                         "factor": {
                           "maximum": 1.7976931348623157e+308,
@@ -780,7 +750,6 @@
               "description": "Internally tagged: the tag sits beside the variant's fields.",
               "oneOf": [
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "kind": {
                       "const": "circle",
@@ -799,7 +768,6 @@
                   "type": "object"
                 },
                 {
-                  "additionalProperties": false,
                   "properties": {
                     "height": {
                       "maximum": 1.7976931348623157e+308,
@@ -857,13 +825,11 @@
     "draft-04": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",
-        "additionalProperties": false,
         "definitions": {
           "Action": {
             "description": "Adjacently tagged: the tag and the content are two keys.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "enum": [
@@ -881,7 +847,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "enum": [
@@ -900,7 +865,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "enum": [
@@ -909,7 +873,6 @@
                     "type": "string"
                   },
                   "value": {
-                    "additionalProperties": false,
                     "properties": {
                       "x": {
                         "maximum": 2147483647,
@@ -973,7 +936,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "scale": {
-                    "additionalProperties": false,
                     "properties": {
                       "factor": {
                         "maximum": 1.7976931348623157e+308,
@@ -998,7 +960,6 @@
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "enum": [
@@ -1019,7 +980,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "height": {
                     "maximum": 1.7976931348623157e+308,
@@ -1078,13 +1038,11 @@
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",
-        "additionalProperties": false,
         "definitions": {
           "Action": {
             "description": "Adjacently tagged: the tag and the content are two keys.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "None",
@@ -1100,7 +1058,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "OpenUrl",
@@ -1117,14 +1074,12 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "Move",
                     "type": "string"
                   },
                   "value": {
-                    "additionalProperties": false,
                     "properties": {
                       "x": {
                         "maximum": 2147483647,
@@ -1186,7 +1141,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "scale": {
-                    "additionalProperties": false,
                     "properties": {
                       "factor": {
                         "maximum": 1.7976931348623157e+308,
@@ -1211,7 +1165,6 @@
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "const": "circle",
@@ -1230,7 +1183,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "height": {
                     "maximum": 1.7976931348623157e+308,
@@ -1287,13 +1239,11 @@
     "draft-07": {
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "additionalProperties": false,
         "definitions": {
           "Action": {
             "description": "Adjacently tagged: the tag and the content are two keys.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "None",
@@ -1309,7 +1259,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "OpenUrl",
@@ -1326,14 +1275,12 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "type": {
                     "const": "Move",
                     "type": "string"
                   },
                   "value": {
-                    "additionalProperties": false,
                     "properties": {
                       "x": {
                         "maximum": 2147483647,
@@ -1395,7 +1342,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "scale": {
-                    "additionalProperties": false,
                     "properties": {
                       "factor": {
                         "maximum": 1.7976931348623157e+308,
@@ -1420,7 +1366,6 @@
             "description": "Internally tagged: the tag sits beside the variant's fields.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "kind": {
                     "const": "circle",
@@ -1439,7 +1384,6 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
                 "properties": {
                   "height": {
                     "maximum": 1.7976931348623157e+308,

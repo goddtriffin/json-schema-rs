@@ -4,7 +4,6 @@
     "2019-09": {
       "schema": {
         "$schema": "https://json-schema.org/draft/2019-09/schema",
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -38,7 +37,6 @@
     "2020-12": {
       "schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -71,7 +69,6 @@
     },
     "OpenAPI 3.0": {
       "schema": {
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -104,7 +101,6 @@
     },
     "OpenAPI 3.1": {
       "schema": {
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -138,7 +134,6 @@
     "draft-04": {
       "schema": {
         "$schema": "http://json-schema.org/draft-04/schema#",
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -172,7 +167,6 @@
     "draft-06": {
       "schema": {
         "$schema": "http://json-schema.org/draft-06/schema#",
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
@@ -206,7 +200,6 @@
     "draft-07": {
       "schema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "additionalProperties": false,
         "description": "How the server listens.",
         "properties": {
           "hostName": {
