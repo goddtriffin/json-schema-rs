@@ -76,6 +76,50 @@ pub fn forwarded_flattened<T: 'static, S: ToJsonSchema>(
     generator.forwarded_flattened::<T>(S::json_schema_flattened)
 }
 
+/// One walk of `ToJsonSchema::json_schema_flattened_keys` over the types a type reads from the same
+/// map.
+#[derive(Debug, Default)]
+pub struct KeyWalk {
+    /// The types on the way, outermost first.
+    path: Vec<&'static str>,
+    /// The keys of each named type that are the same wherever the walk meets it, by
+    /// [`ToJsonSchema::schema_id`], so a type many others hold is read once.
+    known: BTreeMap<&'static str, FlattenedKeys>,
+    /// The outermost type of `path` that a type below the current one holds again, by index.
+    reentered: Option<usize>,
+}
+
+impl KeyWalk {
+    /// The keys of the named type `id`, which `read` finds, or `again` when `id` is on the way
+    /// already (a type that holds itself), which ends the walk.
+    pub fn named(
+        &mut self,
+        id: &'static str,
+        again: FlattenedKeys,
+        read: impl FnOnce(&mut KeyWalk) -> FlattenedKeys,
+    ) -> FlattenedKeys {
+        if let Some(keys) = self.known.get(id) {
+            return keys.clone();
+        }
+        if let Some(index) = self.path.iter().position(|visited| *visited == id) {
+            self.reentered = Some(self.reentered.map_or(index, |outer| outer.min(index)));
+            return again;
+        }
+        let depth: usize = self.path.len();
+        let outside: Option<usize> = self.reentered.take();
+        self.path.push(id);
+        let keys: FlattenedKeys = read(self);
+        self.path.truncate(depth);
+        // A type that ended the walk outside this one makes the keys depend on the way here.
+        self.reentered = self.reentered.filter(|&index| index < depth);
+        if self.reentered.is_none() {
+            self.known.insert(id, keys.clone());
+        }
+        self.reentered = self.reentered.into_iter().chain(outside).min();
+        keys
+    }
+}
+
 /// Comes before each type [`forwarded_flattened_keys`] adds to `visiting`; no
 /// [`ToJsonSchema::schema_id`] is equal to it.
 const FORWARDED: &str = "from";
@@ -83,22 +127,21 @@ const FORWARDED: &str = "from";
 /// The `json_schema_flattened_keys` of the type `T` that serde reads as `S`. `visiting` holds the
 /// types on the way, so one that holds itself with no named type between ends the walk; a named
 /// type ends its own.
-pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(
-    visiting: &mut Vec<&'static str>,
-) -> FlattenedKeys {
+pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(visiting: &mut KeyWalk) -> FlattenedKeys {
     // `PhantomData` keeps the name apart from the `schema_id` of a named type.
     let entry: [&'static str; 2] = [FORWARDED, std::any::type_name::<PhantomData<T>>()];
     let holds_itself: bool = visiting
+        .path
         .rchunks_exact(entry.len())
         .take_while(|visited: &&[&'static str]| visited[0] == FORWARDED)
         .any(|visited: &[&'static str]| visited == entry);
     if holds_itself {
         return FlattenedKeys::ENDLESS;
     }
-    let depth: usize = visiting.len();
-    visiting.extend(entry);
+    let depth: usize = visiting.path.len();
+    visiting.path.extend(entry);
     let keys: FlattenedKeys = S::json_schema_flattened_keys(visiting);
-    visiting.drain(depth..depth + entry.len());
+    visiting.path.truncate(depth);
     keys
 }
 
@@ -466,23 +509,18 @@ fn first_only_within(
 /// `visiting` holds the types on the way, so a struct that
 /// flattens itself ends the walk.
 pub fn object_flattened_keys(
-    visiting: &mut Vec<&'static str>,
+    visiting: &mut KeyWalk,
     id: &'static str,
     spec: &ObjectSpec,
 ) -> FlattenedKeys {
-    if visiting.contains(&id) {
-        return FlattenedKeys::NONE;
-    }
-    let depth: usize = visiting.len();
-    visiting.push(id);
-    let within: FlattenedKeys = object_nested(visiting, spec);
-    visiting.truncate(depth);
-    FlattenedKeys {
-        denies: spec.denies,
-        closed: spec.denies,
-        reads_whole: true,
-        ..within
-    }
+    visiting.named(id, FlattenedKeys::NONE, |visiting: &mut KeyWalk| {
+        FlattenedKeys {
+            denies: spec.denies,
+            closed: spec.denies,
+            reads_whole: true,
+            ..object_nested(visiting, spec)
+        }
+    })
 }
 
 /// The [`FlattenedKeys::nested`], [`FlattenedKeys::lenient`] and [`FlattenedKeys::strict`] of the
@@ -497,7 +535,7 @@ pub fn object_flattened_keys(
 /// less those an earlier `Option` may name too: the object's schema for such a key is the
 /// `Option`'s. What an `Option` that takes no key of its own names is unknown, so no key after it
 /// is strict.
-fn object_nested(visiting: &mut Vec<&'static str>, spec: &ObjectSpec) -> FlattenedKeys {
+fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec) -> FlattenedKeys {
     let mut taken: BTreeSet<&'static str> = spec
         .fields
         .iter()
@@ -559,7 +597,7 @@ pub enum VariantReads {
     /// A newtype variant: its type's `ToJsonSchema::json_schema_flattened_keys`. Only the
     /// type's nested enums count: serde reads the payload from the copy as a value, where an
     /// externally tagged enum needs a map of exactly one key, so order never matters to it.
-    Newtype(fn(&mut Vec<&'static str>) -> FlattenedKeys),
+    Newtype(fn(&mut KeyWalk) -> FlattenedKeys),
 }
 
 /// Whether a variant of a derived enum that serde reads from a buffered copy of the map rejects
@@ -571,7 +609,7 @@ pub enum VariantClosure {
     Fixed(bool),
     /// A newtype variant: whether its payload type denies them
     /// ([`FlattenedKeys::denies`] of its `ToJsonSchema::json_schema_flattened_keys`).
-    Newtype(fn(&mut Vec<&'static str>) -> FlattenedKeys),
+    Newtype(fn(&mut KeyWalk) -> FlattenedKeys),
 }
 
 /// The keys serde takes out of its parent's map when it reads, under `#[serde(flatten)]`, the
@@ -585,16 +623,22 @@ pub enum VariantClosure {
 /// a variant is. `visiting` holds the types on the
 /// way, so an enum that holds itself ends the walk.
 pub fn enum_flattened_keys(
-    visiting: &mut Vec<&'static str>,
+    visiting: &mut KeyWalk,
     id: &'static str,
     variants: &[VariantKeys],
     closures: &[VariantClosure],
 ) -> FlattenedKeys {
-    if visiting.contains(&id) {
-        return FlattenedKeys::NONE;
-    }
-    let depth: usize = visiting.len();
-    visiting.push(id);
+    visiting.named(id, FlattenedKeys::NONE, |visiting: &mut KeyWalk| {
+        enum_nested(visiting, variants, closures)
+    })
+}
+
+/// The keys [`enum_flattened_keys`] gives the enum with `variants` and `closures`.
+fn enum_nested(
+    visiting: &mut KeyWalk,
+    variants: &[VariantKeys],
+    closures: &[VariantClosure],
+) -> FlattenedKeys {
     let mut nested: Vec<FirstOnlyKeys> = Vec::new();
     let mut lenient: bool = false;
     let mut strict: BTreeSet<&'static str> = BTreeSet::new();
@@ -632,7 +676,6 @@ pub fn enum_flattened_keys(
         && closures
             .iter()
             .all(|closure: &VariantClosure| !matches!(closure, VariantClosure::Fixed(false)));
-    visiting.truncate(depth);
     FlattenedKeys {
         nested,
         denies: closed,
@@ -652,7 +695,7 @@ pub struct FlattenSpec {
     pub schema: SchemaFn,
     /// The field type's `ToJsonSchema::json_schema_flattened_keys`: the keys serde takes out
     /// of the parent's map when it reads the field, and whether it is an `Option`.
-    pub keys: fn(&mut Vec<&'static str>) -> FlattenedKeys,
+    pub keys: fn(&mut KeyWalk) -> FlattenedKeys,
 }
 
 /// The object a derived struct (or struct variant) deserializes from.
@@ -781,7 +824,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         // serde takes these keys out of the map as it reads the field, so later flattened
         // fields never see them; a merged schema's properties alone do not say which they are
         // (a struct that flattens takes none of its own).
-        let taken_keys: FlattenedKeys = (flatten.keys)(&mut Vec::new());
+        let taken_keys: FlattenedKeys = (flatten.keys)(&mut KeyWalk::default());
         let keys: &[&str] = taken_keys.keys;
         let optional: bool = taken_keys.optional && !taken_keys.endless;
         let index: usize = reads.len();
@@ -896,7 +939,7 @@ fn leftovers_unjudged(spec: &ObjectSpec, index: usize, keys: &[&str]) -> bool {
         && spec.flattens[index + 1..]
             .iter()
             .all(|later: &FlattenSpec| {
-                let later: &[&str] = (later.keys)(&mut Vec::new()).keys;
+                let later: &[&str] = (later.keys)(&mut KeyWalk::default()).keys;
                 !later.is_empty() && later.iter().all(|key: &&str| !keys.contains(key))
             })
 }
@@ -1351,13 +1394,13 @@ fn open_unless_typed(unnamed: Unnamed) -> Unnamed {
 
 /// The `keys` of a [`FlattenSpec`] whose type serde takes no key for (a map).
 #[cfg(test)]
-pub(super) fn no_keys(_: &mut Vec<&'static str>) -> FlattenedKeys {
+pub(super) fn no_keys(_: &mut KeyWalk) -> FlattenedKeys {
     FlattenedKeys::NONE
 }
 
 /// [`no_keys`] of an `Option`.
 #[cfg(test)]
-pub(super) fn no_keys_of_an_option(_: &mut Vec<&'static str>) -> FlattenedKeys {
+pub(super) fn no_keys_of_an_option(_: &mut KeyWalk) -> FlattenedKeys {
     FlattenedKeys {
         optional: true,
         ..FlattenedKeys::NONE
@@ -2448,7 +2491,7 @@ pub fn flattened_enum_schema(
 fn leaves_unknown_keys(closure: &VariantClosure) -> bool {
     match closure {
         VariantClosure::Fixed(denies) => !denies,
-        VariantClosure::Newtype(keys) => !keys(&mut Vec::new()).denies,
+        VariantClosure::Newtype(keys) => !keys(&mut KeyWalk::default()).denies,
     }
 }
 
@@ -2803,7 +2846,7 @@ fn internal_branch(
             object
         }
         VariantShape::Newtype { flattened, .. } => {
-            let payload: JsonSchema = flattened(generator);
+            let (payload, name): (JsonSchema, Option<String>) = generator.payload(flattened);
             let mut payload: JsonSchema = flattened_view(generator, payload);
             if open {
                 leave_unknown_keys(&mut payload);
@@ -2820,7 +2863,9 @@ fn internal_branch(
                     ..payload
                 }
             } else {
-                let mut payload: JsonSchema = payload;
+                if let Some(name) = name {
+                    payload = generator.shared_payload(&name, payload);
+                }
                 allow_parent_keys(generator, &mut payload, &HiddenKeys::tag(tag));
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
@@ -2902,7 +2947,7 @@ fn adjacent_branch(
 #[cfg(test)]
 mod tests {
     use super::{
-        DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys,
+        DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
         NumberLiteral, ObjectSpec, VariantClosure, VariantKeys, VariantReads, doc_description,
         enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
         object_properties, object_schema, value_enum_keywords,
@@ -2911,6 +2956,30 @@ mod tests {
     use crate::reverse_code_gen::SchemaGenerator;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_key_walk_reads_a_type_once_unless_it_holds_one_on_the_way() {
+        fn read(walk: &mut KeyWalk, reads: &mut Vec<&'static str>, id: &'static str) {
+            let held: &[&'static str] = match id {
+                "root" => &["shared", "cycle", "shared", "cycle"],
+                "cycle" => &["root", "shared"],
+                _ => &[],
+            };
+            walk.named(id, FlattenedKeys::NONE, |walk: &mut KeyWalk| {
+                reads.push(id);
+                for held in held {
+                    read(walk, reads, held);
+                }
+                FlattenedKeys::NONE
+            });
+        }
+        let mut walk: KeyWalk = KeyWalk::default();
+        let mut reads: Vec<&'static str> = Vec::new();
+        read(&mut walk, &mut reads, "root");
+        read(&mut walk, &mut reads, "root");
+        let expected: Vec<&'static str> = vec!["root", "shared", "cycle", "cycle"];
+        assert_eq!(expected, reads);
+    }
 
     type Properties = (BTreeMap<String, Schema>, Option<Vec<String>>);
 
@@ -3356,7 +3425,7 @@ mod tests {
     }
 
     /// The keys of [`a_or_b`], of which serde takes the first it finds.
-    fn first_of_a_or_b(_: &mut Vec<&'static str>) -> FlattenedKeys {
+    fn first_of_a_or_b(_: &mut KeyWalk) -> FlattenedKeys {
         FlattenedKeys {
             keys: &["a", "b"],
             first_only: true,
@@ -3452,7 +3521,7 @@ mod tests {
     }];
 
     /// The keys of [`P_SPEC`].
-    fn p_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+    fn p_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
         object_flattened_keys(visiting, "P", &P_SPEC)
     }
 
@@ -3490,12 +3559,12 @@ mod tests {
     };
 
     /// The keys of [`C_SPEC`].
-    fn c_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+    fn c_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
         object_flattened_keys(visiting, "C", &C_SPEC)
     }
 
     /// The keys of an `Option` of [`C_SPEC`].
-    fn optional_c_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+    fn optional_c_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
         FlattenedKeys {
             optional: true,
             ..c_keys(visiting)
@@ -3527,15 +3596,18 @@ mod tests {
             },
         ];
         let actual: [FlattenedKeys; 2] = [
-            object_flattened_keys(&mut Vec::new(), "P", &P_SPEC),
-            object_flattened_keys(&mut Vec::new(), "Q", &Q_SPEC),
+            object_flattened_keys(&mut KeyWalk::default(), "P", &P_SPEC),
+            object_flattened_keys(&mut KeyWalk::default(), "Q", &Q_SPEC),
         ];
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn object_flattened_keys_of_a_struct_flattening_itself_ends_and_restores_visiting() {
-        let mut visiting: Vec<&'static str> = vec!["outer"];
+        let mut visiting: KeyWalk = KeyWalk {
+            path: vec!["outer"],
+            ..KeyWalk::default()
+        };
         let expected: (FlattenedKeys, Vec<&'static str>) = (
             FlattenedKeys {
                 nested: vec![a_and_b_at("e")],
@@ -3546,7 +3618,7 @@ mod tests {
             vec!["outer"],
         );
         let actual: FlattenedKeys = object_flattened_keys(&mut visiting, "C", &C_SPEC);
-        assert_eq!(expected, (actual, visiting));
+        assert_eq!(expected, (actual, visiting.path));
     }
 
     #[test]
@@ -3563,7 +3635,7 @@ mod tests {
                 keys: no_keys,
             },
         ];
-        fn q_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+        fn q_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
             object_flattened_keys(visiting, "Q", &Q_SPEC)
         }
         let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = vec![
@@ -3605,14 +3677,17 @@ mod tests {
     ];
 
     /// The keys of the enum of [`E_VARIANTS`].
-    fn e_keys(visiting: &mut Vec<&'static str>) -> FlattenedKeys {
+    fn e_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
         enum_flattened_keys(visiting, "E", E_VARIANTS, &[])
     }
 
     // `W` never sees its tag `a`, so its enum sees only `b`; `R` ends the walk at `E`.
     #[test]
     fn enum_flattened_keys_passes_up_each_variants_nested_enum_without_the_tag() {
-        let mut visiting: Vec<&'static str> = vec!["outer"];
+        let mut visiting: KeyWalk = KeyWalk {
+            path: vec!["outer"],
+            ..KeyWalk::default()
+        };
         let expected: (FlattenedKeys, Vec<&'static str>) = (
             FlattenedKeys {
                 nested: vec![a_and_b_at("V.e"), a_and_b_at("N.e")],
@@ -3621,13 +3696,13 @@ mod tests {
             vec!["outer"],
         );
         let actual: FlattenedKeys = e_keys(&mut visiting);
-        assert_eq!(expected, (actual, visiting));
+        assert_eq!(expected, (actual, visiting.path));
     }
 
     #[test]
     fn enum_flattened_keys_asks_each_payload_once() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(_: &mut Vec<&'static str>) -> FlattenedKeys {
+        fn counted(_: &mut KeyWalk) -> FlattenedKeys {
             CALLS.fetch_add(1, Ordering::Relaxed);
             FlattenedKeys {
                 denies: true,
@@ -3640,7 +3715,8 @@ mod tests {
             reads: VariantReads::Newtype(counted),
         }];
         let closures: [VariantClosure; 1] = [VariantClosure::Newtype(counted)];
-        let keys: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS, &closures);
+        let keys: FlattenedKeys =
+            enum_flattened_keys(&mut KeyWalk::default(), "E", VARIANTS, &closures);
         let expected: (bool, usize) = (true, 1);
         let actual: (bool, usize) = (keys.closed, CALLS.load(Ordering::Relaxed));
         assert_eq!(expected, actual);
@@ -3656,7 +3732,8 @@ mod tests {
             reads: VariantReads::Newtype(first_of_a_or_b),
         }];
         let expected: FlattenedKeys = FlattenedKeys::NONE;
-        let actual: FlattenedKeys = enum_flattened_keys(&mut Vec::new(), "E", VARIANTS, &[]);
+        let actual: FlattenedKeys =
+            enum_flattened_keys(&mut KeyWalk::default(), "E", VARIANTS, &[]);
         assert_eq!(expected, actual);
     }
 }

@@ -3421,6 +3421,15 @@ Serde's representations, variants in declaration order.
   error, as the enum itself is. A payload must match the inner type; a flattened field need not, as serde
   then reads `None` (see [Flattened fields](#flattened-fields)). An internally tagged unit payload allows
   no key but the tag, as serde does.
+- **Shared payloads.** An internally tagged newtype variant's payload that is not a plain object (an enum, say)
+  is a part of its variant's `allOf`. When more than one variant in the document holds it, it is a definition
+  `<Type>Flattened`, so enums nested in each other grow the document by one definition a level. Held once, it
+  is written in place, as is every payload under `inline_subschemas` and one that declares an identifier. A
+  payload and its closed copies (see [Flattened twins](#flattened-fields)) are named alike. The flattened body
+  of a type is built once per resource, unless it holds a `$ref` to a type still being built, which differs by
+  place. The same holds for the keys of a type that flattens or holds others (`KeyWalk`). Structs that all
+  flatten each other, and tagged enums that hold each other in place in a cycle, still grow exponentially.
+  Rejected: a definition for a payload held once (small types would read worse).
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve

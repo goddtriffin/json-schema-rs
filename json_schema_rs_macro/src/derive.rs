@@ -1358,7 +1358,7 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
             }
 
             fn json_schema_flattened_keys(
-                visiting: &mut ::std::vec::Vec<&'static str>,
+                visiting: &mut #support::KeyWalk,
             ) -> #support::FlattenedKeys {
                 #support::forwarded_flattened_keys::<Self, #ty>(visiting)
             }
@@ -1668,15 +1668,11 @@ fn expand_newtype_to_json_schema(
     // A newtype that holds itself ends the walk there.
     let support: TokenStream2 = support();
     let flattened_keys: TokenStream2 = quote! {
-        let id: &'static str = <Self as __json_schema_rs::ToJsonSchema>::schema_id();
-        if visiting.contains(&id) {
-            return #support::FlattenedKeys::ENDLESS;
-        }
-        visiting.push(id);
-        let keys: #support::FlattenedKeys =
-            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys(visiting);
-        visiting.pop();
-        keys
+        visiting.named(
+            <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+            #support::FlattenedKeys::ENDLESS,
+            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
+        )
     };
     Ok(named_type_impl(
         name,
@@ -1712,44 +1708,7 @@ fn named_type_impl(
     reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
     let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
-    let (root_call, subschema_call): (TokenStream2, TokenStream2) = if let Some(id) = id {
-        let id_lit: LitStr = LitStr::new(id, name.span());
-        (
-            quote! {
-                .into_resource_root_schema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
-                    #id_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-            quote! {
-                generator.resource_subschema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
-                    #id_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-        )
-    } else {
-        (
-            quote! {
-                .into_named_root_schema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-            quote! {
-                generator.named_subschema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-        )
-    };
+    let (root_call, subschema_call): (TokenStream2, TokenStream2) = generator_calls(&name_lit, id);
     let (flattened_fn, flattened_path): (TokenStream2, TokenStream2) = match flattened_body {
         Some(flattened_body) => (
             quote! {
@@ -1807,6 +1766,7 @@ fn named_type_impl(
             ) -> __json_schema_rs::JsonSchema {
                 let schema: __json_schema_rs::JsonSchema = generator.inline_named(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_lit,
                     #flattened_path,
                     <Self as __json_schema_rs::ToJsonSchema>::json_schema_with,
                 );
@@ -1822,13 +1782,56 @@ fn named_type_impl(
     }
 }
 
+/// The calls on the generator that make the document of the type named `name_lit`, and its schema
+/// as part of another.
+fn generator_calls(name_lit: &LitStr, id: Option<&str>) -> (TokenStream2, TokenStream2) {
+    if let Some(id) = id {
+        let id_lit: LitStr = LitStr::new(id, name_lit.span());
+        (
+            quote! {
+                .into_resource_root_schema(
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_lit,
+                    #id_lit,
+                    Self::__json_schema_rs_body,
+                )
+            },
+            quote! {
+                generator.resource_subschema(
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_lit,
+                    #id_lit,
+                    Self::__json_schema_rs_body,
+                )
+            },
+        )
+    } else {
+        (
+            quote! {
+                .into_named_root_schema(
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_lit,
+                    Self::__json_schema_rs_body,
+                )
+            },
+            quote! {
+                generator.named_subschema(
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_lit,
+                    Self::__json_schema_rs_body,
+                )
+            },
+        )
+    }
+}
+
 /// The `json_schema_flattened_keys` method returning `flattened_keys` (statements ending in the
 /// keys, which may use `visiting`), or nothing, leaving the trait's default, for `None`.
 fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
     flattened_keys.map_or_else(TokenStream2::new, |keys| {
         quote! {
             fn json_schema_flattened_keys(
-                visiting: &mut ::std::vec::Vec<&'static str>,
+                visiting: &mut __json_schema_rs::reverse_code_gen::derive_support::KeyWalk,
             ) -> __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys {
                 let _ = &visiting;
                 #keys

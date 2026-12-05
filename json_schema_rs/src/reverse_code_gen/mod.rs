@@ -161,7 +161,7 @@ pub trait ToJsonSchema {
     /// ([`FlattenedKeys::nested`](derive_support::FlattenedKeys::nested)).
     #[doc(hidden)]
     fn json_schema_flattened_keys(
-        visiting: &mut Vec<&'static str>,
+        visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
         let _ = visiting;
         derive_support::FlattenedKeys::NONE
@@ -247,6 +247,14 @@ struct Scope {
     /// The body of each named type written where it is used
     /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`].
     inline_bodies: BTreeMap<String, JsonSchema>,
+    /// The flattened body of each named type that is the same wherever it is used
+    /// ([`SchemaGenerator::inline_named`]), by [`ToJsonSchema::schema_id`].
+    flattened_bodies: BTreeMap<String, JsonSchema>,
+    /// The definition of each payload ([`SchemaGenerator::shared_payload`]), by the name of its
+    /// type and its schema as JSON.
+    payloads: BTreeMap<(String, String), usize>,
+    /// The definitions in `payloads`, and the copies of them made here of another resource's.
+    payload_definitions: BTreeSet<usize>,
     /// [`ToJsonSchema::schema_id`] of the `$id` type this scope is the root of, if any.
     resource: Option<String>,
     /// The inlined regions ([`dynamic_anchors::KeptDynamicAnchor`]) each definition belongs
@@ -414,8 +422,15 @@ pub struct SchemaGenerator {
     /// Problems reported while building, returned by [`SchemaGenerator::into_root_schema`].
     errors: Vec<ReverseCodeGenError>,
     /// The named types whose bodies are being inlined ([`SchemaGenerator::inline_named`]), so a
-    /// type that flattens itself falls back to a `$ref` instead of recursing forever.
-    inlining: BTreeSet<String>,
+    /// type that flattens itself falls back to a `$ref` instead of recursing forever. Outermost
+    /// first.
+    inlining: Vec<String>,
+    /// What the schema being built depends on beside its own type, when it holds a `$ref` to a
+    /// type that is still being built: `0` for a definition, or one more than the index in
+    /// `inlining` of the outermost such type.
+    built_within: Option<usize>,
+    /// The name of the last type [`SchemaGenerator::inline_named`] returned a schema of.
+    inlined_name: Option<String>,
     forwarding: Forwarding,
     /// The `$dynamicAnchor`s inlined schemas move into a resource, settled once the document is
     /// finished.
@@ -487,7 +502,12 @@ impl SchemaGenerator {
         } else {
             let index: usize = scope.push_type_definition(schema_id, name);
             scope.pending.insert(index);
+            let built_within: Option<usize> = self.built_within;
             let body: JsonSchema = self.build_named(build);
+            if !inline {
+                // The position holds a `$ref`, whatever the body is.
+                self.built_within = built_within;
+            }
             let scope: &mut Scope = self.current_scope();
             scope.pending.remove(&index);
             if inline && !scope.referenced_while_pending.contains(&index) {
@@ -504,18 +524,29 @@ impl SchemaGenerator {
         ref_schema(provisional_ref(index))
     }
 
-    /// Returns the body of the named type `schema_id` itself, built by `inline`, for a position
-    /// that needs the schema rather than a `$ref` to it (a `#[serde(flatten)]` field merges the
-    /// body's properties into its parent).
+    /// Returns the body of the named type `schema_id` (called `name`) itself, built by `inline`,
+    /// for a position that needs the schema rather than a `$ref` to it (a `#[serde(flatten)]`
+    /// field merges the body's properties into its parent).
     ///
     /// When the type is already being built or inlined (a type that flattens itself), this is
-    /// `fallback` (the type's `$ref`) instead, so building always ends.
+    /// `fallback` (the type's `$ref`) instead, so building always ends. A body that holds no such
+    /// `$ref` is the same at every use, and is built once per resource.
     pub fn inline_named(
         &mut self,
         schema_id: &str,
+        name: &str,
         inline: impl FnOnce(&mut Self) -> JsonSchema,
         fallback: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
+        if let Some(body) = self
+            .current_scope()
+            .flattened_bodies
+            .get(schema_id)
+            .cloned()
+        {
+            self.inlined_name = Some(name.to_string());
+            return body;
+        }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
         let pending_definition: bool = scope
             .type_definitions
@@ -525,13 +556,88 @@ impl SchemaGenerator {
             .resource_indices
             .get(schema_id)
             .is_some_and(|&index| self.resources[index].built.is_none());
-        if pending_definition || pending_resource || self.inlining.contains(schema_id) {
-            return fallback(self);
+        let reentered: Option<usize> = if pending_definition || pending_resource {
+            Some(0)
+        } else {
+            self.inlining
+                .iter()
+                .position(|id| id == schema_id)
+                .map(|index: usize| index + 1)
+        };
+        if let Some(reentered) = reentered {
+            let schema: JsonSchema = fallback(self);
+            self.depends_on(reentered);
+            self.inlined_name = Some(name.to_string());
+            return schema;
         }
-        self.inlining.insert(schema_id.to_string());
+        let depth: usize = self.inlining.len();
+        let outside: Option<usize> = self.built_within.take();
+        self.inlining.push(schema_id.to_string());
         let body: JsonSchema = self.build_named(inline);
-        self.inlining.remove(schema_id);
+        self.inlining.truncate(depth);
+        self.built_within = self.built_within.filter(|&within| within <= depth);
+        if self.built_within.is_none() {
+            self.current_scope()
+                .flattened_bodies
+                .insert(schema_id.to_string(), body.clone());
+        }
+        if let Some(outside) = outside {
+            self.depends_on(outside);
+        }
+        self.inlined_name = Some(name.to_string());
         body
+    }
+
+    /// Records that the schema being built depends on `within` (see
+    /// [`SchemaGenerator::built_within`]).
+    fn depends_on(&mut self, within: usize) {
+        self.built_within = Some(self.built_within.map_or(within, |outer| outer.min(within)));
+    }
+
+    /// The schema `flattened` gives the payload of an internally tagged newtype variant, and the
+    /// name of the named type it describes, if any.
+    pub(super) fn payload(
+        &mut self,
+        flattened: fn(&mut SchemaGenerator) -> JsonSchema,
+    ) -> (JsonSchema, Option<String>) {
+        self.inlined_name = None;
+        let payload: JsonSchema = flattened(self);
+        (payload, self.inlined_name.take())
+    }
+
+    /// A `$ref` to the definition of `payload`, the payload of an internally tagged newtype
+    /// variant whose type is called `name`. Every use of the payload shares it, so types that hold
+    /// each other this way do not grow the document exponentially. A definition used once is
+    /// written where it is used ([`write_payloads_in_place`]).
+    ///
+    /// A payload that declares an identifier, and any payload under
+    /// [`ReverseCodeGenSettings::inline_subschemas`], stays as it is.
+    pub(super) fn shared_payload(&mut self, name: &str, mut payload: JsonSchema) -> JsonSchema {
+        let target: Option<SpecVersion> = self.settings.target().spec_version();
+        if self.settings.inline_subschemas
+            || payload.ref_.is_some()
+            || declares_identifier(&mut payload, target)
+        {
+            return payload;
+        }
+        let Ok(json) = serde_json::to_string(&payload) else {
+            return payload;
+        };
+        let scope: &mut Scope = self.current_scope();
+        let key: (String, String) = (name.to_string(), json);
+        if let Some(&index) = scope.payloads.get(&key) {
+            return ref_schema(provisional_ref(index));
+        }
+        let index: usize = scope.definitions.len();
+        scope.definitions.push(Definition {
+            identity: DefinitionIdentity::Twin(index),
+            name: format!("{name}{FLATTENED_TWIN_SUFFIX}"),
+            body: Some(payload.into()),
+            declares_identifier: false,
+        });
+        scope.payloads.insert(key, index);
+        scope.payload_definitions.insert(index);
+        ref_schema(provisional_ref(index))
     }
 
     /// The body `build` returns for a named type, which ends the walk of every type it holds
@@ -626,7 +732,9 @@ impl SchemaGenerator {
             resource: Some(schema_id.to_string()),
             ..Scope::default()
         });
+        let built_within: Option<usize> = self.built_within;
         let body: JsonSchema = self.build_named(build);
+        self.built_within = built_within;
         let Some(scope) = self.resource_scopes.pop() else {
             unreachable!("`build` returns with the scope stack it was given");
         };
@@ -1394,7 +1502,17 @@ impl SchemaGenerator {
     /// plain-name fragment (`#a`) that a schema of a definition declares, outside any resource of
     /// its own: as `$anchor`, as the fragment of a `$id` on draft 4-7 (draft-04 `id`), and, when
     /// `dynamic`, as `$dynamicAnchor`. `None` for any other ref.
-    pub(super) fn ref_target(&self, reference: &str, dynamic: bool) -> Option<(usize, String)> {
+    pub(super) fn ref_target(&mut self, reference: &str, dynamic: bool) -> Option<(usize, String)> {
+        if let Some((index, _)) = parse_provisional_ref(reference)
+            && self
+                .current_scope()
+                .definitions
+                .get(index)
+                .is_some_and(|definition: &Definition| definition.body.is_none())
+        {
+            self.depends_on(0);
+            return None;
+        }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
         if let Some((index, rest)) = parse_provisional_ref(reference) {
             let pointer: String = fragment_to_pointer(rest)?.into_owned();
@@ -1462,7 +1580,10 @@ impl SchemaGenerator {
             return (twin, None);
         }
         let twin: usize = scope.definitions.len();
-        let name: String = format!("{}{FLATTENED_TWIN_SUFFIX}", scope.definitions[key.0].name);
+        let mut name: String = scope.definitions[key.0].name.clone();
+        if !scope.payload_definitions.contains(&key.0) {
+            name.push_str(FLATTENED_TWIN_SUFFIX);
+        }
         scope.definitions.push(Definition {
             identity: DefinitionIdentity::Twin(twin),
             name,
@@ -1512,10 +1633,11 @@ impl SchemaGenerator {
         let Some(resource) = resource else {
             return Some(Err(error(self)));
         };
-        Some(
-            self.transplant(Transplanted::Resource(resource))
-                .ok_or_else(|| error(self)),
-        )
+        let copy: Option<usize> = self.transplant(Transplanted::Resource(resource));
+        if copy.is_none() {
+            self.depends_on(0);
+        }
+        Some(copy.ok_or_else(|| error(self)))
     }
 
     /// The index into [`SchemaGenerator::resources`] of the resource being built, if any.
@@ -1534,6 +1656,8 @@ impl SchemaGenerator {
             Transplanted::Resource(resource) | Transplanted::Definition(resource, _) => resource,
         };
         let (_, scope): &(JsonSchema, Scope) = self.resources.get(resource)?.built.as_ref()?;
+        let is_payload: bool = matches!(origin, Transplanted::Definition(_, index)
+            if scope.payload_definitions.contains(&index));
         let (name, body, twin_of): (String, Schema, Option<TwinKey>) = match origin {
             Transplanted::Resource(_) => {
                 let (body, _) = self.resources[resource].built.as_ref()?;
@@ -1565,6 +1689,9 @@ impl SchemaGenerator {
             declares_identifier: false,
         });
         self.current_scope().transplanted.insert(origin, Some(copy));
+        if is_payload {
+            self.current_scope().payload_definitions.insert(copy);
+        }
         let rewritten: Option<Schema> = self.transplanted_body(body, resource, current, target);
         let twin_of: Option<Option<TwinKey>> = twin_of.map(|(index, pointer, keys)| {
             self.transplant(Transplanted::Definition(resource, index))
@@ -1766,6 +1893,13 @@ impl Scope {
         let hand_written: HandWrittenContainers = HandWrittenContainers::of(&body, aliases);
         let mut definitions: Vec<Definition> = self.definitions;
         drop_unreferenced_definitions(&mut definitions, &self.flattened_copies, &mut body);
+        let mut payloads: BTreeSet<usize> = self.payload_definitions;
+        for (&twin, (origin, _, _)) in &self.twin_origins {
+            if payloads.contains(origin) {
+                payloads.insert(twin);
+            }
+        }
+        write_payloads_in_place(&mut definitions, payloads, &mut body);
         let mut canonical: Vec<usize> = (0..definitions.len()).collect();
         merge_equal_hoisted_definitions(&mut definitions, &mut canonical, &mut body);
         let marks: BTreeMap<usize, BTreeSet<usize>> =
@@ -3446,6 +3580,65 @@ fn drop_unreferenced_definitions(
     }
 }
 
+/// Moves each definition of `payloads` ([`SchemaGenerator::shared_payload`], and the twins of one)
+/// that a single `$ref` in `body` and `definitions` names to the place of that `$ref`.
+fn write_payloads_in_place(
+    definitions: &mut [Definition],
+    mut payloads: BTreeSet<usize>,
+    body: &mut JsonSchema,
+) {
+    if payloads.is_empty() {
+        return;
+    }
+    let mut uses: Vec<usize> = vec![0; definitions.len()];
+    for schema in std::iter::once(&mut *body).chain(
+        definitions
+            .iter_mut()
+            .filter_map(|definition| definition.body.as_mut()?.as_object_mut()),
+    ) {
+        for index in provisional_targets(schema) {
+            uses[index] += 1;
+        }
+    }
+    payloads.retain(|&index| uses[index] == 1);
+    move_payloads_into(body, definitions, &payloads);
+    for index in 0..definitions.len() {
+        // A payload is walked where it is moved to.
+        if payloads.contains(&index) {
+            continue;
+        }
+        let Some(Schema::Object(mut schema)) = definitions[index].body.take() else {
+            continue;
+        };
+        move_payloads_into(&mut schema, definitions, &payloads);
+        definitions[index].body = Some(Schema::Object(schema));
+    }
+}
+
+/// Replaces each `$ref` in `schema`, at any depth, to a definition of `payloads` by its body,
+/// which leaves `definitions`.
+fn move_payloads_into(
+    schema: &mut JsonSchema,
+    definitions: &mut [Definition],
+    payloads: &BTreeSet<usize>,
+) {
+    let mut stack: Vec<&mut JsonSchema> = vec![schema];
+    while let Some(node) = stack.pop() {
+        while let Some(index) = node
+            .ref_
+            .as_deref()
+            .and_then(parse_provisional_ref)
+            .filter(|(index, rest)| rest.is_empty() && payloads.contains(index))
+            .map(|(index, _)| index)
+            && *node == ref_schema(provisional_ref(index))
+            && let Some(Schema::Object(payload)) = definitions[index].body.take()
+        {
+            *node = *payload;
+        }
+        stack.extend(node.subschemas_mut().0);
+    }
+}
+
 /// The definitions the provisional refs ([`provisional_ref`]) in `schema` name, at any depth.
 fn provisional_targets(schema: &mut JsonSchema) -> Vec<usize> {
     let mut found: Vec<usize> = Vec::new();
@@ -4623,7 +4816,7 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     }
 
     fn json_schema_flattened_keys(
-        visiting: &mut Vec<&'static str>,
+        visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
         derive_support::FlattenedKeys {
             optional: true,
@@ -4756,7 +4949,7 @@ impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
     }
 
     fn json_schema_flattened_keys(
-        visiting: &mut Vec<&'static str>,
+        visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
         T::json_schema_flattened_keys(visiting)
     }
