@@ -255,6 +255,9 @@ struct Scope {
     payloads: BTreeMap<(String, String), usize>,
     /// The definitions in `payloads`, and the copies of them made here of another resource's.
     payload_definitions: BTreeSet<usize>,
+    /// The definitions of standalone resources ([`Scope::inline_resource`]), also in
+    /// `payload_definitions`.
+    inlined_resources: BTreeSet<usize>,
     /// [`ToJsonSchema::schema_id`] of the `$id` type this scope is the root of, if any.
     resource: Option<String>,
     /// The inlined regions ([`dynamic_anchors::KeptDynamicAnchor`]) each definition belongs
@@ -1416,8 +1419,10 @@ impl SchemaGenerator {
     ///
     /// A schema with `$id` is its own resource and is embedded whole, `$schema`, `$defs` and
     /// `definitions` included. So is an entry with `$id`, and no `$ref` inside a resource is
-    /// rewritten, since it resolves against that resource. A fragment-only `$id` (`#a`) is an
-    /// anchor, not a resource: the schema or entry holding it is treated like one without `$id`.
+    /// rewritten, since it resolves against that resource. A resource inlined once is written in
+    /// place; inlined again, the subschema is a `$ref` to one definition (preferred key
+    /// `Inlined`) that every use shares, since two copies would declare its URI twice. A
+    /// fragment-only `$id` (`#a`) is an anchor, not a resource: the schema or entry holding it is treated like one without `$id`.
     ///
     /// An identifier names exactly one schema, so a body that declares one outside its
     /// definitions (an `$id`, `$anchor`, `$dynamicAnchor` or `$recursiveAnchor`, at any depth,
@@ -1799,6 +1804,15 @@ impl SchemaGenerator {
             .last_mut()
             .unwrap_or(&mut self.document)
     }
+
+    /// Whether `reference` is a provisional ref to the definition of a standalone resource
+    /// ([`Scope::inline_resource`]) of the current resource.
+    pub(super) fn names_inlined_resource(&self, reference: &str) -> bool {
+        let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
+        parse_provisional_ref(reference).is_some_and(|(index, rest)| {
+            rest.is_empty() && scope.inlined_resources.contains(&index)
+        })
+    }
 }
 
 impl Scope {
@@ -2066,7 +2080,7 @@ impl Scope {
         target: Option<SpecVersion>,
     ) -> (JsonSchema, Vec<String>, Vec<usize>) {
         if resource_uri::is_resource(&schema) {
-            return (schema, Vec::new(), Vec::new());
+            return (self.inline_resource(schema), Vec::new(), Vec::new());
         }
         let has_definitions: bool = [schema.defs.as_ref(), schema.definitions.as_ref()]
             .into_iter()
@@ -2174,6 +2188,36 @@ impl Scope {
         kept.sort();
         kept.dedup();
         (inlined, kept, moved)
+    }
+
+    /// A `$ref` to the definition of `schema`, a standalone schema that is a resource of its
+    /// own ([`resource_uri::is_resource`]), shared by every use of an equal standalone: a second
+    /// copy would declare its URI twice (the registry's `DuplicateId`). A definition used once
+    /// is written where it is used ([`write_payloads_in_place`]), with any keys set beside its
+    /// `$ref` ([`written_in_place`]), as the resource was before.
+    fn inline_resource(&mut self, schema: JsonSchema) -> JsonSchema {
+        if let Some(previous) = self
+            .inlined
+            .iter()
+            .find(|previous| previous.standalone == schema)
+        {
+            return previous.inlined.clone();
+        }
+        let index: usize = self.definitions.len();
+        self.definitions.push(Definition {
+            identity: DefinitionIdentity::Hoisted(index),
+            name: INLINED_BODY_NAME.to_string(),
+            body: Some(schema.clone().into()),
+            declares_identifier: true,
+        });
+        self.payload_definitions.insert(index);
+        self.inlined_resources.insert(index);
+        let inlined: JsonSchema = ref_schema(provisional_ref(index));
+        self.inlined.push(InlinedSchema {
+            standalone: schema,
+            inlined: inlined.clone(),
+        });
+        inlined
     }
 }
 
@@ -3600,9 +3644,10 @@ fn drop_unreferenced_definitions(
     }
 }
 
-/// Moves each definition of `payloads` ([`SchemaGenerator::shared_payload`], and the twins of one)
-/// that a single `$ref` in `body` and `definitions` names to the place of that `$ref`. The body of
-/// a recursive root is also a definition, and the two count as one.
+/// Moves each definition of `payloads` ([`SchemaGenerator::shared_payload`] and the twins of one,
+/// and resources [`Scope::inline_resource`] shares) that a single `$ref` in `body` and
+/// `definitions` names to the place of that `$ref`, and drops each that none names. The body of a
+/// recursive root is also a definition, and the two count as one.
 fn write_payloads_in_place(
     definitions: &mut [Definition],
     payloads: &BTreeSet<usize>,
@@ -3623,6 +3668,12 @@ fn write_payloads_in_place(
     ) {
         for index in provisional_targets(schema) {
             uses[index] += 1;
+        }
+    }
+    // One nothing names (a flattened position copied it instead) is not emitted.
+    for &index in payloads {
+        if uses[index] == 0 {
+            definitions[index].body = None;
         }
     }
     let payloads: BTreeSet<usize> = payloads
@@ -3649,8 +3700,8 @@ fn write_payloads_in_place(
     }
 }
 
-/// Replaces each `$ref` in `schema`, at any depth, to a definition of `payloads` by its body,
-/// which leaves `definitions`.
+/// Replaces each `$ref` in `schema`, at any depth, to a definition of `payloads` by its body
+/// ([`written_in_place`]), which leaves `definitions`.
 fn move_payloads_into(
     schema: &mut JsonSchema,
     definitions: &mut [Definition],
@@ -3664,13 +3715,49 @@ fn move_payloads_into(
             .and_then(parse_provisional_ref)
             .filter(|(index, rest)| rest.is_empty() && payloads.contains(index))
             .map(|(index, _)| index)
-            && *node == ref_schema(provisional_ref(index))
             && let Some(Schema::Object(payload)) = definitions[index].body.take()
         {
-            *node = *payload;
+            match written_in_place(node, payload) {
+                Ok(written) => *node = *written,
+                Err(payload) => {
+                    definitions[index].body = Some(Schema::Object(payload));
+                    break;
+                }
+            }
         }
         stack.extend(node.subschemas_mut().0);
     }
+}
+
+/// `payload` written at `site`, a `$ref` to it, or `payload` back when it stays a definition. A
+/// bare `$ref` is replaced by it. So is one with keys beside it when `payload` is a resource
+/// ([`Scope::inline_resource`]): the keys a field or variant set on the `$ref` are set on the
+/// resource, as on the resource written in place before it was a definition. Any other `$ref`
+/// with keys beside it stays.
+fn written_in_place(
+    site: &JsonSchema,
+    payload: Box<JsonSchema>,
+) -> Result<Box<JsonSchema>, Box<JsonSchema>> {
+    let siblings: JsonSchema = JsonSchema {
+        ref_: None,
+        ..site.clone()
+    };
+    if siblings == JsonSchema::default() {
+        return Ok(payload);
+    }
+    if !resource_uri::is_resource(&payload) {
+        return Err(payload);
+    }
+    let (Ok(serde_json::Value::Object(mut written)), Ok(serde_json::Value::Object(siblings))) = (
+        serde_json::to_value(&*payload),
+        serde_json::to_value(&siblings),
+    ) else {
+        return Err(payload);
+    };
+    written.extend(siblings);
+    serde_json::from_value::<JsonSchema>(serde_json::Value::Object(written))
+        .map(Box::new)
+        .map_err(|_: serde_json::Error| payload)
 }
 
 /// The definitions the provisional refs ([`provisional_ref`]) in `schema` name, at any depth.
@@ -5829,8 +5916,12 @@ mod tests {
             id: Some("http://example.com/inner".to_string()),
             ..string_schema()
         };
-        let expected: JsonSchema = standalone.clone();
-        let actual: JsonSchema = SchemaGenerator::default().inline_subschema(standalone);
+        let expected: ReverseCodeGenResult = Ok(standalone.clone());
+        let mut generator: SchemaGenerator = SchemaGenerator::default();
+        let inlined: JsonSchema = generator.inline_subschema(standalone);
+        let actual: ReverseCodeGenResult = generator
+            .into_root_schema(inlined)
+            .map(GeneratedSchema::into_schema);
         assert_eq!(expected, actual);
     }
 
@@ -19315,6 +19406,198 @@ mod tests {
         let expected: Vec<String> = Vec::new();
         let actual: Vec<String> =
             failures_on_every_target(&[standalone.clone(), standalone], &serde_json::json!({}));
+        assert_eq!(expected, actual);
+    }
+
+    // --- a standalone that is a resource: one definition when reused, in place when used once ---
+
+    /// Standalones that are resources of their own: an absolute `$id`, a relative one with an
+    /// anchor fragment, a draft-04 `id`, and one whose own `$defs` its `$ref` resolves in.
+    fn resource_standalones() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"$id": "https://example.com/r.json", "type": "string"}),
+            serde_json::json!({"$id": "x.json#a", "type": "string"}),
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "id": "https://example.com/r4.json",
+                "type": "string"
+            }),
+            serde_json::json!({
+                "$id": "https://example.com/d.json",
+                "$defs": {"A": {"type": "integer"}},
+                "properties": {"a": {"$ref": "#/$defs/A"}}
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_resource_inlined_twice_is_accepted_on_every_target() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = resource_standalones()
+            .into_iter()
+            .flat_map(|standalone: serde_json::Value| {
+                failures_on_every_target(&[standalone.clone(), standalone], &serde_json::json!({}))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_inlined_twice_and_once_beside_it_is_accepted_on_every_target() {
+        let shared: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/r.json", "type": "string"});
+        let other: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/s.json", "type": "integer"});
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> =
+            failures_on_every_target(&[shared.clone(), other, shared], &serde_json::json!({}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_inlined_twice_is_one_shared_definition_on_2020_12() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"Inlined": {"$id": "https://example.com/r.json", "type": "string"}},
+            "properties": {
+                "p0": {"$ref": "#/$defs/Inlined"},
+                "p1": {"$ref": "#/$defs/Inlined"}
+            }
+        });
+        let standalone: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/r.json", "type": "string"});
+        let actual: serde_json::Value = generated_with_each_inlined(
+            settings_for(TargetDialect::Draft202012),
+            &[standalone.clone(), standalone],
+            serde_json::json!({}),
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_inlined_twice_is_one_shared_definition_on_draft_04() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "object",
+            "definitions": {"Inlined": {"id": "x.json#a", "type": "string"}},
+            "properties": {
+                "p0": {"$ref": "#/definitions/Inlined"},
+                "p1": {"$ref": "#/definitions/Inlined"}
+            }
+        });
+        let standalone: serde_json::Value =
+            serde_json::json!({"$id": "x.json#a", "type": "string"});
+        let actual: serde_json::Value = generated_with_each_inlined(
+            settings_for(TargetDialect::Draft04),
+            &[standalone.clone(), standalone],
+            serde_json::json!({}),
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_inlined_twice_under_a_custom_definitions_path_is_one_shared_definition() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "custom": {"defs": {"Inlined": {"$id": "https://example.com/r.json", "type": "string"}}},
+            "properties": {
+                "p0": {"$ref": "#/custom/defs/Inlined"},
+                "p1": {"$ref": "#/custom/defs/Inlined"}
+            }
+        });
+        let standalone: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/r.json", "type": "string"});
+        let document: serde_json::Value = generated_with_each_inlined(
+            ReverseCodeGenSettings {
+                definitions_path: Some("/custom/defs".to_string()),
+                ..settings_for(TargetDialect::Draft202012)
+            },
+            &[standalone.clone(), standalone],
+            serde_json::json!({}),
+        )
+        .expect("generated")
+        .to_value();
+        let actual: (serde_json::Value, Option<String>, Vec<String>) = (
+            document.clone(),
+            registry_rejection(&document),
+            dangling_refs(&document),
+        );
+        assert_eq!((expected, None, Vec::new()), actual);
+    }
+
+    /// `OpenAPI` 3.0 has no `$id`: the shared definition is reported once, not a document.
+    #[test]
+    fn a_resource_inlined_twice_is_one_unrepresentable_id_on_openapi_3_0() {
+        let expected: GeneratedSchemaResult =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::OpenApi30,
+                keyword: "$id".to_string(),
+                pointer: "/components/schemas/Inlined".to_string(),
+            }]);
+        let standalone: serde_json::Value =
+            serde_json::json!({"$id": "https://example.com/r.json", "type": "string"});
+        let actual: GeneratedSchemaResult = generated_with_each_inlined(
+            settings_for(TargetDialect::OpenApi30),
+            &[standalone.clone(), standalone],
+            serde_json::json!({}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Used once, a resource is written where it is used, as it always was.
+    #[test]
+    fn a_resource_inlined_once_is_written_in_place_on_every_target() {
+        let expected: Vec<bool> = vec![true; 2 * ALL_TARGETS.len() * resource_standalones().len()];
+        let actual: Vec<bool> = resource_standalones()
+            .into_iter()
+            .flat_map(|standalone: serde_json::Value| {
+                generated_on_every_target(&[standalone], &serde_json::json!({}))
+            })
+            .map(|(_, result): (String, GeneratedSchemaResult)| {
+                let document: serde_json::Value = result.expect("generated").to_value();
+                let p0: &serde_json::Value = &document["properties"]["p0"];
+                p0.get("$ref").is_none()
+                    && (p0.get("$id").is_some() || p0.get("id").is_some())
+                    && document.as_object().is_some_and(|root| {
+                        !root.contains_key("$defs")
+                            && !root.contains_key("definitions")
+                            && !root.contains_key("components")
+                    })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A resource inlined, then left out of the document (as a flattened position does when it
+    /// copies the body), leaves no definition behind.
+    #[test]
+    fn a_resource_inlined_and_left_unused_writes_no_definition() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object"
+        });
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft202012));
+        let _unused: JsonSchema = generator.inline_subschema(
+            serde_json::from_value(
+                serde_json::json!({"$id": "https://example.com/r.json", "type": "string"}),
+            )
+            .expect("a schema"),
+        );
+        let body: JsonSchema = JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            ..JsonSchema::default()
+        };
+        let actual: serde_json::Value = generator
+            .into_root_schema(body)
+            .expect("generated")
+            .to_value();
         assert_eq!(expected, actual);
     }
 
