@@ -850,6 +850,16 @@ impl SchemaGenerator {
     ///   absolute.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         self.resolve_self_refs(&mut body);
+        // Before anything reads what the document refers to: a definition left unused may hold the
+        // only `$ref` to a resource.
+        self.document.settle_definitions(&mut body);
+        for (resource_body, scope) in self
+            .resources
+            .iter_mut()
+            .filter_map(|resource| resource.built.as_mut())
+        {
+            scope.settle_definitions(resource_body);
+        }
         let mut errors: Vec<ReverseCodeGenError> = std::mem::take(&mut self.errors);
         errors.extend(self.captured_recursive_ref_errors(&body));
         let kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor> =
@@ -1159,11 +1169,17 @@ impl SchemaGenerator {
             .map(|resource| resource_uri::place(root_uri, &resource.id).ok())
             .collect();
         let identical = |a: &(JsonSchema, Scope), b: &(JsonSchema, Scope)| -> bool {
-            let entries = |scope: &Scope| -> Vec<(String, Option<Schema>)> {
+            // A payload's name is its Rust type's, which the resource's schema does not depend on.
+            let entries = |scope: &Scope| -> Vec<(Option<String>, Schema)> {
                 scope
                     .definitions
                     .iter()
-                    .map(|definition| (definition.name.clone(), definition.body.clone()))
+                    .enumerate()
+                    .filter_map(|(index, definition): (usize, &Definition)| {
+                        let named: bool = !scope.payload_definitions.contains(&index);
+                        let name: Option<String> = named.then(|| definition.name.clone());
+                        Some((name, definition.body.clone()?))
+                    })
                     .collect()
             };
             a.0 == b.0 && entries(&a.1) == entries(&b.1)
@@ -1796,6 +1812,18 @@ impl Scope {
         }
     }
 
+    /// Drops the definitions that flattened positions leave unused, and writes each payload held
+    /// once in place. `body` is the schema whose definitions these are.
+    fn settle_definitions(&mut self, body: &mut JsonSchema) {
+        drop_unreferenced_definitions(&mut self.definitions, &self.flattened_copies, body);
+        for (&twin, (origin, _, _)) in &self.twin_origins {
+            if self.payload_definitions.contains(origin) {
+                self.payload_definitions.insert(twin);
+            }
+        }
+        write_payloads_in_place(&mut self.definitions, &self.payload_definitions, body);
+    }
+
     fn push_type_definition(&mut self, schema_id: &str, name: &str) -> usize {
         let index: usize = self.push_definition(schema_id, name);
         self.type_definitions.insert(schema_id.to_string(), index);
@@ -1892,14 +1920,6 @@ impl Scope {
     ) -> (JsonSchema, BTreeMap<String, Schema>) {
         let hand_written: HandWrittenContainers = HandWrittenContainers::of(&body, aliases);
         let mut definitions: Vec<Definition> = self.definitions;
-        drop_unreferenced_definitions(&mut definitions, &self.flattened_copies, &mut body);
-        let mut payloads: BTreeSet<usize> = self.payload_definitions;
-        for (&twin, (origin, _, _)) in &self.twin_origins {
-            if payloads.contains(origin) {
-                payloads.insert(twin);
-            }
-        }
-        write_payloads_in_place(&mut definitions, payloads, &mut body);
         let mut canonical: Vec<usize> = (0..definitions.len()).collect();
         merge_equal_hoisted_definitions(&mut definitions, &mut canonical, &mut body);
         let marks: BTreeMap<usize, BTreeSet<usize>> =
@@ -3581,17 +3601,22 @@ fn drop_unreferenced_definitions(
 }
 
 /// Moves each definition of `payloads` ([`SchemaGenerator::shared_payload`], and the twins of one)
-/// that a single `$ref` in `body` and `definitions` names to the place of that `$ref`.
+/// that a single `$ref` in `body` and `definitions` names to the place of that `$ref`. The body of
+/// a recursive root is also a definition, and the two count as one.
 fn write_payloads_in_place(
     definitions: &mut [Definition],
-    mut payloads: BTreeSet<usize>,
+    payloads: &BTreeSet<usize>,
     body: &mut JsonSchema,
 ) {
     if payloads.is_empty() {
         return;
     }
+    let root: Option<usize> = definitions.iter().position(|definition: &Definition| {
+        matches!(definition.identity, DefinitionIdentity::Type(_))
+            && matches!(&definition.body, Some(Schema::Object(schema)) if **schema == *body)
+    });
     let mut uses: Vec<usize> = vec![0; definitions.len()];
-    for schema in std::iter::once(&mut *body).chain(
+    for schema in root.is_none().then_some(&mut *body).into_iter().chain(
         definitions
             .iter_mut()
             .filter_map(|definition| definition.body.as_mut()?.as_object_mut()),
@@ -3600,8 +3625,14 @@ fn write_payloads_in_place(
             uses[index] += 1;
         }
     }
-    payloads.retain(|&index| uses[index] == 1);
-    move_payloads_into(body, definitions, &payloads);
+    let payloads: BTreeSet<usize> = payloads
+        .iter()
+        .copied()
+        .filter(|&index| uses[index] == 1)
+        .collect();
+    if root.is_none() {
+        move_payloads_into(body, definitions, &payloads);
+    }
     for index in 0..definitions.len() {
         // A payload is walked where it is moved to.
         if payloads.contains(&index) {
@@ -3611,6 +3642,9 @@ fn write_payloads_in_place(
             continue;
         };
         move_payloads_into(&mut schema, definitions, &payloads);
+        if root == Some(index) {
+            body.clone_from(&schema);
+        }
         definitions[index].body = Some(Schema::Object(schema));
     }
 }

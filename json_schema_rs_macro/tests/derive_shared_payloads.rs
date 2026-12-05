@@ -1,8 +1,8 @@
 //! Integration test: an internally tagged newtype variant whose payload is itself an enum refers to
 //! one definition of that payload when several variants hold it, so nested enums grow the document
 //! linearly. A payload held once is written in place. The agreement tests run the same instances
-//! through serde and through the derived schema, on every target the validator reads, for the model
-//! (`schema()`) and the target document (`to_value()`) alike.
+//! through serde and through the derived schema, on every target, for the model (`schema()`) and the
+//! target document (`to_value()`) alike.
 
 use json_schema_rs::{
     GeneratedSchema, ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ToJsonSchema,
@@ -11,14 +11,15 @@ use json_schema_rs_macro::{ToJsonSchema, json_schema_to_rust};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-/// Every target whose documents the validator reads.
-const EVERY_TARGET: [TargetDialect; 6] = [
+/// Every target, `OpenApi30` last: the only one without `$id`.
+const EVERY_TARGET: [TargetDialect; 7] = [
     TargetDialect::Draft04,
     TargetDialect::Draft06,
     TargetDialect::Draft07,
     TargetDialect::Draft201909,
     TargetDialect::Draft202012,
     TargetDialect::OpenApi31,
+    TargetDialect::OpenApi30,
 ];
 
 /// The document `T` generates for `target`.
@@ -35,13 +36,21 @@ fn generated<T: ToJsonSchema>(target: TargetDialect, inline_subschemas: bool) ->
 /// Asserts that, on every target, the model and the document of `T` accept each instance exactly
 /// when serde reads `T` from it, and that serde gives the expected verdict.
 fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(cases: &[(Value, bool)]) {
+    assert_agrees_on::<T>(&EVERY_TARGET, cases);
+}
+
+/// [`assert_agrees`] on `targets` alone.
+fn assert_agrees_on<T: ToJsonSchema + for<'de> Deserialize<'de>>(
+    targets: &[TargetDialect],
+    cases: &[(Value, bool)],
+) {
     let expected: Vec<bool> = cases.iter().map(|(_, verdict)| *verdict).collect();
     let actual: Vec<bool> = cases
         .iter()
         .map(|(instance, _)| T::deserialize(instance).is_ok())
         .collect();
     assert_eq!(expected, actual, "serde");
-    for target in EVERY_TARGET {
+    for &target in targets {
         for inline_subschemas in [false, true] {
             let generated: GeneratedSchema = generated::<T>(target, inline_subschemas);
             let document: String = generated.to_value().to_string();
@@ -174,6 +183,178 @@ fn an_openapi_30_document_shares_a_payload() {
 }
 
 #[test]
+fn a_custom_definitions_path_holds_a_shared_payload() {
+    let reference: Value = json!({"$ref": "#/schemas/InnerFlattened"});
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "schemas": {"InnerFlattened": inner_payload()},
+        "oneOf": [outer_variant("A", &reference), outer_variant("B", &reference)]
+    });
+    let actual: Value = SchemaGenerator::new(ReverseCodeGenSettings {
+        definitions_path: Some("/schemas".to_string()),
+        ..ReverseCodeGenSettings::default()
+    })
+    .into_root_schema_for::<HoldsTwice>()
+    .expect("schema")
+    .to_value();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "inner", rename = "Elsewhere", rename_all = "snake_case")]
+#[expect(dead_code)]
+enum RenamedInner {
+    FirstLeaf(Leaf),
+    #[serde(rename = "2nd")]
+    SecondLeaf(Leaf),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "outer", rename_all = "snake_case")]
+#[expect(dead_code)]
+enum HoldsRenamed {
+    OneInner(RenamedInner),
+    TwoInner(RenamedInner),
+}
+
+#[test]
+fn renamed_enums_that_share_a_payload_agree_with_serde() {
+    assert_agrees::<HoldsRenamed>(&[
+        (
+            json!({"outer": "one_inner", "inner": "first_leaf", "v": true}),
+            true,
+        ),
+        (
+            json!({"outer": "two_inner", "inner": "2nd", "v": true}),
+            true,
+        ),
+        (
+            json!({"outer": "two_inner", "inner": "second_leaf", "v": true}),
+            false,
+        ),
+        (
+            json!({"outer": "OneInner", "inner": "2nd", "v": true}),
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn a_shared_payload_is_named_after_the_rust_type() {
+    let expected: Vec<String> = vec!["RenamedInnerFlattened".to_string()];
+    let actual: Vec<String> = definition_names::<HoldsRenamed>();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "recursive")]
+#[expect(dead_code)]
+enum RecursiveRoot {
+    Once(Inner),
+    Group { items: Vec<RecursiveRoot> },
+}
+
+#[test]
+fn a_payload_that_a_recursive_root_holds_once_is_written_in_place() {
+    let expected: Vec<String> = vec!["RecursiveRoot".to_string()];
+    let actual: Vec<String> = definition_names::<RecursiveRoot>();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/held")]
+#[expect(dead_code)]
+struct HeldResource {
+    e: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "inner")]
+#[expect(dead_code)]
+enum OptionalResource {
+    A { t: Option<Box<HeldResource>> },
+    B { x: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum HoldsOptionalResource {
+    P(OptionalResource),
+}
+
+// The outer tag takes the key of the field `t`, so the document never refers to the field's type.
+#[test]
+fn a_resource_only_an_unused_definition_holds_is_left_out() {
+    let document: Value =
+        generated::<HoldsOptionalResource>(TargetDialect::Draft202012, false).to_value();
+    let expected: Option<&Value> = None;
+    let actual: Option<&Value> = document.get("$defs");
+    assert_eq!(expected, actual, "{document}");
+}
+
+#[test]
+fn an_openapi_30_document_leaves_out_a_resource_only_an_unused_definition_holds() {
+    let document: Value =
+        generated::<HoldsOptionalResource>(TargetDialect::OpenApi30, false).to_value();
+    let expected: Option<&Value> = None;
+    let actual: Option<&Value> = document.get("components");
+    assert_eq!(expected, actual, "{document}");
+}
+
+mod same_id {
+    use super::{Deserialize, Leaf, ToJsonSchema};
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "inner")]
+    #[expect(dead_code)]
+    pub(super) enum First {
+        A(Leaf),
+        B(Leaf),
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "inner")]
+    #[expect(dead_code)]
+    pub(super) enum Second {
+        A(Leaf),
+        B(Leaf),
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "outer")]
+    #[json_schema(id = "https://example.com/same")]
+    #[expect(dead_code)]
+    pub(super) enum HoldsFirst {
+        A(First),
+        B(First),
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "outer")]
+    #[json_schema(id = "https://example.com/same")]
+    #[expect(dead_code)]
+    pub(super) enum HoldsSecond {
+        A(Second),
+        B(Second),
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub(super) struct HoldsSame {
+        first: HoldsFirst,
+        second: HoldsSecond,
+    }
+}
+
+#[test]
+fn resources_with_one_id_merge_whatever_their_payloads_are_called() {
+    let expected: Vec<String> = vec!["HoldsFirst".to_string()];
+    let actual: Vec<String> = definition_names::<same_id::HoldsSame>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn nested_enums_that_share_payloads_agree_with_serde() {
     assert_agrees::<HoldsTwice>(&[
         (json!({"outer": "A", "inner": "A", "v": true}), true),
@@ -223,29 +404,33 @@ struct HoldsResource {
 
 #[test]
 fn a_resource_shares_a_payload_among_its_own_definitions() {
-    assert_agrees::<HoldsResource>(&[
-        (
-            json!({
-                "resource": {"twice": {"outer": "A", "inner": "B", "v": true}},
-                "twice": {"outer": "B", "inner": "A", "v": true}
-            }),
-            true,
-        ),
-        (
-            json!({
-                "resource": {"twice": {"outer": "A", "inner": "B"}},
-                "twice": {"outer": "B", "inner": "A", "v": true}
-            }),
-            false,
-        ),
-        (
-            json!({
-                "resource": {"twice": {"outer": "A", "inner": "B", "v": true}},
-                "twice": {"outer": "B", "inner": "A"}
-            }),
-            false,
-        ),
-    ]);
+    let with_id: &[TargetDialect] = &EVERY_TARGET[..EVERY_TARGET.len() - 1];
+    assert_agrees_on::<HoldsResource>(
+        with_id,
+        &[
+            (
+                json!({
+                    "resource": {"twice": {"outer": "A", "inner": "B", "v": true}},
+                    "twice": {"outer": "B", "inner": "A", "v": true}
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "resource": {"twice": {"outer": "A", "inner": "B"}},
+                    "twice": {"outer": "B", "inner": "A", "v": true}
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "resource": {"twice": {"outer": "A", "inner": "B", "v": true}},
+                    "twice": {"outer": "B", "inner": "A"}
+                }),
+                false,
+            ),
+        ],
+    );
 }
 
 #[derive(Deserialize, ToJsonSchema)]
