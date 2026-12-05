@@ -389,8 +389,7 @@ fn openapi_30_writes_a_boxed_option_as_an_optional_nullable() {
         "type": "object",
         "properties": {
             "a": { "type": "integer", "nullable": true, "minimum": 0, "maximum": 255 }
-        },
-        "additionalProperties": false
+        }
     });
     let actual: Value = generated::<BoxedOption>(TargetDialect::OpenApi30).to_value();
     assert_eq!(expected, actual);

@@ -319,8 +319,7 @@ fn a_flattened_option_of_itself_accepts_no_object() {
         "type": "object",
         "properties": {"x": {"type": "integer", "minimum": 0, "maximum": 255}},
         "required": ["x"],
-        "allOf": [{"not": {}}],
-        "unevaluatedProperties": false
+        "allOf": [{"not": {}}]
     });
     let actual: Value = document::<FlattensOnlyNull>();
     assert_eq!(expected, actual);
@@ -444,7 +443,6 @@ fn a_type_read_from_a_struct_that_holds_it_has_only_the_structs_definition() {
         "properties": {
             "children": {"type": "array", "items": {"$ref": "#/$defs/NodeSource"}}
         },
-        "additionalProperties": false,
         "required": ["children"],
         "$defs": {
             "NodeSource": {
@@ -452,7 +450,6 @@ fn a_type_read_from_a_struct_that_holds_it_has_only_the_structs_definition() {
                 "properties": {
                     "children": {"type": "array", "items": {"$ref": "#/$defs/NodeSource"}}
                 },
-                "additionalProperties": false,
                 "required": ["children"]
             }
         }

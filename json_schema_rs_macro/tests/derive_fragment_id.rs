@@ -179,8 +179,7 @@ fn leaf_schema() -> Value {
     json!({
         "type": "object",
         "properties": {"v": {"type": "string"}},
-        "required": ["v"],
-        "additionalProperties": false
+        "required": ["v"]
     })
 }
 
@@ -193,22 +192,19 @@ fn fragment_only_and_empty_ids_are_definitions_of_the_document_in_2020_12() {
                 "$anchor": "a",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Blank": {
                 "$id": "",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Leaf": leaf_schema()
         },
         "type": "object",
         "properties": {"a": {"$ref": "#/$defs/Anchored"}, "b": {"$ref": "#/$defs/Blank"}},
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<Holder>(TargetDialect::Draft202012);
@@ -224,15 +220,13 @@ fn fragment_only_and_empty_ids_are_definitions_of_the_document_in_draft_04() {
                 "id": "#a",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Blank": {
                 "id": "",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Leaf": leaf_schema()
         },
@@ -241,8 +235,7 @@ fn fragment_only_and_empty_ids_are_definitions_of_the_document_in_draft_04() {
             "a": {"$ref": "#/definitions/Anchored"},
             "b": {"$ref": "#/definitions/Blank"}
         },
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<Holder>(TargetDialect::Draft04);
@@ -258,22 +251,19 @@ fn a_fragment_only_id_is_an_anchor_in_the_2020_12_model_definitions_in_draft_04(
                 "$anchor": "a",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Blank": {
                 "$id": "",
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Leaf": leaf_schema()
         },
         "type": "object",
         "properties": {"a": {"$ref": "#/$defs/Anchored"}, "b": {"$ref": "#/$defs/Blank"}},
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         model_in::<Holder>(TargetDialect::Draft04);
@@ -300,21 +290,18 @@ fn fragment_only_and_empty_ids_are_never_written_in_place() {
                 "$anchor": "a",
                 "type": "object",
                 "properties": {"leaf": leaf_inlined},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             },
             "Blank": {
                 "$id": "",
                 "type": "object",
                 "properties": {"leaf": leaf_schema()},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             }
         },
         "type": "object",
         "properties": {"a": {"$ref": "#/$defs/Anchored"}, "b": {"$ref": "#/$defs/Blank"}},
-        "required": ["a", "b"],
-        "additionalProperties": false
+        "required": ["a", "b"]
     }));
     let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
         inline_subschemas: true,
@@ -338,14 +325,12 @@ fn recursive_fragment_only_id_field_refers_to_its_definition_in_2020_12() {
                     "leaf": {"$ref": "#/$defs/Leaf"},
                     "next": {"$ref": "#/$defs/Rec"}
                 },
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             }
         },
         "type": "object",
         "properties": {"rec": {"$ref": "#/$defs/Rec"}},
-        "required": ["rec"],
-        "additionalProperties": false
+        "required": ["rec"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<RecHolder>(TargetDialect::Draft202012);
@@ -365,14 +350,12 @@ fn recursive_fragment_only_id_field_refers_to_its_definition_in_draft_07() {
                     "leaf": {"$ref": "#/definitions/Leaf"},
                     "next": {"$ref": "#/definitions/Rec"}
                 },
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             }
         },
         "type": "object",
         "properties": {"rec": {"$ref": "#/definitions/Rec"}},
-        "required": ["rec"],
-        "additionalProperties": false
+        "required": ["rec"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<RecHolder>(TargetDialect::Draft07);
@@ -395,8 +378,7 @@ fn recursive_fragment_only_id_root_refers_to_itself_as_hash() {
         "$defs": {"Leaf": leaf_schema()},
         "type": "object",
         "properties": {"leaf": {"$ref": "#/$defs/Leaf"}, "next": {"$ref": "#"}},
-        "required": ["leaf"],
-        "additionalProperties": false
+        "required": ["leaf"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<Rec>(TargetDialect::Draft202012);
@@ -418,8 +400,7 @@ fn fragment_only_id_root_keeps_its_id_and_definitions_in_draft_04() {
         "definitions": {"Leaf": leaf_schema()},
         "type": "object",
         "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-        "required": ["leaf"],
-        "additionalProperties": false
+        "required": ["leaf"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<Anchored>(TargetDialect::Draft04);
@@ -506,14 +487,12 @@ fn id_with_a_uri_before_the_fragment_still_starts_a_resource_in_2020_12() {
                 "$defs": {"Leaf": leaf_schema()},
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             }
         },
         "type": "object",
         "properties": {"remote": {"$ref": "#/$defs/Remote"}},
-        "required": ["remote"],
-        "additionalProperties": false
+        "required": ["remote"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<RemoteHolder>(TargetDialect::Draft202012);
@@ -530,14 +509,12 @@ fn id_with_a_uri_before_the_fragment_still_starts_a_resource_in_draft_07() {
                 "definitions": {"Leaf": leaf_schema()},
                 "type": "object",
                 "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
-                "required": ["leaf"],
-                "additionalProperties": false
+                "required": ["leaf"]
             }
         },
         "type": "object",
         "properties": {"remote": {"$ref": "#/definitions/Remote"}},
-        "required": ["remote"],
-        "additionalProperties": false
+        "required": ["remote"]
     }));
     let actual: Result<Value, Vec<ReverseCodeGenError>> =
         written_in::<RemoteHolder>(TargetDialect::Draft07);

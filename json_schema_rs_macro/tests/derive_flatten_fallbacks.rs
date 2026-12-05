@@ -153,7 +153,7 @@ struct StructThenX {
 
 #[test]
 fn issue_406_a_struct_that_flattens_an_enum_leaves_a_later_fields_key() {
-    assert_agrees_where_expressible::<StructThenX>(
+    assert_agrees::<StructThenX>(
         &[
             json!({"J": 1, "x": 1}),
             json!({"K": 1, "x": 1}),
@@ -183,7 +183,7 @@ struct InternalThenX {
 
 #[test]
 fn issue_406_an_internally_tagged_enum_leaves_a_later_fields_key() {
-    assert_agrees_where_expressible::<InternalThenX>(
+    assert_agrees::<InternalThenX>(
         &[
             json!({"t": "V", "a": 1, "x": 1}),
             json!({"t": "W", "b": 1, "x": 1}),
@@ -214,7 +214,7 @@ struct UntaggedThenX {
 
 #[test]
 fn issue_406_an_untagged_enum_leaves_a_later_fields_key() {
-    assert_agrees_where_expressible::<UntaggedThenX>(
+    assert_agrees::<UntaggedThenX>(
         &[
             json!({"b": 1, "x": 1}),
             json!({"a": 1, "x": 1}),
@@ -259,7 +259,7 @@ struct UntaggedNewtypesThenX {
 // A newtype payload ignores the keys it does not read unless it denies them.
 #[test]
 fn an_untagged_newtype_payload_leaves_a_later_fields_key() {
-    assert_agrees_where_expressible::<UntaggedNewtypesThenX>(
+    assert_agrees::<UntaggedNewtypesThenX>(
         &[
             json!({"b": 1, "x": 1}),
             json!({"a": 1, "x": 1}),
@@ -290,7 +290,7 @@ struct InternalNewtypesThenX {
 
 #[test]
 fn internally_tagged_newtype_and_unit_variants_leave_a_later_fields_key() {
-    assert_agrees_where_expressible::<InternalNewtypesThenX>(
+    assert_agrees::<InternalNewtypesThenX>(
         &[
             json!({"t": "B", "b": 1, "x": 1}),
             json!({"t": "U", "x": 1}),
@@ -321,7 +321,7 @@ struct ClosedUntaggedThenX {
 // With `deny_unknown_fields` the enum still rejects every key it does not read.
 #[test]
 fn a_closed_untagged_enum_still_rejects_a_later_fields_key() {
-    assert_agrees_where_expressible::<ClosedUntaggedThenX>(
+    assert_agrees::<ClosedUntaggedThenX>(
         &[json!({"b": 1, "x": 1}), json!({"a": 1, "x": 1})],
         &[false, false],
     );
@@ -364,7 +364,7 @@ struct XThenUntagged {
 // An earlier field's key was never a problem.
 #[test]
 fn an_untagged_enum_after_a_struct_agrees() {
-    assert_agrees_where_expressible::<XThenUntagged>(
+    assert_agrees::<XThenUntagged>(
         &[
             json!({"b": 1, "x": 1}),
             json!({"x": 1}),
@@ -694,7 +694,7 @@ struct OtherThenX {
 // `zz` falls through to `O`, a unit variant, which ignores every other key; `A` denies them.
 #[test]
 fn issue_509_an_other_variant_accepts_an_unknown_tag() {
-    assert_agrees_where_expressible::<OtherThenX>(
+    assert_agrees::<OtherThenX>(
         &[
             json!({"kind": "zz", "x": 1}),
             json!({"kind": "O", "x": 1}),
@@ -750,7 +750,7 @@ const DIRECT_TAG_VERDICTS: [bool; 14] = [
 
 #[test]
 fn a_flattened_other_variant_accepts_the_tags_of_every_type_serde_reads() {
-    assert_agrees_where_expressible::<OtherThenX>(
+    assert_agrees::<OtherThenX>(
         &with_tags(&tags_of_every_type(), &json!({"x": 1})),
         &BUFFERED_TAG_VERDICTS,
     );
@@ -809,7 +809,7 @@ fn an_adjacently_tagged_other_variant_accepts_string_tags_only() {
 
 #[test]
 fn a_flattened_adjacently_tagged_other_variant_accepts_string_tags_only() {
-    assert_agrees_where_expressible::<AdjacentOtherBesideX>(
+    assert_agrees::<AdjacentOtherBesideX>(
         &with_tags(&tags_of_every_type(), &json!({"x": 1})),
         &DIRECT_TAG_VERDICTS,
     );
@@ -856,7 +856,7 @@ struct ExternalOtherBesideX {
 
 #[test]
 fn a_flattened_externally_tagged_other_variant_rejects_an_unknown_name() {
-    assert_agrees_where_expressible::<ExternalOtherBesideX>(
+    assert_agrees::<ExternalOtherBesideX>(
         &[json!({"x": 1, "B": 1}), json!({"x": 1, "zz": null})],
         &[true, false],
     );
@@ -941,7 +941,7 @@ fn the_tag_of_a_flattened_other_variant_is_an_any_of_in_openapi_30() {
     assert_eq!(expected, actual);
 }
 
-// --- #406: only a flattened view leaves unknown keys ---
+// --- #406: a struct that flattens ignores unknown keys ---
 
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
@@ -958,34 +958,28 @@ enum TaggedXFlattening {
     A(XFlatteningKOrJ),
 }
 
-// Not flattened, the struct and the enum carrying it stay closed by policy.
 #[test]
-fn a_struct_that_flattens_stays_closed_where_it_is_not_flattened() {
-    for target in UNEVALUATED_TARGETS {
-        for (accepted, rejected, schema) in [
-            (
-                json!({"x": 1, "K": 1}),
-                json!({"x": 1, "K": 1, "zz": 1}),
-                generated::<XFlatteningKOrJ>(target).expect("schema"),
-            ),
-            (
-                json!({"t": "A", "x": 1, "K": 1}),
-                json!({"t": "A", "x": 1, "K": 1, "zz": 1}),
-                generated::<TaggedXFlattening>(target).expect("schema"),
-            ),
-        ] {
-            let text: String = schema.to_value().to_string();
-            let document: Schema = Schema::try_from(text.as_str()).expect("parse");
-            let model: Schema = Schema::from(schema.schema().clone());
-            for schema in [&model, &document] {
-                assert_eq!(
-                    vec![true, false],
-                    accepts(schema, &[accepted.clone(), rejected.clone()]),
-                    "{target:?}: {text}"
-                );
-            }
-        }
-    }
+fn a_struct_that_flattens_accepts_an_unknown_key_as_serde_does() {
+    assert_agrees::<XFlatteningKOrJ>(
+        &[
+            json!({"x": 1, "K": 1}),
+            json!({"x": 1, "K": 1, "zz": 1}),
+            json!({"x": 1}),
+        ],
+        &[true, true, false],
+    );
+}
+
+#[test]
+fn an_internally_tagged_enum_of_a_struct_that_flattens_accepts_an_unknown_key_as_serde_does() {
+    assert_agrees::<TaggedXFlattening>(
+        &[
+            json!({"t": "A", "x": 1, "K": 1}),
+            json!({"t": "A", "x": 1, "K": 1, "zz": 1}),
+            json!({"t": "A", "x": 1}),
+        ],
+        &[true, true, false],
+    );
 }
 
 // --- A newtype is read as its field wherever it stands, so it has the field's schema there ---
@@ -1047,18 +1041,18 @@ uses_of!(FlattensResource, CarriesResource, ResourceOther);
 #[test]
 fn a_flattened_newtype_accepts_what_its_field_accepts() {
     let instances: Vec<Value> = with_tags(&tags_of_every_type(), &json!({"x": 1}));
-    assert_agrees_where_expressible::<FlattensNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
-    assert_agrees_where_expressible::<FlattensNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
-    assert_agrees_where_expressible::<FlattensTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
-    assert_agrees_where_expressible::<FlattensResource>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<FlattensNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<FlattensNewtypeOfNewtype>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<FlattensTransparent>(&instances, &BUFFERED_TAG_VERDICTS);
+    assert_agrees::<FlattensResource>(&instances, &BUFFERED_TAG_VERDICTS);
 
     let fields: [Value; 3] = [
         json!({"kind": "A", "a": 1, "x": 1}),
         json!({"kind": "A", "x": 1}),
         json!({"kind": "A", "a": 1}),
     ];
-    assert_agrees_where_expressible::<FlattensNewtype>(&fields, &[true, false, false]);
-    assert_agrees_where_expressible::<FlattensTransparent>(&fields, &[true, false, false]);
+    assert_agrees::<FlattensNewtype>(&fields, &[true, false, false]);
+    assert_agrees::<FlattensTransparent>(&fields, &[true, false, false]);
 }
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -1141,7 +1135,7 @@ struct FlattensTree {
 
 #[test]
 fn a_flattened_recursive_newtype_accepts_every_depth() {
-    assert_agrees_where_expressible::<FlattensTree>(
+    assert_agrees::<FlattensTree>(
         &[
             json!({"x": 1, "kind": "Leaf", "v": 1}),
             json!({"x": 1, "kind": "Node", "child": {"kind": "Leaf", "v": 1}}),
@@ -1255,8 +1249,8 @@ struct NewtypeOptionExternalBesideMap {
     rest: BTreeMap<String, u8>,
 }
 
-// The map may read the enum's keys too, as beside the enum itself. Drafts 4-7 and OpenAPI 3.0 also
-// report the parent's `unevaluatedProperties`, which they lack.
+// The map may read the enum's keys too, as beside the enum itself. The test ignores any
+// `unevaluatedProperties` report from targets that lack the keyword.
 #[test]
 fn a_newtype_over_an_optional_external_enum_beside_a_map_is_a_key_order_error() {
     let expected: Vec<ReverseCodeGenError> = vec![ReverseCodeGenError::FlattenKeyOrder {
@@ -2020,8 +2014,7 @@ fn a_flattened_option_with_the_schema_of_another_type_requires_none_of_its_keys(
             "k": true,
             "x": {"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX}
         },
-        "required": ["x"],
-        "additionalProperties": false
+        "required": ["x"]
     });
     let actual: Value = generated::<OverriddenOption>(TargetDialect::Draft202012)
         .expect("schema")
@@ -2294,10 +2287,7 @@ struct FlattensOptionalNumbers {
 
 #[test]
 fn an_optional_map_of_a_flattened_struct_reads_any_key() {
-    assert_agrees_where_expressible::<FlattensOptionalNumbers>(
-        &[json!({"x": 1}), json!({"x": "s"})],
-        &[true, true],
-    );
+    assert_agrees::<FlattensOptionalNumbers>(&[json!({"x": 1}), json!({"x": "s"})], &[true, true]);
 }
 
 #[derive(Deserialize, ToJsonSchema)]

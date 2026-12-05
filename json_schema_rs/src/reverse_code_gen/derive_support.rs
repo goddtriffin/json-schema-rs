@@ -411,10 +411,10 @@ pub struct FlattenedKeys {
     /// flattens, an internally tagged or untagged enum whose every variant denies). It sees
     /// every key no earlier reader took, a later flattened field's included.
     pub closed: bool,
-    /// Whether the type is a derived struct that flattens a field, which serde reads under
-    /// `#[serde(flatten)]` from the whole map, ignoring the keys it does not read unless
-    /// `denies`: its `allOf` part then leaves them to the parent.
-    pub reads_whole: bool,
+    /// Whether the type may read keys that are neither among [`FlattenedKeys::keys`] nor its
+    /// schema's properties: a map (or any type that reads the map whole, the default), or a
+    /// derived struct or enum with such a type flattened inside it.
+    pub reads_unnamed: bool,
     /// Whether a field flattened inside the type, at any depth, is [`FlattenedKeys::optional`], so
     /// serde may read the type without reading every key its schema names.
     pub lenient: bool,
@@ -440,7 +440,7 @@ impl FlattenedKeys {
         nested: Vec::new(),
         denies: false,
         closed: false,
-        reads_whole: false,
+        reads_unnamed: true,
         lenient: false,
         strict: BTreeSet::new(),
         optional: false,
@@ -517,7 +517,6 @@ pub fn object_flattened_keys(
         FlattenedKeys {
             denies: spec.denies,
             closed: spec.denies,
-            reads_whole: true,
             ..object_nested(visiting, spec)
         }
     })
@@ -545,12 +544,14 @@ fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec) -> FlattenedKeys {
         .collect();
     let mut within: FlattenedKeys = FlattenedKeys {
         strict: taken.clone(),
+        reads_unnamed: false,
         ..FlattenedKeys::NONE
     };
     // The keys an `Option` so far may name, `None` when they are unknown.
     let mut skipped: Option<BTreeSet<&'static str>> = Some(BTreeSet::new());
     for flatten in spec.flattens {
         let keys: FlattenedKeys = (flatten.keys)(visiting);
+        within.reads_unnamed |= keys.reads_unnamed;
         if !keys.optional {
             within
                 .nested
@@ -641,6 +642,7 @@ fn enum_nested(
 ) -> FlattenedKeys {
     let mut nested: Vec<FirstOnlyKeys> = Vec::new();
     let mut lenient: bool = false;
+    let mut reads_unnamed: bool = false;
     let mut strict: BTreeSet<&'static str> = BTreeSet::new();
     // `variants` holds the payload of every `VariantClosure::Newtype`, so this one walk answers for
     // `closures` too: a second would double the work at each enum on the way down.
@@ -655,6 +657,7 @@ fn enum_nested(
             }
         };
         lenient |= inner.lenient;
+        reads_unnamed |= inner.reads_unnamed;
         // Only an enum of one variant is a plain object, whose keys merge into the parent's.
         if closures.len() == 1 {
             strict.extend(inner.keys.iter().chain(&inner.strict).chain(&variant.tag));
@@ -680,6 +683,7 @@ fn enum_nested(
         nested,
         denies: closed,
         closed,
+        reads_unnamed,
         lenient,
         strict,
         ..FlattenedKeys::NONE
@@ -707,11 +711,10 @@ pub struct ObjectSpec {
     pub fields: &'static [FieldSpec],
     /// The `#[serde(flatten)]` fields, in declaration order.
     pub flattens: &'static [FlattenSpec],
-    /// Whether keys that no field (and no flattened map) claims are rejected.
-    pub closed: bool,
-    /// `#[serde(deny_unknown_fields)]`: beside a flattened field serde rejects every key left
-    /// once the flattened fields have read, and a map or a type that reads the map whole takes
-    /// none, so only the object's own keys and those its flattened fields take are allowed.
+    /// `#[serde(deny_unknown_fields)]`: serde rejects the keys no field reads, as it ignores them
+    /// otherwise. Beside a flattened field it rejects every key left once the flattened fields
+    /// have read, and a map or a type that reads the map whole takes none, so only the object's
+    /// own keys and those its flattened fields take are allowed.
     pub denies: bool,
 }
 
@@ -773,8 +776,8 @@ fn part_hidden_keys(
 /// its properties join the parent's (the parent's own field wins a shared key, as serde gives the
 /// key to it), its required keys too unless the field is an `Option`, and a map's value schema
 /// types the keys no field names. Any other flattened schema (an enum, a `$ref`) is an `allOf`
-/// part, and the parent then closes itself with `unevaluatedProperties` (which sees the keys the
-/// parts evaluate) instead of `additionalProperties`.
+/// part, and a `deny_unknown_fields` parent then closes itself with `unevaluatedProperties`
+/// (which sees the keys the parts evaluate) instead of `additionalProperties`.
 ///
 /// Such a part sees the whole object, but serde hands the flattened field only the keys no
 /// field and no earlier flattened struct took (see [`FlattenSpec::keys`]: a struct that
@@ -791,7 +794,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     let mut required: Vec<String> = required.unwrap_or_default();
     let exactly_one: Vec<BTreeSet<String>> = required_alias_groups(spec.fields);
     let mut never: bool = false;
-    let mut unnamed: Unnamed = if spec.closed {
+    let mut unnamed: Unnamed = if spec.denies {
         Unnamed::Closed
     } else {
         Unnamed::Open
@@ -847,18 +850,13 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
             // leaves every key it evaluates to the maps, wherever they are.
             part_hides_map_keys |= !maps.is_empty() || keys.is_empty();
             reads.push(Reads::of_part(keys));
-            // A struct that flattens and does not deny unknown keys ignores the ones it does
-            // not read; the parent judges them.
-            if taken_keys.reads_whole && !taken_keys.denies {
-                leave_unknown_keys(&mut inner);
-            }
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(flattened_part(inner, optional));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
-        reads.push(Reads::of_merged(&inner));
+        reads.push(Reads::of_merged(&inner, &taken_keys));
         // An `Option` whose type takes no key leaves every key to the later readers, and rejects
         // none itself.
         if optional && (keys.is_empty() || leftovers_unjudged(spec, index, keys)) {
@@ -885,9 +883,6 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         });
         taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
-    }
-    if !spec.closed {
-        reads.push(Reads::Any);
     }
     report_key_order(generator, spec.name, &first_only, &reads);
     // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
@@ -1289,9 +1284,10 @@ impl Reads {
         }
     }
 
-    /// What a merged plain object reads: its properties when closed, else any key.
-    fn of_merged(inner: &JsonSchema) -> Reads {
-        if matches!(inner.additional_properties, Some(Schema::Bool(false))) {
+    /// What a merged plain object of a type with `keys` reads: its properties when it reads no
+    /// other key or is closed, else any key.
+    fn of_merged(inner: &JsonSchema, keys: &FlattenedKeys) -> Reads {
+        if !keys.reads_unnamed || matches!(inner.additional_properties, Some(Schema::Bool(false))) {
             Reads::Keys(inner.properties.keys().cloned().collect())
         } else {
             Reads::Any
@@ -1302,7 +1298,7 @@ impl Reads {
 /// Reports each flattened externally tagged enum of the object `parent` that takes only the
 /// first of its keys serde finds in map order (`first_only`: the index in `reads` of the
 /// flattened field it is, or is nested in, and the keys it may see) whose keys another
-/// flattened field, or the parent's unnamed keys, may read too.
+/// flattened field may read too.
 ///
 /// With two of those keys in the object, serde gives the enum whichever comes first and leaves the
 /// other to the other reader, so whether serde accepts the object depends on the order of its keys
@@ -1310,10 +1306,12 @@ impl Reads {
 /// schema cannot see that order, so the keys are a [`ReverseCodeGenError::FlattenKeyOrder`]. This
 /// is conservative: when the other reader accepts whatever value each variant does (a map of the
 /// variants' payload type), serde accepts either order, but the derive does not compare schemas.
-/// Without another reader the order cannot matter: the enum's keys left over are unknown keys,
-/// which the closed parent rejects. An enum nested in a struct that flattens is the struct's field:
-/// the struct's own readers are checked where it is built, and every reader of this parent sees the
-/// enum's keys, since the struct takes none of them.
+/// Without another reader the order cannot matter: the enum's part rejects a second of its keys
+/// (stricter than serde when the parent is not `deny_unknown_fields`, as serde then ignores the
+/// keys after the first), and a `deny_unknown_fields` parent rejects it too. An enum nested in a
+/// struct that flattens is the struct's field: the struct's own readers are checked where it is
+/// built, and every reader of this parent sees the enum's keys, since the struct takes none of
+/// them.
 fn report_key_order(
     generator: &mut SchemaGenerator,
     parent: &str,
@@ -2457,8 +2455,9 @@ pub struct EnumSpec {
     pub tagging: Tagging,
     /// The variants serde deserializes, in declaration order.
     pub variants: &'static [VariantSpec],
-    /// Whether an internally or adjacently tagged object rejects keys it does not name.
-    pub closed: bool,
+    /// `#[serde(deny_unknown_fields)]`: a struct variant, and an adjacently tagged object, rejects
+    /// the keys it does not read, as serde ignores them otherwise.
+    pub denies: bool,
     /// Whether this is the schema serde reads under `#[serde(flatten)]`, where an externally
     /// tagged unit variant is the key with a `null` value.
     pub flattened: bool,
@@ -2475,50 +2474,6 @@ pub struct EnumSpec {
 /// is no schema resource (nor a `$ref` to one, [`SchemaGenerator::names_inlined_resource`]) is
 /// the schema itself.
 pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSchema {
-    enum_schema_reading(generator, spec, None)
-}
-
-/// The schema serde reads the derived enum `spec` (with [`EnumSpec::flattened`]) from under
-/// `#[serde(flatten)]`: [`enum_schema`], except that a variant serde reads from a buffered copy
-/// of the map (an internally tagged variant, an untagged one) leaves the keys it does not read
-/// to the parent unless its closure in `closures` (one per variant) rejects them. serde hands
-/// such a variant every key, a later flattened field's included, and it ignores the ones it does
-/// not read unless it is `#[serde(deny_unknown_fields)]`; the parent judges them.
-pub fn flattened_enum_schema(
-    generator: &mut SchemaGenerator,
-    spec: &EnumSpec,
-    closures: &[VariantClosure],
-) -> JsonSchema {
-    enum_schema_reading(generator, spec, Some(closures))
-}
-
-/// Whether the variant with `closure` leaves the keys it does not read to the parent (see
-/// [`flattened_enum_schema`]).
-fn leaves_unknown_keys(closure: &VariantClosure) -> bool {
-    match closure {
-        VariantClosure::Fixed(denies) => !denies,
-        VariantClosure::Newtype(keys) => !keys(&mut KeyWalk::default()).denies,
-    }
-}
-
-/// Drops the closure at the top of `schema` (`additionalProperties: false`, or
-/// `unevaluatedProperties: false`), so it leaves the keys it does not name to the schema around
-/// it.
-fn leave_unknown_keys(schema: &mut JsonSchema) {
-    if schema.additional_properties == Some(Schema::Bool(false)) {
-        schema.additional_properties = None;
-    }
-    if schema.extensions.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false)) {
-        schema.extensions.remove("unevaluatedProperties");
-    }
-}
-
-/// [`enum_schema`], or [`flattened_enum_schema`] with `closures`.
-fn enum_schema_reading(
-    generator: &mut SchemaGenerator,
-    spec: &EnumSpec,
-    closures: Option<&[VariantClosure]>,
-) -> JsonSchema {
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
     let mut tagged: Vec<Schema> = Vec::new();
     let mut untagged: Vec<Schema> = Vec::new();
@@ -2528,19 +2483,13 @@ fn enum_schema_reading(
         .filter(|variant| !variant.untagged && !variant.other)
         .flat_map(variant_names)
         .collect();
-    for (index, variant) in spec.variants.iter().enumerate() {
+    for variant in spec.variants {
         let tagging: Option<Tagging> = (!variant.untagged).then_some(spec.tagging);
-        let open: bool = matches!(
-            tagging,
-            Some(Tagging::Internal { .. } | Tagging::Untagged { .. }) | None
-        ) && closures
-            .and_then(|closures: &[VariantClosure]| closures.get(index))
-            .is_some_and(leaves_unknown_keys);
         let branch: Option<JsonSchema> = variant_branch(
             generator,
             spec,
             variant,
-            (tagging, open),
+            tagging,
             &other_names,
             &mut unit_names,
         );
@@ -2615,14 +2564,12 @@ fn enum_schema_reading(
 }
 
 /// The branch of `variant` in the schema of `spec` (none for an externally tagged unit
-/// variant, whose name joins `unit_names`), read with `tagging` (none for an untagged variant);
-/// `open` when it leaves the keys it does not read to a flattening parent (see
-/// [`flattened_enum_schema`]).
+/// variant, whose name joins `unit_names`), read with `tagging` (none for an untagged variant).
 fn variant_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
-    (tagging, open): (Option<Tagging>, bool),
+    tagging: Option<Tagging>,
     other_names: &[serde_json::Value],
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
@@ -2630,13 +2577,9 @@ fn variant_branch(
         Some(Tagging::External) => {
             external_branch(generator, spec, variant, other_names, unit_names)
         }
-        Some(Tagging::Internal { tag }) => Some(internal_branch(
-            generator,
-            spec,
-            variant,
-            (tag, open),
-            other_names,
-        )),
+        Some(Tagging::Internal { tag }) => {
+            Some(internal_branch(generator, spec, variant, tag, other_names))
+        }
         Some(Tagging::Adjacent { tag, content }) => Some(adjacent_branch(
             generator,
             spec,
@@ -2645,9 +2588,6 @@ fn variant_branch(
             content,
             other_names,
         )),
-        Some(Tagging::Untagged { .. }) | None if open => {
-            Some(open_payload_schema(generator, variant.shape))
-        }
         Some(Tagging::Untagged { .. }) | None => Some(payload_schema(generator, variant.shape)),
     }
 }
@@ -2681,26 +2621,6 @@ fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonS
         VariantShape::Tuple(items) => tuple_schema(generator, items),
         VariantShape::Struct(object) => object_schema(generator, &object),
     }
-}
-
-/// [`payload_schema`] for a variant serde reads from a buffered copy of the map under
-/// `#[serde(flatten)]` that leaves the keys it does not read to the parent: an object's closure
-/// is dropped. A newtype's payload is its type's flattened schema when that is an object (a
-/// derived struct), and [`payload_schema`]'s otherwise.
-fn open_payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonSchema {
-    let mut payload: JsonSchema = match shape {
-        VariantShape::Newtype { flattened, .. } => {
-            let payload: JsonSchema = flattened(generator);
-            let payload: JsonSchema = flattened_view(generator, payload);
-            if payload.type_ != Some(JsonType::Object.into()) {
-                return payload_schema(generator, shape);
-            }
-            payload
-        }
-        _ => payload_schema(generator, shape),
-    };
-    leave_unknown_keys(&mut payload);
-    payload
 }
 
 /// An array of exactly `items.len()` values, each matching the schema at its position.
@@ -2830,37 +2750,25 @@ fn internal_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
-    (tag, open): (&str, bool),
+    tag: &str,
     other_names: &[serde_json::Value],
 ) -> JsonSchema {
     let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
     let mut object: JsonSchema = match variant.shape {
+        // serde ignores every key but the tag, `deny_unknown_fields` or not.
         VariantShape::Unit | VariantShape::Tuple(_) => JsonSchema {
             type_: Some(JsonType::Object.into()),
-            additional_properties: (spec.closed && !open).then_some(Schema::Bool(false)),
             ..JsonSchema::default()
         },
         VariantShape::Struct(object) => {
-            let mut object: JsonSchema = object_schema(
-                generator,
-                &ObjectSpec {
-                    closed: object.closed && spec.closed,
-                    ..object
-                },
-            );
+            let mut object: JsonSchema = object_schema(generator, &object);
             // serde takes the tag out before it reads the fields, flattened ones included.
             allow_parent_keys(generator, &mut object, &HiddenKeys::tag(tag));
-            if open {
-                leave_unknown_keys(&mut object);
-            }
             object
         }
         VariantShape::Newtype { flattened, .. } => {
             let (payload, name): (JsonSchema, Option<String>) = generator.payload(flattened);
             let mut payload: JsonSchema = flattened_view(generator, payload);
-            if open {
-                leave_unknown_keys(&mut payload);
-            }
             if payload.type_ == Some(JsonType::Null.into()) && is_plain_null(&payload) {
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
@@ -2925,7 +2833,7 @@ fn is_plain_null(schema: &JsonSchema) -> bool {
 }
 
 /// An adjacently tagged variant's branch: `{tag: name, content: payload}`, the content
-/// absent or `null` for a unit variant.
+/// absent or `null` for a unit variant, and no other key when the enum denies unknown keys.
 fn adjacent_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
@@ -2949,7 +2857,7 @@ fn adjacent_branch(
         type_: Some(JsonType::Object.into()),
         properties,
         required: Some(required),
-        additional_properties: spec.closed.then_some(Schema::Bool(false)),
+        additional_properties: spec.denies.then_some(Schema::Bool(false)),
         ..JsonSchema::default()
     }
 }
@@ -3320,15 +3228,14 @@ mod tests {
             name: "T",
             fields: &[],
             flattens,
-            closed: true,
             denies: false,
         };
         object_schema(&mut SchemaGenerator::default(), &spec)
     }
 
     #[test]
-    fn object_schema_flattening_a_closed_object_stays_closed() {
-        let expected: JsonSchema = closed_object(&mut SchemaGenerator::default());
+    fn object_schema_flattening_a_closed_object_into_a_parent_ignoring_unknown_keys_is_open() {
+        let expected: JsonSchema = open_object(&mut SchemaGenerator::default());
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
             schema: closed_object,
@@ -3350,15 +3257,15 @@ mod tests {
 
     #[test]
     fn object_schema_optional_flatten_requires_none_of_its_keys_and_types_none() {
-        let closed: JsonSchema = closed_object(&mut SchemaGenerator::default());
+        let open: JsonSchema = open_object(&mut SchemaGenerator::default());
         let expected: JsonSchema = JsonSchema {
             required: None,
-            properties: closed
+            properties: open
                 .properties
                 .keys()
                 .map(|key: &String| (key.clone(), Schema::Bool(true)))
                 .collect(),
-            ..closed
+            ..open
         };
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
@@ -3397,12 +3304,11 @@ mod tests {
     }
 
     #[test]
-    fn object_schema_open_spec_without_flattens_has_no_additional_properties() {
+    fn object_schema_without_deny_unknown_fields_has_no_additional_properties() {
         let spec: ObjectSpec = ObjectSpec {
             name: "T",
             fields: &[],
             flattens: &[],
-            closed: false,
             denies: false,
         };
         let expected: JsonSchema = JsonSchema {
@@ -3444,18 +3350,17 @@ mod tests {
     }
 
     /// The errors [`object_schema`] reports for `flattens` beside no field, in an object that
-    /// is `closed` or not.
+    /// `denies` unknown keys or not.
     fn key_order_errors(
         flattens: &'static [FlattenSpec],
-        closed: bool,
+        denies: bool,
     ) -> Vec<crate::reverse_code_gen::ReverseCodeGenError> {
         let mut generator: SchemaGenerator = SchemaGenerator::default();
         let spec: ObjectSpec = ObjectSpec {
             name: "T",
             fields: &[],
             flattens,
-            closed,
-            denies: false,
+            denies,
         };
         let _ = object_schema(&mut generator, &spec);
         std::mem::take(&mut generator.errors)
@@ -3468,21 +3373,15 @@ mod tests {
     }];
 
     #[test]
-    fn object_schema_open_beside_an_enum_taking_the_first_key_reports_the_key_order() {
-        let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = vec![
-            crate::reverse_code_gen::ReverseCodeGenError::FlattenKeyOrder {
-                parent: "T".to_string(),
-                field: "f".to_string(),
-                keys: vec!["a".to_string(), "b".to_string()],
-            },
-        ];
+    fn object_schema_ignoring_unknown_keys_beside_an_enum_taking_the_first_key_reports_nothing() {
+        let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = Vec::new();
         let actual: Vec<crate::reverse_code_gen::ReverseCodeGenError> =
             key_order_errors(FIRST_OF_A_OR_B, false);
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn object_schema_closed_beside_an_enum_taking_the_first_key_reports_nothing() {
+    fn object_schema_denying_unknown_keys_beside_an_enum_taking_the_first_key_reports_nothing() {
         let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = Vec::new();
         let actual: Vec<crate::reverse_code_gen::ReverseCodeGenError> =
             key_order_errors(FIRST_OF_A_OR_B, true);
@@ -3490,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn object_schema_a_closed_object_reading_one_key_of_an_enum_reports_that_key() {
+    fn object_schema_denying_unknown_keys_with_a_reader_of_one_key_of_an_enum_reports_that_key() {
         const FLATTENS: &[FlattenSpec] = &[
             FlattenSpec {
                 field: "f",
@@ -3520,7 +3419,6 @@ mod tests {
         name: "P",
         fields: &[],
         flattens: FIRST_OF_A_OR_B_AS_E,
-        closed: true,
         denies: false,
     };
 
@@ -3544,7 +3442,6 @@ mod tests {
             schema: a_or_b,
             keys: p_keys,
         }],
-        closed: true,
         denies: false,
     };
 
@@ -3564,7 +3461,6 @@ mod tests {
                 keys: first_of_a_or_b,
             },
         ],
-        closed: true,
         denies: false,
     };
 
@@ -3594,13 +3490,11 @@ mod tests {
         let expected: [FlattenedKeys; 2] = [
             FlattenedKeys {
                 nested: vec![a_and_b_at("e")],
-                reads_whole: true,
                 strict: BTreeSet::from(["a", "b"]),
                 ..FlattenedKeys::NONE
             },
             FlattenedKeys {
                 nested: vec![a_and_b_at("p.e")],
-                reads_whole: true,
                 strict: BTreeSet::from(["a", "b"]),
                 ..FlattenedKeys::NONE
             },
@@ -3621,7 +3515,6 @@ mod tests {
         let expected: (FlattenedKeys, Vec<&'static str>) = (
             FlattenedKeys {
                 nested: vec![a_and_b_at("e")],
-                reads_whole: true,
                 lenient: true,
                 ..FlattenedKeys::NONE
             },

@@ -179,6 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 It prints a 2020-12 schema that follows the serde attributes: `hostName` with its doc comment as
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
+It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft or OpenAPI.
 
 ### CLI

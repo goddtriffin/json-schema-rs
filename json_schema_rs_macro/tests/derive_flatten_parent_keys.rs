@@ -98,7 +98,6 @@ fn a_flattened_struct_requiring_a_parent_key_rejects_every_object() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {"name": {"type": "string"}},
-        "additionalProperties": false,
         "required": ["name"],
         "allOf": [{"not": {}}]
     })));
@@ -567,7 +566,6 @@ fn a_flattened_struct_requiring_a_key_a_flattening_struct_reads_accepts_it() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {"k": {"type": "integer", "minimum": 0, "maximum": 255}},
-        "additionalProperties": false,
         "required": ["k"]
     })));
     let actual: ReverseCodeGenResult = FlatteningKBesideSecondK::json_schema();
@@ -623,7 +621,6 @@ fn a_flattening_struct_requiring_a_parent_key_rejects_every_object() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {"k": {"type": "integer", "minimum": 0, "maximum": 255}},
-        "additionalProperties": false,
         "required": ["k"],
         "allOf": [{"not": {}}]
     })));
@@ -2611,8 +2608,7 @@ fn a_multi_variant_external_enum_beside_a_later_flattened_struct_writes_branches
             {"type": "object", "properties": {"J": byte, "k": false}, "required": ["J"]}
         ]}],
         "properties": {"x": byte},
-        "required": ["x"],
-        "unevaluatedProperties": false
+        "required": ["x"]
     });
     let actual: Value =
         generated::<ExternalKOrJBesideSecondX>(TargetDialect::Draft202012).to_value();

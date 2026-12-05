@@ -940,9 +940,8 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   An object with no properties is the map itself. With `patternProperties`, the two type unnamed keys
   together (see [patternProperties](#patternproperties)).
 - **`UnknownProperties` setting overrides the schema:** `Capture` puts the map on every struct, `Drop`
-  never emits it (`false` still denies). With `Drop` the derive cannot tell a dropped map from a closed
-  struct, so the derived schema says `additionalProperties: false`: the round trip is stricter than the
-  input.
+  never emits it (`false` still denies). A struct without the map ignores unknown keys, so its derived
+  schema accepts them, as the input did.
 - **No serde `flatten` buffering.** serde's derived `flatten` buffers every entry through its private
   `Content`, which is slower and, under `arbitrary_precision`, cannot deserialize non-integer numbers (see
   [Numbers](#numbers)). Generated structs use this crate's `Deserialize` derive, whose visitor reads every
@@ -953,9 +952,16 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   derives `Hash` / `Ord`, so a struct holding one can be a `uniqueItems` set item. `HashMap` (faster
   lookups; typify's default) and `IndexMap` (keeps the instance's key order; `indexmap` feature) derive
   neither, so with them such types stay out of sets.
-- **Schema generation:** a closed struct (no catch-all map) emits `additionalProperties: false`; a map
-  emits `type: "object"` with `additionalProperties` of its value type (left out for `serde_json::Value`,
-  since absent means any value).
+- **Schema generation:** the schema accepts the keys serde accepts. serde ignores the keys a struct does not
+  name, so a struct emits no `additionalProperties`; `#[serde(deny_unknown_fields)]` emits
+  `additionalProperties: false` (`unevaluatedProperties: false` beside an `allOf` part). A map emits
+  `type: "object"` with `additionalProperties` of its value type (left out for `serde_json::Value`, since
+  absent means any value), and a flattened catch-all map types the keys no field names. Enums follow the
+  same rule: an internally tagged struct variant and an adjacently tagged object deny other keys only when
+  the enum is `deny_unknown_fields`, and an internally tagged unit or tuple variant never does (serde
+  ignores every key but the tag). The one closure kept is serde_json's own: an externally tagged object has
+  exactly one key. Rejected: closing every struct by policy (rejects keys serde ignores, such as a key a
+  flattened struct reads beside a closed one).
 
 Draft differences: none from draft 4 (absent and `true` allow, `false` forbids, a schema validates each
 additional value).
@@ -3286,16 +3292,13 @@ body (`json_schema_flattened`), then:
    `unevaluatedProperties` is needed and drafts 4-7 keep working. Presence checks (an alias's "one of these
    names" `required` branches) move up the same way, with the parent's keys hidden, so an alias inside a
    flattened map-plus-struct also stays on drafts 4-7;
-3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, the parent closed by
-   `unevaluatedProperties: false`; an `Option` field wraps it as `anyOf: [part, true]`. A reader of the whole
-   map (a struct that flattens, an internally tagged or untagged enum, an untagged variant) that is not
-   `deny_unknown_fields` leaves keys it does not read to later fields, so as a part it drops its own closure
-   (`additionalProperties` / `unevaluatedProperties: false` at the top of the struct's part; on the enum's
-   **flattened view**, `json_schema_flattened`, each such variant branch and its newtype payload) and the
-   parent's closure judges the keys. An internally tagged unit variant, `#[serde(other)]` included, ignores
-   every other key, so its branch is open too. A closed reader keeps its closure (see below). Only the
-   flattened context opens: the same struct or enum as a value (not flattened) stays closed by policy.
-   Rejected: closing the parts by policy as values are (rejects a later field's key, which serde accepts).
+3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, and a
+   `deny_unknown_fields` parent closes itself with `unevaluatedProperties: false`; an `Option` field wraps
+   the part as `anyOf: [part, true]`. A reader of the whole map (a struct that flattens, an internally tagged
+   or untagged enum, an untagged variant) that is not `deny_unknown_fields` leaves keys it does not read to
+   later fields, and its schema does not close over them either, so the parent judges them. A closed reader
+   keeps its closure (see below), and so does an externally tagged enum read as a newtype payload (serde_json
+   reads it from a one-key object).
 
 A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
 flatten](#what-a-flattened-part-sees)).
@@ -3337,7 +3340,9 @@ may read one, serde's verdict depends on key order (with `enum E { #[serde(renam
 beside a struct needing `k`, serde reads `{"J": 1, "k": 1}` and rejects `{"k": 1, "J": 1}` from text). A
 schema cannot see key order, so this is a typed error. It is conservative: the derive does not compare
 schemas, so it also reports cases serde reads either way (`K(u8)`, `J(u8)` beside a `BTreeMap<String, u8>`,
-or an untagged fallback that reads any map). An enum nested in a flattened struct, or in a variant of a
+or an untagged fallback that reads any map). A parent that ignores unknown keys is no reader: the enum's
+part rejects an object holding two of its keys, which is stricter than serde (it reads the first and ignores
+the rest). Rejected: the typed error there too (no struct could flatten an enum of two variants). An enum nested in a flattened struct, or in a variant of a
 buffering enum, reads its own copy of the map, so it passes its keys up (with a path such as `p.e` or
 `t.V.e`; an internally tagged variant never sees the tag) and is checked against the outer readers. An
 `Option` flattened field passes nothing up: serde gives it `None` when its keys do not match, so order
@@ -3381,8 +3386,8 @@ depends on where evaluation starts and no twin can stand in.
 struct) leaves every other key for later fields, so it is rewritten to judge the object **projected onto its
 visible keys** `V`: `properties` keep only `V`; `patternProperties` and `additionalProperties` become explicit
 entries for visible keys; `propertyNames X` becomes `anyOf: [{not: {enum: V}}, X]`; dependencies triggered
-outside `V` go. Every other key is left unevaluated for the parent's `unevaluatedProperties`, which is sound
-because the derive closes every parent. `UnflattenableKeyword` for `unevaluatedProperties` without
+outside `V` go. Every other key is left unevaluated: a `deny_unknown_fields` parent judges it with
+`unevaluatedProperties`, and any other parent ignores it, as serde does. `UnflattenableKeyword` for `unevaluatedProperties` without
 `additionalProperties` beside a key-evaluating applicator, and for `min/maxProperties`. Rejected: hiding the
 keys of later parts too (needs every later reader's keys and still fails beside a map, which reads any key).
 
@@ -3417,7 +3422,8 @@ Serde's representations, variants in declaration order.
   compile time. `type: string` is written only when every value is a serde name. One variant is `const`; no
   variants is `"enum": []`, matching nothing (an uninhabited type).
 - **Tagged** representations (external, internal, adjacent) use `oneOf`, because tags make branches disjoint.
-  An adjacently tagged unit variant's content is optional `null`, as serde reads it.
+  An adjacently tagged unit variant's content is optional `null`, as serde reads it. A tagged object
+  accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
