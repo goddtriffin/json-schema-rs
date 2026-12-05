@@ -3228,9 +3228,11 @@ errors at the attribute.
 - **`transparent`** is a named newtype of its read field with the container's constraints on top, which
   codegen's constrained newtypes need. The read field is the one serde_derive's `check_transparent` picks:
   not skipped, no field-level `default`, not a `PhantomData` (by its last path segment, as serde matches
-  it). A container `default` gives no field a default there, so it changes nothing. Where serde finds no
-  such field or more than one, the derive raises serde's own error. **`from` / `try_from`** give the source type's schema with nothing of
-  the container on top. Such a type has no definition of its own, unless it holds itself with no named type
+  it). A container `default` gives no field a default there, so it changes nothing. Where no field or more
+  than one qualifies, serde's `Deserialize` derive rejects the type itself, but a type that only derives
+  `Serialize` is valid, so the derive reads the first field that is not skipped; it errors only when every
+  field is skipped. **`from` / `try_from`** give the source type's schema with nothing of the container on
+  top. Such a type has no definition of its own, unless it holds itself with no named type
   on the way (`from = "Vec<Self>"`): then it has one, named after it, and the recursion is a `$ref` to it.
   Where several such types hold each other, only the first one met again has a definition.
   Rejected: a definition for every such type, which would add one to schemas that need none. Flattened, such
