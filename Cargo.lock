@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "fluent-uri 0.4.1",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs-benchmark"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boon",
  "clap",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs-differential"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boon",
  "json-schema-rs",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs-macro"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "indexmap",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs-playground"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "js-sys",
  "json-schema-rs",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "json-schema-rs-website"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "json-schema-rs",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "jsonschemars"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "json-schema-rs",
