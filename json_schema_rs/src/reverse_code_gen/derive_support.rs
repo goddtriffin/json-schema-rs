@@ -828,6 +828,11 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
         // fields never see them; a merged schema's properties alone do not say which they are
         // (a struct that flattens takes none of its own).
         let taken_keys: FlattenedKeys = (flatten.keys)(&mut KeyWalk::default());
+        // A parent that ignores unknown keys ignores the variant keys after the first, too; a
+        // `deny_unknown_fields` one rejects them, as the enum's one-key branches do.
+        if taken_keys.first_only && taken_keys.keys.len() > 1 && !spec.denies {
+            inner = any_variant_key(inner);
+        }
         let keys: &[&str] = taken_keys.keys;
         let optional: bool = taken_keys.optional && !taken_keys.endless;
         let index: usize = reads.len();
@@ -917,6 +922,75 @@ fn flattened_part(inner: JsonSchema, optional: bool) -> Schema {
         })
     } else {
         Schema::from(inner)
+    }
+}
+
+/// The flattened view `strict` of an externally tagged enum (a `oneOf` of single-key objects, one
+/// per variant name and alias) as a parent that ignores unknown keys reads it: at least one of
+/// the keys, and each one present holding its variant's payload.
+///
+/// serde's `deserialize_enum` takes the first variant key in map order and leaves the others to
+/// the parent, which ignores them. Which key is first depends on the order of the keys (the
+/// text's, or the map's), which a schema cannot see, so the schema accepts exactly the objects
+/// serde accepts in every order: one whose first key holds an invalid payload is rejected
+/// whatever the order, and one with two valid keys is read whatever the order. An object where
+/// only some present keys hold a valid payload is read in some orders only, and is rejected.
+/// A schema of any other shape (a `$ref` to a resource or to a type being built) stays as it is.
+fn any_variant_key(strict: JsonSchema) -> JsonSchema {
+    let Some(branches) = strict.one_of.as_deref() else {
+        return strict;
+    };
+    if !strict.properties.is_empty() || strict.any_of.is_some() || strict.ref_.is_some() {
+        return strict;
+    }
+    let mut properties: BTreeMap<String, Schema> = BTreeMap::new();
+    let mut present: Vec<Schema> = Vec::new();
+    let mut stack: Vec<(&Schema, Option<&String>)> =
+        branches.iter().rev().map(|branch| (branch, None)).collect();
+    while let Some((branch, inherited)) = stack.pop() {
+        let Schema::Object(branch) = branch else {
+            return strict;
+        };
+        let description: Option<&String> = branch.description.as_ref().or(inherited);
+        if let Some(names) = &branch.one_of {
+            let alone: JsonSchema = JsonSchema {
+                one_of: Some(names.clone()),
+                description: branch.description.clone(),
+                ..JsonSchema::default()
+            };
+            if **branch != alone {
+                return strict;
+            }
+            stack.extend(names.iter().rev().map(|name| (name, description)));
+            continue;
+        }
+        let Some((key, payload)) = branch.properties.first_key_value() else {
+            return strict;
+        };
+        let one_key: JsonSchema = JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: BTreeMap::from([(key.clone(), payload.clone())]),
+            required: Some(vec![key.clone()]),
+            additional_properties: Some(Schema::Bool(false)),
+            description: branch.description.clone(),
+            ..JsonSchema::default()
+        };
+        if **branch != one_key || properties.contains_key(key) {
+            return strict;
+        }
+        properties.insert(key.clone(), payload.clone());
+        present.push(Schema::from(JsonSchema {
+            required: Some(vec![key.clone()]),
+            description: description.cloned(),
+            ..JsonSchema::default()
+        }));
+    }
+    JsonSchema {
+        type_: Some(JsonType::Object.into()),
+        properties,
+        one_of: None,
+        any_of: Some(present),
+        ..strict
     }
 }
 
@@ -1306,9 +1380,10 @@ impl Reads {
 /// schema cannot see that order, so the keys are a [`ReverseCodeGenError::FlattenKeyOrder`]. This
 /// is conservative: when the other reader accepts whatever value each variant does (a map of the
 /// variants' payload type), serde accepts either order, but the derive does not compare schemas.
-/// Without another reader the order cannot matter: the enum's part rejects a second of its keys
-/// (stricter than serde when the parent is not `deny_unknown_fields`, as serde then ignores the
-/// keys after the first), and a `deny_unknown_fields` parent rejects it too. An enum nested in a
+/// Without another reader the parent decides: one that ignores unknown keys ignores the keys
+/// after the first, so the enum's part requires any of its keys and types each one present
+/// ([`any_variant_key`]), and a `deny_unknown_fields` one rejects them, as the enum's one-key
+/// branches do. An enum nested in a
 /// struct that flattens is the struct's field: the struct's own readers are checked where it is
 /// built, and every reader of this parent sees the enum's keys, since the struct takes none of
 /// them.
@@ -2866,8 +2941,8 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
-        NumberLiteral, ObjectSpec, VariantClosure, VariantKeys, VariantReads, doc_description,
-        enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
+        NumberLiteral, ObjectSpec, VariantClosure, VariantKeys, VariantReads, any_variant_key,
+        doc_description, enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
         object_properties, object_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
@@ -3371,6 +3446,181 @@ mod tests {
         schema: a_or_b,
         keys: first_of_a_or_b,
     }];
+
+    /// A closed object holding only `key`, of type string, described by `description`.
+    fn one_key(key: &str, description: Option<&str>) -> Schema {
+        Schema::from(JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: BTreeMap::from([(
+                key.to_string(),
+                Schema::from(string_schema(&mut SchemaGenerator::default())),
+            )]),
+            required: Some(vec![key.to_string()]),
+            additional_properties: Some(Schema::Bool(false)),
+            description: description.map(str::to_string),
+            ..JsonSchema::default()
+        })
+    }
+
+    /// An object requiring `key`, described by `description`.
+    fn requiring(key: &str, description: Option<&str>) -> Schema {
+        Schema::from(JsonSchema {
+            required: Some(vec![key.to_string()]),
+            description: description.map(str::to_string),
+            ..JsonSchema::default()
+        })
+    }
+
+    /// The relaxed view of string-typed `keys`, each required alone in `present`.
+    fn relaxed(keys: &[&str], present: Vec<Schema>) -> JsonSchema {
+        JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: keys
+                .iter()
+                .map(|key: &&str| {
+                    (
+                        key.to_string(),
+                        Schema::from(string_schema(&mut SchemaGenerator::default())),
+                    )
+                })
+                .collect(),
+            any_of: Some(present),
+            ..JsonSchema::default()
+        }
+    }
+
+    #[test]
+    fn any_variant_key_of_one_key_branches_requires_any_key_and_types_each() {
+        let expected: JsonSchema = relaxed(
+            &["a", "b"],
+            vec![requiring("a", Some("A.")), requiring("b", None)],
+        );
+        let actual: JsonSchema = any_variant_key(JsonSchema {
+            one_of: Some(vec![one_key("a", Some("A.")), one_key("b", None)]),
+            ..JsonSchema::default()
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_of_an_alias_group_requires_each_alias_with_the_variants_description() {
+        let expected: JsonSchema = relaxed(
+            &["a", "b", "c"],
+            vec![
+                requiring("a", None),
+                requiring("b", Some("B.")),
+                requiring("c", Some("B.")),
+            ],
+        );
+        let actual: JsonSchema = any_variant_key(JsonSchema {
+            one_of: Some(vec![
+                one_key("a", None),
+                Schema::from(JsonSchema {
+                    one_of: Some(vec![one_key("b", None), one_key("c", None)]),
+                    description: Some("B.".to_string()),
+                    ..JsonSchema::default()
+                }),
+            ]),
+            ..JsonSchema::default()
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_keeps_the_enums_description() {
+        let expected: Option<String> = Some("E.".to_string());
+        let actual: Option<String> = any_variant_key(JsonSchema {
+            one_of: Some(vec![one_key("a", None), one_key("b", None)]),
+            description: Some("E.".to_string()),
+            ..JsonSchema::default()
+        })
+        .description;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_of_a_repeated_key_is_unchanged() {
+        let strict: JsonSchema = JsonSchema {
+            one_of: Some(vec![one_key("a", None), one_key("a", None)]),
+            ..JsonSchema::default()
+        };
+        let expected: JsonSchema = strict.clone();
+        let actual: JsonSchema = any_variant_key(strict);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_of_a_ref_branch_is_unchanged() {
+        let strict: JsonSchema = JsonSchema {
+            one_of: Some(vec![
+                one_key("a", None),
+                Schema::from(JsonSchema {
+                    ref_: Some("#/$defs/B".to_string()),
+                    ..JsonSchema::default()
+                }),
+            ]),
+            ..JsonSchema::default()
+        };
+        let expected: JsonSchema = strict.clone();
+        let actual: JsonSchema = any_variant_key(strict);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_of_an_open_branch_is_unchanged() {
+        let strict: JsonSchema = JsonSchema {
+            one_of: Some(vec![
+                one_key("a", None),
+                Schema::from(open_object(&mut SchemaGenerator::default())),
+            ]),
+            ..JsonSchema::default()
+        };
+        let expected: JsonSchema = strict.clone();
+        let actual: JsonSchema = any_variant_key(strict);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn any_variant_key_without_one_of_is_unchanged() {
+        let strict: JsonSchema = JsonSchema {
+            ref_: Some("#/$defs/E".to_string()),
+            ..JsonSchema::default()
+        };
+        let expected: JsonSchema = strict.clone();
+        let actual: JsonSchema = any_variant_key(strict);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn object_schema_ignoring_unknown_keys_requires_any_key_of_a_flattened_enum() {
+        let mut generator: SchemaGenerator = SchemaGenerator::default();
+        let expected: Option<Vec<Schema>> =
+            Some(vec![Schema::from(any_variant_key(a_or_b(&mut generator)))]);
+        let actual: Option<Vec<Schema>> = flattened(FIRST_OF_A_OR_B).all_of;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn object_schema_denying_unknown_keys_keeps_one_key_of_a_flattened_enum() {
+        let spec: ObjectSpec = ObjectSpec {
+            name: "T",
+            fields: &[],
+            flattens: FIRST_OF_A_OR_B,
+            denies: true,
+        };
+        let part: Option<Schema> = object_schema(&mut SchemaGenerator::default(), &spec)
+            .all_of
+            .and_then(|parts: Vec<Schema>| parts.into_iter().next());
+        // One branch per key, each closed to the other by `allow_parent_keys`.
+        let expected: (Option<usize>, bool) = (Some(2), false);
+        let actual: (Option<usize>, bool) = match part {
+            Some(Schema::Object(part)) => {
+                (part.one_of.as_ref().map(Vec::len), part.any_of.is_some())
+            }
+            _ => (None, false),
+        };
+        assert_eq!(expected, actual);
+    }
 
     #[test]
     fn object_schema_ignoring_unknown_keys_beside_an_enum_taking_the_first_key_reports_nothing() {

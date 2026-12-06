@@ -10,7 +10,7 @@ use json_schema_rs::{
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every target whose documents the validator reads.
 const EVERY_TARGET: [TargetDialect; 6] = [
@@ -607,16 +607,306 @@ fn a_flattened_externally_tagged_enum_agrees_with_serde_on_one_variant_key() {
     assert_eq!(expected, actual);
 }
 
-/// serde reads the first variant key in map order and ignores the rest, so its verdict on two
-/// variant keys depends on their order; the schema rejects them, whatever the order.
+/// Every order of `instance`'s keys, as JSON text (its values as `serde_json` writes them).
+fn every_key_order(instance: &Value) -> Vec<String> {
+    let entries: Vec<(&String, &Value)> = instance.as_object().expect("object").iter().collect();
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    let mut texts: Vec<String> = Vec::new();
+    loop {
+        let members: Vec<String> = order
+            .iter()
+            .map(|&index: &usize| {
+                let (key, value): (&String, &Value) = entries[index];
+                format!("{}:{value}", Value::String(key.clone()))
+            })
+            .collect();
+        texts.push(format!("{{{}}}", members.join(",")));
+        // The next permutation in lexicographic order, until the last.
+        let Some(pivot) = (1..order.len())
+            .rev()
+            .find(|&at: &usize| order[at - 1] < order[at])
+        else {
+            return texts;
+        };
+        let swap: usize = (pivot..order.len())
+            .rev()
+            .find(|&at: &usize| order[at] > order[pivot - 1])
+            .expect("a larger index after the pivot");
+        order.swap(pivot - 1, swap);
+        order[pivot..].reverse();
+    }
+}
+
+/// The targets with `unevaluatedProperties`, which a `deny_unknown_fields` parent flattening an
+/// externally tagged enum needs (the older drafts report it as unrepresentable).
+const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
+    TargetDialect::Draft201909,
+    TargetDialect::Draft202012,
+    TargetDialect::OpenApi31,
+];
+
+/// For each of `targets`, the verdicts serde gives `T` from the text of each instance in every
+/// order of its keys, once for the model and once for the document.
+fn serde_verdicts_in_every_order<T: for<'de> Deserialize<'de>>(
+    targets: &[TargetDialect],
+    instances: &[Value],
+) -> Vec<[Vec<BTreeSet<bool>>; 2]> {
+    let verdicts: Vec<BTreeSet<bool>> = instances
+        .iter()
+        .map(|instance: &Value| {
+            every_key_order(instance)
+                .iter()
+                .map(|text: &String| serde_json::from_str::<T>(text).is_ok())
+                .collect()
+        })
+        .collect();
+    vec![[verdicts.clone(), verdicts]; targets.len()]
+}
+
+/// For each of `targets`, whether the model and then the document of `T` accept each instance,
+/// each verdict alone in a set, to compare with [`serde_verdicts_in_every_order`].
+fn schema_verdict_sets<T: ToJsonSchema>(
+    targets: &[TargetDialect],
+    instances: &[Value],
+) -> Vec<[Vec<BTreeSet<bool>>; 2]> {
+    targets
+        .iter()
+        .map(|&target: &TargetDialect| {
+            let generated: GeneratedSchema = generated::<T>(target);
+            let model: Schema = Schema::from(generated.schema().clone());
+            let text: String = generated.to_value().to_string();
+            let document: Schema = Schema::try_from(text.as_str()).expect("parse");
+            [&model, &document].map(|schema: &Schema| {
+                accepts(schema, instances)
+                    .into_iter()
+                    .map(|verdict: bool| BTreeSet::from([verdict]))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// An externally tagged enum with a newtype, an aliased, a unit and a struct variant.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum Variants {
+    A(u8),
+    #[serde(alias = "b")]
+    B(String),
+    C,
+    D {
+        q: u8,
+    },
+}
+
+/// A parent flattening [`Variants`] beside its own `p`.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningVariants {
+    p: u8,
+    #[serde(flatten)]
+    variants: Variants,
+}
+
+/// [`FlatteningVariants`], `deny_unknown_fields`.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DenyingFlatteningVariants {
+    p: u8,
+    #[serde(flatten)]
+    variants: Variants,
+}
+
+/// A parent flattening an `Option` of [`Variants`] beside its own `p`.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningOptionalVariants {
+    p: u8,
+    #[serde(flatten)]
+    variants: Option<Variants>,
+}
+
+/// A parent whose own field takes the key `A` before the flattened [`Variants`] sees it.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct TakingVariantA {
+    #[serde(rename = "A")]
+    a: u8,
+    #[serde(flatten)]
+    variants: Variants,
+}
+
+/// A parent flattening [`FlatteningVariants`], which flattens [`Variants`] in turn.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningFlatteningVariants {
+    r: u8,
+    #[serde(flatten)]
+    inner: FlatteningVariants,
+}
+
+/// An internally tagged enum whose newtype variant holds [`Variants`]: serde reads the payload
+/// from the object less the tag, which must then hold exactly one key.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum HoldingVariants {
+    V(Variants),
+}
+
+/// Objects holding `p` and two or more variant keys (or none) on which serde gives the same
+/// verdict in every key order: every variant key valid, a name beside its alias, every variant
+/// key invalid, beside an unknown key, and none.
+fn order_free_variant_instances() -> Vec<Value> {
+    vec![
+        json!({"p": 1, "A": 1, "B": "s"}),
+        json!({"p": 1, "B": "s", "b": "t"}),
+        json!({"p": 1, "A": 1, "C": null, "D": {"q": 1}}),
+        json!({"p": 1, "A": "s", "B": 1}),
+        json!({"p": 1, "C": 1, "D": {}}),
+        json!({"p": 1, "A": 1, "B": "s", "x": 1}),
+        json!({"p": 1, "C": null}),
+        json!({"p": 1, "x": 1}),
+    ]
+}
+
+/// Objects holding `p` and two variant keys, one valid and one not, on which serde's verdict
+/// depends on which key comes first.
+fn order_bound_variant_instances() -> Vec<Value> {
+    vec![
+        json!({"p": 1, "A": 1, "B": 1}),
+        json!({"p": 1, "C": null, "D": {"q": "s"}}),
+        json!({"p": 1, "B": "s", "b": 1}),
+    ]
+}
+
 #[test]
-fn a_flattened_externally_tagged_enum_rejects_two_variant_keys() {
-    let expected: bool = false;
-    let actual: bool = schema_verdicts::<FlatteningKind>(&[json!({"p": 1, "A": 1, "B": "s"})])
+fn a_flattened_externally_tagged_enum_agrees_with_serde_on_two_variant_keys_in_every_order() {
+    let instances: Vec<Value> = order_free_variant_instances();
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<FlatteningVariants>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<FlatteningVariants>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattened_externally_tagged_enum_accepts_two_valid_variant_keys() {
+    let expected: bool = true;
+    let actual: bool = schema_verdicts::<FlatteningVariants>(&[json!({"p": 1, "A": 1, "B": "s"})])
         .into_iter()
         .flatten()
         .flatten()
-        .any(|accepted: bool| accepted);
+        .all(|accepted: bool| accepted);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_rejects_two_valid_variant_keys()
+ {
+    let expected: bool = false;
+    let actual: bool = UNEVALUATED_TARGETS
+        .into_iter()
+        .map(generated::<DenyingFlatteningVariants>)
+        .map(|generated: GeneratedSchema| Schema::from(generated.schema().clone()))
+        .any(|schema: Schema| accepts(&schema, &[json!({"p": 1, "A": 1, "B": "s"})])[0]);
+    assert_eq!(expected, actual);
+}
+
+/// serde reads the first variant key in key order and ignores the rest, so it accepts these in
+/// some orders only. A schema cannot see key order: it rejects them.
+#[test]
+fn a_flattened_externally_tagged_enum_rejects_two_variant_keys_that_serde_reads_in_some_orders() {
+    let instances: Vec<Value> = order_bound_variant_instances();
+    let expected: (Vec<BTreeSet<bool>>, bool) =
+        (vec![BTreeSet::from([false, true]); instances.len()], false);
+    let actual: (Vec<BTreeSet<bool>>, bool) = (
+        serde_verdicts_in_every_order::<FlatteningVariants>(&EVERY_TARGET, &instances)[0][0]
+            .clone(),
+        schema_verdicts::<FlatteningVariants>(&instances)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|accepted: bool| accepted),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_agrees_with_serde_in_every_order()
+ {
+    let instances: Vec<Value> = order_free_variant_instances()
+        .into_iter()
+        .chain(order_bound_variant_instances())
+        .collect();
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> = serde_verdicts_in_every_order::<
+        DenyingFlatteningVariants,
+    >(&UNEVALUATED_TARGETS, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<DenyingFlatteningVariants>(&UNEVALUATED_TARGETS, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattened_optional_externally_tagged_enum_agrees_with_serde_in_every_order() {
+    let instances: Vec<Value> = order_free_variant_instances()
+        .into_iter()
+        .chain(order_bound_variant_instances())
+        .collect();
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<FlatteningOptionalVariants>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<FlatteningOptionalVariants>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_flattened_externally_tagged_enum_ignores_a_variant_key_its_parent_takes_in_every_order() {
+    let instances: Vec<Value> = vec![
+        json!({"A": 1, "B": "s"}),
+        json!({"A": 1, "B": "s", "C": null}),
+        json!({"A": "s", "B": "s"}),
+        json!({"A": 1, "B": 1, "C": 1}),
+        json!({"A": 1}),
+    ];
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<TakingVariantA>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<TakingVariantA>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_externally_tagged_enum_flattened_in_a_flattened_struct_agrees_with_serde_in_every_order() {
+    let instances: Vec<Value> = order_free_variant_instances()
+        .into_iter()
+        .map(|mut instance: Value| {
+            instance["r"] = json!(1);
+            instance
+        })
+        .collect();
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<FlatteningFlatteningVariants>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<FlatteningFlatteningVariants>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_externally_tagged_internally_tagged_payload_agrees_with_serde_in_every_order() {
+    let instances: Vec<Value> = vec![
+        json!({"t": "V", "A": 1}),
+        json!({"t": "V", "C": null}),
+        json!({"t": "V", "A": 1, "B": "s"}),
+        json!({"t": "V", "B": "s", "b": "t"}),
+        json!({"t": "V", "A": 1, "x": 1}),
+        json!({"t": "V"}),
+    ];
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<HoldingVariants>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdict_sets::<HoldingVariants>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 

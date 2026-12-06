@@ -705,38 +705,32 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "allOf": [{
-            "oneOf": [
-                { "type": "object", "properties": { "A": { "type": "string" }, "B": false, "C": false, "D": false, "e": false }, "required": ["A"] },
-                {
+            "type": "object",
+            "properties": {
+                "A": { "type": "string" },
+                "B": {
                     "type": "object",
-                    "properties": {
-                        "B": {
-                            "type": "object",
-                            "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                            "required": ["x"]
-                        },
-                        "A": false, "C": false, "D": false, "e": false
-                    },
-                    "required": ["B"]
+                    "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
+                    "required": ["x"]
                 },
-                { "type": "object", "properties": { "C": { "type": "null" }, "A": false, "B": false, "D": false, "e": false }, "required": ["C"] },
-                {
-                    "type": "object",
-                    "properties": {
-                        "D": {
-                            "type": "array",
-                            "prefixItems": [
-                                { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX },
-                                { "type": "string" }
-                            ],
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "A": false, "B": false, "C": false, "e": false
-                    },
-                    "required": ["D"]
+                "C": { "type": "null" },
+                "D": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX },
+                        { "type": "string" }
+                    ],
+                    "minItems": 2,
+                    "maxItems": 2
                 },
-                { "type": "object", "properties": { "e": { "type": "null" }, "A": false, "B": false, "C": false, "D": false }, "required": ["e"] }
+                "e": { "type": "null" }
+            },
+            "anyOf": [
+                { "required": ["A"] },
+                { "required": ["B"] },
+                { "required": ["C"] },
+                { "required": ["D"] },
+                { "required": ["e"] }
             ]
         }]
     })));
@@ -778,14 +772,11 @@ fn flattened_unit_enum_reads_each_variant_as_a_key_with_null() {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "allOf": [{
-            "oneOf": [
-                {
-                    "type": "object",
-                    "description": "The first.",
-                    "properties": { "A": { "type": "null" }, "C": false },
-                    "required": ["A"]
-                },
-                { "type": "object", "properties": { "A": false, "C": { "type": "null" } }, "required": ["C"] }
+            "type": "object",
+            "properties": { "A": { "type": "null" }, "C": { "type": "null" } },
+            "anyOf": [
+                { "description": "The first.", "required": ["A"] },
+                { "required": ["C"] }
             ]
         }]
     })));
