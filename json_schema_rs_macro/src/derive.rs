@@ -1145,8 +1145,8 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
                 denies,
             )?;
             flattened_keys = Some(
-                if let Some(keys) = struct_taken_keys(named.named.iter(), rule)? {
-                    flattened_keys_literal(&keys, false, denies)
+                if let Some((keys, alias_groups)) = struct_taken_keys(named.named.iter(), rule)? {
+                    flattened_keys_literal(&keys, &alias_groups, false, denies)
                 } else {
                     quote! {
                         static SPEC: #support::ObjectSpec = #spec;
@@ -1196,14 +1196,25 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     ))
 }
 
-/// A constant `FlattenedKeys` of `keys`, taking only the first found when `first_only`, with no
-/// nested enum, of a type that is `#[serde(deny_unknown_fields)]` when `denies` (it takes its
-/// keys out of the map, so it never sees another one).
-fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> TokenStream2 {
+/// A constant `FlattenedKeys` of `keys`, with the names of each aliased field `alias_groups`,
+/// taking only the first found when `first_only`, with no nested enum, of a type that is
+/// `#[serde(deny_unknown_fields)]` when `denies` (it takes its keys out of the map, so it never
+/// sees another one).
+fn flattened_keys_literal(
+    keys: &[LitStr],
+    alias_groups: &[Vec<LitStr>],
+    first_only: bool,
+    denies: bool,
+) -> TokenStream2 {
     let support: TokenStream2 = support();
+    let alias_groups: Vec<TokenStream2> = alias_groups
+        .iter()
+        .map(|names: &Vec<LitStr>| quote! { &[#(#names),*] })
+        .collect();
     quote! {
         #support::FlattenedKeys {
             keys: &[#(#keys),*],
+            alias_groups: &[#(#alias_groups),*],
             first_only: #first_only,
             nested: ::std::vec::Vec::new(),
             denies: #denies,
@@ -1217,16 +1228,21 @@ fn flattened_keys_literal(keys: &[LitStr], first_only: bool, denies: bool) -> To
     }
 }
 
+/// Every key a struct takes (see [`struct_taken_keys`]), and the names of each aliased field.
+type TakenKeys = (Vec<LitStr>, Vec<Vec<LitStr>>);
+
 /// The keys serde takes out of its parent's map when it reads a struct of the named fields
 /// `fields` (keys named by `rule`) under `#[serde(flatten)]`: every name and alias of a field it
-/// reads, as `deserialize_struct` takes them, or `None` when a field is flattened itself, since
-/// serde then reads the struct with `deserialize_map`, which takes nothing (its keys are then
-/// `object_flattened_keys`, which reports the enums flattened inside it).
+/// reads, as `deserialize_struct` takes them, with the names of each aliased field, or `None`
+/// when a field is flattened itself, since serde then reads the struct with `deserialize_map`,
+/// which takes nothing (its keys are then `object_flattened_keys`, which reports the enums
+/// flattened inside it).
 fn struct_taken_keys<'a>(
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<RenameRule>,
-) -> SynResult<Option<Vec<LitStr>>> {
+) -> SynResult<Option<TakenKeys>> {
     let mut keys: Vec<LitStr> = Vec::new();
+    let mut alias_groups: Vec<Vec<LitStr>> = Vec::new();
     for field in fields {
         if serde_skipped(&field.attrs)? {
             continue;
@@ -1239,10 +1255,14 @@ fn struct_taken_keys<'a>(
             .as_ref()
             .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
         let key: String = field_property_key(field, rule)?;
-        keys.push(LitStr::new(&key, span));
-        keys.extend(serde_aliases(&field.attrs, &key, span)?);
+        let mut names: Vec<LitStr> = vec![LitStr::new(&key, span)];
+        names.extend(serde_aliases(&field.attrs, &key, span)?);
+        keys.extend(names.iter().cloned());
+        if names.len() > 1 {
+            alias_groups.push(names);
+        }
     }
-    Ok(Some(keys))
+    Ok(Some((keys, alias_groups)))
 }
 
 /// `schema_expr` (statements ending in a `JsonSchema` expression) with the container's `$id`,
@@ -2143,7 +2163,7 @@ fn enum_flattened_keys_expr(
     if !buffers {
         let (keys, first_only): (Vec<LitStr>, bool) =
             enum_taken_keys(data_enum, rule, tag, content, untagged)?;
-        return Ok(flattened_keys_literal(&keys, first_only, false));
+        return Ok(flattened_keys_literal(&keys, &[], first_only, false));
     }
     let buffered: Vec<TokenStream2> =
         buffered_variant_keys(name, variants, internal_tag, untagged, fields_rule, denies)?;

@@ -408,6 +408,10 @@ pub fn value_enum_keywords(
 pub struct FlattenedKeys {
     /// Every key serde may take.
     pub keys: &'static [&'static str],
+    /// The names (key and aliases) of each field of `keys` with two or more of them that serde
+    /// sees. serde takes the second one it finds out of the map, then rejects the type as a
+    /// duplicate field, leaving the keys after it (see `leftover_check`).
+    pub alias_groups: &'static [&'static [&'static str]],
     /// Whether serde takes only the first of `keys` it finds in map order, as an externally
     /// tagged enum's `deserialize_enum` takes one variant's entry, rather than each one present,
     /// as `deserialize_struct` does.
@@ -451,6 +455,7 @@ impl FlattenedKeys {
     /// No key: the type reads the map whole, or is not read from it.
     pub const NONE: FlattenedKeys = FlattenedKeys {
         keys: &[],
+        alias_groups: &[],
         first_only: false,
         nested: Vec::new(),
         denies: false,
@@ -898,7 +903,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         // the buffer when it fails may meet a later reader (see `leftover_check`).
         if optional {
             let judged: Vec<&str> = judged_leftovers(spec, index, keys, &taken);
-            presence.extend(leftover_check(&inner, keys, &judged, &taken));
+            presence.extend(leftover_check(&inner, &taken_keys, &judged, &taken));
             unnamed = merge_optional(&mut properties, inner, unnamed);
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
@@ -1057,32 +1062,36 @@ fn judged_leftovers<'k>(
     judged
 }
 
-/// The check that an `Option` flattened field with plain object `inner`, which may take `keys`,
-/// leaves no key of `judged` (see [`judged_leftovers`]) in the buffer, or `None` when it never
-/// does.
+/// The check that an `Option` flattened field with plain object `inner`, which may take the keys
+/// of `taken_keys`, leaves no key of `judged` (see [`judged_leftovers`]) in the buffer, or `None`
+/// when it never does.
 ///
 /// serde reads the parent's own fields first and buffers the other keys; each flattened field
 /// then reads the buffer in turn, and a struct takes each of its keys out of it as it reads it,
-/// stopping at the first error (a value its field rejects), whatever the outcome: the `Option` is
-/// then `None`, and the keys after the failing one stay in the buffer. Which those are depends on
-/// the order of the keys, which a schema cannot see, so the check holds when no order leaves a
-/// judged key: when none of `judged` is present, or when every present key holds a valid value
-/// save at most the only one of `judged` present (the failing key itself is taken):
+/// stopping at the first error, whatever the outcome: a value its field rejects, or a second name
+/// of an aliased field (a duplicate field). The `Option` is then `None`, and the keys after the
+/// failing one stay in the buffer. Which those are depends on the order of the keys, which a
+/// schema cannot see, so the check holds when no order leaves a judged key: when none of `judged`
+/// is present, or when every present key holds a valid value save at most the only one of
+/// `judged` present (the failing key itself is taken), and no two names of an aliased field are
+/// present with a judged key besides them (any order with that key after both leaves it):
 ///
 /// `{"anyOf": [{"not": <any of judged>}, {"properties": <the others typed>, "anyOf":
-/// [{"properties": <judged typed>}, {"oneOf": <each of judged>}]}]}`
+/// [{"properties": <judged typed>}, {"oneOf": <each of judged>}], "not": {"anyOf": <each
+/// two names and a judged key, required>}}]}`
 ///
 /// It rejects what a judging reader would accept as a leftover in some order (a later map whose
 /// values match it), which serde reads. A field of one key never leaves it, so it needs no check.
 fn leftover_check(
     inner: &JsonSchema,
-    keys: &[&str],
+    taken_keys: &FlattenedKeys,
     judged: &[&str],
     taken: &BTreeSet<String>,
 ) -> Option<Schema> {
     if judged.is_empty() {
         return None;
     }
+    let keys: &[&str] = taken_keys.keys;
     let typed = |key: &&str| -> Option<(String, serde_json::Value)> {
         let schema: &Schema = inner.properties.get(*key)?;
         let value: serde_json::Value = serde_json::to_value(schema).ok()?;
@@ -1111,6 +1120,18 @@ fn leftover_check(
             serde_json::json!([{ "properties": judged_typed }, { "oneOf": each }]),
         );
     }
+    let duplicates: Vec<serde_json::Value> = duplicate_leftovers(taken_keys, judged, taken);
+    if !duplicates.is_empty() {
+        let duplicates: serde_json::Value = match <[_; 1]>::try_from(duplicates) {
+            Ok([one]) => one,
+            Err(all) => serde_json::json!({ "anyOf": all }),
+        };
+        // Each set names a judged key, so it never holds when none is present.
+        if valid.is_empty() {
+            return serde_json::from_value::<Schema>(serde_json::json!({ "not": duplicates })).ok();
+        }
+        valid.insert("not".to_string(), duplicates);
+    }
     if valid.is_empty() {
         return None;
     }
@@ -1119,6 +1140,40 @@ fn leftover_check(
         _ => serde_json::json!({ "not": { "anyOf": each } }),
     };
     serde_json::from_value::<Schema>(serde_json::json!({ "anyOf": [absent, valid] })).ok()
+}
+
+/// The `required` sets of present keys that leave a key of `judged` in the buffer whatever their
+/// values (see [`leftover_check`]): two names of an aliased field of `taken_keys` that serde sees
+/// (none of `taken`), and a judged key besides them. An order with both names before that key
+/// makes serde reject the second name as a duplicate field and leave the key; without a third key
+/// the failing name is the last one, whichever order.
+fn duplicate_leftovers(
+    taken_keys: &FlattenedKeys,
+    judged: &[&str],
+    taken: &BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    let mut sets: Vec<serde_json::Value> = Vec::new();
+    // Three names of one field make the same set from each of their pairs.
+    let mut made: BTreeSet<[&str; 3]> = BTreeSet::new();
+    for group in taken_keys.alias_groups {
+        let names: Vec<&str> = group
+            .iter()
+            .copied()
+            .filter(|name: &&str| !taken.contains(*name))
+            .collect();
+        for (index, first) in names.iter().enumerate() {
+            for second in &names[index + 1..] {
+                for key in judged {
+                    let mut set: [&str; 3] = [first, second, key];
+                    set.sort_unstable();
+                    if key != first && key != second && made.insert(set) {
+                        sets.push(serde_json::json!({ "required": [first, second, key] }));
+                    }
+                }
+            }
+        }
+    }
+    sets
 }
 
 /// Merges the properties of `inner`, the plain object of an `Option` flattened field, into
