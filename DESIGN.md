@@ -960,7 +960,8 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   same rule: an internally tagged struct variant and an adjacently tagged object deny other keys only when
   the enum is `deny_unknown_fields`, and an internally tagged unit or tuple variant never does (serde
   ignores every key but the tag). The one closure kept is serde_json's own: an externally tagged object has
-  exactly one key. Rejected: closing every struct by policy (rejects keys serde ignores, such as a key a
+  exactly one key (flattened into a parent that ignores unknown keys, it needs only one of its keys; see
+  *Key order*). Rejected: closing every struct by policy (rejects keys serde ignores, such as a key a
   flattened struct reads beside a closed one).
 
 Draft differences: none from draft 4 (absent and `true` allow, `false` forbids, a schema validates each
@@ -3343,9 +3344,18 @@ may read one, serde's verdict depends on key order (with `enum E { #[serde(renam
 beside a struct needing `k`, serde reads `{"J": 1, "k": 1}` and rejects `{"k": 1, "J": 1}` from text). A
 schema cannot see key order, so this is a typed error. It is conservative: the derive does not compare
 schemas, so it also reports cases serde reads either way (`K(u8)`, `J(u8)` beside a `BTreeMap<String, u8>`,
-or an untagged fallback that reads any map). A parent that ignores unknown keys is no reader: the enum's
-part rejects an object holding two of its keys, which is stricter than serde (it reads the first and ignores
-the rest). Rejected: the typed error there too (no struct could flatten an enum of two variants). An enum nested in a flattened struct, or in a variant of a
+or an untagged fallback that reads any map). A parent that ignores unknown keys is no reader: serde reads
+the first of the enum's keys and the parent ignores the rest, so the enum's part requires any of its keys
+(names and aliases) and types each one present (`{"properties": {"A": ..., "B": ...}, "anyOf":
+[{"required": ["A"]}, {"required": ["B"]}]}`). That accepts exactly what serde accepts in every key order:
+`{"A": 1, "B": "s"}` is read whichever comes first, `{"A": "s", "B": 1}` never, and `{"A": 1, "B": 1}`
+(read only when `A` comes first) is rejected. A `deny_unknown_fields` parent rejects the keys after the
+first, so there the part keeps one closed single-key branch per key. The view is rebuilt in the parent, not
+in the enum's flattened schema, since an internally tagged newtype variant reuses that schema and serde
+reads it there as a value, which takes exactly one key. Rejected: the typed error there too (no struct
+could flatten an enum of two variants); an `anyOf` of the variants' branches (accepts `{"A": 1, "B": 1}`,
+which serde rejects when `B` comes first); keeping the one-key branches (rejects `{"A": 1, "B": "s"}`,
+which serde reads in every order). An enum nested in a flattened struct, or in a variant of a
 buffering enum, reads its own copy of the map, so it passes its keys up (with a path such as `p.e` or
 `t.V.e`; an internally tagged variant never sees the tag) and is checked against the outer readers. An
 `Option` flattened field passes nothing up: serde gives it `None` when its keys do not match, so order

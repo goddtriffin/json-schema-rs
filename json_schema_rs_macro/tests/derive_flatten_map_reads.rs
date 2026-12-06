@@ -393,18 +393,11 @@ fn a_map_before_a_multi_variant_external_enum_seeing_one_key_checks_all_but_the_
         "required": ["J"],
         "allOf": [
             {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {"K": {"type": "string"}},
-                        "required": ["K"]
-                    },
-                    {
-                        "type": "object",
-                        "properties": {"K": false},
-                        "required": ["J"],
-                        "allOf": [{"not": {}}]
-                    }
+                "type": "object",
+                "properties": {"K": {"type": "string"}},
+                "anyOf": [
+                    {"required": ["K"]},
+                    {"required": ["J"], "allOf": [{"not": {}}]}
                 ]
             },
             {

@@ -2598,15 +2598,16 @@ fn a_multi_variant_external_enum_allows_a_later_flattened_structs_key() {
 }
 
 #[test]
-fn a_multi_variant_external_enum_beside_a_later_flattened_struct_writes_branches_of_its_own_keys() {
+fn a_multi_variant_external_enum_beside_a_later_flattened_struct_requires_any_of_its_own_keys() {
     let byte: Value = json!({"type": "integer", "minimum": 0, "maximum": 255});
     let expected: Value = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "allOf": [{"oneOf": [
-            {"type": "object", "properties": {"k": byte, "J": false}, "required": ["k"]},
-            {"type": "object", "properties": {"J": byte, "k": false}, "required": ["J"]}
-        ]}],
+        "allOf": [{
+            "type": "object",
+            "properties": {"J": byte, "k": byte},
+            "anyOf": [{"required": ["k"]}, {"required": ["J"]}]
+        }],
         "properties": {"x": byte},
         "required": ["x"]
     });
