@@ -2956,6 +2956,21 @@ as a separate document.
   first use is dropped or sits in another resource) and always a definition (it changes the document of
   every single use). A fragment-only `$id` starts no resource and is hoisted like a schema without one;
   `https://x/y#` (empty fragment) starts one.
+- **Hand-written resources across scopes.** One resource can also reach the document through several
+  standalones or scopes: on its own and nested in another standalone, nested in two standalones, or inlined
+  in the document and in a derived resource. Once the document is laid out, one walk of it (body, then each
+  definition, outermost first) keeps the first copy at each URI and turns every later copy whose JSON
+  equals it (`$id` spelling aside) into a `$ref` to the `$id` it declared, without its fragment. That ref
+  resolves against the base the `$id` did, so it names the kept copy; URIs are compared under the
+  placeholder bases above, so `r.json` and `./r.json` meet and the same relative `$id` under two bases does
+  not. A `$ref` by JSON Pointer into a removed copy is rewritten to the kept one through its URI
+  (`https://e.com/r.json#/properties/x`). Copies that differ are two schemas at one URI:
+  `DuplicateResourceId`, naming both by JSON Pointer into the document (`#/properties/p0`), on every target
+  (where the definitions are no schemas the registry would accept it, but every `$ref` to that URI would
+  be ambiguous). A resource whose `$id` may occur twice (two hand-written `$id`s end in one path segment) is
+  never written in place with a field's annotations, which would make its copies differ. The walk runs
+  only when the standalones hold two resources or more. Rejected: renaming an `$id` (user data) and
+  making the scope-local `Inlined` definition document-wide (a resource scope's definitions are its own).
 - **Duplicate anchors.** One walk of the finished document reports an anchor two schemas of one resource
   declare as `DuplicateAnchor`, with both places as JSON Pointers into the document the target gets (so on
   draft 4-7 they read `items/0`, `definitions/A`, not the model's `prefixItems/0`, `$defs/A`).

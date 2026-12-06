@@ -62,7 +62,7 @@ pub(super) fn is_anchor_name(version: SpecVersion, name: &str) -> Option<bool> {
 }
 
 /// A schema [`ids_to_anchors`] still has to visit.
-enum Node<'a> {
+pub(super) enum Node<'a> {
     Typed(&'a mut JsonSchema),
     Raw(&'a mut Value),
 }
@@ -116,7 +116,7 @@ impl Node<'_> {
     }
 
     /// The most `..` segments a reference of this schema can climb.
-    fn parent_segments(&mut self) -> usize {
+    pub(super) fn parent_segments(&mut self) -> usize {
         ["$ref", "$dynamicRef"]
             .into_iter()
             .filter_map(|key: &str| self.reference_mut(key).map(|uri| parent_segments(uri)))
@@ -125,7 +125,7 @@ impl Node<'_> {
     }
 
     /// The reference the keyword `key` (`$ref` or `$dynamicRef`) holds.
-    fn reference_mut(&mut self, key: &str) -> Option<&mut String> {
+    pub(super) fn reference_mut(&mut self, key: &str) -> Option<&mut String> {
         let value: Option<&mut Value> = match self {
             Node::Typed(schema) => {
                 if key == "$ref" {
@@ -151,7 +151,7 @@ enum Token<'a> {
 
 /// The walk of one schema tree: the JSON Pointer of every schema reached, as its parent's index
 /// and its last token, built into a string only when an error names it.
-struct Walk<'a> {
+pub(super) struct Walk<'a> {
     /// The pointer of the tree's root.
     root: &'a str,
     steps: Vec<(usize, Token<'a>)>,
@@ -163,7 +163,7 @@ impl<'a> Walk<'a> {
         self.steps.len() - 1
     }
 
-    fn pointer(&self, at: usize) -> String {
+    pub(super) fn pointer(&self, at: usize) -> String {
         let mut tokens: Vec<&Token<'a>> = Vec::new();
         let mut current: usize = at;
         while current != 0 {
@@ -339,11 +339,11 @@ impl Tables {
 /// Where a schema sits: its index in [`Walk::steps`], the draft whose anchor grammar applies to
 /// it, the keyword tables of its subschemas, and the index of the resource it sits in.
 #[derive(Clone, Copy)]
-struct Place {
-    at: usize,
+pub(super) struct Place {
+    pub(super) at: usize,
     version: SpecVersion,
     tables: Tables,
-    resource: usize,
+    pub(super) resource: usize,
     /// Whether the schema is in the generator's 2020-12 model, outside any embedded resource
     /// with its own `$schema`.
     model: bool,
@@ -697,7 +697,7 @@ pub(super) fn refs_to_pointers(
 /// Calls `visit` on `schema`, at the JSON Pointer `root`, and on the schemas below it, each with its
 /// place and, when it is a resource of its own (the `document_root` never is one), its identifier.
 /// `visit` returns the resource of the schema's subschemas, or `None` to skip them.
-fn visit_schemas(
+pub(super) fn visit_schemas(
     version: SpecVersion,
     schema: &mut JsonSchema,
     root: &str,
