@@ -416,6 +416,11 @@ pub struct FlattenedKeys {
     /// tagged enum's `deserialize_enum` takes one variant's entry, rather than each one present,
     /// as `deserialize_struct` does.
     pub first_only: bool,
+    /// An adjacently tagged enum's content key, one of `keys`. serde reads the tag and the
+    /// content in map order, so when the tag comes first and serde rejects it, the content stays
+    /// in the map: an `Option` of the enum may leave it to later readers. It takes each other key
+    /// whenever it is there, as it reads it before it can fail.
+    pub content: Option<&'static str>,
     /// The externally tagged enums flattened inside the type (a struct that flattens, or a
     /// variant of an internally tagged or untagged enum), at any depth, that may see two or more
     /// of their keys. The type takes none of them from the parent's map (it reads a copy), so
@@ -457,6 +462,7 @@ impl FlattenedKeys {
         keys: &[],
         alias_groups: &[],
         first_only: false,
+        content: None,
         nested: Vec::new(),
         denies: false,
         closed: false,
@@ -858,6 +864,8 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     // takes none evaluates keys serde leaves in the buffer).
     let mut allowed: BTreeSet<String> = taken.clone();
     let mut parts_take_keys: bool = true;
+    // The keys parts take whenever they are there (see `always_taken`).
+    let mut unseen: BTreeSet<String> = BTreeSet::new();
     for flatten in spec.flattens {
         let inner: JsonSchema = generator.reading(Reader::FlatMap, flatten.schema);
         let mut inner: JsonSchema = flattened_view(generator, inner);
@@ -895,6 +903,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(flattened_part(inner, optional));
+            unseen.extend(always_taken(&taken_keys, optional));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
@@ -921,10 +930,8 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
                 closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
             }
         }
-        merge_properties(&mut properties, inner.properties, |key: &str| {
-            taken.contains(key)
-                || optional
-                || taken_keys.lenient && !taken_keys.strict.contains(key)
+        merge_properties(&mut properties, inner.properties, &unseen, |key: &str| {
+            taken.contains(key) || taken_keys.lenient && !taken_keys.strict.contains(key)
         });
         taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
@@ -1231,17 +1238,35 @@ fn merge_optional(
     }
 }
 
+/// The keys a flattened part with the keys `taken_keys` takes whenever they are there: all of
+/// them, but for an `Option`'s adjacently tagged content (see `FlattenedKeys::content`), which
+/// serde leaves in the map when it rejects the tag before it.
+fn always_taken(taken_keys: &FlattenedKeys, optional: bool) -> impl Iterator<Item = String> {
+    taken_keys
+        .keys
+        .iter()
+        .filter(move |key: &&&str| !optional || taken_keys.content != Some(**key))
+        .map(|key: &&str| (*key).to_string())
+}
+
 /// Merges the properties `inner` of a flattened field into `properties`. Two fields read a key
 /// that is there when the first one left it in the buffer, so both schemas judge it, unless the
 /// second may read without the key (`skips`: an earlier field took it, or the second reads it
-/// through an `Option`). The schema that is there then stays.
+/// through an `Option`). The schema that is there then stays. A key no earlier schema names
+/// takes the field's schema, unless an earlier part takes it whenever it is there (`unseen`): the
+/// field never sees it then, and serde reads the field without it (its default), so the key may
+/// hold whatever the part accepts.
 fn merge_properties(
     properties: &mut BTreeMap<String, Schema>,
     inner: BTreeMap<String, Schema>,
+    unseen: &BTreeSet<String>,
     skips: impl Fn(&str) -> bool,
 ) {
     for (key, schema) in inner {
         match properties.entry(key) {
+            Entry::Vacant(entry) if unseen.contains(entry.key()) => {
+                entry.insert(Schema::Bool(true));
+            }
             Entry::Vacant(entry) => {
                 entry.insert(schema);
             }

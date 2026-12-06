@@ -40,43 +40,6 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #544: a defaulted key that an earlier flattened adjacently tagged enum takes ---
-
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(tag = "t", content = "c")]
-#[expect(dead_code)]
-enum TakesT {
-    A(u8),
-    B(String),
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct DefaultsT {
-    #[serde(default)]
-    t: u8,
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct TakesTThenDefaultsT {
-    #[serde(flatten)]
-    e: TakesT,
-    #[serde(flatten)]
-    z: DefaultsT,
-}
-
-#[test]
-fn a_defaulted_key_that_an_earlier_flattened_enum_takes_has_the_enums_schema() {
-    known_failure(544, || {
-        let instance: Value = json!({"t": "A", "c": 1});
-        let schema: Schema = Schema::from(TakesTThenDefaultsT::json_schema().expect("schema"));
-        let expected: bool = TakesTThenDefaultsT::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
-}
-
 // --- #585: a `deny_unknown_fields` parent rejects the keys of a flattened `Option` that fails ---
 
 #[derive(Deserialize, ToJsonSchema)]
