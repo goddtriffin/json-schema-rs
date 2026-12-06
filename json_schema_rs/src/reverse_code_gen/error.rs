@@ -10,14 +10,17 @@ pub type ReverseCodeGenResult = Result<crate::json_schema::JsonSchema, Vec<Rever
 /// A problem that keeps a set of Rust types from producing a valid JSON Schema document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReverseCodeGenError {
-    /// The `$id`s of two schemas resolve to the same URI. A document may not hold two resources
-    /// with one URI (2020-12 core §8.2.1).
+    /// The `$id`s of two different schemas resolve to the same URI. A document may not hold two
+    /// resources with one URI (2020-12 core §8.2.1). Equal copies of one resource are written
+    /// once instead.
     DuplicateResourceId {
-        /// [`super::ToJsonSchema::schema_id`] of the type embedded first.
+        /// [`super::ToJsonSchema::schema_id`] of the type embedded first, or the JSON Pointer
+        /// (`#/properties/a`) of a hand-written schema in the document.
         first: String,
         /// Its `$id` as written.
         first_id: String,
-        /// [`super::ToJsonSchema::schema_id`] of the type that collides with it.
+        /// [`super::ToJsonSchema::schema_id`] of the type that collides with it, or the JSON
+        /// Pointer of a hand-written schema in the document.
         second: String,
         /// Its `$id` as written.
         second_id: String,
