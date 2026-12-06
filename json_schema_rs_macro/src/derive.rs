@@ -1521,11 +1521,6 @@ fn positional_spec(
 ) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
     let serde_default: bool = container_default || serde_has(&field.attrs, "default")?;
-    // serde reads `null` as `None` through `Option`'s own `Deserialize`, which a
-    // `deserialize_with` or `with` replaces.
-    let stripped_option: bool = stripped_option
-        && !serde_has(&field.attrs, "deserialize_with")?
-        && !serde_has(&field.attrs, "with")?;
     Ok(quote! {
         #support::Positional {
             stripped_option: #stripped_option,
@@ -1534,12 +1529,25 @@ fn positional_spec(
     })
 }
 
+/// Whether the derive strips the `Option` that `field`'s type is written as, giving it its inner
+/// type's schema. Only an optional field is stripped, where an absent key stands for `None`; a
+/// `#[json_schema(required)]` one (`is_required`) is not, nor a `deserialize_with` or `with` one
+/// without a default, which serde requires (it does not read an absent key as `None` through
+/// the function): there `None` is `null`.
+fn strips_option(field: &Field, is_required: bool, container_default: bool) -> SynResult<bool> {
+    let custom_deserializer: bool =
+        serde_has(&field.attrs, "deserialize_with")? || serde_has(&field.attrs, "with")?;
+    let has_default: bool = container_default || serde_has(&field.attrs, "default")?;
+    Ok(is_option_type(&field.ty) && !is_required && (has_default || !custom_deserializer))
+}
+
 /// The constant `FieldSpec` expression of one (non-flattened) named field of type `name`.
 ///
 /// A field is optional when serde fills it in when absent: its type reads an absent key
 /// (`ToJsonSchema::READS_ABSENT`: an `Option`, a `Box` of one) through serde's own deserializer,
 /// or it has `#[serde(default)]` (its own or the container's, `container_default`). An optional
-/// field whose type is written `Option` has its inner type's schema.
+/// field whose type is written `Option` has its inner type's schema; a required one (with
+/// `deserialize_with` or `with` and no default) keeps its nullable schema.
 /// `#[json_schema(required)]` makes any field required, an `Option` keeping its nullable
 /// schema. `#[json_schema(with = "Type")]` gives the field `Type`'s schema, and
 /// `#[json_schema(schema_with = "path")]` the schema `path(generator)` returns.
@@ -1558,7 +1566,7 @@ fn field_spec(
         .map_or_else(proc_macro2::Span::call_site, syn::spanned::Spanned::span);
     let key_lit: LitStr = LitStr::new(&key, span);
     let is_required: bool = json_schema_flag(&field.attrs, "required")?;
-    let strip_option: bool = is_option_type(ty) && !is_required;
+    let strip_option: bool = strips_option(field, is_required, container_default)?;
     let schema_with: Option<String> = field_str_attr(field, "schema_with")?;
     let with: Option<String> = field_str_attr(field, "with")?;
     let own_schema: bool = schema_with.is_none() && with.is_none();

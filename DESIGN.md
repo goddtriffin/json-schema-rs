@@ -3210,7 +3210,9 @@ draft 7. The derive emits none of them.
 ### Required, optional and nullable fields
 
 - A field of type `Option<T>` is optional with `T`'s schema: the derive strips that one `Option`, because an
-  absent key and `None` are the same value to serde with `skip_serializing_if`. Everywhere else
+  absent key and `None` are the same value to serde with `skip_serializing_if`. A field serde reads with
+  `deserialize_with` or `with` and no default is required, so it is not stripped (see
+  [Serde contract](#serde-contract)). Everywhere else
   `Option<T>` means **nullable**: `null` joins `T`'s type set when `T` constrains only by `type` (a `$ref`,
   `enum`, `const`, `allOf`, `anyOf` or `oneOf` would still reject `null`), `{}` stays as is, anything else
   becomes `anyOf: [T, {"type": "null"}]`.
@@ -3241,7 +3243,12 @@ compile error. Errors serde would raise only at run time (an internally tagged t
 errors at the attribute.
 
 - **`deserialize_with` / `with`**: serde does not ask the type about a missing key (an `Option` or
-  `Nullable` too), so the field is required unless it has a default.
+  `Nullable` too), so the field is required unless it has a default. The function decides what it accepts,
+  so the field has its type's schema, read as the function delegating to the type's `Deserialize`. A
+  required `Option<T>` field keeps its `Option` (nullable), as `#[json_schema(required)]` does: no absent key
+  stands for `None`. With a default it is stripped like any optional `Option` field, so generated code
+  (`default, deserialize_with = "json_schema_rs::integer::deserialize"`) gives its source schema back. The
+  schema then rejects `null`, which serde reads as `None`: the optional `Option` field's known divergence.
 - **`transparent`** is a named newtype of its read field with the container's constraints on top, which
   codegen's constrained newtypes need. The read field is the one serde_derive's `check_transparent` picks:
   not skipped, no field-level `default`, not a `PhantomData` (by its last path segment, as serde matches
