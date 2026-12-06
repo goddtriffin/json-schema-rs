@@ -3590,6 +3590,15 @@ code, and a binary's dependencies are package dependencies: `clap` alone would b
 consumer's dependency tree. A separate crate also makes `cargo install jsonschemars` work with no feature
 flags.
 
+**This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
+`Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
+items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
+against the library release it came from. A caret requirement would let a lockfile pair a newer macro with an
+older library and fail to compile. The library depends on none of the others, so crates.io takes them in
+dependency order: library, macro, CLI. A project that depends on both always resolves one version of each, the
+same one; a lockfile or requirement that holds the library at another version fails in resolution, with Cargo
+naming both requirements, rather than in the macro's expansion.
+
 **Library crates never touch competitor code.** `json_schema_rs`, `json_schema_rs_macro` and
 `jsonschemars` never depend on, emit, derive or implement a competitor's code. Competitors live only in
 the harnesses (`json_schema_rs_benchmark`, behind its own features, and `json_schema_rs_differential`

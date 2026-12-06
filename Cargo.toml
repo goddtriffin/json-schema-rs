@@ -39,9 +39,11 @@ cargo = { level = "deny", priority = -1 }
 # Every dependency of every member, declared once here at its full version; members inherit
 # them (`name.workspace = true`) and add only their own features and `optional`.
 [workspace.dependencies]
-json-schema-rs = { version = "0.1.2", path = "json_schema_rs" }
-json-schema-rs-macro = { version = "0.1.2", path = "json_schema_rs_macro" }
-json-schema-rs-playground = { version = "0.1.2", path = "json_schema_rs_playground" }
+# Exact (`=`): each crate of this workspace compiles only against the same release of the others; the macro's
+# expansions name the library's `#[doc(hidden)]` items (DESIGN.md, *Crates*).
+json-schema-rs = { version = "=0.1.2", path = "json_schema_rs" }
+json-schema-rs-macro = { version = "=0.1.2", path = "json_schema_rs_macro" }
+json-schema-rs-playground = { version = "=0.1.2", path = "json_schema_rs_playground" }
 
 boon = "0.6.1"
 clap = "4.6.7"
