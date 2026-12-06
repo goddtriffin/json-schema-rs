@@ -3451,7 +3451,8 @@ Serde's representations, variants in declaration order.
   fields is its object or the array of its fields in declaration order (an `Option` field may be `null`;
   trailing `#[serde(default)]` fields may be left out; no extra elements). A payload with a `$ref` (a unit
   struct) keeps it, for the reason above. Read directly, a unit is `null` only. OpenAPI 3.0 cannot describe the
-  array, so it reports `prefixItems` there, as for a tuple variant. Rejected: the positional
+  array, so there a struct variant keeps only its object, stricter than serde (the array form is not modeled
+  outside the flattened view either); a tuple variant still reports `prefixItems`. Rejected: the positional
   array for every struct, which serde also reads directly (it would double every derived object's schema).
 - **Wrapped payloads.** A newtype or transparent struct has its field's flattened schema under
   `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.

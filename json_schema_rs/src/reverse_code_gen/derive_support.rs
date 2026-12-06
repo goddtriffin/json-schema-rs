@@ -7,9 +7,9 @@
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, ToJsonSchema, TwinKey,
-    declares_identifier, escape_pointer_token, parse_provisional_ref, pointer_to_fragment,
-    provisional_ref, raw_declares_identifier, resource_uri,
+    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, TargetDialect,
+    ToJsonSchema, TwinKey, declares_identifier, escape_pointer_token, parse_provisional_ref,
+    pointer_to_fragment, provisional_ref, raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
@@ -2752,7 +2752,7 @@ fn external_branch(
     }
     let mut payload: JsonSchema = payload_schema(generator, variant.shape);
     if spec.flattened {
-        payload = buffered_external_payload(payload, variant.shape);
+        payload = buffered_external_payload(payload, variant.shape, generator.settings.target());
     }
     if variant.aliases.is_empty() {
         return Some(single_key_object(variant.name, payload));
@@ -2776,7 +2776,14 @@ fn external_branch(
 /// fields in order as well as from a map ([`positional_schema`]). Any other payload is read as
 /// it is from the text. A payload type with a `$ref` schema (a unit struct) keeps it: its
 /// definition also serves the positions serde reads directly.
-fn buffered_external_payload(payload: JsonSchema, shape: VariantShape) -> JsonSchema {
+///
+/// `target` (`OpenAPI` 3.0) that cannot describe the positional array keeps a struct variant's
+/// object only, stricter than serde, rather than failing on `prefixItems`.
+fn buffered_external_payload(
+    payload: JsonSchema,
+    shape: VariantShape,
+    target: TargetDialect,
+) -> JsonSchema {
     match shape {
         VariantShape::Unit | VariantShape::Newtype { .. } if is_plain_null(&payload) => {
             JsonSchema {
@@ -2785,7 +2792,9 @@ fn buffered_external_payload(payload: JsonSchema, shape: VariantShape) -> JsonSc
                 ..payload
             }
         }
-        VariantShape::Struct(object) if object.flattens.is_empty() => {
+        VariantShape::Struct(object)
+            if object.flattens.is_empty() && target != TargetDialect::OpenApi30 =>
+        {
             let positional: JsonSchema = positional_schema(&object, &payload);
             JsonSchema {
                 any_of: Some(vec![Schema::from(payload), Schema::from(positional)]),
@@ -3031,7 +3040,7 @@ mod tests {
         object_properties, object_schema, positional_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
-    use crate::reverse_code_gen::SchemaGenerator;
+    use crate::reverse_code_gen::{SchemaGenerator, TargetDialect};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4097,10 +4106,13 @@ mod tests {
     fn buffered_unit_payload_is_null_or_an_empty_object() {
         let expected: serde_json::Value =
             serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
-        let actual: serde_json::Value = serde_json::to_value(Schema::from(
-            buffered_external_payload(null_schema(), VariantShape::Unit),
-        ))
-        .expect("value");
+        let actual: serde_json::Value =
+            serde_json::to_value(Schema::from(buffered_external_payload(
+                null_schema(),
+                VariantShape::Unit,
+                TargetDialect::Draft202012,
+            )))
+            .expect("value");
         assert_eq!(expected, actual);
     }
 
@@ -4119,6 +4131,7 @@ mod tests {
                     schema: unit_type_schema,
                     flattened: unit_type_schema,
                 },
+                TargetDialect::Draft202012,
             )))
             .expect("value");
         assert_eq!(expected, actual);
@@ -4136,6 +4149,7 @@ mod tests {
                 schema: integer_schema,
                 flattened: integer_schema,
             },
+            TargetDialect::Draft202012,
         );
         assert_eq!(expected, actual);
     }
@@ -4157,7 +4171,11 @@ mod tests {
             ]),
             ..JsonSchema::default()
         };
-        let actual: JsonSchema = buffered_external_payload(body, VariantShape::Struct(object));
+        let actual: JsonSchema = buffered_external_payload(
+            body,
+            VariantShape::Struct(object),
+            TargetDialect::Draft202012,
+        );
         assert_eq!(expected, actual);
     }
 
@@ -4172,7 +4190,38 @@ mod tests {
         };
         let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
         let expected: JsonSchema = body.clone();
-        let actual: JsonSchema = buffered_external_payload(body, VariantShape::Struct(object));
+        let actual: JsonSchema = buffered_external_payload(
+            body,
+            VariantShape::Struct(object),
+            TargetDialect::Draft202012,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_struct_payload_on_openapi_3_0_is_the_object_only() {
+        static FIELDS: [FieldSpec; 1] = [integer_field("x")];
+        let object: ObjectSpec = ObjectSpec {
+            name: "E::D",
+            fields: &FIELDS,
+            flattens: &[],
+            denies: false,
+        };
+        let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
+        let expected: JsonSchema = body.clone();
+        let actual: JsonSchema =
+            buffered_external_payload(body, VariantShape::Struct(object), TargetDialect::OpenApi30);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_unit_payload_on_openapi_3_0_is_still_null_or_an_empty_object() {
+        let expected: serde_json::Value =
+            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
+        let actual: serde_json::Value = serde_json::to_value(Schema::from(
+            buffered_external_payload(null_schema(), VariantShape::Unit, TargetDialect::OpenApi30),
+        ))
+        .expect("value");
         assert_eq!(expected, actual);
     }
 }

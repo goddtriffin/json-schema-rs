@@ -691,16 +691,7 @@ fn a_deny_unknown_fields_struct_flattening_an_enum_needs_unevaluated_properties_
     let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
         Err(vec![unevaluated(TargetDialect::Draft04)]),
         Err(vec![unevaluated(TargetDialect::Draft07)]),
-        Err(vec![
-            unevaluated(TargetDialect::OpenApi30),
-            // serde also reads the flattened struct variant from the array of its fields, which
-            // OpenAPI 3.0 cannot describe.
-            ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::OpenApi30,
-                keyword: "prefixItems".to_string(),
-                pointer: "/allOf/0/oneOf/1/properties/Square/anyOf/1".to_string(),
-            },
-        ]),
+        Err(vec![unevaluated(TargetDialect::OpenApi30)]),
     ];
     let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
         written_in::<Flat>(TargetDialect::Draft04),

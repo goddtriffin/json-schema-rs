@@ -422,3 +422,63 @@ fn a_flattened_struct_variant_on_draft_07_lists_its_positional_fields_under_item
         .clone();
     assert_eq!(expected, actual);
 }
+
+/// `OpenAPI` 3.0 cannot describe the positional array: a struct variant keeps only its object
+/// there, as when read directly (stricter than serde, which also reads the array).
+#[test]
+fn a_flattened_struct_variant_on_openapi_30_is_its_object_only() {
+    let expected: Value = json!({
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer", "minimum": 0, "maximum": 255},
+            "y": {"type": "integer", "minimum": 0, "maximum": 255}
+        },
+        "required": ["x"]
+    });
+    let actual: Value = generated::<FlatteningSmall>(TargetDialect::OpenApi30).to_value()["allOf"]
+        [0]["properties"]["D"]
+        .clone();
+    assert_eq!(expected, actual);
+}
+
+/// On `OpenAPI` 3.0 the model still agrees with serde on the object form and the unit payloads,
+/// and rejects the array form serde reads.
+#[test]
+fn a_flattened_externally_tagged_enum_on_openapi_30_agrees_with_serde_except_on_the_array() {
+    let instances: Vec<Value> = vec![
+        json!({"p": 1, "C": null}),
+        json!({"p": 1, "C": {}}),
+        json!({"p": 1, "C": {"a": 1}}),
+        json!({"p": 1, "D": {"x": 1}}),
+        json!({"p": 1, "D": {"x": 1, "y": 2}}),
+        json!({"p": 1, "D": {"y": 2}}),
+        json!({"p": 1, "D": {"x": "s"}}),
+        json!({"p": 1, "D": [1, 2]}),
+    ];
+    let expected: Vec<bool> = vec![true, true, false, true, true, false, false, false];
+    let serde: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| {
+            every_key_order(instance)
+                .iter()
+                .all(|text: &String| serde_json::from_str::<FlatteningSmall>(text).is_ok())
+        })
+        .collect();
+    let model: Schema = Schema::from(
+        generated::<FlatteningSmall>(TargetDialect::OpenApi30)
+            .schema()
+            .clone(),
+    );
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| json_schema_rs::validate(&model, instance).is_ok())
+        .collect();
+    // serde accepts the array; the schema is stricter there only.
+    assert_eq!(
+        (
+            expected,
+            vec![true, true, false, true, true, false, false, true]
+        ),
+        (actual, serde)
+    );
+}
