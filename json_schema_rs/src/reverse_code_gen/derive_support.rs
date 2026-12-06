@@ -1583,13 +1583,9 @@ fn settle_key_order(
     let Some(required) = required else {
         return;
     };
+    let required: BTreeSet<&str> = required.iter().map(String::as_str).collect();
     first_only.retain(|(at, own, seen): &(usize, bool, FirstOnlyKeys)| {
-        !(*own
-            && *at < index
-            && seen
-                .keys
-                .iter()
-                .all(|key: &&str| required.iter().any(|name: &String| name == key)))
+        !(*own && *at < index && seen.keys.iter().all(|key: &&str| required.contains(key)))
     });
 }
 

@@ -314,15 +314,17 @@ fn a_flattened_nullable_hides_its_keys_from_a_later_field() {
 }
 
 // The enum takes `k` or `j` whenever one is there, so the later struct always misses one: no order
-// reads, and no key order error is reported.
+// reads, and no key order error is reported, for the `Option` and the `Nullable` alike.
 #[test]
-fn a_flattened_nullable_enum_before_a_struct_requiring_all_its_keys_reads_nothing() {
-    assert_agrees::<nullable::FlattensKOrJThenKAndJ>(&[
+fn a_flattened_optional_enum_before_a_struct_requiring_all_its_keys_reads_nothing() {
+    let instances: [Value; 4] = [
         json!({"k": 1, "j": 1}),
         json!({"k": 1}),
         json!({"j": 1}),
         json!({}),
-    ]);
+    ];
+    assert_agrees::<option::FlattensKOrJThenKAndJ>(&instances);
+    assert_agrees::<nullable::FlattensKOrJThenKAndJ>(&instances);
 }
 
 // The closed `Nullable` takes `k` even when it rejects the object, so the later struct misses it.

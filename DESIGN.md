@@ -3389,7 +3389,8 @@ takes cannot be read off its schema, so the derive asks the type (`json_schema_f
 may read one, serde's verdict depends on key order (with `enum E { #[serde(rename = "k")] K(u8), J(u8) }`
 beside a struct needing `k`, serde reads `{"J": 1, "k": 1}` and rejects `{"k": 1, "J": 1}` from text). A
 schema cannot see key order, so this is a typed error. An earlier reader is none: serde reads the flattened
-fields in order, so it has read its keys before the enum takes one. Nor is a later struct that requires every
+fields in order, so it has read its keys before the enum takes one (an `Option` reader that fails still
+takes keys by order: see [Flattened fields](#flattened-fields)). Nor is a later struct that requires every
 key the enum may see: the enum takes one whenever one is there, so serde rejects every order and the object
 is `{"not": {}}`. It is conservative: the derive does not compare schemas, so it also reports cases serde
 reads either way (`K(u8)`, `J(u8)` before a `BTreeMap<String, u8>`, or an untagged fallback that reads any
