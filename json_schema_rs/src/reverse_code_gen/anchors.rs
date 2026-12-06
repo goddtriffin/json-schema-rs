@@ -164,14 +164,28 @@ impl<'a> Walk<'a> {
     }
 
     pub(super) fn pointer(&self, at: usize) -> String {
+        self.pointer_below(at, 0, self.root)
+    }
+
+    /// The JSON Pointer of the schema reached at `at`, below the schema reached at `ancestor`
+    /// (`0` for the tree's root), whose pointer is `ancestor_pointer`: a walk that knows the
+    /// pointer of an enclosing schema reads only the tokens below it.
+    pub(super) fn pointer_below(
+        &self,
+        at: usize,
+        ancestor: usize,
+        ancestor_pointer: &str,
+    ) -> String {
         let mut tokens: Vec<&Token<'a>> = Vec::new();
         let mut current: usize = at;
-        while current != 0 {
+        while current != ancestor && current != 0 {
+            #[cfg(test)]
+            super::WORK.with(|work| work.pointer_tokens.update(|steps| steps + 1));
             let (parent, token) = &self.steps[current];
             tokens.push(token);
             current = *parent;
         }
-        let mut pointer: String = self.root.to_string();
+        let mut pointer: String = ancestor_pointer.to_string();
         for token in tokens.into_iter().rev() {
             pointer.push('/');
             match token {

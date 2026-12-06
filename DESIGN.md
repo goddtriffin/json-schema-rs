@@ -2967,9 +2967,13 @@ as a separate document.
   (`https://e.com/r.json#/properties/x`). Copies that differ are two schemas at one URI:
   `DuplicateResourceId`, naming both by JSON Pointer into the document (`#/properties/p0`), on every target
   (where the definitions are no schemas the registry would accept it, but every `$ref` to that URI would
-  be ambiguous). A resource whose `$id` may occur twice (two hand-written `$id`s end in one path segment) is
-  never written in place with a field's annotations, which would make its copies differ. The walk runs
-  only when the standalones hold two resources or more. Rejected: renaming an `$id` (user data) and
+  be ambiguous). A resource whose `$id` may name the URI of another hand-written `$id` is never written in
+  place with a field's annotations, which would make its copies differ. An absolute `$id` may only when the
+  same URI occurs again; a relative one names a URI with its own last path segment under a base that depends
+  on where it is embedded, so it may whenever another `$id` ends in that segment (any, for a path-less `?q`).
+  The walk runs only when the standalones hold two resources or more, and stays linear: each resource's
+  pointer is read below the resource holding it, only resources at one URI are compared (read in place in
+  one serialisation of the document), and a pointer ref looks up its parent pointers among the copies. Rejected: renaming an `$id` (user data) and
   making the scope-local `Inlined` definition document-wide (a resource scope's definitions are its own).
 - **Duplicate anchors.** One walk of the finished document reports an anchor two schemas of one resource
   declare as `DuplicateAnchor`, with both places as JSON Pointers into the document the target gets (so on

@@ -520,12 +520,11 @@ pub struct SchemaGenerator {
     kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor>,
     /// How many inlined regions (standalone schemas whose `$dynamicAnchor` is kept) there are.
     inlined_regions: usize,
-    /// How many times each resource `$id` occurs in the hand-written schemas
-    /// [`SchemaGenerator::inline_subschema`] embeds, by [`repeated_resources::id_key`]. A resource
-    /// whose key occurs twice may be embedded twice, so it takes no annotation of a field
-    /// ([`written_in_place`]), and the finished document keeps one copy of each
+    /// The resource `$id`s of the hand-written schemas [`SchemaGenerator::inline_subschema`]
+    /// embeds. A resource whose `$id` may repeat may be embedded twice, so it takes no annotation
+    /// of a field ([`written_in_place`]), and the finished document keeps one copy of each
     /// ([`repeated_resources`]).
-    hand_written_ids: BTreeMap<String, usize>,
+    hand_written_ids: repeated_resources::HandWrittenIds,
     /// How serde reads the value being built.
     reader: Reader,
 }
@@ -1033,15 +1032,6 @@ impl SchemaGenerator {
         self.errors.extend(errors);
     }
 
-    /// The [`repeated_resources::id_key`]s that more than one hand-written resource has.
-    fn repeated_hand_written_ids(&self) -> BTreeSet<String> {
-        self.hand_written_ids
-            .iter()
-            .filter(|(_, count)| **count > 1)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
     /// Assigns the final `$defs` keys, rewrites every provisional `$ref` in `body` and the
     /// definitions, attaches the `$defs` (if any) to `body` and returns it as the root schema:
     /// the 2020-12 model, plus its form in the target dialect when that differs (see
@@ -1089,18 +1079,18 @@ impl SchemaGenerator {
     ///   absolute.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         self.resolve_self_refs(&mut body);
-        let repeated_ids: BTreeSet<String> = self.repeated_hand_written_ids();
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
-        self.document.settle_definitions(&mut body, &repeated_ids);
+        self.document
+            .settle_definitions(&mut body, &self.hand_written_ids);
         for (resource_body, scope) in self
             .resources
             .iter_mut()
             .filter_map(|resource| resource.built.as_mut())
         {
-            scope.settle_definitions(resource_body, &repeated_ids);
+            scope.settle_definitions(resource_body, &self.hand_written_ids);
         }
-        let hand_written_resources: bool = self.hand_written_ids.values().sum::<usize>() > 1;
+        let hand_written_resources: bool = self.hand_written_ids.len() > 1;
         let mut errors: Vec<ReverseCodeGenError> = std::mem::take(&mut self.errors);
         errors.extend(self.captured_recursive_ref_errors(&body));
         let kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor> =
@@ -1704,9 +1694,7 @@ impl SchemaGenerator {
             upgrade::read_in_own_draft(&mut schema, self.settings.target());
         self.report_errors(errors);
         let target: Option<SpecVersion> = self.settings.target().spec_version();
-        for id in repeated_resources::resource_ids(target, &mut schema) {
-            *self.hand_written_ids.entry(id).or_default() += 1;
-        }
+        self.hand_written_ids.add_resources(target, &mut schema);
         if target == Some(SpecVersion::Draft201909) {
             let anchored_root: Option<JsonSchema> = (schema.extensions.get("$recursiveAnchor")
                 == Some(&serde_json::Value::Bool(true))
@@ -2084,7 +2072,11 @@ impl Scope {
 
     /// Drops the definitions that flattened positions leave unused, and writes each payload held
     /// once in place. `body` is the schema whose definitions these are.
-    fn settle_definitions(&mut self, body: &mut JsonSchema, repeated_ids: &BTreeSet<String>) {
+    fn settle_definitions(
+        &mut self,
+        body: &mut JsonSchema,
+        hand_written_ids: &repeated_resources::HandWrittenIds,
+    ) {
         self.merge_buffered_twins(body);
         drop_unreferenced_definitions(
             &mut self.definitions,
@@ -2109,7 +2101,7 @@ impl Scope {
         write_payloads_in_place(
             &mut self.definitions,
             &self.payload_definitions,
-            repeated_ids,
+            hand_written_ids,
             body,
         );
     }
@@ -3640,6 +3632,10 @@ struct Work {
     anchor_schemas: std::cell::Cell<usize>,
     /// URIs [`anchors::refs_to_pointers`] resolved.
     uris_placed: std::cell::Cell<usize>,
+    /// Lookups [`repeated_resources`] made for the replaced copy a JSON Pointer ref goes into.
+    copies_looked_up: std::cell::Cell<usize>,
+    /// Tokens [`anchors::Walk::pointer_below`] read.
+    pointer_tokens: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -4213,7 +4209,7 @@ fn drop_unreferenced_definitions(
 fn write_payloads_in_place(
     definitions: &mut [Definition],
     payloads: &BTreeSet<usize>,
-    repeated_ids: &BTreeSet<String>,
+    hand_written_ids: &repeated_resources::HandWrittenIds,
     body: &mut JsonSchema,
 ) {
     if payloads.is_empty() {
@@ -4245,7 +4241,7 @@ fn write_payloads_in_place(
         .filter(|&index| uses[index] == 1)
         .collect();
     if root.is_none() {
-        move_payloads_into(body, definitions, &payloads, repeated_ids);
+        move_payloads_into(body, definitions, &payloads, hand_written_ids);
     }
     for index in 0..definitions.len() {
         // A payload is walked where it is moved to.
@@ -4255,7 +4251,7 @@ fn write_payloads_in_place(
         let Some(Schema::Object(mut schema)) = definitions[index].body.take() else {
             continue;
         };
-        move_payloads_into(&mut schema, definitions, &payloads, repeated_ids);
+        move_payloads_into(&mut schema, definitions, &payloads, hand_written_ids);
         if root == Some(index) {
             body.clone_from(&schema);
         }
@@ -4269,7 +4265,7 @@ fn move_payloads_into(
     schema: &mut JsonSchema,
     definitions: &mut [Definition],
     payloads: &BTreeSet<usize>,
-    repeated_ids: &BTreeSet<String>,
+    hand_written_ids: &repeated_resources::HandWrittenIds,
 ) {
     let mut stack: Vec<&mut JsonSchema> = vec![schema];
     while let Some(node) = stack.pop() {
@@ -4281,7 +4277,7 @@ fn move_payloads_into(
             .map(|(index, _)| index)
             && let Some(Schema::Object(payload)) = definitions[index].body.take()
         {
-            match written_in_place(node, payload, repeated_ids) {
+            match written_in_place(node, payload, hand_written_ids) {
                 Ok(written) => *node = *written,
                 Err(payload) => {
                     definitions[index].body = Some(Schema::Object(payload));
@@ -4300,14 +4296,14 @@ fn move_payloads_into(
 /// resource, as on the resource written in place before it was a definition. Any other key
 /// would change what the resource's URI means for every `$ref` to it (an assertion), or replace
 /// the resource's own (its `description`), so a `$ref` with one beside it stays, as one to a
-/// resource used twice does. So does a `$ref` with keys beside it to a resource whose
-/// [`repeated_resources::id_key`] is in `repeated_ids`: another hand-written schema may embed the same resource, and the finished
-/// document keeps one copy of it ([`repeated_resources`]), which a field's annotation would make
-/// differ.
+/// resource used twice does. So does a `$ref` with keys beside it to a resource whose `$id`
+/// [`repeated_resources::HandWrittenIds::may_repeat`]: another hand-written schema may embed the
+/// same resource, and the finished document keeps one copy of it ([`repeated_resources`]), which
+/// a field's annotation would make differ.
 fn written_in_place(
     site: &JsonSchema,
     payload: Box<JsonSchema>,
-    repeated_ids: &BTreeSet<String>,
+    hand_written_ids: &repeated_resources::HandWrittenIds,
 ) -> Result<Box<JsonSchema>, Box<JsonSchema>> {
     let siblings: JsonSchema = JsonSchema {
         ref_: None,
@@ -4320,7 +4316,7 @@ fn written_in_place(
         || payload
             .id
             .as_deref()
-            .is_some_and(|id: &str| repeated_ids.contains(repeated_resources::id_key(id)))
+            .is_some_and(|id: &str| hand_written_ids.may_repeat(id))
     {
         return Err(payload);
     }
@@ -5813,7 +5809,10 @@ mod tests {
             .buffered_twins
             .insert(1, super::TwinOf::Type("x".to_string()));
         let mut body: JsonSchema = super::ref_schema(super::provisional_ref(1));
-        scope.settle_definitions(&mut body, &BTreeSet::new());
+        scope.settle_definitions(
+            &mut body,
+            &super::repeated_resources::HandWrittenIds::default(),
+        );
         let expected: Vec<(bool, super::DefinitionIdentity, &str)> = vec![
             (false, super::DefinitionIdentity::Type("x".to_string()), "X"),
             (true, super::DefinitionIdentity::Type("x".to_string()), "X"),
@@ -5861,7 +5860,10 @@ mod tests {
 
     /// The live definitions of `scope` by name, and the `$ref` of `body`.
     fn settled(mut scope: super::Scope, mut body: JsonSchema) -> (Vec<String>, Option<String>) {
-        scope.settle_definitions(&mut body, &BTreeSet::new());
+        scope.settle_definitions(
+            &mut body,
+            &super::repeated_resources::HandWrittenIds::default(),
+        );
         let names: Vec<String> = scope
             .definitions
             .iter()
@@ -28511,6 +28513,135 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The document of `first`, inlined with a field's `title` beside it as property `p0`, and
+    /// `second` inlined as property `p1`, on `target`.
+    fn annotated_beside(
+        target: TargetDialect,
+        first: &serde_json::Value,
+        second: &serde_json::Value,
+    ) -> GeneratedSchemaResult {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(target));
+        let p0: JsonSchema = JsonSchema {
+            title: Some("Field.".to_string()),
+            ..generator.inline_subschema(serde_json::from_value(first.clone()).expect("a schema"))
+        };
+        let p1: JsonSchema =
+            generator.inline_subschema(serde_json::from_value(second.clone()).expect("a schema"));
+        generator.into_root_schema(JsonSchema {
+            properties: BTreeMap::from([
+                ("p0".to_string(), Schema::from(p0)),
+                ("p1".to_string(), Schema::from(p1)),
+            ]),
+            ..JsonSchema::default()
+        })
+    }
+
+    /// Resources with different absolute URIs never repeat, even when their last path segments
+    /// match: a field's annotation is written on the resource in place.
+    #[test]
+    fn a_field_annotation_is_written_on_a_resource_whose_last_segment_another_absolute_id_shares() {
+        let pairs: [[&str; 2]; 3] = [
+            ["https://a.com/schema.json", "https://b.com/schema.json"],
+            ["https://a.com/x/", "https://b.com/y/"],
+            ["https://a.com", "https://b.com"],
+        ];
+        let expected: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(
+                |[first, _]| serde_json::json!({"$id": first, "title": "Field.", "type": "string"}),
+            )
+            .collect();
+        let actual: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|[first, second]| {
+                annotated_beside(
+                    TargetDialect::Draft202012,
+                    &serde_json::json!({"$id": first, "type": "string"}),
+                    &serde_json::json!({"$id": second, "type": "string"}),
+                )
+                .expect("generated")
+                .to_value()["properties"]["p0"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A relative `$id` may name the URI of another `$id` with its last path segment, absolute or
+    /// relative, or of any `$id` when it has no path: a field's annotation stays beside its
+    /// `$ref`, so the copies stay equal and the registry accepts the document.
+    #[test]
+    fn a_field_annotation_beside_a_relative_resource_that_may_repeat_stays_beside_its_ref() {
+        let resource = |id: &str| serde_json::json!({"$id": id, "type": "string"});
+        let holder = |base: &str, id: &str| serde_json::json!({"$id": base, "properties": {"r": resource(id)}});
+        let cases: [(serde_json::Value, serde_json::Value); 6] = [
+            (
+                resource("https://example.com/r.json"),
+                holder("https://example.com/s.json", "r.json"),
+            ),
+            (
+                resource("https://example.com/r.json"),
+                holder("https://example.com/a/s.json", "../r.json"),
+            ),
+            (
+                resource("https://example.com/a/"),
+                holder("https://example.com/a/s.json", "."),
+            ),
+            (
+                resource("https://example.com/s.json?q"),
+                holder("https://example.com/s.json", "?q"),
+            ),
+            (
+                resource("https://example.com/a/r.json"),
+                holder("https://example.com/a/t.json", "r.json"),
+            ),
+            (
+                holder("https://example.com/a/s.json", "r.json"),
+                holder("https://example.com/a/t.json", "r.json"),
+            ),
+        ];
+        let expected: Vec<Vec<String>> = vec![Vec::new(); cases.len()];
+        let actual: Vec<Vec<String>> = cases
+            .iter()
+            .map(|(first, second)| {
+                match annotated_beside(TargetDialect::Draft202012, first, second) {
+                    Ok(generated) => {
+                        let document: serde_json::Value = generated.to_value();
+                        registry_rejection(&document)
+                            .into_iter()
+                            .chain(dangling_refs(&document))
+                            .collect()
+                    }
+                    Err(errors) => vec![format!("{errors:?}")],
+                }
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// One relative `$id` under two bases in one directory names one resource: it is written once.
+    #[test]
+    fn a_relative_resource_under_two_bases_in_one_directory_is_written_once() {
+        let expected: (usize, Vec<String>) = (1, Vec::new());
+        let resource: serde_json::Value = serde_json::json!({"$id": "r.json", "type": "string"});
+        let standalones: [serde_json::Value; 2] = [
+            serde_json::json!({"$id": "https://example.com/a/s.json", "properties": {"r": resource}}),
+            serde_json::json!({"$id": "https://example.com/a/t.json", "properties": {"r": resource}}),
+        ];
+        let document: serde_json::Value = generated_with_each_inlined(
+            settings_for(TargetDialect::Draft202012),
+            &standalones,
+            serde_json::json!({}),
+        )
+        .expect("generated")
+        .to_value();
+        let actual: (usize, Vec<String>) = (
+            document.to_string().matches("\"$id\":\"r.json\"").count(),
+            failures_on_every_target(&standalones, &serde_json::json!({})),
+        );
+        assert_eq!(expected, actual);
+    }
+
     /// The same resource inlined in the document and in a derived resource is written once.
     #[test]
     fn a_resource_inlined_in_the_document_and_in_a_derived_resource_is_written_once() {
@@ -28562,6 +28693,74 @@ mod tests {
                     Err(errors) => vec![format!("{errors:?}")],
                 };
                 (target.to_string(), failures)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn deeply_nested_repeated_resources_take_linear_work() {
+        let depth: usize = 50;
+        // A chain of `size` resources, on its own and in a holder. Each resource's pointer is read
+        // below the resource that holds it: two tokens (`properties`, `x`) per resource of each
+        // chain to find the copies, and once more for the chain that stays, to rewrite refs. A few
+        // more go to the holder and the copy's root.
+        let expected: Vec<usize> = [depth, 4 * depth].map(|size: usize| 6 * size + 6).to_vec();
+        let actual: Vec<usize> = [depth, 4 * depth]
+            .into_iter()
+            .map(|size: usize| {
+                let mut schema: serde_json::Value = serde_json::json!({"type": "string"});
+                for level in (0..size).rev() {
+                    schema = serde_json::json!({
+                        "$id": format!("https://example.com/{level}.json"),
+                        "properties": {"x": schema}
+                    });
+                }
+                WORK.with(|work| work.pointer_tokens.set(0));
+                generated_with_each_inlined(
+                    settings_for(TargetDialect::Draft202012),
+                    &[schema.clone(), resource_holding(&schema)],
+                    serde_json::json!({}),
+                )
+                .expect("generated");
+                WORK.with(|work| work.pointer_tokens.get())
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_pointer_refs_beside_a_repeated_resource_take_linear_work() {
+        let n: usize = 50;
+        // Each standalone `s{i}.json` holds one ref `#/properties/a`, which reaches
+        // `/properties/p{i}/properties/a` in the document: its two parent pointers are looked up
+        // among the replaced copies, whatever their number. The `$ref` written for the replaced copy
+        // of `r.json` holds no pointer.
+        let expected: Vec<usize> = [n, 4 * n].map(|size: usize| 3 * size).to_vec();
+        let actual: Vec<usize> = [n, 4 * n]
+            .into_iter()
+            .map(|size: usize| {
+                let resource: serde_json::Value =
+                    serde_json::json!({"$id": "https://example.com/r.json", "type": "string"});
+                let mut standalones: Vec<serde_json::Value> =
+                    vec![resource.clone(), resource_holding(&resource)];
+                standalones.extend((0..size).map(|i: usize| {
+                    serde_json::json!({
+                        "$id": format!("https://example.com/s{i}.json"),
+                        "properties": {
+                            "a": {"type": "string"},
+                            "b": {"$ref": "#/properties/a"}
+                        }
+                    })
+                }));
+                WORK.with(|work| work.copies_looked_up.set(0));
+                generated_with_each_inlined(
+                    settings_for(TargetDialect::Draft202012),
+                    &standalones,
+                    serde_json::json!({}),
+                )
+                .expect("generated");
+                WORK.with(|work| work.copies_looked_up.get())
             })
             .collect();
         assert_eq!(expected, actual);

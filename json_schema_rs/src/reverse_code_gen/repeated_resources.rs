@@ -25,11 +25,13 @@ use super::error::ReverseCodeGenError;
 use super::escape_pointer_token;
 use super::resource_uri::{Placed, parent_segments, place, placeholder_bases, reference};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_schema::registry::parse_uri;
 use crate::json_schema::{JsonSchema, Schema, SpecVersion};
+use fluent_uri::IriRef;
 use serde_json::Value;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A schema resource of the document: its root, or a subschema with its own `$id`.
 struct Occurrence {
@@ -42,8 +44,6 @@ struct Occurrence {
     /// The tree it is in: 0 for the body, one more than the definition's position for a
     /// definition's.
     tree: usize,
-    /// The schema without its `$id`; `None` for the document's root, which no copy replaces.
-    body: Option<Value>,
 }
 
 /// What becomes of a resource.
@@ -63,31 +63,128 @@ fn without_fragment(id: &str) -> &str {
     id.split_once('#').map_or(id, |(uri, _)| uri)
 }
 
-/// The key that groups the `$id`s that may name one resource: the last path segment of the `$id`
-/// without its fragment (`r.json` for `https://example.com/r.json`, `./r.json` and `r.json#a`).
-/// Two `$id`s with one URI end in one segment wherever each resolves, so ids with different keys
-/// never name one resource.
-pub(super) fn id_key(id: &str) -> &str {
-    let uri: &str = without_fragment(id);
-    uri.rsplit('/').next().unwrap_or(uri)
+/// What can be told of the URI an `$id` names wherever it is embedded.
+enum IdKey {
+    /// An absolute `$id`: its URI in normal form, and that URI's last path segment.
+    Absolute { uri: String, segment: String },
+    /// A relative `$id` with a path: the last path segment of the URI it names under every base
+    /// (empty when that URI ends in `/`).
+    Relative(String),
+    /// A relative `$id` with neither a path nor an authority (`?q`): it names its base's last
+    /// segment, which may be any.
+    AnySegment,
 }
 
-/// The [`id_key`]s of the resources in `schema`, its own included, read in `version`'s model.
-pub(super) fn resource_ids(version: Option<SpecVersion>, schema: &mut JsonSchema) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    visit_schemas(
-        version.unwrap_or(SpecVersion::Draft202012),
-        schema,
-        "",
-        false,
-        &mut |_, _, place: Place, id: Option<String>| {
-            if let Some(id) = id {
-                ids.push(id_key(&id).to_string());
+/// The [`IdKey`] of the resource `$id` `id`.
+fn id_key(id: &str) -> IdKey {
+    let uri: &str = without_fragment(id);
+    if let Ok(parsed) = parse_uri(uri) {
+        let segment: String = last_segment(parsed.path().as_str()).to_string();
+        return IdKey::Absolute {
+            uri: parsed.as_str().to_string(),
+            segment,
+        };
+    }
+    let Ok(reference) = IriRef::parse(uri) else {
+        // Not a URI reference: the registry reports it, and no other `$id` names its URI.
+        return IdKey::Absolute {
+            uri: uri.to_string(),
+            segment: String::new(),
+        };
+    };
+    let path: &str = reference.path().as_str();
+    if path.is_empty() && reference.authority().is_none() {
+        return IdKey::AnySegment;
+    }
+    let segment: &str = last_segment(path);
+    let dots: String = segment.to_ascii_lowercase().replace("%2e", ".");
+    // A last `.` or `..` resolves to a directory: the URI ends in `/` (RFC 3986 §5.2.4).
+    IdKey::Relative(if dots == "." || dots == ".." {
+        String::new()
+    } else {
+        segment.to_string()
+    })
+}
+
+/// The last segment of the URI path `path`.
+fn last_segment(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The resource `$id`s of the hand-written schemas a generator embeds, grouped so that two `$id`s
+/// that may name one URI wherever each is embedded are told apart from those that never do. An
+/// absolute `$id` names one URI everywhere. A relative one names a URI with its own last path
+/// segment, under a base that depends on where it is embedded, so it may name the URI of any
+/// `$id` with that segment. Resolving against a base only changes the segments before the last
+/// one, so `$id`s with different last segments never name one URI.
+#[derive(Debug, Default)]
+pub(super) struct HandWrittenIds {
+    /// How many times each absolute URI occurs.
+    absolute: HashMap<String, usize>,
+    /// How many absolute `$id`s end in each last path segment.
+    absolute_segments: HashMap<String, usize>,
+    /// How many relative `$id`s end in each last path segment.
+    relative_segments: HashMap<String, usize>,
+    /// How many relative `$id`s have no path ([`IdKey::AnySegment`]).
+    any_segment: usize,
+    /// How many `$id`s there are.
+    len: usize,
+}
+
+impl HandWrittenIds {
+    /// Records the resource `$id`s of `schema`, its own included, read in `version`'s model.
+    pub(super) fn add_resources(&mut self, version: Option<SpecVersion>, schema: &mut JsonSchema) {
+        visit_schemas(
+            version.unwrap_or(SpecVersion::Draft202012),
+            schema,
+            "",
+            false,
+            &mut |_, _, place: Place, id: Option<String>| {
+                if let Some(id) = id {
+                    self.add(&id);
+                }
+                Some(place.resource)
+            },
+        );
+    }
+
+    /// Records the resource `$id` `id`.
+    fn add(&mut self, id: &str) {
+        self.len += 1;
+        match id_key(id) {
+            IdKey::Absolute { uri, segment } => {
+                *self.absolute.entry(uri).or_default() += 1;
+                *self.absolute_segments.entry(segment).or_default() += 1;
             }
-            Some(place.resource)
-        },
-    );
-    ids
+            IdKey::Relative(segment) => *self.relative_segments.entry(segment).or_default() += 1,
+            IdKey::AnySegment => self.any_segment += 1,
+        }
+    }
+
+    /// How many resource `$id`s there are.
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether another recorded `$id` may name the URI the recorded `$id` `id` names.
+    pub(super) fn may_repeat(&self, id: &str) -> bool {
+        let count = |counts: &HashMap<String, usize>, key: &str| -> usize {
+            counts.get(key).copied().unwrap_or(0)
+        };
+        match id_key(id) {
+            IdKey::Absolute { uri, segment } => {
+                count(&self.absolute, &uri) > 1
+                    || count(&self.relative_segments, &segment) > 0
+                    || self.any_segment > 0
+            }
+            IdKey::Relative(segment) => {
+                count(&self.relative_segments, &segment) > 1
+                    || count(&self.absolute_segments, &segment) > 0
+                    || self.any_segment > 0
+            }
+            IdKey::AnySegment => self.len > 1,
+        }
+    }
 }
 
 /// Replaces every copy of a schema resource in `body` and `definitions` (whose entries sit under
@@ -113,6 +210,17 @@ pub(super) fn share_repeated_resources(
         return;
     }
     let placed: Vec<Option<Placed>> = placed(&occurrences, climbs);
+    let mut uris: HashSet<&Placed> = HashSet::new();
+    if placed.iter().flatten().all(|uri: &Placed| uris.insert(uri)) {
+        return;
+    }
+    // Only resources at one URI are compared, each tree serialised once: a resource's JSON is
+    // read where it sits, not copied, so nested resources cost their depth, not its square.
+    let trees: Vec<Value> = std::iter::once(serde_json::to_value(&*body))
+        .chain(definitions.values().map(serde_json::to_value))
+        .map(|tree| tree.unwrap_or(Value::Null))
+        .collect();
+    let same = |a: usize, b: usize| same_resources(&occurrences, &trees, &roots, a, b);
     let in_document = |pointer: &str| -> String {
         let pointer: String = match pointer.strip_prefix(model_path) {
             Some(rest) if rest.starts_with('/') => format!("{path}{rest}"),
@@ -121,7 +229,7 @@ pub(super) fn share_repeated_resources(
         format!("#{pointer}")
     };
     let (fates, first): (Vec<Fate>, HashMap<&Placed, usize>) =
-        decide(&occurrences, &placed, &in_document, errors);
+        decide(&occurrences, &placed, &same, &in_document, errors);
     if !fates.iter().any(|fate| matches!(fate, Fate::Replaced(_))) {
         return;
     }
@@ -135,12 +243,25 @@ pub(super) fn share_repeated_resources(
     let shared = Shared {
         occurrences: &occurrences,
         placed: &placed,
-        fates: &fates,
         by_uri: &by_uri,
+        copies: fates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fate)| match fate {
+                Fate::Replaced(kept) => Some((occurrences[index].pointer.as_str(), (index, *kept))),
+                Fate::Stays | Fate::Gone => None,
+            })
+            .collect(),
     };
+    let mut ats: Vec<usize> = vec![0; occurrences.len()];
     let mut rewrite = |node: &mut Node<'_>, walk: &Walk<'_>, place: Place, id: Option<String>| {
         let resource: usize = match id {
-            Some(_) => *by_pointer.get(walk.pointer(place.at).as_str())?,
+            Some(_) => {
+                let pointer: String = pointer_below(walk, place, &ats, &occurrences);
+                let resource: usize = *by_pointer.get(pointer.as_str())?;
+                ats[resource] = place.at;
+                resource
+            }
             None => place.resource,
         };
         if let Fate::Replaced(_) = fates[resource] {
@@ -199,22 +320,23 @@ fn collect(
         id: root_id,
         pointer: String::new(),
         tree: 0,
-        body: None,
     }];
     let tree: Cell<usize> = Cell::new(0);
     let mut climbs: usize = 0;
+    let mut ats: Vec<usize> = vec![0];
     let mut collect = |node: &mut Node<'_>, walk: &Walk<'_>, place: Place, id: Option<String>| {
         climbs = climbs.max(node.parent_segments());
         let Some(id) = id else {
             return Some(place.resource);
         };
+        let pointer: String = pointer_below(walk, place, &ats, &occurrences);
         occurrences.push(Occurrence {
             parent: place.resource,
-            body: Some(without_id(node, &id)),
             id,
-            pointer: walk.pointer(place.at),
+            pointer,
             tree: tree.get(),
         });
+        ats.push(place.at);
         Some(occurrences.len() - 1)
     };
     visit_schemas(version, body, "", true, &mut collect);
@@ -227,12 +349,30 @@ fn collect(
     (occurrences, climbs)
 }
 
-/// The fate of each of `occurrences` (placed at `placed`), and the resource kept at each URI.
-/// Reports two different resources with one URI, by their pointers `in_document`, unless
-/// `errors` already reports a [`ReverseCodeGenError::DuplicateResourceId`].
+/// The JSON Pointer of the resource reached at `place` in `walk`, read below the resource that
+/// holds it, which `walk` reached at its entry of `ats`: each schema's token is read once per
+/// resource above it at most, not once per resource below it.
+fn pointer_below(
+    walk: &Walk<'_>,
+    place: Place,
+    ats: &[usize],
+    occurrences: &[Occurrence],
+) -> String {
+    match place.resource {
+        // The document's root resource is the root of every tree walked.
+        0 => walk.pointer(place.at),
+        parent => walk.pointer_below(place.at, ats[parent], &occurrences[parent].pointer),
+    }
+}
+
+/// The fate of each of `occurrences` (placed at `placed`, and the `same` schema but for their
+/// `$id`s or not), and the resource kept at each URI. Reports two different resources with one
+/// URI, by their pointers `in_document`, unless `errors` already reports a
+/// [`ReverseCodeGenError::DuplicateResourceId`].
 fn decide<'a>(
     occurrences: &[Occurrence],
     placed: &'a [Option<Placed>],
+    same: &impl Fn(usize, usize) -> bool,
     in_document: &impl Fn(&str) -> String,
     errors: &mut Vec<ReverseCodeGenError>,
 ) -> (Vec<Fate>, HashMap<&'a Placed, usize>) {
@@ -269,7 +409,7 @@ fn decide<'a>(
             first.insert(uri, index);
             continue;
         };
-        if occurrences[kept].body.is_some() && occurrences[kept].body == occurrence.body {
+        if same(kept, index) {
             fates[index] = Fate::Replaced(kept);
         } else if report {
             errors.push(ReverseCodeGenError::DuplicateResourceId {
@@ -286,26 +426,59 @@ fn decide<'a>(
 /// The order of two JSON Pointers token by token, array indices by number: a pointer comes
 /// before every pointer below it.
 fn compare_pointers(a: &str, b: &str) -> Ordering {
-    let token = |token: &str| -> (Option<usize>, String) {
-        (token.parse::<usize>().ok(), token.to_string())
-    };
+    fn token(token: &str) -> (Option<usize>, &str) {
+        (token.parse::<usize>().ok(), token)
+    }
     a.split('/').map(token).cmp(b.split('/').map(token))
 }
 
-/// The JSON of the resource `node` without its identifier `id` (the `$id`, or draft 4's `id`).
-fn without_id(node: &Node<'_>, id: &str) -> Value {
-    let mut value: Value = match node {
-        Node::Typed(schema) => serde_json::to_value(&**schema).unwrap_or(Value::Null),
-        Node::Raw(value) => (**value).clone(),
+/// Whether the resources `a` and `b` of `occurrences`, read in `trees` (the body's JSON, then
+/// each definition's, rooted at the JSON Pointers `roots`), are the same schema but for their
+/// `$id`s. The document's root resource is no copy of any.
+fn same_resources(
+    occurrences: &[Occurrence],
+    trees: &[Value],
+    roots: &[String],
+    a: usize,
+    b: usize,
+) -> bool {
+    let json = |index: usize| -> Option<&Value> {
+        let occurrence: &Occurrence = &occurrences[index];
+        let root: &str = match occurrence.tree {
+            0 => "",
+            tree => &roots[tree - 1],
+        };
+        trees[occurrence.tree].pointer(occurrence.pointer.strip_prefix(root)?)
     };
-    if let Value::Object(map) = &mut value {
-        for key in ["$id", "id"] {
-            if map.get(key).and_then(Value::as_str) == Some(id) {
-                map.remove(key);
-            }
+    a != 0
+        && b != 0
+        && match (json(a), json(b)) {
+            (Some(x), Some(y)) => equal_without_ids(x, &occurrences[a].id, y, &occurrences[b].id),
+            _ => false,
         }
-    }
-    value
+}
+
+/// Whether the resources `a` and `b`, whose identifiers (the `$id`, or draft 4's `id`) are
+/// `a_id` and `b_id`, are the same schema but for them.
+fn equal_without_ids(a: &Value, a_id: &str, b: &Value, b_id: &str) -> bool {
+    let (Value::Object(a), Value::Object(b)) = (a, b) else {
+        return a == b;
+    };
+    let identifies = |key: &str, value: &Value, id: &str| -> bool {
+        matches!(key, "$id" | "id") && value.as_str() == Some(id)
+    };
+    let kept = |map: &'_ serde_json::Map<String, Value>, id: &str| -> usize {
+        map.iter()
+            .filter(|(key, value)| !identifies(key, value, id))
+            .count()
+    };
+    kept(a, a_id) == kept(b, b_id)
+        && a.iter()
+            .filter(|(key, value)| !identifies(key, value, a_id))
+            .all(|(key, value)| {
+                b.get(key)
+                    .is_some_and(|other: &Value| other == value && !identifies(key, other, b_id))
+            })
 }
 
 /// Each resource's URI under the placeholder document bases, deep enough for its `$id` and for
@@ -341,9 +514,10 @@ fn placed(occurrences: &[Occurrence], climbs: usize) -> Vec<Option<Placed>> {
 struct Shared<'s> {
     occurrences: &'s [Occurrence],
     placed: &'s [Option<Placed>],
-    fates: &'s [Fate],
     /// The resource kept at each URI.
     by_uri: &'s HashMap<&'s Placed, usize>,
+    /// Each replaced copy, by its JSON Pointer, and the resource kept in its place.
+    copies: HashMap<&'s str, (usize, usize)>,
 }
 
 impl Shared<'_> {
@@ -375,17 +549,14 @@ impl Shared<'_> {
     }
 
     /// The replaced copy whose subschemas hold the schema at `pointer`, and the resource kept in
-    /// its place.
+    /// its place. Each parent of `pointer` below the document's root (which is no copy) is looked
+    /// up once, so a ref costs its pointer's tokens
+    /// whatever the number of copies. One copy at most holds it: a copy's own resources are gone.
     fn copy_holding(&self, pointer: &str) -> Option<(usize, usize)> {
-        self.fates
-            .iter()
-            .enumerate()
-            .find_map(|(index, fate)| match fate {
-                Fate::Replaced(kept) => pointer
-                    .strip_prefix(self.occurrences[index].pointer.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-                    .then_some((index, *kept)),
-                Fate::Stays | Fate::Gone => None,
-            })
+        pointer.match_indices('/').skip(1).find_map(|(end, _)| {
+            #[cfg(test)]
+            super::WORK.with(|work| work.copies_looked_up.update(|steps| steps + 1));
+            self.copies.get(&pointer[..end]).copied()
+        })
     }
 }
