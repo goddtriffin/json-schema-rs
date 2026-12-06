@@ -3297,7 +3297,16 @@ body (`json_schema_flattened`), then:
    joins the parent's. A required key the parent or an earlier part already takes makes the object reject
    everything (`allOf` gains `{"not": {}}`), since serde never hands that key over. A key an earlier flattened
    field reads but leaves in the buffer (an internally tagged enum's tag) has both fields' schemas, in an
-   `allOf` when they differ. Only the earlier field's schema applies when the later one may read without the
+   `allOf` when they differ. A key an earlier `allOf` part takes whenever it is there (an adjacently tagged
+   enum's tag and content) is `true`: the later field never sees it and reads its default, so the key holds
+   whatever the part accepts. An `Option` part takes its keys the same way, but for an adjacently tagged
+   enum's content (`FlattenedKeys::content`): serde reads tag and content in key order, so when the tag comes
+   first and serde rejects it, the content stays for the later field, which judges it. That is stricter than
+   serde where the tag is one it accepts: with `Option<enum {A(u8), B(String)}>` (tag `t`, content `c`)
+   before `{#[serde(default)] c: u8}`, `{"t": "A", "c": "s"}` is read in every order (serde takes the
+   content after the tag `A`, or before any tag) but rejected. Rejected: judging the content only beside a
+   tag outside the variant names (serde also accepts a variant's index there, so it needs the enum's
+   variants in the parent). Only the earlier field's schema applies when the later one may read without the
    key: an `Option` field, or a key a type that flattens one may read through it. Such a type lists the keys
    it always reads (`FlattenedKeys::strict`), as its schema does not say which of them the `Option` reads. Keys
    after an `Option` that names none of its own (a map, a struct that flattens) are not listed, which accepts

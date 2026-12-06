@@ -1146,7 +1146,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
             )?;
             flattened_keys = Some(
                 if let Some((keys, alias_groups)) = struct_taken_keys(named.named.iter(), rule)? {
-                    flattened_keys_literal(&keys, &alias_groups, false, denies)
+                    flattened_keys_literal(&keys, &alias_groups, (false, None), denies)
                 } else {
                     quote! {
                         static SPEC: #support::ObjectSpec = #spec;
@@ -1197,16 +1197,20 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
 }
 
 /// A constant `FlattenedKeys` of `keys`, with the names of each aliased field `alias_groups`,
-/// taking only the first found when `first_only`, with no nested enum, of a type that is
-/// `#[serde(deny_unknown_fields)]` when `denies` (it takes its keys out of the map, so it never
-/// sees another one).
+/// taking only the first found when `first_only`, with the adjacently tagged content key
+/// `content`, with no nested enum, of a type that is `#[serde(deny_unknown_fields)]` when
+/// `denies` (it takes its keys out of the map, so it never sees another one).
 fn flattened_keys_literal(
     keys: &[LitStr],
     alias_groups: &[Vec<LitStr>],
-    first_only: bool,
+    (first_only, content): (bool, Option<&str>),
     denies: bool,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
+    let content: TokenStream2 = content.map_or_else(
+        || quote! { ::core::option::Option::None },
+        |content: &str| quote! { ::core::option::Option::Some(#content) },
+    );
     let alias_groups: Vec<TokenStream2> = alias_groups
         .iter()
         .map(|names: &Vec<LitStr>| quote! { &[#(#names),*] })
@@ -1216,6 +1220,7 @@ fn flattened_keys_literal(
             keys: &[#(#keys),*],
             alias_groups: &[#(#alias_groups),*],
             first_only: #first_only,
+            content: #content,
             nested: ::std::vec::Vec::new(),
             denies: #denies,
             closed: false,
@@ -2163,7 +2168,13 @@ fn enum_flattened_keys_expr(
     if !buffers {
         let (keys, first_only): (Vec<LitStr>, bool) =
             enum_taken_keys(data_enum, rule, tag, content, untagged)?;
-        return Ok(flattened_keys_literal(&keys, &[], first_only, false));
+        let content: Option<&str> = content.filter(|_| tag.is_some());
+        return Ok(flattened_keys_literal(
+            &keys,
+            &[],
+            (first_only, content),
+            false,
+        ));
     }
     let buffered: Vec<TokenStream2> =
         buffered_variant_keys(name, variants, internal_tag, untagged, fields_rule, denies)?;
