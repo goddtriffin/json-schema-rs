@@ -3285,17 +3285,23 @@ body (`json_schema_flattened`), then:
    some values serde rejects. An `Option` field (one whose type serde reads as an `Option`: also an alias, and
    a `Box`, newtype, `transparent`, `from` or `try_from` type over one, at any depth)
    requires none of its keys: serde gives `None` on any error (a missing key, a value of the wrong type).
-   It takes each of its keys out of the buffer as it reads it and stops at the first error, so the keys
-   after the failing one stay in the buffer. When its type takes no key (a map, a struct that flattens), so
-   that the later fields alone judge them, or nothing judges the keys left (the parent is not
-   `deny_unknown_fields`, and every later flattened field takes only keys of its own, none of the
-   `Option`'s), the field constrains nothing: its properties merge as `true`, its map value and its checks
-   are dropped, and only a closed object's `additionalProperties: false` stays (its keys still join the
-   parent's closure). Otherwise its properties keep their types and its map types the keys it reads, which
-   is stricter than serde: in a `deny_unknown_fields` parent, `{"a": 1, "c": "x"}` for
-   `Option<{a: u8, c: u8}>` reads `None` (serde has taken both keys when `c` fails) but the schema rejects
-   it, as which keys serde took depends on where the first error falls in the map's order. Rejected: merging as `true` everywhere (accepts `{"a": "x", "c": 1}` that a
-   `deny_unknown_fields` parent rejects, since serde leaves `c` behind);
+   Its properties merge as `true`, its map value and its checks are dropped, and only a closed object's
+   `additionalProperties: false` stays (its keys still join the parent's closure). serde still takes each
+   of its keys out of the buffer as it reads it, whatever the outcome, and stops at the first value it
+   rejects, so that key and those before it are gone and the ones after it stay. A key left is judged
+   when the parent is `deny_unknown_fields`, or a later flattened field reads the whole map or takes that
+   key too; which keys are left depends on the map's order, so an `allOf` check accepts the object only
+   when no order leaves a judged key: none is there, or every key is valid save at most the only judged
+   key there (the failing key itself is taken). With `Option<{a: u8, c: u8}>`, `{"a": "x"}` is read (`None`) and so is
+   `{"c": "x", "z": 1}` beside an enum reading `a` and `z`, while a closed parent rejects
+   `{"a": 1, "c": "x"}` (serde leaves `a` when `c` comes first). A field of one key never leaves a key,
+   so it needs no check. The check types only keys the object names, so it moves up through merged
+   parents like a presence check. It is stricter than serde where the judging reader would accept the
+   key left: `{"a": 300, "c": 1}` beside a later `BTreeMap<String, u8>` is read in every order (the map
+   reads `c`), but rejected. Rejected: typing the properties whenever a later reader may judge them
+   (rejects `{"A": 1, "B": 1}` for `Option<{B: String}>` before `enum {A(u8), B(String)}`, which serde
+   reads, as `B` is taken whether or not the struct fails); merging as `true` with no check (accepts
+   `{"a": "x", "c": 1}` that a `deny_unknown_fields` parent rejects when `a` comes first);
 2. a **map** sets the parent's `additionalProperties`. Serde hands a map every key no field and no earlier
    flattened field took, including keys a later part reads too, so when another part may evaluate a key the
    map sees, each map becomes an `allOf` check `{"properties": {<taken before>: true}, "additionalProperties":
