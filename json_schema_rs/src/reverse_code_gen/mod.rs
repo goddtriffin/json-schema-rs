@@ -3731,9 +3731,12 @@ fn move_payloads_into(
 
 /// `payload` written at `site`, a `$ref` to it, or `payload` back when it stays a definition. A
 /// bare `$ref` is replaced by it. So is one with keys beside it when `payload` is a resource
-/// ([`Scope::inline_resource`]): the keys a field or variant set on the `$ref` are set on the
-/// resource, as on the resource written in place before it was a definition. Any other `$ref`
-/// with keys beside it stays.
+/// ([`Scope::inline_resource`]) and every key a field or variant set on the `$ref` is an
+/// annotation ([`dialect::annotates_resource`]) the resource does not have: it is set on the
+/// resource, as on the resource written in place before it was a definition. Any other key
+/// would change what the resource's URI means for every `$ref` to it (an assertion), or replace
+/// the resource's own (its `description`), so a `$ref` with one beside it stays, as one to a
+/// resource used twice does.
 fn written_in_place(
     site: &JsonSchema,
     payload: Box<JsonSchema>,
@@ -3754,6 +3757,12 @@ fn written_in_place(
     ) else {
         return Err(payload);
     };
+    if siblings
+        .keys()
+        .any(|key: &String| written.contains_key(key) || !dialect::annotates_resource(key))
+    {
+        return Err(payload);
+    }
     written.extend(siblings);
     serde_json::from_value::<JsonSchema>(serde_json::Value::Object(written))
         .map(Box::new)
@@ -19374,6 +19383,312 @@ mod tests {
                             && !root.contains_key("definitions")
                             && !root.contains_key("components")
                     })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The resource `standalone` inlined once as the root's property `p0`, with `field_keys` set
+    /// beside its `$ref` (as a field or variant sets them).
+    fn generated_with_field_keys(
+        settings: ReverseCodeGenSettings,
+        standalone: &serde_json::Value,
+        field_keys: &serde_json::Value,
+    ) -> GeneratedSchemaResult {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
+        let inlined: JsonSchema = generator
+            .inline_subschema(serde_json::from_value(standalone.clone()).expect("a schema"));
+        let mut site: serde_json::Value = serde_json::to_value(&inlined).expect("json");
+        if let (Some(site), Some(keys)) = (site.as_object_mut(), field_keys.as_object()) {
+            site.extend(keys.clone());
+        }
+        let body: JsonSchema = JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: BTreeMap::from([(
+                "p0".to_string(),
+                Schema::from(serde_json::from_value::<JsonSchema>(site).expect("a schema")),
+            )]),
+            ..JsonSchema::default()
+        };
+        generator.into_root_schema(body)
+    }
+
+    /// [`generated_with_field_keys`] on every target, with `inline_subschemas` off and on.
+    fn generated_with_field_keys_on_every_target(
+        standalone: &serde_json::Value,
+        field_keys: &serde_json::Value,
+    ) -> Vec<(String, GeneratedSchemaResult)> {
+        let mut generated: Vec<(String, GeneratedSchemaResult)> = Vec::new();
+        for inline_subschemas in [false, true] {
+            for target in ALL_TARGETS {
+                let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+                    inline_subschemas,
+                    ..settings_for(target)
+                };
+                generated.push((
+                    format!("{target} inline_subschemas={inline_subschemas}"),
+                    generated_with_field_keys(settings, standalone, field_keys),
+                ));
+            }
+        }
+        generated
+    }
+
+    /// A string resource with its own `description` and `minLength`.
+    fn described_string_resource() -> serde_json::Value {
+        serde_json::json!({
+            "$id": "https://example.com/s.json",
+            "description": "Own.",
+            "type": "string",
+            "minLength": 5
+        })
+    }
+
+    /// For each set of field keys beside a resource used once, whether it is written in place
+    /// (no definition) on every target, `inline_subschemas` off and on: only annotations the
+    /// resource does not have are.
+    #[test]
+    fn a_resource_used_once_is_written_in_place_only_with_new_annotations_beside_it() {
+        let cases: [(serde_json::Value, bool); 12] = [
+            (serde_json::json!({"title": "T"}), true),
+            (serde_json::json!({"deprecated": true}), true),
+            (
+                serde_json::json!({"readOnly": true, "writeOnly": false}),
+                true,
+            ),
+            (serde_json::json!({"default": "abcdef"}), true),
+            (serde_json::json!({"examples": ["abcdef"]}), true),
+            (serde_json::json!({"$comment": "c"}), true),
+            (serde_json::json!({"description": "Field."}), false),
+            (
+                serde_json::json!({"title": "T", "description": "Field."}),
+                false,
+            ),
+            (serde_json::json!({"minLength": 2}), false),
+            (serde_json::json!({"minLength": 5}), false),
+            (serde_json::json!({"maxLength": 9}), false),
+            (
+                serde_json::json!({"deprecated": true, "pattern": "^a"}),
+                false,
+            ),
+        ];
+        let expected: Vec<(serde_json::Value, Vec<bool>)> = cases
+            .iter()
+            .map(|(keys, in_place)| (keys.clone(), vec![*in_place; 2 * ALL_TARGETS.len()]))
+            .collect();
+        let actual: Vec<(serde_json::Value, Vec<bool>)> = cases
+            .iter()
+            .map(|(keys, _)| {
+                let in_place: Vec<bool> =
+                    generated_with_field_keys_on_every_target(&described_string_resource(), keys)
+                        .into_iter()
+                        .map(|(_, result): (String, GeneratedSchemaResult)| {
+                            let document: serde_json::Value = result.expect("generated").to_value();
+                            document.as_object().is_some_and(|root| {
+                                !root.contains_key("$defs")
+                                    && !root.contains_key("definitions")
+                                    && !root.contains_key("components")
+                            })
+                        })
+                        .collect();
+                (keys.clone(), in_place)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A case, and whether its document and its 2020-12 model accept each instance (or why
+    /// they fail).
+    type CaseVerdicts = (String, [Result<Vec<bool>, String>; 2]);
+
+    /// Whether the document and the 2020-12 model of each case accept `"abc"` (3 chars),
+    /// `"abcdef"` (6) and `"abcdefghijk"` (11), or why they fail.
+    fn string_verdicts(generated: Vec<(String, GeneratedSchemaResult)>) -> Vec<CaseVerdicts> {
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"p0": "abc"}),
+            serde_json::json!({"p0": "abcdef"}),
+            serde_json::json!({"p0": "abcdefghijk"}),
+        ];
+        let verdicts: &dyn Fn(&serde_json::Value) -> Result<Vec<bool>, String> =
+            &|value: &serde_json::Value| -> Result<Vec<bool>, String> {
+                if let Some(rejection) = registry_rejection(value) {
+                    return Err(rejection);
+                }
+                let dangling: Vec<String> = dangling_refs(value);
+                if !dangling.is_empty() {
+                    return Err(format!("dangling: {dangling:?}"));
+                }
+                let schema: Schema = Schema::try_from(value).map_err(|e| format!("{e:?}"))?;
+                Ok(instances
+                    .iter()
+                    .map(|instance: &serde_json::Value| crate::validate(&schema, instance).is_ok())
+                    .collect())
+            };
+        generated
+            .into_iter()
+            .map(|(case, result): (String, GeneratedSchemaResult)| {
+                let generated: GeneratedSchema = result.expect("generated");
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                (case, [verdicts(&generated.to_value()), verdicts(&model)])
+            })
+            .collect()
+    }
+
+    /// A field's `minLength: 2` beside a resource's own `minLength: 5` both apply, used once as
+    /// used twice: the field's keyword no longer replaces the resource's.
+    #[test]
+    fn a_field_assertion_beside_a_resource_used_once_keeps_the_resources_own() {
+        let generated: Vec<(String, GeneratedSchemaResult)> =
+            generated_with_field_keys_on_every_target(
+                &described_string_resource(),
+                &serde_json::json!({"minLength": 2}),
+            );
+        let expected: Vec<CaseVerdicts> = generated
+            .iter()
+            .map(|(case, _)| {
+                (
+                    case.clone(),
+                    [Ok(vec![false, true, true]), Ok(vec![false, true, true])],
+                )
+            })
+            .collect();
+        let actual: Vec<CaseVerdicts> = string_verdicts(generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// A field's `maxLength: 9` beside the resource: both bounds apply.
+    #[test]
+    fn a_new_field_assertion_beside_a_resource_used_once_applies_with_the_resources_own() {
+        let generated: Vec<(String, GeneratedSchemaResult)> =
+            generated_with_field_keys_on_every_target(
+                &described_string_resource(),
+                &serde_json::json!({"maxLength": 9}),
+            );
+        let expected: Vec<CaseVerdicts> = generated
+            .iter()
+            .map(|(case, _)| {
+                (
+                    case.clone(),
+                    [Ok(vec![false, true, false]), Ok(vec![false, true, false])],
+                )
+            })
+            .collect();
+        let actual: Vec<CaseVerdicts> = string_verdicts(generated);
+        assert_eq!(expected, actual);
+    }
+
+    /// The resource keeps its own keywords, and the field's sit beside the `$ref` to it.
+    #[test]
+    fn a_field_assertion_beside_a_resource_used_once_is_a_definition_on_2020_12() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"Inlined": {
+                "$id": "https://example.com/s.json",
+                "description": "Own.",
+                "type": "string",
+                "minLength": 5
+            }},
+            "properties": {"p0": {"$ref": "#/$defs/Inlined", "minLength": 2}}
+        });
+        let actual: serde_json::Value = generated_with_field_keys(
+            settings_for(TargetDialect::Draft202012),
+            &described_string_resource(),
+            &serde_json::json!({"minLength": 2}),
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 7 ignores `$ref` siblings, so the field's keys wrap the `$ref`.
+    #[test]
+    fn a_field_description_beside_a_described_resource_used_once_is_a_definition_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_07_URI,
+            "type": "object",
+            "definitions": {"Inlined": {
+                "$id": "https://example.com/s.json",
+                "description": "Own.",
+                "type": "string",
+                "minLength": 5
+            }},
+            "properties": {"p0": {
+                "allOf": [{"$ref": "#/definitions/Inlined"}],
+                "description": "Field."
+            }}
+        });
+        let actual: serde_json::Value = generated_with_field_keys(
+            settings_for(TargetDialect::Draft07),
+            &described_string_resource(),
+            &serde_json::json!({"description": "Field."}),
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// A new annotation is still set on the resource in place, beside its own keywords.
+    #[test]
+    fn a_field_title_beside_a_resource_used_once_is_written_in_place_on_draft_04() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "object",
+            "properties": {"p0": {
+                "id": "https://example.com/s.json",
+                "title": "T",
+                "description": "Own.",
+                "type": "string",
+                "minLength": 5
+            }}
+        });
+        let actual: serde_json::Value = generated_with_field_keys(
+            settings_for(TargetDialect::Draft04),
+            &described_string_resource(),
+            &serde_json::json!({"title": "T"}),
+        )
+        .expect("generated")
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// Every resource shape ([`resource_standalones`]) with a field assertion beside it is a
+    /// document and a model the registry accepts, with no `$ref` dangling, on every target. It
+    /// passed before the fix too: it guards the definition path a field assertion now takes
+    /// against regressions.
+    #[test]
+    fn every_resource_with_a_field_assertion_used_once_is_accepted_on_every_target() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = resource_standalones()
+            .iter()
+            .flat_map(|standalone: &serde_json::Value| {
+                generated_with_field_keys_on_every_target(
+                    standalone,
+                    &serde_json::json!({"description": "Field.", "minProperties": 0}),
+                )
+            })
+            .flat_map(|(case, result): (String, GeneratedSchemaResult)| {
+                let mut failures: Vec<String> = Vec::new();
+                match result {
+                    Err(errors) => failures.push(format!("{case}: {errors:?}")),
+                    Ok(generated) => {
+                        let document: serde_json::Value = generated.to_value();
+                        let model: serde_json::Value =
+                            serde_json::to_value(generated.schema()).expect("json");
+                        for (output, value) in [("document", &document), ("model", &model)] {
+                            if let Some(rejection) = registry_rejection(value) {
+                                failures.push(format!("{case} {output}: {rejection}"));
+                            }
+                        }
+                        for (output, value) in [("document", &document), ("model", &model)] {
+                            for reference in dangling_refs(value) {
+                                failures.push(format!("{case} {output}: `{reference}` dangles"));
+                            }
+                        }
+                    }
+                }
+                failures
             })
             .collect();
         assert_eq!(expected, actual);

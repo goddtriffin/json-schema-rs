@@ -2944,9 +2944,12 @@ as a separate document.
   json-everything never embeds `$id` types); validators (boon, ajv) reject them, and so do we.
 - **Hand-written resources.** `inline_subschema` embeds a schema with `$id` whole and rewrites no `$ref`
   inside an embedded resource (it resolves against that resource). A standalone that is itself a resource and
-  is used once is written in place, with the keys a field or variant sets on it (a doc comment, `deprecated`);
-  an equal one inlined again in the same scope makes it one `Inlined` definition that every use refers to, each
-  use's keys beside its `$ref`, since a second copy would declare its URI twice (the registry's
+  is used once is written in place, with the keys a field or variant sets on it when each is an annotation the
+  resource does not have (a doc comment, `deprecated`). An assertion (`minLength`) or an annotation the
+  resource has (its own `description`) would change or replace what its URI means for every `$ref` to it, so
+  then the resource is a definition and the keys sit beside its `$ref`, as when it is used twice. An equal one
+  inlined again in the same scope makes it one `Inlined` definition that every use refers to, each use's keys
+  beside its `$ref`, since a second copy would declare its URI twice (the registry's
   `DuplicateId`). A flattened position applies that definition whole (`allOf`), as it would the resource in
   place, instead of copying its keys. Rejected: a `$ref` by URI from the second use (it dangles when the
   first use is dropped or sits in another resource) and always a definition (it changes the document of
