@@ -2554,7 +2554,7 @@ pub struct VariantSpec {
     pub other: bool,
 }
 
-/// A derived enum (other than an externally tagged one of unit variants, a value enum).
+/// A derived enum (other than an enum of unit variants with values of their own).
 #[derive(Debug, Clone, Copy)]
 pub struct EnumSpec {
     /// The tagging of every variant without `#[serde(untagged)]`.
@@ -2573,7 +2573,7 @@ pub struct EnumSpec {
 ///
 /// The tagged variants' branches sit under one `oneOf` (a single branch stands alone), and
 /// externally tagged unit variants share one `{"type": "string", "enum": [...]}` branch
-/// (`const` when there is only one), first.
+/// (`const` when there is only one), first, then one single-key object branch ([`unit_object`]).
 /// The `#[serde(untagged)]` variants, which serde tries after the tagged ones, follow that group
 /// under an `anyOf`. An untagged enum's branches sit under `anyOf`, or `oneOf` with
 /// `#[json_schema(one_of)]`; with `#[json_schema(flatten_single_entry)]`, a single branch that
@@ -2589,6 +2589,7 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
         reader => reader,
     };
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
+    let mut reads_other: bool = false;
     let mut tagged: Vec<Schema> = Vec::new();
     let mut untagged: Vec<Schema> = Vec::new();
     let other_names: Vec<serde_json::Value> = spec
@@ -2612,7 +2613,7 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
                     variant,
                     tagging,
                     &other_names,
-                    &mut unit_names,
+                    (&mut unit_names, &mut reads_other),
                 )
             });
         let Some(mut branch) = branch else {
@@ -2625,9 +2626,10 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
             tagged.push(Schema::from(branch));
         }
     }
-    if !unit_names.is_empty() {
-        tagged.insert(0, Schema::from(string_values(unit_names)));
-    }
+    let units: Vec<Schema> = generator.reading(reader, |generator: &mut SchemaGenerator| {
+        unit_branches(generator, unit_names, reads_other, &other_names)
+    });
+    tagged.splice(0..0, units);
     let tagged: Option<Schema> = match tagged.len() {
         0 => None,
         1 => tagged.pop(),
@@ -2686,19 +2688,17 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
 }
 
 /// The branch of `variant` in the schema of `spec` (none for an externally tagged unit
-/// variant, whose name joins `unit_names`), read with `tagging` (none for an untagged variant).
+/// variant, whose name joins `units`), read with `tagging` (none for an untagged variant).
 fn variant_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
     tagging: Option<Tagging>,
     other_names: &[serde_json::Value],
-    unit_names: &mut Vec<serde_json::Value>,
+    units: (&mut Vec<serde_json::Value>, &mut bool),
 ) -> Option<JsonSchema> {
     match tagging {
-        Some(Tagging::External) => {
-            external_branch(generator, spec, variant, other_names, unit_names)
-        }
+        Some(Tagging::External) => external_branch(generator, spec, variant, other_names, units),
         Some(Tagging::Internal { tag }) => {
             Some(internal_branch(generator, spec, variant, tag, other_names))
         }
@@ -2766,28 +2766,25 @@ fn single_key_object(key: &str, value: JsonSchema) -> JsonSchema {
     }
 }
 
-/// An externally tagged variant's branch, or `None` for a unit variant, whose name joins
-/// `unit_names` (outside `#[serde(flatten)]`, where the `#[serde(other)]` variant also reads any
-/// string that names no other variant).
-///
-/// Read from a buffered copy ([`Reader::Buffered`]), a unit variant is also its name as the key
-/// of a single-key object whose value is a unit ([`unit_schema`]).
+/// An externally tagged variant's branch, or `None` for a unit variant, whose names join
+/// `unit_names` (the string branch and [`unit_object`]) outside `#[serde(flatten)]`. There the
+/// `#[serde(other)]` variant's branch is any string that names no other variant, and it sets
+/// `reads_other`, which opens [`unit_object`] to such keys.
 fn external_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
     other_names: &[serde_json::Value],
-    unit_names: &mut Vec<serde_json::Value>,
+    (unit_names, reads_other): (&mut Vec<serde_json::Value>, &mut bool),
 ) -> Option<JsonSchema> {
     let unit: bool = matches!(variant.shape, VariantShape::Unit);
     if unit && !spec.flattened {
         if variant.other {
+            *reads_other = true;
             return Some(tag_schema(variant, other_names));
         }
         unit_names.extend(variant_names(variant));
-        if generator.reader() != Reader::Buffered {
-            return None;
-        }
+        return None;
     }
     let mut payload: JsonSchema = if unit {
         unit_schema(generator)
@@ -2809,6 +2806,75 @@ fn external_branch(
         one_of: Some(branches),
         ..JsonSchema::default()
     })
+}
+
+/// The branches the externally tagged unit variants share, first in the enum's `oneOf`: their
+/// names as strings ([`string_values`]), then as keys ([`unit_object`]).
+fn unit_branches(
+    generator: &SchemaGenerator,
+    unit_names: Vec<serde_json::Value>,
+    reads_other: bool,
+    other_names: &[serde_json::Value],
+) -> Vec<Schema> {
+    let object: Option<JsonSchema> = unit_object(generator, &unit_names, reads_other, other_names);
+    let strings: Option<JsonSchema> = (!unit_names.is_empty()).then(|| string_values(unit_names));
+    strings
+        .into_iter()
+        .chain(object)
+        .map(Schema::from)
+        .collect()
+}
+
+/// The single-key object serde reads an externally tagged unit variant from outside
+/// `#[serde(flatten)]`: its name (or an alias, `unit_names` holds them all) as the only key, with a
+/// unit value ([`unit_schema`]), which serde's `VariantAccess::unit_variant` reads after the key.
+/// With a `#[serde(other)]` variant (`reads_other`), any key that names no other variant
+/// (`other_names`) reads that variant the same way. `None` when the enum has neither.
+///
+/// One branch holds every unit name as a property (or, with `#[serde(other)]`, every key but the
+/// other variants' names), with `minProperties` and `maxProperties` of 1, so the schema grows by
+/// one branch whatever the number of unit variants, and the same shape serves every target
+/// (draft 4 and `OpenAPI` 3.0 have no `propertyNames`).
+fn unit_object(
+    generator: &SchemaGenerator,
+    unit_names: &[serde_json::Value],
+    reads_other: bool,
+    other_names: &[serde_json::Value],
+) -> Option<JsonSchema> {
+    if unit_names.is_empty() && !reads_other {
+        return None;
+    }
+    let unit: JsonSchema = unit_schema(generator);
+    let (properties, additional): (BTreeMap<String, Schema>, Schema) = if reads_other {
+        // Every key reads a unit but the name of a variant with a payload, which reads that
+        // variant.
+        let payload_names: BTreeMap<String, Schema> = other_names
+            .iter()
+            .filter(|name: &&serde_json::Value| !unit_names.contains(name))
+            .filter_map(serde_json::Value::as_str)
+            .map(|name: &str| (name.to_string(), Schema::Bool(false)))
+            .collect();
+        (payload_names, Schema::from(unit))
+    } else {
+        let unit_keys: BTreeMap<String, Schema> = unit_names
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(|name: &str| (name.to_string(), Schema::from(unit.clone())))
+            .collect();
+        (unit_keys, Schema::Bool(false))
+    };
+    let mut schema: JsonSchema = JsonSchema {
+        type_: Some(JsonType::Object.into()),
+        properties,
+        additional_properties: Some(additional),
+        ..JsonSchema::default()
+    };
+    for keyword in ["minProperties", "maxProperties"] {
+        schema
+            .extensions
+            .insert(keyword.to_string(), serde_json::Value::from(1));
+    }
+    Some(schema)
 }
 
 /// The payload `payload` of an externally tagged variant of shape `shape`, as serde reads it from
@@ -3089,14 +3155,6 @@ pub fn unit_struct_schema(generator: &SchemaGenerator) -> JsonSchema {
     } else {
         null_unit()
     }
-}
-
-/// Whether serde reads the value being built from an owned buffered copy
-/// ([`Reader::Buffered`]), where an externally tagged unit variant is also read from a
-/// single-key object.
-#[must_use]
-pub fn reads_buffered(generator: &SchemaGenerator) -> bool {
-    generator.reader() == Reader::Buffered
 }
 
 /// An adjacently tagged variant's branch: `{tag: name, content: payload}`, the content

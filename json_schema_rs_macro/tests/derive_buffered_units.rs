@@ -1,10 +1,11 @@
 //! Integration test: units read from serde's buffered copy. Read from an owned copy (the fields
 //! of a flattened struct that flattens nothing, the fields of an internally tagged variant, the
 //! payloads of a flattened enum, and everything nested inside them), `()` and a unit variant's
-//! value read an empty map as well as `null`, a unit struct an empty map or an empty sequence
-//! too, and an externally tagged unit variant also its name as a key. Read from the text or a
-//! borrowed copy (an untagged variant, a flattened map's values, the own fields of a flattened
-//! struct that flattens) they read `null` only. The agreement tests run the same instances
+//! value read an empty map as well as `null`, and a unit struct an empty map or an empty
+//! sequence too. Read from the text or a borrowed copy (an untagged variant, a flattened map's
+//! values, the own fields of a flattened struct that flattens) they read `null` only. An
+//! externally tagged unit variant reads its name as a string or as the only key of an object,
+//! whose value it reads as a unit. The agreement tests run the same instances
 //! through serde (from their text, in every order of their keys) and through the derived
 //! schema, on every target the validator reads, for the 2020-12 model (`schema()`) and the
 //! target document (`to_value()`) alike.
@@ -187,14 +188,148 @@ fn a_field_of_a_flattened_struct_reads_unit_variants_as_serde_reads_them_buffere
 }
 
 #[test]
-fn a_struct_read_directly_reads_unit_variants_as_their_names_only() {
+fn a_struct_read_directly_reads_unit_variants_as_their_names_or_as_keys_to_null() {
     let instances: Vec<Value> = vec![
         json!({"e": "C", "v": "C"}),
+        json!({"e": {"C": null}, "v": "C"}),
         json!({"e": {"C": {}}, "v": "C"}),
+        json!({"e": {"C": []}, "v": "C"}),
+        json!({"e": {"C": 1}, "v": "C"}),
+        json!({"e": "C", "v": {"D": null}}),
         json!({"e": "C", "v": {"D": {}}}),
+        json!({"e": "C", "v": {"C": null, "D": null}}),
+        json!({"e": "C", "v": {"E": null}}),
+        json!({"e": "C", "v": {}}),
         json!({"e": {"D": {"x": 1}}, "v": "D"}),
+        json!({"e": {"D": null}, "v": "D"}),
+        json!({"e": {"C": null, "D": {"x": 1}}, "v": "D"}),
     ];
     assert_agrees::<Inner>(&instances);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RenamedUnits {
+    #[serde(alias = "Cee")]
+    Cc,
+    #[serde(rename = "DEE")]
+    Dd,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsRenamedUnits {
+    r: RenamedUnits,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensRenamedUnits {
+    p: u8,
+    #[serde(flatten)]
+    h: HoldsRenamedUnits,
+}
+
+/// Unit variants under every name serde reads them by, as strings and as keys.
+fn renamed_instances(extra: &Value) -> Vec<Value> {
+    ["cc", "Cee", "DEE", "Cc", "dd", "Dd"]
+        .iter()
+        .flat_map(|name: &&str| [json!(name), json!({*name: null}), json!({*name: {}})])
+        .map(|r: Value| {
+            let mut instance: Value = extra.clone();
+            instance["r"] = r;
+            instance
+        })
+        .collect()
+}
+
+#[test]
+fn renamed_and_aliased_unit_variants_read_as_keys_under_every_name_serde_reads() {
+    assert_agrees::<HoldsRenamedUnits>(&renamed_instances(&json!({})));
+    assert_agrees::<FlattensRenamedUnits>(&renamed_instances(&json!({"p": 1})));
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum WithOther {
+    C,
+    D(u8),
+    #[serde(other)]
+    Z,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsWithOther {
+    w: WithOther,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsWithOther {
+    p: u8,
+    #[serde(flatten)]
+    h: HoldsWithOther,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum InternalWithOther {
+    V { w: WithOther },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensWithOther {
+    p: u8,
+    #[serde(flatten)]
+    w: WithOther,
+}
+
+/// An enum with an `other` variant, as strings and as single-key objects.
+fn other_instances(extra: &Value) -> Vec<Value> {
+    [
+        json!("C"),
+        json!("Q"),
+        json!({"C": null}),
+        json!({"C": {}}),
+        json!({"Q": null}),
+        json!({"Q": {}}),
+        json!({"Q": []}),
+        json!({"Q": 1}),
+        json!({"Z": null}),
+        json!({"D": 1}),
+        json!({"D": null}),
+        json!({"C": null, "Q": null}),
+        json!({}),
+    ]
+    .into_iter()
+    .map(|w: Value| {
+        let mut instance: Value = extra.clone();
+        instance["w"] = w;
+        instance
+    })
+    .collect()
+}
+
+#[test]
+fn an_other_variant_reads_any_other_key_to_null_directly_and_to_an_empty_object_buffered() {
+    assert_agrees::<HoldsWithOther>(&other_instances(&json!({})));
+    assert_agrees::<FlattensHoldsWithOther>(&other_instances(&json!({"p": 1})));
+    assert_agrees::<InternalWithOther>(&other_instances(&json!({"t": "V"})));
+}
+
+#[test]
+fn a_flattened_enum_with_an_other_variant_reads_no_unit_variant_as_a_key() {
+    let instances: Vec<Value> = vec![
+        json!({"p": 1, "C": null}),
+        json!({"p": 1, "C": {}}),
+        json!({"p": 1, "Q": null}),
+        json!({"p": 1, "D": 1}),
+        json!({"p": 1}),
+    ];
+    assert_agrees::<FlattensWithOther>(&instances);
 }
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -672,9 +807,9 @@ fn an_enum_read_both_ways_has_a_buffered_definition_beside_its_own() {
     assert_eq!(expected, actual);
 }
 
-/// On `OpenAPI` 3.0 the model agrees with serde on buffered units too.
+/// On `OpenAPI` 3.0 the model agrees with serde on units read both ways too.
 #[test]
-fn buffered_units_on_openapi_30_agree_with_serde() {
+fn units_read_both_ways_on_openapi_30_agree_with_serde() {
     fn model_verdicts<T: ToJsonSchema>(instances: &[Value]) -> Vec<BTreeSet<bool>> {
         let model: Schema = Schema::from(generated::<T>(TargetDialect::OpenApi30).schema().clone());
         instances
@@ -697,15 +832,25 @@ fn buffered_units_on_openapi_30_agree_with_serde() {
         json!({"p": 1, "N": [1]}),
         json!({"p": 1, "N": {"a": 1}}),
     ];
-    let expected: [Vec<BTreeSet<bool>>; 3] = [
+    let direct: Vec<Value> = vec![
+        json!({"e": {"C": null}, "v": {"D": null}}),
+        json!({"e": {"C": {}}, "v": "C"}),
+        json!({"e": "C", "v": {"D": {}}}),
+    ];
+    let other: Vec<Value> = other_instances(&json!({"t": "V"}));
+    let expected: [Vec<BTreeSet<bool>>; 5] = [
         serde_verdicts::<FlattensInner>(&inner),
         serde_verdicts::<FlattensUnitField>(&unit_field),
         serde_verdicts::<FlattensHoldsUnitStruct>(&holds),
+        serde_verdicts::<Inner>(&direct),
+        serde_verdicts::<InternalWithOther>(&other),
     ];
-    let actual: [Vec<BTreeSet<bool>>; 3] = [
+    let actual: [Vec<BTreeSet<bool>>; 5] = [
         model_verdicts::<FlattensInner>(&inner),
         model_verdicts::<FlattensUnitField>(&unit_field),
         model_verdicts::<FlattensHoldsUnitStruct>(&holds),
+        model_verdicts::<Inner>(&direct),
+        model_verdicts::<InternalWithOther>(&other),
     ];
     assert_eq!(expected, actual);
 }
