@@ -73,13 +73,34 @@
             ]
           },
           "Color": {
-            "description": "A unit-only enum is a string enum.",
-            "enum": [
-              "red",
-              "green",
-              "blue"
-            ],
-            "type": "string"
+            "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "red",
+                  "green",
+                  "blue"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "blue": {
+                    "type": "null"
+                  },
+                  "green": {
+                    "type": "null"
+                  },
+                  "red": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
+              }
+            ]
           },
           "Command": {
             "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -87,6 +108,17 @@
               {
                 "const": "undo",
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "undo": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
               },
               {
                 "additionalProperties": false,
@@ -274,13 +306,34 @@
             ]
           },
           "Color": {
-            "description": "A unit-only enum is a string enum.",
-            "enum": [
-              "red",
-              "green",
-              "blue"
-            ],
-            "type": "string"
+            "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "red",
+                  "green",
+                  "blue"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "blue": {
+                    "type": "null"
+                  },
+                  "green": {
+                    "type": "null"
+                  },
+                  "red": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
+              }
+            ]
           },
           "Command": {
             "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -288,6 +341,17 @@
               {
                 "const": "undo",
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "undo": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
               },
               {
                 "additionalProperties": false,
@@ -485,13 +549,43 @@
               ]
             },
             "Color": {
-              "description": "A unit-only enum is a string enum.",
-              "enum": [
-                "red",
-                "green",
-                "blue"
-              ],
-              "type": "string"
+              "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+              "oneOf": [
+                {
+                  "enum": [
+                    "red",
+                    "green",
+                    "blue"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "properties": {
+                    "blue": {
+                      "enum": [
+                        null
+                      ],
+                      "nullable": true
+                    },
+                    "green": {
+                      "enum": [
+                        null
+                      ],
+                      "nullable": true
+                    },
+                    "red": {
+                      "enum": [
+                        null
+                      ],
+                      "nullable": true
+                    }
+                  },
+                  "type": "object"
+                }
+              ]
             },
             "Command": {
               "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -501,6 +595,20 @@
                     "undo"
                   ],
                   "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "properties": {
+                    "undo": {
+                      "enum": [
+                        null
+                      ],
+                      "nullable": true
+                    }
+                  },
+                  "type": "object"
                 },
                 {
                   "additionalProperties": false,
@@ -693,13 +801,34 @@
               ]
             },
             "Color": {
-              "description": "A unit-only enum is a string enum.",
-              "enum": [
-                "red",
-                "green",
-                "blue"
-              ],
-              "type": "string"
+              "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+              "oneOf": [
+                {
+                  "enum": [
+                    "red",
+                    "green",
+                    "blue"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "properties": {
+                    "blue": {
+                      "type": "null"
+                    },
+                    "green": {
+                      "type": "null"
+                    },
+                    "red": {
+                      "type": "null"
+                    }
+                  },
+                  "type": "object"
+                }
+              ]
             },
             "Command": {
               "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -707,6 +836,17 @@
                 {
                   "const": "undo",
                   "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "properties": {
+                    "undo": {
+                      "type": "null"
+                    }
+                  },
+                  "type": "object"
                 },
                 {
                   "additionalProperties": false,
@@ -901,13 +1041,34 @@
             ]
           },
           "Color": {
-            "description": "A unit-only enum is a string enum.",
-            "enum": [
-              "red",
-              "green",
-              "blue"
-            ],
-            "type": "string"
+            "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "red",
+                  "green",
+                  "blue"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "blue": {
+                    "type": "null"
+                  },
+                  "green": {
+                    "type": "null"
+                  },
+                  "red": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
+              }
+            ]
           },
           "Command": {
             "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -917,6 +1078,17 @@
                   "undo"
                 ],
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "undo": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
               },
               {
                 "additionalProperties": false,
@@ -1108,13 +1280,34 @@
             ]
           },
           "Color": {
-            "description": "A unit-only enum is a string enum.",
-            "enum": [
-              "red",
-              "green",
-              "blue"
-            ],
-            "type": "string"
+            "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "red",
+                  "green",
+                  "blue"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "blue": {
+                    "type": "null"
+                  },
+                  "green": {
+                    "type": "null"
+                  },
+                  "red": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
+              }
+            ]
           },
           "Command": {
             "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -1122,6 +1315,17 @@
               {
                 "const": "undo",
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "undo": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
               },
               {
                 "additionalProperties": false,
@@ -1309,13 +1513,34 @@
             ]
           },
           "Color": {
-            "description": "A unit-only enum is a string enum.",
-            "enum": [
-              "red",
-              "green",
-              "blue"
-            ],
-            "type": "string"
+            "description": "A unit-only enum reads its names as strings, or as keys to `null`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "red",
+                  "green",
+                  "blue"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "blue": {
+                    "type": "null"
+                  },
+                  "green": {
+                    "type": "null"
+                  },
+                  "red": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
+              }
+            ]
           },
           "Command": {
             "description": "Externally tagged, serde's default: a unit variant is its name, any other variant an object\nwhose one key is its name.",
@@ -1323,6 +1548,17 @@
               {
                 "const": "undo",
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "undo": {
+                    "type": "null"
+                  }
+                },
+                "type": "object"
               },
               {
                 "additionalProperties": false,

@@ -1,7 +1,7 @@
 //! Integration test: `#[derive(ToJsonSchema)]` produces the expected JSON Schema.
 
 use json_schema_rs::{
-    JsonSchema, JsonType, ReverseCodeGenError, ReverseCodeGenResult, Schema, ToJsonSchema, TypeSet,
+    JsonSchema, JsonType, ReverseCodeGenError, ReverseCodeGenResult, Schema, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use std::collections::{BTreeMap, HashSet};
@@ -1312,27 +1312,40 @@ fn id_resource_used_from_two_places_is_embedded_once_when_first_used_inside_a_re
 
 #[test]
 fn derive_unit_enum_json_schema() {
-    let actual: JsonSchema = Status::json_schema().expect("schema");
-    assert_eq!(actual.type_, Some(JsonType::String.into()));
-    let actual_enum = actual.enum_values.as_ref().expect("enum_values");
-    assert_eq!(actual_enum.len(), 2);
-    assert!(actual_enum.contains(&serde_json::Value::String("Open".to_string())));
-    assert!(actual_enum.contains(&serde_json::Value::String("Closed".to_string())));
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+            { "type": "string", "enum": ["Open", "Closed"] },
+            {
+                "type": "object",
+                "properties": { "Closed": { "type": "null" }, "Open": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
+    })));
+    let actual: ReverseCodeGenResult = Status::json_schema();
+    assert_eq!(expected, actual);
 }
 
 #[test]
 fn derive_single_variant_enum_emits_const() {
-    let actual: JsonSchema = SingleVariant::json_schema().expect("schema");
-    let expected_type: Option<TypeSet> = Some(JsonType::String.into());
-    let actual_type: Option<TypeSet> = actual.type_;
-    assert_eq!(expected_type, actual_type);
-    let expected_const: Option<&serde_json::Value> =
-        Some(&serde_json::Value::String("Only".to_string()));
-    let actual_const: Option<&serde_json::Value> = actual.const_value.as_ref();
-    assert_eq!(expected_const, actual_const);
-    let expected_enum_none: bool = true;
-    let actual_enum_none: bool = actual.enum_values.is_none();
-    assert_eq!(expected_enum_none, actual_enum_none);
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+            { "type": "string", "const": "Only" },
+            {
+                "type": "object",
+                "properties": { "Only": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
+    })));
+    let actual: ReverseCodeGenResult = SingleVariant::json_schema();
+    assert_eq!(expected, actual);
 }
 
 #[test]
@@ -2258,20 +2271,21 @@ fn derive_field_override_on_named_type_is_ref_sibling() {
 
 #[test]
 fn derive_enum_field_emits_defs_entry_without_schema_keyword() {
+    let status: JsonSchema = schema_from_json(serde_json::json!({
+        "oneOf": [
+            { "type": "string", "enum": ["Open", "Closed"] },
+            {
+                "type": "object",
+                "properties": { "Closed": { "type": "null" }, "Open": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
+    }));
     let expected: ReverseCodeGenResult = Ok(JsonSchema {
         schema: Some("https://json-schema.org/draft/2020-12/schema".to_string()),
-        defs: Some(BTreeMap::from([(
-            "Status".to_string(),
-            JsonSchema {
-                type_: Some(JsonType::String.into()),
-                enum_values: Some(vec![
-                    serde_json::Value::String("Open".to_string()),
-                    serde_json::Value::String("Closed".to_string()),
-                ]),
-                ..Default::default()
-            }
-            .into(),
-        )])),
+        defs: Some(BTreeMap::from([("Status".to_string(), status.into())])),
         ..one_property_body("status", ref_to("Status"))
     });
     let actual: ReverseCodeGenResult = WithStatus::json_schema();
@@ -2679,16 +2693,20 @@ fn derive_description_attribute_takes_precedence_over_doc_comment() {
 
 #[test]
 fn derive_enum_doc_comment_becomes_description() {
-    let expected: ReverseCodeGenResult = Ok(JsonSchema {
-        schema: Some("https://json-schema.org/draft/2020-12/schema".to_string()),
-        description: Some("Enum doc.".to_string()),
-        type_: Some(JsonType::String.into()),
-        enum_values: Some(vec![
-            serde_json::Value::String("A".to_string()),
-            serde_json::Value::String("B".to_string()),
-        ]),
-        ..Default::default()
-    });
+    let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Enum doc.",
+        "oneOf": [
+            { "type": "string", "enum": ["A", "B"] },
+            {
+                "type": "object",
+                "properties": { "A": { "type": "null" }, "B": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
+    })));
     let actual: ReverseCodeGenResult = DocEnum::json_schema();
     assert_eq!(expected, actual);
 }
@@ -3496,8 +3514,16 @@ enum ScreamingLevel {
 fn derive_enum_names_values_by_rename_all_and_member_rename() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "string",
-        "enum": ["LOG_LEVEL", "INFO", "warn"]
+        "oneOf": [
+            { "type": "string", "enum": ["LOG_LEVEL", "INFO", "warn"] },
+            {
+                "type": "object",
+                "properties": { "INFO": { "type": "null" }, "LOG_LEVEL": { "type": "null" }, "warn": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
     })));
     let actual: ReverseCodeGenResult = ScreamingLevel::json_schema();
     assert_eq!(expected, actual);
@@ -3513,8 +3539,16 @@ enum KebabSingle {
 fn derive_single_variant_const_is_named_by_rename_all() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "string",
-        "const": "only-value"
+        "oneOf": [
+            { "type": "string", "const": "only-value" },
+            {
+                "type": "object",
+                "properties": { "only-value": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
     })));
     let actual: ReverseCodeGenResult = KebabSingle::json_schema();
     assert_eq!(expected, actual);

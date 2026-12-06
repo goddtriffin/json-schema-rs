@@ -1911,7 +1911,7 @@ fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
 /// Expand `ToJsonSchema` for an enum, as serde deserializes it.
 ///
 /// An externally tagged enum whose variants serde reads are all unit variants is a value enum
-/// (see [`value_enum_body`]). Any other enum is described variant by variant by the library's
+/// (see [`value_enum_read_body`]). Any other enum is described variant by variant by the library's
 /// `enum_schema`, under serde's representation: external, internal (`tag`), adjacent (`tag`
 /// and `content`) or untagged, with `#[serde(untagged)]` variants after the tagged ones.
 fn expand_enum_to_json_schema(
@@ -2021,9 +2021,11 @@ fn expand_enum_to_json_schema(
     ))
 }
 
-/// The body of a value enum (all unit, externally tagged): its values ([`value_enum_body`]),
-/// and, read from a buffered copy, where serde also reads a unit variant as its name as the key
-/// of a single-key object, the tagged form too (unless a variant has a value of its own).
+/// The body of a value enum (all unit, externally tagged). serde reads a unit variant from its
+/// name as a string and from its name as the key of a single-key object (`{"C": null}`), so the
+/// enum is described as a tagged enum (the library's `enum_schema`): its names as `enum`, and one
+/// object branch for the keys. A variant with a value of its own, or no variant at all, makes it
+/// its values only ([`value_enum_body`]).
 fn value_enum_read_body(
     name: &Ident,
     container: &ContainerExprs,
@@ -2032,11 +2034,10 @@ fn value_enum_read_body(
     fields: (Option<RenameRule>, bool),
 ) -> SynResult<TokenStream2> {
     let support: TokenStream2 = support();
-    let body: TokenStream2 = value_enum_body(container, variants, rule)?;
-    if variants_have_values(variants)? {
-        return Ok(body);
+    if variants.is_empty() || variants_have_values(variants)? {
+        return value_enum_body(container, variants, rule);
     }
-    let buffered: TokenStream2 = with_container(
+    Ok(with_container(
         container,
         &enum_spec_body(
             name,
@@ -2046,14 +2047,7 @@ fn value_enum_read_body(
             fields,
             false,
         )?,
-    );
-    Ok(quote! {
-        if #support::reads_buffered(generator) {
-            #buffered
-        } else {
-            #body
-        }
-    })
+    ))
 }
 
 /// Whether any of `variants` has `#[json_schema(value = ...)]`.

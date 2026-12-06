@@ -190,6 +190,13 @@ fn externally_tagged_enum_lists_unit_variants_as_strings_and_wraps_the_others() 
             { "type": "string", "enum": ["C", "e"] },
             {
                 "type": "object",
+                "properties": { "C": { "type": "null" }, "e": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            },
+            {
+                "type": "object",
                 "properties": { "A": { "type": "string" } },
                 "additionalProperties": false,
                 "required": ["A"]
@@ -366,8 +373,16 @@ enum RepeatedUnitNames {
 fn repeated_value_enum_names_are_listed_once() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "string",
-        "enum": ["a", "b"]
+        "oneOf": [
+            { "type": "string", "enum": ["a", "b"] },
+            {
+                "type": "object",
+                "properties": { "a": { "type": "null" }, "b": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
     })));
     let actual: ReverseCodeGenResult = RepeatedUnitNames::json_schema();
     assert_eq!(expected, actual);
@@ -763,8 +778,16 @@ enum Units {
 fn unit_enum_leaves_out_variants_serde_never_reads() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "string",
-        "enum": ["A", "C"]
+        "oneOf": [
+            { "type": "string", "enum": ["A", "C"] },
+            {
+                "type": "object",
+                "properties": { "A": { "type": "null" }, "C": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
     })));
     let actual: ReverseCodeGenResult = Units::json_schema();
     assert_eq!(expected, actual);
@@ -1221,6 +1244,13 @@ fn externally_tagged_variant_alias_is_another_name_or_key() {
         "oneOf": [
             { "type": "string", "enum": ["Red", "R"] },
             {
+                "type": "object",
+                "properties": { "R": { "type": "null" }, "Red": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            },
+            {
                 "oneOf": [
                     {
                         "type": "object",
@@ -1262,8 +1292,16 @@ fn externally_tagged_variant_alias_schema_agrees_with_serde() {
 fn value_enum_alias_is_another_value() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "string",
-        "enum": ["Low", "lo", "High"]
+        "oneOf": [
+            { "type": "string", "enum": ["Low", "lo", "High"] },
+            {
+                "type": "object",
+                "properties": { "High": { "type": "null" }, "Low": { "type": "null" }, "lo": { "type": "null" } },
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1
+            }
+        ]
     })));
     let actual: ReverseCodeGenResult = Level::json_schema();
     assert_eq!(expected, actual);

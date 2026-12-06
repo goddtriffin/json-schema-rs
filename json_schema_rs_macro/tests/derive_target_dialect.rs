@@ -295,15 +295,31 @@ fn order_in_openapi_31() {
 
 #[test]
 fn a_single_variant_enum_is_const_from_draft_06_and_enum_in_draft_04_and_openapi_30() {
+    let key: Value = json!({
+        "type": "object",
+        "properties": {"Single": {"type": "null"}},
+        "additionalProperties": false,
+        "minProperties": 1,
+        "maxProperties": 1
+    });
+    let key_openapi_30: Value = json!({
+        "type": "object",
+        "properties": {"Single": {"enum": [null], "nullable": true}},
+        "additionalProperties": false,
+        "minProperties": 1,
+        "maxProperties": 1
+    });
     let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
-        Ok(
-            json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "string", "enum": ["Single"]}),
-        ),
-        Ok(
-            json!({"$schema": "http://json-schema.org/draft-06/schema#", "type": "string", "const": "Single"}),
-        ),
-        Ok(json!({"type": "string", "enum": ["Single"]})),
-        Ok(json!({"type": "string", "const": "Single"})),
+        Ok(json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "oneOf": [{"type": "string", "enum": ["Single"]}, key]
+        })),
+        Ok(json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "oneOf": [{"type": "string", "const": "Single"}, key]
+        })),
+        Ok(json!({"oneOf": [{"type": "string", "enum": ["Single"]}, key_openapi_30]})),
+        Ok(json!({"oneOf": [{"type": "string", "const": "Single"}, key]})),
     ];
     let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
         written_in::<Only>(TargetDialect::Draft04),

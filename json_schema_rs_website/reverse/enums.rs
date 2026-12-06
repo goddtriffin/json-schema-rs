@@ -10,7 +10,7 @@ pub struct Drawing {
     pub on_key: Command,
 }
 
-/// A unit-only enum is a string enum.
+/// A unit-only enum reads its names as strings, or as keys to `null`.
 #[derive(Deserialize, ToJsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Color {

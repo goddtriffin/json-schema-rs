@@ -46,8 +46,9 @@ pub const EXAMPLES: [Example; 6] = [
     Example {
         slug: "enums",
         title: "Enums",
-        blurb: "A unit-only enum is a string enum; serde's external (default), internal and \
-                adjacent tagging become one schema per variant.",
+        blurb: "A unit-only enum reads its names as strings or as keys to null, as serde does; \
+                serde's external (default), internal and adjacent tagging become one schema per \
+                variant.",
         source: include_str!("../reverse/enums.rs"),
         schemas: include_str!("../reverse/enums.json"),
         instance: include_str!("../reverse/enums.instance.json"),

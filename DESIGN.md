@@ -1055,7 +1055,8 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
   `as_str()`, `Display` and `FromStr` using the JSON values (`"sweet potato"`, not the variant name), as
   typify does. It changes no serialization or validation, only adds what users otherwise write by hand,
   so it stays on. `FromStr` goes through the enum's own `Deserialize`, so the two can never disagree.
-- **Schema generation:** a unit enum emits `"type": "string"` and its serde names as `enum`.
+- **Schema generation:** a unit enum emits a `oneOf` of `"type": "string"` with its serde names as `enum`
+  and the single-key object serde also reads (see [Enums](#enums)).
 
 Draft differences:
 
@@ -1078,7 +1079,7 @@ Spec: [2020-12 validation §6.1.3](https://json-schema.org/draft/2020-12/draft-b
 - **Codegen:** a one-value `enum` (same node, same emission), so in a conjunction consts and enums
   intersect, and conflicting values leave an enum with no variants. A required `const` string field makes
   untagged variants exact (see [anyOf](#anyof)).
-- **Schema generation:** a one-variant unit enum emits `"const"` instead of a one-value `enum`.
+- **Schema generation:** a one-variant unit enum's string branch is `"const"` instead of a one-value `enum`.
 
 Draft differences: from draft 6. In drafts 4 and earlier `const` is an unknown keyword: the validator and
 codegen both ignore it, so `{"const": "a"}` generates the type `{}` does. Each embedded resource follows its own
@@ -3437,17 +3438,28 @@ through. Rejected: stating the intended shape (accepts input serde rejects).
 
 Serde's representations, variants in declaration order.
 
-- **Value enums** (all unit, externally tagged): each value is `#[json_schema(value = <JSON literal>)]`, else
-  the serde name. The literal goes through `serde_json::json!` in the generated code, so it is checked at
-  compile time. `type: string` is written only when every value is a serde name. One variant is `const`; no
-  variants is `"enum": []`, matching nothing (an uninhabited type).
+- **Value enums** (all unit, externally tagged) with `#[json_schema(value = <JSON literal>)]` list those
+  values (the serde name for a variant without one). The literal goes through `serde_json::json!` in the
+  generated code, so it is checked at compile time. One value is `const`; no variants is `"enum": []`,
+  matching nothing (an uninhabited type). Without values, an all-unit enum is externally tagged like any
+  other (below): a string, or a single-key object.
 - **Tagged** representations (external, internal, adjacent) use `oneOf`, because tags make branches disjoint.
   An adjacently tagged unit variant's content is optional `null`, as serde reads it. A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
+- **Externally tagged unit variants** read their name as a string or as the only key of an object whose
+  value reads as a unit (`"C"` or `{"C": null}`; `{"C": {}}` too from a buffered copy, see *Buffered
+  reads*). Every unit variant shares two branches, placed first: the string `enum` and one object with each
+  name (aliases too) as a property holding the unit schema, `additionalProperties: false`, and
+  `minProperties`/`maxProperties` 1. With `#[serde(other)]`, any key but a payload variant's is the other
+  variant, so the object instead sets each payload variant's name to `false` and the unit schema as
+  `additionalProperties`. The object has the same shape on every target. Rejected: one single-key branch per
+  variant (one branch per name, repeating the unit schema); `propertyNames` with the names as its `enum`
+  (draft 4 and `OpenAPI` 3.0 have no `propertyNames`). A unit variant's doc comment is not on either branch.
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
-  externally tagged, it is that string itself, except under `#[serde(flatten)]`, where serde reads no unknown name.
+  externally tagged, it is that string itself or any key but a payload variant's, except under
+  `#[serde(flatten)]`, where serde reads no unknown name.
   On the flattened view of an internally tagged enum it is also any unsigned integer past the named
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
@@ -3455,8 +3467,7 @@ Serde's representations, variants in declaration order.
   *Buffered reads*).
 - **Buffered reads.** serde reads some values from an owned buffered copy of the input (its private
   `Content`, through `ContentDeserializer`), which is more lenient than the text: `()` and a unit variant's
-  value read `{}` as well as `null`, a unit struct reads `null`, `{}` or `[]`, and an externally tagged unit
-  variant also reads `{"Name": null}` or `{"Name": {}}`. It reads from an owned copy the fields of an
+  value read `{}` as well as `null`, and a unit struct reads `null`, `{}` or `[]`. It reads from an owned copy the fields of an
   internally tagged variant, the payloads of a flattened enum, the fields of a flattened struct that
   flattens nothing (`deserialize_struct`), and everything nested in them (fields, elements, `Option`,
   `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text) the
