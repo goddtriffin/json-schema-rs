@@ -7,7 +7,7 @@
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, TargetDialect,
+    HiddenKeys, Reader, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, TargetDialect,
     ToJsonSchema, TwinKey, declares_identifier, escape_pointer_token, parse_provisional_ref,
     pointer_to_fragment, provisional_ref, raw_declares_identifier, resource_uri,
 };
@@ -803,7 +803,24 @@ fn part_hidden_keys(
 /// A merged struct that is not an `Option` and requires a key the parent or an earlier
 /// flattened struct takes can never be read, since serde never hands it that key: the object
 /// then rejects everything (`{"not": {}}` joins its `allOf`).
+///
+/// serde reads the fields of a struct it reads under `#[serde(flatten)]` ([`Reader::FlatMap`])
+/// from an owned copy when it flattens nothing (`deserialize_struct`), and from a borrowed one
+/// when it does (`deserialize_map`); it reads each flattened field from the buffered entries
+/// ([`Reader::FlatMap`]).
 pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
+    let own: Reader = match generator.reader() {
+        Reader::FlatMap if spec.flattens.is_empty() => Reader::Buffered,
+        Reader::FlatMap => Reader::Strict,
+        reader => reader,
+    };
+    generator.reading(own, |generator: &mut SchemaGenerator| {
+        object_schema_read(generator, spec)
+    })
+}
+
+/// [`object_schema`] with the own fields read as the generator's reader says.
+fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
@@ -837,7 +854,7 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     let mut allowed: BTreeSet<String> = taken.clone();
     let mut parts_take_keys: bool = true;
     for flatten in spec.flattens {
-        let inner: JsonSchema = (flatten.schema)(generator);
+        let inner: JsonSchema = generator.reading(Reader::FlatMap, flatten.schema);
         let mut inner: JsonSchema = flattened_view(generator, inner);
         // serde takes these keys out of the map as it reads the field, so later flattened
         // fields never see them; a merged schema's properties alone do not say which they are
@@ -2562,7 +2579,15 @@ pub struct EnumSpec {
 /// `#[json_schema(one_of)]`; with `#[json_schema(flatten_single_entry)]`, a single branch that
 /// is no schema resource (nor a `$ref` to one, [`SchemaGenerator::names_inlined_resource`]) is
 /// the schema itself.
+///
+/// serde reads the variants of an enum it reads under `#[serde(flatten)]` from an owned copy,
+/// an internally tagged variant's fields always (it buffers the map to find the tag), and an
+/// untagged variant from a borrowed copy, whatever reads the enum.
 pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSchema {
+    let reader: Reader = match generator.reader() {
+        Reader::FlatMap => Reader::Buffered,
+        reader => reader,
+    };
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
     let mut tagged: Vec<Schema> = Vec::new();
     let mut untagged: Vec<Schema> = Vec::new();
@@ -2574,14 +2599,22 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
         .collect();
     for variant in spec.variants {
         let tagging: Option<Tagging> = (!variant.untagged).then_some(spec.tagging);
-        let branch: Option<JsonSchema> = variant_branch(
-            generator,
-            spec,
-            variant,
-            tagging,
-            &other_names,
-            &mut unit_names,
-        );
+        let reader: Reader = match tagging {
+            Some(Tagging::Untagged { .. }) | None => Reader::Strict,
+            Some(Tagging::Internal { .. }) => Reader::Buffered,
+            Some(Tagging::External | Tagging::Adjacent { .. }) => reader,
+        };
+        let branch: Option<JsonSchema> =
+            generator.reading(reader, |generator: &mut SchemaGenerator| {
+                variant_branch(
+                    generator,
+                    spec,
+                    variant,
+                    tagging,
+                    &other_names,
+                    &mut unit_names,
+                )
+            });
         let Some(mut branch) = branch else {
             continue;
         };
@@ -2736,6 +2769,9 @@ fn single_key_object(key: &str, value: JsonSchema) -> JsonSchema {
 /// An externally tagged variant's branch, or `None` for a unit variant, whose name joins
 /// `unit_names` (outside `#[serde(flatten)]`, where the `#[serde(other)]` variant also reads any
 /// string that names no other variant).
+///
+/// Read from a buffered copy ([`Reader::Buffered`]), a unit variant is also its name as the key
+/// of a single-key object whose value is a unit ([`unit_schema`]).
 fn external_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
@@ -2743,14 +2779,21 @@ fn external_branch(
     other_names: &[serde_json::Value],
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
-    if matches!(variant.shape, VariantShape::Unit) && !spec.flattened {
+    let unit: bool = matches!(variant.shape, VariantShape::Unit);
+    if unit && !spec.flattened {
         if variant.other {
             return Some(tag_schema(variant, other_names));
         }
         unit_names.extend(variant_names(variant));
-        return None;
+        if generator.reader() != Reader::Buffered {
+            return None;
+        }
     }
-    let mut payload: JsonSchema = payload_schema(generator, variant.shape);
+    let mut payload: JsonSchema = if unit {
+        unit_schema(generator)
+    } else {
+        payload_schema(generator, variant.shape)
+    };
     if spec.flattened {
         payload = buffered_external_payload(payload, variant.shape, generator.settings.target());
     }
@@ -2771,11 +2814,9 @@ fn external_branch(
 /// The payload `payload` of an externally tagged variant of shape `shape`, as serde reads it from
 /// a buffered copy (under `#[serde(flatten)]`, or as an internally tagged newtype's payload).
 ///
-/// serde's `ContentDeserializer` reads a unit (a unit variant, a `()` payload) from an empty map
-/// as well as from `null`, and a struct variant without flattened fields from the sequence of its
-/// fields in order as well as from a map ([`positional_schema`]). Any other payload is read as
-/// it is from the text. A payload type with a `$ref` schema (a unit struct) keeps it: its
-/// definition also serves the positions serde reads directly.
+/// serde's `ContentDeserializer` reads a struct variant without flattened fields from the
+/// sequence of its fields in order as well as from a map ([`positional_schema`]). Any other
+/// payload is as the generator builds it there ([`Reader::Buffered`]).
 ///
 /// `target` (`OpenAPI` 3.0) that cannot describe the positional array keeps a struct variant's
 /// object only, stricter than serde, rather than failing on `prefixItems`.
@@ -2785,13 +2826,6 @@ fn buffered_external_payload(
     target: TargetDialect,
 ) -> JsonSchema {
     match shape {
-        VariantShape::Unit | VariantShape::Newtype { .. } if is_plain_null(&payload) => {
-            JsonSchema {
-                type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
-                additional_properties: Some(Schema::Bool(false)),
-                ..payload
-            }
-        }
         VariantShape::Struct(object)
             if object.flattens.is_empty() && target != TargetDialect::OpenApi30 =>
         {
@@ -2937,11 +2971,14 @@ fn internal_branch(
         VariantShape::Newtype { flattened, .. } => {
             let (payload, name): (JsonSchema, Option<String>) = generator.payload(flattened);
             let mut payload: JsonSchema = flattened_view(generator, payload);
-            if payload.type_ == Some(JsonType::Null.into()) && is_plain_null(&payload) {
+            if is_unit(&payload) {
                 JsonSchema {
                     type_: Some(JsonType::Object.into()),
                     additional_properties: Some(Schema::Bool(false)),
-                    ..payload
+                    title: payload.title,
+                    description: payload.description,
+                    comment: payload.comment,
+                    ..JsonSchema::default()
                 }
             } else if is_plain_object(&payload) {
                 JsonSchema {
@@ -2987,17 +3024,79 @@ fn internal_branch(
     object
 }
 
-/// Whether `schema` is `{"type": "null"}` and nothing else but annotations (a unit type's
-/// payload).
-fn is_plain_null(schema: &JsonSchema) -> bool {
-    *schema
-        == JsonSchema {
-            type_: Some(JsonType::Null.into()),
-            title: schema.title.clone(),
-            description: schema.description.clone(),
-            comment: schema.comment.clone(),
-            ..JsonSchema::default()
-        }
+/// Whether `schema` is the schema of a unit type ([`unit_schema`], [`unit_struct_schema`]) and
+/// nothing else but annotations.
+fn is_unit(schema: &JsonSchema) -> bool {
+    let bare: JsonSchema = JsonSchema {
+        title: None,
+        description: None,
+        comment: None,
+        ..schema.clone()
+    };
+    [null_unit(), buffered_unit(), buffered_unit_struct()].contains(&bare)
+}
+
+/// `{"type": "null"}`.
+fn null_unit() -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::Null.into()),
+        ..JsonSchema::default()
+    }
+}
+
+/// `null` or an empty object.
+fn buffered_unit() -> JsonSchema {
+    JsonSchema {
+        type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
+        additional_properties: Some(Schema::Bool(false)),
+        ..JsonSchema::default()
+    }
+}
+
+/// `null`, an empty object or an empty array.
+fn buffered_unit_struct() -> JsonSchema {
+    JsonSchema {
+        type_: Some(
+            TypeSet::from(JsonType::Null)
+                .with(JsonType::Object)
+                .with(JsonType::Array),
+        ),
+        additional_properties: Some(Schema::Bool(false)),
+        max_items: Some(0),
+        ..JsonSchema::default()
+    }
+}
+
+/// The schema of `()` (and of a unit variant's value): `null`, and an empty object too where
+/// serde reads it from an owned buffered copy ([`Reader::Buffered`]), whose
+/// `deserialize_unit` takes an empty map.
+#[must_use]
+pub fn unit_schema(generator: &SchemaGenerator) -> JsonSchema {
+    if generator.reader() == Reader::Buffered {
+        buffered_unit()
+    } else {
+        null_unit()
+    }
+}
+
+/// The schema of a unit struct: `null`, and an empty object or an empty array too where serde
+/// reads it from an owned buffered copy ([`Reader::Buffered`]), whose `deserialize_unit_struct`
+/// takes an empty map or sequence.
+#[must_use]
+pub fn unit_struct_schema(generator: &SchemaGenerator) -> JsonSchema {
+    if generator.reader() == Reader::Buffered {
+        buffered_unit_struct()
+    } else {
+        null_unit()
+    }
+}
+
+/// Whether serde reads the value being built from an owned buffered copy
+/// ([`Reader::Buffered`]), where an externally tagged unit variant is also read from a
+/// single-key object.
+#[must_use]
+pub fn reads_buffered(generator: &SchemaGenerator) -> bool {
+    generator.reader() == Reader::Buffered
 }
 
 /// An adjacently tagged variant's branch: `{tag: name, content: payload}`, the content
@@ -3037,9 +3136,11 @@ mod tests {
         NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
         VariantShape, any_variant_key, buffered_external_payload, doc_description,
         enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
-        object_properties, object_schema, positional_schema, value_enum_keywords,
+        object_properties, object_schema, positional_schema, unit_schema, unit_struct_schema,
+        value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
+    use crate::reverse_code_gen::Reader;
     use crate::reverse_code_gen::{SchemaGenerator, TargetDialect};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4095,45 +4196,42 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    fn null_schema() -> JsonSchema {
-        JsonSchema {
-            type_: Some(JsonType::Null.into()),
-            ..JsonSchema::default()
-        }
+    /// What `build` returns read as `reader` says, as JSON.
+    fn read_as(reader: Reader, build: fn(&SchemaGenerator) -> JsonSchema) -> serde_json::Value {
+        let schema: JsonSchema = SchemaGenerator::default()
+            .reading(reader, |generator: &mut SchemaGenerator| build(generator));
+        serde_json::to_value(Schema::from(schema)).expect("value")
     }
 
     #[test]
-    fn buffered_unit_payload_is_null_or_an_empty_object() {
+    fn a_unit_read_buffered_is_null_or_an_empty_object() {
         let expected: serde_json::Value =
             serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
-        let actual: serde_json::Value =
-            serde_json::to_value(Schema::from(buffered_external_payload(
-                null_schema(),
-                VariantShape::Unit,
-                TargetDialect::Draft202012,
-            )))
-            .expect("value");
+        let actual: serde_json::Value = read_as(Reader::Buffered, unit_schema);
         assert_eq!(expected, actual);
     }
 
-    fn unit_type_schema(_generator: &mut SchemaGenerator) -> JsonSchema {
-        null_schema()
+    #[test]
+    fn a_unit_struct_read_buffered_is_null_an_empty_object_or_an_empty_array() {
+        let expected: serde_json::Value = serde_json::json!({
+            "type": ["array", "null", "object"],
+            "additionalProperties": false,
+            "maxItems": 0
+        });
+        let actual: serde_json::Value = read_as(Reader::Buffered, unit_struct_schema);
+        assert_eq!(expected, actual);
     }
 
     #[test]
-    fn buffered_newtype_payload_of_a_null_type_is_null_or_an_empty_object() {
-        let expected: serde_json::Value =
-            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
-        let actual: serde_json::Value =
-            serde_json::to_value(Schema::from(buffered_external_payload(
-                null_schema(),
-                VariantShape::Newtype {
-                    schema: unit_type_schema,
-                    flattened: unit_type_schema,
-                },
-                TargetDialect::Draft202012,
-            )))
-            .expect("value");
+    fn units_read_strictly_or_as_a_flattened_field_are_null() {
+        let expected: [serde_json::Value; 4] =
+            std::array::from_fn(|_| serde_json::json!({"type": "null"}));
+        let actual: [serde_json::Value; 4] = [
+            read_as(Reader::Strict, unit_schema),
+            read_as(Reader::FlatMap, unit_schema),
+            read_as(Reader::Strict, unit_struct_schema),
+            read_as(Reader::FlatMap, unit_struct_schema),
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -4211,17 +4309,6 @@ mod tests {
         let expected: JsonSchema = body.clone();
         let actual: JsonSchema =
             buffered_external_payload(body, VariantShape::Struct(object), TargetDialect::OpenApi30);
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn buffered_unit_payload_on_openapi_3_0_is_still_null_or_an_empty_object() {
-        let expected: serde_json::Value =
-            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
-        let actual: serde_json::Value = serde_json::to_value(Schema::from(
-            buffered_external_payload(null_schema(), VariantShape::Unit, TargetDialect::OpenApi30),
-        ))
-        .expect("value");
         assert_eq!(expected, actual);
     }
 }
