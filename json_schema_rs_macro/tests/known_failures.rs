@@ -102,3 +102,72 @@ fn a_flattened_nullable_requires_none_of_its_keys() {
         assert_eq!(expected, actual);
     });
 }
+
+// --- #566: buffered unit structs and adjacently tagged `()` payloads accept `{}` ---
+
+#[derive(Deserialize, ToJsonSchema)]
+struct UnitStruct;
+
+#[derive(Deserialize, ToJsonSchema)]
+enum HoldsUnitStruct {
+    N(UnitStruct),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsUnitStruct {
+    p: u8,
+    #[serde(flatten)]
+    n: HoldsUnitStruct,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "c")]
+enum AdjacentUnitPayload {
+    U(()),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensAdjacentUnitPayload {
+    p: u8,
+    #[serde(flatten)]
+    a: AdjacentUnitPayload,
+}
+
+#[test]
+fn a_flattened_unit_struct_payload_accepts_an_empty_object() {
+    known_failure(566, || {
+        let instance: Value = json!({"p": 1, "N": {}});
+        let schema: Schema = Schema::from(FlattensHoldsUnitStruct::json_schema().expect("schema"));
+        let expected: bool =
+            serde_json::from_str::<FlattensHoldsUnitStruct>(&instance.to_string()).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+#[test]
+fn a_flattened_unit_struct_payload_accepts_an_empty_array() {
+    known_failure(566, || {
+        let instance: Value = json!({"p": 1, "N": []});
+        let schema: Schema = Schema::from(FlattensHoldsUnitStruct::json_schema().expect("schema"));
+        let expected: bool =
+            serde_json::from_str::<FlattensHoldsUnitStruct>(&instance.to_string()).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}
+
+#[test]
+fn a_flattened_adjacently_tagged_unit_payload_accepts_an_empty_object() {
+    known_failure(566, || {
+        let instance: Value = json!({"p": 1, "t": "U", "c": {}});
+        let schema: Schema =
+            Schema::from(FlattensAdjacentUnitPayload::json_schema().expect("schema"));
+        let expected: bool =
+            serde_json::from_str::<FlattensAdjacentUnitPayload>(&instance.to_string()).is_ok();
+        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
+        assert_eq!(expected, actual);
+    });
+}

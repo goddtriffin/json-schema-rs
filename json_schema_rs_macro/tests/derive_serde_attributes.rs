@@ -700,7 +700,7 @@ struct FlattenExternal {
 }
 
 #[test]
-fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
+fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null_or_an_empty_object() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -709,11 +709,21 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
             "properties": {
                 "A": { "type": "string" },
                 "B": {
-                    "type": "object",
-                    "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                    "required": ["x"]
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
+                            "required": ["x"]
+                        },
+                        {
+                            "type": "array",
+                            "prefixItems": [{ "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }],
+                            "minItems": 1,
+                            "maxItems": 1
+                        }
+                    ]
                 },
-                "C": { "type": "null" },
+                "C": { "type": ["null", "object"], "additionalProperties": false },
                 "D": {
                     "type": "array",
                     "prefixItems": [
@@ -723,7 +733,7 @@ fn flattened_externally_tagged_enum_reads_unit_variants_as_keys_with_null() {
                     "minItems": 2,
                     "maxItems": 2
                 },
-                "e": { "type": "null" }
+                "e": { "type": ["null", "object"], "additionalProperties": false }
             },
             "anyOf": [
                 { "required": ["A"] },
@@ -767,13 +777,16 @@ struct FlattenUnits {
 }
 
 #[test]
-fn flattened_unit_enum_reads_each_variant_as_a_key_with_null() {
+fn flattened_unit_enum_reads_each_variant_as_a_key_with_null_or_an_empty_object() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "allOf": [{
             "type": "object",
-            "properties": { "A": { "type": "null" }, "C": { "type": "null" } },
+            "properties": {
+                "A": { "type": ["null", "object"], "additionalProperties": false },
+                "C": { "type": ["null", "object"], "additionalProperties": false }
+            },
             "anyOf": [
                 { "description": "The first.", "required": ["A"] },
                 { "required": ["C"] }
