@@ -10,7 +10,8 @@
 //! target document (`to_value()`) alike.
 
 use json_schema_rs::{
-    GeneratedSchema, ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ToJsonSchema,
+    GeneratedSchema, JsonSchema, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
+    SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
@@ -707,4 +708,191 @@ fn buffered_units_on_openapi_30_agree_with_serde() {
         model_verdicts::<FlattensHoldsUnitStruct>(&holds),
     ];
     assert_eq!(expected, actual);
+}
+
+/// A `from` type that holds itself, so it has a definition of its own; serde reads it alike
+/// from the text and from a buffered copy.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(from = "Vec<Nest>")]
+#[expect(dead_code)]
+struct Nest {
+    n: usize,
+}
+
+impl From<Vec<Nest>> for Nest {
+    fn from(nests: Vec<Nest>) -> Self {
+        Self { n: nests.len() }
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedNest {
+    V { g: Nest },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsNestBothWays {
+    d: Nest,
+    i: TaggedNest,
+}
+
+#[test]
+fn a_recursive_from_type_serde_reads_alike_both_ways_keeps_one_definition() {
+    let expected: Vec<String> = vec!["Nest".to_string(), "TaggedNest".to_string()];
+    let actual: Vec<String> = definition_names::<HoldsNestBothWays>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_recursive_from_type_read_both_ways_agrees_with_serde() {
+    let instances: Vec<Value> = vec![
+        json!({"d": [[], [[]]], "i": {"t": "V", "g": [[]]}}),
+        json!({"d": [], "i": {"t": "V", "g": {}}}),
+        json!({"d": [1], "i": {"t": "V", "g": []}}),
+    ];
+    assert_agrees::<HoldsNestBothWays>(&instances);
+}
+
+/// Two values as an object, read by a hand-written impl that passes the generator on, so no
+/// named type stands between a `from` type and itself.
+#[derive(Deserialize)]
+struct Both<A, B> {
+    #[expect(dead_code)]
+    a: A,
+    #[expect(dead_code)]
+    b: B,
+}
+
+impl<A: ToJsonSchema, B: ToJsonSchema> ToJsonSchema for Both<A, B> {
+    fn json_schema() -> ReverseCodeGenResult {
+        SchemaGenerator::default()
+            .into_root_schema_for::<Self>()
+            .map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        let a: JsonSchema = A::json_schema_with(generator);
+        let b: JsonSchema = B::json_schema_with(generator);
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {"a": a, "b": b},
+            "required": ["a", "b"],
+        }))
+        .expect("schema")
+    }
+}
+
+/// A `from` type that holds itself beside a unit, which serde reads from an empty map too
+/// only from a buffered copy.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(from = "Vec<Both<UnitNest, ()>>")]
+#[expect(dead_code)]
+struct UnitNest {
+    n: usize,
+}
+
+impl From<Vec<Both<UnitNest, ()>>> for UnitNest {
+    fn from(nests: Vec<Both<UnitNest, ()>>) -> Self {
+        Self { n: nests.len() }
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedUnitNest {
+    V { g: UnitNest },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsUnitNestBothWays {
+    d: UnitNest,
+    i: TaggedUnitNest,
+}
+
+#[test]
+fn a_recursive_from_type_read_differently_both_ways_has_a_buffered_definition_beside_its_own() {
+    let expected: Vec<String> = vec![
+        "TaggedUnitNest".to_string(),
+        "UnitNest".to_string(),
+        "UnitNestBuffered".to_string(),
+    ];
+    let actual: Vec<String> = definition_names::<HoldsUnitNestBothWays>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_recursive_from_type_read_differently_both_ways_agrees_with_serde() {
+    let instances: Vec<Value> = vec![
+        json!({"d": [{"a": [], "b": null}], "i": {"t": "V", "g": [{"a": [], "b": null}]}}),
+        json!({"d": [{"a": [], "b": {}}], "i": {"t": "V", "g": [{"a": [], "b": null}]}}),
+        json!({"d": [{"a": [], "b": null}], "i": {"t": "V", "g": [{"a": [], "b": {}}]}}),
+        json!({"d": [], "i": {"t": "V", "g": [{"a": [{"a": [], "b": {}}], "b": {}}]}}),
+        json!({"d": [{"a": [{"a": [], "b": {}}], "b": null}], "i": {"t": "V", "g": []}}),
+    ];
+    assert_agrees::<HoldsUnitNestBothWays>(&instances);
+}
+
+/// A type named like another type's buffered definition, read only from a buffered copy.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct LeafBuffered {
+    n: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Leaf {
+    u: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TaggedLeaves {
+    V { l: Leaf, b: LeafBuffered },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsLeaves {
+    d: Leaf,
+    i: TaggedLeaves,
+}
+
+#[test]
+fn a_type_read_only_buffered_keeps_its_own_name_before_a_buffered_definition() {
+    let expected: Vec<String> = vec![
+        "Leaf".to_string(),
+        "LeafBuffered".to_string(),
+        "LeafBuffered0".to_string(),
+        "TaggedLeaves".to_string(),
+    ];
+    let generated: GeneratedSchema = generated::<HoldsLeaves>(TargetDialect::Draft202012);
+    let document: Value = generated.to_value();
+    let actual: Vec<String> = document["$defs"]
+        .as_object()
+        .map_or_else(Vec::new, |definitions| {
+            definitions.keys().cloned().collect()
+        });
+    assert_eq!(expected, actual);
+    // The user's type keeps the bare name: it is the one with `n`.
+    assert_eq!(
+        json!({"type": "integer", "minimum": 0, "maximum": 255}),
+        document["$defs"]["LeafBuffered"]["properties"]["n"]
+    );
+}
+
+#[test]
+fn a_type_read_only_buffered_beside_a_type_read_both_ways_agrees_with_serde() {
+    let instances: Vec<Value> = vec![
+        json!({"d": {"u": null}, "i": {"t": "V", "l": {"u": {}}, "b": {"n": 1}}}),
+        json!({"d": {"u": {}}, "i": {"t": "V", "l": {"u": null}, "b": {"n": 1}}}),
+        json!({"d": {"u": null}, "i": {"t": "V", "l": {"u": null}, "b": {"u": null}}}),
+    ];
+    assert_agrees::<HoldsLeaves>(&instances);
 }

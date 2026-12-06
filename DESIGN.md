@@ -3465,7 +3465,11 @@ Serde's representations, variants in declaration order.
   own fields leniently only when it is itself inside an owned copy. The generator tracks which reader a
   value is under and the derive builds units for it. A named type reached under an owned copy gets a
   buffered definition, merged into the type's own when the two are equal (a greatest fixpoint, so recursive
-  types merge too) and named `<Type>Buffered` otherwise, so a type that holds no unit costs nothing. An
+  types merge too) and named `<Type>Buffered` otherwise, so a type that holds no unit costs nothing. A
+  recursive `from` or `try_from` type's own definition is merged the same way. A type read only from an
+  owned copy keeps its own name, ahead of any `<Type>Buffered`. Every ancestor on the path to a lenient unit
+  gets its own copy: `A1 → B1 → C1 { u: Option<UnitS> }` read both ways adds `A1Buffered`, `B1Buffered`,
+  `C1Buffered` and `UnitSBuffered`. An
   adjacently tagged unit variant's content stays `null` (serde reads it with `deserialize_any` and accepts
   only unit). The adjacently tagged content serde buffers only when it comes before the tag (`{"c": {},
   "t": "U"}` reads, `{"t": "U", "c": {}}` does not) is rejected, since a schema cannot see key order (see
