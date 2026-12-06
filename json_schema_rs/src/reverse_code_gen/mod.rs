@@ -19509,20 +19509,21 @@ mod tests {
             serde_json::json!({"p0": "abcdef"}),
             serde_json::json!({"p0": "abcdefghijk"}),
         ];
-        let verdicts = |value: &serde_json::Value| -> Result<Vec<bool>, String> {
-            if let Some(rejection) = registry_rejection(value) {
-                return Err(rejection);
-            }
-            let dangling: Vec<String> = dangling_refs(value);
-            if !dangling.is_empty() {
-                return Err(format!("dangling: {dangling:?}"));
-            }
-            let schema: Schema = Schema::try_from(value).map_err(|e| format!("{e:?}"))?;
-            Ok(instances
-                .iter()
-                .map(|instance: &serde_json::Value| crate::validate(&schema, instance).is_ok())
-                .collect())
-        };
+        let verdicts: &dyn Fn(&serde_json::Value) -> Result<Vec<bool>, String> =
+            &|value: &serde_json::Value| -> Result<Vec<bool>, String> {
+                if let Some(rejection) = registry_rejection(value) {
+                    return Err(rejection);
+                }
+                let dangling: Vec<String> = dangling_refs(value);
+                if !dangling.is_empty() {
+                    return Err(format!("dangling: {dangling:?}"));
+                }
+                let schema: Schema = Schema::try_from(value).map_err(|e| format!("{e:?}"))?;
+                Ok(instances
+                    .iter()
+                    .map(|instance: &serde_json::Value| crate::validate(&schema, instance).is_ok())
+                    .collect())
+            };
         generated
             .into_iter()
             .map(|(case, result): (String, GeneratedSchemaResult)| {
@@ -19653,7 +19654,9 @@ mod tests {
     }
 
     /// Every resource shape ([`resource_standalones`]) with a field assertion beside it is a
-    /// document the registry accepts, with no `$ref` dangling, on every target.
+    /// document and a model the registry accepts, with no `$ref` dangling, on every target. It
+    /// passed before the fix too: it guards the definition path a field assertion now takes
+    /// against regressions.
     #[test]
     fn every_resource_with_a_field_assertion_used_once_is_accepted_on_every_target() {
         let expected: Vec<String> = Vec::new();
@@ -19678,8 +19681,10 @@ mod tests {
                                 failures.push(format!("{case} {output}: {rejection}"));
                             }
                         }
-                        for reference in dangling_refs(&document) {
-                            failures.push(format!("{case} document: `{reference}` dangles"));
+                        for (output, value) in [("document", &document), ("model", &model)] {
+                            for reference in dangling_refs(value) {
+                                failures.push(format!("{case} {output}: `{reference}` dangles"));
+                            }
                         }
                     }
                 }

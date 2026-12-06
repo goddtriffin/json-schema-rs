@@ -361,11 +361,11 @@ fn a_documented_resource_at_two_fields_keeps_each_fields_keys() {
 fn a_field_assertion_beside_a_resource_keeps_its_own_used_once_or_twice() {
     let expected: Vec<[Result<Vec<bool>, String>; 2]> =
         vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 4 * EVERY_TARGET.len()];
-    let once = schema_verdicts::<BoundedOnce>(
+    let once: Vec<[Result<Vec<bool>, String>; 2]> = schema_verdicts::<BoundedOnce>(
         &EVERY_TARGET,
         &[json!({"a": "abc"}), json!({"a": "abcdef"})],
     );
-    let twice = schema_verdicts::<BoundedTwice>(
+    let twice: Vec<[Result<Vec<bool>, String>; 2]> = schema_verdicts::<BoundedTwice>(
         &EVERY_TARGET,
         &[
             json!({"a": "abc", "b": "abcdef"}),
