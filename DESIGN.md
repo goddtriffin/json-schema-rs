@@ -3473,10 +3473,21 @@ Serde's representations, variants in declaration order.
   adjacently tagged unit variant's content stays `null` (serde reads it with `deserialize_any` and accepts
   only unit). The adjacently tagged content serde buffers only when it comes before the tag (`{"c": {},
   "t": "U"}` reads, `{"t": "U", "c": {}}` does not) is rejected, since a schema cannot see key order (see
-  *Key order*). A schema resource or anchor (`$id`) is always built as read directly: its body is declared
-  once and a second, lenient copy would declare its identifier twice. Rejected: making every `$ref`
-  definition lenient (accepts `{}` where serde reads the text); copying the lenient body in place at each
-  buffered use (never terminates on a recursive type).
+  *Key order*). A schema resource or anchor (`$id`) is built as read directly, its identifier declared once.
+  Reached under an owned copy, the position refers instead to a lenient copy built in the referring
+  resource without the identifier, `<Type>Buffered`, unless it equals a strict copy built there alike; then
+  the position keeps the type's own `$ref` and neither copy is emitted. The resource itself is always
+  emitted with its `$id`, even when every position uses the lenient copy, so a hand-written `$ref` to its
+  URI resolves. Definitions the copies add are dropped when nothing else refers to them, so a nested anchor
+  is not declared in the referring resource by a copy that merged. Known gap: when the kept copy would
+  declare an anchor the referring resource already declares (a nested `#a` beside the referrer's own
+  `#a`), the position falls back to the type's own `$ref` and reads it strictly, so it rejects `{}` for a
+  unit inside it where serde reads one. Only the derive builds the lenient copy (a hidden
+  `derived_resource_subschema` taking a `fn`, since it builds the body more than once); a hand-written
+  `ToJsonSchema` calling `SchemaGenerator::resource_subschema` keeps the strict body everywhere. Rejected:
+  making every `$ref` definition lenient (accepts `{}` where serde reads the text); copying the lenient body
+  in place at each buffered use (never terminates on a recursive type); keeping resources strict (rejects
+  what serde reads); a lenient copy that keeps the `$id` (declares it twice).
 - **Buffered struct variants.** Read from a buffered copy, a struct variant without flattened fields is its
   object or the array of its fields in declaration order (an `Option` field may be `null`; trailing
   `#[serde(default)]` fields may be left out; no extra elements). Read directly it is its object only.

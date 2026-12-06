@@ -1865,7 +1865,7 @@ fn generator_calls(name_lit: &LitStr, id: Option<&str>) -> (TokenStream2, TokenS
                 )
             },
             quote! {
-                generator.resource_subschema(
+                generator.derived_resource_subschema(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
                     #name_lit,
                     #id_lit,
