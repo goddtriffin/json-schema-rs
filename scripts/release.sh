@@ -84,12 +84,16 @@ newest="$(printf '%s\n%s\n' "${current}" "${version}" | sort --version-sort | ta
 [[ "${newest}" == "${version}" ]] || die "${version} is older than ${remote}/${branch}'s ${current}"
 
 echo "==> step 1 of 2: bump ${current} -> ${version} on release/${tag}"
-# The workspace version and the path dependencies' version requirements (published crates need one).
+# The workspace version and the path dependencies' version requirements (published crates need one), which are
+# exact (`=`) so the macro always gets the library release it was built with (DESIGN.md, *Crates*).
 sed -i.bak \
   -e "s/^version = \"${current}\"$/version = \"${version}\"/" \
-  -e "s/^\(json-schema-rs[a-z-]* = { version = \)\"${current}\"\(, path = \)/\1\"${version}\"\2/" \
+  -e "s/^\(json-schema-rs[a-z-]* = { version = \)\"=${current}\"\(, path = \)/\1\"=${version}\"\2/" \
   Cargo.toml
 rm Cargo.toml.bak
+# Every path dependency on a crate of this workspace must now require exactly the new version.
+stale="$(grep -E '^json-schema-rs[a-z-]* = \{.*path = ' Cargo.toml | grep -vF "version = \"=${version}\"" || true)"
+[[ -z "${stale}" ]] || die "path dependencies not at =${version} after the bump: ${stale//$'\n'/; }"
 cargo update --workspace --offline --quiet
 git diff --stat
 [[ "$(git diff --name-only | sort | tr '\n' ' ')" == "Cargo.lock Cargo.toml " ]] || die "unexpected files changed by the bump"

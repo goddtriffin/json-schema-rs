@@ -186,7 +186,9 @@ Every change goes through a pull request that a human reviews and merges.
   `Cargo.toml`'s `[workspace.dependencies]` (and, for the isolated benchmark workspace, in
   `json_schema_rs_benchmark/isolated/Cargo.toml`'s), with a full `M.m.p` requirement. Members
   inherit it (`name.workspace = true`) and add only their own `features` and `optional`; a
-  member never names a version or path itself.
+  member never names a version or path itself. This workspace's own crates are required at the
+  exact version (`"=x.y.z"`; DESIGN.md, *Crates*), and `make release` bumps them with the workspace
+  version.
 - **Latest releases.** Add and upgrade dependencies at their latest stable release. Keep an older
   one only when another dependency's API requires it, and say why in a comment on its line.
 - **Our crates only.** Upgrades never touch the vendored competitor clones under `research/repos`.
