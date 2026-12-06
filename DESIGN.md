@@ -961,7 +961,7 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   the enum is `deny_unknown_fields`, and an internally tagged unit or tuple variant never does (serde
   ignores every key but the tag). The one closure kept is serde_json's own: an externally tagged object has
   exactly one key (flattened into a parent that ignores unknown keys, it needs only one of its keys; see
-*Key order*). Rejected: closing every struct by policy (rejects keys serde ignores, such as a key a
+  *Key order*). Rejected: closing every struct by policy (rejects keys serde ignores, such as a key a
   flattened struct reads beside a closed one).
 
 Draft differences: none from draft 4 (absent and `true` allow, `false` forbids, a schema validates each

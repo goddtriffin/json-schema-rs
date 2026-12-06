@@ -607,7 +607,8 @@ fn a_flattened_externally_tagged_enum_agrees_with_serde_on_one_variant_key() {
     assert_eq!(expected, actual);
 }
 
-/// Every order of `instance`'s keys, as JSON text (its values as `serde_json` writes them).
+/// Every order of `instance`'s top-level keys, as JSON text (its values as `serde_json` writes them,
+/// so nested objects keep their own key order).
 fn every_key_order(instance: &Value) -> Vec<String> {
     let entries: Vec<(&String, &Value)> = instance.as_object().expect("object").iter().collect();
     let mut order: Vec<usize> = (0..entries.len()).collect();

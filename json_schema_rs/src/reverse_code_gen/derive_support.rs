@@ -1380,13 +1380,12 @@ impl Reads {
 /// schema cannot see that order, so the keys are a [`ReverseCodeGenError::FlattenKeyOrder`]. This
 /// is conservative: when the other reader accepts whatever value each variant does (a map of the
 /// variants' payload type), serde accepts either order, but the derive does not compare schemas.
-/// Without another reader the parent decides: one that ignores unknown keys ignores the keys
-/// after the first, so the enum's part requires any of its keys and types each one present
+/// Without another reader the parent decides: one that ignores unknown keys ignores the keys after
+/// the first, so the enum's part requires any of its keys and types each one present
 /// ([`any_variant_key`]), and a `deny_unknown_fields` one rejects them, as the enum's one-key
-/// branches do. An enum nested in a
-/// struct that flattens is the struct's field: the struct's own readers are checked where it is
-/// built, and every reader of this parent sees the enum's keys, since the struct takes none of
-/// them.
+/// branches do. An enum nested in a struct that flattens is the struct's field: the struct's own
+/// readers are checked where it is built, and every reader of this parent sees the enum's keys,
+/// since the struct takes none of them.
 fn report_key_order(
     generator: &mut SchemaGenerator,
     parent: &str,
