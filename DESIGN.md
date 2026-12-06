@@ -3247,7 +3247,8 @@ errors at the attribute.
   so the field has its type's schema, read as the function delegating to the type's `Deserialize`. A
   required `Option<T>` field keeps its `Option` (nullable), as `#[json_schema(required)]` does: no absent key
   stands for `None`. With a default it is stripped like any optional `Option` field, so generated code
-  (`default, deserialize_with = "json_schema_rs::integer::deserialize"`) gives its source schema back.
+  (`default, deserialize_with = "json_schema_rs::integer::deserialize"`) gives its source schema back. The
+  schema then rejects `null`, which serde reads as `None`: the optional `Option` field's known divergence.
 - **`transparent`** is a named newtype of its read field with the container's constraints on top, which
   codegen's constrained newtypes need. The read field is the one serde_derive's `check_transparent` picks:
   not skipped, no field-level `default`, not a `PhantomData` (by its last path segment, as serde matches
