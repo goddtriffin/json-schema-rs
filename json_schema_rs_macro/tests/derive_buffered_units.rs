@@ -10,8 +10,8 @@
 //! target document (`to_value()`) alike.
 
 use json_schema_rs::{
-    GeneratedSchema, JsonSchema, Registry, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
-    SchemaGenerator, TargetDialect, ToJsonSchema,
+    GeneratedSchema, JsonSchema, Registry, ReverseCodeGenError, ReverseCodeGenResult,
+    ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
@@ -1054,11 +1054,11 @@ fn a_resource_read_both_ways_has_a_buffered_definition_without_its_id_beside_it(
     assert_eq!(expected, actual);
 }
 
-/// No position reads the resource as itself, so only its lenient copy is in the document: the
-/// identifier is declared nowhere, as for a resource only ever flattened.
+/// No position reads the resource as itself, but the resource is still emitted with its `$id`
+/// beside the lenient copy, so a `$ref` to its URI resolves.
 #[test]
-fn a_resource_read_only_from_a_buffered_copy_is_only_its_lenient_copy() {
-    let expected: Vec<usize> = vec![0; EVERY_TARGET.len()];
+fn a_resource_read_only_from_a_buffered_copy_still_declares_its_id_once() {
+    let expected: Vec<usize> = vec![1; EVERY_TARGET.len()];
     let actual: Vec<usize> = EVERY_TARGET
         .iter()
         .map(|&target: &TargetDialect| {
@@ -1424,6 +1424,192 @@ fn a_buffered_copy_of_a_resource_or_anchor_adds_no_error_on_openapi_30() {
                 errors(
                     SchemaGenerator::new(generate(inline)).into_root_schema_for::<RootResource>(),
                 ),
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An anchor in the root resource with the name of an anchor inside a resource read from a
+/// buffered copy.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "#a")]
+#[expect(dead_code)]
+struct ClashB {
+    n: u8,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "#a")]
+#[expect(dead_code)]
+struct ClashA {
+    s: String,
+    u: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum ClashU {
+    W(ClashA),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/clash")]
+#[expect(dead_code)]
+struct ClashR {
+    a: ClashA,
+    x: ClashU,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum ClashI {
+    V { r: ClashR },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct ClashRoot {
+    b: ClashB,
+    i: ClashI,
+}
+
+/// The lenient copy of `ClashR` would declare `ClashA`'s anchor `a` in the root resource, which
+/// `ClashB` already declares there, so the position keeps the resource's own `$ref` (read
+/// strictly) and the document is valid.
+#[test]
+fn a_buffered_copy_that_would_redeclare_an_anchor_falls_back_to_the_resource() {
+    let a = |s: Value| json!({"s": s, "u": null});
+    let root = |n: Value, s: Value| json!({"b": {"n": n}, "i": {"t": "V", "r": {"a": a(s.clone()), "x": a(s)}}});
+    let instances: Vec<Value> = vec![
+        root(json!(1), json!("x")),
+        root(json!(256), json!("x")),
+        root(json!(1), json!(1)),
+        json!({"b": {"n": 1}, "i": {"t": "V", "r": {"a": a(json!("x"))}}}),
+    ];
+    assert_agrees_and_resolves::<ClashRoot>(&ReverseCodeGenSettings::default(), &instances);
+    assert!(
+        !definition_names::<ClashRoot>().contains(&"ClashRBuffered".to_string()),
+        "the position falls back to the resource"
+    );
+}
+
+/// A hand-written type whose schema is a `$ref` to `ReferredResource`'s absolute URI; serde
+/// reads it as that resource.
+#[derive(Deserialize)]
+#[expect(dead_code)]
+struct RefersByUri {
+    u: (),
+}
+
+impl ToJsonSchema for RefersByUri {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(
+            serde_json::from_value::<JsonSchema>(json!({"$ref": "https://example.com/ur"}))
+                .expect("valid schema"),
+        )
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/ur")]
+#[expect(dead_code)]
+struct ReferredResource {
+    u: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsReferredResource {
+    V { r: ReferredResource },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsUriRef {
+    k: RefersByUri,
+    i: TagsReferredResource,
+}
+
+/// Every position derive builds uses the lenient copy, but the resource is still emitted with
+/// its `$id`, so a hand-written `$ref` to its URI resolves.
+#[test]
+fn an_absolute_ref_to_a_resource_read_only_buffered_resolves() {
+    let instances: Vec<Value> = [json!(null), json!({}), json!([])]
+        .into_iter()
+        .flat_map(|unit: Value| {
+            [
+                json!({"k": {"u": null}, "i": {"t": "V", "r": {"u": unit.clone()}}}),
+                json!({"k": {"u": unit}, "i": {"t": "V", "r": {"u": null}}}),
+            ]
+        })
+        .collect();
+    assert_agrees_and_resolves::<HoldsUriRef>(&ReverseCodeGenSettings::default(), &instances);
+}
+
+/// A hand-written type whose schema is an error.
+#[derive(Deserialize)]
+struct Broken;
+
+/// The error `Broken` returns.
+fn broken_error() -> ReverseCodeGenError {
+    ReverseCodeGenError::InvalidResourceId {
+        schema_id: "Broken".to_string(),
+        id: "broken".to_string(),
+        reason: "test".to_string(),
+    }
+}
+
+impl ToJsonSchema for Broken {
+    fn json_schema() -> ReverseCodeGenResult {
+        Err(vec![broken_error()])
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/broken")]
+#[expect(dead_code)]
+struct HoldsBroken {
+    b: Broken,
+    u: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsHoldsBroken {
+    V { r: HoldsBroken },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsBrokenBothWays {
+    d: HoldsBroken,
+    i: TagsHoldsBroken,
+}
+
+/// The copies built for a buffered position report no error of their own: each error is
+/// reported once.
+#[test]
+fn a_resource_read_both_ways_reports_each_error_once() {
+    let expected: Vec<Result<(), Vec<ReverseCodeGenError>>> = vec![Err(vec![broken_error()]); 4];
+    let actual: Vec<Result<(), Vec<ReverseCodeGenError>>> = [false, true]
+        .into_iter()
+        .flat_map(|inline_subschemas: bool| {
+            let settings = ReverseCodeGenSettings {
+                inline_subschemas,
+                ..ReverseCodeGenSettings::default()
+            };
+            [
+                SchemaGenerator::new(settings.clone())
+                    .into_root_schema_for::<HoldsBrokenBothWays>()
+                    .map(|_| ()),
+                SchemaGenerator::new(settings)
+                    .into_root_schema_for::<TagsHoldsBroken>()
+                    .map(|_| ()),
             ]
         })
         .collect();
