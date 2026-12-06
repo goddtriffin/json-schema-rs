@@ -1512,6 +1512,28 @@ fn field_required(
     })
 }
 
+/// The `Positional` of `field`: how serde reads it as an element of a struct variant's sequence.
+/// `stripped_option` is whether the field is written `Option` and has its inner type's own schema.
+fn positional_spec(
+    field: &Field,
+    stripped_option: bool,
+    container_default: bool,
+) -> SynResult<TokenStream2> {
+    let support: TokenStream2 = support();
+    let serde_default: bool = container_default || serde_has(&field.attrs, "default")?;
+    // serde reads `null` as `None` through `Option`'s own `Deserialize`, which a
+    // `deserialize_with` or `with` replaces.
+    let stripped_option: bool = stripped_option
+        && !serde_has(&field.attrs, "deserialize_with")?
+        && !serde_has(&field.attrs, "with")?;
+    Ok(quote! {
+        #support::Positional {
+            stripped_option: #stripped_option,
+            serde_default: #serde_default,
+        }
+    })
+}
+
 /// The constant `FieldSpec` expression of one (non-flattened) named field of type `name`.
 ///
 /// A field is optional when serde fills it in when absent: its type reads an absent key
@@ -1542,6 +1564,8 @@ fn field_spec(
     let own_schema: bool = schema_with.is_none() && with.is_none();
     let required: TokenStream2 =
         field_required(name, field, is_required, container_default, own_schema)?;
+    let positional: TokenStream2 =
+        positional_spec(field, strip_option && own_schema, container_default)?;
     let schema_fn: TokenStream2 = if let Some(path) = schema_with {
         let path: syn::ExprPath = syn::parse_str(&path).map_err(|error: Error| {
             Error::new_spanned(
@@ -1608,6 +1632,7 @@ fn field_spec(
             aliases: &[#(#aliases),*],
             schema: #schema_fn,
             required: #required,
+            positional: #positional,
             doc: &[#(#doc),*],
             minimum: #minimum,
             maximum: #maximum,

@@ -7,9 +7,9 @@
 
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, ToJsonSchema, TwinKey,
-    declares_identifier, escape_pointer_token, parse_provisional_ref, pointer_to_fragment,
-    provisional_ref, raw_declares_identifier, resource_uri,
+    HiddenKeys, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, TargetDialect,
+    ToJsonSchema, TwinKey, declares_identifier, escape_pointer_token, parse_provisional_ref,
+    pointer_to_fragment, provisional_ref, raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
@@ -191,6 +191,18 @@ impl DefaultLiteral {
     }
 }
 
+/// How serde reads a field as an element of a positional sequence, where it cannot be absent
+/// except at the end.
+#[derive(Debug, Clone, Copy)]
+pub struct Positional {
+    /// Whether the field is written `Option` and has its inner type's schema (see
+    /// [`FieldSpec::schema`]): serde reads `null` as `None`.
+    pub stripped_option: bool,
+    /// `#[serde(default)]` on the field or its container: serde fills the field in when the
+    /// sequence ends before it.
+    pub serde_default: bool,
+}
+
 /// One property of a derived struct: its key, its type's schema and the field's attributes.
 ///
 /// Each attribute that is present replaces the corresponding keyword of the type's schema;
@@ -206,6 +218,9 @@ pub struct FieldSpec {
     /// Whether the field is required: its key is in `required`, or, for an aliased field,
     /// exactly one of its names is present.
     pub required: bool,
+    /// How serde reads the field as an element of the sequence a struct variant is also read
+    /// from (see [`positional_schema`]).
+    pub positional: Positional,
     /// The field's `///` doc lines, as written (see [`doc_description`]).
     pub doc: &'static [&'static str],
     /// `#[json_schema(minimum = N)]`.
@@ -2699,26 +2714,12 @@ fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonS
 
 /// An array of exactly `items.len()` values, each matching the schema at its position.
 pub fn tuple_schema(generator: &mut SchemaGenerator, items: &[SchemaFn]) -> JsonSchema {
-    let prefix: Vec<serde_json::Value> = items
+    let items: Vec<JsonSchema> = items
         .iter()
-        .map(|item: &SchemaFn| {
-            serde_json::to_value(Schema::from(item(generator)))
-                .unwrap_or(serde_json::Value::Bool(true))
-        })
+        .map(|item: &SchemaFn| item(generator))
         .collect();
-    let len: u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    let mut schema: JsonSchema = JsonSchema {
-        type_: Some(JsonType::Array.into()),
-        min_items: Some(len),
-        max_items: Some(len),
-        ..JsonSchema::default()
-    };
-    if !prefix.is_empty() {
-        schema
-            .extensions
-            .insert("prefixItems".to_string(), serde_json::Value::Array(prefix));
-    }
-    schema
+    let len: usize = items.len();
+    sequence_schema(items, len)
 }
 
 /// An object with exactly the one key `key`, whose value matches `value`.
@@ -2749,7 +2750,10 @@ fn external_branch(
         unit_names.extend(variant_names(variant));
         return None;
     }
-    let payload: JsonSchema = payload_schema(generator, variant.shape);
+    let mut payload: JsonSchema = payload_schema(generator, variant.shape);
+    if spec.flattened {
+        payload = buffered_external_payload(payload, variant.shape, generator.settings.target());
+    }
     if variant.aliases.is_empty() {
         return Some(single_key_object(variant.name, payload));
     }
@@ -2762,6 +2766,96 @@ fn external_branch(
         one_of: Some(branches),
         ..JsonSchema::default()
     })
+}
+
+/// The payload `payload` of an externally tagged variant of shape `shape`, as serde reads it from
+/// a buffered copy (under `#[serde(flatten)]`, or as an internally tagged newtype's payload).
+///
+/// serde's `ContentDeserializer` reads a unit (a unit variant, a `()` payload) from an empty map
+/// as well as from `null`, and a struct variant without flattened fields from the sequence of its
+/// fields in order as well as from a map ([`positional_schema`]). Any other payload is read as
+/// it is from the text. A payload type with a `$ref` schema (a unit struct) keeps it: its
+/// definition also serves the positions serde reads directly.
+///
+/// `target` (`OpenAPI` 3.0) that cannot describe the positional array keeps a struct variant's
+/// object only, stricter than serde, rather than failing on `prefixItems`.
+fn buffered_external_payload(
+    payload: JsonSchema,
+    shape: VariantShape,
+    target: TargetDialect,
+) -> JsonSchema {
+    match shape {
+        VariantShape::Unit | VariantShape::Newtype { .. } if is_plain_null(&payload) => {
+            JsonSchema {
+                type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
+                additional_properties: Some(Schema::Bool(false)),
+                ..payload
+            }
+        }
+        VariantShape::Struct(object)
+            if object.flattens.is_empty() && target != TargetDialect::OpenApi30 =>
+        {
+            let positional: JsonSchema = positional_schema(&object, &payload);
+            JsonSchema {
+                any_of: Some(vec![Schema::from(payload), Schema::from(positional)]),
+                ..JsonSchema::default()
+            }
+        }
+        _ => payload,
+    }
+}
+
+/// The sequence serde reads the struct (or struct variant) `object` from, positionally: one
+/// element per field in declaration order, matching the schema of its property in `body` (the
+/// object's schema), `null` too for a field written `Option` (`None`, as the element cannot be
+/// absent). Trailing fields with `#[serde(default)]` may be left out; serde rejects extra
+/// elements. A struct with flattened fields reads only a map.
+fn positional_schema(object: &ObjectSpec, body: &JsonSchema) -> JsonSchema {
+    let elements: Vec<JsonSchema> = object
+        .fields
+        .iter()
+        .map(|field: &FieldSpec| {
+            let element: JsonSchema = match body.properties.get(field.key) {
+                Some(Schema::Object(element)) => (**element).clone(),
+                Some(Schema::Bool(true)) | None => JsonSchema::default(),
+                Some(Schema::Bool(false)) => never_schema(),
+            };
+            if field.positional.stripped_option {
+                super::nullable(element)
+            } else {
+                element
+            }
+        })
+        .collect();
+    let min_items: usize = object
+        .fields
+        .iter()
+        .rposition(|field: &FieldSpec| !field.positional.serde_default)
+        .map_or(0, |last: usize| last + 1);
+    sequence_schema(elements, min_items)
+}
+
+/// An array of `items` in order, of at least `min_items` and at most `items.len()` elements.
+fn sequence_schema(items: Vec<JsonSchema>, min_items: usize) -> JsonSchema {
+    let prefix: Vec<serde_json::Value> = items
+        .into_iter()
+        .map(|item: JsonSchema| {
+            serde_json::to_value(Schema::from(item)).unwrap_or(serde_json::Value::Bool(true))
+        })
+        .collect();
+    let len: u64 = u64::try_from(prefix.len()).unwrap_or(u64::MAX);
+    let mut schema: JsonSchema = JsonSchema {
+        type_: Some(JsonType::Array.into()),
+        min_items: Some(u64::try_from(min_items).unwrap_or(u64::MAX)),
+        max_items: Some(len),
+        ..JsonSchema::default()
+    };
+    if !prefix.is_empty() {
+        schema
+            .extensions
+            .insert("prefixItems".to_string(), serde_json::Value::Array(prefix));
+    }
+    schema
 }
 
 /// A variant's serde name and its aliases, as JSON strings.
@@ -2940,12 +3034,13 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
-        NumberLiteral, ObjectSpec, VariantClosure, VariantKeys, VariantReads, any_variant_key,
-        doc_description, enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
-        object_properties, object_schema, value_enum_keywords,
+        NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
+        VariantShape, any_variant_key, buffered_external_payload, doc_description,
+        enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
+        object_properties, object_schema, positional_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
-    use crate::reverse_code_gen::SchemaGenerator;
+    use crate::reverse_code_gen::{SchemaGenerator, TargetDialect};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3004,6 +3099,10 @@ mod tests {
         aliases: &[],
         schema: base_schema,
         required: false,
+        positional: Positional {
+            stripped_option: false,
+            serde_default: false,
+        },
         doc: &[],
         minimum: None,
         maximum: None,
@@ -3886,6 +3985,243 @@ mod tests {
         let expected: FlattenedKeys = FlattenedKeys::NONE;
         let actual: FlattenedKeys =
             enum_flattened_keys(&mut KeyWalk::default(), "E", VARIANTS, &[]);
+        assert_eq!(expected, actual);
+    }
+
+    /// A field with `#[serde(default)]`.
+    const DEFAULTED: Positional = Positional {
+        stripped_option: false,
+        serde_default: true,
+    };
+
+    /// An integer field `key`, with no attributes.
+    const fn integer_field(key: &'static str) -> FieldSpec {
+        FieldSpec {
+            key,
+            schema: integer_schema,
+            ..PLAIN
+        }
+    }
+
+    /// The positional schema of a struct variant `D` of `fields`, against its object schema.
+    fn positional(fields: &'static [FieldSpec]) -> JsonSchema {
+        let object: ObjectSpec = ObjectSpec {
+            name: "E::D",
+            fields,
+            flattens: &[],
+            denies: false,
+        };
+        let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
+        positional_schema(&object, &body)
+    }
+
+    fn integer() -> serde_json::Value {
+        serde_json::json!({"type": "integer"})
+    }
+
+    #[test]
+    fn positional_schema_requires_every_field_in_order_and_no_more() {
+        static FIELDS: [FieldSpec; 2] = [integer_field("x"), integer_field("y")];
+        let expected: serde_json::Value = serde_json::json!({
+            "type": "array",
+            "prefixItems": [integer(), integer()],
+            "minItems": 2,
+            "maxItems": 2
+        });
+        let actual: serde_json::Value =
+            serde_json::to_value(Schema::from(positional(&FIELDS))).expect("value");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn positional_schema_of_an_option_field_accepts_null() {
+        static FIELDS: [FieldSpec; 1] = [FieldSpec {
+            positional: Positional {
+                stripped_option: true,
+                serde_default: false,
+            },
+            ..integer_field("y")
+        }];
+        let expected: serde_json::Value = serde_json::json!([{"type": ["integer", "null"]}]);
+        let actual: serde_json::Value = positional(&FIELDS).extensions["prefixItems"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn positional_schema_of_a_field_not_written_option_rejects_null() {
+        static FIELDS: [FieldSpec; 1] = [integer_field("y")];
+        let expected: serde_json::Value = serde_json::json!([{"type": "integer"}]);
+        let actual: serde_json::Value = positional(&FIELDS).extensions["prefixItems"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn positional_schema_may_leave_out_trailing_defaulted_fields() {
+        static FIELDS: [FieldSpec; 3] = [
+            FieldSpec {
+                positional: DEFAULTED,
+                ..integer_field("x")
+            },
+            integer_field("y"),
+            FieldSpec {
+                positional: DEFAULTED,
+                ..integer_field("z")
+            },
+        ];
+        let expected: (Option<u64>, Option<u64>) = (Some(2), Some(3));
+        let schema: JsonSchema = positional(&FIELDS);
+        let actual: (Option<u64>, Option<u64>) = (schema.min_items, schema.max_items);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn positional_schema_of_only_defaulted_fields_accepts_an_empty_array() {
+        static FIELDS: [FieldSpec; 1] = [FieldSpec {
+            positional: DEFAULTED,
+            ..integer_field("x")
+        }];
+        let expected: (Option<u64>, Option<u64>) = (Some(0), Some(1));
+        let schema: JsonSchema = positional(&FIELDS);
+        let actual: (Option<u64>, Option<u64>) = (schema.min_items, schema.max_items);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn positional_schema_of_no_fields_is_an_empty_array() {
+        let expected: serde_json::Value =
+            serde_json::json!({"type": "array", "minItems": 0, "maxItems": 0});
+        let actual: serde_json::Value =
+            serde_json::to_value(Schema::from(positional(&[]))).expect("value");
+        assert_eq!(expected, actual);
+    }
+
+    fn null_schema() -> JsonSchema {
+        JsonSchema {
+            type_: Some(JsonType::Null.into()),
+            ..JsonSchema::default()
+        }
+    }
+
+    #[test]
+    fn buffered_unit_payload_is_null_or_an_empty_object() {
+        let expected: serde_json::Value =
+            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
+        let actual: serde_json::Value =
+            serde_json::to_value(Schema::from(buffered_external_payload(
+                null_schema(),
+                VariantShape::Unit,
+                TargetDialect::Draft202012,
+            )))
+            .expect("value");
+        assert_eq!(expected, actual);
+    }
+
+    fn unit_type_schema(_generator: &mut SchemaGenerator) -> JsonSchema {
+        null_schema()
+    }
+
+    #[test]
+    fn buffered_newtype_payload_of_a_null_type_is_null_or_an_empty_object() {
+        let expected: serde_json::Value =
+            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
+        let actual: serde_json::Value =
+            serde_json::to_value(Schema::from(buffered_external_payload(
+                null_schema(),
+                VariantShape::Newtype {
+                    schema: unit_type_schema,
+                    flattened: unit_type_schema,
+                },
+                TargetDialect::Draft202012,
+            )))
+            .expect("value");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_newtype_payload_of_another_type_is_unchanged() {
+        let expected: JsonSchema = JsonSchema {
+            type_: Some(JsonType::Integer.into()),
+            ..JsonSchema::default()
+        };
+        let actual: JsonSchema = buffered_external_payload(
+            expected.clone(),
+            VariantShape::Newtype {
+                schema: integer_schema,
+                flattened: integer_schema,
+            },
+            TargetDialect::Draft202012,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_struct_payload_is_the_object_or_its_fields_in_order() {
+        static FIELDS: [FieldSpec; 1] = [integer_field("x")];
+        let object: ObjectSpec = ObjectSpec {
+            name: "E::D",
+            fields: &FIELDS,
+            flattens: &[],
+            denies: false,
+        };
+        let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
+        let expected: JsonSchema = JsonSchema {
+            any_of: Some(vec![
+                Schema::from(body.clone()),
+                Schema::from(positional_schema(&object, &body)),
+            ]),
+            ..JsonSchema::default()
+        };
+        let actual: JsonSchema = buffered_external_payload(
+            body,
+            VariantShape::Struct(object),
+            TargetDialect::Draft202012,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_struct_payload_with_a_flattened_field_is_unchanged() {
+        static FIELDS: [FieldSpec; 1] = [integer_field("x")];
+        let object: ObjectSpec = ObjectSpec {
+            name: "E::D",
+            fields: &FIELDS,
+            flattens: FIRST_OF_A_OR_B,
+            denies: false,
+        };
+        let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
+        let expected: JsonSchema = body.clone();
+        let actual: JsonSchema = buffered_external_payload(
+            body,
+            VariantShape::Struct(object),
+            TargetDialect::Draft202012,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_struct_payload_on_openapi_3_0_is_the_object_only() {
+        static FIELDS: [FieldSpec; 1] = [integer_field("x")];
+        let object: ObjectSpec = ObjectSpec {
+            name: "E::D",
+            fields: &FIELDS,
+            flattens: &[],
+            denies: false,
+        };
+        let body: JsonSchema = object_schema(&mut SchemaGenerator::default(), &object);
+        let expected: JsonSchema = body.clone();
+        let actual: JsonSchema =
+            buffered_external_payload(body, VariantShape::Struct(object), TargetDialect::OpenApi30);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn buffered_unit_payload_on_openapi_3_0_is_still_null_or_an_empty_object() {
+        let expected: serde_json::Value =
+            serde_json::json!({"type": ["null", "object"], "additionalProperties": false});
+        let actual: serde_json::Value = serde_json::to_value(Schema::from(
+            buffered_external_payload(null_schema(), VariantShape::Unit, TargetDialect::OpenApi30),
+        ))
+        .expect("value");
         assert_eq!(expected, actual);
     }
 }

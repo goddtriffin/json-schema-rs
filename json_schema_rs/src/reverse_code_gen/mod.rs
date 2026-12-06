@@ -4898,7 +4898,7 @@ fn null_schema() -> JsonSchema {
 /// `oneOf`, any of which would still reject `null`) gets `null` added to its type set. The empty
 /// schema already accepts `null` and is returned unchanged. Any other schema becomes
 /// `{"anyOf": [schema, {"type": "null"}]}`.
-fn nullable(schema: JsonSchema) -> JsonSchema {
+pub(super) fn nullable(schema: JsonSchema) -> JsonSchema {
     if schema == JsonSchema::default() {
         return schema;
     }
@@ -16532,6 +16532,10 @@ mod tests {
             aliases: &[],
             schema,
             required: false,
+            positional: derive_support::Positional {
+                stripped_option: false,
+                serde_default: false,
+            },
             doc: &[],
             minimum: None,
             maximum: None,

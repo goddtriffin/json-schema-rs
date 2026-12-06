@@ -3445,6 +3445,15 @@ Serde's representations, variants in declaration order.
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
   because its definition also serves the positions serde reads directly, where an integer is an error.
+- **Buffered externally tagged payloads.** The flattened view of an externally tagged enum (under
+  `#[serde(flatten)]`, or as an internally tagged payload) types its payloads as serde reads them from a
+  buffered copy: a unit variant or a `()` payload is `null` or `{}`, and a struct variant without flattened
+  fields is its object or the array of its fields in declaration order (an `Option` field may be `null`;
+  trailing `#[serde(default)]` fields may be left out; no extra elements). A payload with a `$ref` (a unit
+  struct) keeps it, for the reason above. Read directly, a unit is `null` only. OpenAPI 3.0 cannot describe the
+  array, so there a struct variant keeps only its object, stricter than serde (the array form is not modeled
+  outside the flattened view either); a tuple variant still reports `prefixItems`. Rejected: the positional
+  array for every struct, which serde also reads directly (it would double every derived object's schema).
 - **Wrapped payloads.** A newtype or transparent struct has its field's flattened schema under
   `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.
   An `Option` there has its inner type's: what serde reads is an object, never `null`. It has its keys too, so
