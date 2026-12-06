@@ -482,3 +482,82 @@ fn a_flattened_externally_tagged_enum_on_openapi_30_agrees_with_serde_except_on_
         (actual, serde)
     );
 }
+
+fn read_option<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+/// Reads `Option<u8>` through `Option`'s own `Deserialize`.
+mod plain_option {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u8>, D::Error> {
+        super::read_option(deserializer)
+    }
+}
+
+/// An externally tagged enum whose struct variants read an `Option` field through a function.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ReadWith {
+    W {
+        x: u8,
+        #[serde(deserialize_with = "read_option")]
+        y: Option<u8>,
+    },
+    V {
+        x: u8,
+        #[serde(with = "plain_option")]
+        y: Option<u8>,
+    },
+    E {
+        x: u8,
+        #[serde(default, deserialize_with = "read_option")]
+        y: Option<u8>,
+    },
+}
+
+/// A parent flattening [`ReadWith`] beside its own `p`.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlatteningReadWith {
+    p: u8,
+    #[serde(flatten)]
+    read_with: ReadWith,
+}
+
+#[test]
+fn a_flattened_struct_variant_reading_an_option_through_a_function_agrees_with_serde() {
+    // A defaulted `y` (`E`) is optional with `u8`'s schema, like a plain `Option` field: its map
+    // form rejects `null`, which only the absent key stands for (DESIGN.md), so it is left out.
+    let instances: Vec<Value> = ["W", "V", "E"]
+        .into_iter()
+        .flat_map(|variant: &str| {
+            [
+                json!({"x": 1, "y": null}),
+                json!({"x": 1, "y": 2}),
+                json!({"x": 1}),
+                json!({"x": 1, "y": "s"}),
+                json!([1, null]),
+                json!([1, 2]),
+                json!([1]),
+                json!([1, "s"]),
+            ]
+            .map(|payload: Value| json!({"p": 1, variant: payload}))
+        })
+        .filter(|instance: &Value| instance["E"].get("y") != Some(&Value::Null))
+        .collect();
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts::<FlatteningReadWith>(&EVERY_TARGET, &instances);
+    let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        schema_verdicts::<FlatteningReadWith>(&EVERY_TARGET, &instances);
+    assert_eq!(expected, actual);
+    // serde reads `null` through the function, and requires `y` without a default.
+    let accepted: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| FlatteningReadWith::deserialize(instance).is_ok())
+        .collect();
+    let read: [bool; 8] = [true, true, false, false, true, true, false, false];
+    let defaulted: [bool; 7] = [true, true, false, true, true, true, false];
+    assert_eq!([&read[..], &read[..], &defaulted[..]].concat(), accepted);
+}

@@ -36,8 +36,8 @@ fn generated<T: ToJsonSchema>(target: TargetDialect) -> GeneratedSchema {
     .expect("schema")
 }
 
-/// Asserts that serde reads `T` from `instances` as `expected` says, and that the document of
-/// `T` accepts the same ones on every target.
+/// Asserts that serde reads `T` from `instances` as `expected` says, and that the model
+/// (`schema()`) and the document (`to_value()`) of `T` accept the same ones on every target.
 fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(
     instances: &[Value],
     expected: &[bool],
@@ -48,13 +48,17 @@ fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(
         .collect();
     assert_eq!(expected, serde.as_slice(), "serde's verdicts");
     for target in EVERY_TARGET {
-        let text: String = generated::<T>(target).to_value().to_string();
-        let schema: Schema = Schema::try_from(text.as_str()).expect("parse");
-        let actual: Vec<bool> = instances
-            .iter()
-            .map(|instance: &Value| json_schema_rs::validate(&schema, instance).is_ok())
-            .collect();
-        assert_eq!(serde, actual, "{target:?}: {text}");
+        let generated: GeneratedSchema = generated::<T>(target);
+        let model: Schema = Schema::from(generated.schema().clone());
+        let text: String = generated.to_value().to_string();
+        let document: Schema = Schema::try_from(text.as_str()).expect("parse");
+        for (kind, schema) in [("model", &model), ("document", &document)] {
+            let actual: Vec<bool> = instances
+                .iter()
+                .map(|instance: &Value| json_schema_rs::validate(schema, instance).is_ok())
+                .collect();
+            assert_eq!(serde, actual, "{target:?} {kind}: {text}");
+        }
     }
 }
 
@@ -167,6 +171,31 @@ fn read_nullable<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Nullable<
     Nullable::deserialize(deserializer)
 }
 
+fn read_plain_option<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+/// Reads `Option<u8>` through `Option`'s own `Deserialize`.
+mod plain_option {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u8>, D::Error> {
+        super::read_plain_option(deserializer)
+    }
+}
+
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `serialize_with` signature"
+)]
+fn write_plain_option<S: serde::Serializer>(
+    value: &Option<u8>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(value, serializer)
+}
+
 mod boxed_option {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -227,6 +256,34 @@ agrees!(
     a_deserialize_with_nullable_is_required,
     #[serde(deserialize_with = "read_nullable")]
     Nullable<u8>,
+    REQUIRED
+);
+agrees!(
+    a_deserialize_with_option_is_required_and_nullable,
+    #[serde(deserialize_with = "read_plain_option")]
+    Option<u8>,
+    REQUIRED
+);
+agrees!(
+    a_with_option_is_required_and_nullable,
+    #[serde(with = "plain_option")]
+    Option<u8>,
+    REQUIRED
+);
+agrees!(
+    a_deserialize_with_option_skipped_when_none_is_required_and_nullable,
+    #[serde(
+        deserialize_with = "read_plain_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    Option<u8>,
+    REQUIRED
+);
+agrees!(
+    a_deserialize_with_required_option_is_required_and_nullable,
+    #[serde(deserialize_with = "read_plain_option")]
+    #[json_schema(required)]
+    Option<u8>,
     REQUIRED
 );
 agrees!(
@@ -393,4 +450,148 @@ fn openapi_30_writes_a_boxed_option_as_an_optional_nullable() {
     });
     let actual: Value = generated::<BoxedOption>(TargetDialect::OpenApi30).to_value();
     assert_eq!(expected, actual);
+}
+
+#[derive(serde::Serialize, Deserialize, ToJsonSchema)]
+struct PlainOption {
+    a: Option<u8>,
+}
+
+#[derive(serde::Serialize, Deserialize, ToJsonSchema)]
+struct WrittenWith {
+    #[serde(serialize_with = "write_plain_option")]
+    a: Option<u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DefaultReadWith {
+    #[serde(default, deserialize_with = "read_plain_option")]
+    a: Option<u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct DefaultWith {
+    #[serde(default, with = "plain_option")]
+    a: Option<u8>,
+}
+
+#[derive(Default, Deserialize, ToJsonSchema)]
+#[serde(default)]
+struct ContainerDefault {
+    #[serde(deserialize_with = "read_plain_option")]
+    a: Option<u8>,
+}
+
+/// Asserts that `T`'s properties and required keys are [`PlainOption`]'s.
+fn assert_plain_option<T: ToJsonSchema>() {
+    let expected: JsonSchema = PlainOption::json_schema().expect("schema");
+    let actual: JsonSchema = T::json_schema().expect("schema");
+    assert_eq!(
+        (expected.properties, expected.required),
+        (actual.properties, actual.required)
+    );
+}
+
+#[test]
+fn serialize_with_leaves_an_option_optional_with_its_inner_schema() {
+    assert_plain_option::<WrittenWith>();
+}
+
+/// A default makes the field optional, so an absent key stands for `None`, as for a plain
+/// `Option` field (`json_schema_rs::integer::deserialize` in generated code reads this way).
+#[test]
+fn a_defaulted_deserialize_with_option_is_optional_with_its_inner_schema() {
+    assert_plain_option::<DefaultReadWith>();
+    assert_plain_option::<DefaultWith>();
+    assert_plain_option::<ContainerDefault>();
+}
+
+#[test]
+fn a_defaulted_deserialize_with_option_agrees_with_serde_except_on_null() {
+    let instances: [Value; 3] = [json!({}), json!({"a": 1}), json!({"a": "1"})];
+    let expected: [bool; 3] = [true, true, false];
+    assert_agrees::<DefaultReadWith>(&instances, &expected);
+    assert_agrees::<DefaultWith>(&instances, &expected);
+    assert_agrees::<ContainerDefault>(&instances, &expected);
+}
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ReadWithVariants {
+    Struct {
+        #[serde(deserialize_with = "read_plain_option")]
+        a: Option<u8>,
+        #[serde(with = "plain_option")]
+        b: Option<u8>,
+    },
+}
+
+#[test]
+fn a_deserialize_with_option_in_a_struct_variant_is_required_and_nullable() {
+    assert_agrees::<ReadWithVariants>(
+        &[
+            json!({"Struct": {"a": null, "b": null}}),
+            json!({"Struct": {"a": 1, "b": 2}}),
+            json!({"Struct": {"a": 1}}),
+            json!({"Struct": {"b": 1}}),
+            json!({"Struct": {}}),
+        ],
+        &[true, true, false, false, false],
+    );
+}
+
+#[derive(json_schema_rs_macro::Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OurReadWith {
+    #[serde(deserialize_with = "read_plain_option")]
+    a: Option<u8>,
+    #[serde(default, deserialize_with = "read_plain_option")]
+    b: Option<u8>,
+}
+
+#[test]
+fn our_deserialize_derive_reads_a_deserialize_with_option_the_same() {
+    assert_agrees::<OurReadWith>(
+        &[
+            json!({"a": null}),
+            json!({"a": 1, "b": 2}),
+            json!({"a": null, "b": 2}),
+            json!({}),
+            json!({"b": 1}),
+        ],
+        &[true, true, true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Inner {
+    x: u8,
+}
+
+fn read_inner<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Inner>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattenedReadWith {
+    p: u8,
+    #[serde(flatten, deserialize_with = "read_inner")]
+    inner: Option<Inner>,
+}
+
+#[test]
+fn a_flattened_deserialize_with_option_agrees_with_serde() {
+    assert_agrees::<FlattenedReadWith>(
+        &[
+            json!({"p": 1}),
+            json!({"p": 1, "x": 2}),
+            json!({"p": 1, "x": null}),
+            json!({"p": 1, "x": "2"}),
+            json!({"x": 2}),
+        ],
+        &[true, true, true, true, false],
+    );
 }

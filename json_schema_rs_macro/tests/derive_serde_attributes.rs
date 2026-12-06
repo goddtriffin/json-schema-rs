@@ -496,14 +496,14 @@ fn nullable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<
 }
 
 #[test]
-fn field_default_is_optional_and_custom_deserializer_option_is_required() {
+fn field_default_is_optional_and_custom_deserializer_option_is_required_and_nullable() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
             "count": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX },
             "defaulted": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX },
-            "custom": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }
+            "custom": { "type": ["integer", "null"], "minimum": i32::MIN, "maximum": i32::MAX }
         },
         "required": ["custom"]
     })));
@@ -515,6 +515,7 @@ fn field_default_is_optional_and_custom_deserializer_option_is_required() {
 fn field_defaults_schema_agrees_with_serde() {
     let instances: Vec<serde_json::Value> = vec![
         serde_json::json!({"custom": 1}),
+        serde_json::json!({"custom": null}),
         serde_json::json!({"custom": 1, "count": 2, "defaulted": 3}),
         serde_json::json!({}),
         serde_json::json!({"count": 2}),
