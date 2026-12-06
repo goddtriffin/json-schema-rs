@@ -1051,8 +1051,8 @@ fn an_optional_or_optionally_keyed_reader_of_a_multi_variant_external_enums_key_
     assert_eq!(expected, actual);
 }
 
-// A reader before the enum that takes nothing (a struct that flattens) still reads the key the
-// enum leaves.
+// A reader before the enum that takes nothing (a struct that flattens) reads every key before
+// the enum takes one, in either order.
 #[derive(Deserialize, ToJsonSchema)]
 #[expect(dead_code)]
 struct FlatteningKBesideExternalKOrJ {
@@ -1062,12 +1062,72 @@ struct FlatteningKBesideExternalKOrJ {
     external: ExternalKOrJ,
 }
 
+// A map before the enum likewise reads every key first.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct MapBesideExternalKOrJ {
+    #[serde(flatten)]
+    rest: BTreeMap<String, u8>,
+    #[serde(flatten)]
+    external: ExternalKOrJ,
+}
+
 #[test]
-fn an_earlier_reader_of_a_multi_variant_external_enums_key_is_a_key_order_error() {
-    let expected: Vec<Vec<ReverseCodeGenError>> =
-        key_order_on_every_target("FlatteningKBesideExternalKOrJ", "external", &["k"]);
-    let actual: Vec<Vec<ReverseCodeGenError>> =
-        errors_on_every_target::<FlatteningKBesideExternalKOrJ>();
+fn an_earlier_reader_of_a_multi_variant_external_enums_key_is_no_key_order_error() {
+    let expected: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![vec![vec![]; EVERY_TARGET.len()]; 2];
+    let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
+        errors_on_every_target::<FlatteningKBesideExternalKOrJ>(),
+        errors_on_every_target::<MapBesideExternalKOrJ>(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// Whether serde reads `T` from each text, and from the text with its two keys swapped.
+fn serde_in_either_order<T: for<'de> Deserialize<'de>>(texts: &[[&str; 2]]) -> Vec<[bool; 2]> {
+    texts
+        .iter()
+        .map(|pair: &[&str; 2]| pair.map(|text: &str| serde_json::from_str::<T>(text).is_ok()))
+        .collect()
+}
+
+// serde gives an earlier reader every key, so only the enum's own choice of key decides; the
+// parent ignores the key after the first, and the schema types each one present (see
+// `any_variant_key`), stricter than serde where the key after the first holds a value its
+// variant rejects.
+#[test]
+fn serde_reads_a_multi_variant_external_enum_after_an_earlier_reader_in_either_order() {
+    let texts: [[&str; 2]; 3] = [
+        [r#"{"k": 1, "J": 1}"#, r#"{"J": 1, "k": 1}"#],
+        [r#"{"k": "s", "J": 1}"#, r#"{"J": 1, "k": "s"}"#],
+        [r#"{"J": "s"}"#, r#"{"J": "s"}"#],
+    ];
+    let expected: Vec<Vec<[bool; 2]>> = vec![
+        vec![[true, true], [false, false], [false, false]],
+        vec![[true, true], [false, false], [false, false]],
+    ];
+    let actual: Vec<Vec<[bool; 2]>> = vec![
+        serde_in_either_order::<FlatteningKBesideExternalKOrJ>(&texts),
+        serde_in_either_order::<MapBesideExternalKOrJ>(&texts),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_earlier_reader_of_a_multi_variant_external_enums_key_agrees_with_serde() {
+    let instances: [Value; 4] = [
+        json!({"k": 1, "J": 1}),
+        json!({"k": "s", "J": 1}),
+        json!({"J": "s"}),
+        json!({}),
+    ];
+    let expected: Vec<Vec<[Vec<bool>; 2]>> = vec![
+        serde_verdicts::<FlatteningKBesideExternalKOrJ>(&instances),
+        serde_verdicts::<MapBesideExternalKOrJ>(&instances),
+    ];
+    let actual: Vec<Vec<[Vec<bool>; 2]>> = vec![
+        schema_verdicts::<FlatteningKBesideExternalKOrJ>(&instances),
+        schema_verdicts::<MapBesideExternalKOrJ>(&instances),
+    ];
     assert_eq!(expected, actual);
 }
 
@@ -1079,18 +1139,6 @@ struct ExternalKOrJBesideMap {
     external: ExternalKOrJ,
     #[serde(flatten)]
     rest: BTreeMap<String, Value>,
-}
-
-// Conservative: the map's values and both variants' payloads are `u8`, so serde reads this in
-// either key order (see the test below), but the derive does not compare schemas and still
-// reports the keys.
-#[derive(Deserialize, ToJsonSchema)]
-#[expect(dead_code)]
-struct MapBesideExternalKOrJ {
-    #[serde(flatten)]
-    rest: BTreeMap<String, u8>,
-    #[serde(flatten)]
-    external: ExternalKOrJ,
 }
 
 #[derive(Deserialize, ToJsonSchema)]
@@ -1113,12 +1161,10 @@ struct ExternalKOrJBesideUntagged {
 fn a_map_or_whole_map_reader_beside_a_multi_variant_external_enum_is_a_key_order_error() {
     let expected: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
         key_order_on_every_target("ExternalKOrJBesideMap", "external", &["J", "k"]),
-        key_order_on_every_target("MapBesideExternalKOrJ", "external", &["J", "k"]),
         key_order_on_every_target("ExternalKOrJBesideUntagged", "external", &["J", "k"]),
     ];
     let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
         errors_on_every_target::<ExternalKOrJBesideMap>(),
-        errors_on_every_target::<MapBesideExternalKOrJ>(),
         errors_on_every_target::<ExternalKOrJBesideUntagged>(),
     ];
     assert_eq!(expected, actual);
@@ -1342,17 +1388,6 @@ fn a_multi_variant_external_enum_seeing_one_key_beside_a_map_has_no_key_order_er
     let actual: Vec<Vec<Vec<ReverseCodeGenError>>> = vec![
         errors_on_every_target::<KBesideExternalKOrJBesideMap>(),
         errors_on_every_target::<FirstKBesideExternalKOrJBesideMap>(),
-    ];
-    assert_eq!(expected, actual);
-}
-
-// The derive is conservative beside a map of the payload type: serde reads either order.
-#[test]
-fn serde_reads_a_map_of_the_payload_type_beside_a_multi_variant_external_enum_in_any_order() {
-    let expected: [bool; 2] = [true, true];
-    let actual: [bool; 2] = [
-        serde_json::from_str::<MapBesideExternalKOrJ>(r#"{"J": 1, "k": 1}"#).is_ok(),
-        serde_json::from_str::<MapBesideExternalKOrJ>(r#"{"k": 1, "J": 1}"#).is_ok(),
     ];
     assert_eq!(expected, actual);
 }

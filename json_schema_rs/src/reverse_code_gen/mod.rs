@@ -5540,6 +5540,17 @@ impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
         nullable(T::json_schema_with(generator))
     }
+
+    /// `Option<T>`'s: serde reads a `Nullable` as an `Option`, also under `#[serde(flatten)]`.
+    fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+        Option::<T>::json_schema_flattened(generator)
+    }
+
+    fn json_schema_flattened_keys(
+        visiting: &mut derive_support::KeyWalk,
+    ) -> derive_support::FlattenedKeys {
+        Option::<T>::json_schema_flattened_keys(visiting)
+    }
 }
 
 impl<T: ToJsonSchema> ToJsonSchema for Vec<T> {

@@ -841,7 +841,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     // What each flattened field may read, and the keys each one taking only the first of its
     // keys may take (see `report_key_order`).
     let mut reads: Vec<Reads> = Vec::new();
-    let mut first_only: Vec<(usize, FirstOnlyKeys)> = Vec::new();
+    let mut first_only: Vec<(usize, bool, FirstOnlyKeys)> = Vec::new();
     // Each flattened map, and whether a part may evaluate a key one of them reads (see
     // `MapReader`).
     let mut maps: Vec<MapReader> = Vec::new();
@@ -876,7 +876,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         first_only.extend(
             first_only_within(flatten.field, &taken_keys, |key: &str| taken.contains(key))
                 .into_iter()
-                .map(|seen: FirstOnlyKeys| (index, seen)),
+                .map(|seen: FirstOnlyKeys| (index, seen.field == flatten.field, seen)),
         );
         let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, &[]);
         let (inner_presence, inner_map_checks): (Vec<Schema>, Vec<Schema>) =
@@ -913,6 +913,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         // serde gives an `Option` field `None` when its keys are missing or its type rejects
         // them: none is required, and its checks and closures reject nothing.
         if !optional {
+            settle_key_order(&mut first_only, index, inner.required.as_deref());
             never |= merge_required(&mut required, inner.required.take(), &taken);
             presence.extend(inner_presence);
             closures.extend(inner_closures);
@@ -1570,10 +1571,34 @@ impl Reads {
     }
 }
 
+/// Drops from `first_only` (see [`report_key_order`]) each enum of the parent's own before the
+/// flattened field at `index` that requires (`required`) every key the enum may see: the enum
+/// takes one of them whenever one is there, so the field misses one in every order, and the
+/// object is `never` (see [`merge_required`]) whatever the order.
+fn settle_key_order(
+    first_only: &mut Vec<(usize, bool, FirstOnlyKeys)>,
+    index: usize,
+    required: Option<&[String]>,
+) {
+    let Some(required) = required else {
+        return;
+    };
+    first_only.retain(|(at, own, seen): &(usize, bool, FirstOnlyKeys)| {
+        !(*own
+            && *at < index
+            && seen
+                .keys
+                .iter()
+                .all(|key: &&str| required.iter().any(|name: &String| name == key)))
+    });
+}
+
 /// Reports each flattened externally tagged enum of the object `parent` that takes only the
 /// first of its keys serde finds in map order (`first_only`: the index in `reads` of the
-/// flattened field it is, or is nested in, and the keys it may see) whose keys another
-/// flattened field may read too.
+/// flattened field it is, or is nested in, whether it is that field, and the keys it may see)
+/// whose keys another flattened field may read too: for the field itself, a later one only, as
+/// serde reads the flattened fields in order and an earlier one has read its keys before the
+/// enum takes one.
 ///
 /// With two of those keys in the object, serde gives the enum whichever comes first and leaves the
 /// other to the other reader, so whether serde accepts the object depends on the order of its keys
@@ -1590,13 +1615,13 @@ impl Reads {
 fn report_key_order(
     generator: &mut SchemaGenerator,
     parent: &str,
-    first_only: &[(usize, FirstOnlyKeys)],
+    first_only: &[(usize, bool, FirstOnlyKeys)],
     reads: &[Reads],
 ) {
-    for (index, seen) in first_only {
+    for (index, own, seen) in first_only {
         let mut shared: BTreeSet<String> = BTreeSet::new();
         for (other, read) in reads.iter().enumerate() {
-            if other == *index {
+            if other == *index || *own && other < *index {
                 continue;
             }
             for key in &seen.keys {

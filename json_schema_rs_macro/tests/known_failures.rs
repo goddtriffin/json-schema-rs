@@ -8,7 +8,7 @@
 //! cannot be shared); a bug that aborts the process needs that file's
 //! `known_failure_in_child_process`.
 
-use json_schema_rs::{Nullable, Schema, ToJsonSchema};
+use json_schema_rs::{Schema, ToJsonSchema};
 use json_schema_rs_macro::ToJsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,27 +77,31 @@ fn a_defaulted_key_that_an_earlier_flattened_enum_takes_has_the_enums_schema() {
     });
 }
 
-// --- #546: a flattened `Nullable` requires keys serde does not ---
+// --- #585: a `deny_unknown_fields` parent rejects the keys of a flattened `Option` that fails ---
 
 #[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "z")]
 #[expect(dead_code)]
-struct ZKey {
-    z: u8,
+enum TakesTAndZ {
+    A(u8),
+    B(String),
 }
 
 #[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
 #[expect(dead_code)]
-struct FlattensNullable {
+struct DeniesBesideOptionalTakesTAndZ {
     #[serde(flatten)]
-    n: Nullable<ZKey>,
+    a: Option<TakesTAndZ>,
 }
 
 #[test]
-fn a_flattened_nullable_requires_none_of_its_keys() {
-    known_failure(546, || {
-        let instance: Value = json!({});
-        let schema: Schema = Schema::from(FlattensNullable::json_schema().expect("schema"));
-        let expected: bool = FlattensNullable::deserialize(&instance).is_ok();
+fn a_deny_unknown_fields_parent_allows_the_keys_a_failing_flattened_option_takes() {
+    known_failure(585, || {
+        let instance: Value = json!({"t": "A", "z": "s"});
+        let schema: Schema =
+            Schema::from(DeniesBesideOptionalTakesTAndZ::json_schema().expect("schema"));
+        let expected: bool = DeniesBesideOptionalTakesTAndZ::deserialize(&instance).is_ok();
         let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
         assert_eq!(expected, actual);
     });

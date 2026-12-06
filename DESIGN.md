@@ -3342,7 +3342,9 @@ body (`json_schema_flattened`), then:
    flattened map-plus-struct also stays on drafts 4-7;
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, and a
    `deny_unknown_fields` parent closes itself with `unevaluatedProperties: false`; an `Option` field wraps
-   the part as `anyOf: [part, true]`. A reader of the whole map (a struct that flattens, an internally tagged
+   the part as `anyOf: [part, true]`. That is stricter than serde when the part takes keys and then fails:
+   serde gives `None` with the keys gone, while the failed branch leaves them unevaluated
+   (https://github.com/goddtriffin/json-schema-rs/issues/585). A reader of the whole map (a struct that flattens, an internally tagged
    or untagged enum, an untagged variant) that is not `deny_unknown_fields` leaves keys it does not read to
    later fields, and its schema does not close over them either, so the parent judges them. A closed reader
    keeps its closure (see below), and so does an externally tagged enum read as a newtype payload (serde_json
@@ -3353,9 +3355,9 @@ flatten](#what-a-flattened-part-sees)).
 
 **The type says that it is an `Option`** (`FlattenedKeys::optional`), since the derive sees only how a field's
 type is written. A type that holds itself with no struct or enum between (`FlattenedKeys::endless`) is none:
-serde never ends on it. A flattened `Nullable` is not read as an `Option`
-(https://github.com/goddtriffin/json-schema-rs/issues/546): the `Option`'s keys would make errors
-(`FlattenKeyOrder`, `UnrepresentableKeyword`) of types whose schema is right. An `Option` of a map leaves the
+serde never ends on it. A flattened `Nullable` is one: its `Deserialize` is `Option`'s, so it has the
+`Option`'s flattened schema and keys, and the same errors (a `deny_unknown_fields` parent with an `Option`
+part that takes keys closes with `unevaluatedProperties`, which drafts 4-7 and OpenAPI 3.0 lack). An `Option` of a map leaves the
 object `additionalProperties: true`, not just open, so that an `unevaluatedProperties` around it sees the keys
 as read. Rejected: an `anyOf: [T, true]` in the
 `Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.
@@ -3383,12 +3385,15 @@ takes cannot be read off its schema, so the derive asks the type (`json_schema_f
 - an internally tagged or untagged enum, an enum with an untagged variant, a map, or a struct that flattens
   takes nothing (it reads a buffered copy).
 
-**Key order (`FlattenKeyOrder`).** When an externally tagged enum may see two of its keys and another reader
+**Key order (`FlattenKeyOrder`).** When an externally tagged enum may see two of its keys and a later reader
 may read one, serde's verdict depends on key order (with `enum E { #[serde(rename = "k")] K(u8), J(u8) }`
 beside a struct needing `k`, serde reads `{"J": 1, "k": 1}` and rejects `{"k": 1, "J": 1}` from text). A
-schema cannot see key order, so this is a typed error. It is conservative: the derive does not compare
-schemas, so it also reports cases serde reads either way (`K(u8)`, `J(u8)` beside a `BTreeMap<String, u8>`,
-or an untagged fallback that reads any map). A parent that ignores unknown keys is no reader: serde reads
+schema cannot see key order, so this is a typed error. An earlier reader is none: serde reads the flattened
+fields in order, so it has read its keys before the enum takes one. Nor is a later struct that requires every
+key the enum may see: the enum takes one whenever one is there, so serde rejects every order and the object
+is `{"not": {}}`. It is conservative: the derive does not compare schemas, so it also reports cases serde
+reads either way (`K(u8)`, `J(u8)` before a `BTreeMap<String, u8>`, or an untagged fallback that reads any
+map). A parent that ignores unknown keys is no reader: serde reads
 the first of the enum's keys and the parent ignores the rest, so the enum's part requires any of its keys
 (names and aliases) and types each one present (`{"properties": {"A": ..., "B": ...}, "anyOf":
 [{"required": ["A"]}, {"required": ["B"]}]}`). That accepts exactly what serde accepts in every key order:
