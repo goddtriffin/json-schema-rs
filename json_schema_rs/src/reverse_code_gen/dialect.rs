@@ -100,6 +100,14 @@ const ASSERT_NOTHING: &[&str] = &[
     "writeOnly",
 ];
 
+/// Whether `keyword`, set by a field or variant beside a `$ref` to a resource used once, may be
+/// set on the resource written in place ([`super::written_in_place`]): it asserts nothing
+/// ([`ASSERT_NOTHING`]) and is no `$schema` (which would change the resource's dialect) or
+/// definitions container (whose refs would resolve against the resource).
+pub(super) fn annotates_resource(keyword: &str) -> bool {
+    ASSERT_NOTHING.contains(&keyword) && !matches!(keyword, "$schema" | "$defs" | "definitions")
+}
+
 /// Whether `target` defines `keyword`: it is in the target draft's keyword table, or in the
 /// `OpenAPI` 3.0 Schema Object's.
 pub(super) fn defines(target: TargetDialect, keyword: &str) -> bool {

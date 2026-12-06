@@ -103,6 +103,47 @@ struct Aliased {
     a: Resource,
 }
 
+/// A hand-written type whose schema is a resource with its own `description` and `minLength`.
+#[derive(Deserialize)]
+#[serde(transparent)]
+#[expect(dead_code)]
+struct Code(String);
+
+impl ToJsonSchema for Code {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(serde_json::from_value::<JsonSchema>(json!({
+            "$id": "https://example.com/code.json",
+            "description": "A code.",
+            "type": "string",
+            "minLength": 5
+        }))
+        .expect("valid schema"))
+    }
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct BoundedOnce {
+    #[json_schema(min_length = 2)]
+    a: Code,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct BoundedTwice {
+    #[json_schema(min_length = 2)]
+    a: Code,
+    #[json_schema(min_length = 2)]
+    b: Code,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct CodeDocumentedOnce {
+    /// The field.
+    a: Code,
+}
+
 /// The document `T` generates for `target`, with `inline_subschemas` off and on.
 fn generated<T: ToJsonSchema>(target: TargetDialect) -> [GeneratedSchema; 2] {
     [false, true].map(|inline_subschemas: bool| {
@@ -311,5 +352,65 @@ fn a_documented_resource_at_two_fields_keeps_each_fields_keys() {
         "required": ["a", "b"]
     });
     let [actual, _] = generated::<DocumentedTwice>(TargetDialect::Draft202012);
+    assert_eq!(expected, actual.to_value());
+}
+
+/// A field's `minLength: 2` and the resource's own `minLength: 5` both apply, whether the
+/// resource is used once or twice: `"abc"` is rejected either way.
+#[test]
+fn a_field_assertion_beside_a_resource_keeps_its_own_used_once_or_twice() {
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> =
+        vec![[Ok(vec![false, true]), Ok(vec![false, true])]; 4 * EVERY_TARGET.len()];
+    let once = schema_verdicts::<BoundedOnce>(
+        &EVERY_TARGET,
+        &[json!({"a": "abc"}), json!({"a": "abcdef"})],
+    );
+    let twice = schema_verdicts::<BoundedTwice>(
+        &EVERY_TARGET,
+        &[
+            json!({"a": "abc", "b": "abcdef"}),
+            json!({"a": "abcdef", "b": "abcdef"}),
+        ],
+    );
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> = once.into_iter().chain(twice).collect();
+    assert_eq!(expected, actual);
+}
+
+/// A field's assertion beside a resource used once leaves the resource a definition, as used
+/// twice.
+#[test]
+fn a_field_assertion_beside_a_resource_used_once_is_a_definition() {
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {"Inlined": {
+            "$id": "https://example.com/code.json",
+            "description": "A code.",
+            "type": "string",
+            "minLength": 5
+        }},
+        "properties": {"a": {"$ref": "#/$defs/Inlined", "minLength": 2}},
+        "required": ["a"]
+    });
+    let [actual, _] = generated::<BoundedOnce>(TargetDialect::Draft202012);
+    assert_eq!(expected, actual.to_value());
+}
+
+/// A field's doc comment no longer replaces the resource's own `description`.
+#[test]
+fn a_field_doc_comment_beside_a_described_resource_used_once_keeps_its_own() {
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {"Inlined": {
+            "$id": "https://example.com/code.json",
+            "description": "A code.",
+            "type": "string",
+            "minLength": 5
+        }},
+        "properties": {"a": {"$ref": "#/$defs/Inlined", "description": "The field."}},
+        "required": ["a"]
+    });
+    let [actual, _] = generated::<CodeDocumentedOnce>(TargetDialect::Draft202012);
     assert_eq!(expected, actual.to_value());
 }
