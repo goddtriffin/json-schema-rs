@@ -726,3 +726,94 @@ fn an_untyped_struct_needs_only_the_duplicate_check() {
     });
     assert_eq!(expected, document::<ClosedOverAliasedAny>());
 }
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FiveAliased {
+    #[serde(alias = "a1", alias = "a2", alias = "a3")]
+    a: u8,
+    #[serde(alias = "b1", alias = "b2", alias = "b3")]
+    b: u8,
+    #[serde(alias = "c1", alias = "c2", alias = "c3")]
+    c: u8,
+    #[serde(alias = "d1", alias = "d2", alias = "d3")]
+    d: u8,
+    #[serde(alias = "e1", alias = "e2", alias = "e3")]
+    e: u8,
+}
+
+/// A closed parent of an `Option` struct of five fields with three aliases each.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct ClosedOverFiveAliased {
+    #[serde(flatten)]
+    s: Option<FiveAliased>,
+}
+
+#[test]
+fn many_aliased_fields_forbid_two_names_beside_any_judged_key() {
+    let instances: Vec<Value> = vec![
+        json!({"a": 1, "b": 1, "c": 1, "d": 1, "e": 1}),
+        json!({"a1": 1, "b2": 1, "c3": 1, "d": 1, "e1": 1}),
+        json!({"a": 1, "a1": 1}),
+        json!({"a": 1, "a1": 1, "a2": 1}),
+        json!({"a": 1, "a1": 1, "b": 1}),
+        json!({"a2": 1, "a3": 1, "e3": "x"}),
+        json!({"a": "x", "b1": 1}),
+        json!({"a": "x", "b": "x"}),
+        json!({"a": 1, "q": 1}),
+    ];
+    let expected: Vec<bool> = vec![true, true, true, false, false, false, false, false, false];
+    assert_eq!(
+        expected,
+        serde_verdicts::<ClosedOverFiveAliased>(&instances)
+    );
+    assert_agrees::<ClosedOverFiveAliased>(&instances);
+}
+
+/// Each field's check grows with its pairs of names plus the judged keys outside it, not with
+/// their product: 6 pairs, 16 keys and 4 sets of three names for each of the five fields, beside
+/// the 40 sets of the rest of the check (540 sets and 16.8 KB as the product).
+#[test]
+fn the_duplicate_check_grows_with_pairs_plus_judged_keys() {
+    let text: String = serde_json::to_string(&document::<ClosedOverFiveAliased>()).expect("text");
+    assert_eq!(170, text.matches("\"required\"").count());
+    assert!(
+        (5_000..=5_500).contains(&text.len()),
+        "{} bytes",
+        text.len()
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FourNamesAB {
+    #[serde(alias = "y", alias = "z", alias = "w")]
+    a: u8,
+    b: u8,
+}
+
+/// A closed parent of two `Option` structs, the later one taking the key the first one leaves.
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct LaterOptionTakesTheLeftover {
+    #[serde(flatten)]
+    s: Option<AliasedAB>,
+    #[serde(flatten)]
+    t: Option<FourNamesAB>,
+}
+
+/// When a later flattened `Option` struct takes the key both names leave behind, the schema
+/// still rejects the object under a closed parent, though serde reads it in every order
+/// (DESIGN.md, *Flattened fields*).
+#[test]
+fn a_key_a_later_option_struct_takes_is_still_rejected() {
+    let instances: Vec<Value> = vec![json!({"a": 1, "b": 1, "y": 1})];
+    assert_eq!(
+        vec![true],
+        serde_verdicts::<LaterOptionTakesTheLeftover>(&instances)
+    );
+    assert_schema_accepts::<LaterOptionTakesTheLeftover>(&[false], &instances);
+}
