@@ -877,7 +877,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         let (inner_presence, inner_map_checks): (Vec<Schema>, Vec<Schema>) =
             take_map_checks(generator, &mut inner, &hidden)
                 .into_iter()
-                .partition(is_presence_check);
+                .partition(|check: &Schema| is_presence_check(check, &inner.properties));
         let (inner_closures, inner_checks): (Vec<Schema>, Vec<Schema>) =
             inner_map_checks.into_iter().partition(is_closure_check);
         allowed.extend(keys.iter().map(|key: &&str| (*key).to_string()));
@@ -894,9 +894,11 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             continue;
         }
         reads.push(Reads::of_merged(&inner, &taken_keys));
-        // An `Option` whose type takes no key leaves every key to the later readers, and rejects
-        // none itself.
-        if optional && (keys.is_empty() || leftovers_unjudged(spec, index, keys)) {
+        // An `Option` rejects nothing itself (serde gives it `None`), but the keys it leaves in
+        // the buffer when it fails may meet a later reader (see `leftover_check`).
+        if optional {
+            let judged: Vec<&str> = judged_leftovers(spec, index, keys, &taken);
+            presence.extend(leftover_check(&inner, keys, &judged, &taken));
             unnamed = merge_optional(&mut properties, inner, unnamed);
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
@@ -922,7 +924,8 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         unnamed = merge_unnamed(unnamed, inner.additional_properties);
     }
     report_key_order(generator, spec.name, &first_only, &reads);
-    // Presence checks evaluate no property, so they never call for `unevaluatedProperties`.
+    // Presence checks evaluate only properties the object names, so they never call for
+    // `unevaluatedProperties`.
     let mut checks: Vec<Schema> = aliases;
     checks.extend(presence);
     let map_checks: Option<Vec<Schema>> =
@@ -1026,32 +1029,104 @@ fn any_variant_key(strict: JsonSchema) -> JsonSchema {
     }
 }
 
-/// Whether no reader judges the keys the `Option` flattened field `spec.flattens[index]`, which
-/// may take `keys`, leaves in the buffer when its type rejects them (see [`merge_optional`]).
+/// The keys of `keys` (those the `Option` flattened field `spec.flattens[index]` may take, less
+/// the keys `taken` before it, which it never sees) that a reader judges when the field leaves
+/// them in the buffer (see [`leftover_check`]): all of them in a `deny_unknown_fields` parent,
+/// which rejects every key left, or before a later flattened field that reads the map whole (one
+/// taking no key of its own); otherwise those a later flattened field takes too. A later field
+/// taking only other keys never sees them, and the parent ignores them.
+fn judged_leftovers<'k>(
+    spec: &ObjectSpec,
+    index: usize,
+    keys: &[&'k str],
+    taken: &BTreeSet<String>,
+) -> Vec<&'k str> {
+    let mut later_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut whole: bool = spec.denies;
+    for later in &spec.flattens[index + 1..] {
+        let later: &[&str] = (later.keys)(&mut KeyWalk::default()).keys;
+        whole |= later.is_empty();
+        later_keys.extend(later);
+    }
+    let mut judged: Vec<&str> = Vec::new();
+    for key in keys {
+        if !taken.contains(*key) && (whole || later_keys.contains(key)) && !judged.contains(key) {
+            judged.push(key);
+        }
+    }
+    judged
+}
+
+/// The check that an `Option` flattened field with plain object `inner`, which may take `keys`,
+/// leaves no key of `judged` (see [`judged_leftovers`]) in the buffer, or `None` when it never
+/// does.
 ///
 /// serde reads the parent's own fields first and buffers the other keys; each flattened field
 /// then reads the buffer in turn, and a struct takes each of its keys out of it as it reads it,
-/// stopping at the first error. The keys after the failing one stay in the buffer, where a
-/// `deny_unknown_fields` parent rejects them, and so may a later flattened field that reads the
-/// map whole (one taking no key of its own) or takes one of `keys`. A later field taking only
-/// other keys never sees them.
-fn leftovers_unjudged(spec: &ObjectSpec, index: usize, keys: &[&str]) -> bool {
-    !spec.denies
-        && spec.flattens[index + 1..]
-            .iter()
-            .all(|later: &FlattenSpec| {
-                let later: &[&str] = (later.keys)(&mut KeyWalk::default()).keys;
-                !later.is_empty() && later.iter().all(|key: &&str| !keys.contains(key))
-            })
+/// stopping at the first error (a value its field rejects), whatever the outcome: the `Option` is
+/// then `None`, and the keys after the failing one stay in the buffer. Which those are depends on
+/// the order of the keys, which a schema cannot see, so the check holds when no order leaves a
+/// judged key: when none of `judged` is present, or when every present key holds a valid value
+/// save at most the only one of `judged` present (the failing key itself is taken):
+///
+/// `{"anyOf": [{"not": <any of judged>}, {"properties": <the others typed>, "anyOf":
+/// [{"properties": <judged typed>}, {"oneOf": <each of judged>}]}]}`
+///
+/// It rejects what a judging reader would accept as a leftover in some order (a later map whose
+/// values match it), which serde reads. A field of one key never leaves it, so it needs no check.
+fn leftover_check(
+    inner: &JsonSchema,
+    keys: &[&str],
+    judged: &[&str],
+    taken: &BTreeSet<String>,
+) -> Option<Schema> {
+    if judged.is_empty() {
+        return None;
+    }
+    let typed = |key: &&str| -> Option<(String, serde_json::Value)> {
+        let schema: &Schema = inner.properties.get(*key)?;
+        let value: serde_json::Value = serde_json::to_value(schema).ok()?;
+        (!accepts_all(&value)).then(|| ((*key).to_string(), value))
+    };
+    let mut others: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for key in keys {
+        if !taken.contains(*key) && !judged.contains(key) && seen.insert(key) {
+            others.extend(typed(key));
+        }
+    }
+    let judged_typed: serde_json::Map<String, serde_json::Value> =
+        judged.iter().filter_map(typed).collect();
+    let each: Vec<serde_json::Value> = judged
+        .iter()
+        .map(|key: &&str| serde_json::json!({ "required": [key] }))
+        .collect();
+    let mut valid: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    if !others.is_empty() {
+        valid.insert("properties".to_string(), serde_json::Value::Object(others));
+    }
+    if judged.len() > 1 && !judged_typed.is_empty() {
+        valid.insert(
+            "anyOf".to_string(),
+            serde_json::json!([{ "properties": judged_typed }, { "oneOf": each }]),
+        );
+    }
+    if valid.is_empty() {
+        return None;
+    }
+    let absent: serde_json::Value = match each.as_slice() {
+        [one] => serde_json::json!({ "not": one }),
+        _ => serde_json::json!({ "not": { "anyOf": each } }),
+    };
+    serde_json::from_value::<Schema>(serde_json::json!({ "anyOf": [absent, valid] })).ok()
 }
 
 /// Merges the properties of `inner`, the plain object of an `Option` flattened field, into
 /// `properties`, and returns what the parent does with the keys no field names (`unnamed` so far).
-/// Only for a field whose leftover keys no reader judges (see [`leftovers_unjudged`]), or whose
-/// type takes no key. serde gives the field `None` when its type rejects the object, so the field's
-/// keys may hold any value, and it rejects nothing: no check of its own (a map's, a closure, a
-/// presence check) moves up, and a map types no key. A closed object still names every key it
-/// allows.
+/// serde gives the field `None` when its type rejects the object, so the field's keys may hold any
+/// value, and it rejects nothing: no check of its own (a map's, a closure, a presence check) moves
+/// up, and a map types no key. A closed object still names every key it allows. What the keys it
+/// leaves in the buffer must hold is [`leftover_check`]'s.
 fn merge_optional(
     properties: &mut BTreeMap<String, Schema>,
     inner: JsonSchema,
@@ -1269,9 +1344,9 @@ fn take_map_checks(
         return Vec::new();
     };
     if !branches.is_empty()
-        && branches
-            .iter()
-            .all(|branch: &Schema| is_map_check(branch) || is_presence_check(branch))
+        && branches.iter().all(|branch: &Schema| {
+            is_map_check(branch) || is_presence_check(branch, &inner.properties)
+        })
         && is_plain_object(inner)
     {
         return branches
@@ -1293,9 +1368,11 @@ fn take_map_checks(
 }
 
 /// Whether `schema` only checks which keys are present, as an aliased field's check does (see
-/// `alias_constraints`): at any depth, nothing but `required`, `allOf`, `anyOf`, `oneOf`, `not`
-/// and boolean schemas. It evaluates no property, so it holds of the same object wherever it stands.
-fn is_presence_check(schema: &Schema) -> bool {
+/// `alias_constraints`), and what keys the object names (`named`) hold, as an `Option` flattened
+/// field's [`leftover_check`] does: at any depth, nothing but `required`, `properties` of named
+/// keys, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas. It evaluates no property the object
+/// does not name, so it holds of the same object wherever it stands.
+fn is_presence_check(schema: &Schema, named: &BTreeMap<String, Schema>) -> bool {
     let Ok(value) = serde_json::to_value(schema) else {
         return false;
     };
@@ -1314,6 +1391,10 @@ fn is_presence_check(schema: &Schema) -> bool {
                     stack.extend(branches);
                 }
                 ("not", not) => stack.push(not),
+                ("properties", serde_json::Value::Object(properties))
+                    if properties
+                        .keys()
+                        .all(|key: &String| named.contains_key(key)) => {}
                 _ => return false,
             }
         }
@@ -3135,9 +3216,9 @@ mod tests {
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
         NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
         VariantShape, any_variant_key, buffered_external_payload, doc_description,
-        enum_flattened_keys, no_keys, no_keys_of_an_option, object_flattened_keys,
-        object_properties, object_schema, positional_schema, unit_schema, unit_struct_schema,
-        value_enum_keywords,
+        enum_flattened_keys, is_presence_check, no_keys, no_keys_of_an_option,
+        object_flattened_keys, object_properties, object_schema, positional_schema, unit_schema,
+        unit_struct_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::Reader;
@@ -3167,6 +3248,35 @@ mod tests {
         read(&mut walk, &mut reads, "root");
         let expected: Vec<&'static str> = vec!["root", "shared", "cycle", "cycle"];
         assert_eq!(expected, reads);
+    }
+
+    /// A check that types only keys the object names moves up like a presence check; one that
+    /// types a key the object does not name would evaluate it, so it does not.
+    #[test]
+    fn a_presence_check_may_type_only_the_keys_the_object_names() {
+        let check = |properties: serde_json::Value| -> Schema {
+            serde_json::from_value(serde_json::json!({
+                "anyOf": [{"not": {"required": ["a"]}}, {"properties": properties}],
+            }))
+            .expect("schema")
+        };
+        let named: BTreeMap<String, Schema> = BTreeMap::from([
+            ("a".to_string(), Schema::Bool(true)),
+            ("c".to_string(), Schema::Bool(true)),
+        ]);
+        let expected: [bool; 3] = [true, true, false];
+        let actual: [bool; 3] = [
+            is_presence_check(
+                &check(serde_json::json!({"c": {"type": "integer"}})),
+                &named,
+            ),
+            is_presence_check(&check(serde_json::json!({})), &named),
+            is_presence_check(
+                &check(serde_json::json!({"d": {"type": "integer"}})),
+                &named,
+            ),
+        ];
+        assert_eq!(expected, actual);
     }
 
     type Properties = (BTreeMap<String, Schema>, Option<Vec<String>>);
