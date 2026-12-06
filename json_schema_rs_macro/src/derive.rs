@@ -1179,13 +1179,10 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
                 #support::tuple_schema(generator, ITEMS)
             }
         }
-        // A unit struct deserializes from `null`.
+        // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
+        // object or array).
         Fields::Unit => quote! {
-            let _ = generator;
-            __json_schema_rs::JsonSchema {
-                type_: Some(__json_schema_rs::TypeSet::from(__json_schema_rs::JsonType::Null)),
-                ..__json_schema_rs::JsonSchema::default()
-            }
+            #support::unit_struct_schema(generator)
         },
     };
     let body: TokenStream2 = with_container(&container, &schema_expr);
@@ -1963,7 +1960,8 @@ fn expand_enum_to_json_schema(
             && !serde_has(&variant.attrs, "other")?;
     }
     if value_enum {
-        let body: TokenStream2 = value_enum_body(&container, &variants, rule)?;
+        let body: TokenStream2 =
+            value_enum_read_body(name, &container, &variants, rule, (fields_rule, denies))?;
         // Under `#[serde(flatten)]` serde reads a unit variant as its key with a `null` value.
         let flattened: TokenStream2 = enum_spec_body(
             name,
@@ -2021,6 +2019,51 @@ fn expand_enum_to_json_schema(
         Some(&flattened_keys),
         None,
     ))
+}
+
+/// The body of a value enum (all unit, externally tagged): its values ([`value_enum_body`]),
+/// and, read from a buffered copy, where serde also reads a unit variant as its name as the key
+/// of a single-key object, the tagged form too (unless a variant has a value of its own).
+fn value_enum_read_body(
+    name: &Ident,
+    container: &ContainerExprs,
+    variants: &[&Variant],
+    rule: Option<RenameRule>,
+    fields: (Option<RenameRule>, bool),
+) -> SynResult<TokenStream2> {
+    let support: TokenStream2 = support();
+    let body: TokenStream2 = value_enum_body(container, variants, rule)?;
+    if variants_have_values(variants)? {
+        return Ok(body);
+    }
+    let buffered: TokenStream2 = with_container(
+        container,
+        &enum_spec_body(
+            name,
+            variants,
+            &quote! { #support::Tagging::External },
+            rule,
+            fields,
+            false,
+        )?,
+    );
+    Ok(quote! {
+        if #support::reads_buffered(generator) {
+            #buffered
+        } else {
+            #body
+        }
+    })
+}
+
+/// Whether any of `variants` has `#[json_schema(value = ...)]`.
+fn variants_have_values(variants: &[&Variant]) -> SynResult<bool> {
+    for variant in variants {
+        if variant_value_tokens(variant)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The variants of `data_enum` serde reads (not `skip` or `skip_deserializing`).

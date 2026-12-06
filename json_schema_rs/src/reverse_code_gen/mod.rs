@@ -184,6 +184,37 @@ const RESOURCE_REF_PREFIX: &str = "#/$id/#";
 /// [`SchemaGenerator::inline_subschema`] reads as a ref into the standalone schema's own body.
 const SELF_RESOURCE_REF: &str = "#/$id/#self";
 
+/// How serde reads the value a schema being built describes, where that changes what it
+/// accepts.
+///
+/// serde reads some values from a buffered copy of the input (its private `Content`) instead of
+/// from the text. Read from an owned copy, a unit (`()`, a unit variant's value) also accepts an
+/// empty map, and a unit struct an empty map or an empty sequence; read from the text or from a
+/// borrowed copy it accepts `null` only. Everything inside an owned copy is read from it too.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// From the text, or from a borrowed copy (an untagged enum's variants, the values of a
+    /// flattened map, the own fields of a flattened struct that flattens).
+    #[default]
+    Strict,
+    /// From an owned copy: the fields of an internally tagged variant, the fields of a
+    /// flattened struct that flattens nothing, a flattened enum's payloads.
+    Buffered,
+    /// As a `#[serde(flatten)]` field, from the parent's buffered entries: a derived struct then
+    /// reads its own fields from an owned copy when it flattens nothing and from a borrowed one
+    /// otherwise, a derived enum its payloads from an owned copy, and anything else (a map) as
+    /// [`Reader::Strict`].
+    FlatMap,
+}
+
+impl Reader {
+    /// Index of the maps a [`Scope`] keeps per reader of named types: `1` for
+    /// [`Reader::Buffered`], `0` otherwise.
+    fn slot(self) -> usize {
+        usize::from(self == Reader::Buffered)
+    }
+}
+
 /// Identity of one `$defs` entry. Entries that share a name are suffixed in this order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DefinitionIdentity {
@@ -192,9 +223,33 @@ enum DefinitionIdentity {
     /// A `$defs` entry hoisted from a standalone schema, in the order it was first seen.
     Hoisted(usize),
     /// A copy a `#[serde(flatten)]` position refers to instead of a definition (see
-    /// [`SchemaGenerator::flattened_twin`]), in the order it was made. Named after every other
-    /// entry, so it never takes a name a type or a hoisted entry has.
+    /// [`SchemaGenerator::flattened_twin`]), or the definition of a named type as serde reads it
+    /// from a buffered copy ([`Reader::Buffered`]), in the order it was made. Named after every
+    /// other entry, so it never takes a name a type or a hoisted entry has.
     Twin(usize),
+}
+
+/// What a buffered twin ([`Scope::push_buffered_twin`]) reads as serde does from a buffered copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TwinOf {
+    /// A named type, by [`ToJsonSchema::schema_id`]; its own definition is in
+    /// [`Scope::type_definitions`].
+    Type(String),
+    /// A `from` or `try_from` type with a definition of its own (see
+    /// [`SchemaGenerator::forwarded_subschema`]), by [`std::any::type_name`]; its own definition
+    /// is in [`Scope::forwarded_definitions`].
+    Forwarded(TypeId, String),
+}
+
+impl TwinOf {
+    /// The identity the twin takes when it is the only definition of its type left.
+    fn identity(&self) -> DefinitionIdentity {
+        match self {
+            TwinOf::Type(identity) | TwinOf::Forwarded(_, identity) => {
+                DefinitionIdentity::Type(identity.clone())
+            }
+        }
+    }
 }
 
 /// One `$defs` entry of the document being built.
@@ -226,10 +281,17 @@ struct InlinedSchema {
 #[derive(Debug, Default, Clone)]
 struct Scope {
     definitions: Vec<Definition>,
-    type_definitions: BTreeMap<String, usize>,
+    /// The definition of each named type by [`ToJsonSchema::schema_id`], as read strictly (slot
+    /// `0`) and from a buffered copy (slot `1`, a twin; see [`Reader::slot`]).
+    type_definitions: [BTreeMap<String, usize>; 2],
+    /// What each buffered twin ([`Scope::push_buffered_twin`]) is the twin of, by index.
+    buffered_twins: BTreeMap<usize, TwinOf>,
+    /// The root's own definition, given the root's body only so that the root's buffered twin
+    /// can merge into it ([`Scope::merge_buffered_twins`]); emptied again if it does not.
+    tentative_root: Option<usize>,
     /// The `from` and `try_from` types that have a definition of their own (see
-    /// [`SchemaGenerator::forwarded_subschema`]).
-    forwarded_definitions: BTreeMap<TypeId, usize>,
+    /// [`SchemaGenerator::forwarded_subschema`]), and whether it is read from a buffered copy.
+    forwarded_definitions: BTreeMap<(TypeId, bool), usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
     inlined: Vec<InlinedSchema>,
@@ -245,11 +307,13 @@ struct Scope {
     /// [`SchemaGenerator::resource_view`]), by what it copies; `None` when it cannot be copied.
     transplanted: BTreeMap<Transplanted, Option<usize>>,
     /// The body of each named type written where it is used
-    /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`].
-    inline_bodies: BTreeMap<String, JsonSchema>,
+    /// ([`ReverseCodeGenSettings::inline_subschemas`]), by [`ToJsonSchema::schema_id`], per
+    /// [`Reader::slot`].
+    inline_bodies: [BTreeMap<String, JsonSchema>; 2],
     /// The flattened body of each named type that is the same wherever it is used
-    /// ([`SchemaGenerator::inline_named`]), by [`ToJsonSchema::schema_id`].
-    flattened_bodies: BTreeMap<String, JsonSchema>,
+    /// ([`SchemaGenerator::inline_named`]), by [`ToJsonSchema::schema_id`], per
+    /// [`Reader::slot`].
+    flattened_bodies: [BTreeMap<String, JsonSchema>; 2],
     /// The definition of each payload ([`SchemaGenerator::shared_payload`]), by the name of its
     /// type and its schema as JSON.
     payloads: BTreeMap<(String, String), usize>,
@@ -440,6 +504,8 @@ pub struct SchemaGenerator {
     kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor>,
     /// How many inlined regions (standalone schemas whose `$dynamicAnchor` is kept) there are.
     inlined_regions: usize,
+    /// How serde reads the value being built.
+    reader: Reader,
 }
 
 impl SchemaGenerator {
@@ -493,20 +559,31 @@ impl SchemaGenerator {
         inline: bool,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
+        let reader: Reader = if self.reader == Reader::Buffered {
+            Reader::Buffered
+        } else {
+            Reader::Strict
+        };
+        let slot: usize = reader.slot();
         let scope: &mut Scope = self.current_scope();
-        if inline && let Some(body) = scope.inline_bodies.get(schema_id) {
+        if inline && let Some(body) = scope.inline_bodies[slot].get(schema_id) {
             return body.clone();
         }
-        let index: usize = if let Some(&index) = scope.type_definitions.get(schema_id) {
+        let index: usize = if let Some(&index) = scope.type_definitions[slot].get(schema_id) {
             if scope.pending.contains(&index) {
                 scope.referenced_while_pending.insert(index);
             }
             index
         } else {
-            let index: usize = scope.push_type_definition(schema_id, name);
+            let index: usize = if reader == Reader::Buffered {
+                scope.push_buffered_twin(TwinOf::Type(schema_id.to_string()), name)
+            } else {
+                scope.push_type_definition(schema_id, name)
+            };
             scope.pending.insert(index);
             let built_within: Option<usize> = self.built_within;
-            let body: JsonSchema = self.build_named(build);
+            let body: JsonSchema =
+                self.reading(reader, |generator: &mut Self| generator.build_named(build));
             if !inline {
                 // The position holds a `$ref`, whatever the body is.
                 self.built_within = built_within;
@@ -516,9 +593,7 @@ impl SchemaGenerator {
             if inline && !scope.referenced_while_pending.contains(&index) {
                 // Nothing refers back to it: it is written where it is used, and the
                 // definition is dropped.
-                scope
-                    .inline_bodies
-                    .insert(schema_id.to_string(), body.clone());
+                scope.inline_bodies[slot].insert(schema_id.to_string(), body.clone());
                 return body;
             }
             scope.definitions[index].body = Some(body.into());
@@ -541,9 +616,15 @@ impl SchemaGenerator {
         inline: impl FnOnce(&mut Self) -> JsonSchema,
         fallback: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        if let Some(body) = self
-            .current_scope()
-            .flattened_bodies
+        // serde hands a flattened field the parent's buffered entries, and an internally tagged
+        // newtype's payload an owned copy of the map.
+        let reader: Reader = if self.reader == Reader::Buffered {
+            Reader::Buffered
+        } else {
+            Reader::FlatMap
+        };
+        let slot: usize = reader.slot();
+        if let Some(body) = self.current_scope().flattened_bodies[slot]
             .get(schema_id)
             .cloned()
         {
@@ -551,10 +632,11 @@ impl SchemaGenerator {
             return body;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
-        let pending_definition: bool = scope
-            .type_definitions
-            .get(schema_id)
-            .is_some_and(|index| scope.pending.contains(index));
+        let pending_definition: bool = scope.type_definitions.iter().any(|definitions| {
+            definitions
+                .get(schema_id)
+                .is_some_and(|index| scope.pending.contains(index))
+        });
         let pending_resource: bool = self
             .resource_indices
             .get(schema_id)
@@ -576,13 +658,12 @@ impl SchemaGenerator {
         let depth: usize = self.inlining.len();
         let outside: Option<usize> = self.built_within.take();
         self.inlining.push(schema_id.to_string());
-        let body: JsonSchema = self.build_named(inline);
+        let body: JsonSchema =
+            self.reading(reader, |generator: &mut Self| generator.build_named(inline));
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
         if self.built_within.is_none() {
-            self.current_scope()
-                .flattened_bodies
-                .insert(schema_id.to_string(), body.clone());
+            self.current_scope().flattened_bodies[slot].insert(schema_id.to_string(), body.clone());
         }
         if let Some(outside) = outside {
             self.depends_on(outside);
@@ -604,8 +685,22 @@ impl SchemaGenerator {
         flattened: fn(&mut SchemaGenerator) -> JsonSchema,
     ) -> (JsonSchema, Option<String>) {
         self.inlined_name = None;
-        let payload: JsonSchema = flattened(self);
+        // serde reads it from an owned copy of the map.
+        let payload: JsonSchema = self.reading(Reader::Buffered, flattened);
         (payload, self.inlined_name.take())
+    }
+
+    /// How serde reads the value being built.
+    pub(super) fn reader(&self) -> Reader {
+        self.reader
+    }
+
+    /// What `build` returns with serde reading the value it builds as `reader` says.
+    pub(super) fn reading<T>(&mut self, reader: Reader, build: impl FnOnce(&mut Self) -> T) -> T {
+        let outer: Reader = std::mem::replace(&mut self.reader, reader);
+        let schema: T = build(self);
+        self.reader = outer;
+        schema
     }
 
     /// A `$ref` to the definition of `payload`, the payload of an internally tagged newtype
@@ -663,20 +758,26 @@ impl SchemaGenerator {
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let id: TypeId = TypeId::of::<T>();
+        let key: (TypeId, bool) = (id, self.reader == Reader::Buffered);
         let scope: &mut Scope = self.current_scope();
-        if let Some(&index) = scope.forwarded_definitions.get(&id) {
+        if let Some(&index) = scope.forwarded_definitions.get(&key) {
             return ref_schema(provisional_ref(index));
         }
         if !self.forwarding.values.insert(id) {
+            let identity: &str = std::any::type_name::<T>();
             let scope: &mut Scope = self.current_scope();
-            let index: usize = scope.push_definition(std::any::type_name::<T>(), name);
-            scope.forwarded_definitions.insert(id, index);
+            let index: usize = if key.1 {
+                scope.push_buffered_twin(TwinOf::Forwarded(id, identity.to_string()), name)
+            } else {
+                scope.push_definition(identity, name)
+            };
+            scope.forwarded_definitions.insert(key, index);
             return ref_schema(provisional_ref(index));
         }
         let body: JsonSchema = build(self);
         self.forwarding.values.remove(&id);
         let scope: &mut Scope = self.current_scope();
-        let Some(&index) = scope.forwarded_definitions.get(&id) else {
+        let Some(&index) = scope.forwarded_definitions.get(&key) else {
             return body;
         };
         scope.definitions[index].body = Some(body.into());
@@ -713,7 +814,23 @@ impl SchemaGenerator {
     /// plain-name anchor of the enclosing resource (`$anchor` from 2019-09). It is never written
     /// in place, even with [`ReverseCodeGenSettings::inline_subschemas`]: an anchor names one
     /// schema, and a second copy would declare it twice.
+    ///
+    /// For the same reason the body is always built as serde reads the type strictly
+    /// ([`Reader::Strict`]), wherever it is used.
     pub fn resource_subschema(
+        &mut self,
+        schema_id: &str,
+        name: &str,
+        id: &str,
+        build: impl FnOnce(&mut Self) -> JsonSchema,
+    ) -> JsonSchema {
+        self.reading(Reader::Strict, |generator: &mut Self| {
+            generator.strict_resource_subschema(schema_id, name, id, build)
+        })
+    }
+
+    /// [`SchemaGenerator::resource_subschema`], read strictly.
+    fn strict_resource_subschema(
         &mut self,
         schema_id: &str,
         name: &str,
@@ -760,7 +877,7 @@ impl SchemaGenerator {
         name: &str,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> GeneratedSchemaResult {
-        let index: usize = match self.document.type_definitions.get(schema_id) {
+        let index: usize = match self.document.type_definitions[0].get(schema_id) {
             Some(&index) => index,
             None => self.document.push_type_definition(schema_id, name),
         };
@@ -769,6 +886,9 @@ impl SchemaGenerator {
         self.document.pending.remove(&index);
         if self.document.referenced_while_pending.contains(&index) {
             self.document.definitions[index].body = Some(body.clone().into());
+        } else if self.document.type_definitions[1].contains_key(schema_id) {
+            self.document.definitions[index].body = Some(body.clone().into());
+            self.document.tentative_root = Some(index);
         }
         self.into_root_schema(body)
     }
@@ -1829,7 +1949,9 @@ impl Scope {
     /// Drops the definitions that flattened positions leave unused, and writes each payload held
     /// once in place. `body` is the schema whose definitions these are.
     fn settle_definitions(&mut self, body: &mut JsonSchema) {
+        self.merge_buffered_twins(body);
         drop_unreferenced_definitions(&mut self.definitions, &self.flattened_copies, body);
+        self.name_buffered_twins();
         for (&twin, (origin, _, _)) in &self.twin_origins {
             if self.payload_definitions.contains(origin) {
                 self.payload_definitions.insert(twin);
@@ -1840,8 +1962,116 @@ impl Scope {
 
     fn push_type_definition(&mut self, schema_id: &str, name: &str) -> usize {
         let index: usize = self.push_definition(schema_id, name);
-        self.type_definitions.insert(schema_id.to_string(), index);
+        self.type_definitions[0].insert(schema_id.to_string(), index);
         index
+    }
+
+    /// Adds the definition of the type `of` as serde reads it from a buffered copy
+    /// ([`Reader::Buffered`]), its body to follow: a twin named like the type, which
+    /// [`Scope::merge_buffered_twins`] merges into the type's own definition when they are equal.
+    fn push_buffered_twin(&mut self, of: TwinOf, name: &str) -> usize {
+        let index: usize = self.definitions.len();
+        self.definitions.push(Definition {
+            identity: DefinitionIdentity::Twin(index),
+            name: name.to_string(),
+            body: None,
+            declares_identifier: false,
+        });
+        if let TwinOf::Type(schema_id) = &of {
+            self.type_definitions[1].insert(schema_id.clone(), index);
+        }
+        self.buffered_twins.insert(index, of);
+        index
+    }
+
+    /// The definition of the type the buffered twin of `of` reads as serde reads it strictly,
+    /// if it has one.
+    fn strict_definition(&self, of: &TwinOf) -> Option<usize> {
+        match of {
+            TwinOf::Type(schema_id) => self.type_definitions[0].get(schema_id).copied(),
+            TwinOf::Forwarded(id, _) => self.forwarded_definitions.get(&(*id, false)).copied(),
+        }
+    }
+
+    /// Merges each buffered twin ([`Scope::push_buffered_twin`]) into its type's own definition
+    /// when serde reads the type alike either way.
+    ///
+    /// Which twins merge is the greatest fixpoint: every twin is assumed merged, the bodies are
+    /// compared under that assumption, and the twins that differ are dropped until none
+    /// changes, so recursive types merge too.
+    fn merge_buffered_twins(&mut self, body: &mut JsonSchema) {
+        let live = |definitions: &[Definition], index: usize| definitions[index].body.is_some();
+        let mut pairs: BTreeMap<usize, usize> = self
+            .buffered_twins
+            .iter()
+            .filter_map(|(&twin, of): (&usize, &TwinOf)| {
+                let strict: usize = self.strict_definition(of)?;
+                (live(&self.definitions, twin) && live(&self.definitions, strict))
+                    .then_some((twin, strict))
+            })
+            .collect();
+        loop {
+            let resolve = |reference: &str| -> Option<String> {
+                let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
+                let strict: usize = *pairs.get(&index)?;
+                Some(format!("{}{rest}", provisional_ref(strict)))
+            };
+            let read = |index: usize| -> Option<Schema> {
+                let mut body: Option<Schema> = self.definitions[index].body.clone();
+                if let Some(object) = body.as_mut().and_then(Schema::as_object_mut) {
+                    rewrite_refs(object, &resolve);
+                }
+                body
+            };
+            let differing: Vec<usize> = pairs
+                .iter()
+                .filter(|&(&twin, &strict): &(&usize, &usize)| read(twin) != read(strict))
+                .map(|(&twin, _): (&usize, &usize)| twin)
+                .collect();
+            if differing.is_empty() {
+                break;
+            }
+            for twin in differing {
+                pairs.remove(&twin);
+            }
+        }
+        if let Some(root) = self.tentative_root.take()
+            && !pairs.values().any(|&strict: &usize| strict == root)
+        {
+            self.definitions[root].body = None;
+        }
+        if !pairs.is_empty() {
+            let resolve = |reference: &str| -> Option<String> {
+                let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
+                let strict: usize = *pairs.get(&index)?;
+                Some(format!("{}{rest}", provisional_ref(strict)))
+            };
+            self.rewrite_refs(body, &resolve);
+            for &twin in pairs.keys() {
+                self.definitions[twin].body = None;
+            }
+        }
+    }
+
+    /// Names each buffered twin that [`Scope::merge_buffered_twins`] and
+    /// [`drop_unreferenced_definitions`] leave: `{name}Buffered` beside its type's own
+    /// definition when that is kept too, and otherwise as the type itself (the only definition
+    /// of it), which takes its name before any twin does.
+    fn name_buffered_twins(&mut self) {
+        let live = |definitions: &[Definition], index: usize| definitions[index].body.is_some();
+        for (&twin, of) in &self.buffered_twins {
+            if !live(&self.definitions, twin) {
+                continue;
+            }
+            if self
+                .strict_definition(of)
+                .is_some_and(|strict: usize| live(&self.definitions, strict))
+            {
+                self.definitions[twin].name.push_str(BUFFERED_TWIN_SUFFIX);
+            } else {
+                self.definitions[twin].identity = of.identity();
+            }
+        }
     }
 
     /// Adds the definition of the type `identity`, its body to follow.
@@ -2229,6 +2459,11 @@ const INLINED_BODY_NAME: &str = "Inlined";
 /// Suffix of the preferred `$defs` key of a definition's opened twin (see
 /// [`SchemaGenerator::flattened_twin`]).
 const FLATTENED_TWIN_SUFFIX: &str = "Flattened";
+
+/// Suffix of the preferred `$defs` key of a named type's definition as serde reads it from a
+/// buffered copy, when the type's own definition is kept too (see
+/// [`Scope::merge_buffered_twins`]).
+const BUFFERED_TWIN_SUFFIX: &str = "Buffered";
 
 /// The JSON Pointer a same-document `$ref` names (`""` and `#` the document root, `#/a/b` a
 /// location in it), read from its percent-decoded fragment. `None` for a plain-name fragment
@@ -4881,9 +5116,14 @@ impl ToJsonSchema for f64 {
 }
 
 /// `null`: the JSON form of `()`, which forward codegen emits for a `null` branch of a union.
+/// `null`; read from a buffered copy ([`Reader::Buffered`]), an empty object too.
 impl ToJsonSchema for () {
     fn json_schema() -> ReverseCodeGenResult {
         Ok(null_schema())
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        derive_support::unit_schema(generator)
     }
 }
 
@@ -5196,6 +5436,63 @@ mod tests {
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, TypeSet};
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// A buffered twin whose type's own definition is a flattened copy nothing else refers to
+    /// is the only definition of the type once that one is dropped: it takes the type's name
+    /// and identity, not `{name}Buffered`.
+    #[test]
+    fn a_buffered_twin_whose_own_definition_is_dropped_is_named_as_the_type() {
+        let definition =
+            |identity: super::DefinitionIdentity, body: JsonSchema| super::Definition {
+                identity,
+                name: "X".to_string(),
+                body: Some(body.into()),
+                declares_identifier: false,
+            };
+        let mut scope: super::Scope = super::Scope {
+            definitions: vec![
+                definition(
+                    super::DefinitionIdentity::Type("x".to_string()),
+                    JsonSchema {
+                        type_: Some(JsonType::Object.into()),
+                        ..JsonSchema::default()
+                    },
+                ),
+                definition(
+                    super::DefinitionIdentity::Twin(1),
+                    JsonSchema {
+                        type_: Some(JsonType::Array.into()),
+                        ..JsonSchema::default()
+                    },
+                ),
+            ],
+            flattened_copies: BTreeSet::from([0]),
+            ..super::Scope::default()
+        };
+        scope.type_definitions[0].insert("x".to_string(), 0);
+        scope.type_definitions[1].insert("x".to_string(), 1);
+        scope
+            .buffered_twins
+            .insert(1, super::TwinOf::Type("x".to_string()));
+        let mut body: JsonSchema = super::ref_schema(super::provisional_ref(1));
+        scope.settle_definitions(&mut body);
+        let expected: Vec<(bool, super::DefinitionIdentity, &str)> = vec![
+            (false, super::DefinitionIdentity::Type("x".to_string()), "X"),
+            (true, super::DefinitionIdentity::Type("x".to_string()), "X"),
+        ];
+        let actual: Vec<(bool, super::DefinitionIdentity, &str)> = scope
+            .definitions
+            .iter()
+            .map(|definition: &super::Definition| {
+                (
+                    definition.body.is_some(),
+                    definition.identity.clone(),
+                    definition.name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
 
     /// The `$schema` of a root document written with the default settings.
     const SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";

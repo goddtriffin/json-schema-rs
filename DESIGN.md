@@ -3451,16 +3451,39 @@ Serde's representations, variants in declaration order.
   On the flattened view of an internally tagged enum it is also any unsigned integer past the named
   variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
-  because its definition also serves the positions serde reads directly, where an integer is an error.
-- **Buffered externally tagged payloads.** The flattened view of an externally tagged enum (under
-  `#[serde(flatten)]`, or as an internally tagged payload) types its payloads as serde reads them from a
-  buffered copy: a unit variant or a `()` payload is `null` or `{}`, and a struct variant without flattened
-  fields is its object or the array of its fields in declaration order (an `Option` field may be `null`;
-  trailing `#[serde(default)]` fields may be left out; no extra elements). A payload with a `$ref` (a unit
-  struct) keeps it, for the reason above. Read directly, a unit is `null` only. OpenAPI 3.0 cannot describe the
-  array, so there a struct variant keeps only its object, stricter than serde (the array form is not modeled
-  outside the flattened view either); a tuple variant still reports `prefixItems`. Rejected: the positional
-  array for every struct, which serde also reads directly (it would double every derived object's schema).
+  stricter than serde there: of what a buffered copy reads differently, only units are modeled (see
+  *Buffered reads*).
+- **Buffered reads.** serde reads some values from an owned buffered copy of the input (its private
+  `Content`, through `ContentDeserializer`), which is more lenient than the text: `()` and a unit variant's
+  value read `{}` as well as `null`, a unit struct reads `null`, `{}` or `[]`, and an externally tagged unit
+  variant also reads `{"Name": null}` or `{"Name": {}}`. It reads from an owned copy the fields of an
+  internally tagged variant, the payloads of a flattened enum, the fields of a flattened struct that
+  flattens nothing (`deserialize_struct`), and everything nested in them (fields, elements, `Option`,
+  `Box`, newtypes). It reads from a borrowed copy (`ContentRefDeserializer`, as strict as the text) the
+  variants of an untagged enum or a `#[serde(untagged)]` variant, the values of a flattened map, and the own
+  fields of a flattened struct that itself flattens (`deserialize_map`), so a struct that flattens reads its
+  own fields leniently only when it is itself inside an owned copy. The generator tracks which reader a
+  value is under and the derive builds units for it. A named type reached under an owned copy gets a
+  buffered definition, merged into the type's own when the two are equal (a greatest fixpoint, so recursive
+  types merge too) and named `<Type>Buffered` otherwise, so a type that holds no unit costs nothing. A
+  recursive `from` or `try_from` type's own definition is merged the same way. A type read only from an
+  owned copy keeps its own name, ahead of any `<Type>Buffered`. Every ancestor on the path to a lenient unit
+  gets its own copy: `A1 → B1 → C1 { u: Option<UnitS> }` read both ways adds `A1Buffered`, `B1Buffered`,
+  `C1Buffered` and `UnitSBuffered`. An
+  adjacently tagged unit variant's content stays `null` (serde reads it with `deserialize_any` and accepts
+  only unit). The adjacently tagged content serde buffers only when it comes before the tag (`{"c": {},
+  "t": "U"}` reads, `{"t": "U", "c": {}}` does not) is rejected, since a schema cannot see key order (see
+  *Key order*). A schema resource or anchor (`$id`) is always built as read directly: its body is declared
+  once and a second, lenient copy would declare its identifier twice. Rejected: making every `$ref`
+  definition lenient (accepts `{}` where serde reads the text); copying the lenient body in place at each
+  buffered use (never terminates on a recursive type).
+- **Buffered struct variants.** Read from a buffered copy, a struct variant without flattened fields is its
+  object or the array of its fields in declaration order (an `Option` field may be `null`; trailing
+  `#[serde(default)]` fields may be left out; no extra elements). Read directly it is its object only.
+  OpenAPI 3.0 cannot describe the array, so there a struct variant keeps only its object, stricter than
+  serde (the array form is not modeled outside the flattened view either); a tuple variant still reports
+  `prefixItems`. Rejected: the positional array for every struct, which serde also reads directly (it would
+  double every derived object's schema).
 - **Wrapped payloads.** A newtype or transparent struct has its field's flattened schema under
   `#[serde(flatten)]` and as an internally tagged payload, so wrapping a type never changes what is accepted.
   An `Option` there has its inner type's: what serde reads is an object, never `null`. It has its keys too, so
