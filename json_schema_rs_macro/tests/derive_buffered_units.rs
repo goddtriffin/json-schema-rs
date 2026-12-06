@@ -10,7 +10,7 @@
 //! target document (`to_value()`) alike.
 
 use json_schema_rs::{
-    GeneratedSchema, JsonSchema, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
+    GeneratedSchema, JsonSchema, Registry, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
     SchemaGenerator, TargetDialect, ToJsonSchema,
 };
 use json_schema_rs_macro::ToJsonSchema;
@@ -895,4 +895,537 @@ fn a_type_read_only_buffered_beside_a_type_read_both_ways_agrees_with_serde() {
         json!({"d": {"u": null}, "i": {"t": "V", "l": {"u": null}, "b": {"u": null}}}),
     ];
     assert_agrees::<HoldsLeaves>(&instances);
+}
+
+// Types with `$id` (schema resources and fragment-only anchors) read from a buffered copy: the
+// position refers to a lenient copy without the identifier, unless serde reads the type alike
+// both ways.
+
+/// For `inline_subschemas` off and on, each target's model and document: whether the registry
+/// resolves every ref, then whether each instance is accepted (to compare with serde).
+fn resolved_verdicts<T: ToJsonSchema>(
+    settings: &ReverseCodeGenSettings,
+    instances: &[Value],
+) -> Vec<[Result<Vec<bool>, String>; 2]> {
+    let mut verdicts: Vec<[Result<Vec<bool>, String>; 2]> = Vec::new();
+    for inline_subschemas in [false, true] {
+        for target in EVERY_TARGET {
+            let generated: GeneratedSchema = SchemaGenerator::new(ReverseCodeGenSettings {
+                dialect: Some(target),
+                inline_subschemas,
+                ..settings.clone()
+            })
+            .into_root_schema_for::<T>()
+            .expect("schema");
+            let model: Schema = Schema::from(generated.schema().clone());
+            let text: String = generated.to_value().to_string();
+            let document: Schema = Schema::try_from(text.as_str()).expect("parse");
+            verdicts.push([&model, &document].map(|schema: &Schema| {
+                Registry::new(schema).map_err(|errors| format!("{:?}", errors.into_vec()))?;
+                Ok(instances
+                    .iter()
+                    .map(|instance: &Value| json_schema_rs::validate(schema, instance).is_ok())
+                    .collect())
+            }));
+        }
+    }
+    verdicts
+}
+
+/// Whether serde (from the text of every instance, in every key order) and the schema of `T`
+/// agree on each instance, with no ref left dangling, on every target, model and document,
+/// with `inline_subschemas` off and on; instances are expected to read alike in every order.
+fn assert_agrees_and_resolves<T: for<'de> Deserialize<'de> + ToJsonSchema>(
+    settings: &ReverseCodeGenSettings,
+    instances: &[Value],
+) {
+    let serde: Vec<bool> = serde_verdicts::<T>(instances)
+        .into_iter()
+        .map(|verdicts: BTreeSet<bool>| {
+            assert_eq!(1, verdicts.len(), "serde reads every key order alike");
+            verdicts.contains(&true)
+        })
+        .collect();
+    let expected: Vec<[Result<Vec<bool>, String>; 2]> =
+        vec![[Ok(serde.clone()), Ok(serde)]; 2 * EVERY_TARGET.len()];
+    let actual: Vec<[Result<Vec<bool>, String>; 2]> = resolved_verdicts::<T>(settings, instances);
+    assert_eq!(expected, actual);
+}
+
+/// How many times the document of `T` on `target` declares `identifier` (as `$id`, `id` or
+/// `$anchor`).
+fn declarations<T: ToJsonSchema>(target: TargetDialect, identifier: &str) -> usize {
+    fn count(value: &Value, identifier: &str) -> usize {
+        match value {
+            Value::Object(object) => object
+                .iter()
+                .map(|(key, value): (&String, &Value)| {
+                    usize::from(
+                        ["$id", "id", "$anchor"].contains(&key.as_str())
+                            && value.as_str() == Some(identifier),
+                    ) + count(value, identifier)
+                })
+                .sum(),
+            Value::Array(items) => items
+                .iter()
+                .map(|item: &Value| count(item, identifier))
+                .sum(),
+            _ => 0,
+        }
+    }
+    count(&generated::<T>(target).to_value(), identifier)
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/r")]
+#[expect(dead_code)]
+struct UnitResource {
+    u: (),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsUnitResource {
+    V { r: UnitResource },
+}
+
+/// Instances of `TagsUnitResource`'s `V`, with the resource at `r`.
+fn unit_resource_instances() -> Vec<Value> {
+    vec![
+        json!({"t": "V", "r": {"u": null}}),
+        json!({"t": "V", "r": {"u": {}}}),
+        json!({"t": "V", "r": {"u": []}}),
+        json!({"t": "V", "r": {"u": {"a": 1}}}),
+        json!({"t": "V", "r": {"u": 1}}),
+        json!({"t": "V", "r": {}}),
+        json!({"t": "V", "r": null}),
+    ]
+}
+
+#[test]
+fn a_resource_read_from_a_buffered_copy_reads_units_as_serde_reads_them_buffered() {
+    assert_agrees_and_resolves::<TagsUnitResource>(
+        &ReverseCodeGenSettings::default(),
+        &unit_resource_instances(),
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsUnitResourceBothWays {
+    d: UnitResource,
+    i: TagsUnitResource,
+}
+
+#[test]
+fn a_resource_read_both_ways_reads_units_as_serde_does_in_each_position() {
+    let instances: Vec<Value> = vec![
+        json!({"d": {"u": null}, "i": {"t": "V", "r": {"u": {}}}}),
+        json!({"d": {"u": null}, "i": {"t": "V", "r": {"u": null}}}),
+        json!({"d": {"u": {}}, "i": {"t": "V", "r": {"u": {}}}}),
+        json!({"d": {"u": []}, "i": {"t": "V", "r": {"u": null}}}),
+    ];
+    assert_agrees_and_resolves::<HoldsUnitResourceBothWays>(
+        &ReverseCodeGenSettings::default(),
+        &instances,
+    );
+}
+
+#[test]
+fn a_resource_read_both_ways_has_a_buffered_definition_without_its_id_beside_it() {
+    let expected: (Vec<String>, Vec<usize>) = (
+        vec![
+            "TagsUnitResource".to_string(),
+            "UnitResource".to_string(),
+            "UnitResourceBuffered".to_string(),
+        ],
+        vec![1; EVERY_TARGET.len()],
+    );
+    let actual: (Vec<String>, Vec<usize>) = (
+        definition_names::<HoldsUnitResourceBothWays>(),
+        EVERY_TARGET
+            .iter()
+            .map(|&target: &TargetDialect| {
+                declarations::<HoldsUnitResourceBothWays>(target, "https://example.com/r")
+            })
+            .collect(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// No position reads the resource as itself, so only its lenient copy is in the document: the
+/// identifier is declared nowhere, as for a resource only ever flattened.
+#[test]
+fn a_resource_read_only_from_a_buffered_copy_is_only_its_lenient_copy() {
+    let expected: Vec<usize> = vec![0; EVERY_TARGET.len()];
+    let actual: Vec<usize> = EVERY_TARGET
+        .iter()
+        .map(|&target: &TargetDialect| {
+            declarations::<TagsUnitResource>(target, "https://example.com/r")
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/plain")]
+#[expect(dead_code)]
+struct PlainResource {
+    n: u8,
+    s: Option<String>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsPlainResource {
+    V {
+        r: PlainResource,
+        d: Option<PlainResource>,
+    },
+}
+
+#[test]
+fn a_resource_serde_reads_alike_both_ways_keeps_only_the_resource() {
+    let expected: (Vec<String>, [Value; 2]) = (
+        vec!["PlainResource".to_string()],
+        [
+            json!({"$ref": "#/$defs/PlainResource"}),
+            json!({"$ref": "#/$defs/PlainResource"}),
+        ],
+    );
+    let document: Value = generated::<TagsPlainResource>(TargetDialect::Draft202012).to_value();
+    let actual: (Vec<String>, [Value; 2]) = (
+        definition_names::<TagsPlainResource>(),
+        [
+            document["properties"]["r"].clone(),
+            document["properties"]["d"].clone(),
+        ],
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_resource_serde_reads_alike_both_ways_agrees_with_serde() {
+    let instances: Vec<Value> = vec![
+        json!({"t": "V", "r": {"n": 1}}),
+        json!({"t": "V", "r": {"n": 1, "s": "x"}}),
+        json!({"t": "V", "r": {"n": 1}, "d": {"n": 2, "s": "x"}}),
+        json!({"t": "V", "r": {"n": 256}}),
+        json!({"t": "V", "r": {}}),
+    ];
+    assert_agrees_and_resolves::<TagsPlainResource>(&ReverseCodeGenSettings::default(), &instances);
+}
+
+#[derive(Default, Deserialize, ToJsonSchema)]
+#[json_schema(id = "#anchored")]
+#[expect(dead_code)]
+struct Anchored {
+    s: UnitStruct,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsAnchored {
+    V { a: Anchored },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsAnchoredBothWays {
+    d: Anchored,
+    i: TagsAnchored,
+}
+
+/// Instances of `HoldsAnchoredBothWays`: `d` reads its unit struct as `null` only, `i` from a
+/// buffered copy.
+fn anchored_instances() -> Vec<Value> {
+    let mut instances: Vec<Value> = Vec::new();
+    for unit in [
+        json!(null),
+        json!({}),
+        json!([]),
+        json!([1]),
+        json!({"a": 1}),
+    ] {
+        instances.push(json!({"d": {"s": null}, "i": {"t": "V", "a": {"s": unit}}}));
+        instances.push(json!({"d": {"s": unit}, "i": {"t": "V", "a": {"s": null}}}));
+    }
+    instances
+}
+
+#[test]
+fn an_anchor_read_both_ways_reads_units_as_serde_does_in_each_position() {
+    assert_agrees_and_resolves::<HoldsAnchoredBothWays>(
+        &ReverseCodeGenSettings::default(),
+        &anchored_instances(),
+    );
+}
+
+#[test]
+fn an_anchor_under_a_custom_definitions_path_reads_units_as_serde_does_in_each_position() {
+    assert_agrees_and_resolves::<HoldsAnchoredBothWays>(
+        &ReverseCodeGenSettings {
+            definitions_path: Some("/schemas".to_string()),
+            ..ReverseCodeGenSettings::default()
+        },
+        &anchored_instances(),
+    );
+}
+
+#[test]
+fn an_anchor_read_both_ways_is_declared_once_beside_its_buffered_definition() {
+    let expected: (Vec<String>, Vec<usize>) = (
+        vec![
+            "Anchored".to_string(),
+            "AnchoredBuffered".to_string(),
+            "TagsAnchored".to_string(),
+            "UnitStruct".to_string(),
+            "UnitStructBuffered".to_string(),
+        ],
+        vec![1; EVERY_TARGET.len()],
+    );
+    let actual: (Vec<String>, Vec<usize>) = (
+        definition_names::<HoldsAnchoredBothWays>(),
+        EVERY_TARGET
+            .iter()
+            .map(|&target: &TargetDialect| {
+                let anchor: &str = if matches!(
+                    target,
+                    TargetDialect::Draft201909
+                        | TargetDialect::Draft202012
+                        | TargetDialect::OpenApi31
+                ) {
+                    "anchored"
+                } else {
+                    "#anchored"
+                };
+                declarations::<HoldsAnchoredBothWays>(target, anchor)
+            })
+            .collect(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_anchor_read_only_from_a_buffered_copy_agrees_with_serde() {
+    let instances: Vec<Value> = [json!(null), json!({}), json!([]), json!([1])]
+        .into_iter()
+        .map(|unit: Value| json!({"t": "V", "a": {"s": unit}}))
+        .collect();
+    assert_agrees_and_resolves::<TagsAnchored>(&ReverseCodeGenSettings::default(), &instances);
+}
+
+/// A resource holding a nested resource and an anchor, each of which holds a unit.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/outer")]
+#[expect(dead_code)]
+struct OuterResource {
+    r: UnitResource,
+    a: Anchored,
+    p: PlainResource,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsOuterResource {
+    V { o: OuterResource },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsOuterResourceBothWays {
+    d: OuterResource,
+    i: TagsOuterResource,
+}
+
+#[test]
+fn nested_resources_and_anchors_read_both_ways_agree_with_serde() {
+    let outer = |u: Value, s: Value| json!({"r": {"u": u}, "a": {"s": s}, "p": {"n": 1}});
+    let mut instances: Vec<Value> = Vec::new();
+    for (u, s) in [
+        (json!(null), json!(null)),
+        (json!({}), json!(null)),
+        (json!(null), json!({})),
+        (json!(null), json!([])),
+        (json!([]), json!(null)),
+    ] {
+        instances.push(json!({"d": outer(json!(null), json!(null)), "i": {"t": "V", "o": outer(u.clone(), s.clone())}}));
+        instances
+            .push(json!({"d": outer(u, s), "i": {"t": "V", "o": outer(json!(null), json!(null))}}));
+    }
+    assert_agrees_and_resolves::<HoldsOuterResourceBothWays>(
+        &ReverseCodeGenSettings::default(),
+        &instances,
+    );
+}
+
+#[test]
+fn nested_resources_and_anchors_read_both_ways_are_declared_once() {
+    let expected: Vec<[usize; 3]> = vec![[1, 1, 1]; EVERY_TARGET.len()];
+    let actual: Vec<[usize; 3]> = EVERY_TARGET
+        .iter()
+        .map(|&target: &TargetDialect| {
+            [
+                "https://example.com/outer",
+                "https://example.com/r",
+                "https://example.com/plain",
+            ]
+            .map(|id: &str| declarations::<HoldsOuterResourceBothWays>(target, id))
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// A recursive resource that holds a unit at every depth.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/tree")]
+#[expect(dead_code)]
+struct ResourceTree {
+    u: (),
+    kids: Vec<ResourceTree>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsResourceTree {
+    V {
+        tree: ResourceTree,
+        direct: Option<Box<TagsResourceTree>>,
+    },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsResourceTreeBothWays {
+    d: ResourceTree,
+    i: TagsResourceTree,
+}
+
+#[test]
+fn a_recursive_resource_read_both_ways_agrees_with_serde_at_every_depth() {
+    let leaf = |u: Value| json!({"u": u, "kids": []});
+    let instances: Vec<Value> = vec![
+        json!({"d": leaf(json!(null)), "i": {"t": "V", "tree": {"u": {}, "kids": [{"u": [], "kids": [leaf(json!({}))]}]}}}),
+        json!({"d": {"u": null, "kids": [leaf(json!({}))]}, "i": {"t": "V", "tree": leaf(json!(null))}}),
+        json!({"d": leaf(json!(null)), "i": {"t": "V", "tree": leaf(json!(null)), "direct": {"t": "V", "tree": leaf(json!({}))}}}),
+        json!({"d": leaf(json!(null)), "i": {"t": "V", "tree": {"u": null, "kids": [leaf(json!(1))]}}}),
+    ];
+    assert_agrees_and_resolves::<HoldsResourceTreeBothWays>(
+        &ReverseCodeGenSettings::default(),
+        &instances,
+    );
+}
+
+/// A resource at the document root that serde also reads from a buffered copy inside itself.
+#[derive(Deserialize, ToJsonSchema)]
+#[json_schema(id = "https://example.com/root")]
+#[expect(dead_code)]
+struct RootResource {
+    u: (),
+    i: Option<Box<TagsRootResource>>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t")]
+#[expect(dead_code)]
+enum TagsRootResource {
+    V { r: RootResource },
+}
+
+#[test]
+fn a_root_resource_read_from_a_buffered_copy_inside_itself_agrees_with_serde() {
+    let instances: Vec<Value> = vec![
+        json!({"u": null}),
+        json!({"u": {}}),
+        json!({"u": null, "i": {"t": "V", "r": {"u": {}}}}),
+        json!({"u": null, "i": {"t": "V", "r": {"u": [], "i": {"t": "V", "r": {"u": {}}}}}}),
+        json!({"u": null, "i": {"t": "V", "r": {"u": 1}}}),
+    ];
+    assert_agrees_and_resolves::<RootResource>(&ReverseCodeGenSettings::default(), &instances);
+}
+
+#[test]
+fn a_root_resource_read_from_a_buffered_copy_inside_itself_declares_its_id_once() {
+    let expected: (Vec<String>, Vec<usize>) = (
+        vec![
+            "RootResourceBuffered".to_string(),
+            "TagsRootResource".to_string(),
+        ],
+        vec![1; EVERY_TARGET.len()],
+    );
+    let actual: (Vec<String>, Vec<usize>) = (
+        definition_names::<RootResource>(),
+        EVERY_TARGET
+            .iter()
+            .map(|&target: &TargetDialect| {
+                declarations::<RootResource>(target, "https://example.com/root")
+            })
+            .collect(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsUnitResource {
+    r: UnitResource,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensHoldsUnitResource {
+    p: u8,
+    #[serde(flatten)]
+    h: HoldsUnitResource,
+}
+
+#[test]
+fn a_resource_in_a_flattened_struct_reads_units_as_serde_reads_them_buffered() {
+    let instances: Vec<Value> = [json!(null), json!({}), json!([]), json!(1)]
+        .into_iter()
+        .map(|unit: Value| json!({"p": 1, "r": {"u": unit}}))
+        .collect();
+    assert_agrees_and_resolves::<FlattensHoldsUnitResource>(
+        &ReverseCodeGenSettings::default(),
+        &instances,
+    );
+}
+
+/// On `OpenAPI` 3.0, which has no `$id`, a buffered copy adds no error of its own: only the
+/// type's own identifier is reported.
+#[test]
+fn a_buffered_copy_of_a_resource_or_anchor_adds_no_error_on_openapi_30() {
+    let errors = |result: Result<GeneratedSchema, Vec<json_schema_rs::ReverseCodeGenError>>| {
+        result.err().map(|errors| errors.len())
+    };
+    let generate = |inline_subschemas: bool| ReverseCodeGenSettings {
+        dialect: Some(TargetDialect::OpenApi30),
+        inline_subschemas,
+        ..ReverseCodeGenSettings::default()
+    };
+    let expected: Vec<Option<usize>> = vec![Some(1); 6];
+    let actual: Vec<Option<usize>> = [false, true]
+        .into_iter()
+        .flat_map(|inline: bool| {
+            [
+                errors(
+                    SchemaGenerator::new(generate(inline))
+                        .into_root_schema_for::<HoldsUnitResourceBothWays>(),
+                ),
+                errors(
+                    SchemaGenerator::new(generate(inline))
+                        .into_root_schema_for::<HoldsAnchoredBothWays>(),
+                ),
+                errors(
+                    SchemaGenerator::new(generate(inline)).into_root_schema_for::<RootResource>(),
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(expected, actual);
 }

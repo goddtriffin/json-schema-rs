@@ -3473,10 +3473,16 @@ Serde's representations, variants in declaration order.
   adjacently tagged unit variant's content stays `null` (serde reads it with `deserialize_any` and accepts
   only unit). The adjacently tagged content serde buffers only when it comes before the tag (`{"c": {},
   "t": "U"}` reads, `{"t": "U", "c": {}}` does not) is rejected, since a schema cannot see key order (see
-  *Key order*). A schema resource or anchor (`$id`) is always built as read directly: its body is declared
-  once and a second, lenient copy would declare its identifier twice. Rejected: making every `$ref`
-  definition lenient (accepts `{}` where serde reads the text); copying the lenient body in place at each
-  buffered use (never terminates on a recursive type).
+  *Key order*). A schema resource or anchor (`$id`) is built as read directly, its identifier declared once.
+  Reached under an owned copy, the position refers instead to a lenient copy built in the referring
+  resource without the identifier, `<Type>Buffered`, unless it equals a strict copy built there alike; then
+  the position keeps the type's own `$ref` and neither copy is emitted. A resource that no position reads
+  directly is only its lenient copy, as a resource only ever flattened is. Definitions the copies add are
+  dropped when nothing else refers to them, so a nested anchor is not declared in the referring resource by
+  a copy that merged. Rejected: making every `$ref` definition lenient (accepts `{}` where serde reads the
+  text); copying the lenient body in place at each buffered use (never terminates on a recursive type);
+  keeping resources strict (rejects what serde reads); a lenient copy that keeps the `$id` (declares it
+  twice).
 - **Buffered struct variants.** Read from a buffered copy, a struct variant without flattened fields is its
   object or the array of its fields in declaration order (an `Option` field may be `null`; trailing
   `#[serde(default)]` fields may be left out; no extra elements). Read directly it is its object only.
