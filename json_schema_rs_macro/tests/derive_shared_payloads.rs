@@ -586,19 +586,17 @@ mod closed {
         L16 L17 L18 L19 L20 L21 L22 L23 L24);
 }
 
+// serde reads a level's payload without the level's tag, so the payload's own tagged variants
+// (the same tag) never read: it rejects every object, and refers to no level below.
 #[test]
-fn each_level_of_nested_enums_adds_one_shared_payload() {
-    let mut expected: Vec<String> = (0..24)
-        .map(|level| format!("L{level:02}Flattened"))
-        .collect();
-    expected.extend((1..25).map(|level| format!("L{level:02}")));
-    expected.sort();
+fn nested_enums_sharing_a_tag_keep_only_the_payload_the_top_level_holds() {
+    let expected: Vec<String> = vec!["L23Flattened".to_string(), "L24".to_string()];
     let actual: Vec<String> = definition_names::<open::L24>();
     assert_eq!(expected, actual);
 }
 
 #[test]
-fn each_level_of_closed_nested_enums_adds_one_shared_payload() {
+fn closed_nested_enums_keep_as_many_definitions_as_open_ones() {
     let expected: usize = definition_names::<open::L24>().len();
     let actual: usize = definition_names::<closed::L24>().len();
     assert_eq!(expected, actual);

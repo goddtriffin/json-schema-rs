@@ -514,6 +514,9 @@ pub struct SchemaGenerator {
     built_within: Option<usize>,
     /// The name of the last type [`SchemaGenerator::inline_named`] returned a schema of.
     inlined_name: Option<String>,
+    /// The keys of each named type that the walks so far found the same wherever they met it
+    /// ([`derive_support::KeyWalk`]), so each walk reads such a type once in the document.
+    settled_keys: derive_support::SettledKeys,
     forwarding: Forwarding,
     /// The `$dynamicAnchor`s inlined schemas move into a resource, settled once the document is
     /// finished.
@@ -683,9 +686,7 @@ impl SchemaGenerator {
             self.reading(reader, |generator: &mut Self| generator.build_named(inline));
         self.inlining.truncate(depth);
         self.built_within = self.built_within.filter(|&within| within <= depth);
-        if self.built_within.is_none() {
-            self.current_scope().flattened_bodies[slot].insert(schema_id.to_string(), body.clone());
-        }
+        self.current_scope().flattened_bodies[slot].insert(schema_id.to_string(), body.clone());
         if let Some(outside) = outside {
             self.depends_on(outside);
         }
@@ -705,10 +706,33 @@ impl SchemaGenerator {
         &mut self,
         flattened: fn(&mut SchemaGenerator) -> JsonSchema,
     ) -> (JsonSchema, Option<String>) {
-        self.inlined_name = None;
         // serde reads it from an owned copy of the map.
-        let payload: JsonSchema = self.reading(Reader::Buffered, flattened);
-        (payload, self.inlined_name.take())
+        self.named_reading(Reader::Buffered, flattened)
+    }
+
+    /// The keys `keys` gives a flattened field, read in a walk of its own that starts from the
+    /// keys earlier walks settled.
+    pub(super) fn flattened_keys(
+        &mut self,
+        keys: fn(&mut derive_support::KeyWalk) -> derive_support::FlattenedKeys,
+    ) -> derive_support::FlattenedKeys {
+        let mut walk: derive_support::KeyWalk =
+            derive_support::KeyWalk::from_settled(std::mem::take(&mut self.settled_keys));
+        let found: derive_support::FlattenedKeys = keys(&mut walk);
+        self.settled_keys = walk.into_settled();
+        found
+    }
+
+    /// The schema `build` returns with serde reading the value as `reader` says, and the name of
+    /// the named type it describes, if any.
+    pub(super) fn named_reading(
+        &mut self,
+        reader: Reader,
+        build: fn(&mut SchemaGenerator) -> JsonSchema,
+    ) -> (JsonSchema, Option<String>) {
+        self.inlined_name = None;
+        let schema: JsonSchema = self.reading(reader, build);
+        (schema, self.inlined_name.take())
     }
 
     /// How serde reads the value being built.

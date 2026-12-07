@@ -76,20 +76,47 @@ pub fn forwarded_flattened<T: 'static, S: ToJsonSchema>(
     generator.forwarded_flattened::<T>(S::json_schema_flattened)
 }
 
+/// The keys of named types that are the same wherever a [`KeyWalk`] meets them, by
+/// [`ToJsonSchema::schema_id`], kept from one walk to the next.
+pub(super) type SettledKeys = BTreeMap<&'static str, FlattenedKeys>;
+
 /// One walk of `ToJsonSchema::json_schema_flattened_keys` over the types a type reads from the same
 /// map.
 #[derive(Debug, Default)]
 pub struct KeyWalk {
     /// The types on the way, outermost first.
     path: Vec<&'static str>,
-    /// The keys of each named type that are the same wherever the walk meets it, by
-    /// [`ToJsonSchema::schema_id`], so a type many others hold is read once.
-    known: BTreeMap<&'static str, FlattenedKeys>,
+    /// The keys of each named type the walk has read, by [`ToJsonSchema::schema_id`], so a type
+    /// many others hold is read once, and whether they depend on the way to it (a type below it
+    /// holds one on the way again). Types that hold each other are read once a walk this way,
+    /// rather than once for each way through them, which grows with the factorial of their
+    /// number.
+    known: BTreeMap<&'static str, (FlattenedKeys, bool)>,
     /// The outermost type of `path` that a type below the current one holds again, by index.
     reentered: Option<usize>,
 }
 
 impl KeyWalk {
+    /// A walk that knows the keys earlier walks settled.
+    pub(super) fn from_settled(settled: SettledKeys) -> KeyWalk {
+        KeyWalk {
+            known: settled
+                .into_iter()
+                .map(|(id, keys)| (id, (keys, false)))
+                .collect(),
+            ..KeyWalk::default()
+        }
+    }
+
+    /// The keys this walk found the same wherever it met them, for the next walk.
+    pub(super) fn into_settled(self) -> SettledKeys {
+        self.known
+            .into_iter()
+            .filter(|(_, (_, by_way))| !by_way)
+            .map(|(id, (keys, _))| (id, keys))
+            .collect()
+    }
+
     /// The keys of the named type `id`, which `read` finds, or `again` when `id` is on the way
     /// already (a type that holds itself), which ends the walk.
     pub fn named(
@@ -98,7 +125,11 @@ impl KeyWalk {
         again: FlattenedKeys,
         read: impl FnOnce(&mut KeyWalk) -> FlattenedKeys,
     ) -> FlattenedKeys {
-        if let Some(keys) = self.known.get(id) {
+        if let Some((keys, by_way)) = self.known.get(id) {
+            if *by_way {
+                // They depend on a way the walk took before, so everything on this one does.
+                self.reentered = Some(0);
+            }
             return keys.clone();
         }
         if let Some(index) = self.path.iter().position(|visited| *visited == id) {
@@ -112,9 +143,8 @@ impl KeyWalk {
         self.path.truncate(depth);
         // A type that ended the walk outside this one makes the keys depend on the way here.
         self.reentered = self.reentered.filter(|&index| index < depth);
-        if self.reentered.is_none() {
-            self.known.insert(id, keys.clone());
-        }
+        let by_way: bool = self.reentered.is_some();
+        self.known.insert(id, (keys.clone(), by_way));
         self.reentered = self.reentered.into_iter().chain(outside).min();
         keys
     }
@@ -830,6 +860,41 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
     })
 }
 
+/// The keys serde takes out of the map as it reads each of `flattens`, so later flattened fields
+/// never see them; a merged schema's properties alone do not say which they are (a struct that
+/// flattens takes none of its own).
+fn taken_by_each(generator: &mut SchemaGenerator, flattens: &[FlattenSpec]) -> Vec<FlattenedKeys> {
+    flattens
+        .iter()
+        .map(|flatten: &FlattenSpec| generator.flattened_keys(flatten.keys))
+        .collect()
+}
+
+/// The flattened view of `flatten`'s schema, and the name of the named type it describes, if any.
+fn flattened_read(
+    generator: &mut SchemaGenerator,
+    flatten: &FlattenSpec,
+) -> (JsonSchema, Option<String>) {
+    let (inner, name): (JsonSchema, Option<String>) =
+        generator.named_reading(Reader::FlatMap, flatten.schema);
+    (flattened_view(generator, inner), name)
+}
+
+/// The part `inner` of a flattened named type `name`, shared with the other places that hold it
+/// (see [`SchemaGenerator::shared_payload`]): types that flatten each other hold each other's
+/// parts, which then grow the document by one definition a type rather than by a copy for each
+/// way there.
+fn shared_part(
+    generator: &mut SchemaGenerator,
+    name: Option<String>,
+    inner: JsonSchema,
+) -> JsonSchema {
+    match name {
+        Some(name) => generator.shared_payload(&name, inner),
+        None => inner,
+    }
+}
+
 /// [`object_schema`] with the own fields read as the generator's reader says.
 fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
@@ -866,13 +931,9 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     let mut parts_take_keys: bool = true;
     // The keys parts take whenever they are there (see `always_taken`).
     let mut unseen: BTreeSet<String> = BTreeSet::new();
-    for flatten in spec.flattens {
-        let inner: JsonSchema = generator.reading(Reader::FlatMap, flatten.schema);
-        let mut inner: JsonSchema = flattened_view(generator, inner);
-        // serde takes these keys out of the map as it reads the field, so later flattened
-        // fields never see them; a merged schema's properties alone do not say which they are
-        // (a struct that flattens takes none of its own).
-        let taken_keys: FlattenedKeys = (flatten.keys)(&mut KeyWalk::default());
+    let each_takes: Vec<FlattenedKeys> = taken_by_each(generator, spec.flattens);
+    for (flatten, taken_keys) in spec.flattens.iter().zip(&each_takes) {
+        let (mut inner, name): (JsonSchema, Option<String>) = flattened_read(generator, flatten);
         // A parent that ignores unknown keys ignores the variant keys after the first, too; a
         // `deny_unknown_fields` one rejects them, as the enum's one-key branches do.
         if taken_keys.first_only && taken_keys.keys.len() > 1 && !spec.denies {
@@ -882,7 +943,7 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         let optional: bool = taken_keys.optional && !taken_keys.endless;
         let index: usize = reads.len();
         first_only.extend(
-            first_only_within(flatten.field, &taken_keys, |key: &str| taken.contains(key))
+            first_only_within(flatten.field, taken_keys, |key: &str| taken.contains(key))
                 .into_iter()
                 .map(|seen: FirstOnlyKeys| (index, seen.field == flatten.field, seen)),
         );
@@ -900,19 +961,20 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             // leaves every key it evaluates to the maps, wherever they are.
             part_hides_map_keys |= !maps.is_empty() || keys.is_empty();
             reads.push(Reads::of_part(keys));
+            inner = shared_part(generator, name, inner);
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
             parts.push(flattened_part(inner, optional));
-            unseen.extend(always_taken(&taken_keys, optional));
+            unseen.extend(always_taken(taken_keys, optional));
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
-        reads.push(Reads::of_merged(&inner, &taken_keys));
+        reads.push(Reads::of_merged(&inner, taken_keys));
         // An `Option` rejects nothing itself (serde gives it `None`), but the keys it leaves in
         // the buffer when it fails may meet a later reader (see `leftover_check`).
         if optional {
-            let judged: Vec<&str> = judged_leftovers(spec, index, keys, &taken);
-            presence.extend(leftover_check(&inner, &taken_keys, &judged, &taken));
+            let judged: Vec<&str> = judged_leftovers(spec, &each_takes[index + 1..], keys, &taken);
+            presence.extend(leftover_check(&inner, taken_keys, &judged, &taken));
             unnamed = merge_optional(&mut properties, inner, unnamed);
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
@@ -1042,22 +1104,22 @@ fn any_variant_key(strict: JsonSchema) -> JsonSchema {
     }
 }
 
-/// The keys of `keys` (those the `Option` flattened field `spec.flattens[index]` may take, less
-/// the keys `taken` before it, which it never sees) that a reader judges when the field leaves
-/// them in the buffer (see [`leftover_check`]): all of them in a `deny_unknown_fields` parent,
-/// which rejects every key left, or before a later flattened field that reads the map whole (one
+/// The keys of `keys` (those an `Option` flattened field may take, less the keys `taken` before
+/// it, which it never sees) that a reader judges when the field leaves them in the buffer (see
+/// [`leftover_check`]) in `spec`, given the keys of the flattened fields `later` after it: all of
+/// them in a `deny_unknown_fields` parent, which rejects every key left, or before a later flattened field that reads the map whole (one
 /// taking no key of its own); otherwise those a later flattened field takes too. A later field
 /// taking only other keys never sees them, and the parent ignores them.
 fn judged_leftovers<'k>(
     spec: &ObjectSpec,
-    index: usize,
+    later: &[FlattenedKeys],
     keys: &[&'k str],
     taken: &BTreeSet<String>,
 ) -> Vec<&'k str> {
     let mut later_keys: BTreeSet<&str> = BTreeSet::new();
     let mut whole: bool = spec.denies;
-    for later in &spec.flattens[index + 1..] {
-        let later: &[&str] = (later.keys)(&mut KeyWalk::default()).keys;
+    for later in later {
+        let later: &[&str] = later.keys;
         whole |= later.is_empty();
         later_keys.extend(later);
     }
@@ -2545,6 +2607,55 @@ fn hidden_key_count(hidden: &HiddenKeys) -> (Option<u64>, Vec<String>) {
     )
 }
 
+/// Whether `object` requires a hidden key, so it never holds, refers to another schema and declares
+/// nothing another schema may name: [`allow_keys_in_place`] then writes it `{"not": {}}`, whatever
+/// else it holds. A schema that fails gives no annotations, so nothing else in it counts, and the
+/// twins its refs would call for are never made: types that flatten each other would otherwise
+/// make one for each set of keys their parents hide. One that refers to nothing gains
+/// `{"not": {}}` in its `allOf` instead (see [`hide_keys_in_object`]), so no pointer moves.
+fn never_seen(object: &serde_json::Map<String, serde_json::Value>, hidden: &HiddenKeys) -> bool {
+    object
+        .get("required")
+        .is_some_and(|required| names_hidden(required, hidden))
+        && refers_and_declares_nothing(object)
+}
+
+/// Whether `object` or any schema in it refers to another schema, and none declares a name
+/// another schema may refer to (an identifier, an anchor, or a definitions container).
+fn refers_and_declares_nothing(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const DECLARING: [&str; 7] = [
+        "$id",
+        "id",
+        "$anchor",
+        "$dynamicAnchor",
+        "$recursiveAnchor",
+        "$defs",
+        "definitions",
+    ];
+    let mut refers: bool = false;
+    let mut stack: Vec<&serde_json::Map<String, serde_json::Value>> = vec![object];
+    while let Some(object) = stack.pop() {
+        if DECLARING
+            .iter()
+            .any(|keyword| object.contains_key(*keyword))
+        {
+            return false;
+        }
+        refers |= std::iter::once("$ref")
+            .chain(DYNAMIC_REFERENCES)
+            .any(|keyword| object.contains_key(keyword));
+        let mut values: Vec<&serde_json::Value> = object.values().collect();
+        while let Some(value) = values.pop() {
+            match value {
+                serde_json::Value::Object(child) => stack.push(child),
+                serde_json::Value::Array(items) => values.extend(items),
+                _ => {}
+            }
+        }
+    }
+    refers
+}
+
 /// Whether `object` is the root of a schema resource of its own.
 fn starts_own_resource(object: &serde_json::Map<String, serde_json::Value>) -> bool {
     object
@@ -2563,6 +2674,14 @@ fn allow_keys_in_place(
 ) {
     let mut stack: Vec<(&mut serde_json::Value, bool)> = vec![(value, false)];
     while let Some((node, in_resource)) = stack.pop() {
+        if !in_resource
+            && let serde_json::Value::Object(object) = &*node
+            && !starts_own_resource(object)
+            && never_seen(object, hidden)
+        {
+            *node = rejects_all();
+            continue;
+        }
         let serde_json::Value::Object(object) = node else {
             continue;
         };
@@ -3371,7 +3490,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn a_key_walk_reads_a_type_once_unless_it_holds_one_on_the_way() {
+    fn a_key_walk_reads_each_type_once_even_one_that_holds_one_on_the_way() {
         fn read(walk: &mut KeyWalk, reads: &mut Vec<&'static str>, id: &'static str) {
             let held: &[&'static str] = match id {
                 "root" => &["shared", "cycle", "shared", "cycle"],
@@ -3390,7 +3509,7 @@ mod tests {
         let mut reads: Vec<&'static str> = Vec::new();
         read(&mut walk, &mut reads, "root");
         read(&mut walk, &mut reads, "root");
-        let expected: Vec<&'static str> = vec!["root", "shared", "cycle", "cycle"];
+        let expected: Vec<&'static str> = vec!["root", "shared", "cycle"];
         assert_eq!(expected, reads);
     }
 
