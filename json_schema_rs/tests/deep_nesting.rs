@@ -420,3 +420,49 @@ fn text_value_and_deserialize_agree_at_the_limit_in_every_position() {
     });
     assert_eq!(expected, actual);
 }
+
+/// Without `arbitrary-precision`, an object whose only key is `serde_json`'s private number token
+/// is an object like any other in every data position, through text, a borrowed value and an
+/// owned value alike (`serde_json` hands numbers over as such maps only with that feature).
+#[cfg(not(feature = "arbitrary-precision"))]
+#[test]
+fn a_number_token_key_stays_an_object_without_arbitrary_precision() {
+    let token: &str = "$serde_json::private::Number";
+    let schema: Value = json!({
+        "const": {token: "1"},
+        "default": {token: "2"},
+        "enum": [{token: "3"}],
+        "x-unknown": {token: "4"},
+    });
+    let expected: [Result<Value, String>; 3] =
+        [Ok(schema.clone()), Ok(schema.clone()), Ok(schema.clone())];
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    let to_json = |schema: Schema| serde_json::to_value(&schema).map_err(|error| error.to_string());
+    let actual: [Result<Value, String>; 3] = [
+        Schema::new_from_str(&schema.to_string(), &settings)
+            .map_err(|errors| errors.to_string())
+            .and_then(to_json),
+        Schema::deserialize(&schema)
+            .map_err(|error| error.to_string())
+            .and_then(to_json),
+        serde_json::from_value::<Schema>(schema.clone())
+            .map_err(|error| error.to_string())
+            .and_then(to_json),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// With `arbitrary-precision`, a number past 64 bits in a data position keeps every digit, read
+/// from text as `serde_json` hands it over: a one-entry map holding its text.
+#[cfg(feature = "arbitrary-precision")]
+#[test]
+fn a_big_number_in_a_data_position_keeps_every_digit_with_arbitrary_precision() {
+    let text: &str = r#"{"enum":[18446744073709551616],"const":123456789012345678901234567890,"default":1.00000000000000000000001,"x-unknown":-98765432109876543210}"#;
+    let expected: Result<String, String> = Ok(text.to_string());
+    let actual: Result<String, String> = Schema::new_from_str(text, &JsonSchemaSettings::default())
+        .map_err(|errors| errors.to_string())
+        .and_then(|schema: Schema| {
+            serde_json::to_string(&schema).map_err(|error| error.to_string())
+        });
+    assert_eq!(expected, actual);
+}

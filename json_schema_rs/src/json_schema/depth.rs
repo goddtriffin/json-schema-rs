@@ -211,10 +211,12 @@ impl<'de> Visitor<'de> for DataValue {
         List(self).visit_seq(seq).map(Value::Array)
     }
 
-    /// An object, or a number as `serde_json` with `arbitrary_precision` hands it over (a
-    /// one-entry map holding its text), which is no container and opens no level.
+    /// An object, or, with the `arbitrary-precision` feature, a number as `serde_json` hands it
+    /// over (a one-entry map holding its text), which is no container and opens no level.
+    /// Without the feature that map is an object like any other, as in `serde_json`'s own `Value`.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let first: Option<String> = map.next_key()?;
+        #[cfg(feature = "arbitrary-precision")]
         if first.as_deref() == Some(crate::integer::NUMBER_TOKEN) {
             let text: String = map.next_value()?;
             return text
