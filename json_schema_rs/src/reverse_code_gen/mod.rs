@@ -1061,6 +1061,9 @@ impl SchemaGenerator {
     ///   [`ReverseCodeGenError::UnflattenableKeyword`], [`ReverseCodeGenError::FlattenKeyOrder`]),
     ///   and by [`SchemaGenerator::inline_subschema`] ([`ReverseCodeGenError::InvalidSchema`],
     ///   [`ReverseCodeGenError::UnrepresentableKeyword`]);
+    /// - a [`ReverseCodeGenError::InvalidSchema`] per schema whose `$recursiveRef` or
+    ///   `$dynamicAnchor` rewrite does not read back, nested past
+    ///   [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT);
     /// - a [`ReverseCodeGenError::InvalidResourceId`] per type whose `$id` is not a URI
     ///   reference, and a [`ReverseCodeGenError::DuplicateResourceId`] per type whose `$id`
     ///   resolves to the URI of an earlier one;
@@ -1161,7 +1164,7 @@ impl SchemaGenerator {
             );
         }
         if target.spec_version() == Some(SpecVersion::Draft201909) {
-            recursive_refs::settle(model_path, &mut schema, &mut definitions);
+            recursive_refs::settle(model_path, &mut schema, &mut definitions, &mut errors);
         }
         let generated: GeneratedSchema = finish_document(
             &settings,
@@ -1700,7 +1703,9 @@ impl SchemaGenerator {
                 == Some(&serde_json::Value::Bool(true))
                 && !resource_uri::is_resource(&schema))
             .then(|| schema.clone());
-            let dynamic: Vec<String> = recursive_refs::settle_standalone(&mut schema);
+            let mut unread: Vec<ReverseCodeGenError> = Vec::new();
+            let dynamic: Vec<String> = recursive_refs::settle_standalone(&mut schema, &mut unread);
+            self.report_errors(unread);
             let scope: &mut Scope = self.current_scope();
             match anchored_root {
                 Some(original) => {
@@ -3866,6 +3871,28 @@ fn is_schema_at(target: TargetDialect, path: &str) -> bool {
         }
     }
     true
+}
+
+/// Reads `value`, a rewrite of the model `original` as JSON, back into the model. A model built
+/// in code may nest arrays and objects deeper than
+/// [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT), which no schema reads back: that is a
+/// [`ReverseCodeGenError::InvalidSchema`] holding `original`, and `None`, so the caller keeps
+/// `original` unrewritten.
+fn read_back<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    original: &impl serde::Serialize,
+    errors: &mut Vec<ReverseCodeGenError>,
+) -> Option<T> {
+    match serde_json::from_value::<T>(value) {
+        Ok(schema) => Some(schema),
+        Err(error) => {
+            errors.push(ReverseCodeGenError::InvalidSchema {
+                json: serde_json::to_string(original).unwrap_or_default(),
+                reason: error.to_string(),
+            });
+            None
+        }
+    }
 }
 
 /// `schema` as JSON.
@@ -22340,6 +22367,39 @@ mod tests {
         standalone
     }
 
+    /// A model built in code may nest past `SCHEMA_NESTING_LIMIT`; the `$recursiveRef` rewrite
+    /// reads the model back from JSON, which then fails. That is an `InvalidSchema` error, never
+    /// a silently skipped rewrite.
+    #[test]
+    fn inline_subschema_reports_a_recursive_ref_it_cannot_rewrite_past_the_nesting_limit() {
+        let expected: Vec<String> = vec![format!(
+            "arrays and objects nested deeper than {} levels",
+            crate::SCHEMA_NESTING_LIMIT
+        )];
+        let mut standalone: JsonSchema =
+            serde_json::from_value(recursive_standalone(None)).expect("a schema");
+        for _ in 0..crate::SCHEMA_NESTING_LIMIT {
+            standalone = JsonSchema {
+                items: Some(Schema::Object(Box::new(standalone))),
+                ..JsonSchema::default()
+            };
+        }
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft201909));
+        let inlined: JsonSchema = generator.inline_subschema(standalone);
+        let actual: Vec<String> = generator
+            .into_root_schema(object_schema(&[("s", inlined)]))
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|error: ReverseCodeGenError| match error {
+                ReverseCodeGenError::InvalidSchema { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn inline_subschema_writes_a_recursive_ref_to_a_body_with_a_true_recursive_anchor_as_a_ref() {
         let expected: [serde_json::Value; 2] = recursive_body(Some(true));
@@ -29197,7 +29257,9 @@ mod tests {
 
     #[test]
     fn deeply_nested_repeated_resources_take_linear_work() {
-        let depth: usize = 50;
+        // `4 * depth` resources (two arrays and objects each) and the holder stay within
+        // `SCHEMA_NESTING_LIMIT`.
+        let depth: usize = 15;
         // A chain of `size` resources, on its own and in a holder. Each resource's pointer is read
         // below the resource that holds it: two tokens (`properties`, `x`) per resource of each
         // chain to find the copies, and once more for the chain that stays, to rewrite refs. A few

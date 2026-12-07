@@ -22,9 +22,9 @@
 //! [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
 
 use super::{
-    JsonEntry, REFERENCE_KEYWORDS, RESOURCE_REF_PREFIX, Reading, anchors, dynamic_anchors,
-    escape_pointer_token, has_recursive_anchor, push_json_subschemas, recursive_ref_as_ref,
-    resource_uri, to_json,
+    JsonEntry, REFERENCE_KEYWORDS, RESOURCE_REF_PREFIX, Reading, ReverseCodeGenError, anchors,
+    dynamic_anchors, escape_pointer_token, has_recursive_anchor, push_json_subschemas, read_back,
+    recursive_ref_as_ref, resource_uri, to_json,
 };
 use crate::json_pointer::fragment_to_pointer;
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion};
@@ -38,6 +38,7 @@ pub(super) fn settle(
     path: &str,
     body: &mut JsonSchema,
     definitions: &mut BTreeMap<String, Schema>,
+    errors: &mut Vec<ReverseCodeGenError>,
 ) {
     if !holds_recursive_ref(body, definitions) {
         return;
@@ -52,11 +53,14 @@ pub(super) fn settle(
     for index in write_as_refs(&mut values, fixed) {
         let value: Value = std::mem::take(&mut values[index].1);
         if index == 0 {
-            if let Ok(schema) = serde_json::from_value::<JsonSchema>(value) {
+            if let Some(schema) = read_back::<JsonSchema>(value, &*body, errors) {
                 *body = schema;
             }
-        } else if let Ok(schema) = serde_json::from_value::<Schema>(value) {
-            definitions.insert(names[index - 1].clone(), schema);
+        } else {
+            let name: &String = &names[index - 1];
+            if let Some(schema) = read_back::<Schema>(value, &definitions[name], errors) {
+                definitions.insert(name.clone(), schema);
+            }
         }
     }
 }
@@ -73,14 +77,18 @@ pub(super) fn settle(
 /// the anchor captures each of them, so none can keep the standalone's target there.
 ///
 /// [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
-pub(super) fn settle_standalone(schema: &mut JsonSchema) -> Vec<String> {
+pub(super) fn settle_standalone(
+    schema: &mut JsonSchema,
+    errors: &mut Vec<ReverseCodeGenError>,
+) -> Vec<String> {
     if !holds_recursive_ref(schema, &BTreeMap::new()) {
         return Vec::new();
     }
     let mut values: Vec<(String, Value)> = vec![(String::new(), to_json(&*schema))];
     let (fixed, dynamic): (Vec<String>, Vec<String>) = partition_recursive_refs(&values);
     if !write_as_refs(&mut values, fixed).is_empty()
-        && let Ok(settled) = serde_json::from_value::<JsonSchema>(std::mem::take(&mut values[0].1))
+        && let Some(settled) =
+            read_back::<JsonSchema>(std::mem::take(&mut values[0].1), &*schema, errors)
     {
         *schema = settled;
     }

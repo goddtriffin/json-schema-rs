@@ -51,9 +51,12 @@ pub enum ReverseCodeGenError {
     /// A schema written out as JSON ([`super::schema_from_json`]) is not a JSON Schema object,
     /// or a standalone schema that
     /// [`SchemaGenerator::inline_subschema`](super::SchemaGenerator::inline_subschema) upgrades
-    /// from the draft its `$schema` names does not convert into the 2020-12 model.
+    /// from the draft its `$schema` names does not convert into the 2020-12 model, or a schema
+    /// the generator rewrites as JSON (settling `$recursiveRef`s and `$dynamicAnchor`s) does not
+    /// read back because it nests arrays and objects deeper than
+    /// [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT); that schema then stays unrewritten.
     InvalidSchema {
-        /// The JSON: as written, or the standalone schema's.
+        /// The JSON: as written, or the standalone or rewritten schema's.
         json: String,
         /// Why it is not a schema object.
         reason: String,

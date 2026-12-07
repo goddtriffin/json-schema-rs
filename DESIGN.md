@@ -182,6 +182,41 @@ One keyword table and one model serve both modes; there is no second strict stru
   [minimum, maximum, exclusiveMinimum, exclusiveMaximum](#minimum-maximum-exclusiveminimum-exclusivemaximum)),
   which lenient parsing drops.
 
+#### Nesting limit
+
+- **A schema document may nest arrays and objects at most `SCHEMA_NESTING_LIMIT` (127) levels deep**,
+  counting the root object as 1. Deeper input is an error, never a stack overflow: from the crate's parse
+  functions, `JsonSchemaParseError::DepthLimitExceeded` with the pointer to the first container past the
+  limit.
+- **127 is serde_json's text limit** (its recursion limit of 128 stops at the 128th container), so every
+  document `serde_json` reads from text also parses from a `serde_json::Value`, and text input
+  (`new_from_str`, `new_from_slice`, the CLI, the macro, the playground) behaves as before. Real schemas nest
+  far less: the deepest schema in the JSON Schema Test Suite and the benchmark fixtures,
+  `massive/k8s-deployment`, nests 27 levels. The CLI's YAML reader stops at 64.
+- **Every path counts the same thing: arrays and objects.** The model's `Deserialize` recurses once per
+  container, in schema positions and in the `Value`s it keeps in data positions (`const`, `enum`, `default`,
+  `examples`, unknown keywords, an array `items`) alike. So every container, wherever it sits, opens one
+  level of a per-thread counter, which fails with a serde `custom` error at the 128th. The data positions
+  are read through a seed that builds the `Value` itself, level by level, instead of `Value`'s own
+  unbounded `Deserialize`; a number `serde_json` hands over as a one-entry map (`arbitrary_precision`)
+  is no container. Text, a `serde_json::Value` and any other Deserializer (`serde_json::from_value`,
+  `Schema::deserialize(&value)`, another format) therefore accept exactly the same documents.
+- **Values are checked before they are deserialized.** `new_from_serde_value`, `TryFrom<&Value>`, the
+  registry's documents and retrieved values, and every raw subschema the registry, compiler and codegen
+  parse first walk the value with an explicit stack, so the error is the typed `DepthLimitExceeded` with
+  its pointer. The owned path (registry documents) tears a rejected value down with an explicit stack,
+  since `Value`'s own `Drop` recurses. `serde_json::from_value` drops the rest of a rejected value itself,
+  recursively, so a value deep enough to overflow `Value`'s own `Drop` can still overflow there; pass the
+  value by reference (`new_from_serde_value`, `Schema::deserialize(&value)`) instead.
+- **Reverse codegen reads some rewrites back.** Settling `$recursiveRef`s (2019-09) and `$dynamicAnchor`s
+  (2020-12) writes the model as JSON, rewrites it and reads it back. A model built in code that nests past
+  the limit does not read back: that is a `ReverseCodeGenError::InvalidSchema`, and the model keeps the
+  unrewritten form.
+- **Rejected: growing the stack** (`stacker`). It adds a C build step for every user, does nothing on wasm,
+  and turns a stack overflow into unbounded memory. **Rejected: an iterative `Deserialize`**: serde drives
+  the recursion, so a generic `Deserialize` cannot avoid it.
+- A `JsonSchema` built in code is not checked; its derived `Drop`, `Clone` and `Serialize` recurse.
+
 #### Embedded resources of another draft
 
 A subschema that opens a resource (an id its enclosing draft reads, not ignored as a draft 4 to 7 `$ref`
@@ -2068,7 +2103,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
 Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-9.4.1)
 
 - **The evaluator recurses, with a depth limit**, as every fast validator does (`research/synthesis.md` O7).
-  This is the one exception to AGENTS.md's no-unbounded-recursion rule.
+  It is one of two exceptions to AGENTS.md's no-unbounded-recursion rule; the other is the
+  [nesting limit](#nesting-limit) on parsing.
 - **The limit is a crash guard**, `DEPTH_LIMIT`: 2,048 nested subschemas in a release build, 512 in a debug
   build. It is sized from the costliest shapes on a 2 MiB thread (the default for spawned threads), keeping a
   margin of more than two in each profile. A schema that spends four levels per instance level still accepts

@@ -156,8 +156,9 @@ Testing and code conventions live in the `contribution-guide` skill. These hold 
 - Use `#[expect(...)]`, never `#[allow(...)]` (the workspace forbids `allow_attributes`).
 - No *unbounded* recursion. Graph algorithms and tree walks (reference crawling, cycle
   detection, dedup, emission order, `Drop`, rendering) use an explicit stack or queue so deep
-  inputs cannot overflow. The one exception is the validator's evaluator, which recurses with a
-  depth limit that returns a typed error before the native stack can overflow (see DESIGN.md).
+  inputs cannot overflow. The exceptions recurse with a depth limit that returns a typed error
+  before the native stack can overflow: the validator's evaluator and the schema model's serde
+  `Deserialize` (see DESIGN.md).
 - Accept anything the spec allows. Restrict only for a concrete technical reason, stated precisely.
 - No artificial limits on the schemas or instances we accept (pattern or string length, node counts,
   `$ref` hops, step budgets). Guards against a crash or exhausted memory are fine; add any other

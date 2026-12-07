@@ -20,7 +20,7 @@
 
 use super::{
     REFERENCE_KEYWORDS, Reading, RefNode, ReverseCodeGenError, anchors, escape_pointer_token,
-    push_raw_by_tables, resource_uri, to_json,
+    push_raw_by_tables, read_back, resource_uri, to_json,
 };
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition};
@@ -1021,11 +1021,13 @@ pub(super) fn settle(
         }
     }
     let mut values = values.into_iter().map(|(_, value)| value);
-    if let Some(Ok(schema)) = values.next().map(serde_json::from_value::<JsonSchema>) {
+    if let Some(value) = values.next()
+        && let Some(schema) = read_back::<JsonSchema>(value, &*body, errors)
+    {
         *body = schema;
     }
     for (value, name) in values.zip(names) {
-        if let Ok(schema) = serde_json::from_value::<Schema>(value) {
+        if let Some(schema) = read_back::<Schema>(value, &definitions[&name], errors) {
             definitions.insert(name, schema);
         }
     }
