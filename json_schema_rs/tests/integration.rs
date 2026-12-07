@@ -1476,6 +1476,8 @@ const SCENARIOS: &[&str] = &[
     "defs_ref",
     "deep_nesting",
     "allof_merged",
+    "allof_shared_union",
+    "allof_shared_union_plain",
     "oneof_union",
     "additional_properties_false",
     "additional_properties_schema",
@@ -2632,18 +2634,97 @@ fn main() {
 }
 "##,
             ),
+            // Definitions that each reach the previous one through a union branch's `allOf`
+            // (#552): each variant holds the previous definition whole (`#[serde(flatten)]`),
+            // so the code grows linearly. The types accept exactly what the library validator
+            // does, and valid instances round-trip.
+            "allof_shared_union" => (
+                SHARED_UNION_SCHEMA,
+                default_code_gen.clone(),
+                r#"const SCHEMA: &str = include_str!("schema.json");
+
+fn main() {
+    let schema: json_schema_rs::Schema = json_schema_rs::Schema::try_from(SCHEMA).unwrap();
+    let instances: [serde_json::Value; 7] = [
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "A", "v": 1}),
+        serde_json::json!({"t3": "B", "t2": "A", "t1": "B", "v": 2, "extra": [true]}),
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "C", "v": 1}),
+        serde_json::json!({"t3": "A", "t1": "A", "v": 1}),
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "A", "v": "x"}),
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "A"}),
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "A", "v": 1.0}),
+    ];
+    let expected: Vec<(bool, Option<serde_json::Value>)> = instances
+        .iter()
+        .map(|i| {
+            let valid: bool = json_schema_rs::validate(&schema, i).is_ok();
+            (valid, (valid && i["v"].is_i64()).then(|| i.clone()))
+        })
+        .collect();
+    let actual: Vec<(bool, Option<serde_json::Value>)> = instances
+        .iter()
+        .map(|i| match serde_json::from_value::<compile_test::D3>(i.clone()) {
+            Ok(d3) => (true, i["v"].is_i64().then(|| serde_json::to_value(&d3).unwrap())),
+            Err(_) => (false, None),
+        })
+        .collect();
+    let d3: compile_test::D3 = serde_json::from_value(instances[0].clone()).unwrap();
+    let held: bool = matches!(
+        d3,
+        compile_test::D3::Variant0(compile_test::D3Variant0 {
+            d2: compile_test::D2::Variant1(_),
+            ..
+        })
+    );
+    assert_eq!((expected, true), (actual, held));
+}
+"#,
+            ),
+            "allof_shared_union_plain" => (
+                SHARED_UNION_SCHEMA,
+                CodeGenSettings::builder().self_validating(false).build(),
+                r#"fn main() {
+    let read = |json: serde_json::Value| -> Option<serde_json::Value> {
+        let d3: compile_test::D3 = serde_json::from_value(json).ok()?;
+        Some(serde_json::to_value(&d3).unwrap())
+    };
+    let valid: [serde_json::Value; 2] = [
+        serde_json::json!({"t3": "A", "t2": "B", "t1": "A", "v": 1}),
+        serde_json::json!({"t3": "B", "t2": "A", "t1": "B", "v": 2, "extra": [true]}),
+    ];
+    let expected: [Option<serde_json::Value>; 4] =
+        [Some(valid[0].clone()), Some(valid[1].clone()), None, None];
+    let actual: [Option<serde_json::Value>; 4] = [
+        read(valid[0].clone()),
+        read(valid[1].clone()),
+        read(serde_json::json!({"t3": "A", "t2": "B", "t1": "C", "v": 1})),
+        read(serde_json::json!({"t3": "A", "t2": "B", "t1": "A", "v": "x"})),
+    ];
+    let d3: compile_test::D3 = serde_json::from_value(valid[0].clone()).unwrap();
+    let held: bool = matches!(
+        d3,
+        compile_test::D3::Variant0(compile_test::D3Variant0 {
+            d2: compile_test::D2::Variant1(_),
+            ..
+        })
+    );
+    assert_eq!((expected, true), (actual, held));
+}
+"#,
+            ),
             _ => panic!("unknown scenario: {scenario_name}"),
         };
-    // The `self_validating` scenario's `main` compares with the library validator on the same
-    // schema, read from `src/schema.json`.
-    let extra_files: Vec<(PathBuf, Vec<u8>)> = if scenario_name == "self_validating" {
-        vec![(
-            PathBuf::from("schema.json"),
-            schema_json.as_bytes().to_vec(),
-        )]
-    } else {
-        vec![]
-    };
+    // The `self_validating` and `allof_shared_union` scenarios' `main` compares with the library
+    // validator on the same schema, read from `src/schema.json`.
+    let extra_files: Vec<(PathBuf, Vec<u8>)> =
+        if matches!(scenario_name, "self_validating" | "allof_shared_union") {
+            vec![(
+                PathBuf::from("schema.json"),
+                schema_json.as_bytes().to_vec(),
+            )]
+        } else {
+            vec![]
+        };
     (
         generate_single(schema_json, &code_gen),
         extra_files,
@@ -2655,6 +2736,10 @@ fn main() {
 /// (serde's first match is wrong for `50`), an overlapping `oneOf` (`"abc"` matches both
 /// branches) and a `$defs` type with `not`.
 const SELF_VALIDATING_SCHEMA: &str = r##"{"type":"object","properties":{"name":{"type":"string","minLength":2},"count":{"type":"integer","multipleOf":3},"tags":{"type":"array","items":{"type":"string"},"minItems":1},"size":{"anyOf":[{"type":"integer","maximum":10,"title":"Small"},{"type":"integer","title":"Large"}]},"code":{"oneOf":[{"type":"string","maxLength":3,"title":"Short"},{"type":"string","pattern":"^a","title":"AStart"}]},"pet":{"$ref":"#/$defs/Pet"}},"required":["name"],"$defs":{"Pet":{"type":"object","properties":{"age":{"type":"integer"}},"not":{"required":["bad"]}}}}"##;
+
+/// The schema of the `allof_shared_union` scenarios (#552): `D1` to `D3` are each a `oneOf` of
+/// two tagged branches that reach the previous definition through `allOf`.
+const SHARED_UNION_SCHEMA: &str = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/D3","$defs":{"D0":{"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]},"D1":{"oneOf":[{"type":"object","properties":{"t1":{"const":"A"}},"required":["t1"],"allOf":[{"$ref":"#/$defs/D0"}]},{"type":"object","properties":{"t1":{"const":"B"}},"required":["t1"],"allOf":[{"$ref":"#/$defs/D0"}]}]},"D2":{"oneOf":[{"type":"object","properties":{"t2":{"const":"A"}},"required":["t2"],"allOf":[{"$ref":"#/$defs/D1"}]},{"type":"object","properties":{"t2":{"const":"B"}},"required":["t2"],"allOf":[{"$ref":"#/$defs/D1"}]}]},"D3":{"oneOf":[{"type":"object","properties":{"t3":{"const":"A"}},"required":["t3"],"allOf":[{"$ref":"#/$defs/D2"}]},{"type":"object","properties":{"t3":{"const":"B"}},"required":["t3"],"allOf":[{"$ref":"#/$defs/D2"}]}]}}}"##;
 
 /// Writes one workspace member (Cargo.toml, src/) for the given scenario.
 /// Uses `package_name` in Cargo.toml and in main.rs (replacing `compile_test`).

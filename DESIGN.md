@@ -711,6 +711,18 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
   tightest (compared exactly), `enum` / `const` intersect, two patterns both apply, `uniqueItems` holds if
   any branch says so. Annotations take the first non-empty value in conjunction order (the schema, its
   `$ref` target, then branches).
+- **A `$ref` to a union is held, not distributed.** When the conjunction is a plain object part S (open, no
+  union of its own, at least one property) beside exactly one `$ref` whose target holds a union of two or
+  more branches, the node is a struct of S's properties plus `#[serde(flatten)]` of the target's own type
+  (`ObjectNode::rest`). Distributing instead gives one merged struct per branch, and definitions that reach
+  each other this way multiply: a chain of 14 was 56 MB of code and is now 21 KB, growing linearly (#552).
+  It applies only where the split is exact: S's keys are disjoint from every key the target names, neither
+  side has a keyword that sees the whole object (`additionalProperties` other than `true`,
+  `patternProperties`, `propertyNames`, `min/maxProperties`, `dependent*`, `unevaluated*`, `not`,
+  `if`/`then`/`else`, `enum`/`const`, dynamic refs), so each side reads only its own keys and validation is
+  unchanged. Anything else merges as before. The flattened type reads the keys S leaves (`flattened!`
+  implements `AdditionalProperties` for it, collecting them into a map). Rejected: a flattened field for
+  every `$ref`, which changes the shape of every merged struct for no size gain.
 - **Cycles:** flattening keeps a visited set, so a circular `allOf` / `$ref` chain contributes each schema
   once; a loop with no keywords (`{"$ref": "#"}`) is any value.
 - **Unsatisfiable is not an error.** A conjunction no value satisfies (disjoint types, empty enum
@@ -749,7 +761,9 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
 **Codegen: unions.** `anyOf` and `oneOf` lower the same way, in this order:
 
 1. **Distribution.** The union's other keywords (and the rest of its conjunction) apply to every branch,
-   so each variant is the conjunction of its branch with them; annotations stay on the union. A carried
+   so each variant is the conjunction of its branch with them; annotations stay on the union. The
+   exception is a union reached through a `$ref` beside object properties, which is held whole (see
+   [allOf](#allof)). A carried
    `type` the branch already implies is dropped, so `{"type": "object", "oneOf": [{"$ref": "#/$defs/A"}]}`
    reuses `A`.
 2. **String enums.** When every branch is a string `enum` / `const`, the union is one string enum of all the
@@ -981,7 +995,9 @@ Spec: [2020-12 core §10.3.2.3](https://json-schema.org/draft/2020-12/draft-bhut
   `Content`, which is slower and, under `arbitrary_precision`, cannot deserialize non-integer numbers (see
   [Numbers](#numbers)). Generated structs use this crate's `Deserialize` derive, whose visitor reads every
   key that is not a field straight into the map (a repeated key keeps its last value); only unknown keys
-  allocate a `String`.
+  allocate a `String`. The flattened field is any `AdditionalProperties` type: a map, or a held union
+  (see [allOf](#allof)), which collects the keys into a `serde_json::Map` and reads itself from it once the
+  object ends (`insert` per key, then `finish`).
 - **Map type** (`CodeGenSettings::map_type`). `BTreeMap` is the default: the spec has no key order, so
   deterministic output is the less surprising choice (serializing is byte-identical across runs), and it
   derives `Hash` / `Ord`, so a struct holding one can be a `uniqueItems` set item. `HashMap` (faster

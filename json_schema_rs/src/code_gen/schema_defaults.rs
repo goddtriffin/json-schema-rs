@@ -125,6 +125,18 @@ fn fits(graph: &TypeGraph, id: TypeId, value: &Value, depth: usize) -> bool {
                 .fields
                 .iter()
                 .all(|f| !f.required || map.contains_key(&f.json_key));
+            // A held type reads the keys no field names, as one object.
+            let rest_fits = |rest: TypeId| {
+                let others: Map<String, Value> = map
+                    .iter()
+                    .filter(|(key, _)| !object.fields.iter().any(|f| f.json_key == **key))
+                    .map(|(key, v)| (key.clone(), v.clone()))
+                    .collect();
+                deeper(rest, &Value::Object(others))
+            };
+            if let Some(rest) = object.rest {
+                return required_present && rest_fits(rest);
+            }
             required_present
                 && map.iter().all(|(key, v)| {
                     match object.fields.iter().find(|f| f.json_key == *key) {

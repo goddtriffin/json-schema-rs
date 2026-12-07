@@ -138,9 +138,10 @@ fn local_signature(node: &TypeNode, mode: DedupeMode) -> String {
                 })
                 .collect();
             format!(
-                "object|{fields:?}|{}|{}|{}",
+                "object|{fields:?}|{}|{}|{}|{}",
                 o.deny_unknown,
                 o.additional.is_some(),
+                o.rest.is_some(),
                 annotations(&o.annotations)
             )
         }
@@ -335,7 +336,9 @@ type Slot = (usize, TypeId);
 /// entry is (slot index in [`TypeNode::children`], target named node).
 fn inline_slots(graph: &TypeGraph, node: &TypeNode) -> Vec<Slot> {
     let slots: Vec<TypeId> = match node {
-        TypeNode::Object(o) => o.fields.iter().map(|f| f.ty).collect(),
+        // `rest` comes right after the fields in `children()`: an object with `rest` has no
+        // `additional`, so the slot numbers match.
+        TypeNode::Object(o) => o.fields.iter().map(|f| f.ty).chain(o.rest).collect(),
         TypeNode::Union(u) => u.variants.iter().map(|v| v.ty).collect(),
         _ => Vec::new(),
     };
@@ -502,7 +505,7 @@ pub(crate) fn box_large_values(graph: &mut TypeGraph) {
             continue;
         }
         let slots: Vec<TypeId> = match graph.node(id) {
-            TypeNode::Object(o) => o.fields.iter().map(|f| f.ty).collect(),
+            TypeNode::Object(o) => o.fields.iter().map(|f| f.ty).chain(o.rest).collect(),
             TypeNode::Union(u) => u.variants.iter().map(|v| v.ty).collect(),
             _ => unreachable!("only structs and unions are stacked"),
         };
@@ -521,7 +524,12 @@ pub(crate) fn box_large_values(graph: &mut TypeGraph) {
         stack.pop();
         let mut node_value: TypeNode = graph.nodes[id.index()].clone();
         let held: Vec<&mut TypeId> = match &mut node_value {
-            TypeNode::Object(o) => o.fields.iter_mut().map(|f| &mut f.ty).collect(),
+            TypeNode::Object(o) => o
+                .fields
+                .iter_mut()
+                .map(|f| &mut f.ty)
+                .chain(o.rest.as_mut())
+                .collect(),
             TypeNode::Union(u) => u.variants.iter_mut().map(|v| &mut v.ty).collect(),
             _ => unreachable!("only structs and unions are stacked"),
         };
@@ -539,7 +547,9 @@ pub(crate) fn box_large_values(graph: &mut TypeGraph) {
                     .iter()
                     .map(|f| value_size(graph, f.ty, &sizes))
                     .sum();
-                fields + if o.additional.is_some() { 24 } else { 0 }
+                fields
+                    + if o.additional.is_some() { 24 } else { 0 }
+                    + o.rest.map_or(0, |rest| value_size(graph, rest, &sizes))
             }
             TypeNode::Union(u) => {
                 8 + u

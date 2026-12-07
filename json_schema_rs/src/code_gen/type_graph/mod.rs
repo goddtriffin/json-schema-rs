@@ -177,6 +177,10 @@ pub(crate) struct ObjectNode {
     pub(crate) deny_unknown: bool,
     /// The value type of `additionalProperties` when it is a schema (other than `true`).
     pub(crate) additional: Option<TypeId>,
+    /// The type that reads every key no field names, in place of `additional`: the conjunction's
+    /// `$ref`'d union, flattened into the struct instead of distributed over (see
+    /// DESIGN.md, *allOf*). `additional` is then `None` and `deny_unknown` false.
+    pub(crate) rest: Option<TypeId>,
     pub(crate) annotations: Annotations,
 }
 
@@ -302,7 +306,13 @@ impl TypeNode {
             TypeNode::Array { items, .. } => vec![*items],
             TypeNode::Map { values } => vec![*values],
             TypeNode::Option(inner) | TypeNode::Box(inner) => vec![*inner],
-            TypeNode::Object(o) => o.fields.iter().map(|f| f.ty).chain(o.additional).collect(),
+            TypeNode::Object(o) => o
+                .fields
+                .iter()
+                .map(|f| f.ty)
+                .chain(o.additional)
+                .chain(o.rest)
+                .collect(),
             TypeNode::Union(u) => u.variants.iter().map(|v| v.ty).collect(),
         }
     }
@@ -327,6 +337,7 @@ impl TypeNode {
                 .iter_mut()
                 .map(|f| &mut f.ty)
                 .chain(o.additional.as_mut())
+                .chain(o.rest.as_mut())
                 .collect(),
             TypeNode::Union(u) => u.variants.iter_mut().map(|v| &mut v.ty).collect(),
         }
