@@ -491,6 +491,8 @@ struct Declaration {
     pointer: String,
     /// Whether the identifier is a `$dynamicAnchor`.
     dynamic: bool,
+    /// The definition it sits in, as an index into the definitions.
+    definition: usize,
 }
 
 /// A schema resource, and what the definitions declare in it.
@@ -507,15 +509,16 @@ struct Resource {
 /// The document's root resource, then those of the definitions, then those embedded in the root.
 struct Resources {
     all: Vec<Resource>,
-    /// The URI of the document's root resource, and each resource by its URI. Both are resolved
-    /// under the two placeholder document bases (see [`placeholder_bases`]), so a ref names a
-    /// resource only when it does wherever the document is loaded from.
-    root: Placed,
+    /// The URI of each resource, resolved under the two placeholder document bases (see
+    /// [`placeholder_bases`]), so a ref names a resource only when it does wherever the document
+    /// is loaded from. The document's root resource always has one.
+    placed: Vec<Option<Placed>>,
+    /// Each resource by its URI.
     by_uri: HashMap<Placed, usize>,
 }
 
 impl Resources {
-    /// Places `all`, deep enough for refs in the root resource with `climbs` `..` segments.
+    /// Places `all`, deep enough for refs with `climbs` `..` segments.
     fn new(all: Vec<Resource>, climbs: usize) -> Resources {
         // A resource comes after the one it is embedded in.
         let mut depths: Vec<usize> = Vec::with_capacity(all.len());
@@ -524,7 +527,7 @@ impl Resources {
             depths.push(parent + parent_segments(&resource.id));
         }
         let deepest: usize = depths.iter().copied().max().unwrap_or(0);
-        let bases: Placed = placeholder_bases(1 + deepest.max(depths[0] + climbs));
+        let bases: Placed = placeholder_bases(1 + deepest + climbs);
         let mut placed: Vec<Option<Placed>> = Vec::with_capacity(all.len());
         for (index, resource) in all.iter().enumerate() {
             let parent: Option<&Placed> = if index == 0 {
@@ -534,32 +537,45 @@ impl Resources {
             };
             placed.push(parent.and_then(|parent| resolve(parent, &resource.id)));
         }
-        let root: Placed = placed[0].clone().unwrap_or(bases);
+        if placed[0].is_none() {
+            placed[0] = Some(bases);
+        }
         let mut by_uri: HashMap<Placed, usize> = HashMap::new();
-        for (index, uri) in placed.into_iter().enumerate() {
+        for (index, uri) in placed.iter().enumerate() {
             let Some(uri) = uri else {
                 continue;
             };
             // The registry finds a resource outside the definitions without a pointer, so a ref
             // to its URI names it, not a definition.
             if all[index].declared.is_empty() {
-                by_uri.insert(uri, index);
+                by_uri.insert(uri.clone(), index);
             } else {
-                by_uri.entry(uri).or_insert(index);
+                by_uri.entry(uri.clone()).or_insert(index);
             }
         }
-        Resources { all, root, by_uri }
+        Resources {
+            all,
+            placed,
+            by_uri,
+        }
     }
 
-    /// The `$ref` by JSON Pointer to the schema of a definition that `reference`, in the
-    /// document's root resource, names by a URI, an anchor or both. `None` for any other ref, and
-    /// for a `$dynamicRef` to a `$dynamicAnchor`.
-    fn pointer_ref(&self, reference: &str, is_dynamic_ref: bool) -> Option<String> {
+    /// The schema of a definition that `reference`, in the resource `from`, names by a URI, an
+    /// anchor or both, and the JSON Pointer below it. `None` for any other ref, and for a
+    /// `$dynamicRef` to a `$dynamicAnchor` when `is_dynamic_ref`.
+    fn target(
+        &self,
+        from: usize,
+        reference: &str,
+        is_dynamic_ref: bool,
+    ) -> Option<(&Declaration, String)> {
         let (uri, fragment) = reference.split_once('#').unwrap_or((reference, ""));
         let resource: usize = if uri.is_empty() {
-            0
+            from
         } else {
-            *self.by_uri.get(&resolve(&self.root, uri)?)?
+            *self
+                .by_uri
+                .get(&resolve(self.placed[from].as_ref()?, uri)?)?
         };
         let fragment: Cow<'_, str> = fragment_to_pointer(fragment)?;
         let (name, below): (&str, &str) = if fragment.starts_with('/') {
@@ -571,9 +587,18 @@ impl Resources {
             .declared
             .get(name)
             .filter(|declaration| !(is_dynamic_ref && declaration.dynamic))?;
-        let pointer: String = format!("{}{below}", declaration.pointer);
-        Some(format!("#{}", pointer_to_fragment(&pointer)))
+        Some((declaration, below.to_string()))
     }
+}
+
+/// A `$ref` or `$dynamicRef` that stays as written: inside a resource embedded in the document's
+/// root resource, or in a hand-written definition.
+struct KeptRef {
+    /// The resource it sits in.
+    resource: usize,
+    /// The definition it sits in, as an index into the definitions, or `None` in the body.
+    definition: Option<usize>,
+    reference: String,
 }
 
 /// The plain-name anchors `node`, read as `place` says, declares, each with whether it is a
@@ -605,16 +630,104 @@ fn resolve(bases: &Placed, uri: &str) -> Option<Placed> {
     place(bases, uri).ok()
 }
 
+/// The name of the root `$defs` entry that enters definitions for the registry (see
+/// [`refs_to_pointers`]), before any suffix that keeps it apart from the names already there.
+const ENTERING_DEFINITION: &str = "EnteredDefinitions";
+
+/// The resources and identifiers the definitions declare, and the refs that stay as written.
+struct Collected {
+    resources: Vec<Resource>,
+    /// The most `..` segments a ref climbs.
+    climbs: usize,
+    /// Each `$ref` and `$dynamicRef` that stays as written.
+    kept: Vec<KeptRef>,
+}
+
+impl Collected {
+    /// Collects the definition `unit`, at the JSON Pointer `root`. Its refs in the document's root
+    /// resource become pointers when `rewritten`, and stay as written otherwise.
+    fn definition(
+        &mut self,
+        version: SpecVersion,
+        object: &mut JsonSchema,
+        root: &str,
+        unit: usize,
+        rewritten: bool,
+    ) {
+        visit_schemas(
+            version,
+            object,
+            root,
+            false,
+            &mut |node, walk, place, id| {
+                let mut resource: usize = place.resource;
+                if let Some(id) = id {
+                    resource = self.resources.len();
+                    let root: Declaration = Declaration {
+                        pointer: walk.pointer(place.at),
+                        dynamic: false,
+                        definition: unit,
+                    };
+                    self.resources.push(Resource {
+                        parent: place.resource,
+                        id,
+                        declared: HashMap::from([(String::new(), root)]),
+                    });
+                }
+                for (name, dynamic) in node_anchors(node, place) {
+                    let declaration: Declaration = Declaration {
+                        pointer: walk.pointer(place.at),
+                        dynamic,
+                        definition: unit,
+                    };
+                    self.resources[resource].declared.insert(name, declaration);
+                }
+                self.refs(node, resource, Some(unit), rewritten);
+                Some(resource)
+            },
+        );
+    }
+
+    /// Notes the refs of `node`, in `resource` and the definition `unit` (`None` in the body): how
+    /// far each climbs, and, unless it becomes a pointer, the ref itself.
+    fn refs(&mut self, node: &mut Node<'_>, resource: usize, unit: Option<usize>, rewritten: bool) {
+        for keyword in ["$ref", "$dynamicRef"] {
+            let Some(reference) = node.reference_mut(keyword) else {
+                continue;
+            };
+            self.climbs = self.climbs.max(parent_segments(reference));
+            if resource != 0 || !rewritten {
+                self.kept.push(KeptRef {
+                    resource,
+                    definition: unit,
+                    reference: reference.clone(),
+                });
+            }
+        }
+    }
+}
+
 /// Writes every `$ref` in the document's root resource to a schema that one of `definitions`
 /// (whose entries sit under the JSON Pointer `path`) identifies, by `$id`, anchor or both, as the
 /// JSON Pointer to that schema, in `body` and in `definitions`. A `$dynamicRef` becomes one unless
 /// its target is a `$dynamicAnchor`: by pointer, it would be static (2020-12 core §8.2.3.2). Runs
 /// after [`ids_to_anchors`], so every anchor of the model is an `$anchor` or a `$dynamicAnchor`.
+///
+/// The `hand_written` entries the root already holds at `path` declare identifiers too, but their
+/// refs stay as written, as do those inside a resource embedded in the root resource, where `#/..`
+/// would resolve against that resource. When such a ref names a schema of another definition that
+/// no pointer from the body enters, and the build enters the definition the ref sits in, a root
+/// `$defs` entry enters it with a pointer in its own `$defs` (see [`enter`]): the registry
+/// resolves it while validation never evaluates it. With `separate`, each
+/// entry at `path` is an unknown keyword of its own (the path ends at a schema); otherwise one
+/// pointer into `path` enters all of them.
 pub(super) fn refs_to_pointers(
     target: TargetDialect,
     body: &mut JsonSchema,
     definitions: &mut BTreeMap<String, Schema>,
+    hand_written: &mut [(String, JsonSchema)],
     path: &str,
+    separate: bool,
 ) {
     let Some(version) = target.spec_version() else {
         return;
@@ -623,89 +736,260 @@ pub(super) fn refs_to_pointers(
         .into_iter()
         .find_map(|key: &str| typed_id(body, key))
         .unwrap_or_default();
-    let mut resources: Vec<Resource> = vec![Resource {
-        parent: 0,
-        id: root_id.to_string(),
-        declared: HashMap::new(),
-    }];
-    let mut climbs: usize = 0;
-    for (name, definition) in definitions.iter_mut() {
-        let Some(object) = definition.as_object_mut() else {
-            continue;
-        };
+    let mut collected: Collected = Collected {
+        resources: vec![Resource {
+            parent: 0,
+            id: root_id.to_string(),
+            declared: HashMap::new(),
+        }],
+        climbs: 0,
+        kept: Vec::new(),
+    };
+    // The definitions by name, generated ones first.
+    let mut units: Vec<String> = Vec::with_capacity(definitions.len() + hand_written.len());
+    let generated = definitions
+        .iter_mut()
+        .filter_map(|(name, definition)| Some((name.as_str(), definition.as_object_mut()?, true)));
+    let written = hand_written
+        .iter_mut()
+        .map(|(name, definition)| (name.as_str(), definition, false));
+    for (name, object, rewritten) in generated.chain(written) {
         let root: String = format!("{path}/{}", escape_pointer_token(name));
-        visit_schemas(
-            version,
-            object,
-            &root,
-            false,
-            &mut |node, walk, place, id| {
-                let mut resource: usize = place.resource;
-                if let Some(id) = id {
-                    resource = resources.len();
-                    let root: Declaration = Declaration {
-                        pointer: walk.pointer(place.at),
-                        dynamic: false,
-                    };
-                    resources.push(Resource {
-                        parent: place.resource,
-                        id,
-                        declared: HashMap::from([(String::new(), root)]),
-                    });
-                } else if resource == 0 {
-                    climbs = climbs.max(node.parent_segments());
-                }
-                for (name, dynamic) in node_anchors(node, place) {
-                    let declaration: Declaration = Declaration {
-                        pointer: walk.pointer(place.at),
-                        dynamic,
-                    };
-                    resources[resource].declared.insert(name, declaration);
-                }
-                Some(resource)
-            },
-        );
+        collected.definition(version, object, &root, units.len(), rewritten);
+        units.push(name.to_string());
     }
-    if resources
+    if collected
+        .resources
         .iter()
         .all(|resource| resource.declared.is_empty())
     {
         return;
     }
-    if resources.len() > 1 || !root_id.is_empty() {
+    if collected.resources.len() > 1 || !root_id.is_empty() {
         visit_schemas(version, body, "", true, &mut |node, _, place, id| {
+            let mut resource: usize = place.resource;
             if let Some(id) = id {
-                resources.push(Resource {
+                resource = collected.resources.len();
+                collected.resources.push(Resource {
                     parent: place.resource,
                     id,
                     declared: HashMap::new(),
                 });
-                return Some(resources.len() - 1);
             }
-            if place.resource == 0 {
-                climbs = climbs.max(node.parent_segments());
-            }
-            Some(place.resource)
+            collected.refs(node, resource, None, true);
+            Some(resource)
         });
     }
+    let Collected {
+        resources,
+        climbs,
+        kept,
+    } = collected;
+    let by_name: HashMap<&str, usize> = units
+        .iter()
+        .enumerate()
+        .map(|(unit, name)| (name.as_str(), unit))
+        .collect();
     let resources: Resources = Resources::new(resources, climbs);
-    let mut rewrite = |node: &mut Node<'_>, _: &Walk<'_>, place: Place, id: Option<String>| {
-        if id.is_some() {
-            return None;
+    let (entered, edges): (Vec<bool>, Vec<Vec<usize>>) = write_pointers(
+        version,
+        body,
+        definitions,
+        &resources,
+        path,
+        &by_name,
+        units.len(),
+    );
+    let needed: Vec<usize> =
+        unentered_targets(&resources, &kept, &entered, edges, path, &by_name, separate);
+    if !needed.is_empty() {
+        let names: Vec<&str> = needed.iter().map(|&unit| units[unit].as_str()).collect();
+        enter(body, path, &names);
+    }
+}
+
+/// Writes each ref of the root resource, in `body` and in the generated `definitions`, that
+/// `resources` resolves to a definition's schema as the pointer to it. Returns the definitions a
+/// pointer in the body enters, and, for each of the `units` definitions, those its pointers enter.
+fn write_pointers(
+    version: SpecVersion,
+    body: &mut JsonSchema,
+    definitions: &mut BTreeMap<String, Schema>,
+    resources: &Resources,
+    path: &str,
+    by_name: &HashMap<&str, usize>,
+    units: usize,
+) -> (Vec<bool>, Vec<Vec<usize>>) {
+    // The definitions a ref of the body enters by pointer, and those each definition's pointers
+    // enter (once the build enters it).
+    let mut entered: Vec<bool> = vec![false; units];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units];
+    let mut rewrite =
+        |node: &mut Node<'_>, place: Place, id: Option<String>, from: Option<usize>| {
+            if id.is_some() {
+                return None;
+            }
+            for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
+                let Some(reference) = node.reference_mut(keyword) else {
+                    continue;
+                };
+                let unit: Option<usize> = if let Some((declaration, below)) =
+                    resources.target(0, reference, is_dynamic_ref)
+                {
+                    let pointer: String = format!("{}{below}", declaration.pointer);
+                    *reference = format!("#{}", pointer_to_fragment(&pointer));
+                    Some(declaration.definition)
+                } else {
+                    pointer_unit(reference, path, by_name)
+                };
+                match (unit, from) {
+                    (Some(unit), None) => entered[unit] = true,
+                    (Some(unit), Some(from)) => edges[from].push(unit),
+                    (None, _) => {}
+                }
+            }
+            Some(place.resource)
+        };
+    visit_schemas(version, body, "", true, &mut |node, _, place, id| {
+        rewrite(node, place, id, None)
+    });
+    // The generated definitions are the first units, in this order.
+    let objects = definitions.values_mut().filter_map(Schema::as_object_mut);
+    for (unit, object) in objects.enumerate() {
+        visit_schemas(version, object, "", false, &mut |node, _, place, id| {
+            rewrite(node, place, id, Some(unit))
+        });
+    }
+    (entered, edges)
+}
+
+/// The definitions that the `kept` refs name a schema in and that the build must enter, beyond
+/// those already `entered` (indexed by definition) by a pointer in the body. `edges` lists, for
+/// each definition, the definitions its pointers enter.
+///
+/// With `separate`, a ref in a definition needs the definition it names entered when that is
+/// another one, and only when the build enters the definition the ref sits in: from the body,
+/// through pointers, or through another such ref. Otherwise entering the definition a ref sits in
+/// enters them all, so only a ref in the body needs one, and only when none is entered. Linear in
+/// the refs.
+fn unentered_targets(
+    resources: &Resources,
+    kept: &[KeptRef],
+    entered: &[bool],
+    mut edges: Vec<Vec<usize>>,
+    path: &str,
+    by_name: &HashMap<&str, usize>,
+    separate: bool,
+) -> Vec<usize> {
+    // Each kept ref with the definition it names a schema in, when it names one by identifier.
+    let mut targets: Vec<(Option<usize>, usize)> = Vec::new();
+    for kept in kept
+        .iter()
+        .filter(|kept| separate || kept.definition.is_none())
+    {
+        if let Some((declaration, _)) = resources.target(kept.resource, &kept.reference, false) {
+            let unit: usize = declaration.definition;
+            if let Some(from) = kept.definition {
+                edges[from].push(unit);
+            }
+            targets.push((kept.definition, unit));
+        } else if let (0, Some(from)) = (kept.resource, kept.definition)
+            && let Some(unit) = pointer_unit(&kept.reference, path, by_name)
+        {
+            // A pointer in a hand-written entry, which stays as written.
+            edges[from].push(unit);
         }
-        for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
-            if let Some(reference) = node.reference_mut(keyword)
-                && let Some(pointer) = resources.pointer_ref(reference, is_dynamic_ref)
-            {
-                *reference = pointer;
+    }
+    // The definitions the build enters: from the body, then along `edges`.
+    let mut reachable: Vec<bool> = entered.to_vec();
+    let mut stack: Vec<usize> = (0..entered.len()).filter(|&unit| entered[unit]).collect();
+    for &(from, unit) in &targets {
+        if from.is_none() && !reachable[unit] {
+            reachable[unit] = true;
+            stack.push(unit);
+        }
+    }
+    while let Some(from) = stack.pop() {
+        for &unit in &edges[from] {
+            if !reachable[unit] {
+                reachable[unit] = true;
+                stack.push(unit);
             }
         }
-        Some(place.resource)
-    };
-    visit_schemas(version, body, "", true, &mut rewrite);
-    for object in definitions.values_mut().filter_map(Schema::as_object_mut) {
-        visit_schemas(version, object, "", false, &mut rewrite);
     }
+    let mut needed: Vec<usize> = targets
+        .into_iter()
+        .filter(|&(from, unit)| {
+            from.is_none_or(|from: usize| reachable[from] && from != unit) && !entered[unit]
+        })
+        .map(|(_, unit)| unit)
+        .collect();
+    if !separate {
+        needed.truncate(usize::from(!entered.contains(&true)));
+    }
+    needed
+}
+
+/// Adds to the root's `$defs` an entry whose own `$defs` holds a pointer to each of the definitions
+/// `names` under `path`, by name: the registry resolves them, and so enters the definitions. An
+/// entry of nested `$defs` is a type to forward codegen only once a ref names it, so the entry
+/// adds no type (an `allOf` of the pointers would be one, merging the definitions).
+fn enter(body: &mut JsonSchema, path: &str, names: &[&str]) {
+    let pointers: BTreeMap<String, Schema> = names
+        .iter()
+        .map(|&name: &&str| {
+            let pointer: String = format!("{path}/{}", escape_pointer_token(name));
+            let reference: Schema = Schema::Object(Box::new(JsonSchema {
+                ref_: Some(format!("#{}", pointer_to_fragment(&pointer))),
+                ..JsonSchema::default()
+            }));
+            (name.to_string(), reference)
+        })
+        .collect();
+    let entering: JsonSchema = JsonSchema {
+        defs: Some(pointers),
+        ..JsonSchema::default()
+    };
+    let name: String = entering_name(body, path);
+    body.defs
+        .get_or_insert_with(BTreeMap::new)
+        .insert(name, Schema::Object(Box::new(entering)));
+}
+
+/// The definition, among those `by_name` names, that the pointer `reference` reaches into below
+/// `path`.
+fn pointer_unit(reference: &str, path: &str, by_name: &HashMap<&str, usize>) -> Option<usize> {
+    let pointer: Cow<'_, str> = fragment_to_pointer(reference.strip_prefix('#')?)?;
+    let below: &str = pointer.strip_prefix(path)?.strip_prefix('/')?;
+    let token: &str = below.split('/').next().unwrap_or(below);
+    by_name
+        .get(token.replace("~1", "/").replace("~0", "~").as_str())
+        .copied()
+}
+
+/// A name for the root `$defs` entry that enters definitions, apart from every name in the root's
+/// `$defs` and `definitions` (a converted document merges the two) and from the container of the
+/// definitions at `path`.
+fn entering_name(body: &JsonSchema, path: &str) -> String {
+    let container: Option<&str> = path
+        .strip_prefix("/$defs/")
+        .or_else(|| path.strip_prefix("/definitions/"))
+        .map(|rest: &str| rest.split('/').next().unwrap_or(rest));
+    let taken = |name: &str| {
+        container
+            .is_some_and(|container: &str| container.replace("~1", "/").replace("~0", "~") == name)
+            || [body.defs.as_ref(), body.definitions.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|map| map.contains_key(name))
+    };
+    let mut name: String = ENTERING_DEFINITION.to_string();
+    let mut suffix: usize = 1;
+    while taken(&name) {
+        suffix += 1;
+        name = format!("{ENTERING_DEFINITION}{suffix}");
+    }
+    name
 }
 
 /// Calls `visit` on `schema`, at the JSON Pointer `root`, and on the schemas below it, each with its
