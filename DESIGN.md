@@ -1091,8 +1091,7 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
 - **Validator:** the instance must equal one of the values; a miss is `NotInEnum`. Strings are found by
   one index lookup when the list has several. An empty `enum` rejects every instance (no value to equal).
   Duplicates are accepted. `NotInEnum::allowed` is an `Arc<[String]>` serialized once per list and shared
-  by every error against it, so many misses against a large `enum` cost linear time and memory, not
-  errors × list size.
+  by every error against it, so many misses against a large `enum` cost linear time and memory.
 - **Codegen:** the values (intersected across the conjunction by JSON equality, deduplicated, filtered by
   the conjunction's type set) become a Rust enum.
   - **All strings:** unit variants with the value as serde's name (`rename_all` / `rename`; see
