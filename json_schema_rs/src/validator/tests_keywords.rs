@@ -6101,6 +6101,68 @@ fn regex_size_limit_accepts_pattern_within_limit() {
     assert_eq!(expected, actual);
 }
 
+/// With no limit set, the linear engine keeps its built-in 10 MiB cap: `(?:a{1000}){600}` compiles
+/// to more than that.
+#[test]
+#[cfg(feature = "linear-regex")]
+fn regex_size_limit_none_keeps_default_cap() {
+    let actual: Result<(), CompileErrors> = compile_with(
+        r#"{"pattern":"(?:a{1000}){600}"}"#,
+        &linear().regex_size_limit(None),
+    )
+    .map(|_| ());
+    let expected: Result<(), CompileErrors> =
+        Err(CompileErrors::new(CompileError::InvalidPattern {
+            location: "/pattern".to_string(),
+            pattern: "(?:a{1000}){600}".to_string(),
+            reason: "the compiled pattern exceeds the size limit of 10485760 bytes".to_string(),
+        }));
+    assert_eq!(expected, actual);
+}
+
+/// A pattern under the default cap (`(?:a{1000}){200}`) compiles.
+#[test]
+#[cfg(feature = "linear-regex")]
+fn regex_default_cap_accepts_pattern_under_it() {
+    let actual: Result<(), CompileErrors> =
+        compile_with(r#"{"pattern":"(?:a{1000}){200}"}"#, &linear()).map(|_| ());
+    let expected: Result<(), CompileErrors> = Ok(());
+    assert_eq!(expected, actual);
+}
+
+/// A limit above the default raises the cap: the pattern the default refuses compiles.
+#[test]
+#[cfg(feature = "linear-regex")]
+fn regex_size_limit_raises_cap_above_default() {
+    let actual: Result<(), CompileErrors> = compile_with(
+        r#"{"pattern":"(?:a{1000}){600}"}"#,
+        &linear().regex_size_limit(Some(40_000_000)),
+    )
+    .map(|_| ());
+    let expected: Result<(), CompileErrors> = Ok(());
+    assert_eq!(expected, actual);
+}
+
+/// Under a small limit, a long string that fills the lazy DFA's bounded cache still gets the exact
+/// verdict: a full cache changes speed, never the answer.
+#[test]
+#[cfg(feature = "linear-regex")]
+fn regex_size_limit_small_limit_keeps_verdicts() {
+    let compiled: CompiledSchema = compile_with(
+        r#"{"pattern":"^(a|b)*a(a|b){30}c$"}"#,
+        &linear().regex_size_limit(Some(1_000_000)),
+    )
+    .expect("compile");
+    let matching: String = format!("{}a{}c", "ab".repeat(5000), "b".repeat(30));
+    let failing: String = format!("{}a{}", "ab".repeat(5000), "b".repeat(31));
+    let actual: (bool, bool) = (
+        compiled.is_valid(&Value::String(matching)),
+        compiled.is_valid(&Value::String(failing)),
+    );
+    let expected: (bool, bool) = (true, false);
+    assert_eq!(expected, actual);
+}
+
 /// The size limit is the linear engine's: the ECMA-262 engine compiles the same pattern.
 #[test]
 #[cfg(feature = "linear-regex")]

@@ -42,14 +42,21 @@ impl Unsupported {
     }
 }
 
+/// The most memory one pattern's compiled program may take under the linear engine when
+/// [`CompiledSchemaBuilder::regex_size_limit`] is `None`: 10 MiB, the `regex` crate's own default.
+///
+/// [`CompiledSchemaBuilder::regex_size_limit`]: super::CompiledSchemaBuilder::regex_size_limit
+pub(crate) const DEFAULT_SIZE_LIMIT: usize = 10 * (1 << 20);
+
 /// `pattern`, a valid ECMA-262 pattern, compiled for the linear-time engine, its compiled program
-/// held to `size_limit` bytes when one is set. The error says why the engine refused it.
-pub(crate) fn compile(pattern: &str, size_limit: Option<usize>) -> Result<regex::Regex, String> {
+/// held to `size_limit` bytes. The lazy DFA's cache keeps `regex`'s default bound (2 MiB per
+/// regex and thread): a full cache is cleared or the match falls back to another engine, which
+/// changes speed, never the verdict. The error says why the engine refused the pattern.
+pub(crate) fn compile(pattern: &str, size_limit: usize) -> Result<regex::Regex, String> {
     let translated: String = translate(&ecma_regex::u_form(pattern))
         .map_err(|unsupported| unsupported.as_str().to_string())?;
     regex::RegexBuilder::new(&translated)
-        .size_limit(size_limit.unwrap_or(usize::MAX))
-        .dfa_size_limit(size_limit.unwrap_or(usize::MAX))
+        .size_limit(size_limit)
         .nest_limit(u32::MAX)
         .build()
         .map_err(|error| match error {
@@ -335,14 +342,14 @@ fn class(scanner: &mut Scanner<'_>, out: &mut String) -> Result<(), Unsupported>
 
 #[cfg(test)]
 mod tests {
-    use super::{Unsupported, compile, translate};
+    use super::{DEFAULT_SIZE_LIMIT, Unsupported, compile, translate};
     use crate::validator::ecma_regex;
 
     /// Whether `pattern` matches somewhere in each of `texts`, under the ECMA-262 engine and
     /// under the linear engine (`None` when the linear engine refuses it).
     fn both(pattern: &str, texts: &[&str]) -> (Vec<bool>, Option<Vec<bool>>) {
         let ecma: regress::Regex = ecma_regex::compile(pattern).expect("valid ECMA-262");
-        let linear: Option<regex::Regex> = compile(pattern, None).ok();
+        let linear: Option<regex::Regex> = compile(pattern, DEFAULT_SIZE_LIMIT).ok();
         (
             texts.iter().map(|t| ecma.find(t).is_some()).collect(),
             linear.map(|r| texts.iter().map(|t| r.is_match(t)).collect()),

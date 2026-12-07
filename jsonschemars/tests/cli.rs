@@ -3807,6 +3807,36 @@ fn cli_validate_regex_size_limit_refuses_large_pattern() {
     assert_eq!(expected, actual);
 }
 
+#[cfg(feature = "linear-regex")]
+#[test]
+fn cli_validate_linear_engine_caps_pattern_size_by_default() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"pattern":"(?:a{1000}){600}"}"#,
+        r#""a""#,
+        &["--regex-engine", "linear"],
+    );
+    let expected: (i32, String) = (
+        2,
+        "schema error: /pattern: invalid regular expression \"(?:a{1000}){600}\": the compiled pattern exceeds the size limit of 10485760 bytes\nerror: the schema cannot be used: 1 problem(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[cfg(feature = "linear-regex")]
+#[test]
+fn cli_validate_regex_size_limit_raises_default_cap() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"pattern":"(?:a{1000}){600}"}"#,
+        r#""a""#,
+        &["--regex-engine", "linear", "--regex-size-limit", "40000000"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: string \"a\" does not match pattern \"(?:a{1000}){600}\"\nerror: validation failed with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[cfg(not(feature = "linear-regex"))]
 #[test]
 fn cli_validate_linear_engine_needs_linear_regex_feature() {
