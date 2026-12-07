@@ -3505,6 +3505,12 @@ Serde's representations, variants in declaration order.
   index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
   stricter than serde there: of what a buffered copy reads differently, only units are modeled (see
   *Buffered reads*).
+- **Unit variant as `{"Name": null}`.** serde_json also reads an externally tagged unit variant `C` from
+  `{"C": null}`, but the schema accepts only the string `"C"`, stricter than serde. That is deliberate: a
+  two-branch `oneOf` would double every unit enum's schema, give OpenAPI and TypeScript clients an awkward
+  union, and break the codegen round trip (`enum Color { Red, Green }` would come back as
+  `Variant0(ColorString)` / `Variant1(ColorObject)`). Read from a buffered copy (a flattened field), the
+  schema already allows `{"C": null}` (see *Buffered reads*).
 - **Buffered reads.** serde reads some values from an owned buffered copy of the input (its private
   `Content`, through `ContentDeserializer`), which is more lenient than the text: `()` and a unit variant's
   value read `{}` as well as `null`, a unit struct reads `null`, `{}` or `[]`, and an externally tagged unit
