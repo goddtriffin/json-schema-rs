@@ -6143,18 +6143,25 @@ fn regex_size_limit_raises_cap_above_default() {
     assert_eq!(expected, actual);
 }
 
-/// Under a small limit, a long string that fills the lazy DFA's bounded cache still gets the exact
-/// verdict: a full cache changes speed, never the answer.
+/// A long string that fills the lazy DFA's bounded cache still gets the exact verdict: a full
+/// cache changes speed, never the answer. The `é` keeps the pattern out of the ASCII automaton, so
+/// `regex` decides, and the a/b run (the binary numbers 0 to 3999) is aperiodic, so nearly every
+/// position is a new DFA state.
 #[test]
 #[cfg(feature = "linear-regex")]
-fn regex_size_limit_small_limit_keeps_verdicts() {
-    let compiled: CompiledSchema = compile_with(
-        r#"{"pattern":"^(a|b)*a(a|b){30}c$"}"#,
-        &linear().regex_size_limit(Some(1_000_000)),
-    )
-    .expect("compile");
-    let matching: String = format!("{}a{}c", "ab".repeat(5000), "b".repeat(30));
-    let failing: String = format!("{}a{}", "ab".repeat(5000), "b".repeat(31));
+fn linear_engine_full_dfa_cache_keeps_verdicts() {
+    let compiled: CompiledSchema =
+        compile_with(r#"{"pattern":"^é(a|b)*a(a|b){30}c$"}"#, &linear()).expect("compile");
+    let run: String = (0_u32..4000)
+        .map(|n: u32| {
+            format!("{n:016b}")
+                .chars()
+                .map(|bit: char| if bit == '1' { 'a' } else { 'b' })
+                .collect::<String>()
+        })
+        .collect();
+    let matching: String = format!("é{run}a{}c", "b".repeat(30));
+    let failing: String = format!("é{run}b{}c", "b".repeat(30));
     let actual: (bool, bool) = (
         compiled.is_valid(&Value::String(matching)),
         compiled.is_valid(&Value::String(failing)),

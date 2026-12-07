@@ -397,8 +397,9 @@ pub enum RegexEngine {
     /// pathological pattern. It matches what ECMA-262 matches, but refuses the patterns it
     /// cannot run in linear time, those with a backreference (`\1`, `\k<name>`) or lookaround
     /// (`(?=`, `(?!`, `(?<=`, `(?<!`), with [`CompileError::InvalidPattern`]. Memory is bounded
-    /// too: a pattern that would compile to more than 10 MiB is refused the same way (see
-    /// [`CompiledSchemaBuilder::regex_size_limit`]), and matching uses a bounded cache.
+    /// too: a pattern that would compile to more than the size limit (10 MiB by default) is
+    /// refused the same way (see [`CompiledSchemaBuilder::regex_size_limit`]), and matching uses a
+    /// bounded cache.
     Linear,
 }
 
