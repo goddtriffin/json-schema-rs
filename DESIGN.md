@@ -182,6 +182,32 @@ One keyword table and one model serve both modes; there is no second strict stru
   [minimum, maximum, exclusiveMinimum, exclusiveMaximum](#minimum-maximum-exclusiveminimum-exclusivemaximum)),
   which lenient parsing drops.
 
+#### Nesting limit
+
+- **A schema document may nest arrays and objects at most `SCHEMA_NESTING_LIMIT` (127) levels deep**,
+  counting the root object as 1. Deeper input is `JsonSchemaParseError::DepthLimitExceeded` with the
+  pointer to the first container past the limit, never a stack overflow.
+- **127 is serde_json's text limit** (its recursion limit of 128 stops at the 128th container), so every
+  document `serde_json` reads from text also parses from a `serde_json::Value`, and text input
+  (`new_from_str`, `new_from_slice`, the CLI, the macro, the playground) behaves as before. Real schemas nest
+  far less: the deepest schema in the JSON Schema Test Suite and the benchmark fixtures,
+  `massive/k8s-deployment`, nests 27 levels. The CLI's YAML reader stops at 64.
+- **Values are checked before they are deserialized.** A `serde_json::Value` has no depth limit and the
+  model's `Deserialize` recurses once per schema level, as do the `Value`s it keeps in data positions
+  (`const`, `enum`, `default`, unknown keywords). So `new_from_serde_value`, `TryFrom<&Value>`, the
+  registry's documents and retrieved values, and every raw subschema the registry, compiler and codegen
+  parse first walk the value with an explicit stack. The count is JSON containers, not schema levels,
+  because data positions recurse too. The owned path (registry documents) tears a rejected value down
+  with an explicit stack, since `Value`'s own `Drop` recurses.
+- **Any other Deserializer** (`serde_json::from_value`, `Schema::deserialize(&value)`, another format)
+  is bounded by a per-thread counter of open schema objects in the schema visitor, at the same number; it
+  reports a serde `custom` error. Unknown keywords below the limit still deserialize as `Value`, which that
+  Deserializer bounds or not on its own terms.
+- **Rejected: growing the stack** (`stacker`). It adds a C build step for every user, does nothing on wasm,
+  and turns a stack overflow into unbounded memory. **Rejected: an iterative `Deserialize`**: serde drives
+  the recursion, so a generic `Deserialize` cannot avoid it.
+- A `JsonSchema` built in code is not checked; its derived `Drop`, `Clone` and `Serialize` recurse.
+
 #### Embedded resources of another draft
 
 A subschema that opens a resource (an id its enclosing draft reads, not ignored as a draft 4 to 7 `$ref`
@@ -2068,7 +2094,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
 Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-9.4.1)
 
 - **The evaluator recurses, with a depth limit**, as every fast validator does (`research/synthesis.md` O7).
-  This is the one exception to AGENTS.md's no-unbounded-recursion rule.
+  It is one of two exceptions to AGENTS.md's no-unbounded-recursion rule; the other is the
+  [nesting limit](#nesting-limit) on parsing.
 - **The limit is a crash guard**, `DEPTH_LIMIT`: 2,048 nested subschemas in a release build, 512 in a debug
   build. It is sized from the costliest shapes on a 2 MiB thread (the default for spawned threads), keeping a
   margin of more than two in each profile. A schema that spends four levels per instance level still accepts

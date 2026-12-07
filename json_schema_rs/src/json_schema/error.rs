@@ -50,6 +50,16 @@ pub enum JsonSchemaParseError {
     /// document does not conform to its draft's metaschema: one error per failure, its instance
     /// location pointing into the document.
     Metaschema(Box<ValidationError>),
+    /// A document given as a [`serde_json::Value`] nests arrays and objects deeper than
+    /// [`SCHEMA_NESTING_LIMIT`](super::SCHEMA_NESTING_LIMIT), the guard that keeps parsing from
+    /// overflowing the stack. Text reaches `serde_json`'s own limit first (a
+    /// [`Serde`](Self::Serde) error).
+    DepthLimitExceeded {
+        /// The limit in force.
+        limit: usize,
+        /// JSON Pointer to the first array or object past the limit.
+        path: JsonPointer,
+    },
 }
 
 impl fmt::Display for JsonSchemaParseError {
@@ -80,6 +90,11 @@ impl fmt::Display for JsonSchemaParseError {
             JsonSchemaParseError::Metaschema(error) => {
                 write!(f, "does not conform to its metaschema: {error}")
             }
+            JsonSchemaParseError::DepthLimitExceeded { limit, path } => write!(
+                f,
+                "nested deeper than {limit} levels at {}",
+                path.display_root_or_path()
+            ),
         }
     }
 }
@@ -90,7 +105,8 @@ impl std::error::Error for JsonSchemaParseError {
             JsonSchemaParseError::Serde(e) => Some(e),
             JsonSchemaParseError::UnknownField { .. }
             | JsonSchemaParseError::InvalidKeywordValue { .. }
-            | JsonSchemaParseError::UnknownSchemaUri { .. } => None,
+            | JsonSchemaParseError::UnknownSchemaUri { .. }
+            | JsonSchemaParseError::DepthLimitExceeded { .. } => None,
             JsonSchemaParseError::Io(e) => Some(e),
             JsonSchemaParseError::Metaschema(e) => Some(e.as_ref()),
         }

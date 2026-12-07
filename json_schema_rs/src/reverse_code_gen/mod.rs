@@ -29197,7 +29197,8 @@ mod tests {
 
     #[test]
     fn deeply_nested_repeated_resources_take_linear_work() {
-        let depth: usize = 50;
+        // `4 * depth` resources and the holder stay within `SCHEMA_NESTING_LIMIT` schema objects.
+        let depth: usize = 30;
         // A chain of `size` resources, on its own and in a holder. Each resource's pointer is read
         // below the resource that holds it: two tokens (`properties`, `x`) per resource of each
         // chain to find the copies, and once more for the chain that stays, to rewrite refs. A few

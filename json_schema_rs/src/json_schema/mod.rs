@@ -1,5 +1,6 @@
 //! JSON Schema parsing, model, and settings.
 
+mod depth;
 pub mod dialect;
 pub mod error;
 #[expect(clippy::module_inception)]
@@ -10,6 +11,7 @@ pub mod settings;
 pub mod spec_version;
 pub mod type_set;
 
+pub use depth::SCHEMA_NESTING_LIMIT;
 pub use dialect::{
     ContentMode, Dialect, DialectWarning, ExclusiveBounds, FormatMode, IntegerSemantics, Keyword,
     RefSiblings, ResolvedDialect, SubschemaPosition, UnknownFormats, Vocabulary, VocabularyKind,

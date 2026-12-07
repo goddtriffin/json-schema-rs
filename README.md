@@ -104,6 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `json_schema_rs::validate(&schema, &instance)` does all three steps in one call.
 
+A schema document may nest arrays and objects at most 127 levels deep (`SCHEMA_NESTING_LIMIT`), the
+depth `serde_json` reads from text. A deeper `serde_json::Value` is a parse error, never a stack overflow.
+
 ### Generate self-validating types
 
 ```rust

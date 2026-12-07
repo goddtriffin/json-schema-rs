@@ -1,5 +1,6 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
+use super::depth::{SchemaLevel, check_nesting, drop_iteratively};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -171,11 +172,14 @@ impl Schema {
     ///
     /// # Errors
     ///
-    /// Same as [`Schema::new_from_str`].
+    /// [`JsonSchemaParseError::DepthLimitExceeded`] alone when `value` nests arrays and objects
+    /// deeper than [`SCHEMA_NESTING_LIMIT`](super::SCHEMA_NESTING_LIMIT); otherwise the same as
+    /// [`Schema::new_from_str`].
     pub fn new_from_serde_value(
         value: &serde_json::Value,
         settings: &JsonSchemaSettings,
     ) -> JsonSchemaParseResult<Self> {
+        check_nesting(value)?;
         parse_value(Cow::Borrowed(value), settings)
     }
 
@@ -185,6 +189,10 @@ impl Schema {
         value: serde_json::Value,
         settings: &JsonSchemaSettings,
     ) -> JsonSchemaParseResult<Self> {
+        if let Err(error) = check_nesting(&value) {
+            drop_iteratively(value);
+            return Err(error.into());
+        }
         parse_value(Cow::Owned(value), settings)
     }
 
@@ -667,6 +675,7 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
         reason = "one arm per field of JsonSchema; splitting it would scatter the field list"
     )]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsonSchema, A::Error> {
+        let _level: SchemaLevel = SchemaLevel::enter()?;
         let mut schema: JsonSchema = JsonSchema::default();
         // Which fields have been read, by their index in `set!` below.
         let mut seen: [bool; 33] = [false; 33];
