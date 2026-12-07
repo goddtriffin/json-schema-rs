@@ -3511,6 +3511,11 @@ Serde's representations, variants in declaration order.
   union, and break the codegen round trip (`enum Color { Red, Green }` would come back as
   `Variant0(ColorString)` / `Variant1(ColorObject)`). Read from a buffered copy (a flattened field), the
   schema already allows `{"C": null}` (see *Buffered reads*).
+- **Struct as an array of its fields.** serde also reads a derived struct (no flatten) from an array of its
+  fields in order, and a struct variant from `{"Variant": [..]}`. The schema accepts only the object form,
+  stricter than serde on purpose: an `anyOf` of object and array would double every struct schema, turn
+  OpenAPI and TypeScript clients into unions, and hurt codegen round trips. The array form is rarely used
+  on purpose. The flattened enum view already allows the array (#564).
 - **Buffered reads.** serde reads some values from an owned buffered copy of the input (its private
   `Content`, through `ContentDeserializer`), which is more lenient than the text: `()` and a unit variant's
   value read `{}` as well as `null`, a unit struct reads `null`, `{}` or `[]`, and an externally tagged unit
