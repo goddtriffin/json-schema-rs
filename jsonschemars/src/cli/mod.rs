@@ -456,7 +456,7 @@ pub fn run() {
                         .long("regex-size-limit")
                         .value_name("BYTES")
                         .value_parser(clap::value_parser!(usize))
-                        .help("The most memory one pattern may compile to under --regex-engine linear; a larger pattern is a schema error (needs the `linear-regex` feature; default: no limit)"),
+                        .help("The most memory one pattern may compile to under --regex-engine linear; a larger pattern is a schema error (needs the `linear-regex` feature; default: 10485760, 10 MiB)"),
                 )
                 .arg(
                     Arg::new("max-depth")

@@ -1502,7 +1502,13 @@ runs `pattern` and `patternProperties` on the `regex` crate, linear in the strin
 - **What has no linear-time form is refused, never approximated:** a backreference, lookaround, or a
   property name `regex` lacks is `CompileError::InvalidPattern`. The regular-subset automaton still
   answers first under either engine (its verdicts are exact).
-- `regex_size_limit` caps the memory a pattern compiles to, so `a{1000}{1000}` cannot exhaust memory.
+- **Memory is bounded by default.** A pattern's compiled program is capped at 10 MiB (`regex`'s own
+  default), so the 22-byte `^(?:\p{L}{300}){300}$`, which asks for 4 GiB, is
+  `CompileError::InvalidPattern` instead of exhausting memory. Choosing `Linear` is enough to be safe;
+  `regex_size_limit` raises or lowers the cap (`None` keeps 10 MiB), a guard against exhausted memory
+  that AGENTS.md allows. The lazy DFA's cache keeps `regex`'s 2 MiB default whatever the cap: it is a
+  cache, not a limit on what is accepted, so a full one costs speed, never a verdict, and a long string
+  cannot grow it.
 - `format: "regex"` stays ECMA-262 under either engine: it parses the string, never matches with it.
 - **Why not a time limit on `regress`** (as corvus's `pattern_match_limit` or jsonschema's
   `backtrack_limit` on fancy-regex): `regress` has no hook to stop a match, and a linear engine removes

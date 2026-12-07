@@ -396,7 +396,10 @@ pub enum RegexEngine {
     /// the string whatever the pattern, so an untrusted schema cannot stall validation with a
     /// pathological pattern. It matches what ECMA-262 matches, but refuses the patterns it
     /// cannot run in linear time, those with a backreference (`\1`, `\k<name>`) or lookaround
-    /// (`(?=`, `(?!`, `(?<=`, `(?<!`), with [`CompileError::InvalidPattern`].
+    /// (`(?=`, `(?!`, `(?<=`, `(?<!`), with [`CompileError::InvalidPattern`]. Memory is bounded
+    /// too: a pattern that would compile to more than the size limit (10 MiB by default) is
+    /// refused the same way (see [`CompiledSchemaBuilder::regex_size_limit`]), and matching uses a
+    /// bounded cache.
     Linear,
 }
 
@@ -1094,9 +1097,12 @@ impl CompiledSchemaBuilder {
     }
 
     /// Caps the memory each pattern may compile to under [`RegexEngine::Linear`], in bytes
-    /// (`None`, the default, sets no cap). A pattern over the cap is refused with
-    /// [`CompileError::InvalidPattern`], so an untrusted schema cannot make compiling it use
-    /// unbounded memory (`a{1000}{1000}`). The cap does not apply to [`RegexEngine::Ecma`].
+    /// (`None`, the default, keeps the built-in cap of 10 MiB, the `regex` crate's own default).
+    /// A pattern over the cap is refused with [`CompileError::InvalidPattern`], so an untrusted
+    /// schema cannot make compiling it use unbounded memory (`^(?:\p{L}{300}){300}$` asks for
+    /// gigabytes). A limit raises the cap as well as lowers it; `Some(usize::MAX)` removes it.
+    /// Matching keeps a bounded cache whatever the cap (2 MiB per pattern and thread), so a long
+    /// string cannot grow it either. The cap does not apply to [`RegexEngine::Ecma`].
     #[cfg(feature = "linear-regex")]
     #[must_use]
     pub fn regex_size_limit(mut self, limit: Option<usize>) -> Self {
@@ -2568,9 +2574,12 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
         let compiled: Result<Matcher, String> = match ecma_regex::compile(pattern) {
             #[cfg(feature = "linear-regex")]
-            Ok(_) if self.regex_engine == RegexEngine::Linear => {
-                linear_regex::compile(pattern, self.regex_size_limit).map(Matcher::Linear)
-            }
+            Ok(_) if self.regex_engine == RegexEngine::Linear => linear_regex::compile(
+                pattern,
+                self.regex_size_limit
+                    .unwrap_or(linear_regex::DEFAULT_SIZE_LIMIT),
+            )
+            .map(Matcher::Linear),
             Ok(regex) => Ok(Matcher::Ecma(regex)),
             Err(error) => Err(error.to_string()),
         };
