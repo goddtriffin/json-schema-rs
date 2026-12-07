@@ -748,7 +748,7 @@ pub struct CompiledSchema {
     pub(crate) enums: Box<[EnumList]>,
     /// Each `enum` list's values as error messages show them, serialized at the first error
     /// that needs them (a failing combinator's causes can report one list many times).
-    pub(crate) enum_display: Box<[OnceLock<Box<[String]>>]>,
+    pub(crate) enum_display: Box<[OnceLock<Arc<[String]>>]>,
     /// `properties` lists, each sorted by name.
     pub(crate) properties: Box<[PropertyTable]>,
     /// `$dynamicAnchor` targets: resource → (anchor name, node) for every anchor name a dynamic
@@ -1370,8 +1370,9 @@ impl CompiledSchema {
         &self.enums[id.0 as usize]
     }
 
-    /// The `enum` list `id`, each value serialized for error messages.
-    pub(crate) fn enum_display(&self, id: EnumId) -> &[String] {
+    /// The `enum` list `id`, each value serialized for error messages. Shared, so each
+    /// `NotInEnum` error holds a handle to it instead of a copy.
+    pub(crate) fn enum_display(&self, id: EnumId) -> &Arc<[String]> {
         self.enum_display[id.0 as usize].get_or_init(|| {
             self.enum_values(id)
                 .iter()

@@ -1759,7 +1759,7 @@ mod tests {
         let expected: ValidationResult = Err(vec![ValidationError::new(
             ValidationErrorKind::NotInEnum {
                 invalid_value: "\"pending\"".to_string(),
-                allowed: vec!["\"open\"".to_string(), "\"closed\"".to_string()],
+                allowed: ["\"open\"".to_string(), "\"closed\"".to_string()].into(),
             },
             JsonPointer::root(),
             kl("/enum"),
@@ -1798,7 +1798,7 @@ mod tests {
         let expected: ValidationResult = Err(vec![ValidationError::new(
             ValidationErrorKind::NotInEnum {
                 invalid_value: "\"c\"".to_string(),
-                allowed: vec!["\"a\"".to_string(), "\"b\"".to_string()],
+                allowed: ["\"a\"".to_string(), "\"b\"".to_string()].into(),
             },
             JsonPointer::root(),
             kl("/enum"),
