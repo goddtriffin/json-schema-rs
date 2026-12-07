@@ -12687,7 +12687,7 @@ mod tests {
             serde_json::json!({
                 "type": "object",
                 "$defs": {
-                    "EnteredDefinitions": {"allOf": [{"$ref": "#/$defs/models/X"}]},
+                    "EnteredDefinitions": {"$defs": {"X": {"$ref": "#/$defs/models/X"}}},
                     "models": {
                         "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
                         "X": {"$id": "https://e.com/x", "type": "integer"}
@@ -12745,6 +12745,144 @@ mod tests {
             .keys()
             .cloned()
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// For 2020-12 and `OpenAPI` 3.1 under `/$defs/models`, the document of the standalone
+    /// `{"type": "integer"}` inlined as root property `s` of the root `root`, and its dangling refs.
+    fn models_documents_and_dangling_refs(
+        root: &serde_json::Value,
+    ) -> Vec<(serde_json::Value, Vec<String>)> {
+        [TargetDialect::Draft202012, TargetDialect::OpenApi31]
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+                    definitions_path: Some("/$defs/models".to_string()),
+                    ..settings_for(target)
+                };
+                let document: serde_json::Value = generated_with_inlined(
+                    settings,
+                    serde_json::json!({"type": "integer"}),
+                    root.clone(),
+                )
+                .to_value();
+                let dangling: Vec<String> = dangling_refs(&document);
+                (document, dangling)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_in_a_hand_written_entry_nothing_enters_adds_no_root_defs_entry() {
+        // Nothing enters `A`, so its ref to `B` is never resolved, and `B`'s ref out of the
+        // document stays unread.
+        let models: serde_json::Value = serde_json::json!({
+            "A": {"$ref": "https://e.com/b"},
+            "B": {"$id": "https://e.com/b", "$ref": "https://other.example/missing.json"}
+        });
+        let expected: Vec<(serde_json::Value, Vec<String>)> = [
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "$defs": {"models": models},
+                "properties": {"s": {"type": "integer"}}
+            }),
+            serde_json::json!({
+                "type": "object",
+                "$defs": {"models": models},
+                "properties": {"s": {"type": "integer"}}
+            }),
+        ]
+        .map(|document: serde_json::Value| (document, Vec::new()))
+        .to_vec();
+        let actual: Vec<(serde_json::Value, Vec<String>)> =
+            models_documents_and_dangling_refs(&serde_json::json!({"$defs": {"models": models}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_in_a_hand_written_entry_the_body_enters_adds_a_root_defs_entry() {
+        let models: serde_json::Value = serde_json::json!({
+            "A": {"$id": "https://e.com/a", "$ref": "https://e.com/b"},
+            "B": {"$id": "https://e.com/b", "type": "integer"}
+        });
+        let entered: serde_json::Value = serde_json::json!({
+            "EnteredDefinitions": {"$defs": {"B": {"$ref": "#/$defs/models/B"}}},
+            "models": models
+        });
+        let properties: serde_json::Value = serde_json::json!({
+            "p": {"$ref": "#/$defs/models/A"},
+            "s": {"type": "integer"}
+        });
+        let expected: Vec<(serde_json::Value, Vec<String>)> = [
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "$defs": entered,
+                "properties": properties
+            }),
+            serde_json::json!({"type": "object", "$defs": entered, "properties": properties}),
+        ]
+        .map(|document: serde_json::Value| (document, Vec::new()))
+        .to_vec();
+        let actual: Vec<(serde_json::Value, Vec<String>)> =
+            models_documents_and_dangling_refs(&serde_json::json!({
+                "$defs": {"models": models},
+                "properties": {"p": {"$ref": "https://e.com/a"}}
+            }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn forward_codegen_builds_no_type_from_the_root_defs_entry_that_enters_definitions() {
+        let document: serde_json::Value = openapi_3_1_documents(
+            &["/$defs/models"],
+            &serde_json::json!({}),
+            &serde_json::json!({
+                "$defs": {
+                    "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
+                    "R2": {"$id": "https://e.com/r2", "allOf": [{"$ref": "https://e.com/y"}]},
+                    "X": {
+                        "$id": "https://e.com/x",
+                        "type": "object",
+                        "properties": {"n": {"type": "integer"}}
+                    },
+                    "Y": {
+                        "$id": "https://e.com/y",
+                        "type": "object",
+                        "properties": {"m": {"type": "string"}}
+                    }
+                },
+                "properties": {
+                    "a": {"$ref": "https://e.com/r"},
+                    "b": {"$ref": "https://e.com/r2"}
+                }
+            }),
+        )
+        .remove(0);
+        let schema: Schema = Schema::try_from(&document).expect("a schema");
+        let settings: crate::code_gen::CodeGenSettings =
+            crate::code_gen::CodeGenSettings::builder()
+                .self_validating(false)
+                .constrained_newtypes(false)
+                .build();
+        let output = crate::code_gen::generate_rust(&[schema], &settings).expect("generated");
+        let rust: String = String::from_utf8(output.per_schema[0].clone()).expect("utf-8");
+        // `X` and `Y` keep the names their refs give them, and no type merges them.
+        let expected: (serde_json::Value, Vec<&str>) = (
+            serde_json::json!({"$defs": {
+                "X": {"$ref": "#/$defs/models/X"},
+                "Y": {"$ref": "#/$defs/models/Y"}
+            }}),
+            vec!["A", "B", "S", "Root"],
+        );
+        let actual: (serde_json::Value, Vec<&str>) = (
+            document["$defs"]["EnteredDefinitions"].clone(),
+            rust.lines()
+                .filter_map(|line: &str| line.strip_prefix("pub struct "))
+                .map(|rest: &str| rest.trim_end_matches(" {"))
+                .collect(),
+        );
         assert_eq!(expected, actual);
     }
 

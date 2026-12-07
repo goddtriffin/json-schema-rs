@@ -3119,10 +3119,13 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   the document is loaded from (see the placeholder bases in `resource_uri.rs`). The entries the root already
   holds at the path count as definitions, so a generated definition merged into one is reached the same way.
   - A ref inside a nested resource stays: `#/..` would resolve against that resource. So does every ref in a
-    hand-written entry. When such a ref names a schema in another definition that no pointer from the root
-    resource enters, a root `$defs` entry enters it: `"EnteredDefinitions": {"allOf": [{"$ref":
-    "#/$defs/models/X"}]}` (a suffix `2`, `3`, ... keeps it apart from the names the root has). The build
-    resolves the entry, and validation never evaluates it. Under `/$defs/models` it points at each such
+    hand-written entry. When such a ref names a schema in another definition that no pointer from the document
+    body enters, and the ref sits in the body or in a definition the build enters (from the body, or by a
+    pointer or such a ref in an entered definition), a root `$defs` entry enters it: `"EnteredDefinitions": {"$defs": {"X": {"$ref":
+    "#/$defs/models/X"}}}` (a suffix `2`, `3`, ... keeps it apart from the names the root has). The build
+    resolves the entry, and validation never evaluates it. Forward codegen builds no type from it: the entry
+    has no keywords of its own, and nothing names its nested pointers. An `allOf` of the pointers would build
+    a type merging the definitions it enters. Under `/$defs/models` it points at each such
     definition, since every definition is an unknown keyword of its own. Under `/x/y` or
     `components/schemas` one pointer enters them all, so the entry appears only when no pointer enters any.
   - Rejected for refs that stay: an absolute pointer (`https://e.com/root#/$defs/models/X`). A root with no

@@ -716,8 +716,9 @@ impl Collected {
 /// The `hand_written` entries the root already holds at `path` declare identifiers too, but their
 /// refs stay as written, as do those inside a resource embedded in the root resource, where `#/..`
 /// would resolve against that resource. When such a ref names a schema of another definition that
-/// no pointer from the root resource enters, a root `$defs` entry enters it with an `allOf` of
-/// pointers: the registry resolves it while the build never evaluates it. With `separate`, each
+/// no pointer from the body enters, and the build enters the definition the ref sits in, a root
+/// `$defs` entry enters it with a pointer in its own `$defs` (see [`enter`]): the registry
+/// resolves it while validation never evaluates it. With `separate`, each
 /// entry at `path` is an unknown keyword of its own (the path ends at a schema); otherwise one
 /// pointer into `path` enters all of them.
 pub(super) fn refs_to_pointers(
@@ -790,59 +791,138 @@ pub(super) fn refs_to_pointers(
         .map(|(unit, name)| (name.as_str(), unit))
         .collect();
     let resources: Resources = Resources::new(resources, climbs);
-    // The definitions a ref of the root resource enters, by pointer.
-    let mut entered: Vec<bool> = vec![false; units.len()];
-    let mut rewrite = |node: &mut Node<'_>, place: Place, id: Option<String>, body: bool| {
-        if id.is_some() {
-            return None;
-        }
-        for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
-            let Some(reference) = node.reference_mut(keyword) else {
-                continue;
-            };
-            if let Some((declaration, below)) = resources.target(0, reference, is_dynamic_ref) {
-                entered[declaration.definition] |= body;
-                let pointer: String = format!("{}{below}", declaration.pointer);
-                *reference = format!("#{}", pointer_to_fragment(&pointer));
-            } else if body && let Some(unit) = pointer_unit(reference, path, &by_name) {
-                entered[unit] = true;
-            }
-        }
-        Some(place.resource)
-    };
-    visit_schemas(version, body, "", true, &mut |node, _, place, id| {
-        rewrite(node, place, id, true)
-    });
-    for object in definitions.values_mut().filter_map(Schema::as_object_mut) {
-        visit_schemas(version, object, "", false, &mut |node, _, place, id| {
-            rewrite(node, place, id, false)
-        });
-    }
-    let needed: Vec<usize> = unentered_targets(&resources, &kept, &entered, separate);
+    let (entered, edges): (Vec<bool>, Vec<Vec<usize>>) = write_pointers(
+        version,
+        body,
+        definitions,
+        &resources,
+        path,
+        &by_name,
+        units.len(),
+    );
+    let needed: Vec<usize> =
+        unentered_targets(&resources, &kept, &entered, edges, path, &by_name, separate);
     if !needed.is_empty() {
         let names: Vec<&str> = needed.iter().map(|&unit| units[unit].as_str()).collect();
         enter(body, path, &names);
     }
 }
 
+/// Writes each ref of the root resource, in `body` and in the generated `definitions`, that
+/// `resources` resolves to a definition's schema as the pointer to it. Returns the definitions a
+/// pointer in the body enters, and, for each of the `units` definitions, those its pointers enter.
+fn write_pointers(
+    version: SpecVersion,
+    body: &mut JsonSchema,
+    definitions: &mut BTreeMap<String, Schema>,
+    resources: &Resources,
+    path: &str,
+    by_name: &HashMap<&str, usize>,
+    units: usize,
+) -> (Vec<bool>, Vec<Vec<usize>>) {
+    // The definitions a ref of the body enters by pointer, and those each definition's pointers
+    // enter (once the build enters it).
+    let mut entered: Vec<bool> = vec![false; units];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units];
+    let mut rewrite =
+        |node: &mut Node<'_>, place: Place, id: Option<String>, from: Option<usize>| {
+            if id.is_some() {
+                return None;
+            }
+            for (keyword, is_dynamic_ref) in [("$ref", false), ("$dynamicRef", true)] {
+                let Some(reference) = node.reference_mut(keyword) else {
+                    continue;
+                };
+                let unit: Option<usize> = if let Some((declaration, below)) =
+                    resources.target(0, reference, is_dynamic_ref)
+                {
+                    let pointer: String = format!("{}{below}", declaration.pointer);
+                    *reference = format!("#{}", pointer_to_fragment(&pointer));
+                    Some(declaration.definition)
+                } else {
+                    pointer_unit(reference, path, by_name)
+                };
+                match (unit, from) {
+                    (Some(unit), None) => entered[unit] = true,
+                    (Some(unit), Some(from)) => edges[from].push(unit),
+                    (None, _) => {}
+                }
+            }
+            Some(place.resource)
+        };
+    visit_schemas(version, body, "", true, &mut |node, _, place, id| {
+        rewrite(node, place, id, None)
+    });
+    // The generated definitions are the first units, in this order.
+    let objects = definitions.values_mut().filter_map(Schema::as_object_mut);
+    for (unit, object) in objects.enumerate() {
+        visit_schemas(version, object, "", false, &mut |node, _, place, id| {
+            rewrite(node, place, id, Some(unit))
+        });
+    }
+    (entered, edges)
+}
+
 /// The definitions that the `kept` refs name a schema in and that the build must enter, beyond
-/// those already `entered` (indexed by definition). With `separate`, a ref in a definition needs
-/// the definition it names entered when that is another one; otherwise entering the definition it
-/// sits in enters them all, so only a ref in the body needs one, and only when none is entered.
+/// those already `entered` (indexed by definition) by a pointer in the body. `edges` lists, for
+/// each definition, the definitions its pointers enter.
+///
+/// With `separate`, a ref in a definition needs the definition it names entered when that is
+/// another one, and only when the build enters the definition the ref sits in: from the body,
+/// through pointers, or through another such ref. Otherwise entering the definition a ref sits in
+/// enters them all, so only a ref in the body needs one, and only when none is entered. Linear in
+/// the refs.
 fn unentered_targets(
     resources: &Resources,
     kept: &[KeptRef],
     entered: &[bool],
+    mut edges: Vec<Vec<usize>>,
+    path: &str,
+    by_name: &HashMap<&str, usize>,
     separate: bool,
 ) -> Vec<usize> {
-    let mut needed: Vec<usize> = kept
+    // Each kept ref with the definition it names a schema in, when it names one by identifier.
+    let mut targets: Vec<(Option<usize>, usize)> = Vec::new();
+    for kept in kept
         .iter()
         .filter(|kept| separate || kept.definition.is_none())
-        .filter_map(|kept| {
-            let (declaration, _) = resources.target(kept.resource, &kept.reference, false)?;
+    {
+        if let Some((declaration, _)) = resources.target(kept.resource, &kept.reference, false) {
             let unit: usize = declaration.definition;
-            (kept.definition != Some(unit) && !entered[unit]).then_some(unit)
+            if let Some(from) = kept.definition {
+                edges[from].push(unit);
+            }
+            targets.push((kept.definition, unit));
+        } else if let (0, Some(from)) = (kept.resource, kept.definition)
+            && let Some(unit) = pointer_unit(&kept.reference, path, by_name)
+        {
+            // A pointer in a hand-written entry, which stays as written.
+            edges[from].push(unit);
+        }
+    }
+    // The definitions the build enters: from the body, then along `edges`.
+    let mut reachable: Vec<bool> = entered.to_vec();
+    let mut stack: Vec<usize> = (0..entered.len()).filter(|&unit| entered[unit]).collect();
+    for &(from, unit) in &targets {
+        if from.is_none() && !reachable[unit] {
+            reachable[unit] = true;
+            stack.push(unit);
+        }
+    }
+    while let Some(from) = stack.pop() {
+        for &unit in &edges[from] {
+            if !reachable[unit] {
+                reachable[unit] = true;
+                stack.push(unit);
+            }
+        }
+    }
+    let mut needed: Vec<usize> = targets
+        .into_iter()
+        .filter(|&(from, unit)| {
+            from.is_none_or(|from: usize| reachable[from] && from != unit) && !entered[unit]
         })
+        .map(|(_, unit)| unit)
         .collect();
     if !separate {
         needed.truncate(usize::from(!entered.contains(&true)));
@@ -850,29 +930,24 @@ fn unentered_targets(
     needed
 }
 
-/// Adds to the root's `$defs` an entry whose `allOf` points at each of the definitions `names`
-/// under `path`: the registry resolves it, and so enters them.
+/// Adds to the root's `$defs` an entry whose own `$defs` holds a pointer to each of the definitions
+/// `names` under `path`, by name: the registry resolves them, and so enters the definitions. An
+/// entry of nested `$defs` is a type to forward codegen only once a ref names it, so the entry
+/// adds no type (an `allOf` of the pointers would be one, merging the definitions).
 fn enter(body: &mut JsonSchema, path: &str, names: &[&str]) {
-    let mut pointers: Vec<String> = names
+    let pointers: BTreeMap<String, Schema> = names
         .iter()
-        .map(|name: &&str| {
+        .map(|&name: &&str| {
             let pointer: String = format!("{path}/{}", escape_pointer_token(name));
-            format!("#{}", pointer_to_fragment(&pointer))
-        })
-        .collect();
-    pointers.sort_unstable();
-    pointers.dedup();
-    let pointers: Vec<Schema> = pointers
-        .into_iter()
-        .map(|pointer: String| {
-            Schema::Object(Box::new(JsonSchema {
-                ref_: Some(pointer),
+            let reference: Schema = Schema::Object(Box::new(JsonSchema {
+                ref_: Some(format!("#{}", pointer_to_fragment(&pointer))),
                 ..JsonSchema::default()
-            }))
+            }));
+            (name.to_string(), reference)
         })
         .collect();
     let entering: JsonSchema = JsonSchema {
-        all_of: Some(pointers),
+        defs: Some(pointers),
         ..JsonSchema::default()
     };
     let name: String = entering_name(body, path);
