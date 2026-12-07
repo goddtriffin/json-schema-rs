@@ -185,4 +185,7 @@ USER 65534:65534
 
 # The site on 8080; Prometheus metrics on 9000 in production (webserver-base).
 EXPOSE 8080
+
+# Fleet rule: every server image declares its own health check (compose files add none). busybox wget is in the base.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD wget -q -O /dev/null "http://127.0.0.1:${WSB_PORT:-8080}/api/v1/health" || exit 1
 ENTRYPOINT ["./json-schema-rs-website"]
