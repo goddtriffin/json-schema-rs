@@ -2431,10 +2431,17 @@ Run in this order, each for a reason the next one needs:
 2. **`order_variants`.** Integers come before numbers in every union, since serde tries untagged variants in
    order.
 3. **`dedup`** (see *Deduplication*).
-4. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
+4. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
+   `{"items": {"$ref": "#"}}`) has no Rust type, since `type A = Vec<A>` is not valid Rust. One node of each such
+   cycle becomes a recursive newtype, `pub struct A(pub Vec<A>);` (`#[serde(transparent)]`, so the JSON is
+   unchanged; with an entry, it validates itself like a root newtype). A depth-first walk over unnamed nodes names
+   the node at each back-edge, below any `Option` / `Box` (a nullable definition is `Option<A>` with
+   `A(Vec<Option<A>>)`), and gives it those wrappers' name proposals. Every cycle holds a back-edge, and each
+   node is visited once. Every later step stops at named nodes, so this keeps them finite.
+5. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
    through `Option`); `Vec`, maps and `Box` already give indirection. It starts from each root, then its
    definitions, so the same edges are boxed on every run.
-5. **`box_large_values`** (see *Large values are boxed*).
+6. **`box_large_values`** (see *Large values are boxed*).
 
 **Deduplication.** Structurally identical named types merge, within a schema and across schemas, unless
 `DedupeMode::Disabled`. The pass refines a partition (start with classes by own content, split by children's

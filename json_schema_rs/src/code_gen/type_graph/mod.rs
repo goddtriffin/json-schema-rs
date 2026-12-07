@@ -435,6 +435,10 @@ pub(crate) struct TypeGraph {
     /// Per node, the target its schema `default` is checked against (only with
     /// [`CodeGenSettings::schema_defaults`](crate::CodeGenSettings::schema_defaults)).
     pub(crate) default_targets: Vec<Option<ValidationTarget>>,
+    /// Per node, whether it is a recursive newtype: an array, map or user's generic type that
+    /// reaches itself through no struct, enum or union, so it needs a name of its own
+    /// (`pub struct A(pub Vec<A>);`). Set by [`passes::name_container_cycles`].
+    pub(crate) recursive_newtypes: Vec<bool>,
     /// Per input schema, the root and its definitions.
     pub(crate) schemas: Vec<SchemaRoots>,
     /// Per `anyOf` / `oneOf` union with a variant target, its branches' targets as the union's
@@ -456,12 +460,15 @@ impl TypeGraph {
         self.targets.push(None);
         self.newtypes.push(None);
         self.default_targets.push(None);
+        self.recursive_newtypes.push(false);
         id
     }
 
     /// Whether `id` becomes a named item (struct, enum, newtype) in the generated code.
     pub(crate) fn is_named(&self, id: TypeId) -> bool {
-        self.node(id).is_named() || self.newtypes[id.index()].is_some()
+        self.node(id).is_named()
+            || self.newtypes[id.index()].is_some()
+            || self.recursive_newtypes[id.index()]
     }
 
     /// `id` with every [`TypeNode::Option`] and [`TypeNode::Box`] around it removed.

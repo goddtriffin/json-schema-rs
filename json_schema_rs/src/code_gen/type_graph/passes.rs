@@ -6,10 +6,12 @@
 //!    in order, and a number variant would capture integers).
 //! 2. [`dedup`]: structurally identical nodes become one (partition refinement, so it is exact
 //!    on recursive types too).
-//! 3. [`break_cycles`]: a `Box` on each back-edge that would make a type contain itself by value.
-//! 4. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
+//! 3. [`name_container_cycles`]: a name for one node of each cycle that has no named node (an
+//!    array of itself), so its Rust type does not contain itself.
+//! 4. [`break_cycles`]: a `Box` on each back-edge that would make a type contain itself by value.
+//! 5. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
 //!    union by value.
-//! 5. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
+//! 6. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
 //!
 //! Every pass is iterative (explicit stacks and work lists).
 
@@ -327,6 +329,69 @@ fn record_variant_targets(graph: &mut TypeGraph) {
         }
     }
     graph.variant_targets = recorded;
+}
+
+/// Makes one node of every cycle without a named node a recursive newtype
+/// ([`TypeGraph::recursive_newtypes`]): an array or map of itself (`{"items": {"$ref": "#"}}`)
+/// has no Rust type of its own (`type A = Vec<A>` is not valid Rust), and every later step stops
+/// at named nodes. A depth-first walk over unnamed nodes, from each schema's root, then its
+/// definitions, then the children of every named node it meets, names the node at each back-edge
+/// (its first node that is not an `Option` / `Box`, since a field's type is read through those and
+/// [`collapse_wrapper_cycles`] left every cycle one). Every cycle holds a back-edge, so none is
+/// left unnamed; each node and edge is visited once. The named node takes the proposals of the
+/// wrappers above it, so a nullable definition keeps its key.
+pub(crate) fn name_container_cycles(graph: &mut TypeGraph) {
+    // 0: unvisited, 1: on the current chain, 2: done.
+    let mut state: Vec<u8> = vec![0; graph.nodes.len()];
+    let mut pending: Vec<TypeId> = graph
+        .schemas
+        .iter()
+        .flat_map(|s| std::iter::once(s.root).chain(s.definitions.iter().map(|(_, id)| *id)))
+        .rev()
+        .collect();
+    // Frames: (node, its children, next one to examine).
+    let mut stack: Vec<(TypeId, Vec<TypeId>, usize)> = Vec::new();
+    while let Some(start) = pending.pop() {
+        if state[start.index()] != 0 {
+            continue;
+        }
+        if graph.is_named(start) {
+            // A named node ends every chain through it: its children start their own.
+            state[start.index()] = 2;
+            pending.extend(graph.node(start).children().into_iter().rev());
+            continue;
+        }
+        state[start.index()] = 1;
+        stack.push((start, graph.node(start).children(), 0));
+        while let Some((node, children, next)) = stack.last_mut() {
+            let Some(&child) = children.get(*next) else {
+                state[node.index()] = 2;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            match state[child.index()] {
+                0 if graph.is_named(child) => pending.push(child),
+                0 => {
+                    state[child.index()] = 1;
+                    stack.push((child, graph.node(child).children(), 0));
+                }
+                1 => {
+                    let named: TypeId = graph.peel(child);
+                    if !graph.recursive_newtypes[named.index()] {
+                        graph.recursive_newtypes[named.index()] = true;
+                        let mut wrapper: TypeId = child;
+                        while wrapper != named {
+                            let proposals = graph.proposals[wrapper.index()].clone();
+                            graph.proposals[named.index()].extend(proposals);
+                            wrapper = graph.node(wrapper).children()[0];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A by-value slot: (index in [`TypeNode::children`], the named node it holds).
