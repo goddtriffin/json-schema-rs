@@ -228,7 +228,8 @@ pub mod __private {
     ///
     /// # Errors
     ///
-    /// The type's error reading the object, as a custom error.
+    /// The type's error reading the object, as a custom error. `E::custom` keeps only the
+    /// message: the error loses its key path (and line and column) into the object.
     #[inline(never)]
     pub fn finish_flattened<T: de::DeserializeOwned, E: de::Error>(
         object: serde_json::Map<String, serde_json::Value>,

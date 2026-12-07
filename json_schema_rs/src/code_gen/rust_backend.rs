@@ -1853,6 +1853,7 @@ fn render_fields(
     // The `$ref`'d union the struct holds whole: it reads every key no field names (see
     // `json_schema_rs::flattened!`).
     if let Some(rest) = object.rest {
+        let rest: TypeId = held_value(graph, rest);
         let ty: String = rust_type(graph, plan, home, rest, imports);
         let attrs: String = format!(
             "{}    #[serde(flatten)]\n",
@@ -1867,6 +1868,17 @@ fn render_fields(
         });
     }
     (out, rule)
+}
+
+/// The type a struct's `#[serde(flatten)]` field holds for [`ObjectNode::rest`]: the target's
+/// node without its `Option` (a nullable union). The struct reads only objects, so `null` never
+/// reaches the field, and `AdditionalProperties` is implemented for the item ([`flattened!`])
+/// and `Box` of it, not for `Option`.
+fn held_value(graph: &TypeGraph, mut rest: TypeId) -> TypeId {
+    while let TypeNode::Option(inner) = graph.node(rest) {
+        rest = *inner;
+    }
+    rest
 }
 
 /// The items some struct holds whole as its `#[serde(flatten)]` field ([`ObjectNode::rest`]),

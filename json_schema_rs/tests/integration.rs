@@ -1478,6 +1478,8 @@ const SCENARIOS: &[&str] = &[
     "allof_merged",
     "allof_shared_union",
     "allof_shared_union_plain",
+    "allof_ref_union_outer_required",
+    "allof_ref_union_nullable",
     "oneof_union",
     "additional_properties_false",
     "additional_properties_schema",
@@ -2708,6 +2710,61 @@ fn main() {
             ..
         })
     );
+    assert_eq!((expected, true), (actual, held));
+}
+"#,
+            ),
+            // `required` names `radius`, which only the union's branches declare (optional
+            // there): holding the union would drop the requirement, so the branches merge.
+            "allof_ref_union_outer_required" => (
+                r##"{"type":"object","properties":{"name":{"type":"string"}},"required":["name","radius"],"allOf":[{"$ref":"#/$defs/Shape"}],"$defs":{"Shape":{"oneOf":[{"type":"object","properties":{"kind":{"const":"circle"},"radius":{"type":"number"}},"required":["kind"]},{"type":"object","properties":{"kind":{"const":"square"},"radius":{"type":"number"},"side":{"type":"number"}},"required":["kind","side"]}]}}}"##,
+                CodeGenSettings::builder().self_validating(false).build(),
+                r#"fn main() {
+    let read = |json: serde_json::Value| -> Option<serde_json::Value> {
+        let root: compile_test::RootOneOf = serde_json::from_value(json).ok()?;
+        Some(serde_json::to_value(&root).unwrap())
+    };
+    let valid: [serde_json::Value; 2] = [
+        serde_json::json!({"name": "a", "kind": "circle", "radius": 1.5}),
+        serde_json::json!({"name": "a", "kind": "square", "side": 2.5, "radius": 1.5}),
+    ];
+    let expected: [Option<serde_json::Value>; 4] =
+        [Some(valid[0].clone()), Some(valid[1].clone()), None, None];
+    let actual: [Option<serde_json::Value>; 4] = [
+        read(valid[0].clone()),
+        read(valid[1].clone()),
+        read(serde_json::json!({"name": "a", "kind": "circle"})),
+        read(serde_json::json!({"name": "a", "kind": "square", "side": 2.5})),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            // A nullable union held beside properties: the struct reads only objects, so it
+            // holds the union without its `Option`.
+            "allof_ref_union_nullable" => (
+                r##"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"allOf":[{"$ref":"#/$defs/Shape"}],"$defs":{"Shape":{"oneOf":[{"type":"null"},{"type":"object","properties":{"radius":{"type":"number"}},"required":["radius"]},{"type":"object","properties":{"side":{"type":"number"}},"required":["side"]}]}}}"##,
+                CodeGenSettings::builder().self_validating(false).build(),
+                r#"fn main() {
+    let read = |json: serde_json::Value| -> Option<serde_json::Value> {
+        let root: compile_test::Root = serde_json::from_value(json).ok()?;
+        Some(serde_json::to_value(&root).unwrap())
+    };
+    let valid: [serde_json::Value; 2] = [
+        serde_json::json!({"name": "a", "radius": 1.5}),
+        serde_json::json!({"name": "a", "side": 2.5, "extra": [true]}),
+    ];
+    let expected: [Option<serde_json::Value>; 5] =
+        [Some(valid[0].clone()), Some(valid[1].clone()), None, None, None];
+    let actual: [Option<serde_json::Value>; 5] = [
+        read(valid[0].clone()),
+        read(valid[1].clone()),
+        read(serde_json::json!({"name": "a"})),
+        read(serde_json::json!({"radius": 1.5})),
+        read(serde_json::Value::Null),
+    ];
+    let root: compile_test::Root = serde_json::from_value(valid[1].clone()).unwrap();
+    let held: bool = matches!(root.shape, compile_test::Shape::Variant1(_));
     assert_eq!((expected, true), (actual, held));
 }
 "#,

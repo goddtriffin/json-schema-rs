@@ -1478,18 +1478,6 @@ impl<'r> Builder<'_, 'r> {
         Ok(node)
     }
 
-    /// The conjunction `S ∧ R`, where `R` is a `$ref` target holding a union, as a struct of
-    /// `S`'s properties with `R`'s own node flattened in ([`ObjectNode::rest`]), instead of `R`'s
-    /// union distributed over `S` (DESIGN.md, *allOf*). Distributing copies `S` into every
-    /// variant and builds a new merged node for each, so definitions that each reach the
-    /// previous one through `allOf` and a union multiply: n of them gave 2^n structs (#552).
-    /// Composing reuses `R`'s node, built once for its definition.
-    ///
-    /// `None` (distribute as before) unless the split keeps every type and every validation
-    /// result: exactly one such `R`; `S` is an object-only struct with properties and no union
-    /// of its own; and both sides are *key-local* ([`Builder::instance_keys`]) with disjoint
-    /// keys, so `R` read from the keys `S` leaves (a new value) accepts what it would accept
-    /// from the whole instance.
     /// The node of a conjunction holding a union: the union held whole beside the object's
     /// properties when it comes in through a `$ref` (see `compose_ref_union`), else distributed.
     fn build_union_or_held(
@@ -1506,6 +1494,18 @@ impl<'r> Builder<'_, 'r> {
         self.build_union(flat, mask, context, owner, kind, branches, annotations)
     }
 
+    /// The conjunction `S ∧ R`, where `R` is a `$ref` target holding a union, as a struct of
+    /// `S`'s properties with `R`'s own node flattened in ([`ObjectNode::rest`]), instead of `R`'s
+    /// union distributed over `S` (DESIGN.md, *allOf*). Distributing copies `S` into every
+    /// variant and builds a new merged node for each, so definitions that each reach the
+    /// previous one through `allOf` and a union multiply: n of them gave 2^n structs (#552).
+    /// Composing reuses `R`'s node, built once for its definition.
+    ///
+    /// `None` (distribute as before) unless the split keeps every type and every validation
+    /// result: exactly one such `R`; `S` is an object-only struct with properties and no union
+    /// of its own; and both sides are *key-local* ([`Builder::instance_keys`]) with disjoint
+    /// keys, `required` included, so `R` read from the keys `S` leaves (a new value) accepts
+    /// what it would accept from the whole instance.
     fn compose_ref_union(
         &mut self,
         flat: &Flat<'r>,
@@ -1557,17 +1557,15 @@ impl<'r> Builder<'_, 'r> {
         {
             return Ok(None);
         }
-        let (Some(own_keys), Some(_)) = (
+        let (Some(own_keys), Some(rest_keys)) = (
             self.instance_keys(std::slice::from_ref(target), true)?,
             self.instance_keys(&rest.conjuncts, false)?,
         ) else {
             return Ok(None);
         };
-        if facts
-            .properties
-            .keys()
-            .any(|k| own_keys.contains(k.as_str()))
-        {
+        // Every key `S` names, `required` included: a key `S` requires but only `R` declares
+        // gets no field of `S`, so splitting would drop the requirement.
+        if !rest_keys.is_disjoint(&own_keys) {
             return Ok(None);
         }
         let TypeNode::Object(mut object) =
