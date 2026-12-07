@@ -1,6 +1,6 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
-use super::depth::{SchemaLevel, check_nesting, drop_iteratively};
+use super::depth::{DataValue, Entries, Level, List, Optional, check_nesting, drop_iteratively};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 /// Returns true when `required` should be omitted from serialized output (None or empty).
@@ -296,7 +297,7 @@ impl<'de> Visitor<'de> for ItemsVisitor {
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<ItemsValue, A::Error> {
-        Value::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(ItemsValue::Array)
+        DataValue.visit_seq(seq).map(ItemsValue::Array)
     }
 }
 
@@ -337,18 +338,6 @@ impl<'a> From<&'a Schema> for SchemaRef<'a> {
 impl<'a> From<&'a JsonSchema> for SchemaRef<'a> {
     fn from(schema: &'a JsonSchema) -> Self {
         SchemaRef::Object(schema)
-    }
-}
-
-/// Deserializes a keyword whose presence matters even when its value is `null` (`"const": null`):
-/// a present key is always `Some`, so `null` becomes `Some(Value::Null)` rather than `None`.
-struct Present;
-
-impl<'de> DeserializeSeed<'de> for Present {
-    type Value = Option<Value>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<Value>, D::Error> {
-        Value::deserialize(deserializer).map(Some)
     }
 }
 
@@ -660,7 +649,17 @@ impl<'de> Deserialize<'de> for JsonSchema {
     }
 }
 
-/// Reads a schema object key by key into [`JsonSchema`].
+/// Reads a `$defs`, `definitions` or `properties` object, one nesting level.
+const SCHEMA_MAP: Optional<Entries<PhantomData<Schema>>> = Optional(Entries(PhantomData));
+
+/// Reads an `allOf`, `anyOf` or `oneOf` array, one nesting level.
+const SCHEMA_LIST: Optional<List<PhantomData<Schema>>> = Optional(List(PhantomData));
+
+/// Reads an `enum` or `examples` array, one nesting level, its values with [`DataValue`].
+const DATA_LIST: Optional<List<DataValue>> = Optional(List(DataValue));
+
+/// Reads a schema object key by key into [`JsonSchema`]. Every array and object below it is
+/// read through a seed that opens one nesting [`Level`] (DESIGN.md, *Nesting limit*).
 struct JsonSchemaVisitor;
 
 impl<'de> Visitor<'de> for JsonSchemaVisitor {
@@ -675,7 +674,7 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
         reason = "one arm per field of JsonSchema; splitting it would scatter the field list"
     )]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsonSchema, A::Error> {
-        let _level: SchemaLevel = SchemaLevel::enter()?;
+        let _level: Level = Level::enter()?;
         let mut schema: JsonSchema = JsonSchema::default();
         // Which fields have been read, by their index in `set!` below.
         let mut seen: [bool; 33] = [false; 33];
@@ -695,16 +694,20 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                 Field::Id => set!(1, schema.id, "$id", map.next_value()?),
                 Field::Ref => set!(2, schema.ref_, "$ref", map.next_value()?),
                 Field::Type => set!(3, schema.type_, "type", map.next_value()?),
-                Field::Defs => set!(4, schema.defs, "$defs", map.next_value()?),
+                Field::Defs => set!(4, schema.defs, "$defs", map.next_value_seed(SCHEMA_MAP)?),
                 Field::Definitions => {
-                    set!(5, schema.definitions, "definitions", map.next_value()?);
+                    set!(
+                        5,
+                        schema.definitions,
+                        "definitions",
+                        map.next_value_seed(SCHEMA_MAP)?
+                    );
                 }
                 Field::Properties => set!(
                     6,
                     schema.properties,
                     "properties",
-                    map.next_value::<Option<BTreeMap<String, Schema>>>()?
-                        .unwrap_or_default()
+                    map.next_value_seed(SCHEMA_MAP)?.unwrap_or_default()
                 ),
                 Field::AdditionalProperties => set!(
                     7,
@@ -712,18 +715,28 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                     "additionalProperties",
                     map.next_value()?
                 ),
-                Field::Required => set!(8, schema.required, "required", map.next_value()?),
+                Field::Required => set!(
+                    8,
+                    schema.required,
+                    "required",
+                    map.next_value_seed(Optional(List(PhantomData::<String>)))?
+                ),
                 Field::Title => set!(9, schema.title, "title", map.next_value()?),
                 Field::Description => {
                     set!(10, schema.description, "description", map.next_value()?);
                 }
                 Field::Comment => set!(11, schema.comment, "$comment", map.next_value()?),
-                Field::Enum => set!(12, schema.enum_values, "enum", map.next_value()?),
+                Field::Enum => set!(
+                    12,
+                    schema.enum_values,
+                    "enum",
+                    map.next_value_seed(DATA_LIST)?
+                ),
                 Field::Const => set!(
                     13,
                     schema.const_value,
                     "const",
-                    map.next_value_seed(Present)?
+                    map.next_value_seed(DataValue).map(Some)?
                 ),
                 Field::Items => {
                     let (items, array): (Option<Schema>, Option<Value>) =
@@ -787,17 +800,42 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                 Field::Pattern => set!(25, schema.pattern, "pattern", map.next_value()?),
                 Field::Format => set!(26, schema.format, "format", map.next_value()?),
                 Field::Default => {
-                    set!(27, schema.default_value, "default", map.next_value()?);
+                    set!(
+                        27,
+                        schema.default_value,
+                        "default",
+                        map.next_value_seed(Optional(DataValue))?
+                    );
                 }
                 Field::Deprecated => {
                     set!(28, schema.deprecated, "deprecated", map.next_value()?);
                 }
-                Field::Examples => set!(29, schema.examples, "examples", map.next_value()?),
-                Field::AllOf => set!(30, schema.all_of, "allOf", map.next_value()?),
-                Field::AnyOf => set!(31, schema.any_of, "anyOf", map.next_value()?),
-                Field::OneOf => set!(32, schema.one_of, "oneOf", map.next_value()?),
+                Field::Examples => set!(
+                    29,
+                    schema.examples,
+                    "examples",
+                    map.next_value_seed(DATA_LIST)?
+                ),
+                Field::AllOf => set!(
+                    30,
+                    schema.all_of,
+                    "allOf",
+                    map.next_value_seed(SCHEMA_LIST)?
+                ),
+                Field::AnyOf => set!(
+                    31,
+                    schema.any_of,
+                    "anyOf",
+                    map.next_value_seed(SCHEMA_LIST)?
+                ),
+                Field::OneOf => set!(
+                    32,
+                    schema.one_of,
+                    "oneOf",
+                    map.next_value_seed(SCHEMA_LIST)?
+                ),
                 Field::Extension(key) => {
-                    let value: Value = map.next_value()?;
+                    let value: Value = map.next_value_seed(DataValue)?;
                     if schema.extensions.insert(key.clone(), value).is_some() {
                         return Err(de::Error::custom(format!("duplicate field `{key}`")));
                     }

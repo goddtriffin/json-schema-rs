@@ -145,7 +145,7 @@ macro_rules! integer {
 integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 /// The key under which `serde_json` with `arbitrary_precision` hands over a number's text.
-const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+pub(crate) const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
 /// The JSON number `text` as an integer when it is a whole number within `i128`, computed
 /// exactly from its digits (`1.0`, `1e3`, `12.50e1` are whole; `1.5`, `1e-1` are not).

@@ -1,5 +1,6 @@
 //! The `type` keyword: the seven JSON Schema primitive types and a set of them.
 
+use super::depth::Level;
 use super::dialect::IntegerSemantics;
 use crate::number;
 use crate::validator::{Instance, InstanceRef};
@@ -257,6 +258,7 @@ impl<'de> Visitor<'de> for TypeSetVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TypeSet, A::Error> {
+        let _level: Level = Level::enter()?;
         let mut set: TypeSet = TypeSet::empty();
         while let Some(name) = seq.next_element::<TypeName>()? {
             set.insert(name.0);

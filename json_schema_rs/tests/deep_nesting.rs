@@ -10,6 +10,10 @@ use json_schema_rs::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+/// The depth of the `serde_json::from_value` tests: `from_value` drops the rest of a rejected
+/// value itself, recursively, so it is one that `Value`'s own `Drop` survives on a 2 MiB stack.
+const OWNED_DEPTH: usize = 1_000;
+
 /// Runs `f` on a thread with a 2 MiB stack and returns its result.
 fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
@@ -72,6 +76,27 @@ fn drop_iteratively(value: Value) {
 /// The error message for a document whose first container past the limit is at `path`.
 fn too_deep_at(path: &str) -> String {
     format!("nested deeper than {SCHEMA_NESTING_LIMIT} levels at {path}")
+}
+
+/// The error message a Deserializer other than [`Schema::new_from_serde_value`] reports.
+fn too_deep_from_serde() -> String {
+    format!("arrays and objects nested deeper than {SCHEMA_NESTING_LIMIT} levels")
+}
+
+/// A schema object holding only `value` under `key`, built without recursion.
+fn holding(key: &str, value: Value) -> Value {
+    let mut schema: Map<String, Value> = Map::new();
+    schema.insert(key.to_string(), value);
+    Value::Object(schema)
+}
+
+/// Reads `value` with `Schema::deserialize(&value)` and returns the error message.
+fn deserialize_error(value: Value) -> Result<(), String> {
+    let result: Result<(), String> = Schema::deserialize(&value)
+        .map(drop)
+        .map_err(|error| error.to_string());
+    drop_iteratively(value);
+    result
 }
 
 /// Parses `value` with [`Schema::new_from_serde_value`] and returns the error message.
@@ -148,9 +173,7 @@ fn try_from_value_rejects_items_nested_100k_deep() {
 
 #[test]
 fn deserialize_from_borrowed_value_rejects_items_nested_100k_deep() {
-    let expected: Result<(), String> = Err(format!(
-        "schema objects nested deeper than {SCHEMA_NESTING_LIMIT} levels"
-    ));
+    let expected: Result<(), String> = Err(too_deep_from_serde());
     let actual: Result<(), String> = on_small_stack(|| {
         let value: Value = nested("items", 100_000, json!({}));
         let result: Result<(), String> = Schema::deserialize(&value)
@@ -164,9 +187,7 @@ fn deserialize_from_borrowed_value_rejects_items_nested_100k_deep() {
 
 #[test]
 fn json_schema_deserialize_from_borrowed_value_rejects_properties_nested_100k_deep() {
-    let expected: Result<(), String> = Err(format!(
-        "schema objects nested deeper than {SCHEMA_NESTING_LIMIT} levels"
-    ));
+    let expected: Result<(), String> = Err(too_deep_from_serde());
     let actual: Result<(), String> = on_small_stack(|| {
         let value: Value = nested_properties(100_000);
         let result: Result<(), String> = JsonSchema::deserialize(&value)
@@ -179,14 +200,10 @@ fn json_schema_deserialize_from_borrowed_value_rejects_properties_nested_100k_de
 }
 
 #[test]
-fn from_owned_value_rejects_items_nested_1k_deep() {
-    // `serde_json::from_value` drops the rest of the value itself, recursively, so the depth is
-    // one that `Value`'s own `Drop` survives on this stack.
-    let expected: Result<(), String> = Err(format!(
-        "schema objects nested deeper than {SCHEMA_NESTING_LIMIT} levels"
-    ));
+fn from_owned_value_rejects_items_nested_deep() {
+    let expected: Result<(), String> = Err(too_deep_from_serde());
     let actual: Result<(), String> = on_small_stack(|| {
-        serde_json::from_value::<Schema>(nested("items", 1_000, json!({})))
+        serde_json::from_value::<Schema>(nested("items", OWNED_DEPTH, json!({})))
             .map(drop)
             .map_err(|error| error.to_string())
     });
@@ -279,6 +296,127 @@ fn text_and_value_accept_the_same_depth() {
             Schema::new_from_str(&past.to_string(), &settings).is_ok(),
             Schema::new_from_serde_value(&past, &settings).is_ok(),
         )
+    });
+    assert_eq!(expected, actual);
+}
+
+/// Every data position (a value the model keeps as JSON) of a schema, each holding arrays nested
+/// 100k deep.
+fn deep_data_positions() -> Vec<Value> {
+    vec![
+        holding("const", nested_arrays(100_000)),
+        holding("enum", Value::Array(vec![nested_arrays(100_000)])),
+        holding("default", nested_arrays(100_000)),
+        holding("examples", Value::Array(vec![nested_arrays(100_000)])),
+        holding("x-unknown", nested_arrays(100_000)),
+        holding("items", Value::Array(vec![nested_arrays(100_000)])),
+    ]
+}
+
+#[test]
+fn deserialize_from_borrowed_value_rejects_data_nested_100k_deep() {
+    let expected: Vec<Result<(), String>> = vec![Err(too_deep_from_serde()); 6];
+    let actual: Vec<Result<(), String>> = on_small_stack(|| {
+        deep_data_positions()
+            .into_iter()
+            .map(deserialize_error)
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn deserialize_from_borrowed_value_rejects_an_unknown_keyword_nested_100k_deep() {
+    let expected: Result<(), String> = Err(too_deep_from_serde());
+    let actual: Result<(), String> =
+        on_small_stack(|| deserialize_error(nested("not", 100_000, json!({}))));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn from_owned_value_rejects_an_unknown_keyword_nested_deep() {
+    let expected: Result<(), String> = Err(too_deep_from_serde());
+    let actual: Result<(), String> = on_small_stack(|| {
+        serde_json::from_value::<Schema>(nested("not", OWNED_DEPTH, json!({})))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn from_owned_value_rejects_data_nested_deep() {
+    let expected: Vec<Result<(), String>> = vec![Err(too_deep_from_serde()); 2];
+    let actual: Vec<Result<(), String>> = on_small_stack(|| {
+        [
+            holding("const", nested_arrays(OWNED_DEPTH)),
+            holding("x-unknown", nested_arrays(OWNED_DEPTH)),
+        ]
+        .into_iter()
+        .map(|value: Value| {
+            serde_json::from_value::<Schema>(value)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+/// The verdicts of text, [`Schema::new_from_serde_value`] and `Schema::deserialize(&value)` on
+/// `value`.
+fn verdicts(value: &Value) -> [bool; 3] {
+    let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+    [
+        Schema::new_from_str(&value.to_string(), &settings).is_ok(),
+        Schema::new_from_serde_value(value, &settings).is_ok(),
+        Schema::deserialize(value).is_ok(),
+    ]
+}
+
+#[test]
+fn text_value_and_deserialize_count_every_array_and_object_alike() {
+    // `allOf` nested `n` times around `{}` is `2n + 1` arrays and objects deep.
+    let expected: Vec<[bool; 3]> = vec![[true; 3], [false; 3], [false; 3]];
+    let actual: Vec<[bool; 3]> = on_small_stack(|| {
+        [63, 64, 100]
+            .into_iter()
+            .map(|levels: usize| {
+                let mut value: Value = json!({});
+                for _ in 0..levels {
+                    value = holding("allOf", Value::Array(vec![value]));
+                }
+                verdicts(&value)
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn text_value_and_deserialize_agree_at_the_limit_in_every_position() {
+    // Each leaf at the limit, then one level past it: `items` nests one object per level.
+    let leaves: [(usize, Value); 7] = [
+        (125, json!({"required": ["a"]})),
+        (125, json!({"type": ["string"]})),
+        (125, json!({"enum": [1]})),
+        (125, json!({"examples": [1]})),
+        (124, json!({"const": [[]]})),
+        (124, json!({"default": {"a": {}}})),
+        (124, json!({"properties": {"a": {}}})),
+    ];
+    let expected: Vec<[[bool; 3]; 2]> = vec![[[true; 3], [false; 3]]; leaves.len() + 1];
+    let actual: Vec<[[bool; 3]; 2]> = on_small_stack(move || {
+        let mut actual: Vec<[[bool; 3]; 2]> = leaves
+            .iter()
+            .map(|(levels, leaf): &(usize, Value)| {
+                [*levels, levels + 1]
+                    .map(|levels: usize| verdicts(&nested("items", levels, leaf.clone())))
+            })
+            .collect();
+        // An unknown keyword nests one object per level too.
+        actual.push([126, 127].map(|levels: usize| verdicts(&nested("not", levels, json!({})))));
+        actual
     });
     assert_eq!(expected, actual);
 }
