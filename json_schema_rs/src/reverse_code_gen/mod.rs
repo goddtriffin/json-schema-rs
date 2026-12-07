@@ -3441,49 +3441,56 @@ fn existing_definitions(
             // until the converter rewrites it, so an equal entry is merged into where it is.
             collect_existing(&mut existing, body.defs.as_ref(), true, DEFS_PATH);
         }
-    } else {
-        let tokens: Vec<String> = path
-            .split('/')
-            .skip(1)
-            .map(|token| token.replace("~1", "/").replace("~0", "~"))
-            .collect();
-        // A path through the `$defs` / `definitions` fields lives in the model's maps.
-        let owned: Option<serde_json::Value> = match tokens[0].as_str() {
-            "$defs" => body
-                .defs
-                .as_ref()
-                .and_then(|d| serde_json::to_value(d).ok()),
-            "definitions" => body
-                .definitions
-                .as_ref()
-                .and_then(|d| serde_json::to_value(d).ok()),
-            _ => None,
-        };
-        let is_field: bool = matches!(tokens[0].as_str(), "$defs" | "definitions");
-        let mut current: Option<&serde_json::Value> = if is_field {
-            owned.as_ref()
-        } else {
-            body.extensions.get(&tokens[0])
-        };
-        for token in &tokens[1..] {
-            current = current.and_then(|value| value.get(token));
-        }
-        if let Some(serde_json::Value::Object(entries)) = current {
-            for (name, value) in entries {
-                existing.insert(
-                    name.clone(),
-                    ExistingEntry {
-                        value: value.clone(),
-                        // Conversion walks the model's fields, not a root extension.
-                        mergeable: !converts,
-                        path: path.to_string(),
-                        schema: None,
-                    },
-                );
-            }
+    } else if let Some(entries) = entries_at(path, body) {
+        for (name, value) in entries {
+            existing.insert(
+                name,
+                ExistingEntry {
+                    value,
+                    // Conversion walks the model's fields, not a root extension.
+                    mergeable: !converts,
+                    path: path.to_string(),
+                    schema: None,
+                },
+            );
         }
     }
     existing
+}
+
+/// The entries of the object `body` holds at the JSON Pointer `path` (not `/$defs` or
+/// `/definitions` themselves), as JSON.
+fn entries_at(path: &str, body: &JsonSchema) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let tokens: Vec<String> = path
+        .split('/')
+        .skip(1)
+        .map(|token| token.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    // A path through the `$defs` / `definitions` fields lives in the model's maps.
+    let owned: Option<serde_json::Value> = match tokens[0].as_str() {
+        "$defs" => body
+            .defs
+            .as_ref()
+            .and_then(|d| serde_json::to_value(d).ok()),
+        "definitions" => body
+            .definitions
+            .as_ref()
+            .and_then(|d| serde_json::to_value(d).ok()),
+        _ => None,
+    };
+    let is_field: bool = matches!(tokens[0].as_str(), "$defs" | "definitions");
+    let mut current: Option<&serde_json::Value> = if is_field {
+        owned.as_ref()
+    } else {
+        body.extensions.get(&tokens[0])
+    };
+    for token in &tokens[1..] {
+        current = current.and_then(|value| value.get(token));
+    }
+    match current {
+        Some(serde_json::Value::Object(entries)) => Some(entries.clone()),
+        _ => None,
+    }
 }
 
 /// The ref prefix (`#<container>/<escaped name>`) of each live definition: a merged one points
@@ -3800,15 +3807,26 @@ fn finish_document(
 
 /// Writes each ref to an `$id` or anchor a definition declares (`https://e.com/x`, `#x`) as the
 /// JSON Pointer to that schema (`#/components/schemas/X`) when `target` finds no schemas where the
-/// definitions go: the registry reads one there only once a pointer reaches it.
+/// definitions go: the registry reads one there only once a pointer reaches it. The entries the
+/// root already holds at `path` count as definitions too, as a generated definition equal to one
+/// merges into it.
 fn enter_definitions(
     target: TargetDialect,
     path: &str,
     body: &mut JsonSchema,
     definitions: &mut BTreeMap<String, Schema>,
 ) {
-    if !definitions.is_empty() && !holds_schemas(target, path) {
-        anchors::refs_to_pointers(target, body, definitions, path);
+    if holds_schemas(target, path) {
+        return;
+    }
+    let mut hand_written: Vec<(String, JsonSchema)> = entries_at(path, body)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name, serde_json::from_value(value).ok()?)))
+        .collect();
+    if !definitions.is_empty() || !hand_written.is_empty() {
+        let separate: bool = is_schema_at(target, path);
+        anchors::refs_to_pointers(target, body, definitions, &mut hand_written, path, separate);
     }
 }
 
@@ -3829,6 +3847,25 @@ fn holds_schemas(target: TargetDialect, path: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the JSON Pointer `path` reaches a schema in the model of `target`, read by the subschema
+/// keywords it passes through: then each entry below it is an unknown keyword of its own.
+fn is_schema_at(target: TargetDialect, path: &str) -> bool {
+    let tables: anchors::Tables = anchors::Tables::for_model(target.spec_version());
+    let mut tokens = path.split('/').skip(1);
+    while let Some(keyword) = tokens.next() {
+        match tables.position(keyword) {
+            Some(SubschemaPosition::Map | SubschemaPosition::Array) => {
+                if tokens.next().is_none() {
+                    return false;
+                }
+            }
+            Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray) => {}
+            None => return false,
+        }
+    }
+    true
 }
 
 /// `schema` as JSON.
@@ -12454,6 +12491,317 @@ mod tests {
             },
             "properties": {"a": {"$ref": "#/$defs/X"}}
         }));
+        assert_eq!(expected, actual);
+    }
+
+    // --- A ref that stays as written: inside a nested resource, or in a hand-written entry ---
+
+    /// Each target of [`JSON_SCHEMA_TARGETS`] with its default definitions path and with each
+    /// custom path it accepts: `/x/y` and `/components/schemas` (whose first keyword no dialect
+    /// knows), `/definitions/models` (a keyword of draft 4-7 only), `/definitions/a/properties/b`,
+    /// and, past draft 7, `/$defs/models` and `/$defs/a/properties/b`; each with
+    /// `inline_subschemas` off and on.
+    fn settings_on_every_path() -> Vec<ReverseCodeGenSettings> {
+        let mut all: Vec<ReverseCodeGenSettings> = Vec::new();
+        for target in JSON_SCHEMA_TARGETS {
+            let mut paths: Vec<Option<&str>> = vec![
+                None,
+                Some("/x/y"),
+                Some("/components/schemas"),
+                Some("/definitions/models"),
+                Some("/definitions/a/properties/b"),
+            ];
+            if !is_draft_4_to_7(target) {
+                paths.extend([Some("/$defs/models"), Some("/$defs/a/properties/b")]);
+            }
+            for path in paths {
+                for inline_subschemas in [false, true] {
+                    all.push(ReverseCodeGenSettings {
+                        definitions_path: path.map(str::to_string),
+                        inline_subschemas,
+                        ..settings_for(target)
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    /// `entries` at the JSON Pointer `path`, in an otherwise empty object.
+    fn at_path(path: &str, entries: serde_json::Value) -> serde_json::Value {
+        let tokens: Vec<&str> = path.split('/').skip(1).collect();
+        tokens.into_iter().rev().fold(
+            entries,
+            |inner: serde_json::Value, token: &str| serde_json::json!({ token: inner }),
+        )
+    }
+
+    /// Whether the integer and the string of property `a` of `standalone`, inlined as root property
+    /// `s` of the root `root(definitions path)`, are valid against the model and the document, for
+    /// each of `all`.
+    fn verdicts_on(
+        all: Vec<ReverseCodeGenSettings>,
+        root: impl Fn(&str) -> serde_json::Value,
+        standalone: &serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
+        all.into_iter()
+            .map(|settings: ReverseCodeGenSettings| {
+                let path: String =
+                    crate::reverse_code_gen::definitions_path(&settings).expect("a valid path");
+                let generated: GeneratedSchema =
+                    generated_with_inlined(settings, standalone.clone(), root(&path));
+                model_and_document_verdicts(
+                    &generated,
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// What [`verdicts_on`] returns for `count` settings when `a` is an integer everywhere.
+    fn only_the_integer_is_valid_for(count: usize) -> Vec<Vec<Vec<bool>>> {
+        vec![vec![vec![true, false]; 2]; count]
+    }
+
+    #[test]
+    fn a_ref_by_id_in_a_nested_resource_of_a_definition_resolves_on_every_target_and_path() {
+        let all: Vec<ReverseCodeGenSettings> = settings_on_every_path();
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid_for(all.len());
+        let actual: Vec<Vec<Vec<bool>>> = verdicts_on(
+            all,
+            |_| serde_json::json!({}),
+            &serde_json::json!({
+                "$defs": {
+                    "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
+                    "X": {"$id": "https://e.com/x", "type": "integer"}
+                },
+                "properties": {"a": {"$ref": "https://e.com/r"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_id_in_a_nested_resource_of_the_body_resolves_on_every_target_and_path() {
+        let all: Vec<ReverseCodeGenSettings> = settings_on_every_path();
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid_for(all.len());
+        let actual: Vec<Vec<Vec<bool>>> = verdicts_on(
+            all,
+            |_| serde_json::json!({}),
+            &serde_json::json!({
+                "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                "properties": {
+                    "a": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]}
+                }
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_of_the_root_in_a_nested_resource_resolves_on_every_target_and_path() {
+        let all: Vec<ReverseCodeGenSettings> = settings_on_every_path();
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid_for(all.len());
+        let actual: Vec<Vec<Vec<bool>>> = verdicts_on(
+            all,
+            |_| serde_json::json!({"$id": "https://e.com/root"}),
+            &serde_json::json!({
+                "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+                "properties": {"a": {"$id": "https://e.com/r", "allOf": [{"$ref": "root#x"}]}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_id_in_a_hand_written_entry_resolves_on_every_target_and_path() {
+        let all: Vec<ReverseCodeGenSettings> = settings_on_every_path();
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid_for(all.len());
+        let actual: Vec<Vec<Vec<bool>>> = verdicts_on(
+            all,
+            |path: &str| {
+                at_path(
+                    path,
+                    serde_json::json!({"R": {
+                        "$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]
+                    }}),
+                )
+            },
+            &serde_json::json!({
+                "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                "properties": {"a": {"$ref": "https://e.com/r"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_by_id_to_a_definition_merged_into_a_hand_written_entry_resolves_on_every_path() {
+        // Only 2020-12 and OpenAPI 3.1 merge into an entry outside `$defs`: a converted target
+        // reserves its name instead.
+        let all: Vec<ReverseCodeGenSettings> = settings_on_every_path()
+            .into_iter()
+            .filter(|settings: &ReverseCodeGenSettings| {
+                matches!(
+                    settings.target(),
+                    TargetDialect::Draft202012 | TargetDialect::OpenApi31
+                ) && crate::reverse_code_gen::definitions_path(settings)
+                    .is_ok_and(|path: String| path != crate::reverse_code_gen::DEFS_PATH)
+            })
+            .collect();
+        let x: serde_json::Value = serde_json::json!({"$id": "https://e.com/x", "type": "integer"});
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid_for(all.len());
+        let actual: Vec<Vec<Vec<bool>>> = verdicts_on(
+            all,
+            |path: &str| at_path(path, serde_json::json!({"X": x})),
+            &serde_json::json!({"$defs": {"X": x}, "properties": {"a": {"$ref": "https://e.com/x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// For each of `paths`, the `OpenAPI` 3.1 document of `standalone`, inlined as root property `s`
+    /// of the root `root`.
+    fn openapi_3_1_documents(
+        paths: &[&str],
+        root: &serde_json::Value,
+        standalone: &serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        paths
+            .iter()
+            .map(|path: &&str| {
+                let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+                    definitions_path: Some((*path).to_string()),
+                    ..settings_for(TargetDialect::OpenApi31)
+                };
+                generated_with_inlined(settings, standalone.clone(), root.clone()).to_value()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_root_defs_entry_enters_a_definition_only_a_ref_in_a_nested_resource_names() {
+        let expected: Vec<serde_json::Value> = vec![
+            serde_json::json!({
+                "type": "object",
+                "$defs": {
+                    "EnteredDefinitions": {"allOf": [{"$ref": "#/$defs/models/X"}]},
+                    "models": {
+                        "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
+                        "X": {"$id": "https://e.com/x", "type": "integer"}
+                    }
+                },
+                "properties": {"s": {"properties": {"a": {"$ref": "#/$defs/models/R"}}}}
+            }),
+            // Entering `R` enters all of `x`.
+            serde_json::json!({
+                "type": "object",
+                "properties": {"s": {"properties": {"a": {"$ref": "#/x/y/R"}}}},
+                "x": {"y": {
+                    "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
+                    "X": {"$id": "https://e.com/x", "type": "integer"}
+                }}
+            }),
+        ];
+        let actual: Vec<serde_json::Value> = openapi_3_1_documents(
+            &["/$defs/models", "/x/y"],
+            &serde_json::json!({}),
+            &serde_json::json!({
+                "$defs": {
+                    "R": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]},
+                    "X": {"$id": "https://e.com/x", "type": "integer"}
+                },
+                "properties": {"a": {"$ref": "https://e.com/r"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_root_defs_entry_that_enters_definitions_takes_a_name_no_root_entry_has() {
+        let expected: Vec<&str> = vec![
+            "EnteredDefinitions",
+            "EnteredDefinitions2",
+            "EnteredDefinitions3",
+            "models",
+        ];
+        let actual: Vec<String> = openapi_3_1_documents(
+            &["/$defs/models"],
+            &serde_json::json!({"$defs": {
+                "EnteredDefinitions": {"type": "string"},
+                "EnteredDefinitions2": {"type": "string"}
+            }}),
+            &serde_json::json!({
+                "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                "properties": {
+                    "a": {"$id": "https://e.com/r", "allOf": [{"$ref": "https://e.com/x"}]}
+                }
+            }),
+        )[0]["$defs"]
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn many_refs_in_nested_resources_to_ids_in_definitions_take_linear_work_on_openapi_3_1() {
+        let n: usize = 50;
+        // The `size` definitions `D` and the `size` resources `R` with their `allOf` subschemas are
+        // read for identifiers and kept refs, the root, `s` and the `size` properties for nested
+        // resources and refs and again for refs to rewrite, and the `2 * size` definitions' roots
+        // once more. The standalone (its root, its `2 * size` definitions, their `size` subschemas
+        // and its `size` properties) is read when it is inlined, the document (`4 * size + 2`
+        // schemas) for repeated resources. Each resource and the root is placed once, and each
+        // ref resolved once.
+        let expected: Vec<[usize; 2]> = [n, 4 * n]
+            .map(|size: usize| {
+                [
+                    3 * size + 2 * (size + 2) + 2 * size + (4 * size + 1) + (4 * size + 2),
+                    (2 * size + 1) + 2 * size,
+                ]
+            })
+            .to_vec();
+        let actual: Vec<[usize; 2]> = [n, 4 * n]
+            .into_iter()
+            .map(|size: usize| {
+                let mut defs: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                let mut properties: serde_json::Map<String, serde_json::Value> =
+                    serde_json::Map::new();
+                for i in 0..size {
+                    defs.insert(
+                        format!("D{i}"),
+                        serde_json::json!({"$id": format!("https://e.com/d{i}")}),
+                    );
+                    defs.insert(
+                        format!("R{i}"),
+                        serde_json::json!({
+                            "$id": format!("https://e.com/r{i}"),
+                            "allOf": [{"$ref": format!("https://e.com/d{i}")}]
+                        }),
+                    );
+                    properties.insert(
+                        format!("p{i}"),
+                        serde_json::json!({"$ref": format!("https://e.com/r{i}")}),
+                    );
+                }
+                WORK.with(|work| work.anchor_schemas.set(0));
+                WORK.with(|work| work.uris_placed.set(0));
+                generated_with_inlined(
+                    ReverseCodeGenSettings {
+                        definitions_path: Some("/$defs/models".to_string()),
+                        ..settings_for(TargetDialect::OpenApi31)
+                    },
+                    serde_json::json!({"$defs": defs, "properties": properties}),
+                    serde_json::json!({}),
+                );
+                WORK.with(|work| [work.anchor_schemas.get(), work.uris_placed.get()])
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

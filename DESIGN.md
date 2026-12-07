@@ -3116,8 +3116,18 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   So every `$ref` in the document's root resource to an `$id` or anchor there (`https://e.com/x`,
   `https://e.com/x#y`, `#x`) is written as a pointer (`#/components/schemas/X`). Both forms name the same
   schema. Refs to `$defs` and `definitions` stay as written. A URI names a resource only if it does wherever
-  the document is loaded from (see the placeholder bases in `resource_uri.rs`).
-  - A ref inside a nested resource stays: `#/..` would resolve against that resource.
+  the document is loaded from (see the placeholder bases in `resource_uri.rs`). The entries the root already
+  holds at the path count as definitions, so a generated definition merged into one is reached the same way.
+  - A ref inside a nested resource stays: `#/..` would resolve against that resource. So does every ref in a
+    hand-written entry. When such a ref names a schema in another definition that no pointer from the root
+    resource enters, a root `$defs` entry enters it: `"EnteredDefinitions": {"allOf": [{"$ref":
+    "#/$defs/models/X"}]}` (a suffix `2`, `3`, ... keeps it apart from the names the root has). The build
+    resolves the entry, and validation never evaluates it. Under `/$defs/models` it points at each such
+    definition, since every definition is an unknown keyword of its own. Under `/x/y` or
+    `components/schemas` one pointer enters them all, so the entry appears only when no pointer enters any.
+  - Rejected for refs that stay: an absolute pointer (`https://e.com/root#/$defs/models/X`). A root with no
+    `$id` has no URI to write. Also rejected: moving the target into `$defs`, which breaks the path the user
+    chose (and OpenAPI components).
   - A ref to an `$id` that a schema in the root also has stays: the registry finds that schema, and a pointer
     would make it read both (`DuplicateId`).
   - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
