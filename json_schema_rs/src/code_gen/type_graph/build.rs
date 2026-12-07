@@ -85,6 +85,9 @@ struct Flat<'r> {
     annotation_only: Vec<(usize, Conjunct<'r>)>,
     /// A `false` schema is part of the conjunction: nothing is valid.
     never: bool,
+    /// The `$ref` target of each expanded `$ref`, as it joined the conjunction (whether or not
+    /// it contributes). Not part of the node's identity: a target's own conjuncts are.
+    refs: Vec<Conjunct<'r>>,
 }
 
 impl<'r> Flat<'r> {
@@ -896,6 +899,7 @@ impl<'r> Builder<'_, 'r> {
         // Groups with a kept conjunct.
         let mut shaped_groups: HashSet<usize> = HashSet::new();
         let mut next_group: usize = seeds.len();
+        let mut refs: Vec<Conjunct<'r>> = Vec::new();
         let mut stack: Vec<(Conjunct<'r>, bool, usize)> = seeds
             .into_iter()
             .enumerate()
@@ -912,6 +916,7 @@ impl<'r> Builder<'_, 'r> {
                 self.expand_ref(&mut c, &mut children, &mut never)?;
             // Leading entries of `children` that are `$ref` targets (each starts a group).
             let ref_children: usize = children.len();
+            refs.extend(children.iter().cloned());
             if let Some(ref all_of) = s.all_of
                 && !c.skips(skip::ALL_OF)
                 && !drop_self
@@ -979,6 +984,7 @@ impl<'r> Builder<'_, 'r> {
                 .map(|(before, c, _)| (before, c))
                 .collect(),
             never,
+            refs,
         })
     }
 
@@ -1377,8 +1383,8 @@ impl<'r> Builder<'_, 'r> {
             return Ok(node);
         }
         // A union keyword: one variant per branch, with the other conjuncts distributed in.
-        if let Some((owner, kind, branches)) = first_union(flat) {
-            return self.build_union(flat, mask, context, owner, kind, branches, annotations);
+        if let Some(union) = first_union(flat) {
+            return self.build_union_or_held(flat, mask, context, union, annotations);
         }
         let facts: Facts = Facts::of(flat, mask, self.registry, self.raw);
         if let Some(values) = facts.enum_values {
@@ -1472,6 +1478,194 @@ impl<'r> Builder<'_, 'r> {
         Ok(node)
     }
 
+    /// The node of a conjunction holding a union: the union held whole beside the object's
+    /// properties when it comes in through a `$ref` (see `compose_ref_union`), else distributed.
+    fn build_union_or_held(
+        &mut self,
+        flat: &Flat<'r>,
+        mask: TypeSet,
+        context: &Context,
+        (owner, kind, branches): (usize, UnionKind, &'r [Schema]),
+        annotations: Annotations,
+    ) -> CodeGenResult<TypeNode> {
+        if let Some(node) = self.compose_ref_union(flat, mask, context, &annotations)? {
+            return Ok(node);
+        }
+        self.build_union(flat, mask, context, owner, kind, branches, annotations)
+    }
+
+    /// The conjunction `S ∧ R`, where `R` is a `$ref` target holding a union, as a struct of
+    /// `S`'s properties with `R`'s own node flattened in ([`ObjectNode::rest`]), instead of `R`'s
+    /// union distributed over `S` (DESIGN.md, *allOf*). Distributing copies `S` into every
+    /// variant and builds a new merged node for each, so definitions that each reach the
+    /// previous one through `allOf` and a union multiply: n of them gave 2^n structs (#552).
+    /// Composing reuses `R`'s node, built once for its definition.
+    ///
+    /// `None` (distribute as before) unless the split keeps every type and every validation
+    /// result: exactly one such `R`; `S` is an object-only struct with properties and no union
+    /// of its own; and both sides are *key-local* ([`Builder::instance_keys`]) with disjoint
+    /// keys, `required` included, so `R` read from the keys `S` leaves (a new value) accepts
+    /// what it would accept from the whole instance.
+    fn compose_ref_union(
+        &mut self,
+        flat: &Flat<'r>,
+        mask: TypeSet,
+        context: &Context,
+        annotations: &Annotations,
+    ) -> CodeGenResult<Option<TypeNode>> {
+        if flat.never || !mask.contains(JsonType::Object) {
+            return Ok(None);
+        }
+        let address = |s: &JsonSchema| std::ptr::from_ref(s) as usize;
+        // The `$ref` targets whose own conjunction holds a union, each with that conjunction.
+        let mut unions: Vec<(Conjunct<'r>, Flat<'r>)> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        for target in &flat.refs {
+            if !seen.insert(address(target.schema)) {
+                continue;
+            }
+            let own: Flat<'r> = self.flatten(vec![target.clone()])?;
+            if first_union(&own).is_some_and(|(_, _, branches)| branches.len() > 1) {
+                unions.push((target.clone(), own));
+            }
+        }
+        let [(target, own)] = unions.as_slice() else {
+            return Ok(None);
+        };
+        let reached: HashSet<usize> = own.conjuncts.iter().map(|c| address(c.schema)).collect();
+        let rest: Flat<'r> = Flat {
+            conjuncts: flat
+                .conjuncts
+                .iter()
+                .filter(|c| !reached.contains(&address(c.schema)))
+                .cloned()
+                .collect(),
+            annotation_only: Vec::new(),
+            never: false,
+            refs: Vec::new(),
+        };
+        if rest.conjuncts.is_empty() || first_union(&rest).is_some() {
+            return Ok(None);
+        }
+        let facts: Facts<'r> = Facts::of(&rest, mask, self.registry, self.raw);
+        if facts.types != TypeSet::from(JsonType::Object)
+            || facts.unconstrained
+            || facts.enum_values.is_some()
+            || facts.deny_unknown
+            || !facts.additional.is_empty()
+            || facts.properties.values().all(|p| p.forbidden)
+        {
+            return Ok(None);
+        }
+        let (Some(own_keys), Some(rest_keys)) = (
+            self.instance_keys(std::slice::from_ref(target), true)?,
+            self.instance_keys(&rest.conjuncts, false)?,
+        ) else {
+            return Ok(None);
+        };
+        // Every key `S` names, `required` included: a key `S` requires but only `R` declares
+        // gets no field of `S`, so splitting would drop the requirement.
+        if !rest_keys.is_disjoint(&own_keys) {
+            return Ok(None);
+        }
+        let TypeNode::Object(mut object) =
+            self.build_object(flat, &facts, context, annotations.clone())?
+        else {
+            return Ok(None);
+        };
+        let held: TypeId = self.request(
+            Request {
+                conjuncts: vec![target.clone()],
+                mask: all_types(),
+            },
+            &Context {
+                schema_index: self.schema_index,
+                origin: target.pointer.clone(),
+                key_name: None,
+                parent: None,
+                is_root: false,
+            },
+        )?;
+        object.deny_unknown = false;
+        object.additional = None;
+        object.rest = Some(held);
+        Ok(Some(TypeNode::Object(object)))
+    }
+
+    /// The keys that `seeds` (with `$ref`, `allOf`, `anyOf` and `oneOf` followed when `follow`)
+    /// name in `properties` or `required`, or `None` unless they are *key-local*: whether an
+    /// instance is valid depends only on the values of those keys (and that it is an object).
+    /// Keywords that look at other keys, the key set or the whole value
+    /// (`additionalProperties`, `patternProperties`, `minProperties`, `not`, `if`, `const`,
+    /// `enum`, ...) or a user type rule it out.
+    fn instance_keys(
+        &self,
+        seeds: &[Conjunct<'r>],
+        follow: bool,
+    ) -> CodeGenResult<Option<BTreeSet<&'r str>>> {
+        const WHOLE_VALUE: [&str; 15] = [
+            "patternProperties",
+            "propertyNames",
+            "minProperties",
+            "maxProperties",
+            "dependentRequired",
+            "dependentSchemas",
+            "dependencies",
+            "unevaluatedProperties",
+            "not",
+            "if",
+            "then",
+            "else",
+            "$dynamicRef",
+            "$recursiveRef",
+            "unevaluatedItems",
+        ];
+        let mut keys: BTreeSet<&'r str> = BTreeSet::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<(&'r JsonSchema, Scope)> =
+            seeds.iter().map(|c| (c.schema, c.scope)).collect();
+        while let Some((s, scope)) = stack.pop() {
+            if !seen.insert(std::ptr::from_ref(s) as usize) {
+                continue;
+            }
+            let dialect: Dialect = self.registry.dialect(scope);
+            if !matches!(s.additional_properties, None | Some(Schema::Bool(true)))
+                || s.enum_values.is_some()
+                || const_in(s, dialect).is_some()
+                || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
+                || WHOLE_VALUE
+                    .iter()
+                    .any(|k| s.extensions.contains_key(*k) && dialect.keyword(k).is_some())
+            {
+                return Ok(None);
+            }
+            keys.extend(s.properties.keys().map(String::as_str));
+            keys.extend(s.required.iter().flatten().map(String::as_str));
+            if !follow {
+                continue;
+            }
+            if let Some(ref_str) = s.ref_.as_deref() {
+                let resolved = self.registry.resolve(scope, ref_str).map_err(|e| {
+                    CodeGenError::RefResolution {
+                        ref_str: ref_str.to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                if let SchemaRef::Object(t) = resolved.schema {
+                    stack.push((t, self.registry.enter(resolved.scope, t)));
+                }
+            }
+            for list in [&s.all_of, &s.any_of, &s.one_of].into_iter().flatten() {
+                for branch in list {
+                    if let Schema::Object(b) = branch {
+                        stack.push((b, self.registry.enter(scope, b)));
+                    }
+                }
+            }
+        }
+        Ok(Some(keys))
+    }
+
     /// A node for an object: a struct when it has properties or forbids others, else a map.
     fn build_object(
         &mut self,
@@ -1555,6 +1749,7 @@ impl<'r> Builder<'_, 'r> {
             fields,
             deny_unknown,
             additional,
+            rest: None,
             annotations,
         }))
     }

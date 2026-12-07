@@ -1777,6 +1777,18 @@ fn render_fields(
     if object.additional.is_some() {
         bases.push("additional".to_string());
     }
+    // The flattened type's field is named after the type (`base: Base`).
+    if let Some(rest) = object.rest {
+        let mut held: TypeId = rest;
+        while let TypeNode::Box(inner) | TypeNode::Option(inner) = graph.node(held) {
+            held = *inner;
+        }
+        let name: &str = plan
+            .items
+            .get(&held)
+            .map_or("rest", |(_, name)| name.as_str());
+        bases.push(sanitize_field_name(name));
+    }
     let names: Vec<String> = unique_idents(&bases);
     let members: Vec<(&str, &str)> = object
         .fields
@@ -1838,7 +1850,54 @@ fn render_fields(
             default_accessor: None,
         });
     }
+    // The `$ref`'d union the struct holds whole: it reads every key no field names (see
+    // `json_schema_rs::flattened!`).
+    if let Some(rest) = object.rest {
+        let rest: TypeId = held_value(graph, rest);
+        let ty: String = rust_type(graph, plan, home, rest, imports);
+        let attrs: String = format!(
+            "{}    #[serde(flatten)]\n",
+            expect_deprecated(graph, plan, rest, Some(owner), "    ")
+        );
+        out.push(RenderedField {
+            name: names.last().expect("rest field name").clone(),
+            builder: ("required", ty.clone()),
+            ty,
+            attrs,
+            default_accessor: None,
+        });
+    }
     (out, rule)
+}
+
+/// The type a struct's `#[serde(flatten)]` field holds for [`ObjectNode::rest`]: the target's
+/// node without its `Option` (a nullable union). The struct reads only objects, so `null` never
+/// reaches the field, and `AdditionalProperties` is implemented for the item ([`flattened!`])
+/// and `Box` of it, not for `Option`.
+fn held_value(graph: &TypeGraph, mut rest: TypeId) -> TypeId {
+    while let TypeNode::Option(inner) = graph.node(rest) {
+        rest = *inner;
+    }
+    rest
+}
+
+/// The items some struct holds whole as its `#[serde(flatten)]` field ([`ObjectNode::rest`]),
+/// by node: each gets a [`flattened!`](crate::flattened).
+fn flattened_items(graph: &TypeGraph) -> Vec<bool> {
+    let mut out: Vec<bool> = vec![false; graph.nodes.len()];
+    for node in &graph.nodes {
+        if let TypeNode::Object(ObjectNode {
+            rest: Some(rest), ..
+        }) = node
+        {
+            let mut held: TypeId = *rest;
+            while let TypeNode::Box(inner) | TypeNode::Option(inner) = graph.node(held) {
+                held = *inner;
+            }
+            out[held.index()] = true;
+        }
+    }
+    out
 }
 
 /// Whether a value of type `id` holds integers serde's own `Deserialize` would read: an integer
@@ -2302,12 +2361,14 @@ fn render_struct(
     let (docs, stated): (String, Option<String>) = item_docs(a);
     out.push_str(&docs);
     out.push_str(&deprecated_attr(a.deprecated, a.description.as_deref(), ""));
-    let default: bool = object.fields.iter().all(|field: &Field| !field.required);
+    let default: bool =
+        object.rest.is_none() && object.fields.iter().all(|field: &Field| !field.required);
     let manual_eq: bool = object
         .fields
         .iter()
         .map(|field: &Field| field.ty)
         .chain(object.additional)
+        .chain(object.rest)
         .any(|ty: TypeId| names_deprecated_item(graph, plan, ty, None));
     let (derive, dropped_eq): (String, bool) = item_derive(plan, id, default, true, manual_eq);
     out.push_str(&derive);
@@ -2947,6 +3008,7 @@ fn render_buffer(
     let mut imports: Imports = Imports::default();
     let mut body: String = String::new();
     let items: Vec<TypeId> = ordered_items(graph, plan, home);
+    let flattened: Vec<bool> = flattened_items(graph);
     let (root_newtype, validators): (Option<TypeId>, Option<BufferValidators>) =
         buffer_validators(graph, plan, home, &items, sets.is_some());
     for &id in &items {
@@ -2997,6 +3059,9 @@ fn render_buffer(
             _ => unreachable!("only named nodes are items"),
         };
         body.push_str(&item);
+        if flattened[id.index()] {
+            let _ = writeln!(body, "{}::flattened!({name});\n", plan.runtime);
+        }
         if let Some(entry) = entry {
             body.push_str(&rust_validators::render_item_impls(
                 &plan.runtime,
@@ -4830,6 +4895,105 @@ pub struct Root {
 
 "#;
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_ref_to_union_holds_the_union_golden() {
+        // Properties beside a `$ref` to a union: the struct holds the union whole as a flattened
+        // field (one `Root`), where distributing the union gave one merged struct per branch.
+        let json = r##"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"allOf":[{"$ref":"#/$defs/Shape"}],"$defs":{"Shape":{"oneOf":[{"type":"object","properties":{"radius":{"type":"number"}},"required":["radius"]},{"type":"object","properties":{"side":{"type":"number"}},"required":["side"]}]}}}"##;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings = default_settings();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct ShapeRadius {
+    pub radius: f64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct ShapeSide {
+    pub side: f64,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of)]
+pub enum Shape {
+    Variant0(ShapeRadius),
+    Variant1(ShapeSide),
+}
+
+json_schema_rs::deserialize_untagged!(Shape { Variant0(ShapeRadius), Variant1(ShapeSide) });
+
+json_schema_rs::flattened!(Shape);
+
+#[derive(Debug, Clone, PartialEq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    pub name: String,
+    #[serde(flatten)]
+    pub shape: Shape,
+}
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// The issue's schema (#552): `n` definitions, each a `oneOf` of two tagged branches that
+    /// reach the previous definition through `allOf`.
+    fn shared_union_chain(n: usize) -> Schema {
+        let mut defs: serde_json::Map<String, Value> = serde_json::Map::new();
+        defs.insert(
+            "D0".to_string(),
+            serde_json::json!({"type": "object", "properties": {"v": {"type": "integer"}}, "required": ["v"]}),
+        );
+        for i in 1..n {
+            let branch = |tag: &str| {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {format!("t{i}"): {"const": tag}},
+                    "required": [format!("t{i}")],
+                    "allOf": [{"$ref": format!("#/$defs/D{}", i - 1)}]
+                })
+            };
+            defs.insert(
+                format!("D{i}"),
+                serde_json::json!({"oneOf": [branch("A"), branch("B")]}),
+            );
+        }
+        let root: Value = serde_json::json!({"$ref": format!("#/$defs/D{}", n - 1), "$defs": defs});
+        serde_json::from_value(root).unwrap()
+    }
+
+    #[test]
+    fn definitions_shared_through_all_of_grow_the_code_linearly() {
+        // Each further definition adds the same few items: the size of each step is the same
+        // (give or take the digits of the names), where distributing each union multiplied it.
+        let sizes: Vec<usize> = [8, 10, 12]
+            .into_iter()
+            .map(|n| {
+                generate_rust(
+                    &[shared_union_chain(n)],
+                    &CodeGenSettings::builder().build(),
+                )
+                .unwrap()
+                .per_schema[0]
+                    .len()
+            })
+            .collect();
+        let steps: (usize, usize) = (sizes[1] - sizes[0], sizes[2] - sizes[1]);
+        let expected: bool = true;
+        let actual: bool = steps.1 < steps.0 * 11 / 10;
+        assert_eq!(expected, actual, "sizes {sizes:?}");
     }
 
     #[test]

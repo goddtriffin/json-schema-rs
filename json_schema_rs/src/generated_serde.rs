@@ -88,6 +88,53 @@ macro_rules! deserialize_untagged {
     }};
 }
 
+/// Lets a struct deriving `json_schema_rs_macro::Deserialize` hold the generated type `Name`
+/// whole as its `#[serde(flatten)]` field: the keys the struct's own fields do not name are
+/// collected into a JSON object, and `Name` is read from it. Codegen holds a `$ref`'d union
+/// this way where a conjunction combines it with other properties (DESIGN.md, *allOf*).
+///
+/// ```
+/// use json_schema_rs::generated_serde::__private::AdditionalProperties;
+///
+/// #[derive(Debug, PartialEq, serde::Deserialize)]
+/// pub struct Point {
+///     pub x: i64,
+/// }
+///
+/// json_schema_rs::flattened!(Point);
+///
+/// // What the derived visitor does with each key no field names, then at the object's end.
+/// let mut rest = <Point as AdditionalProperties>::Builder::default();
+/// <Point as AdditionalProperties>::insert(&mut rest, "x".to_string(), serde_json::json!(1));
+/// let point: Point = <Point as AdditionalProperties>::finish::<serde_json::Error>(rest).unwrap();
+/// assert_eq!(point, Point { x: 1 });
+/// ```
+#[macro_export]
+macro_rules! flattened {
+    ($name:ident) => {
+        // A deprecated type is still read (as serde's derive does).
+        #[allow(deprecated)]
+        impl $crate::generated_serde::__private::AdditionalProperties for $name {
+            type Value = ::serde_json::Value;
+            type Builder = ::serde_json::Map<::std::string::String, ::serde_json::Value>;
+
+            fn insert(
+                builder: &mut Self::Builder,
+                key: ::std::string::String,
+                value: ::serde_json::Value,
+            ) {
+                builder.insert(key, value);
+            }
+
+            fn finish<E: ::serde::de::Error>(
+                builder: Self::Builder,
+            ) -> ::core::result::Result<Self, E> {
+                $crate::generated_serde::__private::finish_flattened(builder)
+            }
+        }
+    };
+}
+
 /// Helpers of generated code and its `Deserialize` derive; not public API.
 #[doc(hidden)]
 pub mod __private {
@@ -99,38 +146,95 @@ pub mod __private {
     use std::hash::BuildHasher;
     use std::marker::PhantomData;
 
-    /// A map of additional properties: the keys a struct's schema does not name.
-    pub trait AdditionalProperties: Default {
+    /// The `#[serde(flatten)]` field of a struct: the keys its schema does not name, read one
+    /// by one into a [`Builder`](AdditionalProperties::Builder) and then
+    /// [finished](AdditionalProperties::finish) into the field. A map of additional properties
+    /// is its own builder; a generated type a struct holds whole (see
+    /// [`flattened!`](crate::flattened)) collects the keys into a JSON object and reads itself
+    /// from that.
+    pub trait AdditionalProperties: Sized {
         /// The type of each value.
         type Value;
+        /// What the keys are collected in.
+        type Builder: Default;
 
         /// Inserts `value` under `key`, replacing an earlier value.
-        fn insert(&mut self, key: String, value: Self::Value);
+        fn insert(builder: &mut Self::Builder, key: String, value: Self::Value);
+
+        /// The field, from the collected keys.
+        ///
+        /// # Errors
+        ///
+        /// When the keys do not read as the field's type.
+        fn finish<E: de::Error>(builder: Self::Builder) -> Result<Self, E>;
     }
 
     impl<V> AdditionalProperties for BTreeMap<String, V> {
         type Value = V;
+        type Builder = Self;
 
-        fn insert(&mut self, key: String, value: V) {
-            Self::insert(self, key, value);
+        fn insert(builder: &mut Self, key: String, value: V) {
+            Self::insert(builder, key, value);
+        }
+
+        fn finish<E: de::Error>(builder: Self) -> Result<Self, E> {
+            Ok(builder)
         }
     }
 
     impl<V, S: BuildHasher + Default> AdditionalProperties for HashMap<String, V, S> {
         type Value = V;
+        type Builder = Self;
 
-        fn insert(&mut self, key: String, value: V) {
-            Self::insert(self, key, value);
+        fn insert(builder: &mut Self, key: String, value: V) {
+            Self::insert(builder, key, value);
+        }
+
+        fn finish<E: de::Error>(builder: Self) -> Result<Self, E> {
+            Ok(builder)
         }
     }
 
     #[cfg(feature = "indexmap")]
     impl<V, S: BuildHasher + Default> AdditionalProperties for indexmap::IndexMap<String, V, S> {
         type Value = V;
+        type Builder = Self;
 
-        fn insert(&mut self, key: String, value: V) {
-            Self::insert(self, key, value);
+        fn insert(builder: &mut Self, key: String, value: V) {
+            Self::insert(builder, key, value);
         }
+
+        fn finish<E: de::Error>(builder: Self) -> Result<Self, E> {
+            Ok(builder)
+        }
+    }
+
+    /// A boxed flattened type (one that holds itself) reads as the type does.
+    impl<T: AdditionalProperties> AdditionalProperties for Box<T> {
+        type Value = T::Value;
+        type Builder = T::Builder;
+
+        fn insert(builder: &mut T::Builder, key: String, value: T::Value) {
+            T::insert(builder, key, value);
+        }
+
+        fn finish<E: de::Error>(builder: T::Builder) -> Result<Self, E> {
+            T::finish(builder).map(Box::new)
+        }
+    }
+
+    /// The [`AdditionalProperties::finish`] of a type collected as a JSON object (see
+    /// [`flattened!`](crate::flattened)): the type read from the object.
+    ///
+    /// # Errors
+    ///
+    /// The type's error reading the object, as a custom error. `E::custom` keeps only the
+    /// message: the error loses its key path (and line and column) into the object.
+    #[inline(never)]
+    pub fn finish_flattened<T: de::DeserializeOwned, E: de::Error>(
+        object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<T, E> {
+        T::deserialize(serde_json::Value::Object(object)).map_err(E::custom)
     }
 
     /// An object key: the index of the struct's field it names, else the key itself.
@@ -460,12 +564,12 @@ pub mod __private {
     /// The value's error.
     pub fn read_additional<'de, A: MapAccess<'de>, M: AdditionalProperties, W: Deserialize<'de>>(
         map: &mut A,
-        additional: &mut M,
+        additional: &mut M::Builder,
         key: UnknownKey<'de>,
         value: fn(W) -> M::Value,
     ) -> Result<(), A::Error> {
         let read: W = map.next_value()?;
-        additional.insert(key.into_string(), value(read));
+        M::insert(additional, key.into_string(), value(read));
         Ok(())
     }
 

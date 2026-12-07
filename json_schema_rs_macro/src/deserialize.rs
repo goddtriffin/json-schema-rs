@@ -471,7 +471,9 @@ fn unknown_keys(
         Some(field) => {
             let ty: TokenStream2 = replace_self(field.ty.to_token_stream(), name);
             let ident: &Ident = &field.ident;
-            inits.push(quote! { #ident: __additional, });
+            inits.push(quote! {
+                #ident: <#ty as #private::AdditionalProperties>::finish::<__A::Error>(__additional)?,
+            });
             let convert: TokenStream2 = if let Some(path) = &field.with {
                 let wrapper: Ident = format_ident!("__DeserializeWithAdditional");
                 let value_ty: TokenStream2 =
@@ -482,10 +484,13 @@ fn unknown_keys(
                 quote! { ::core::convert::identity }
             };
             (
-                quote! { let mut __additional: #ty = ::core::default::Default::default(); },
+                quote! {
+                    let mut __additional: <#ty as #private::AdditionalProperties>::Builder =
+                        ::core::default::Default::default();
+                },
                 quote! {
                     #private::Key::Unknown(__key) => {
-                        #private::read_additional(&mut __map, &mut __additional, __key, #convert)?
+                        #private::read_additional::<_, #ty, _>(&mut __map, &mut __additional, __key, #convert)?
                     }
                 },
             )
