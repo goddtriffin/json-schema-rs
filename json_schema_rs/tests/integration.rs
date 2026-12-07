@@ -1495,6 +1495,10 @@ const SCENARIOS: &[&str] = &[
     "self_reference_root",
     "self_reference_defs",
     "mutual_recursion_defs",
+    "recursive_array_newtype",
+    "recursive_map_newtype",
+    "recursive_mixed_nullable_newtype",
+    "recursive_newtype_set",
     "large_values_boxed",
     "anyof_ref_and_string_union",
     "oneof_const_discriminated",
@@ -1680,6 +1684,76 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         .map(|grandchild| grandchild.name.clone());
     let expected: (Option<String>, serde_json::Value) = (Some("b".to_string()), expected_json);
     let actual: (Option<String>, serde_json::Value) = (grandchild, serde_json::to_value(&tree).unwrap());
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "recursive_array_newtype" => (
+                // A root array of itself is a recursive newtype that round-trips and validates
+                // its `maxItems` at every depth.
+                r##"{"type":"array","maxItems":2,"items":{"$ref":"#"}}"##,
+                default_code_gen.clone(),
+                r"fn main() {
+    use compile_test::Root;
+    let instance: serde_json::Value = serde_json::json!([[], [[], [[]]]]);
+    let root: Root = serde_json::from_value(instance.clone()).unwrap();
+    let expected: (serde_json::Value, usize, bool, bool) = (instance.clone(), 2, true, true);
+    let actual: (serde_json::Value, usize, bool, bool) = (
+        serde_json::to_value(&root).unwrap(),
+        root.0[1].0.len(),
+        Root::try_from(instance).is_ok(),
+        Root::try_from(serde_json::json!([[[], [], []]])).is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+",
+            ),
+            "recursive_map_newtype" => (
+                // A draft 7 definition that is a map of itself is a recursive newtype.
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Tree":{"type":"object","additionalProperties":{"$ref":"#/definitions/Tree"}}},"type":"object","properties":{"tree":{"$ref":"#/definitions/Tree"}},"required":["tree"]}"##,
+                default_code_gen.clone(),
+                r#"fn main() {
+    let instance: serde_json::Value = serde_json::json!({"tree": {"a": {"b": {}}, "c": {}}});
+    let root: compile_test::Root = serde_json::from_value(instance.clone()).unwrap();
+    let expected: (serde_json::Value, usize) = (instance, 1);
+    let actual: (serde_json::Value, usize) =
+        (serde_json::to_value(&root).unwrap(), root.tree.0["a"].0.len());
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "recursive_mixed_nullable_newtype" => (
+                // A nullable array of maps of itself: the newtype is the array under the `Option`.
+                r##"{"$defs":{"A":{"type":["array","null"],"items":{"$ref":"#/$defs/B"}},"B":{"type":"object","additionalProperties":{"$ref":"#/$defs/A"}}},"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"]}"##,
+                default_code_gen.clone(),
+                r#"fn main() {
+    let instance: serde_json::Value = serde_json::json!({"a": [{"x": null, "y": [{}]}]});
+    let root: compile_test::Root = serde_json::from_value(instance.clone()).unwrap();
+    let inner: &compile_test::A = root.a.as_ref().unwrap();
+    let expected: (serde_json::Value, bool, bool) = (instance.clone(), true, true);
+    let actual: (serde_json::Value, bool, bool) = (
+        serde_json::to_value(&root).unwrap(),
+        inner.0[0]["x"].is_none(),
+        compile_test::Root::try_from(instance).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "recursive_newtype_set" => (
+                // A `uniqueItems` set of a recursive newtype: the newtype derives `Ord`.
+                r##"{"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}},"type":"object","properties":{"s":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/A"}}},"required":["s"]}"##,
+                CodeGenSettings::builder()
+                    .unique_items(UniqueItemsType::BTreeSet)
+                    .build(),
+                r#"fn main() {
+    let instance: serde_json::Value = serde_json::json!({"s": [[], [[]]]});
+    let root: compile_test::Root = serde_json::from_value(instance.clone()).unwrap();
+    let expected: (serde_json::Value, bool) = (instance, true);
+    let actual: (serde_json::Value, bool) = (
+        serde_json::to_value(&root).unwrap(),
+        serde_json::from_value::<compile_test::Root>(serde_json::json!({"s": [[], []]})).is_err(),
+    );
     assert_eq!(expected, actual);
 }
 "#,

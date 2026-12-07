@@ -122,6 +122,7 @@ pub(crate) fn prepare_graph(
         _ => Vec::new(),
     };
     let merged: Vec<TypeId> = passes::dedup(&mut graph, &local, &validation_keys);
+    passes::name_container_cycles(&mut graph);
     passes::break_cycles(&mut graph);
     passes::box_large_values(&mut graph);
     Ok((graph, sets, merged))
@@ -243,7 +244,7 @@ struct Plan {
     map: (&'static str, &'static str),
     /// Per node, whether it can be a set item (all `false` without a set type).
     set_item: Vec<bool>,
-    /// The structs and unions that derive `Hash`, `Eq` and `Ord`.
+    /// The structs, unions and recursive newtypes that derive `Hash`, `Eq` and `Ord`.
     ord_items: BTreeSet<TypeId>,
     /// Per node, whether its Rust type can derive `Eq`: it reaches no float.
     eq_nodes: Vec<bool>,
@@ -479,6 +480,7 @@ fn apply_replacements(
             parameters: Vec::new(),
         };
         graph.newtypes[id.index()] = None;
+        graph.recursive_newtypes[id.index()] = false;
     }
     let reach: Vec<BTreeSet<TypeId>> = passes::reachable(graph);
     let kept = |key: &ItemKey| -> bool {
@@ -986,7 +988,19 @@ fn rust_type(
     id: TypeId,
     imports: &mut Imports,
 ) -> String {
-    render_type(graph, plan, home, id, imports, false)
+    render_type(graph, plan, home, id, imports, false, false)
+}
+
+/// Renders the Rust type a named item `id` wraps, as seen from `home`: its node's own structure
+/// (a recursive newtype's `Vec<A>`), not its name.
+fn item_body_type(
+    graph: &TypeGraph,
+    plan: &Plan,
+    home: Home,
+    id: TypeId,
+    imports: &mut Imports,
+) -> String {
+    render_type(graph, plan, home, id, imports, false, true)
 }
 
 /// The type whose `ToJsonSchema` gives `id`'s schema, when it is not `id`'s own Rust type: `id`
@@ -1017,11 +1031,12 @@ fn schema_type(
         }
         stack.extend(node.children());
     }
-    converted.then(|| render_type(graph, plan, home, id, imports, true))
+    converted.then(|| render_type(graph, plan, home, id, imports, true, false))
 }
 
 /// Renders the Rust type of `id` as seen from `home`, recording imports; with `markers`, a
-/// converted type as its schema marker (see [`schema_type`]). Iterative: a type is rendered as
+/// converted type as its schema marker (see [`schema_type`]); with `body`, `id` itself by its
+/// structure even when it is a named item ([`item_body_type`]). Iterative: a type is rendered as
 /// a token stream of open / close parts so deep nesting cannot overflow.
 fn render_type(
     graph: &TypeGraph,
@@ -1030,11 +1045,13 @@ fn render_type(
     id: TypeId,
     imports: &mut Imports,
     markers: bool,
+    body: bool,
 ) -> String {
     enum Part {
         Node(TypeId),
         Text(&'static str),
     }
+    let mut first: bool = true;
     let mut out: String = String::new();
     let mut stack: Vec<Part> = vec![Part::Node(id)];
     while let Some(part) = stack.pop() {
@@ -1045,7 +1062,9 @@ fn render_type(
             }
             Part::Node(id) => id,
         };
-        if let Some((item_home, name)) = plan.items.get(&id) {
+        // Only the first node is `id` itself; a later mention of it is by name.
+        let structure: bool = std::mem::take(&mut first) && body;
+        if let Some((item_home, name)) = plan.items.get(&id).filter(|_| !structure) {
             out.push_str(imports.item_prefix);
             out.push_str(name);
             if *item_home == Home::Shared && home != Home::Shared {
@@ -1261,8 +1280,8 @@ fn map_names(map_type: MapType) -> (&'static str, &'static str) {
     }
 }
 
-/// The structs and unions that derive `Hash`, `Eq` and `Ord`: those a set field's item type
-/// reaches (a derive needs every field and variant type to implement the traits). Generated
+/// The structs, unions and recursive newtypes that derive `Hash`, `Eq` and `Ord`: those a set
+/// field's item type reaches (a derive needs every field and variant type to implement the traits). Generated
 /// enums always derive them.
 fn ord_items(graph: &TypeGraph, set_item: &[bool]) -> BTreeSet<TypeId> {
     let mut stack: Vec<TypeId> = graph
@@ -1282,7 +1301,9 @@ fn ord_items(graph: &TypeGraph, set_item: &[bool]) -> BTreeSet<TypeId> {
         if !seen.insert(id) {
             continue;
         }
-        if matches!(graph.node(id), TypeNode::Object(_) | TypeNode::Union(_)) {
+        if matches!(graph.node(id), TypeNode::Object(_) | TypeNode::Union(_))
+            || graph.recursive_newtypes[id.index()]
+        {
             out.insert(id);
         }
         stack.extend(graph.node(id).children());
@@ -2637,13 +2658,82 @@ fn render_root_alias(
     let root: TypeId = graph.schemas[schema].root;
     let patch: Option<&TypePatch> = plan.alias_patches[schema].as_ref();
     let ty: String = rust_type(graph, plan, home, root, imports);
-    let expect: String = expect_deprecated(graph, plan, root, None, "");
+    let names_deprecated: bool = names_deprecated_item(graph, plan, root, None);
     let Some(entry) = entry else {
+        let expect: String = expect_deprecated(graph, plan, root, None, "");
         return format!("{expect}{} type {name} = {ty};\n\n", plan.vis);
     };
+    let integers: bool = reads_integers(graph, plan, root);
+    render_value_newtype(
+        plan,
+        root,
+        name,
+        &ty,
+        patch,
+        names_deprecated,
+        integers,
+        Some(entry),
+        imports,
+    )
+}
+
+/// A recursive newtype ([`TypeGraph::recursive_newtypes`]): a struct over the type its node
+/// stands for (`pub struct A(pub Vec<A>);`), which names it inside, as a root newtype is
+/// rendered ([`render_root_alias`]); with an `entry` it validates itself too. A newtype that a
+/// set holds derives `Hash` and `Ord` ([`Plan::ord_items`]).
+fn render_recursive_newtype(
+    graph: &TypeGraph,
+    plan: &Plan,
+    home: Home,
+    id: TypeId,
+    name: &str,
+    entry: Option<&Entry>,
+    imports: &mut Imports,
+) -> String {
+    let ty: String = item_body_type(graph, plan, home, id, imports);
+    let children: Vec<TypeId> = graph.node(id).children();
+    let names_deprecated: bool = children
+        .iter()
+        .any(|&child| names_deprecated_item(graph, plan, child, Some(id)));
+    // No `integer::deserialize`: an array or map's one child leads back to `id` (which reads its
+    // own integers), and a user's generic type reads its own.
+    render_value_newtype(
+        plan,
+        id,
+        name,
+        &ty,
+        plan.node_patches.get(&id),
+        names_deprecated,
+        false,
+        entry,
+        imports,
+    )
+}
+
+/// A `#[serde(transparent)]` newtype `name` over `ty`, the Rust type of node `id`: deriving
+/// `Deserialize` and `ToJsonSchema`, `Eq` when `id` reaches no float (written by hand when `ty`
+/// names a deprecated item, see [`derive_block`]), `Hash` and `Ord` when a set holds it, and
+/// with an `entry`, `validate` and `TryFrom<serde_json::Value>`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the newtype's node, names, patch, field reading and entry all shape its one rendering"
+)]
+fn render_value_newtype(
+    plan: &Plan,
+    id: TypeId,
+    name: &str,
+    ty: &str,
+    patch: Option<&TypePatch>,
+    names_deprecated: bool,
+    integers: bool,
+    entry: Option<&Entry>,
+    imports: &mut Imports,
+) -> String {
     imports.deserialize = true;
     let mut traits: Vec<&str> = vec!["Debug", "Clone", "PartialEq"];
-    if plan.eq_nodes[root.index()] {
+    if plan.ord_items.contains(&id) {
+        traits.extend(["Eq", "Hash", "PartialOrd", "Ord"]);
+    } else if plan.eq_nodes[id.index()] {
         traits.push("Eq");
     }
     traits.extend([
@@ -2651,11 +2741,10 @@ fn render_root_alias(
         "Deserialize",
         "json_schema_rs_macro::ToJsonSchema",
     ]);
-    let manual_eq: bool = names_deprecated_item(graph, plan, root, None);
     let (mut out, dropped_eq): (String, bool) =
-        derive_block(plan, patch, &traits, false, manual_eq);
+        derive_block(plan, patch, &traits, false, names_deprecated);
     out.push_str("#[serde(transparent)]\n");
-    let field_attrs: String = if reads_integers(graph, plan, root) {
+    let field_attrs: String = if integers {
         format!(
             "#[serde(deserialize_with = \"{}\")] ",
             IntegerRead(&plan.runtime)
@@ -2664,20 +2753,22 @@ fn render_root_alias(
         String::new()
     };
     let vis: &str = plan.vis;
-    let field_attrs: String = if expect.is_empty() {
-        field_attrs
-    } else {
+    let field_attrs: String = if names_deprecated {
         format!("#[expect(deprecated)] {field_attrs}")
+    } else {
+        field_attrs
     };
     let _ = writeln!(out, "{vis} struct {name}({field_attrs}{vis} {ty});\n");
     if dropped_eq {
         out.push_str(&manual_eq_impl(name, false));
     }
-    out.push_str(&rust_validators::render_item_impls(
-        &plan.runtime,
-        name,
-        entry,
-    ));
+    if let Some(entry) = entry {
+        out.push_str(&rust_validators::render_item_impls(
+            &plan.runtime,
+            name,
+            entry,
+        ));
+    }
     out
 }
 
@@ -3029,6 +3120,18 @@ fn render_buffer(
                 &mut imports,
             ));
             push_schema_default(&mut body, plan, id, name);
+            continue;
+        }
+        if graph.recursive_newtypes[id.index()] {
+            body.push_str(&render_recursive_newtype(
+                graph,
+                plan,
+                home,
+                id,
+                name,
+                entry.as_ref(),
+                &mut imports,
+            ));
             continue;
         }
         let item: String = match graph.node(id) {
@@ -19475,5 +19578,303 @@ pub use super::shared::Root;
 
 "##;
         assert_eq!(expected, actual);
+    }
+
+    /// The first buffer generated for `json` with the default test settings.
+    fn generate_default(json: &str) -> String {
+        let schema: Schema = Schema::try_from(json).unwrap();
+        let output: super::GenerateRustOutput =
+            generate_rust(&[schema], &default_settings()).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// A root array of itself is a cycle with no struct: it becomes a recursive newtype
+    /// (`type Root = Vec<Root>` is not valid Rust), and generation terminates.
+    #[test]
+    fn recursive_root_array_is_newtype() {
+        let actual: String = generate_default(r##"{"type":"array","items":{"$ref":"#"}}"##);
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct Root(pub Vec<Root>);
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// A definition that is an array of itself is a recursive newtype under its own name.
+    #[test]
+    fn recursive_definition_array_is_newtype() {
+        let actual: String = generate_default(
+            r##"{"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}},"type":"object","properties":{"x":{"$ref":"#/$defs/A"}}}"##,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct A(pub Vec<A>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<A>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft 7 `definitions` entry that is a map of itself (`additionalProperties`) is a
+    /// recursive newtype too.
+    #[test]
+    fn recursive_definition_map_is_newtype() {
+        let actual: String = generate_default(
+            r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"A":{"type":"object","additionalProperties":{"$ref":"#/definitions/A"}}},"$ref":"#/definitions/A"}"##,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct A(pub BTreeMap<String, A>);
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// A cycle through an array and a map (A is an array of B, B a map of A) names one node:
+    /// the first reached, A.
+    #[test]
+    fn recursive_array_map_cycle_names_one_newtype() {
+        let actual: String = generate_default(
+            r##"{"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/B"}},"B":{"type":"object","additionalProperties":{"$ref":"#/$defs/A"}}},"$ref":"#/$defs/A"}"##,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct A(pub Vec<BTreeMap<String, A>>);
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// A nullable definition is `Option<A>` where used; the newtype is the array below the
+    /// `Option` and keeps the definition's name.
+    #[test]
+    fn recursive_nullable_definition_names_the_array() {
+        let actual: String = generate_default(
+            r##"{"$defs":{"A":{"type":["array","null"],"items":{"$ref":"#/$defs/A"}}},"type":"object","properties":{"x":{"$ref":"#/$defs/A"}}}"##,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct A(pub Vec<Option<A>>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub x: json_schema_rs::Nullable<A>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A nullable root array of itself: the root newtype holds the array, and each item is
+    /// `Option<Root>`.
+    #[test]
+    fn recursive_nullable_root_array_is_newtype() {
+        let actual: String =
+            generate_default(r##"{"type":["array","null"],"items":{"$ref":"#"}}"##);
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct Root(pub Vec<Option<Root>>);
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// Items that are `anyOf: [self, null]` are `Option<Root>`: the cycle runs through the
+    /// `Option`, and the newtype is the array.
+    #[test]
+    fn recursive_array_of_optional_self_is_newtype() {
+        let actual: String = generate_default(
+            r##"{"type":"array","items":{"anyOf":[{"$ref":"#"},{"type":"null"}]}}"##,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct Root(pub Vec<Option<Root>>);
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// A cycle through a union needs no newtype: the union is named already, so the array
+    /// stays an alias.
+    #[test]
+    fn recursive_array_through_union_stays_alias() {
+        let actual: String = generate_default(
+            r##"{"type":"array","items":{"anyOf":[{"type":"string"},{"$ref":"#"}]}}"##,
+        );
+        let expected: &str = r"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(untagged)]
+pub enum UnnamedAnyOf {
+    String(String),
+    Array(Vec<UnnamedAnyOf>),
+}
+
+json_schema_rs::deserialize_untagged!(UnnamedAnyOf { String(String), Array(Vec<UnnamedAnyOf>) });
+
+pub type Root = Vec<UnnamedAnyOf>;
+
+";
+        assert_eq!(expected, actual);
+    }
+
+    /// A `uniqueItems` set of a recursive newtype needs `Ord`, so the newtype derives it.
+    #[test]
+    fn recursive_newtype_in_set_derives_ord() {
+        let schema: Schema = Schema::try_from(
+            r##"{"type":"object","properties":{"s":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/A"}}},"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}}}"##,
+        )
+        .unwrap();
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .unique_items(UniqueItemsType::BTreeSet)
+            .build();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = "#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]\n#[serde(transparent)]\npub struct A(pub Vec<A>);\n";
+        assert!(actual.contains(expected), "{actual}");
+        assert!(actual.contains("pub s: Option<BTreeSet<A>>,"), "{actual}");
+    }
+
+    /// With self-validating types, a recursive newtype validates itself like a root newtype.
+    #[test]
+    fn recursive_newtype_self_validating_has_validator() {
+        let schema: Schema =
+            Schema::try_from(r##"{"type":"array","maxItems":2,"items":{"$ref":"#"}}"##).unwrap();
+        let settings: CodeGenSettings = CodeGenSettings::builder().build();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: (bool, bool, bool) = (true, true, true);
+        let actual_flags: (bool, bool, bool) = (
+            actual.contains("#[serde(transparent)]\npub struct Root(pub Vec<Root>);"),
+            actual.contains("json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);"),
+            actual
+                .contains(r###"json: r##"{"items":{"$ref":"#"},"maxItems":2,"type":"array"}"##"###),
+        );
+        assert_eq!(expected, actual_flags, "{actual}");
+    }
+
+    /// Many chained recursive arrays: generation stays linear and terminates.
+    #[test]
+    fn recursive_array_chain_terminates() {
+        let count: usize = 200;
+        let defs: Vec<String> = (0..count)
+            .map(|i| {
+                format!(
+                    r##""D{i}":{{"type":"array","items":{{"$ref":"#/$defs/D{}"}}}}"##,
+                    (i + 1) % count
+                )
+            })
+            .collect();
+        let json: String = format!(
+            r##"{{"$defs":{{{}}},"$ref":"#/$defs/D0"}}"##,
+            defs.join(",")
+        );
+        let actual: String = generate_default(&json);
+        let expected: usize = 1;
+        let newtypes: usize = actual.matches("#[serde(transparent)]").count();
+        assert_eq!(expected, newtypes, "{actual}");
+    }
+
+    /// Every draft's ways to close a container cycle (`definitions`, `$defs`, root `#`,
+    /// `$anchor`, a fragment `$id`, a nested `$id` resource, a pointer into `properties`, a root
+    /// map) give one recursive newtype; two whose names collide get distinct names.
+    #[test]
+    fn recursive_container_cycle_every_ref_form() {
+        let cases: [(&str, &str); 9] = [
+            (
+                r##"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"A":{"type":"array","items":{"$ref":"#/definitions/A"}}},"type":"object","properties":{"x":{"$ref":"#/definitions/A"}}}"##,
+                "pub struct A(pub Vec<A>);",
+            ),
+            (
+                r##"{"$schema":"http://json-schema.org/draft-06/schema#","definitions":{"A":{"type":"object","additionalProperties":{"$ref":"#/definitions/A"}}},"type":"object","properties":{"x":{"$ref":"#/definitions/A"}}}"##,
+                "pub struct A(pub BTreeMap<String, A>);",
+            ),
+            (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":{"$ref":"#"}}"##,
+                "pub struct Root(pub Vec<Root>);",
+            ),
+            (
+                r##"{"$defs":{"A":{"$anchor":"a","type":"array","items":{"$ref":"#a"}}},"type":"object","properties":{"x":{"$ref":"#a"}}}"##,
+                "pub struct A(pub Vec<A>);",
+            ),
+            (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"A":{"$id":"#a","type":"array","items":{"$ref":"#a"}}},"type":"object","properties":{"x":{"$ref":"#a"}}}"##,
+                "pub struct A(pub Vec<A>);",
+            ),
+            (
+                r##"{"$id":"https://example.com/root","$defs":{"A":{"$id":"a","type":"array","items":{"$ref":"#"}}},"type":"object","properties":{"x":{"$ref":"a"}}}"##,
+                "pub struct A(pub Vec<A>);",
+            ),
+            (
+                r##"{"type":"object","properties":{"x":{"type":"array","items":{"$ref":"#/properties/x"}}}}"##,
+                "pub struct X(pub Vec<X>);",
+            ),
+            (
+                r##"{"type":"object","additionalProperties":{"$ref":"#"}}"##,
+                "pub struct Root(pub BTreeMap<String, Root>);",
+            ),
+            (
+                r##"{"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}},"a":{"type":"object","additionalProperties":{"$ref":"#/$defs/a"}}},"type":"object","properties":{"x":{"$ref":"#/$defs/A"},"y":{"$ref":"#/$defs/a"}}}"##,
+                "pub struct A1(pub BTreeMap<String, A1>);",
+            ),
+        ];
+        let expected: Vec<(&str, bool)> = cases.iter().map(|(json, _)| (*json, true)).collect();
+        let outputs: Vec<String> = cases
+            .iter()
+            .map(|(json, _)| generate_default(json))
+            .collect();
+        let actual: Vec<(&str, bool)> = cases
+            .iter()
+            .zip(&outputs)
+            .map(|((json, line), out)| (*json, out.contains(line)))
+            .collect();
+        assert_eq!(expected, actual, "{outputs:#?}");
     }
 }
