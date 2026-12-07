@@ -2454,4 +2454,103 @@ mod tests {
         let actual: ValidationResult = validate_limited(&nested_errors_instance(), Some(1));
         assert_eq!(expected, actual);
     }
+
+    /// Two misses against one shared `enum` list, as each format renders them.
+    fn enum_misses(format: OutputFormat) -> Value {
+        render(
+            &json!({"items": {"enum": ["a", 1]}}),
+            &json!([2, "b"]),
+            format,
+        )
+    }
+
+    #[test]
+    fn flag_reports_enum_misses() {
+        let expected: Value = json!({"valid": false});
+        let actual: Value = enum_misses(OutputFormat::Flag);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn basic_reports_each_enum_miss_with_the_whole_list() {
+        let expected: Value = json!({
+            "valid": false,
+            "errors": [
+                {
+                    "valid": false,
+                    "keywordLocation": "/items/enum",
+                    "instanceLocation": "/0",
+                    "error": "value 2 not in enum (allowed: \"a\", 1)"
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/items/enum",
+                    "instanceLocation": "/1",
+                    "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                }
+            ]
+        });
+        let actual: Value = enum_misses(OutputFormat::Basic);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn detailed_reports_each_enum_miss_with_the_whole_list() {
+        let expected: Value = json!({
+            "valid": false,
+            "keywordLocation": "",
+            "instanceLocation": "",
+            "errors": [
+                {
+                    "valid": false,
+                    "keywordLocation": "/items/enum",
+                    "instanceLocation": "/0",
+                    "error": "value 2 not in enum (allowed: \"a\", 1)"
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/items/enum",
+                    "instanceLocation": "/1",
+                    "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                }
+            ]
+        });
+        let actual: Value = enum_misses(OutputFormat::Detailed);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn verbose_reports_each_enum_miss_with_the_whole_list() {
+        let expected: Value = json!({
+            "valid": false,
+            "keywordLocation": "",
+            "instanceLocation": "",
+            "errors": [
+                {
+                    "valid": false,
+                    "keywordLocation": "/items",
+                    "instanceLocation": "/0",
+                    "errors": [{
+                        "valid": false,
+                        "keywordLocation": "/items/enum",
+                        "instanceLocation": "/0",
+                        "error": "value 2 not in enum (allowed: \"a\", 1)"
+                    }]
+                },
+                {
+                    "valid": false,
+                    "keywordLocation": "/items",
+                    "instanceLocation": "/1",
+                    "errors": [{
+                        "valid": false,
+                        "keywordLocation": "/items/enum",
+                        "instanceLocation": "/1",
+                        "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                    }]
+                }
+            ]
+        });
+        let actual: Value = enum_misses(OutputFormat::Verbose);
+        assert_eq!(expected, actual);
+    }
 }

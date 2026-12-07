@@ -35,6 +35,7 @@ use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
@@ -2165,7 +2166,7 @@ impl CompiledSchema {
                 Kw::Enum,
                 ValidationErrorKind::NotInEnum {
                     invalid_value: value_to_display_string(&at.instance.to_value()),
-                    allowed: self.enum_display(id).to_vec(),
+                    allowed: Arc::clone(self.enum_display(id)),
                 }
             )
     }

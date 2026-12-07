@@ -3888,6 +3888,33 @@ fn cli_validate_masked_leaves_out_payload_values() {
 }
 
 #[test]
+fn cli_validate_reports_each_enum_miss_with_the_whole_list() {
+    let (_path, actual): (String, (i32, String)) =
+        run_cli_validate(r#"{"items":{"enum":["a",1]}}"#, r#"[2, "b"]"#, &[]);
+    let expected: (i32, String) = (
+        1,
+        "/0: value 2 not in enum (allowed: \"a\", 1)\n/1: value \"b\" not in enum (allowed: \"a\", 1)\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_masked_reports_each_enum_miss_without_the_value() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"items":{"enum":["a",1]}}"#,
+        r#"[2, "b"]"#,
+        &["--masked"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/0: value not in enum (allowed: \"a\", 1)\n/1: value not in enum (allowed: \"a\", 1)\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_masked_conflicts_with_output() {
     let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
         r#"{"maximum":10}"#,

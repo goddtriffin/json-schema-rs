@@ -3,6 +3,7 @@ use crate::json_pointer::JsonPointer;
 use crate::json_schema::{RegistryErrors, TypeSet};
 use serde_json::{Number, Value};
 use std::fmt;
+use std::sync::Arc;
 
 /// The result of validating an instance: `Ok`, or the errors found.
 pub type ValidationResult = Result<(), Vec<ValidationError>>;
@@ -334,8 +335,9 @@ pub enum ValidationErrorKind {
     NotInEnum {
         /// Serialized invalid value (for user-facing context).
         invalid_value: String,
-        /// Serialized allowed enum values (for user-facing context).
-        allowed: Vec<String>,
+        /// Serialized allowed enum values (for user-facing context). Every error against the
+        /// same `enum` shares this one list.
+        allowed: Arc<[String]>,
     },
     /// Schema had `const` but the instance value was not equal to the const value.
     NotConst {

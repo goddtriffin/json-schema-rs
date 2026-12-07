@@ -223,7 +223,7 @@ fn enum_with_minimum_reports_both_when_both_fail() {
         ValidationError::new(
             ValidationErrorKind::NotInEnum {
                 invalid_value: "5".to_string(),
-                allowed: vec!["1".to_string(), "20".to_string()],
+                allowed: ["1".to_string(), "20".to_string()].into(),
             },
             root(),
             kl("/enum"),
@@ -240,7 +240,7 @@ fn empty_enum_rejects_number() {
     let expected: ValidationResult = Err(vec![ValidationError::new(
         ValidationErrorKind::NotInEnum {
             invalid_value: "1".to_string(),
-            allowed: Vec::new(),
+            allowed: Vec::new().into(),
         },
         root(),
         kl("/enum"),
@@ -255,7 +255,7 @@ fn empty_enum_rejects_null() {
     let expected: ValidationResult = Err(vec![ValidationError::new(
         ValidationErrorKind::NotInEnum {
             invalid_value: "null".to_string(),
-            allowed: Vec::new(),
+            allowed: Vec::new().into(),
         },
         root(),
         kl("/enum"),
@@ -4509,7 +4509,7 @@ fn shared_enum_list_reports_each_schema_alike() {
         ValidationError::new(
             ValidationErrorKind::NotInEnum {
                 invalid_value: "2".to_string(),
-                allowed: vec!["\"x\"".to_string(), "1".to_string()],
+                allowed: ["\"x\"".to_string(), "1".to_string()].into(),
             },
             ptr(path),
             kl(&format!("/properties{path}/enum")),
@@ -4517,6 +4517,82 @@ fn shared_enum_list_reports_each_schema_alike() {
     };
     let expected: ValidationResult = Err(vec![not_in_enum("/a"), not_in_enum("/b")]);
     let actual: ValidationResult = compile(&s).validate(&json!({"a": 2, "b": 2}));
+    assert_eq!(expected, actual);
+}
+
+/// Where each `NotInEnum` error's `allowed` list lives, in error order.
+fn allowed_lists(errors: &[ValidationError]) -> Vec<*const String> {
+    errors
+        .iter()
+        .filter_map(|error| match &error.kind {
+            ValidationErrorKind::NotInEnum { allowed, .. } => Some(allowed.as_ptr()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every error against one `enum` shares its list instead of copying it, so many errors
+/// against a large `enum` cost linear memory.
+#[test]
+fn validate_enum_errors_share_one_allowed_list() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"enum":["a","b","c"]}}"#));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!([1, 2, 3, 4]))
+        .expect_err("no item is in the enum");
+    let actual: Vec<*const String> = allowed_lists(&errors);
+    let expected: Vec<*const String> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn iter_errors_enum_errors_share_one_allowed_list() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"enum":["a","b","c"]}}"#));
+    let errors: Vec<ValidationError> = compiled.iter_errors(&json!([1, 2, 3, 4])).collect();
+    let actual: Vec<*const String> = allowed_lists(&errors);
+    let expected: Vec<*const String> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn validate_with_defaults_enum_errors_share_one_allowed_list() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"default":1}},"additionalProperties":{"enum":["a","b"]}}"#,
+    ));
+    let mut instance: Value = json!({"x": 1, "y": 2, "z": 3});
+    let errors: Vec<ValidationError> = compiled
+        .validate_with_defaults(&mut instance)
+        .expect_err("no extra property is in the enum");
+    let actual: Vec<*const String> = allowed_lists(&errors);
+    let expected: Vec<*const String> = vec![actual[0]; 3];
+    assert_eq!(expected, actual);
+}
+
+/// Equal `enum` lists in different schemas are one list, shared by their errors too.
+#[test]
+fn equal_enum_lists_share_one_allowed_list() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"enum":["x",1]},"b":{"enum":["x",1]}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": 2, "b": 2}))
+        .expect_err("neither value is in the enum");
+    let actual: Vec<*const String> = allowed_lists(&errors);
+    let expected: Vec<*const String> = vec![actual[0]; 2];
+    assert_eq!(expected, actual);
+}
+
+/// Different `enum` lists keep their own lists.
+#[test]
+fn different_enum_lists_keep_separate_allowed_lists() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"enum":["x",1]},"b":{"enum":["y",1]}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": 2, "b": 2}))
+        .expect_err("neither value is in the enum");
+    let lists: Vec<*const String> = allowed_lists(&errors);
+    let expected: bool = true;
+    let actual: bool = lists.len() == 2 && lists[0] != lists[1];
     assert_eq!(expected, actual);
 }
 
@@ -6319,7 +6395,7 @@ fn masked_kinds_leave_out_instance_values() {
         },
         ValidationErrorKind::NotInEnum {
             invalid_value: "\"secret\"".to_string(),
-            allowed: vec!["\"a\"".to_string(), "\"b\"".to_string()],
+            allowed: ["\"a\"".to_string(), "\"b\"".to_string()].into(),
         },
         ValidationErrorKind::NotConst {
             expected: "\"a\"".to_string(),
