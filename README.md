@@ -43,7 +43,7 @@ every channel below.
 | Shell (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.sh \| sh` |
 | PowerShell (Windows) | `powershell -ExecutionPolicy Bypass -c "irm https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.ps1 \| iex"` |
 | Homebrew | `brew install goddtriffin/tap/jsonschemars` |
-| npm | `npx jsonschemars --help`, or `npm install --global jsonschemars` |
+| npm | `npx @goddtriffin/jsonschemars --help`, or `npm install --global @goddtriffin/jsonschemars` |
 | cargo-binstall | `cargo binstall jsonschemars` |
 | winget | `winget install goddtriffin.jsonschemars` |
 | Scoop | `scoop bucket add goddtriffin https://github.com/goddtriffin/scoop-bucket`, then `scoop install goddtriffin/jsonschemars` |
@@ -54,7 +54,7 @@ Some channels need a one-time manual step. Each release updates them after that.
 
 | Channel | One-time step |
 |---|---|
-| npm | Trusted publishing needs a package that exists, so the release skips npm until it does. After the first release, download `jsonschemars-npm-package.tar.gz` from the GitHub Release and run `npm publish --access public ./jsonschemars-npm-package.tar.gz`, then add trusted publishing for `goddtriffin/json-schema-rs`, workflow `release.yml`, on npmjs.com. |
+| npm | Published as `@goddtriffin/jsonschemars` (npm rejected the plain name as too similar to `jsonschema`). Trusted publishing is set up for `goddtriffin/json-schema-rs`, workflow `release.yml`; a release skips npm only if the package does not exist. |
 | winget | The release skips winget until `microsoft/winget-pkgs` has the package. After the first release, submit its first version (`wingetcreate new` with the release's MSI URLs, identifier `goddtriffin.jsonschemars`). |
 | Docker | The first push creates `ghcr.io/goddtriffin/jsonschemars` as a private package; make it public in its package settings. |
 

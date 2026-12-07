@@ -1,4 +1,4 @@
-# Publishes the npm package dist built (`npx jsonschemars`) through npm trusted publishing (GitHub Actions OIDC,
+# Publishes the npm package dist built (`npx @goddtriffin/jsonschemars`) through npm trusted publishing (GitHub Actions OIDC,
 # with provenance): no long-lived token. Called by release.yml (dist's `publish-jobs`) on a tag push.
 name: Publish npm
 

@@ -22,6 +22,8 @@ targets = [
     "x86_64-pc-windows-msvc",
 ]
 installers = ["shell", "powershell", "npm", "homebrew", "msi"]
+# npm rejected the plain name `jsonschemars` as too similar to `jsonschema`, so the package is scoped.
+npm-scope = "@goddtriffin"
 install-path = "CARGO_HOME"
 install-updater = false
 tap = "goddtriffin/homebrew-tap"
