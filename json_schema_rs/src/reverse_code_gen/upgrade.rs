@@ -30,6 +30,14 @@
 //! no schema of the standalone is left as written, and one to a dropped location that holds no
 //! schema is a [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
+//! A standalone without `$schema` is read in the target's draft, and the model holds most of it as
+//! written: the converter writes the model's keywords back in that draft, and the model's 2020-12
+//! dialect reads `dependencies`, `definitions` and (once [`super::SchemaGenerator::inline_subschema`]
+//! spells it `$id`) draft 4's `id` as the target does. The array form of `items` is the exception:
+//! 2020-12 gives `items` one schema, so [`read_array_items_in_target_draft`] rewrites only that
+//! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
+//! follow. The converter writes them back as array `items` / `additionalItems`.
+//!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read here:
 //! it follows the rules of embedded resources. Only the keyword that names it is the enclosing
 //! draft's (2020-12 core §9.3), so in draft 4 its `id` becomes `$id`, as the `id` of a standalone
@@ -58,6 +66,16 @@ enum Moved {
     Dropped,
 }
 
+/// What [`convert`] rewrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rewrite {
+    /// Every keyword, into the 2020-12 schema that reads as the standalone's own draft does.
+    OwnDraft,
+    /// Only the array form of `items` and its `additionalItems`, the one shape of the target's
+    /// draft the model would read differently.
+    ArrayItems,
+}
+
 /// One schema resource of the standalone (the standalone itself, or a nested `$id`).
 struct Unit {
     /// JSON Pointer of its root in the standalone as written.
@@ -82,6 +100,13 @@ struct Unit {
 }
 
 impl Unit {
+    /// Whether a location of this resource moved or was dropped.
+    fn moved(&self) -> bool {
+        self.moves
+            .iter()
+            .any(|(old, moved): (&String, &Moved)| *moved != Moved::To(old.clone()))
+    }
+
     fn new(written: String, converted: String, parent: Option<usize>, id: Option<String>) -> Self {
         Unit {
             written,
@@ -185,12 +210,63 @@ pub(super) fn read_in_own_draft(
     if let Value::Object(object) = &mut original {
         object.remove("$schema");
     }
+    rewrite(schema, &original, dialect, Rewrite::OwnDraft, target)
+}
+
+/// Rewrites the array form of `items` of `schema`, a standalone without `$schema` read in the
+/// `target`'s draft, into the model's form, at any depth outside the embedded resources with a
+/// `$schema` of their own: an array `items` becomes `prefixItems` and its `additionalItems`
+/// becomes `items`, and every ref to what moved follows it. 2020-12 gives `items` one schema, so
+/// the model would read the array as no schema at all, while the document the converter writes
+/// from `prefixItems` reads it as the target does. A schema that holds `prefixItems` beside it
+/// is left as written. On targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1),
+/// `schema` is left as it is.
+///
+/// Returns an [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert
+/// into the model.
+pub(super) fn read_array_items_in_target_draft(
+    schema: &mut JsonSchema,
+    target: TargetDialect,
+) -> Vec<ReverseCodeGenError> {
+    // Draft 4 reads `items` as draft 6 does, and `inline_subschema` has already spelled its
+    // `id` as the model's `$id`, which draft 6's table reads as the identifier.
+    let dialect: Dialect = match target.spec_version() {
+        Some(SpecVersion::Draft04 | SpecVersion::Draft06) => {
+            Dialect::for_spec_version(SpecVersion::Draft06)
+        }
+        Some(version @ (SpecVersion::Draft07 | SpecVersion::Draft201909)) => {
+            Dialect::for_spec_version(version)
+        }
+        _ => return Vec::new(),
+    };
+    if schema.schema.is_some() {
+        return Vec::new();
+    }
+    let original: Value = match serde_json::to_value(&*schema) {
+        Ok(value) => value,
+        Err(error) => return vec![invalid_schema(schema, &error)],
+    };
+    rewrite(schema, &original, dialect, Rewrite::ArrayItems, target)
+}
+
+/// Replaces `schema` with `original` (its JSON) rewritten as `rewrite` says, read as `dialect`,
+/// with its refs following what moved. Nothing changes when nothing moved.
+fn rewrite(
+    schema: &mut JsonSchema,
+    original: &Value,
+    dialect: Dialect,
+    rewrite: Rewrite,
+    target: TargetDialect,
+) -> Vec<ReverseCodeGenError> {
     // Each round lifts the dropped subschemas the previous one found named by a ref (a lifted
     // one may name more); a lifted location is never found again, so this ends.
     let mut lifted: BTreeSet<String> = BTreeSet::new();
     let (value, mut errors): (Value, Vec<ReverseCodeGenError>) = loop {
         let mut value: Value = original.clone();
-        let units: Vec<Unit> = convert(&mut value, dialect, &lifted);
+        let units: Vec<Unit> = convert(&mut value, dialect, rewrite, &lifted);
+        if rewrite == Rewrite::ArrayItems && !units.iter().any(Unit::moved) {
+            return Vec::new();
+        }
         let (errors, wanted): (Vec<ReverseCodeGenError>, BTreeSet<String>) =
             rewrite_refs(&mut value, &units, &lifted, target);
         if wanted.is_empty() {
@@ -221,7 +297,12 @@ fn invalid_schema(schema: &JsonSchema, error: &serde_json::Error) -> ReverseCode
 /// Converts every schema object of `root` read as `dialect`, moving each dropped subschema at a
 /// `lifted` location (JSON Pointer as written) into the `$defs` of its schema resource, and
 /// returns each schema resource with where its locations went.
-fn convert(root: &mut Value, dialect: Dialect, lifted: &BTreeSet<String>) -> Vec<Unit> {
+fn convert(
+    root: &mut Value,
+    dialect: Dialect,
+    rewrite: Rewrite,
+    lifted: &BTreeSet<String>,
+) -> Vec<Unit> {
     let mut units: Vec<Unit> = vec![Unit::new(String::new(), String::new(), None, None)];
     let mut lifts: VecDeque<Lift> = VecDeque::new();
     let top: Node<'_> = Node {
@@ -232,7 +313,7 @@ fn convert(root: &mut Value, dialect: Dialect, lifted: &BTreeSet<String>) -> Vec
         converted: String::new(),
         unit: 0,
     };
-    walk(top, true, dialect, lifted, &mut units, &mut lifts);
+    walk(top, true, dialect, rewrite, lifted, &mut units, &mut lifts);
     while let Some(lift) = lifts.pop_front() {
         let resource: String = units[lift.unit].converted.clone();
         let Some(new) = insert_definition(root, &resource, &lift.old, lift.value) else {
@@ -250,7 +331,9 @@ fn convert(root: &mut Value, dialect: Dialect, lifted: &BTreeSet<String>) -> Vec
             converted,
             unit: lift.unit,
         };
-        walk(node, false, dialect, lifted, &mut units, &mut lifts);
+        walk(
+            node, false, dialect, rewrite, lifted, &mut units, &mut lifts,
+        );
     }
     units
 }
@@ -297,12 +380,13 @@ fn insert_definition(root: &mut Value, resource: &str, old: &str, value: Value) 
     Some(new)
 }
 
-/// Converts the schema object `top` and everything below it read as `dialect` (see
-/// [`convert`]); `standalone_root` when it is the standalone itself.
+/// Converts the schema object `top` and everything below it read as `dialect`, as `rewrite`
+/// says (see [`convert`]); `standalone_root` when it is the standalone itself.
 fn walk(
     top: Node<'_>,
     standalone_root: bool,
     dialect: Dialect,
+    rewrite: Rewrite,
     lifted: &BTreeSet<String>,
     units: &mut Vec<Unit>,
     lifts: &mut VecDeque<Lift>,
@@ -334,7 +418,9 @@ fn walk(
                 units[unit].moves.insert(old, Moved::To(new));
                 continue;
             }
-            object.remove("$schema");
+            if rewrite == Rewrite::OwnDraft {
+                object.remove("$schema");
+            }
         }
         let (unit, old, new): (usize, String, String) =
             match resource_id(object, dialect).filter(|_| !root_node) {
@@ -352,7 +438,7 @@ fn walk(
                 }
                 None => (unit, old, new),
             };
-        let changes: Changes = convert_object(object, dialect, model);
+        let changes: Changes = rewrite_object(object, dialect, model, rewrite);
         let moves: &mut BTreeMap<String, Moved> = &mut units[unit].moves;
         moves.insert(old.clone(), Moved::To(new.clone()));
         for (key, renamed_to) in &changes.renamed {
@@ -649,18 +735,7 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
         changes.dropped.push((original, value));
     }
     if object.get("items").is_some_and(Value::is_array) {
-        if let Some(items) = object.remove("items") {
-            object.insert("prefixItems".to_string(), items);
-            changes
-                .renamed
-                .insert("items".to_string(), Some("prefixItems".to_string()));
-        }
-        if let Some(additional) = object.remove("additionalItems") {
-            object.insert("items".to_string(), additional);
-            changes
-                .renamed
-                .insert("additionalItems".to_string(), Some("items".to_string()));
-        }
+        array_items_to_prefix_items(object, &mut changes);
     } else if let Some(value) = object.remove("additionalItems") {
         changes.renamed.insert("additionalItems".to_string(), None);
         changes.dropped.push(("additionalItems".to_string(), value));
@@ -695,6 +770,46 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
         }
     }
     changes
+}
+
+/// Rewrites the schema object `object` as `rewrite` says, read as `dialect`: wholly into
+/// `model` (see [`convert_object`]), or only its array `items` when it holds no `prefixItems`.
+fn rewrite_object(
+    object: &mut Map<String, Value>,
+    dialect: Dialect,
+    model: Dialect,
+    rewrite: Rewrite,
+) -> Changes {
+    match rewrite {
+        Rewrite::OwnDraft => convert_object(object, dialect, model),
+        Rewrite::ArrayItems => {
+            let mut changes: Changes = Changes::default();
+            if !object.contains_key("prefixItems") {
+                array_items_to_prefix_items(object, &mut changes);
+            }
+            changes
+        }
+    }
+}
+
+/// Renames an array `items` of `object` to `prefixItems` and its `additionalItems` to `items`,
+/// recording both in `changes`. An `items` that is no array is left as it is.
+fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Changes) {
+    if !object.get("items").is_some_and(Value::is_array) {
+        return;
+    }
+    if let Some(items) = object.remove("items") {
+        object.insert("prefixItems".to_string(), items);
+        changes
+            .renamed
+            .insert("items".to_string(), Some("prefixItems".to_string()));
+    }
+    if let Some(additional) = object.remove("additionalItems") {
+        object.insert("items".to_string(), additional);
+        changes
+            .renamed
+            .insert("additionalItems".to_string(), Some("items".to_string()));
+    }
 }
 
 /// Rewrites every ref in `root` (converted by [`convert`] into `units`) that names a moved
