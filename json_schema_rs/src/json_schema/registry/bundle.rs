@@ -615,6 +615,44 @@ mod tests {
     }
 
     #[test]
+    fn null_default_is_kept_in_root_and_embedded_documents() {
+        let root: Value = json!({
+            "properties": {
+                "z": {"type": ["null", "string"], "default": null},
+                "home": {"$ref": "address.json"}
+            },
+            "$defs": {"inner": {"$id": "inner.json", "default": null}}
+        });
+        let address: Value = json!({"properties": {"city": {"default": null}}});
+        let expected: Value = json!({
+            "properties": {
+                "z": {"type": ["null", "string"], "default": null},
+                "home": {"$ref": "address.json"}
+            },
+            "$defs": {
+                "inner": {"$id": "inner.json", "default": null},
+                "address.json": {
+                    "$id": "address.json",
+                    "properties": {"city": {"default": null}}
+                }
+            }
+        });
+        let actual: Value = bundle(
+            &root,
+            &[("https://example.com/schemas/address.json", address)],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn absent_default_stays_absent() {
+        let root: Value = json!({"properties": {"z": {"type": ["null", "string"]}}});
+        let expected: Value = root.clone();
+        let actual: Value = bundle(&root, &[]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn referenced_document_is_embedded_under_defs_with_a_relative_id() {
         let root: Value = json!({"properties": {"home": {"$ref": "address.json"}}});
         let address: Value = json!({"type": "object", "required": ["city"]});
