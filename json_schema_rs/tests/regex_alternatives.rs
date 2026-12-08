@@ -71,6 +71,15 @@ fn format_regex_rejects_60k_alternatives_before_unmatched_close_on_two_mib_threa
 }
 
 #[test]
+fn format_regex_rejects_60k_alternatives_before_too_deep_nesting_on_two_mib_thread() {
+    let actual: bool = on_small_stack(|| {
+        is_valid_regex_format(&format!("(?:{}){}", alternation(60_000), "(".repeat(300)))
+    });
+    let expected: bool = false;
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn format_regex_accepts_groups_of_many_alternatives_nested_to_regress_limit_on_two_mib_thread() {
     // `regress` nests at most 256 disjunctions, the pattern's own included; each level holds
     // eight alternatives, the most one keeps without regrouping.
@@ -123,15 +132,16 @@ fn linear_engine_pattern_of_100k_alternatives_compiles_and_matches_on_two_mib_th
     assert_eq!(expected, actual);
 }
 
-/// The fastest of three checks of `instance` as a `format: "regex"`, the schema compiled once.
-fn fastest_regex_format_check(instance: &Value) -> Duration {
+/// The fastest of three checks of `instance` as a `format: "regex"`, the schema compiled once,
+/// each giving the verdict `valid`.
+fn fastest_regex_format_check(instance: &Value, valid: bool) -> Duration {
     let schema: Value =
         json!({"$schema": "http://json-schema.org/draft-07/schema#", "format": "regex"});
     let compiled: CompiledSchema = compile(&schema).expect("compile schema");
     (0..3)
         .map(|_| {
             let start: Instant = Instant::now();
-            assert!(compiled.is_valid(instance), "valid regex");
+            assert_eq!(valid, compiled.is_valid(instance), "verdict");
             start.elapsed()
         })
         .min()
@@ -143,9 +153,45 @@ fn format_regex_check_time_grows_linearly_with_alternatives() {
     // 8 times the alternatives take about 8 times as long when linear, 64 times when quadratic.
     // A large stack keeps a recursive check from overflowing, so only its time is measured.
     let ratio: f64 = on_stack(1 << 30, || {
-        let small: Duration = fastest_regex_format_check(&json!(alternation(4_000)));
-        let large: Duration = fastest_regex_format_check(&json!(alternation(32_000)));
+        let small: Duration = fastest_regex_format_check(&json!(alternation(4_000)), true);
+        let large: Duration = fastest_regex_format_check(&json!(alternation(32_000)), true);
         large.as_secs_f64() / small.as_secs_f64()
     });
     assert!(ratio < 24.0, "8x the alternatives took {ratio:.1}x as long");
+}
+
+/// `depth` groups nested in one another, each holding nine alternatives: a run of 16 `a`, seven
+/// `a` and the next group. Each closes when `closed`.
+fn nested_long_alternations(depth: usize, closed: bool) -> String {
+    let mut pattern: String = "(aaaaaaaaaaaaaaaa|a|a|a|a|a|a|a|".repeat(depth);
+    if closed {
+        pattern.push_str(&")".repeat(depth));
+    }
+    pattern
+}
+
+#[test]
+fn format_regex_check_time_grows_linearly_with_nested_long_alternations() {
+    // Nested 7,000 deep, past `regress`'s 256 levels, so invalid. 16 times the depth takes about
+    // 16 times as long when linear, 256 times when each level copies the levels inside it.
+    let ratios: Vec<f64> = on_stack(1 << 30, || {
+        [true, false]
+            .into_iter()
+            .map(|closed| {
+                let small: Duration = fastest_regex_format_check(
+                    &json!(nested_long_alternations(437, closed)),
+                    false,
+                );
+                let large: Duration = fastest_regex_format_check(
+                    &json!(nested_long_alternations(7_000, closed)),
+                    false,
+                );
+                large.as_secs_f64() / small.as_secs_f64()
+            })
+            .collect()
+    });
+    assert!(
+        ratios.iter().all(|&ratio| ratio < 32.0),
+        "16x the depth took {ratios:.1?}x as long (closed, unclosed)"
+    );
 }

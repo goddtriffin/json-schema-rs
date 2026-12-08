@@ -137,12 +137,9 @@ fn rewrite(pattern: &str) -> Option<String> {
 /// 2 MiB thread stack, also in a debug build.
 const MAX_ALTERNATIVES: usize = 8;
 
-/// One disjunction open while regrouping: where its body starts in the output, and the output
-/// offsets of its top-level `|`s.
-struct Disjunction {
-    body: usize,
-    bars: Vec<usize>,
-}
+/// The most disjunctions `regress` nests, the pattern's own included. It refuses a pattern that
+/// opens one more without reading on.
+const MAX_NESTED_DISJUNCTIONS: usize = 256;
 
 /// The length of the group prefix after a `(` (`?:`, `?=`, `?!`, `?<=`, `?<!`, `?<name>`, the
 /// modifiers of `?ims-ims:`), where `rest` is what follows the `(`; 0 for a plain capturing
@@ -173,37 +170,116 @@ fn group_prefix_len(rest: &[u8]) -> usize {
     }
 }
 
-/// Replaces the body of `disjunction`, the end of `out`, with its alternatives regrouped into a
-/// balanced tree of non-capturing groups of at most [`MAX_ALTERNATIVES`] each, when it has more.
-/// Alternation is associative and tried left to right, and the groups capture nothing, so the
-/// pattern matches and numbers its groups as before.
-fn regroup(out: &mut String, disjunction: &Disjunction) -> bool {
-    if disjunction.bars.len() < MAX_ALTERNATIVES {
-        return false;
-    }
-    let body: String = out.split_off(disjunction.body);
-    let mut items: Vec<String> = Vec::with_capacity(disjunction.bars.len() + 1);
-    let mut start: usize = 0;
-    for bar in &disjunction.bars {
-        let end: usize = bar - disjunction.body;
-        items.push(body[start..end].to_string());
-        start = end + 1;
-    }
-    items.push(body[start..].to_string());
-    while items.len() > MAX_ALTERNATIVES {
-        items = items
-            .chunks(MAX_ALTERNATIVES)
-            .map(|chunk| format!("(?:{})", chunk.join("|")))
-            .collect();
-    }
-    out.push_str(&items.join("|"));
-    true
+/// A byte of a pattern that structures its disjunctions.
+enum Token {
+    /// A `(` at `start`, whose body starts at `body`, after the group prefix.
+    Open { start: usize, body: usize },
+    /// A `|` at this offset.
+    Bar(usize),
+    /// A `)` at this offset.
+    Close(usize),
 }
 
-/// `pattern` with every disjunction of more than [`MAX_ALTERNATIVES`] alternatives regrouped
-/// (see [`regroup`]), in time linear in the pattern. A `|` inside a class or after `\` is a
-/// literal. An unclosed group is regrouped up to the end of the pattern; after a `)` that closes
-/// no group the pattern is kept as written, since `regress` refuses it there without reading on.
+/// The next [`Token`] in `bytes` from `*at`, which it moves past the token. A `|`, `(` or `)`
+/// inside a class or after `\` is a literal.
+fn next_token(bytes: &[u8], at: &mut usize) -> Option<Token> {
+    while *at < bytes.len() {
+        let start: usize = *at;
+        match bytes[start] {
+            b'\\' => *at += 2,
+            b'[' => {
+                *at += 1;
+                while *at < bytes.len() {
+                    match bytes[*at] {
+                        b'\\' => *at += 2,
+                        b']' => {
+                            *at += 1;
+                            break;
+                        }
+                        _ => *at += 1,
+                    }
+                }
+            }
+            b'(' => {
+                *at += 1 + group_prefix_len(&bytes[start + 1..]);
+                return Some(Token::Open { start, body: *at });
+            }
+            b'|' => {
+                *at += 1;
+                return Some(Token::Bar(start));
+            }
+            b')' => {
+                *at += 1;
+                return Some(Token::Close(start));
+            }
+            _ => *at += 1,
+        }
+    }
+    None
+}
+
+/// One disjunction open while writing the regrouped pattern: how many alternatives it has, how
+/// many levels of groups they are regrouped into (0 when at most [`MAX_ALTERNATIVES`]), and which
+/// alternative is being written.
+struct Disjunction {
+    alternatives: usize,
+    levels: usize,
+    current: usize,
+}
+
+impl Disjunction {
+    fn new(alternatives: usize) -> Self {
+        let mut levels: usize = 0;
+        let mut groups: usize = alternatives;
+        while groups > MAX_ALTERNATIVES {
+            groups = groups.div_ceil(MAX_ALTERNATIVES);
+            levels += 1;
+        }
+        Self {
+            alternatives,
+            levels,
+            current: 0,
+        }
+    }
+
+    /// How many of the added groups open before the current alternative: one per level at
+    /// which it starts a group.
+    fn opens(&self) -> usize {
+        self.levels_where(self.current)
+    }
+
+    /// How many of the added groups close after the current alternative: one per level at
+    /// which it ends a group.
+    fn closes(&self) -> usize {
+        if self.current + 1 == self.alternatives {
+            self.levels
+        } else {
+            self.levels_where(self.current + 1)
+        }
+    }
+
+    /// The number of levels at which a group starts at alternative `index`: a group at level
+    /// `l` holds `MAX_ALTERNATIVES^l` alternatives.
+    fn levels_where(&self, index: usize) -> usize {
+        let mut size: usize = 1;
+        (0..self.levels)
+            .take_while(|_| {
+                size = size.saturating_mul(MAX_ALTERNATIVES);
+                index.is_multiple_of(size)
+            })
+            .count()
+    }
+}
+
+/// `pattern` with every disjunction of more than [`MAX_ALTERNATIVES`] alternatives regrouped into
+/// a balanced tree of non-capturing groups of at most that many (`(?:a|…|h)|(?:i|…)`), in time
+/// linear in the pattern. Alternation is associative and tried left to right, and the groups
+/// capture nothing, so the pattern matches and numbers its groups as before.
+///
+/// One scan counts each disjunction's alternatives; a second writes the pattern once, slices of
+/// it between the added `(?:` and `)`. An unclosed group is regrouped up to the end of the
+/// pattern. After a `)` that closes no group, or at a `(` that `regress` refuses as nested too
+/// deeply, the pattern is kept as written, since `regress` refuses it there without reading on.
 ///
 /// The added groups count towards `regress`'s limit of 256 nested disjunctions, so a pattern
 /// within a few levels of that limit is refused when it has a long alternation.
@@ -212,72 +288,90 @@ fn regroup_alternatives(pattern: &str) -> Cow<'_, str> {
         return Cow::Borrowed(pattern);
     }
     let bytes: &[u8] = pattern.as_bytes();
-    let mut out: String = String::with_capacity(pattern.len() + pattern.len() / 2);
-    let mut open: Vec<Disjunction> = vec![Disjunction {
-        body: 0,
-        bars: Vec::new(),
-    }];
-    let mut changed: bool = false;
-    // Input before `copied` is in `out`; every structural byte is ASCII, so `at` and `copied`
-    // sit on character boundaries whenever a slice is taken.
-    let mut copied: usize = 0;
+    // The alternatives of each disjunction, in the order they open, the pattern's own first; and
+    // where the scan stops.
+    let mut alternatives: Vec<usize> = vec![1];
+    let mut open: Vec<usize> = vec![0];
+    let mut end: usize = bytes.len();
     let mut at: usize = 0;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' => at += 2,
-            b'[' => {
-                at += 1;
-                while at < bytes.len() {
-                    match bytes[at] {
-                        b'\\' => at += 2,
-                        b']' => {
-                            at += 1;
-                            break;
-                        }
-                        _ => at += 1,
-                    }
-                }
+    while let Some(token) = next_token(bytes, &mut at) {
+        match token {
+            Token::Open { start, .. } if open.len() >= MAX_NESTED_DISJUNCTIONS => {
+                end = start;
+                break;
             }
-            b'(' => {
-                at += 1 + group_prefix_len(&bytes[at + 1..]);
-                out.push_str(&pattern[copied..at]);
-                copied = at;
-                open.push(Disjunction {
-                    body: out.len(),
-                    bars: Vec::new(),
-                });
+            Token::Open { .. } => {
+                open.push(alternatives.len());
+                alternatives.push(1);
             }
-            b'|' => {
-                out.push_str(&pattern[copied..at]);
-                open.last_mut()
-                    .expect("the pattern's own disjunction stays open")
-                    .bars
-                    .push(out.len());
-                out.push('|');
-                at += 1;
-                copied = at;
+            Token::Bar(_) => {
+                let index: usize = *open.last().expect("the pattern's own disjunction");
+                alternatives[index] += 1;
             }
-            b')' if open.len() > 1 => {
-                out.push_str(&pattern[copied..at]);
-                let group: Disjunction = open.pop().expect("an open group");
-                changed |= regroup(&mut out, &group);
-                copied = at;
-                at += 1;
+            Token::Close(_) if open.len() > 1 => {
+                open.pop();
             }
-            b')' => break,
-            _ => at += 1,
+            Token::Close(start) => {
+                end = start;
+                break;
+            }
         }
     }
-    let end: usize = at.min(bytes.len());
-    out.push_str(&pattern[copied..end]);
-    while let Some(disjunction) = open.pop() {
-        changed |= regroup(&mut out, &disjunction);
-    }
-    if !changed {
+    if alternatives.iter().all(|&count| count <= MAX_ALTERNATIVES) {
         return Cow::Borrowed(pattern);
+    }
+
+    // Every structural byte is ASCII, so each slice taken sits on character boundaries. Before
+    // `end` the tokens are the ones counted above, and every `)` closes a group.
+    let bytes: &[u8] = &bytes[..end];
+    let mut out: String = String::with_capacity(pattern.len() + pattern.len() / 2 + 16);
+    let mut counts = alternatives.into_iter();
+    let mut stack: Vec<Disjunction> = vec![Disjunction::new(
+        counts.next().expect("the pattern's own disjunction"),
+    )];
+    push_repeated(&mut out, "(?:", stack[0].opens());
+    let mut copied: usize = 0;
+    at = 0;
+    while let Some(token) = next_token(bytes, &mut at) {
+        match token {
+            Token::Open { body, .. } => {
+                out.push_str(&pattern[copied..body]);
+                copied = body;
+                let disjunction: Disjunction =
+                    Disjunction::new(counts.next().expect("counted in the first scan"));
+                push_repeated(&mut out, "(?:", disjunction.opens());
+                stack.push(disjunction);
+            }
+            Token::Bar(start) => {
+                out.push_str(&pattern[copied..start]);
+                copied = start + 1;
+                let disjunction: &mut Disjunction = stack.last_mut().expect("an open disjunction");
+                push_repeated(&mut out, ")", disjunction.closes());
+                out.push('|');
+                disjunction.current += 1;
+                push_repeated(&mut out, "(?:", disjunction.opens());
+            }
+            Token::Close(start) => {
+                out.push_str(&pattern[copied..start]);
+                copied = start;
+                let disjunction: Disjunction = stack.pop().expect("an open group");
+                push_repeated(&mut out, ")", disjunction.closes());
+            }
+        }
+    }
+    out.push_str(&pattern[copied..end]);
+    while let Some(disjunction) = stack.pop() {
+        push_repeated(&mut out, ")", disjunction.closes());
     }
     out.push_str(&pattern[end..]);
     Cow::Owned(out)
+}
+
+/// Appends `count` copies of `text` to `out`.
+fn push_repeated(out: &mut String, text: &str, count: usize) {
+    for _ in 0..count {
+        out.push_str(text);
+    }
 }
 
 /// The number of `|` bytes in `pattern`: an upper bound on any disjunction's alternatives, less
