@@ -34,7 +34,7 @@
     "localhost/json-schema-rs": {
       "name": "json-schema-rs",
       "language": "rust",
-      "version": "0.1.1"
+      "version": "0.1.2"
     },
     "python-jsonschema": {
       "name": "jsonschema",

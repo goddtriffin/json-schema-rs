@@ -187,6 +187,17 @@ impl fmt::Display for MaskedValidationError<'_> {
 }
 
 impl ValidationErrorKind {
+    /// Whether the error is a crash guard's ([`ValidationErrorKind::DepthLimitExceeded`] or
+    /// [`ValidationErrorKind::PatternMemoryLimitExceeded`]), which ends evaluation and is its
+    /// whole result.
+    pub(crate) fn is_guard(&self) -> bool {
+        matches!(
+            self,
+            ValidationErrorKind::DepthLimitExceeded { .. }
+                | ValidationErrorKind::PatternMemoryLimitExceeded { .. }
+        )
+    }
+
     /// The message displayed without the instance's values: the value that failed a numeric
     /// bound (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `multipleOf`,
     /// `enum`, `const`, `pattern`, `format`, `uniqueItems` or a content keyword is left out, and
@@ -497,6 +508,19 @@ pub enum ValidationErrorKind {
         /// The depth limit.
         limit: usize,
     },
+    /// A `pattern` or `patternProperties` pattern with a loop inside a loop was not matched
+    /// against a string because the match was estimated to need more memory than the ECMA-262
+    /// engine's limit (64 MiB). Like [`ValidationErrorKind::DepthLimitExceeded`], a crash guard:
+    /// it is the whole result, never one failed branch. `RegexEngine::Linear` (the
+    /// `linear-regex` feature) matches such strings in bounded memory.
+    PatternMemoryLimitExceeded {
+        /// The pattern, as written in the schema.
+        pattern: String,
+        /// The string's length in bytes (the string itself is left out: it is large).
+        length: usize,
+        /// The memory limit, in bytes.
+        limit: usize,
+    },
     /// Schema had `anyOf` or `oneOf` (the keyword location says which) but the instance did not
     /// validate against any of the subschemas.
     NoSubschemaMatched {
@@ -734,6 +758,14 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::DepthLimitExceeded { limit, .. } => {
                 write!(f, "evaluation nested deeper than {limit} levels")
             }
+            ValidationErrorKind::PatternMemoryLimitExceeded {
+                pattern,
+                length,
+                limit,
+            } => write!(
+                f,
+                "a {length}-byte string is too long to match against pattern \"{pattern}\" within {limit} bytes of memory"
+            ),
             ValidationErrorKind::NoSubschemaMatched {
                 subschema_count, ..
             } => {

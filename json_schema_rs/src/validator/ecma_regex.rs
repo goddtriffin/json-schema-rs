@@ -21,6 +21,9 @@
 //! recursively, in time quadratic in its length. Before `regress` sees a pattern, every
 //! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
 //! non-capturing groups of at most that many (see [`regroup_alternatives`]).
+//!
+//! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
+//! backtracker (see [`EcmaRegex`]).
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -396,20 +399,240 @@ pub(crate) fn u_form(pattern: &str) -> Cow<'_, str> {
     rewrite(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
+/// The most memory, in bytes, a match on `regress`'s `PikeVM` backend may be estimated to need
+/// (see [`EcmaRegex::is_match`]): 64 MiB. A crash guard, not a policy limit. At the estimate's
+/// cost per byte it admits a 262,144-byte (256 KiB) string for the hostname pattern
+/// `^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$` (a hostname has at most 253), and refuses the
+/// megabytes that would make the process abort.
+pub(crate) const PIKEVM_MEMORY_LIMIT: usize = 64 << 20;
+
+/// Bytes of `PikeVM` state per byte of the string, per unit of a pattern's
+/// [`PatternShape::units`]. `regress` 0.12's `PikeVM` is a depth-first search that clones its
+/// whole state (position, every capture group, every loop count) at each split and can hold
+/// about one pending state per byte of the string. Measured peak memory over 1 MB strings, in
+/// bytes per byte: 152 for `^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$` (estimate 256), 105 for
+/// `(?:(?:ab)+.*)+(?=y)` (estimate 128), 137 for `(?:(?:ab)+(.*))+(?=y)` (estimate 160).
+const PIKEVM_BYTES_PER_UNIT: usize = 32;
+
+/// What [`EcmaRegex`] needs to know about a pattern, from one linear scan of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatternShape {
+    /// Whether the pattern repeats a group or backreference inside a repeated group, so that
+    /// `regress` runs one loop inside another.
+    nested_loops: bool,
+    /// Capturing groups, numbered and named.
+    groups: usize,
+    /// Quantifiers (`*`, `+`, `?`, braced), each counted as a loop: an upper bound on the loops
+    /// `regress` keeps a count for (a lazy `??` counts twice).
+    quantifiers: usize,
+}
+
+impl PatternShape {
+    /// Scans `pattern`. A quantifier is any `*`, `+`, `?` or braced quantifier outside a class;
+    /// a loop is one after a `)` or a backreference (`\1`, `\k<name>`). The scan is linear in the
+    /// pattern and may over-report nested loops (a group of one character that `regress` runs as
+    /// a plain one-character loop, a quantifier on a lookahead that `regress` refuses), never
+    /// under-report.
+    fn of(pattern: &str) -> Self {
+        let bytes: &[u8] = pattern.as_bytes();
+        let is_quantifier = |at: usize| -> bool {
+            match bytes.get(at) {
+                Some(b'*' | b'+' | b'?') => true,
+                Some(b'{') => braced_quantifier_len(&pattern[at..]).is_some(),
+                _ => false,
+            }
+        };
+        let mut shape: PatternShape = PatternShape {
+            nested_loops: false,
+            groups: 0,
+            quantifiers: 0,
+        };
+        // For each open group, whether its body holds a loop so far; the pattern's own body first.
+        let mut holds_loop: Vec<bool> = vec![false];
+        let mut at: usize = 0;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => {
+                    let reference_end: Option<usize> = match bytes.get(at + 1) {
+                        Some(b'1'..=b'9') => Some(
+                            at + 1
+                                + bytes[at + 1..]
+                                    .iter()
+                                    .take_while(|b| b.is_ascii_digit())
+                                    .count(),
+                        ),
+                        Some(b'k') if bytes.get(at + 2) == Some(&b'<') => bytes[at + 3..]
+                            .iter()
+                            .position(|&b| b == b'>')
+                            .map(|close| at + 3 + close + 1),
+                        _ => None,
+                    };
+                    match reference_end {
+                        Some(end) => {
+                            if is_quantifier(end) {
+                                *holds_loop.last_mut().expect("the pattern's own body") = true;
+                            }
+                            at = end;
+                        }
+                        None => at += 2,
+                    }
+                }
+                b'[' => {
+                    at += 1;
+                    while at < bytes.len() {
+                        match bytes[at] {
+                            b'\\' => at += 2,
+                            b']' => {
+                                at += 1;
+                                break;
+                            }
+                            _ => at += 1,
+                        }
+                    }
+                }
+                b'(' => {
+                    holds_loop.push(false);
+                    let prefix: usize = group_prefix_len(&bytes[at + 1..]);
+                    let named: bool = bytes[at + 1..].starts_with(b"?<")
+                        && !matches!(bytes.get(at + 3), Some(b'=' | b'!'));
+                    if prefix == 0 || named {
+                        shape.groups += 1;
+                    }
+                    at += 1 + prefix;
+                }
+                b')' if holds_loop.len() > 1 => {
+                    let inner: bool = holds_loop.pop().expect("an open group");
+                    at += 1;
+                    let repeated: bool = is_quantifier(at);
+                    shape.nested_loops |= repeated && inner;
+                    *holds_loop.last_mut().expect("the pattern's own body") |= repeated || inner;
+                }
+                b'*' | b'+' | b'?' => {
+                    shape.quantifiers += 1;
+                    at += 1;
+                }
+                b'{' => {
+                    shape.quantifiers += usize::from(is_quantifier(at));
+                    at += 1;
+                }
+                _ => at += 1,
+            }
+        }
+        shape
+    }
+
+    /// The units of `PikeVM` state per byte of the string: one for the position, one per
+    /// capturing group and one per quantifier.
+    fn units(self) -> usize {
+        1 + self.groups + self.quantifiers
+    }
+}
+
+/// Whether `pattern` repeats a group or backreference inside a repeated group (see
+/// [`PatternShape::of`]).
+#[cfg(test)]
+fn has_nested_loops(pattern: &str) -> bool {
+    PatternShape::of(pattern).nested_loops
+}
+
+/// A pattern compiled by `regress`, matched by the `regress` backend that answers it correctly.
+///
+/// `regress` 0.12.0's backtracking backend forgets a loop's iteration count when a loop inside
+/// another loop starts again and the match later backtracks into one of its earlier runs. The
+/// count is then wrong: `(?:(?:a?b?)?c)*(?=x)` against `"ac"` pushes backtracking states
+/// without end until the process aborts, and `(?:(?:a?a){2})+a` misses `"aaa"`. A pattern with
+/// a loop inside a loop ([`PatternShape::nested_loops`]) is therefore matched by `regress`'s
+/// `PikeVM` backend, which copies every loop count into each path it tries, so it answers
+/// exactly as ECMA-262 does. Every other pattern keeps the backtracking backend.
+///
+/// The `PikeVM` is not linear: it is a depth-first search that clones its whole state (every
+/// capture group and loop count) at each split, so its memory is linear in the string times the
+/// pattern's groups and loops, about [`PIKEVM_BYTES_PER_UNIT`] bytes per byte of the string per
+/// unit (one, plus one per capturing group and per quantifier): 152 MB for the hostname pattern
+/// `^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$` on a 1 MB string, where the backtracker needs
+/// 4.6 MB. A match whose estimate exceeds [`PIKEVM_MEMORY_LIMIT`] (64 MiB) is not run on any
+/// engine: [`EcmaRegex::is_match`] returns `None`, and validation fails with
+/// `ValidationErrorKind::PatternMemoryLimitExceeded`. Its time is several times the
+/// backtracker's (10x on the hostname pattern above), and more for an unanchored pattern, whose
+/// search `regress` then starts at every position without its first-character prefilter
+/// (`(?:(?:ab)+c)+` over 10 MB of `"z"`: 0.28 s against 0.001 s). Exponential backtracking on a
+/// hostile pattern is unchanged.
+///
+/// Both the routing and the limit go once a `regress` release holds the upstream fix (commit
+/// 941e2d8 on `master`, after 0.12.0).
+#[derive(Debug)]
+pub(crate) struct EcmaRegex {
+    regex: regress::Regex,
+    /// For a pattern with a loop inside a loop, its `PikeVM` state per byte of the string, in
+    /// bytes; `None` for a pattern the backtracker runs.
+    pikevm_bytes_per_byte: Option<usize>,
+}
+
+impl EcmaRegex {
+    fn new(regex: regress::Regex, pattern: &str) -> Self {
+        let shape: PatternShape = PatternShape::of(pattern);
+        Self {
+            regex,
+            pikevm_bytes_per_byte: shape
+                .nested_loops
+                .then(|| shape.units().saturating_mul(PIKEVM_BYTES_PER_UNIT)),
+        }
+    }
+
+    /// Whether the pattern matches somewhere in `text` (ECMA-262 search semantics); `None` when
+    /// it has a loop inside a loop and matching `text` on the `PikeVM` backend is estimated to
+    /// need more than [`PIKEVM_MEMORY_LIMIT`] bytes, so no engine runs it.
+    pub(crate) fn is_match(&self, text: &str) -> Option<bool> {
+        match self.pikevm_bytes_per_byte {
+            None => Some(self.regex.find(text).is_some()),
+            Some(per_byte) => {
+                (text.len().saturating_mul(per_byte) <= PIKEVM_MEMORY_LIMIT).then(|| {
+                    regress::backends::find::<regress::backends::PikeVMExecutor<'_, '_>>(
+                        &self.regex,
+                        text,
+                        0,
+                    )
+                    .next()
+                    .is_some()
+                })
+            }
+        }
+    }
+
+    /// Whether matching may refuse a string as over [`PIKEVM_MEMORY_LIMIT`] (the pattern has a
+    /// loop inside a loop).
+    pub(crate) fn may_exceed_limit(&self) -> bool {
+        self.pikevm_bytes_per_byte.is_some()
+    }
+
+    /// The compiled `regress` regex.
+    #[cfg(test)]
+    pub(crate) fn regex(&self) -> &regress::Regex {
+        &self.regex
+    }
+}
+
 /// `pattern` compiled with Unicode semantics. A pattern the `u` grammar refuses is rewritten
 /// (see the module docs) and compiled again; when that fails too, the error is the one for the
 /// pattern as written.
-pub(crate) fn compile(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    compile_u(pattern).or_else(|error| {
-        rewrite(pattern)
-            .and_then(|rewritten| compile_u(&rewritten).ok())
-            .ok_or(error)
-    })
+pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
+    match compile_u(pattern) {
+        Ok(regex) => Ok(EcmaRegex::new(regex, pattern)),
+        Err(error) => rewrite(pattern)
+            .and_then(|rewritten| {
+                compile_u(&rewritten)
+                    .ok()
+                    .map(|regex| EcmaRegex::new(regex, &rewritten))
+            })
+            .ok_or(error),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, regroup_alternatives, rewrite};
+    use super::{
+        PIKEVM_MEMORY_LIMIT, PatternShape, compile, has_nested_loops, regroup_alternatives, rewrite,
+    };
     use std::borrow::Cow;
     use std::ops::Range;
 
@@ -535,9 +758,10 @@ mod tests {
         for pattern in patterns {
             let original: regress::Regex =
                 regress::Regex::with_flags(pattern, "u").expect("valid pattern");
-            let regrouped: regress::Regex = compile(pattern).expect("valid pattern");
+            let compiled = compile(pattern).expect("valid pattern");
+            let regrouped: &regress::Regex = compiled.regex();
             for text in texts {
-                if groups(&regrouped, text) != groups(&original, text) {
+                if groups(regrouped, text) != groups(&original, text) {
                     mismatches.push((pattern, text));
                 }
             }
@@ -579,7 +803,7 @@ mod tests {
     /// Whether `pattern` compiles, and if so whether it finds a match in `text`.
     fn finds(pattern: &str, text: &str) -> Result<bool, String> {
         compile(pattern)
-            .map(|regex| regex.find(text).is_some())
+            .map(|regex| regex.is_match(text).expect("within the memory limit"))
             .map_err(|error| error.to_string())
     }
 
@@ -761,7 +985,7 @@ mod tests {
                     continue;
                 };
                 for text in &texts {
-                    if groups(&rewritten, text) != groups(&original, text) {
+                    if groups(rewritten.regex(), text) != groups(&original, text) {
                         mismatches.push((pattern.clone(), text.clone()));
                     }
                 }
@@ -769,5 +993,189 @@ mod tests {
         }
         let expected: Vec<(String, String)> = Vec::new();
         assert_eq!(expected, mismatches);
+    }
+
+    #[test]
+    fn has_nested_loops_finds_repeated_group_or_backreference_in_repeated_group() {
+        let patterns: [&str; 12] = [
+            "(?:(?:a?b?)?c)*",
+            "((ab)+)?",
+            "(?:(?:ab){2}){3}",
+            "(?:(?:ab)+c){2,}",
+            "(?:x(?:ab){1,3})?",
+            "(?:x(?:ab)??)*",
+            "(?:(?=(?:ab)+c)ab)+",
+            "(?:((?:ab)*))+",
+            "(a)(?:\\1+b)*",
+            "(?<n>a)(?:\\k<n>*b)+",
+            "(?<n>a)(?:b\\k<n>{2})?",
+            "[(]((?:ab)+c)*",
+        ];
+        let actual: Vec<(&str, bool)> =
+            patterns.iter().map(|p| (*p, has_nested_loops(p))).collect();
+        let expected: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, true)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn has_nested_loops_ignores_single_loops_and_literal_parentheses() {
+        let patterns: [&str; 14] = [
+            "",
+            "^a*b+c?$",
+            "(?:a*b)*",
+            "(?:ab)*(?:cd)*",
+            "(?:(?:ab)c)*",
+            "(?:ab){2}",
+            "(a)\\1*",
+            "(?:a\\1b)*(a)",
+            "\\((?:ab)*\\)*",
+            "[()*](?:ab)*[)]*",
+            "(?:ab)*\\k<n>(?<n>c)",
+            "(?:a{)*",
+            "(?:ab)*)*",
+            "((?:ab)c\\)*",
+        ];
+        let actual: Vec<(&str, bool)> =
+            patterns.iter().map(|p| (*p, has_nested_loops(p))).collect();
+        let expected: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, false)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Patterns with a loop inside a loop match as ECMA-262 does (verdicts from V8's
+    /// `new RegExp(pattern, "u").test(text)`), including those `regress`'s backtracker answered
+    /// wrongly or never finished.
+    #[test]
+    fn nested_loop_patterns_match_like_ecma_262() {
+        let cases: [(&str, &str, bool); 27] = [
+            ("(?:(?:a?b?)?c)*(?=x)", "ac", false),
+            ("(?:(?:a?b?)?c)*(?=x)", "acx", true),
+            ("(?:(?:a?b?)?c)*(?=x)", "abcbcx", true),
+            ("^(?:(?:a?b*)?c)*$", "acé", false),
+            ("^(?:(?:a?b*)?c)*$", "acbbcé", false),
+            ("^(?:(?:a?b*)?c)*$", "acbbc", true),
+            ("^(?:(?:a?b*)?c)*$é", "acbbcé", false),
+            ("(?:(?:a?b*)?)*(?=x)", "a", false),
+            ("(?:(?:a?b*)?)*(?=x)", "abx", true),
+            ("(?:(?:a|)*b)*x", "ab", false),
+            ("(?:(?:a|)*b)*x", "abx", true),
+            ("(?:(?:a|)*b)*x", "é", false),
+            ("(?:(?:a?a){2})+a", "aaa", true),
+            ("(?:(?:a?a){2})+a", "éaaa", true),
+            ("^(?:(?:a?a){2})+a$", "éaaa", false),
+            ("^(?:(?:a?a){2})+a$", "aaaa", true),
+            ("^(?:(?:ab){1,2}c)+$", "ababcabcé", false),
+            ("^(?:(?:ab){1,2}c)+$", "ababc", true),
+            ("^(?:(?:ab){1,2}c)+$", "abababc", false),
+            (
+                r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+                "é-x.b.com",
+                true,
+            ),
+            (
+                r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+                "é-.b.com",
+                false,
+            ),
+            (r"^(?:(a)|b)+\1$", "éaba", false),
+            (r"^(?:(a+)x)+\1$", "aaxaxa", true),
+            (r"^(?:(a+)x)+\1$", "aaxaxaa", false),
+            ("(?:(?=(?:ab)+c)ab)+c", "ababcé", true),
+            ("^(?:x(?:ab)??)*$", "xabxé", false),
+            ("^(?:x(?:ab)??)*$", "xabx", true),
+        ];
+        let actual: Vec<(&str, &str, bool)> = cases
+            .iter()
+            .map(|&(pattern, text, _)| {
+                let regex = compile(pattern).expect("valid pattern");
+                (
+                    pattern,
+                    text,
+                    regex.is_match(text).expect("within the memory limit"),
+                )
+            })
+            .collect();
+        let expected: Vec<(&str, &str, bool)> = cases.to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    /// A pattern that compiles only after the rewrite is scanned in its rewritten form: the lone
+    /// `}` becomes `\}`, and the loops inside it are still found.
+    #[test]
+    fn rewritten_nested_loop_pattern_matches_like_ecma_262() {
+        let actual: (Option<bool>, Option<bool>) = (
+            compile("(?:(?:a?b?)?c})*(?=x)")
+                .expect("valid pattern")
+                .is_match("ac}"),
+            compile("(?:(?:a?b?)?c})*(?=x)")
+                .expect("valid pattern")
+                .is_match("ac}x"),
+        );
+        let expected: (Option<bool>, Option<bool>) = (Some(false), Some(true));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn pattern_shape_counts_groups_and_quantifiers() {
+        let patterns: [&str; 6] = [
+            r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+            "(?:(?:ab)+.*)+(?=y)",
+            r"(?<n>a)(?:\k<n>*b)+?",
+            r"\(a+\)[+*?{]{2}(?<!x)",
+            "(?:a{)*",
+            "",
+        ];
+        let actual: Vec<(&str, PatternShape)> =
+            patterns.iter().map(|p| (*p, PatternShape::of(p))).collect();
+        let shape = |nested_loops: bool, groups: usize, quantifiers: usize| PatternShape {
+            nested_loops,
+            groups,
+            quantifiers,
+        };
+        let expected: Vec<(&str, PatternShape)> = patterns
+            .iter()
+            .copied()
+            .zip([
+                shape(true, 2, 5),
+                shape(true, 0, 3),
+                shape(true, 1, 3),
+                shape(false, 0, 2),
+                shape(false, 0, 1),
+                shape(false, 0, 0),
+            ])
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The hostname pattern costs 32 bytes per byte for each of its 8 units (the position, 2
+    /// groups, 5 quantifiers): the limit admits 262,144 bytes and refuses one more. A pattern
+    /// without a loop inside a loop runs on the backtracker whatever the length.
+    #[test]
+    fn pikevm_memory_limit_refuses_only_strings_over_estimate() {
+        let hostname = compile(r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$").expect("valid");
+        let single = compile("^(?:ab)+é$").expect("valid");
+        let longest: usize = PIKEVM_MEMORY_LIMIT / (32 * 8);
+        let within: String = format!("é{}", "a".repeat(longest - 2));
+        let over: String = format!("é{}", "a".repeat(longest - 1));
+        let actual: (
+            usize,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+        ) = (
+            longest,
+            hostname.is_match(&within),
+            hostname.is_match(&over),
+            hostname.is_match("é-x.b.com"),
+            single.is_match(&format!("{}é", "ab".repeat(1 << 20))),
+        );
+        let expected: (
+            usize,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+        ) = (262_144, Some(false), None, Some(true), Some(true));
+        assert_eq!(expected, actual);
     }
 }

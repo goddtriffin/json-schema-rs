@@ -2066,7 +2066,8 @@ fn keys_matching<'a>(pattern: &str, keys: &'a BTreeSet<String>) -> Vec<&'a str> 
     };
     keys.iter()
         .map(String::as_str)
-        .filter(|key: &&str| regex.find(key).is_some())
+        // A key too long to match within the memory limit counts as unmatched.
+        .filter(|key: &&str| regex.is_match(key) == Some(true))
         .collect()
 }
 
