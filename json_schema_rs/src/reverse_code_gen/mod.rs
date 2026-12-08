@@ -30920,10 +30920,8 @@ mod tests {
             .expect("generated")
     }
 
-    /// The targets whose documents this library validates as their target reads them. An
-    /// `OpenAPI` 3.1 document keeps its definitions under `/components/schemas`, no schema
-    /// position of 2020-12: the validator reads a draft-04 resource there in 2020-12, not by
-    /// its own `$schema`, and fails to load its boolean bounds.
+    /// The targets whose documents this library validates as their target reads them. `OpenAPI`
+    /// 3.1 is left out until issue #651 is fixed.
     const VALIDATED_TARGETS: [TargetDialect; 5] = [
         TargetDialect::Draft04,
         TargetDialect::Draft06,

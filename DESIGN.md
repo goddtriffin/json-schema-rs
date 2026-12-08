@@ -3343,8 +3343,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   or 6 to 7) is an error, and so are draft 7's asserting content keywords on drafts 4 and 6. A 2020-12 or
   OpenAPI 3.1 target writes the model as is, except that an embedded draft-4 resource's bounds are written
   back as booleans in the JSON beside the model (its `$schema` reads them as draft 4 there too); the model
-  keeps them numeric. On OpenAPI 3.1 this library's validator reads a draft-4 resource under
-  `/components/schemas` (no schema position of 2020-12) in 2020-12, so it cannot load those booleans.
+  keeps them numeric.
 - **Refs follow the schemas the conversion moves.** Renames along a pointer (`$defs`, `prefixItems`,
   `items`, `dependent*`) would leave `#/properties/x/$defs/Y` dangling, so `ref_tails.rs` maps each
   fragment ref token by token by what the token is at that spot (keyword, entry name, index), reading each
