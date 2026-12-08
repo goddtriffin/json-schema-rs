@@ -4774,8 +4774,8 @@ fn for_each_ref(
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
 ///
-/// The value of an unknown keyword (one neither table reads as subschemas and 2020-12 does not
-/// define) is read only for the generator's own refs (provisional and resource refs):
+/// The value of an unknown keyword (one neither table reads as subschemas and the schema's own
+/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft) is read only for the generator's own refs (provisional and resource refs):
 /// [`SchemaGenerator::inline_subschema`] writes them into the schemas there that a ref reaches
 /// (see [`inlined_unknown_keywords`]), so they resolve and keep their definitions alive like any
 /// other. A ref a user wrote there may be data, so it is not visited.
@@ -4882,7 +4882,8 @@ fn for_each_ref_of(
 
 /// Reads the raw `keyword: value` of a schema read as `reading` for [`for_each_ref_of`]: visits it
 /// when it is one of `keywords`, pushes the subschemas it holds where `reading`'s tables say, and
-/// queues it in `unknown` when 2020-12 does not define it either.
+/// queues it in `unknown` when the schema's own table (2020-12 in the model, or an embedded
+/// `$schema`'s draft) does not define it either.
 fn visit_raw_keyword<'a>(
     reading: Reading,
     keywords: &[&str],
@@ -29747,6 +29748,51 @@ mod tests {
             [
                 serde_json::json!({"t": {"x": 1, "y": [1, {"v": "s"}]}}),
                 serde_json::json!({"t": {"x": 1, "y": [1, {"v": 1}]}}),
+            ]
+            .iter()
+            .map(|instance| instance_is_valid(&document, instance))
+            .collect(),
+        );
+        assert_eq!(expected, actual, "{document}");
+    }
+
+    /// A `$id` type `T3` with a draft-07 `$schema` and a raw `items` list holding the ref to
+    /// resource `T2`, generated for 2020-12: the walk reads `T3` by draft 7's table, so `T2` is
+    /// embedded and the ref resolves to it.
+    #[test]
+    fn a_resource_ref_in_a_raw_items_list_under_an_embedded_draft_07_schema_resolves_on_2020_12() {
+        let expected: ([Vec<String>; 2], Vec<bool>) = ([Vec::new(), Vec::new()], vec![true, false]);
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft202012));
+        let mut t3: JsonSchema = JsonSchema::default();
+        let t2_ref: serde_json::Value = serde_json::to_value(generator.resource_subschema(
+            "a::T2",
+            "T2",
+            "https://example.com/t2",
+            |_| JsonSchema {
+                id: Some("https://example.com/t2".to_string()),
+                ..object_schema(&[("v", string_schema())])
+            },
+        ))
+        .expect("json");
+        t3.extensions
+            .insert("items".to_string(), serde_json::json!([true, t2_ref]));
+        let t3_resource: JsonSchema =
+            generator.resource_subschema("a::T3", "T3", "https://example.com/n", |_| JsonSchema {
+                schema: Some("http://json-schema.org/draft-07/schema#".to_string()),
+                id: Some("https://example.com/n".to_string()),
+                ..t3
+            });
+        let generated: GeneratedSchema = generator
+            .into_root_schema(object_schema(&[("t", t3_resource)]))
+            .expect("generated");
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: serde_json::Value = generated.to_value();
+        let actual: ([Vec<String>; 2], Vec<bool>) = (
+            [dangling_refs(&model), dangling_refs(&document)],
+            [
+                serde_json::json!({"t": [1, {"v": "s"}]}),
+                serde_json::json!({"t": [1, {"v": 1}]}),
             ]
             .iter()
             .map(|instance| instance_is_valid(&document, instance))
