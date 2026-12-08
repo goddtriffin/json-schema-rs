@@ -3229,6 +3229,9 @@ mod tests {
         })
     }
 
+    /// A schema's verdicts on its instances, or why its registry failed to build.
+    type VerdictsResult = Result<Vec<bool>, Vec<RegistryError>>;
+
     #[test]
     fn a_draft4_resource_under_an_unknown_keyword_is_read_in_draft4_by_every_ref_form() {
         let refs: [&str; 4] = [
@@ -3238,10 +3241,8 @@ mod tests {
             "https://example.com/d.json#/definitions/b",
         ];
         let instances: [Value; 5] = [json!(5), json!(6), json!(7.5), json!(8), json!(9)];
-        let mut expected: Vec<(Option<&str>, &str, Result<Vec<bool>, Vec<RegistryError>>)> =
-            Vec::new();
-        let mut actual: Vec<(Option<&str>, &str, Result<Vec<bool>, Vec<RegistryError>>)> =
-            Vec::new();
+        let mut expected: Vec<(Option<&str>, &str, VerdictsResult)> = Vec::new();
+        let mut actual: Vec<(Option<&str>, &str, VerdictsResult)> = Vec::new();
         for schema_uri in LATER_THAN_DRAFT4 {
             for ref_str in refs {
                 let verdicts: Vec<bool> = match ref_str {
