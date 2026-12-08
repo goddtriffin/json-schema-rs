@@ -3965,10 +3965,11 @@ fn finish_document(
         MetaSchema::Omit => None,
         _ => Some(SpecVersion::Draft202012.schema_uri().to_string()),
     };
-    GeneratedSchema::converted(
-        place_definitions(body, model_path, definitions, errors),
-        target_json,
-    )
+    let mut model: JsonSchema = place_definitions(body, model_path, definitions, errors);
+    if target.spec_version() == Some(SpecVersion::Draft201909) {
+        recursive_refs::settle_model(&mut model, errors);
+    }
+    GeneratedSchema::converted(model, target_json)
 }
 
 /// Writes each ref to an `$id` or anchor a definition declares (`https://e.com/x`, `#x`) as the
@@ -25954,9 +25955,12 @@ mod tests {
     }
 
     /// Another anchored resource root can be in the dynamic scope (when entered through it),
-    /// so the `$recursiveRef` depends on the path and the model keeps it as written.
+    /// so the `$recursiveRef` depends on the path: the document keeps it as written, and the
+    /// model writes it as the `$dynamicRef` it acts as, with a `$dynamicAnchor` on each anchored
+    /// resource root.
     #[test]
-    fn a_recursive_ref_to_an_anchored_resource_beside_another_anchored_resource_stays_as_written() {
+    fn a_recursive_ref_to_an_anchored_resource_beside_another_anchored_resource_is_a_dynamic_ref_in_the_model()
+     {
         let defs: serde_json::Value = serde_json::json!({
             "R": recursive_node(
                 "#",
@@ -25968,15 +25972,33 @@ mod tests {
                 "properties": {"r": {"$ref": "r"}}
             }
         });
+        let model_defs: serde_json::Value = serde_json::json!({
+            "R": {
+                "$id": "https://example.com/r",
+                "$recursiveAnchor": true,
+                "$dynamicAnchor": "recursiveAnchor",
+                "properties": {
+                    "v": {"type": "string"},
+                    "next": {"$dynamicRef": "#recursiveAnchor"}
+                }
+            },
+            "S": {
+                "$id": "https://example.com/s",
+                "$recursiveAnchor": true,
+                "$dynamicAnchor": "recursiveAnchor",
+                "properties": {"r": {"$ref": "r"}}
+            }
+        });
         let standalone: serde_json::Value = serde_json::json!({
             "$defs": defs,
             "anyOf": [{"$ref": "#/$defs/R"}, {"$ref": "#/$defs/S"}]
         });
-        let expected: [serde_json::Value; 2] = model_and_document_for(
-            SCHEMA_2019_09,
-            &defs,
-            &serde_json::json!({"anyOf": [{"$ref": "#/$defs/R"}, {"$ref": "#/$defs/S"}]}),
-        );
+        let s: serde_json::Value =
+            serde_json::json!({"anyOf": [{"$ref": "#/$defs/R"}, {"$ref": "#/$defs/S"}]});
+        let expected: [serde_json::Value; 2] = [
+            beside_root_property(SCHEMA_2020_12, &model_defs, &s),
+            beside_root_property(SCHEMA_2019_09, &defs, &s),
+        ];
         let actual: [serde_json::Value; 2] =
             inlined_dynamic(TargetDialect::Draft201909, standalone);
         assert_eq!(expected, actual);
@@ -26384,17 +26406,6 @@ mod tests {
             .collect()
     }
 
-    /// Whether each of `instances` is valid against the document of `generated`
-    /// ([`GeneratedSchema::to_value`]). The 2020-12 model ([`GeneratedSchema::schema`]) reads a
-    /// `$recursiveRef` left as written as an unknown keyword, so it accepts what the document
-    /// rejects there, so only the document is compared to the standalone.
-    fn document_verdicts(
-        generated: &GeneratedSchema,
-        instances: &[serde_json::Value],
-    ) -> Vec<bool> {
-        model_and_document_verdicts(generated, instances).swap_remove(1)
-    }
-
     /// Repro A: an anchored document root reaches the unanchored `T` the standalone is inlined
     /// into, so it captures the `$recursiveRef`: an error, not a document that accepts
     /// `{"t": {"s": {"next": {"v": 1}}}}`, which the standalone rejects.
@@ -26422,34 +26433,34 @@ mod tests {
     }
 
     /// The opposite pair of repro A: under an unanchored document root nothing captures it, and
-    /// the document keeps the standalone's verdicts.
+    /// the model and the document keep the standalone's verdicts.
     #[test]
     fn a_path_dependent_recursive_ref_in_an_unanchored_resource_under_an_unanchored_root_keeps_the_standalones_verdicts()
      {
-        let expected: Vec<bool> = all_of_standalone_verdicts();
+        let expected: Vec<Vec<bool>> = vec![all_of_standalone_verdicts(); 2];
         let mut generator: SchemaGenerator =
             SchemaGenerator::new(settings_for(TargetDialect::Draft201909));
         let t: JsonSchema = unanchored_resource_inlining_the_all_of_standalone(&mut generator);
         let root: JsonSchema = with_recursive_anchor(object_schema(&[("t", t)]), false);
         let generated: GeneratedSchema = generator.into_root_schema(root).expect("generated");
-        let actual: Vec<bool> =
-            document_verdicts(&generated, &wrapped_all_of_instances(&["t", "s"]));
+        let actual: Vec<Vec<bool>> =
+            model_and_document_verdicts(&generated, &wrapped_all_of_instances(&["t", "s"]));
         assert_eq!(expected, actual);
     }
 
     /// Repro B: under an unanchored document root, the anchored `T1` reaches the unanchored
     /// `T2` the standalone is inlined into, so `T1` captures the `$recursiveRef`; with `T1`
-    /// unanchored nothing does, and the document keeps the standalone's verdicts.
+    /// unanchored nothing does, and the model and the document keep the standalone's verdicts.
     #[test]
     fn a_path_dependent_recursive_ref_reached_through_an_anchored_resource_is_unrepresentable() {
-        let expected: Vec<Result<Vec<bool>, Vec<ReverseCodeGenError>>> = vec![
+        let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Err(vec![unrepresentable_on_2019_09(
                 "$recursiveRef",
                 "/$defs/R/properties/next",
             )]),
-            Ok(all_of_standalone_verdicts()),
+            Ok(vec![all_of_standalone_verdicts(); 2]),
         ];
-        let actual: Vec<Result<Vec<bool>, Vec<ReverseCodeGenError>>> = [true, false]
+        let actual: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = [true, false]
             .into_iter()
             .map(|anchor: bool| {
                 let mut generator: SchemaGenerator =
@@ -26463,7 +26474,10 @@ mod tests {
                     });
                 generator.into_root_schema(object_schema(&[("a", t1)])).map(
                     |generated: GeneratedSchema| {
-                        document_verdicts(&generated, &wrapped_all_of_instances(&["a", "u", "s"]))
+                        model_and_document_verdicts(
+                            &generated,
+                            &wrapped_all_of_instances(&["a", "u", "s"]),
+                        )
                     },
                 )
             })
@@ -26472,11 +26486,11 @@ mod tests {
     }
 
     /// The negative case: an anchored `T1` beside the unanchored `T2`, which no ref of `T1`
-    /// reaches, is never in `T2`'s dynamic scope, so it captures nothing, and the document keeps
-    /// the standalone's verdicts at `t`.
+    /// reaches, is never in `T2`'s dynamic scope, so it captures nothing, and the model and the
+    /// document keep the standalone's verdicts at `t`.
     #[test]
     fn an_anchored_resource_that_does_not_reach_the_inlined_standalone_captures_nothing() {
-        let expected: Vec<bool> = all_of_standalone_verdicts();
+        let expected: Vec<Vec<bool>> = vec![all_of_standalone_verdicts(); 2];
         let mut generator: SchemaGenerator =
             SchemaGenerator::new(settings_for(TargetDialect::Draft201909));
         let t1: JsonSchema = resource_with_anchor(&mut generator, "T1", true, |_| {
@@ -26486,8 +26500,8 @@ mod tests {
         let generated: GeneratedSchema = generator
             .into_root_schema(object_schema(&[("a", t1), ("t", t)]))
             .expect("generated");
-        let actual: Vec<bool> =
-            document_verdicts(&generated, &wrapped_all_of_instances(&["t", "s"]));
+        let actual: Vec<Vec<bool>> =
+            model_and_document_verdicts(&generated, &wrapped_all_of_instances(&["t", "s"]));
         assert_eq!(expected, actual);
     }
 
@@ -31207,6 +31221,277 @@ mod tests {
                     )
                 })
                 .collect();
+        assert_eq!(expected, actual);
+    }
+
+    // --- the model writes a `$recursiveRef` the 2019-09 document leaves dynamic as the
+    // `$dynamicRef` it acts as, so the model and the document give the same verdicts ---
+
+    /// A standalone whose `$recursiveRef` in the anchored resource `S` is reached through the
+    /// anchored resource `R`, so its target depends on the path: `R` is the outermost anchored
+    /// resource and captures it.
+    fn standalone_with_a_recursive_ref_captured_by_an_anchored_resource() -> serde_json::Value {
+        serde_json::json!({
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$recursiveAnchor": true,
+                    "properties": {"v": {"type": "string"}, "s": {"$ref": "s"}}
+                },
+                "S": {
+                    "$id": "https://example.com/s",
+                    "$recursiveAnchor": true,
+                    "properties": {"next": {"$recursiveRef": "#"}}
+                }
+            },
+            "$ref": "#/$defs/R"
+        })
+    }
+
+    /// The instances of `standalone_with_a_recursive_ref_captured_by_an_anchored_resource`:
+    /// `R` captures the ref, so `next` is an `R` and its `v` must be a string.
+    fn captured_recursive_ref_instances() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"s": {"next": {"v": 1}}}),
+            serde_json::json!({"s": {"next": {"v": "x"}}}),
+        ]
+    }
+
+    /// `document` with the 2019-09 `$schema`.
+    fn as_2019_09(mut document: serde_json::Value) -> serde_json::Value {
+        document["$schema"] = serde_json::Value::String(SCHEMA_2019_09.to_string());
+        document
+    }
+
+    /// Inlined under an unanchored root on 2019-09, the model, the document and the standalone
+    /// read as 2019-09 give the same verdicts.
+    #[test]
+    fn an_inlined_recursive_ref_left_dynamic_has_the_standalones_verdicts_in_the_model_and_document()
+     {
+        let own: serde_json::Value =
+            as_2019_09(standalone_with_a_recursive_ref_captured_by_an_anchored_resource());
+        let expected: Vec<Vec<bool>> = vec![
+            captured_recursive_ref_instances()
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect();
+            2
+        ];
+        let generated: GeneratedSchema = generated_result_with_inlined(
+            settings_for(TargetDialect::Draft201909),
+            standalone_with_a_recursive_ref_captured_by_an_anchored_resource(),
+            serde_json::json!({}),
+        )
+        .expect("generated");
+        let placed: Vec<serde_json::Value> = captured_recursive_ref_instances()
+            .into_iter()
+            .map(|instance: serde_json::Value| serde_json::json!({"s": instance}))
+            .collect();
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(&generated, &placed);
+        assert_eq!(expected, actual);
+    }
+
+    /// On every target that writes the standalone, the model and the document agree.
+    #[test]
+    fn an_inlined_recursive_ref_left_dynamic_gives_the_model_and_document_one_verdict_on_every_target()
+     {
+        let placed: Vec<serde_json::Value> = captured_recursive_ref_instances()
+            .into_iter()
+            .map(|instance: serde_json::Value| serde_json::json!({"s": instance}))
+            .collect();
+        let expected: Vec<bool> = vec![true; ALL_TARGETS.len()];
+        let actual: Vec<bool> = ALL_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let generated: GeneratedSchema = generated_result_with_inlined(
+                    settings_for(*dialect),
+                    standalone_with_a_recursive_ref_captured_by_an_anchored_resource(),
+                    serde_json::json!({}),
+                )
+                .expect("generated");
+                let [model, document]: [Vec<bool>; 2] =
+                    model_and_document_verdicts(&generated, &placed)
+                        .try_into()
+                        .expect("two verdict lists");
+                model == document
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A hand-written anchored root whose anchored resource `R` holds `"$recursiveRef": "#"`:
+    /// the root captures it, so `next` is the root and its `v` must be a string.
+    fn hand_written_root_capturing_a_recursive_ref() -> serde_json::Value {
+        serde_json::json!({
+            "$recursiveAnchor": true,
+            "type": "object",
+            "properties": {"v": {"type": "string"}, "r": {"$ref": "#/$defs/R"}},
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$recursiveAnchor": true,
+                    "properties": {"next": {"$recursiveRef": "#"}}
+                }
+            }
+        })
+    }
+
+    /// The generated 2019-09 form of `root`.
+    fn generated_2019_09_root(root: serde_json::Value) -> GeneratedSchemaResult {
+        SchemaGenerator::new(settings_for(TargetDialect::Draft201909))
+            .into_root_schema(serde_json::from_value(root).expect("a schema"))
+    }
+
+    #[test]
+    fn a_hand_written_root_capturing_a_recursive_ref_has_its_verdicts_in_the_model_and_document() {
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"r": {"next": {"v": 1}}}),
+            serde_json::json!({"r": {"next": {"v": "x"}}}),
+        ];
+        let own: serde_json::Value = as_2019_09(hand_written_root_capturing_a_recursive_ref());
+        let expected: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect();
+            2
+        ];
+        let generated: GeneratedSchema =
+            generated_2019_09_root(hand_written_root_capturing_a_recursive_ref())
+                .expect("generated");
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(&generated, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    /// The model gives each anchored resource root `"$dynamicAnchor": "recursiveAnchor"` and
+    /// writes the `$recursiveRef` as a `$dynamicRef` to it.
+    #[test]
+    fn the_model_writes_a_recursive_ref_left_dynamic_as_a_dynamic_ref_to_a_minted_anchor() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": SCHEMA_2020_12,
+            "$recursiveAnchor": true,
+            "$dynamicAnchor": "recursiveAnchor",
+            "type": "object",
+            "properties": {"v": {"type": "string"}, "r": {"$ref": "#/$defs/R"}},
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$recursiveAnchor": true,
+                    "$dynamicAnchor": "recursiveAnchor",
+                    "properties": {"next": {"$dynamicRef": "#recursiveAnchor"}}
+                }
+            }
+        });
+        let actual: serde_json::Value = serde_json::to_value(
+            generated_2019_09_root(hand_written_root_capturing_a_recursive_ref())
+                .expect("generated")
+                .schema(),
+        )
+        .expect("json");
+        assert_eq!(expected, actual);
+    }
+
+    /// The document keeps the `$recursiveRef` as written: only the model changes.
+    #[test]
+    fn the_document_keeps_a_recursive_ref_left_dynamic_as_written() {
+        let expected: serde_json::Value = as_2019_09(hand_written_root_capturing_a_recursive_ref());
+        let actual: serde_json::Value =
+            generated_2019_09_root(hand_written_root_capturing_a_recursive_ref())
+                .expect("generated")
+                .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    /// An anchor of the model already named `recursiveAnchor` makes the minted one
+    /// `recursiveAnchor2`.
+    #[test]
+    fn the_minted_dynamic_anchor_takes_a_name_no_anchor_of_the_model_uses() {
+        let mut root: serde_json::Value = hand_written_root_capturing_a_recursive_ref();
+        root["properties"]["v"]["$anchor"] = serde_json::json!("recursiveAnchor");
+        let expected: serde_json::Value = serde_json::json!("#recursiveAnchor2");
+        let actual: serde_json::Value =
+            serde_json::to_value(generated_2019_09_root(root).expect("generated").schema())
+                .expect("json")["$defs"]["R"]["properties"]["next"]["$dynamicRef"]
+                .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$recursiveRef` to another resource's anchored root names that resource in the
+    /// `$dynamicRef`, and the model and the document agree.
+    #[test]
+    fn a_recursive_ref_left_dynamic_to_another_resource_has_one_verdict_in_the_model_and_document()
+    {
+        let root: serde_json::Value = serde_json::json!({
+            "$recursiveAnchor": true,
+            "type": "object",
+            "properties": {"v": {"type": "string"}, "r": {"$ref": "#/$defs/R"}},
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$recursiveAnchor": true,
+                    "properties": {"s": {"$ref": "s"}}
+                },
+                "S": {
+                    "$id": "https://example.com/s",
+                    "properties": {"next": {"$recursiveRef": "r"}}
+                }
+            }
+        });
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!({"r": {"s": {"next": {"v": 1}}}}),
+            serde_json::json!({"r": {"s": {"next": {"v": "x"}}}}),
+        ];
+        let own: serde_json::Value = as_2019_09(root.clone());
+        let expected: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect();
+            2
+        ];
+        let generated: GeneratedSchema = generated_2019_09_root(root).expect("generated");
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(&generated, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$recursiveRef` left dynamic whose initial target is an anchored schema that is no
+    /// resource root has no `$dynamicRef` form: 2019-09 looks for the anchor on resource roots
+    /// only, while 2020-12 finds a `$dynamicAnchor` anywhere in a resource.
+    #[test]
+    fn a_recursive_ref_left_dynamic_to_an_anchored_schema_inside_a_resource_is_unrepresentable() {
+        let root: serde_json::Value = serde_json::json!({
+            "$recursiveAnchor": true,
+            "properties": {"r": {"$ref": "#/$defs/R"}},
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r",
+                    "$recursiveAnchor": true,
+                    "$defs": {"A": {"$recursiveAnchor": true, "type": "object"}},
+                    "properties": {"next": {"$recursiveRef": "#/$defs/A"}}
+                }
+            }
+        });
+        let expected: Result<(), Vec<ReverseCodeGenError>> = Err(vec![unrepresentable_on_2019_09(
+            "$recursiveRef",
+            "/$defs/R/properties/next",
+        )]);
+        let actual: Result<(), Vec<ReverseCodeGenError>> =
+            generated_2019_09_root(root).map(|_: GeneratedSchema| ());
+        assert_eq!(expected, actual);
+    }
+
+    /// When a ref can leave the document, an anchored resource outside it can capture a
+    /// `$recursiveRef` left dynamic, which the model cannot follow.
+    #[test]
+    fn a_recursive_ref_left_dynamic_in_a_document_a_ref_leaves_is_unrepresentable() {
+        let mut root: serde_json::Value = hand_written_root_capturing_a_recursive_ref();
+        root["properties"]["o"] = serde_json::json!({"$ref": "https://example.org/other"});
+        let expected: Result<(), Vec<ReverseCodeGenError>> = Err(vec![unrepresentable_on_2019_09(
+            "$recursiveRef",
+            "/$defs/R/properties/next",
+        )]);
+        let actual: Result<(), Vec<ReverseCodeGenError>> =
+            generated_2019_09_root(root).map(|_: GeneratedSchema| ());
         assert_eq!(expected, actual);
     }
 }

@@ -12,7 +12,8 @@
 //! dynamic scope (no resource root anywhere in the document other than the initial target has it,
 //! and no ref leaves the document), or the initial target is the document root and has the anchor
 //! (it is the outermost resource). A `$recursiveRef` to nothing in the document dangles as the
-//! `$ref` does. Any other one depends on the dynamic scope and stays as written.
+//! `$ref` does. Any other one depends on the dynamic scope and stays as written in the document;
+//! [`settle_model`] then writes it in the model as the `$dynamicRef` it acts as.
 //!
 //! [`settle_standalone`] applies the same rule to a standalone schema before it is inlined, so
 //! an enclosing resource root with the anchor cannot capture what the standalone fixes, and so a
@@ -23,9 +24,9 @@
 //! [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
 
 use super::{
-    JsonEntry, REFERENCE_KEYWORDS, RESOURCE_REF_PREFIX, Reading, ReverseCodeGenError, anchors,
-    dynamic_anchors, escape_pointer_token, has_recursive_anchor, push_json_subschemas, read_back,
-    recursive_ref_as_ref, resource_uri, to_json,
+    JsonEntry, REFERENCE_KEYWORDS, RESOURCE_REF_PREFIX, Reading, ReverseCodeGenError,
+    TargetDialect, anchors, dynamic_anchors, escape_pointer_token, has_recursive_anchor,
+    push_json_subschemas, read_back, recursive_ref_as_ref, resource_uri, to_json,
 };
 use crate::json_pointer::fragment_to_pointer;
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion};
@@ -103,6 +104,7 @@ pub(super) fn settle_standalone(
         mut fixed,
         to_root,
         dynamic,
+        ..
     } = partition_recursive_refs(&values, own_scope);
     for pointer in &to_root {
         if let Some(Value::Object(object)) = values[0].1.pointer_mut(pointer) {
@@ -117,6 +119,226 @@ pub(super) fn settle_standalone(
         *schema = settled;
     }
     dynamic
+        .into_iter()
+        .map(|dynamic: Dynamic| dynamic.pointer)
+        .collect()
+}
+
+/// The name [`settle_model`] gives the `$dynamicAnchor` it writes, unless the model uses it.
+const MODEL_ANCHOR: &str = "recursiveAnchor";
+
+/// Writes each `$recursiveRef` of the finished 2020-12 model of a 2019-09 document that
+/// [`settle`] left dynamic as the `$dynamicRef` it acts as, so the model applies it as the
+/// 2019-09 document does. Called after the document is converted, so only the model changes.
+///
+/// A `$recursiveRef` to an anchored resource root resolves to the outermost resource root in the
+/// dynamic scope with `"$recursiveAnchor": true` (2019-09 core §8.2.4.2), and a `$dynamicRef` to
+/// a `$dynamicAnchor` resolves to the outermost resource in the dynamic scope with that
+/// `$dynamicAnchor` (2020-12 core §8.2.3.2). So each anchored resource root gets
+/// `"$dynamicAnchor": "recursiveAnchor"` (a name no anchor of the model uses, with a numeric
+/// suffix otherwise), and each such `$recursiveRef` becomes a `$dynamicRef` to that anchor in its
+/// initial target's resource (beside a `$dynamicRef` already there, in an appended `allOf`
+/// entry). A `$recursiveRef` with no such form is an
+/// [`ReverseCodeGenError::UnrepresentableKeyword`]: one whose initial target is outside the
+/// document, is no resource root, or is a resource no URI reference from the ref's resource
+/// names; any when a ref can leave the document (a resource outside it could capture them) or
+/// a schema with its own `$schema` holds one or an anchor.
+pub(super) fn settle_model(model: &mut JsonSchema, errors: &mut Vec<ReverseCodeGenError>) {
+    if !holds_recursive_ref(model, &BTreeMap::new()) {
+        return;
+    }
+    let mut values: Vec<(String, Value)> = vec![(String::new(), to_json(&*model))];
+    let partition: Partition = partition_recursive_refs(&values, false);
+    if partition.dynamic.is_empty() {
+        return;
+    }
+    let name: String = unused_anchor_name(&values[0].1);
+    let rewrites: Vec<(String, String)> = match dynamic_refs(&values, &partition, &name) {
+        Ok(rewrites) => rewrites,
+        Err(unrepresentable) => {
+            report(unrepresentable, errors);
+            return;
+        }
+    };
+    let document: &mut Value = &mut values[0].1;
+    let unrepresentable: Vec<String> =
+        write_dynamic_refs(document, &partition.anchored_roots, rewrites, &name);
+    if !unrepresentable.is_empty() {
+        report(unrepresentable, errors);
+        return;
+    }
+    if let Some(settled) = read_back::<JsonSchema>(std::mem::take(document), &*model, errors) {
+        *model = settled;
+    }
+}
+
+/// The document pointer of each `$recursiveRef` of `partition` left dynamic and the
+/// `$dynamicRef` to the anchor `name` it becomes ([`settle_model`]), or the pointers of the
+/// ones with no such form.
+fn dynamic_refs(
+    values: &[(String, Value)],
+    partition: &Partition,
+    name: &str,
+) -> Result<Vec<(String, String)>, Vec<String>> {
+    let embedded = |pointer: &str| -> bool {
+        partition.own_schemas.iter().any(|own: &String| {
+            pointer
+                .strip_prefix(own.as_str())
+                .is_some_and(|rest: &str| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    if partition.leaves
+        || partition
+            .dynamic
+            .iter()
+            .any(|dynamic: &Dynamic| embedded(&dynamic.pointer))
+        || partition
+            .anchored_roots
+            .iter()
+            .any(|root: &String| embedded(root))
+    {
+        return Err(partition
+            .dynamic
+            .iter()
+            .map(|dynamic: &Dynamic| dynamic.pointer.clone())
+            .collect());
+    }
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+    let mut unrepresentable: Vec<String> = Vec::new();
+    for dynamic in &partition.dynamic {
+        match dynamic_ref_uri(values, partition, dynamic) {
+            Some(uri) => rewrites.push((dynamic.pointer.clone(), format!("{uri}#{name}"))),
+            None => unrepresentable.push(dynamic.pointer.clone()),
+        }
+    }
+    if unrepresentable.is_empty() {
+        Ok(rewrites)
+    } else {
+        Err(unrepresentable)
+    }
+}
+
+/// The URI reference (empty for its own resource) from the resource of `dynamic` to its
+/// initial target's resource, when that target is an anchored resource root a URI reference
+/// names.
+fn dynamic_ref_uri(
+    values: &[(String, Value)],
+    partition: &Partition,
+    dynamic: &Dynamic,
+) -> Option<String> {
+    let target: &String = dynamic
+        .target
+        .as_ref()
+        .filter(|target: &&String| partition.anchored_roots.contains(*target))?;
+    let resources: &[(Placed, String)] = &partition.resources;
+    let target_resource: usize = resources
+        .iter()
+        .position(|(_, root): &(Placed, String)| root == target)?;
+    if target_resource == dynamic.resource {
+        return Some(String::new());
+    }
+    let id: &str = lookup(values, target)
+        .and_then(|schema: &Value| schema.get("$id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id: &str = id.split_once('#').map_or(id, |(uri, _)| uri);
+    resource_uri::reference(
+        &resources[dynamic.resource].0,
+        &resources[target_resource].0,
+        id,
+    )
+}
+
+/// Gives each of `anchored_roots` in `document` `"$dynamicAnchor": name` and writes the
+/// `$recursiveRef` at each pointer of `rewrites` as its `$dynamicRef` ([`settle_model`]).
+/// Returns the pointers where that cannot be written (a root with a `$dynamicAnchor` already,
+/// or a `$dynamicRef` beside an `allOf` that is no list).
+fn write_dynamic_refs(
+    document: &mut Value,
+    anchored_roots: &BTreeSet<String>,
+    rewrites: Vec<(String, String)>,
+    name: &str,
+) -> Vec<String> {
+    let mut unrepresentable: Vec<String> = Vec::new();
+    for root in anchored_roots {
+        if let Some(Value::Object(object)) = document.pointer_mut(root) {
+            if object.contains_key("$dynamicAnchor") {
+                unrepresentable.push(root.clone());
+            } else {
+                object.insert(
+                    "$dynamicAnchor".to_string(),
+                    Value::String(name.to_string()),
+                );
+            }
+        }
+    }
+    for (pointer, reference) in rewrites {
+        let Some(Value::Object(object)) = document.pointer_mut(&pointer) else {
+            continue;
+        };
+        if object
+            .get("allOf")
+            .is_some_and(|all_of: &Value| !all_of.is_array())
+            && object.contains_key("$dynamicRef")
+        {
+            unrepresentable.push(pointer);
+            continue;
+        }
+        object.remove("$recursiveRef");
+        if object.contains_key("$dynamicRef") {
+            if let Value::Array(entries) = object
+                .entry("allOf")
+                .or_insert_with(|| Value::Array(Vec::new()))
+            {
+                entries.push(serde_json::json!({"$dynamicRef": reference}));
+            }
+        } else {
+            object.insert("$dynamicRef".to_string(), Value::String(reference));
+        }
+    }
+    unrepresentable
+}
+
+/// Reports each document pointer of `pointers` as a 2019-09 `$recursiveRef` the model cannot
+/// hold ([`settle_model`]).
+fn report(mut pointers: Vec<String>, errors: &mut Vec<ReverseCodeGenError>) {
+    pointers.sort();
+    pointers.dedup();
+    errors.extend(pointers.into_iter().map(|pointer: String| {
+        ReverseCodeGenError::UnrepresentableKeyword {
+            dialect: TargetDialect::Draft201909,
+            keyword: "$recursiveRef".to_string(),
+            pointer,
+        }
+    }));
+}
+
+/// [`MODEL_ANCHOR`], with the first numeric suffix that makes it a name no `$anchor`,
+/// `$dynamicAnchor` or `$id` fragment anywhere in `document` uses.
+fn unused_anchor_name(document: &Value) -> String {
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&Value> = vec![document];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                for keyword in ["$anchor", "$dynamicAnchor", "$id", "id"] {
+                    if let Some(text) = object.get(keyword).and_then(Value::as_str) {
+                        used.insert(text.rsplit_once('#').map_or(text, |(_, name)| name));
+                    }
+                }
+                stack.extend(object.values());
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    let mut name: String = MODEL_ANCHOR.to_string();
+    let mut suffix: usize = 1;
+    while used.contains(name.as_str()) {
+        suffix += 1;
+        name = format!("{MODEL_ANCHOR}{suffix}");
+    }
+    name
 }
 
 /// Writes the `$recursiveRef` of each schema of `values` at a document pointer of `fixed` as a
@@ -219,6 +441,8 @@ struct Scope<'v> {
     leaves: bool,
     /// The `$recursiveRef`s the document reads as keywords.
     candidates: Vec<Candidate<'v>>,
+    /// The document pointers of the schemas below the root with a `$schema` of their own.
+    own_schemas: Vec<String>,
 }
 
 impl Scope<'_> {
@@ -262,7 +486,18 @@ impl Scope<'_> {
     }
 }
 
-/// The document pointers of the schemas holding a `$recursiveRef`, by where it resolves.
+/// A `$recursiveRef` whose target depends on the dynamic scope.
+struct Dynamic {
+    /// Its schema's document pointer.
+    pointer: String,
+    /// The resource it is in, an index into [`Partition::resources`].
+    resource: usize,
+    /// Its initial target's document pointer; none when that is outside the document.
+    target: Option<String>,
+}
+
+/// The document pointers of the schemas holding a `$recursiveRef`, by where it resolves, and
+/// the resources they resolve among.
 #[derive(Default)]
 struct Partition {
     /// Fixed to its initial target.
@@ -271,7 +506,15 @@ struct Partition {
     /// `own_scope`; see [`settle_standalone`]).
     to_root: Vec<String>,
     /// Dependent on the dynamic scope.
-    dynamic: Vec<String>,
+    dynamic: Vec<Dynamic>,
+    /// Each resource's base URI and its root's document pointer; the document's first.
+    resources: Vec<(Placed, String)>,
+    /// The document pointers of the resource roots with `"$recursiveAnchor": true`.
+    anchored_roots: BTreeSet<String>,
+    /// The document pointers of the schemas below the root with a `$schema` of their own.
+    own_schemas: Vec<String>,
+    /// Whether a ref can leave the document.
+    leaves: bool,
 }
 
 /// Sorts the schemas in `values` whose `$recursiveRef` is a keyword (where the schema is read as
@@ -291,13 +534,18 @@ fn partition_recursive_refs(values: &[(String, Value)], own_scope: bool) -> Part
         anchored_roots,
         leaves,
         candidates,
+        own_schemas,
     } = scope;
     let mut partition: Partition = Partition::default();
     for (pointer, reference, index, base) in candidates {
         let target: Option<String> =
             match initial_target(reference, index, &base, &resources, &anchors_by_name) {
                 Target::Unknown => {
-                    partition.dynamic.push(pointer);
+                    partition.dynamic.push(Dynamic {
+                        pointer,
+                        resource: index,
+                        target: None,
+                    });
                     continue;
                 }
                 // The `$ref` dangles exactly as the `$recursiveRef`.
@@ -335,9 +583,17 @@ fn partition_recursive_refs(values: &[(String, Value)], own_scope: bool) -> Part
         } else if to_root {
             partition.to_root.push(pointer);
         } else {
-            partition.dynamic.push(pointer);
+            partition.dynamic.push(Dynamic {
+                pointer,
+                resource: index,
+                target: Some(target),
+            });
         }
     }
+    partition.resources = resources;
+    partition.anchored_roots = anchored_roots;
+    partition.own_schemas = own_schemas;
+    partition.leaves = leaves;
     partition
 }
 
@@ -374,6 +630,9 @@ fn walk(values: &[(String, Value)]) -> Option<Scope<'_>> {
             continue;
         };
         let top: bool = pointer.is_empty();
+        if !top && object.contains_key("$schema") {
+            scope.own_schemas.push(pointer.clone());
+        }
         let reading: Reading = if top {
             parent
         } else {
