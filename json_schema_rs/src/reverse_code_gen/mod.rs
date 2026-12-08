@@ -1725,8 +1725,11 @@ impl SchemaGenerator {
     /// refs follow what moved. A ref to a dropped location that holds no schema is a
     /// [`ReverseCodeGenError::UnrepresentableKeyword`] when the document is finished. Without
     /// `$schema`, or under one this crate does not know, the schema is read in the target's
-    /// draft.
+    /// draft. On a draft-04 target a schema without `$schema` names its resources and anchors
+    /// with draft 4's `id`, at any depth, as one whose `$schema` names draft 4 does; `$id` also
+    /// names them there, as in the model.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
+        read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
         let errors: Vec<ReverseCodeGenError> =
             upgrade::read_in_own_draft(&mut schema, self.settings.target());
@@ -4694,6 +4697,79 @@ fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>) {
                 {
                     object.remove("$id");
                     object.remove(id_keyword);
+                }
+                let reading: Reading = Reading::of_raw(object, parent);
+                for (keyword, value) in object.iter_mut() {
+                    push_raw_by_tables(reading, keyword, value, &mut stack);
+                }
+            }
+        }
+    }
+}
+
+/// Spells the draft-04 identifier `id` of `schema`, a standalone schema without `$schema`
+/// inlined on a draft-04 `target`, with the model's `$id`, at any depth: the standalone is read
+/// in the target's draft, where `id` names a resource or an anchor and `$id` names nothing. So
+/// every walk that reads the model's `$id` (resources the inlining embeds whole, anchors, refs)
+/// reads that `id`. A schema with a `$id` beside its `id` is left as written, and so is
+/// everything inside an embedded resource whose own `$schema` names its draft (or one this
+/// crate does not know), which keeps its own identifier keyword. Raw (extension) subschemas
+/// are found as in [`drop_ids_beside_refs`].
+fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+    if target != Some(SpecVersion::Draft04) || schema.schema.is_some() {
+        return;
+    }
+    // The model's table reads `$id`; under the draft-04 dialect `id` is the identifier.
+    let renames = |reading: Reading| -> bool {
+        reading.tables.own.id_keyword() == "$id"
+            && reading
+                .dialect
+                .is_some_and(|dialect: Dialect| dialect.id_keyword() == "id")
+    };
+    let top: Reading = Reading {
+        dialect: target.map(Dialect::for_spec_version),
+        tables: anchors::Tables::for_model(target),
+    };
+    let mut stack: Vec<(RefNode<'_>, Reading)> = vec![(RefNode::Typed(schema), top)];
+    let mut is_root: bool = true;
+    while let Some((node, parent)) = stack.pop() {
+        match node {
+            RefNode::Typed(current) => {
+                if renames(parent)
+                    && current.id.is_none()
+                    && current
+                        .extensions
+                        .get("id")
+                        .is_some_and(serde_json::Value::is_string)
+                    && let Some(serde_json::Value::String(id)) = current.extensions.remove("id")
+                {
+                    current.id = Some(id);
+                }
+                let reading: Reading = if std::mem::take(&mut is_root) {
+                    parent
+                } else {
+                    Reading::of_typed(current, parent)
+                };
+                let (subschemas, extensions) = current.subschemas_mut();
+                for (keyword, value) in extensions {
+                    push_raw_by_tables(reading, keyword, value, &mut stack);
+                }
+                stack.extend(
+                    subschemas
+                        .into_iter()
+                        .map(|child: &mut JsonSchema| (RefNode::Typed(child), reading)),
+                );
+            }
+            RefNode::Raw(value) => {
+                let serde_json::Value::Object(object) = value else {
+                    continue;
+                };
+                if renames(parent)
+                    && !object.contains_key("$id")
+                    && object.get("id").is_some_and(serde_json::Value::is_string)
+                    && let Some(id) = object.remove("id")
+                {
+                    object.insert("$id".to_string(), id);
                 }
                 let reading: Reading = Reading::of_raw(object, parent);
                 for (keyword, value) in object.iter_mut() {
@@ -14273,7 +14349,7 @@ mod tests {
             let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
                 Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
                     dialect: DIALECT,
-                    keyword: "$id".to_string(),
+                    keyword: "$anchor".to_string(),
                     pointer: "/definitions/Inlined/properties/y/not".to_string(),
                 }]);
             let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
@@ -29800,5 +29876,352 @@ mod tests {
             .collect(),
         );
         assert_eq!(expected, actual, "{document}");
+    }
+
+    // --- inline_subschema reads a standalone without `$schema` in the target's draft, so a
+    // draft-04 `id` names a resource or an anchor on a draft-04 target ---
+
+    /// A standalone without `$schema` whose definition `R` is a resource (named by
+    /// `id_keyword`) holding the definition `N`, declared by `anchor` with the anchor `n` and a
+    /// string, which `R` refers to by `#n`; the standalone's property `y` refers to `R`.
+    fn id_resource_with_anchor(id_keyword: &str, anchor: &serde_json::Value) -> serde_json::Value {
+        let mut n: serde_json::Value = anchor.clone();
+        n["type"] = serde_json::json!("string");
+        serde_json::json!({
+            "definitions": {
+                "R": {
+                    id_keyword: "https://example.com/r.json",
+                    "definitions": {"N": n},
+                    "properties": {"n": {"$ref": "#n"}}
+                }
+            },
+            "properties": {"y": {"$ref": "#/definitions/R"}}
+        })
+    }
+
+    /// A standalone without `$schema` that is itself a resource (named by `id_keyword`) whose
+    /// property `n` refers to its own string definition `N`.
+    fn id_resource_root(id_keyword: &str) -> serde_json::Value {
+        serde_json::json!({
+            id_keyword: "https://example.com/r.json",
+            "definitions": {"N": {"type": "string"}},
+            "properties": {"n": {"$ref": "#/definitions/N"}}
+        })
+    }
+
+    /// A standalone without `$schema` whose definition `R` is a resource (named by
+    /// `id_keyword`) with a string definition `N` it refers to, beside the standalone's own
+    /// integer definition `N`: `y` refers to `R` and `z` to the integer.
+    fn id_resource_beside_a_definition_of_its_name(id_keyword: &str) -> serde_json::Value {
+        serde_json::json!({
+            "definitions": {
+                "N": {"type": "integer"},
+                "R": {
+                    id_keyword: "https://example.com/r.json",
+                    "definitions": {"N": {"type": "string"}},
+                    "properties": {"n": {"$ref": "#/definitions/N"}}
+                }
+            },
+            "properties": {"y": {"$ref": "#/definitions/R"}, "z": {"$ref": "#/definitions/N"}}
+        })
+    }
+
+    /// A standalone without `$schema` whose property `r` is a resource (named by
+    /// `id_keyword`) with a string definition `N` it refers to.
+    fn id_resource_in_a_property(id_keyword: &str) -> serde_json::Value {
+        serde_json::json!({
+            "properties": {
+                "r": {
+                    id_keyword: "https://example.com/r.json",
+                    "definitions": {"N": {"type": "string"}},
+                    "properties": {"n": {"$ref": "#/definitions/N"}}
+                }
+            }
+        })
+    }
+
+    macro_rules! standalone_id_resource_tests {
+        ($dialect:expr, $id_keyword:literal, $anchor:expr) => {
+            use super::*;
+
+            const DIALECT: TargetDialect = $dialect;
+
+            /// `standalone` inlined as the property `s` of the root, on this target.
+            fn inlined(standalone: serde_json::Value) -> GeneratedSchema {
+                generated_with_inlined(settings_for(DIALECT), standalone, serde_json::json!({}))
+            }
+
+            #[test]
+            fn an_anchor_inside_a_resource_definition_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(&inlined(
+                    id_resource_with_anchor($id_keyword, &$anchor),
+                ));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn an_anchor_inside_a_resource_definition_keeps_its_verdicts() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &inlined(id_resource_with_anchor($id_keyword, &$anchor)),
+                    &[
+                        serde_json::json!({"s": {"y": {"n": "a"}}}),
+                        serde_json::json!({"s": {"y": {"n": 1}}}),
+                    ],
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_root_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] =
+                    model_and_document_dangling_refs(&inlined(id_resource_root($id_keyword)));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_root_keeps_its_verdicts() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &inlined(id_resource_root($id_keyword)),
+                    &[
+                        serde_json::json!({"s": {"n": "a"}}),
+                        serde_json::json!({"s": {"n": 1}}),
+                    ],
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_in_a_property_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(&inlined(
+                    id_resource_in_a_property($id_keyword),
+                ));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_in_a_property_keeps_its_verdicts() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &inlined(id_resource_in_a_property($id_keyword)),
+                    &[
+                        serde_json::json!({"s": {"r": {"n": "a"}}}),
+                        serde_json::json!({"s": {"r": {"n": 1}}}),
+                    ],
+                );
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_definition_beside_a_definition_of_its_name_leaves_no_dangling_ref() {
+                let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+                let actual: [Vec<String>; 2] = model_and_document_dangling_refs(&inlined(
+                    id_resource_beside_a_definition_of_its_name($id_keyword),
+                ));
+                assert_eq!(expected, actual);
+            }
+
+            #[test]
+            fn a_resource_definition_refers_to_its_own_definition_not_the_standalones() {
+                let expected: Vec<Vec<bool>> = vec![vec![true, false, false]; 2];
+                let actual: Vec<Vec<bool>> = model_and_document_verdicts(
+                    &inlined(id_resource_beside_a_definition_of_its_name($id_keyword)),
+                    &[
+                        serde_json::json!({"s": {"y": {"n": "a"}, "z": 1}}),
+                        serde_json::json!({"s": {"y": {"n": 1}}}),
+                        serde_json::json!({"s": {"z": "a"}}),
+                    ],
+                );
+                assert_eq!(expected, actual);
+            }
+        };
+    }
+
+    mod standalone_id_resource_draft_04 {
+        standalone_id_resource_tests!(
+            TargetDialect::Draft04,
+            "id",
+            serde_json::json!({"id": "#n"})
+        );
+
+        /// The standalone of the issue, read as draft 4 by its own `$schema`.
+        fn with_draft_04_schema(standalone: serde_json::Value) -> serde_json::Value {
+            let mut standalone: serde_json::Value = standalone;
+            standalone["$schema"] = serde_json::json!("http://json-schema.org/draft-04/schema#");
+            standalone
+        }
+
+        #[test]
+        fn an_anchor_inside_a_resource_definition_stays_inside_it_in_the_document() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "type": "object",
+                "definitions": {
+                    "R": {
+                        "id": "https://example.com/r.json",
+                        "definitions": {"N": {"id": "#n", "type": "string"}},
+                        "properties": {"n": {"$ref": "#n"}}
+                    }
+                },
+                "properties": {"s": {"properties": {"y": {"$ref": "#/definitions/R"}}}}
+            });
+            let actual: serde_json::Value = inlined(id_resource_with_anchor(
+                "id",
+                &serde_json::json!({"id": "#n"}),
+            ))
+            .to_value();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn an_anchor_inside_a_resource_definition_stays_inside_it_in_the_model() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "$defs": {
+                    "R": {
+                        "$id": "https://example.com/r.json",
+                        "definitions": {"N": {"$anchor": "n", "type": "string"}},
+                        "properties": {"n": {"$ref": "#n"}}
+                    }
+                },
+                "properties": {"s": {"properties": {"y": {"$ref": "#/$defs/R"}}}}
+            });
+            let actual: serde_json::Value = model_value(&inlined(id_resource_with_anchor(
+                "id",
+                &serde_json::json!({"id": "#n"}),
+            )));
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_resource_root_is_written_in_place_with_its_id() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "type": "object",
+                "properties": {
+                    "s": {
+                        "id": "https://example.com/r.json",
+                        "definitions": {"N": {"type": "string"}},
+                        "properties": {"n": {"$ref": "#/definitions/N"}}
+                    }
+                }
+            });
+            let actual: serde_json::Value = inlined(id_resource_root("id")).to_value();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn a_standalone_without_schema_inlines_like_one_whose_schema_names_draft_04() {
+            // A resource root keeps its `$schema`, so it is left out.
+            let standalones: [serde_json::Value; 3] = [
+                id_resource_with_anchor("id", &serde_json::json!({"id": "#n"})),
+                id_resource_in_a_property("id"),
+                id_resource_beside_a_definition_of_its_name("id"),
+            ];
+            let expected: Vec<[serde_json::Value; 2]> = standalones
+                .iter()
+                .map(|standalone: &serde_json::Value| {
+                    let generated: GeneratedSchema =
+                        inlined(with_draft_04_schema(standalone.clone()));
+                    [model_value(&generated), generated.to_value()]
+                })
+                .collect();
+            let actual: Vec<[serde_json::Value; 2]> = standalones
+                .iter()
+                .map(|standalone: &serde_json::Value| {
+                    let generated: GeneratedSchema = inlined(standalone.clone());
+                    [model_value(&generated), generated.to_value()]
+                })
+                .collect();
+            assert_eq!(expected, actual);
+        }
+
+        #[test]
+        fn an_id_beside_a_ref_still_names_nothing() {
+            let expected: serde_json::Value = serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "type": "object",
+                "definitions": {"A": {"type": "string"}},
+                "properties": {
+                    "s": {"properties": {"y": {"$ref": "#/definitions/A"}}}
+                }
+            });
+            let actual: serde_json::Value = inlined(serde_json::json!({
+                "definitions": {"A": {"type": "string"}},
+                "properties": {
+                    "y": {"id": "https://example.com/y.json", "$ref": "#/definitions/A"}
+                }
+            }))
+            .to_value();
+            assert_eq!(expected, actual);
+        }
+
+        /// Draft 7 reads no `id`, so inside a resource whose `$schema` names it `id` is an
+        /// unknown keyword, which a draft-04 document would read as an identifier.
+        #[test]
+        fn an_id_inside_an_embedded_draft_07_resource_stays_an_unknown_keyword() {
+            let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: TargetDialect::Draft04,
+                    keyword: "id".to_string(),
+                    pointer: "/definitions/E/properties/q".to_string(),
+                }]);
+            let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+                generated_result_with_inlined(
+                    settings_for(DIALECT),
+                    serde_json::json!({
+                        "definitions": {
+                            "E": {
+                                "$schema": "http://json-schema.org/draft-07/schema#",
+                                "id": "https://example.com/e.json",
+                                "properties": {
+                                    "q": {"id": "https://example.com/q.json", "type": "string"}
+                                }
+                            }
+                        },
+                        "properties": {"y": {"$ref": "#/definitions/E"}}
+                    }),
+                    serde_json::json!({}),
+                )
+                .map(|generated: GeneratedSchema| generated.to_value());
+            assert_eq!(expected, actual);
+        }
+    }
+
+    mod standalone_id_resource_draft_06 {
+        standalone_id_resource_tests!(
+            TargetDialect::Draft06,
+            "$id",
+            serde_json::json!({"$id": "#n"})
+        );
+    }
+
+    mod standalone_id_resource_draft_07 {
+        standalone_id_resource_tests!(
+            TargetDialect::Draft07,
+            "$id",
+            serde_json::json!({"$id": "#n"})
+        );
+    }
+
+    mod standalone_id_resource_draft_2019_09 {
+        standalone_id_resource_tests!(
+            TargetDialect::Draft201909,
+            "$id",
+            serde_json::json!({"$anchor": "n"})
+        );
+    }
+
+    mod standalone_id_resource_draft_2020_12 {
+        standalone_id_resource_tests!(
+            TargetDialect::Draft202012,
+            "$id",
+            serde_json::json!({"$anchor": "n"})
+        );
     }
 }
