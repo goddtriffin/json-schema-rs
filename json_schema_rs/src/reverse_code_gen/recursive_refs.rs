@@ -15,7 +15,8 @@
 //! `$ref` does. Any other one depends on the dynamic scope and stays as written.
 //!
 //! [`settle_standalone`] applies the same rule to a standalone schema before it is inlined, so
-//! an enclosing resource root with the anchor cannot capture what the standalone fixes.
+//! an enclosing resource root with the anchor cannot capture what the standalone fixes, and so a
+//! 2019-09 standalone on a target that does not read `$recursiveRef` keeps its targets.
 //!
 //! [`GeneratedSchema::schema`]: super::GeneratedSchema::schema
 //! [`GeneratedSchema::to_value`]: super::GeneratedSchema::to_value
@@ -49,7 +50,7 @@ pub(super) fn settle(
         let pointer: String = format!("{path}/{}", escape_pointer_token(name));
         (pointer, to_json(schema))
     }));
-    let (fixed, _): (Vec<String>, Vec<String>) = partition_recursive_refs(&values);
+    let Partition { fixed, .. } = partition_recursive_refs(&values, false);
     for index in write_as_refs(&mut values, fixed) {
         let value: Value = std::mem::take(&mut values[index].1);
         if index == 0 {
@@ -66,26 +67,49 @@ pub(super) fn settle(
 }
 
 /// Writes each `$recursiveRef` of the standalone schema `schema` (read in the 2020-12 model on a
-/// 2019-09 target) whose target the standalone, as a document of its own, fixes as a `$ref` (see
-/// the module docs), before [`SchemaGenerator::inline_subschema`] inlines it. Once inlined, a
-/// resource root of the enclosing document with `"$recursiveAnchor": true` is in every dynamic
-/// scope that reaches the standalone, so it would capture a `$recursiveRef` the standalone resolves
-/// to one of its own schemas; the `$ref` keeps that target wherever the standalone is written.
+/// 2019-09 target, or read as 2019-09 on another) whose target the standalone, as a document of
+/// its own, fixes as a `$ref` (see the module docs), before
+/// [`SchemaGenerator::inline_subschema`] inlines it. Once inlined, a resource root of the
+/// enclosing document with `"$recursiveAnchor": true` is in every dynamic scope that reaches the
+/// standalone, so it would capture a `$recursiveRef` the standalone resolves to one of its own
+/// schemas; the `$ref` keeps that target wherever the standalone is written.
+///
+/// With `own_scope` (a target other than 2019-09, where no enclosing schema reads
+/// `$recursiveAnchor`), only the standalone's anchors decide, along every path the enclosing
+/// document can enter it: through its root, or straight into a nested `$id` resource, which can
+/// then put itself in the dynamic scope before any ref it reaches. A `$recursiveRef` is fixed
+/// exactly when its initial target lacks `"$recursiveAnchor": true`; or the initial target is
+/// the only resource root with it and no ref leaves the standalone; or the standalone root is the
+/// only resource root with it and the ref sits outside every nested resource or points at the
+/// root, when it goes to the root (written `"$ref": "#"`). Any other one, such as one beside an
+/// anchored nested resource root that is not its initial target, is left dynamic.
 ///
 /// Returns the JSON Pointer in `schema` of every `$recursiveRef` left as written, whose target
 /// depends on the path that reaches it (or is outside the standalone): an enclosing root with
-/// the anchor captures each of them, so none can keep the standalone's target there.
+/// the anchor, or a path straight into a nested resource, gives each of them a target other than
+/// the standalone's.
 ///
 /// [`SchemaGenerator::inline_subschema`]: super::SchemaGenerator::inline_subschema
 pub(super) fn settle_standalone(
     schema: &mut JsonSchema,
+    own_scope: bool,
     errors: &mut Vec<ReverseCodeGenError>,
 ) -> Vec<String> {
     if !holds_recursive_ref(schema, &BTreeMap::new()) {
         return Vec::new();
     }
     let mut values: Vec<(String, Value)> = vec![(String::new(), to_json(&*schema))];
-    let (fixed, dynamic): (Vec<String>, Vec<String>) = partition_recursive_refs(&values);
+    let Partition {
+        mut fixed,
+        to_root,
+        dynamic,
+    } = partition_recursive_refs(&values, own_scope);
+    for pointer in &to_root {
+        if let Some(Value::Object(object)) = values[0].1.pointer_mut(pointer) {
+            object.insert("$recursiveRef".to_string(), Value::String("#".to_string()));
+        }
+    }
+    fixed.extend(to_root);
     if !write_as_refs(&mut values, fixed).is_empty()
         && let Some(settled) =
             read_back::<JsonSchema>(std::mem::take(&mut values[0].1), &*schema, errors)
@@ -238,13 +262,26 @@ impl Scope<'_> {
     }
 }
 
-/// The document pointers of the schemas in `values` whose `$recursiveRef` (a keyword where the
-/// schema is read as 2019-09) the document fixes to its initial target, then those of the
-/// others, whose target depends on the dynamic scope. Both empty when an `$id` there is no URI
-/// reference: the resources, and so the targets, are then unknown.
-fn partition_recursive_refs(values: &[(String, Value)]) -> (Vec<String>, Vec<String>) {
+/// The document pointers of the schemas holding a `$recursiveRef`, by where it resolves.
+#[derive(Default)]
+struct Partition {
+    /// Fixed to its initial target.
+    fixed: Vec<String>,
+    /// Fixed to the document root, though its initial target is another schema (only with
+    /// `own_scope`; see [`settle_standalone`]).
+    to_root: Vec<String>,
+    /// Dependent on the dynamic scope.
+    dynamic: Vec<String>,
+}
+
+/// Sorts the schemas in `values` whose `$recursiveRef` is a keyword (where the schema is read as
+/// 2019-09) into a [`Partition`]. With `own_scope`, no resource outside `values` reads
+/// `$recursiveAnchor`, and the document can also be entered straight at a nested resource (see
+/// [`settle_standalone`]). All empty when an `$id` there is no URI reference: the resources, and
+/// so the targets, are then unknown.
+fn partition_recursive_refs(values: &[(String, Value)], own_scope: bool) -> Partition {
     let Some(scope) = walk(values) else {
-        return (Vec::new(), Vec::new());
+        return Partition::default();
     };
     let root_anchored: bool = scope.anchored_roots.contains("");
     let Scope {
@@ -255,38 +292,53 @@ fn partition_recursive_refs(values: &[(String, Value)]) -> (Vec<String>, Vec<Str
         leaves,
         candidates,
     } = scope;
-    let (fixed, dynamic): (Vec<Candidate<'_>>, Vec<Candidate<'_>>) = candidates
-        .into_iter()
-        .partition(|(_, reference, index, base): &Candidate<'_>| {
-            let target: String =
-                match initial_target(reference, *index, base, &resources, &anchors_by_name) {
-                    Target::Unknown => return false,
-                    // The `$ref` dangles exactly as the `$recursiveRef`.
-                    Target::Dangling => return true,
-                    Target::At(target) => target,
-                };
-            let anchored: bool = match recursive_anchors.get(&target) {
-                Some(anchored) => *anchored,
-                None => match lookup(values, &target) {
-                    // A value the walk did not read as a schema: the anchor as written, which
-                    // at worst keeps a fixed `$recursiveRef` as written.
-                    Some(value) => has_recursive_anchor(value),
-                    None => return true,
-                },
+    let mut partition: Partition = Partition::default();
+    for (pointer, reference, index, base) in candidates {
+        let target: Option<String> =
+            match initial_target(reference, index, &base, &resources, &anchors_by_name) {
+                Target::Unknown => {
+                    partition.dynamic.push(pointer);
+                    continue;
+                }
+                // The `$ref` dangles exactly as the `$recursiveRef`.
+                Target::Dangling => None,
+                Target::At(target) => Some(target),
             };
-            !anchored
-                || target.is_empty() && root_anchored
-                || !leaves
-                    && !root_anchored
-                    && anchored_roots.iter().all(|root: &String| *root == target)
+        let anchored: bool = target.as_ref().is_some_and(|target: &String| {
+            match recursive_anchors.get(target) {
+                Some(anchored) => *anchored,
+                // A value the walk did not read as a schema: the anchor as written, which at
+                // worst keeps a fixed `$recursiveRef` as written. Nothing there dangles.
+                None => lookup(values, target).is_some_and(has_recursive_anchor),
+            }
         });
-    let pointers = |candidates: Vec<Candidate<'_>>| -> Vec<String> {
-        candidates
-            .into_iter()
-            .map(|(pointer, ..): Candidate<'_>| pointer)
-            .collect()
-    };
-    (pointers(fixed), pointers(dynamic))
+        let target: String = target.unwrap_or_default();
+        // Only the initial target can be an anchored resource in the dynamic scope.
+        let only_target_anchored: bool =
+            !leaves && !root_anchored && anchored_roots.iter().all(|root: &String| *root == target);
+        // The root is the only anchored resource: no nested resource puts an anchor in the
+        // dynamic scope before the ref.
+        let only_root_anchored: bool = root_anchored && anchored_roots.iter().all(String::is_empty);
+        // With `own_scope`, a ref in the root's resource has the root in every dynamic scope
+        // that reaches it, as the outermost (and only) anchored resource.
+        let to_root: bool = own_scope && index == 0 && only_root_anchored;
+        let fixed: bool = !anchored
+            || only_target_anchored
+            || target.is_empty()
+                && if own_scope {
+                    only_root_anchored
+                } else {
+                    root_anchored
+                };
+        if fixed {
+            partition.fixed.push(pointer);
+        } else if to_root {
+            partition.to_root.push(pointer);
+        } else {
+            partition.dynamic.push(pointer);
+        }
+    }
+    partition
 }
 
 /// Walks `values` read as the 2019-09 model, collecting its [`Scope`]; none when an `$id` is no

@@ -3149,8 +3149,7 @@ as a separate document.
   dropped location (refused schemas the target reads correctly); keeping the `$schema` as an embedded
   resource (needs a minted `$id`, an identifier no outer document chose). Deliberately not converted, so
   verdicts can differ from the source draft: a schema under a key no draft defines reached by `$ref`;
-  `format` that asserts in draft 4-7; draft 4's integer that rejects `1.0`; a 2019-09 `$recursiveRef` on a
-  2020-12 or OpenAPI 3.1 target (it resolves like `$ref`). A draft-04 standalone that its `id` makes a
+  `format` that asserts in draft 4-7; draft 4's integer that rejects `1.0`. A draft-04 standalone that its `id` makes a
   resource is kept as written.
 - **A standalone without `$schema` names its identifiers in the target's draft.** On a draft-04 target,
   `inline_subschema` first spells every draft-04 `id` of such a standalone as the model's `$id`, at any depth
@@ -3193,7 +3192,8 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
 - **Rewritten like `$ref`.** `$dynamicRef` and `$recursiveRef` first resolve exactly like `$ref`, so every ref
   walker treats the three alike: a pointer is rewritten into a hoisted entry or the `Inlined` body
   (`$recursiveRef: "#"` becomes `#/$defs/Inlined`), a plain name and refs inside nested resources stay.
-  `$recursiveRef` is a reference keyword only on a 2019-09 target; elsewhere it is left as written.
+  `$recursiveRef` is a reference keyword only on a 2019-09 target and in a standalone read as 2019-09;
+  elsewhere it is left as written.
 - **`$recursiveRef` becomes `$ref` wherever its target is fixed.** On 2019-09 an inlined body is no resource
   root, so its `$recursiveAnchor` does not end the dynamic scope, and a rewritten `$recursiveRef` does not
   read `"#"`, the one value 2019-09 defines it for. So a `$recursiveRef` whose target is fixed is written as
@@ -3206,6 +3206,24 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
   standalone as a document of its own (`settle_standalone`), since once inlined an anchored root of the
   enclosing document would capture a `$recursiveRef` the standalone resolves to its own resource. Any other
   `$recursiveRef` depends on the evaluation path and stays as written.
+- **Off 2019-09, a standalone read as 2019-09 settles its own `$recursiveRef`s.** On every other target
+  `$recursiveRef` is an unknown keyword, so one kept from a 2019-09 standalone applies nothing (or, in a
+  validator that resolves it anyway, goes to the document root). No schema outside the standalone reads
+  `$recursiveAnchor` there, so only the standalone's anchors decide, along every path the document can
+  enter it: through its root, or straight into a nested `$id` resource by its URI, which then puts itself
+  in the dynamic scope before any ref it reaches. So a `$recursiveRef` is fixed exactly when: its initial
+  target lacks `"$recursiveAnchor": true` (it goes there); or its initial target is the only resource root
+  with the anchor and no ref leaves the standalone (it goes there); or the standalone root is the only
+  resource root with the anchor and the ref sits outside every nested resource or points at the root (it
+  goes to the root, written `"$ref": "#"`). `settle_standalone` writes each fixed one as that `$ref`, which
+  the ref walkers then point at the inlined body. Any other one is `UnrepresentableKeyword` at its
+  standalone pointer, a correct error over a silently wrong schema: an anchored nested resource that is
+  not the initial target may enter the scope first (`m: {"$id": ".../n", "$recursiveAnchor": true,
+  "$ref": ".../r#/$defs/A"}` sends A's ref to `n`), so it errors even when nothing refs back. Reported once
+  per pointer however often the standalone is inlined; `OpenAPI` 3.0 reports it while converting, as every
+  unknown keyword. Rejected: `$dynamicRef` with a minted `$dynamicAnchor` on 2020-12 (invents a public anchor name, and draft 4-7 and `OpenAPI` 3.0 have no form anyway). A
+  standalone without `$schema` reads in the target's draft, and a 2019-09 resource keeps its `$schema`, so
+  both keep `$recursiveRef` as written.
 - **Errors where no form is faithful (2019-09).** A path-dependent `$recursiveRef` that an anchored resource
   root of the enclosing document can reach is `UnrepresentableKeyword`, reported once per pointer;
   reachability is per resource, so it may over-report but never misses a capture. Under a standalone root
