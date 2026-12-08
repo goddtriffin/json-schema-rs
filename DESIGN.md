@@ -3123,6 +3123,11 @@ as a separate document.
   Two different schemas declaring one anchor in a resource are `DuplicateAnchor`. Rejected: renaming the
   second anchor (an anchor is a public name an outside `$ref` may use, and it cannot say which copy it
   means); writing the first use in place and moving it out on a second use (the first is already written).
+- **Refs in raw keywords move with their schema.** Every walk that finds, rewrites or counts refs while
+  inlining reads raw extensions by the target's keyword table as well as 2020-12's (an embedded `$schema`'s
+  own table inside it), so a `$ref`, `$recursiveRef` or resource ref in an `additionalItems`, an `items` list
+  or `dependencies` that the target reads as a schema is rewritten like a typed one. Rejected: storing the
+  target on the scope (scopes are built by default, so a stale target would pass silently).
 - **An `$id` beside `$ref` in draft 4-7.** Those drafts ignore every `$ref` sibling, `$id` included, so it
   starts no resource. `inline_subschema` reads hand-written input in the dialect its own `$schema` names
   (or the nearest enclosing one), else the target's; where that is draft 4-7 it drops such `$id`s at any

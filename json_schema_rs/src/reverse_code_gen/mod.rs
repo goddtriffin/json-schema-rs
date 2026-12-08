@@ -1108,14 +1108,15 @@ impl SchemaGenerator {
         self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
+        let spec: Option<SpecVersion> = self.settings.target().spec_version();
         self.document
-            .settle_definitions(&mut body, &self.hand_written_ids);
+            .settle_definitions(&mut body, &self.hand_written_ids, spec);
         for (resource_body, scope) in self
             .resources
             .iter_mut()
             .filter_map(|resource| resource.built.as_mut())
         {
-            scope.settle_definitions(resource_body, &self.hand_written_ids);
+            scope.settle_definitions(resource_body, &self.hand_written_ids, spec);
         }
         let hand_written_resources: bool = self.hand_written_ids.len() > 1;
         let mut errors: Vec<ReverseCodeGenError> = std::mem::take(&mut self.errors);
@@ -1155,6 +1156,7 @@ impl SchemaGenerator {
                     model_path,
                     aliases,
                     &existing,
+                    spec,
                     &mut errors,
                 )
             } else {
@@ -1246,7 +1248,7 @@ impl SchemaGenerator {
         };
         let targets = |root: &JsonSchema, scope: &Scope| -> Vec<usize> {
             let (mut root, mut scope): (JsonSchema, Scope) = (root.clone(), scope.clone());
-            resource_refs(&mut root, &mut scope)
+            resource_refs(&mut root, &mut scope, self.settings.target().spec_version())
                 .into_iter()
                 .map(node)
                 .collect()
@@ -1305,13 +1307,14 @@ impl SchemaGenerator {
         let resolve = |reference: &str| -> Option<String> {
             (reference == SELF_RESOURCE_REF).then(|| "#".to_string())
         };
-        self.document.rewrite_refs(body, &resolve);
+        let target: Option<SpecVersion> = self.settings.target().spec_version();
+        self.document.rewrite_refs(body, target, &resolve);
         for (resource_body, scope) in self
             .resources
             .iter_mut()
             .filter_map(|resource| resource.built.as_mut())
         {
-            scope.rewrite_refs(resource_body, &resolve);
+            scope.rewrite_refs(resource_body, target, &resolve);
         }
     }
 
@@ -1327,6 +1330,7 @@ impl SchemaGenerator {
     ) -> (JsonSchema, BTreeMap<String, Schema>) {
         let converts: bool = target.needs_conversion();
         let draft_4_to_7: bool = is_draft_4_to_7(target);
+        let spec: Option<SpecVersion> = target.spec_version();
         let mut body: JsonSchema = body;
         let mut built: Vec<Option<(JsonSchema, Scope)>> = self
             .resources
@@ -1347,16 +1351,22 @@ impl SchemaGenerator {
             None => Some(bases.clone()),
         };
         let mut document: Scope = std::mem::take(&mut self.document);
-        self.merge_identical_resources(&mut built, &mut body, &mut document, root_uri.as_ref());
+        self.merge_identical_resources(
+            &mut built,
+            &mut body,
+            &mut document,
+            root_uri.as_ref(),
+            spec,
+        );
 
         let mut targets: Vec<BTreeSet<usize>> = built
             .iter_mut()
             .map(|entry| match entry {
-                Some((body, scope)) => resource_refs(body, scope),
+                Some((body, scope)) => resource_refs(body, scope, spec),
                 None => BTreeSet::new(),
             })
             .collect();
-        let document_targets: BTreeSet<usize> = resource_refs(&mut body, &mut document);
+        let document_targets: BTreeSet<usize> = resource_refs(&mut body, &mut document, spec);
         if let Some(root) = self.root_resource {
             targets[root].clone_from(&document_targets);
         }
@@ -1388,7 +1398,7 @@ impl SchemaGenerator {
                     }
                 }
             };
-            scope.rewrite_refs(&mut node_body, &resolve);
+            scope.rewrite_refs(&mut node_body, spec, &resolve);
             for (child_index, child) in nodes.iter().enumerate() {
                 if child.parent == Some(node_index) {
                     let finished_child: Option<JsonSchema> = finished[child_index].take();
@@ -1396,7 +1406,7 @@ impl SchemaGenerator {
                 }
             }
             finished[node_index] =
-                Some(scope.into_root_schema(node_body, converts, draft_4_to_7, errors));
+                Some(scope.into_root_schema(node_body, converts, draft_4_to_7, spec, errors));
         }
 
         let mut root_definitions: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1414,8 +1424,8 @@ impl SchemaGenerator {
                 NodeRef::RootDefinition(node) => Some(provisional_ref(root_definitions[node])),
             }
         };
-        document.rewrite_refs(&mut body, &resolve);
-        document.finish(body, path, aliases, existing, errors)
+        document.rewrite_refs(&mut body, spec, &resolve);
+        document.finish(body, path, aliases, existing, spec, errors)
     }
 
     /// Merges each resource into an earlier one (the document root first) whose `$id` resolves
@@ -1427,6 +1437,7 @@ impl SchemaGenerator {
         body: &mut JsonSchema,
         document: &mut Scope,
         root_uri: Option<&Placed>,
+        target: Option<SpecVersion>,
     ) {
         let Some(root_uri) = root_uri else {
             return;
@@ -1476,9 +1487,9 @@ impl SchemaGenerator {
                 (parse_resource_ref(reference)? == duplicate).then(|| resource_ref(kept))
             };
             for (entry_body, scope) in built.iter_mut().flatten() {
-                scope.rewrite_refs(entry_body, &resolve);
+                scope.rewrite_refs(entry_body, target, &resolve);
             }
-            document.rewrite_refs(body, &resolve);
+            document.rewrite_refs(body, target, &resolve);
         }
     }
 
@@ -2015,13 +2026,19 @@ impl SchemaGenerator {
             return None;
         }
         let mut all: usize = 0;
-        for_each_ref(object, false, &mut |_: &mut String| all += 1);
+        for_each_ref(object, target, false, &mut |_: &mut String| all += 1);
         let mut references: BTreeSet<String> = BTreeSet::new();
         let mut plain: usize = 0;
-        for_each_ref_of(object, false, &["$ref"], &mut |reference: &mut String| {
-            plain += 1;
-            references.insert(reference.clone());
-        });
+        for_each_ref_of(
+            object,
+            target,
+            false,
+            &["$ref"],
+            &mut |reference: &mut String| {
+                plain += 1;
+                references.insert(reference.clone());
+            },
+        );
         if plain != all {
             return None;
         }
@@ -2047,11 +2064,17 @@ impl SchemaGenerator {
             };
             rewritten.insert(reference, written);
         }
-        for_each_ref_of(object, false, &["$ref"], &mut |reference: &mut String| {
-            if let Some(written) = rewritten.get(reference.as_str()) {
-                reference.clone_from(written);
-            }
-        });
+        for_each_ref_of(
+            object,
+            target,
+            false,
+            &["$ref"],
+            &mut |reference: &mut String| {
+                if let Some(written) = rewritten.get(reference.as_str()) {
+                    reference.clone_from(written);
+                }
+            },
+        );
         Some(body)
     }
 
@@ -2085,8 +2108,13 @@ impl SchemaGenerator {
 
 impl Scope {
     /// Rewrites the provisional resource refs in `body` and in this scope's definitions.
-    fn rewrite_refs(&mut self, body: &mut JsonSchema, resolve: &impl Fn(&str) -> Option<String>) {
-        rewrite_refs(body, resolve);
+    fn rewrite_refs(
+        &mut self,
+        body: &mut JsonSchema,
+        target: Option<SpecVersion>,
+        resolve: &impl Fn(&str) -> Option<String>,
+    ) {
+        rewrite_refs(body, target, resolve);
         for reference in self.kept_resource_refs.values_mut() {
             if let Some(resolved) = resolve(reference) {
                 *reference = resolved;
@@ -2094,7 +2122,7 @@ impl Scope {
         }
         for definition in &mut self.definitions {
             if let Some(object) = definition.body.as_mut().and_then(Schema::as_object_mut) {
-                rewrite_refs(object, resolve);
+                rewrite_refs(object, target, resolve);
             }
         }
     }
@@ -2105,20 +2133,23 @@ impl Scope {
         &mut self,
         body: &mut JsonSchema,
         hand_written_ids: &repeated_resources::HandWrittenIds,
+        target: Option<SpecVersion>,
     ) {
-        self.merge_buffered_twins(body);
+        self.merge_buffered_twins(body, target);
         drop_unreferenced_definitions(
             &mut self.definitions,
             &self.flattened_copies,
             &self.buffered_copies,
             body,
+            target,
         );
-        while self.fall_back_on_clashing_anchors(body) {
+        while self.fall_back_on_clashing_anchors(body, target) {
             drop_unreferenced_definitions(
                 &mut self.definitions,
                 &self.flattened_copies,
                 &self.buffered_copies,
                 body,
+                target,
             );
         }
         self.name_buffered_twins();
@@ -2132,6 +2163,7 @@ impl Scope {
             &self.payload_definitions,
             hand_written_ids,
             body,
+            target,
         );
     }
 
@@ -2195,11 +2227,11 @@ impl Scope {
     /// Which twins merge is the greatest fixpoint: every twin is assumed merged, the bodies are
     /// compared under that assumption, and the twins that differ are dropped until none
     /// changes, so recursive types merge too.
-    fn merge_buffered_twins(&mut self, body: &mut JsonSchema) {
+    fn merge_buffered_twins(&mut self, body: &mut JsonSchema, target: Option<SpecVersion>) {
         let live = |definitions: &[Definition], index: usize| definitions[index].body.is_some();
         // A resource's twin referred to below its root has no counterpart under the resource's
         // own `$ref`, so it never merges.
-        let pointed_into: BTreeSet<usize> = self.pointed_into(body);
+        let pointed_into: BTreeSet<usize> = self.pointed_into(body, target);
         let mut pairs: BTreeMap<usize, (usize, Option<String>)> = self
             .buffered_twins
             .iter()
@@ -2223,7 +2255,7 @@ impl Scope {
             let read = |index: usize| -> Option<Schema> {
                 let mut body: Option<Schema> = self.definitions[index].body.clone();
                 if let Some(object) = body.as_mut().and_then(Schema::as_object_mut) {
-                    rewrite_refs(object, &resolve);
+                    rewrite_refs(object, target, &resolve);
                 }
                 body
             };
@@ -2246,7 +2278,7 @@ impl Scope {
         }
         if !pairs.is_empty() {
             let resolve = |reference: &str| -> Option<String> { resolver(&pairs, reference) };
-            self.rewrite_refs(body, &resolve);
+            self.rewrite_refs(body, target, &resolve);
             for &twin in pairs.keys() {
                 self.definitions[twin].body = None;
             }
@@ -2278,7 +2310,11 @@ impl Scope {
     }
 
     /// The definitions a provisional ref in `body` or a definition points below the root of.
-    fn pointed_into(&mut self, body: &mut JsonSchema) -> BTreeSet<usize> {
+    fn pointed_into(
+        &mut self,
+        body: &mut JsonSchema,
+        target: Option<SpecVersion>,
+    ) -> BTreeSet<usize> {
         let mut pointed_into: BTreeSet<usize> = BTreeSet::new();
         let mut note = |reference: &mut String| {
             if let Some((index, rest)) = parse_provisional_ref(reference)
@@ -2287,10 +2323,10 @@ impl Scope {
                 pointed_into.insert(index);
             }
         };
-        for_each_ref(body, false, &mut note);
+        for_each_ref(body, target, false, &mut note);
         for definition in &mut self.definitions {
             if let Some(object) = definition.body.as_mut().and_then(Schema::as_object_mut) {
-                for_each_ref(object, false, &mut note);
+                for_each_ref(object, target, false, &mut note);
             }
         }
         pointed_into
@@ -2306,7 +2342,11 @@ impl Scope {
     /// of every definition that is not a copy, and of the copies of the twins kept before it.
     /// A twin referred to below its root has no counterpart under the resource's `$ref`, so it
     /// is kept.
-    fn fall_back_on_clashing_anchors(&mut self, body: &mut JsonSchema) -> bool {
+    fn fall_back_on_clashing_anchors(
+        &mut self,
+        body: &mut JsonSchema,
+        spec: Option<SpecVersion>,
+    ) -> bool {
         let mut declared: BTreeMap<String, usize> = BTreeMap::new();
         if let Some(anchor) = plain_name_anchor(body) {
             declared.insert(anchor, usize::MAX);
@@ -2322,7 +2362,7 @@ impl Scope {
                 declared.entry(anchor).or_insert(index);
             }
         }
-        let pointed_into: BTreeSet<usize> = self.pointed_into(body);
+        let pointed_into: BTreeSet<usize> = self.pointed_into(body, spec);
         let mut fallback: Option<(usize, String)> = None;
         for (&twin, of) in &self.buffered_twins {
             let TwinOf::Resource { partner, .. } = of else {
@@ -2346,7 +2386,7 @@ impl Scope {
                 {
                     anchors.push((anchor, index));
                 }
-                for target in provisional_targets(object) {
+                for target in provisional_targets(object, spec) {
                     if target < self.definitions.len() && seen.insert(target) {
                         pending.push(target);
                     }
@@ -2378,7 +2418,7 @@ impl Scope {
         let from: String = provisional_ref(twin);
         let resolve =
             |reference: &str| -> Option<String> { (reference == from).then(|| partner.clone()) };
-        self.rewrite_refs(body, &resolve);
+        self.rewrite_refs(body, spec, &resolve);
         self.definitions[twin].body = None;
         true
     }
@@ -2417,6 +2457,7 @@ impl Scope {
         body: JsonSchema,
         converts: bool,
         draft_4_to_7: bool,
+        target: Option<SpecVersion>,
         errors: &mut Vec<ReverseCodeGenError>,
     ) -> JsonSchema {
         let mut existing: ExistingDefinitions = BTreeMap::new();
@@ -2438,6 +2479,7 @@ impl Scope {
                 ModelAliases::None
             },
             &existing,
+            target,
             errors,
         );
         if !definitions.is_empty() {
@@ -2483,12 +2525,13 @@ impl Scope {
         path: &str,
         aliases: ModelAliases,
         existing: &ExistingDefinitions,
+        target: Option<SpecVersion>,
         errors: &mut Vec<ReverseCodeGenError>,
     ) -> (JsonSchema, BTreeMap<String, Schema>) {
         let hand_written: HandWrittenContainers = HandWrittenContainers::of(&body, aliases);
         let mut definitions: Vec<Definition> = self.definitions;
         let mut canonical: Vec<usize> = (0..definitions.len()).collect();
-        merge_equal_hoisted_definitions(&mut definitions, &mut canonical, &mut body);
+        merge_equal_hoisted_definitions(&mut definitions, &mut canonical, &mut body, target);
         let marks: BTreeMap<usize, BTreeSet<usize>> =
             dynamic_anchors::region_marks(&self.regions, &canonical);
 
@@ -2522,16 +2565,16 @@ impl Scope {
                         return true;
                     };
                     if let Some(object) = resolved.as_object_mut() {
-                        rewrite_refs(object, &resolve);
+                        rewrite_refs(object, target, &resolve);
                         if aliases != ModelAliases::None {
-                            rewrite_refs_outside_resources(object, &alias);
+                            rewrite_refs_outside_resources(object, target, &alias);
                         }
                     }
                     let entry_value: std::borrow::Cow<'_, serde_json::Value> =
                         if aliases == ModelAliases::None {
                             std::borrow::Cow::Borrowed(&entry.value)
                         } else {
-                            entry.normalized_value(&alias)
+                            entry.normalized_value(target, &alias)
                         };
                     serde_json::to_value(&resolved).ok().as_ref() != Some(entry_value.as_ref())
                 })
@@ -2550,9 +2593,9 @@ impl Scope {
             Some(format!("{}{rest}", targets[index].as_deref()?))
         };
 
-        rewrite_refs(&mut body, &resolve);
+        rewrite_refs(&mut body, target, &resolve);
         if aliases != ModelAliases::None {
-            rewrite_refs_outside_nested_resources(&mut body, &alias);
+            rewrite_refs_outside_nested_resources(&mut body, target, &alias);
         }
         let mut defs: BTreeMap<String, Schema> = BTreeMap::new();
         for (index, definition) in definitions.into_iter().enumerate() {
@@ -2563,10 +2606,10 @@ impl Scope {
                 (final_names[index].clone(), definition.body)
             {
                 if let Some(object) = definition_body.as_object_mut() {
-                    rewrite_refs(object, &resolve);
+                    rewrite_refs(object, target, &resolve);
                     // A body that is itself a resource keeps its refs: they resolve against it.
                     if aliases != ModelAliases::None {
-                        rewrite_refs_outside_resources(object, &alias);
+                        rewrite_refs_outside_resources(object, target, &alias);
                     }
                     if let Some(regions) = marks.get(&index) {
                         dynamic_anchors::mark(object, regions);
@@ -2643,7 +2686,7 @@ impl Scope {
         // is; with them, the rewrite below finds the refs into the body itself.
         let keywords: &[&str] = inlined_reference_keywords(target);
         if !has_definitions
-            && !refers_to_own_body(&mut schema, keywords)
+            && !refers_to_own_body(&mut schema, target, keywords)
             && !declares_identifier(&mut schema, target)
         {
             schema.schema = None;
@@ -2695,6 +2738,7 @@ impl Scope {
         let rewrite = |schema: &mut JsonSchema, location: &[String]| {
             let inlined: Inlined<'_> = Inlined {
                 keywords,
+                target,
                 reading,
                 standalone: &standalone,
                 document: &document,
@@ -2838,13 +2882,23 @@ fn names_definition_container(pointer: &str) -> bool {
 /// Whether `schema`, a standalone schema without definitions, holds (outside nested resources) a
 /// same-document ref (one of `keywords`) into its own body: one that does not start in a
 /// definitions container.
-fn refers_to_own_body(schema: &mut JsonSchema, keywords: &[&str]) -> bool {
+fn refers_to_own_body(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    keywords: &[&str],
+) -> bool {
     let mut found: bool = false;
-    for_each_ref_of(schema, true, keywords, &mut |reference: &mut String| {
-        found = found
-            || same_document_pointer(reference)
-                .is_some_and(|pointer| !names_definition_container(&pointer));
-    });
+    for_each_ref_of(
+        schema,
+        target,
+        true,
+        keywords,
+        &mut |reference: &mut String| {
+            found = found
+                || same_document_pointer(reference)
+                    .is_some_and(|pointer| !names_definition_container(&pointer));
+        },
+    );
     found
 }
 
@@ -2853,6 +2907,8 @@ fn refers_to_own_body(schema: &mut JsonSchema, keywords: &[&str]) -> bool {
 struct Inlined<'a> {
     /// The reference keywords to rewrite (see [`inlined_reference_keywords`]).
     keywords: &'a [&'a str],
+    /// The target, whose keyword table says which raw keywords hold schemas.
+    target: Option<SpecVersion>,
     standalone: &'a JsonSchema,
     /// `standalone` as JSON, once read.
     document: &'a std::cell::OnceCell<serde_json::Value>,
@@ -2927,13 +2983,19 @@ fn rewrite_inlined_refs(
         );
     }
     if recursive {
-        static_recursive_refs_as_refs(schema, &is_static);
+        static_recursive_refs_as_refs(schema, inlined.target, &is_static);
     }
-    for_each_ref_of(schema, true, keywords, &mut |reference: &mut String| {
-        if let Some(resolved) = resolve(reference) {
-            *reference = resolved;
-        }
-    });
+    for_each_ref_of(
+        schema,
+        inlined.target,
+        true,
+        keywords,
+        &mut |reference: &mut String| {
+            if let Some(resolved) = resolve(reference) {
+                *reference = resolved;
+            }
+        },
+    );
 }
 
 /// Writes each `$recursiveRef` in `schema` (outside nested resources) whose value `is_static`
@@ -2943,15 +3005,22 @@ fn rewrite_inlined_refs(
 /// instances (2019-09 §8.2.4.2.1). A raw `allOf` that is not an array is no subschema list, so
 /// a `$recursiveRef` beside it stays as written. Raw (extension) subschemas are found as
 /// [`for_each_ref`] finds them.
-fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&str) -> bool) {
-    let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+fn static_recursive_refs_as_refs(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    is_static: &impl Fn(&str) -> bool,
+) {
+    let top: Reading = Reading {
+        dialect: target.map(Dialect::for_spec_version),
+        tables: anchors::Tables::for_model(target),
+    };
     let static_ref = |value: Option<&serde_json::Value>| -> bool {
         value
             .and_then(serde_json::Value::as_str)
             .is_some_and(is_static)
     };
-    let mut stack: Vec<RefNode<'_>> = vec![RefNode::Typed(schema)];
-    while let Some(node) = stack.pop() {
+    let mut stack: Vec<(RefNode<'_>, Reading)> = vec![(RefNode::Typed(schema), top)];
+    while let Some((node, parent)) = stack.pop() {
         match node {
             RefNode::Typed(current) => {
                 if resource_uri::is_resource(current) {
@@ -2973,11 +3042,16 @@ fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&s
                             })));
                     }
                 }
+                let reading: Reading = Reading::of_typed(current, parent);
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
-                    push_raw_subschemas(dialect, keyword, value, &mut stack);
+                    push_raw_by_tables(reading, keyword, value, &mut stack);
                 }
-                stack.extend(subschemas.into_iter().map(RefNode::Typed));
+                stack.extend(
+                    subschemas
+                        .into_iter()
+                        .map(|child: &mut JsonSchema| (RefNode::Typed(child), reading)),
+                );
             }
             RefNode::Raw(value) => {
                 let serde_json::Value::Object(object) = value else {
@@ -2993,8 +3067,9 @@ fn static_recursive_refs_as_refs(schema: &mut JsonSchema, is_static: &impl Fn(&s
                 if static_ref(object.get("$recursiveRef")) {
                     recursive_ref_as_ref(object);
                 }
+                let reading: Reading = Reading::of_raw(object, parent);
                 for (keyword, value) in object.iter_mut() {
-                    push_raw_subschemas(dialect, keyword, value, &mut stack);
+                    push_raw_by_tables(reading, keyword, value, &mut stack);
                 }
             }
         }
@@ -3280,13 +3355,14 @@ impl ExistingEntry {
     /// The entry's JSON with its `#/definitions/G` refs rewritten by `alias`.
     fn normalized_value(
         &self,
+        target: Option<SpecVersion>,
         alias: &impl Fn(&str) -> Option<String>,
     ) -> std::borrow::Cow<'_, serde_json::Value> {
         let Some(Schema::Object(object)) = &self.schema else {
             return std::borrow::Cow::Borrowed(&self.value);
         };
         let mut rewritten: JsonSchema = (**object).clone();
-        rewrite_refs_outside_resources(&mut rewritten, alias);
+        rewrite_refs_outside_resources(&mut rewritten, target, alias);
         serde_json::to_value(&rewritten).map_or(
             std::borrow::Cow::Borrowed(&self.value),
             std::borrow::Cow::Owned,
@@ -4088,7 +4164,11 @@ fn parse_resource_ref(reference: &str) -> Option<usize> {
 }
 
 /// The resources that the provisional refs in `body` and `scope`'s definitions name.
-fn resource_refs(body: &mut JsonSchema, scope: &mut Scope) -> BTreeSet<usize> {
+fn resource_refs(
+    body: &mut JsonSchema,
+    scope: &mut Scope,
+    target: Option<SpecVersion>,
+) -> BTreeSet<usize> {
     let mut found: BTreeSet<usize> = scope
         .kept_resource_refs
         .iter()
@@ -4103,7 +4183,7 @@ fn resource_refs(body: &mut JsonSchema, scope: &mut Scope) -> BTreeSet<usize> {
             .filter_map(|definition| definition.body.as_mut().and_then(Schema::as_object_mut)),
     );
     for root in roots {
-        for_each_ref(root, false, &mut |reference: &mut String| {
+        for_each_ref(root, target, false, &mut |reference: &mut String| {
             if let Some(index) = parse_resource_ref(reference) {
                 found.insert(index);
             }
@@ -4232,6 +4312,7 @@ fn drop_unreferenced_definitions(
     flattened_copies: &BTreeSet<usize>,
     buffered_copies: &BTreeSet<usize>,
     body: &mut JsonSchema,
+    spec: Option<SpecVersion>,
 ) {
     let mut kept: Vec<bool> = definitions
         .iter_mut()
@@ -4264,10 +4345,10 @@ fn drop_unreferenced_definitions(
     if kept.iter().all(|&kept| kept) {
         return;
     }
-    let mut pending: Vec<usize> = provisional_targets(body);
+    let mut pending: Vec<usize> = provisional_targets(body, spec);
     for (definition, &kept) in definitions.iter_mut().zip(&kept) {
         if kept && let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
-            pending.extend(provisional_targets(schema));
+            pending.extend(provisional_targets(schema, spec));
         }
     }
     while let Some(index) = pending.pop() {
@@ -4280,7 +4361,7 @@ fn drop_unreferenced_definitions(
             .as_mut()
             .and_then(Schema::as_object_mut)
         {
-            pending.extend(provisional_targets(schema));
+            pending.extend(provisional_targets(schema, spec));
         }
     }
     for (definition, kept) in definitions.iter_mut().zip(kept) {
@@ -4299,6 +4380,7 @@ fn write_payloads_in_place(
     payloads: &BTreeSet<usize>,
     hand_written_ids: &repeated_resources::HandWrittenIds,
     body: &mut JsonSchema,
+    target: Option<SpecVersion>,
 ) {
     if payloads.is_empty() {
         return;
@@ -4313,7 +4395,7 @@ fn write_payloads_in_place(
             .iter_mut()
             .filter_map(|definition| definition.body.as_mut()?.as_object_mut()),
     ) {
-        for index in provisional_targets(schema) {
+        for index in provisional_targets(schema, target) {
             uses[index] += 1;
         }
     }
@@ -4427,9 +4509,9 @@ fn written_in_place(
 }
 
 /// The definitions the provisional refs ([`provisional_ref`]) in `schema` name, at any depth.
-fn provisional_targets(schema: &mut JsonSchema) -> Vec<usize> {
+fn provisional_targets(schema: &mut JsonSchema, target: Option<SpecVersion>) -> Vec<usize> {
     let mut found: Vec<usize> = Vec::new();
-    for_each_ref(schema, false, &mut |reference: &mut String| {
+    for_each_ref(schema, target, false, &mut |reference: &mut String| {
         if let Some((index, _)) = parse_provisional_ref(reference) {
             found.push(index);
         }
@@ -4439,8 +4521,12 @@ fn provisional_targets(schema: &mut JsonSchema) -> Vec<usize> {
 
 /// Replaces every reference ([`REFERENCE_KEYWORDS`]) in `schema` (at any depth) for which
 /// `resolve` returns a new value.
-fn rewrite_refs(schema: &mut JsonSchema, resolve: &impl Fn(&str) -> Option<String>) {
-    for_each_ref(schema, false, &mut |reference: &mut String| {
+fn rewrite_refs(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    resolve: &impl Fn(&str) -> Option<String>,
+) {
+    for_each_ref(schema, target, false, &mut |reference: &mut String| {
         if let Some(resolved) = resolve(reference) {
             *reference = resolved;
         }
@@ -4452,9 +4538,10 @@ fn rewrite_refs(schema: &mut JsonSchema, resolve: &impl Fn(&str) -> Option<Strin
 /// its `$ref`s resolve against that resource, not the schema being rewritten.
 fn rewrite_refs_outside_resources(
     schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
     resolve: &impl Fn(&str) -> Option<String>,
 ) {
-    for_each_ref(schema, true, &mut |reference: &mut String| {
+    for_each_ref(schema, target, true, &mut |reference: &mut String| {
         if let Some(resolved) = resolve(reference) {
             *reference = resolved;
         }
@@ -4465,38 +4552,12 @@ fn rewrite_refs_outside_resources(
 /// its own `$id` does not hide it, only the `$id` of a subschema does.
 fn rewrite_refs_outside_nested_resources(
     schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
     resolve: &impl Fn(&str) -> Option<String>,
 ) {
     let id: Option<String> = schema.id.take();
-    rewrite_refs_outside_resources(schema, resolve);
+    rewrite_refs_outside_resources(schema, target, resolve);
     schema.id = id;
-}
-
-/// Pushes the subschemas a raw `keyword: value` holds, per `dialect`'s keyword table.
-fn push_raw_subschemas<'a>(
-    dialect: Dialect,
-    keyword: &str,
-    value: &'a mut serde_json::Value,
-    stack: &mut Vec<RefNode<'a>>,
-) {
-    let Some(position) = dialect.keyword(keyword).and_then(|k| k.subschemas) else {
-        return;
-    };
-    match (position, value) {
-        (
-            SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
-            serde_json::Value::Array(items),
-        ) => {
-            stack.extend(items.iter_mut().map(RefNode::Raw));
-        }
-        (SubschemaPosition::Map, serde_json::Value::Object(map)) => {
-            stack.extend(map.values_mut().map(RefNode::Raw));
-        }
-        (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, value) => {
-            stack.push(RefNode::Raw(value));
-        }
-        _ => {}
-    }
 }
 
 /// The dialect a schema is read in while [`drop_ids_beside_refs`] walks it (none under an
@@ -4696,34 +4757,42 @@ fn inlined_reference_keywords(target: Option<SpecVersion>) -> &'static [&'static
 
 /// Calls `visit` on every reference ([`REFERENCE_KEYWORDS`]: `$ref`, `$dynamicRef`,
 /// `$recursiveRef`) in `schema` at any depth, through typed subschemas and through the subschema
-/// keywords (per the 2020-12 keyword table) of its raw `extensions` values. With
-/// `skip_resources`, a subschema that is a resource ([`resource_uri::starts_resource`]) and
-/// everything inside it is not visited.
+/// keywords of its raw `extensions` values, found as [`drop_ids_beside_refs`] finds them: by
+/// [`anchors::Tables`] for `target` (the 2020-12 model's table, then the target's:
+/// `additionalItems`, the array form of `items`, `dependencies`), or by an embedded `$schema`'s
+/// own table. The converter writes those raw keywords as they are, so on a target that reads
+/// them as schemas their refs are refs. With `skip_resources`, a subschema that is a resource
+/// ([`resource_uri::starts_resource`]) and everything inside it is not visited.
 fn for_each_ref(
     schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
     skip_resources: bool,
     visit: &mut impl FnMut(&mut String),
 ) {
-    for_each_ref_of(schema, skip_resources, &REFERENCE_KEYWORDS, visit);
+    for_each_ref_of(schema, target, skip_resources, &REFERENCE_KEYWORDS, visit);
 }
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
 ///
-/// The value of an unknown keyword (one 2020-12 does not define) is read only for the
-/// generator's own refs (provisional and resource refs): [`SchemaGenerator::inline_subschema`]
-/// writes them into the schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so
-/// they resolve and keep their definitions alive like any other. A ref a user wrote there may
-/// be data, so it is not visited.
+/// The value of an unknown keyword (one neither table reads as subschemas and 2020-12 does not
+/// define) is read only for the generator's own refs (provisional and resource refs):
+/// [`SchemaGenerator::inline_subschema`] writes them into the schemas there that a ref reaches
+/// (see [`inlined_unknown_keywords`]), so they resolve and keep their definitions alive like any
+/// other. A ref a user wrote there may be data, so it is not visited.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
     skip_resources: bool,
     keywords: &[&str],
     visit: &mut impl FnMut(&mut String),
 ) {
-    let dialect: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
-    let mut stack: Vec<RefNode<'_>> = vec![RefNode::Typed(schema)];
+    let top: Reading = Reading {
+        dialect: target.map(Dialect::for_spec_version),
+        tables: anchors::Tables::for_model(target),
+    };
+    let mut stack: Vec<(RefNode<'_>, Reading)> = vec![(RefNode::Typed(schema), top)];
     let mut unknown: Vec<&mut serde_json::Value> = Vec::new();
-    while let Some(node) = stack.pop() {
+    while let Some((node, parent)) = stack.pop() {
         match node {
             RefNode::Typed(current) => {
                 if skip_resources && resource_uri::is_resource(current) {
@@ -4732,19 +4801,24 @@ fn for_each_ref_of(
                 if let Some(reference) = current.ref_.as_mut() {
                     visit(reference);
                 }
+                let reading: Reading = Reading::of_typed(current, parent);
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
-                    if keywords.contains(&keyword.as_str()) {
-                        if let serde_json::Value::String(reference) = value {
-                            visit(reference);
-                        }
-                    } else if dialect.keyword(keyword).is_none() {
-                        unknown.push(value);
-                    } else {
-                        push_raw_subschemas(dialect, keyword, value, &mut stack);
-                    }
+                    visit_raw_keyword(
+                        reading,
+                        keywords,
+                        keyword,
+                        value,
+                        &mut stack,
+                        &mut unknown,
+                        visit,
+                    );
                 }
-                stack.extend(subschemas.into_iter().map(RefNode::Typed));
+                stack.extend(
+                    subschemas
+                        .into_iter()
+                        .map(|child: &mut JsonSchema| (RefNode::Typed(child), reading)),
+                );
             }
             RefNode::Raw(value) => {
                 let serde_json::Value::Object(object) = value else {
@@ -4758,16 +4832,17 @@ fn for_each_ref_of(
                 {
                     continue;
                 }
+                let reading: Reading = Reading::of_raw(object, parent);
                 for (keyword, value) in object.iter_mut() {
-                    if keywords.contains(&keyword.as_str()) {
-                        if let serde_json::Value::String(reference) = value {
-                            visit(reference);
-                        }
-                    } else if dialect.keyword(keyword).is_none() {
-                        unknown.push(value);
-                    } else {
-                        push_raw_subschemas(dialect, keyword, value, &mut stack);
-                    }
+                    visit_raw_keyword(
+                        reading,
+                        keywords,
+                        keyword,
+                        value,
+                        &mut stack,
+                        &mut unknown,
+                        visit,
+                    );
                 }
             }
         }
@@ -4802,6 +4877,29 @@ fn for_each_ref_of(
             serde_json::Value::Array(items) => unknown.extend(items.iter_mut()),
             _ => {}
         }
+    }
+}
+
+/// Reads the raw `keyword: value` of a schema read as `reading` for [`for_each_ref_of`]: visits it
+/// when it is one of `keywords`, pushes the subschemas it holds where `reading`'s tables say, and
+/// queues it in `unknown` when 2020-12 does not define it either.
+fn visit_raw_keyword<'a>(
+    reading: Reading,
+    keywords: &[&str],
+    keyword: &str,
+    value: &'a mut serde_json::Value,
+    stack: &mut Vec<(RefNode<'a>, Reading)>,
+    unknown: &mut Vec<&'a mut serde_json::Value>,
+    visit: &mut impl FnMut(&mut String),
+) {
+    if keywords.contains(&keyword) {
+        if let serde_json::Value::String(reference) = value {
+            visit(reference);
+        }
+    } else if reading.tables.position(keyword).is_some() {
+        push_raw_by_tables(reading, keyword, value, stack);
+    } else if reading.tables.own.keyword(keyword).is_none() {
+        unknown.push(value);
     }
 }
 
@@ -4956,6 +5054,7 @@ fn merge_equal_hoisted_definitions(
     definitions: &mut [Definition],
     canonical: &mut [usize],
     body: &mut JsonSchema,
+    spec: Option<SpecVersion>,
 ) {
     let has_hoisted: bool = definitions
         .iter()
@@ -4963,7 +5062,7 @@ fn merge_equal_hoisted_definitions(
     if !has_hoisted {
         return;
     }
-    let mut classes: EqualBodies<'_> = EqualBodies::new(definitions);
+    let mut classes: EqualBodies<'_> = EqualBodies::new(definitions, spec);
     let mut queue: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = (0..definitions.len())
         .filter(|&index| classes.is_live_hoisted(index))
         .map(std::cmp::Reverse)
@@ -4993,10 +5092,10 @@ fn merge_equal_hoisted_definitions(
         }
         (at != index).then(|| format!("{}{rest}", provisional_ref(at)))
     };
-    rewrite_refs(body, &resolve);
+    rewrite_refs(body, spec, &resolve);
     for definition in definitions.iter_mut() {
         if let Some(definition_body) = definition.body.as_mut().and_then(Schema::as_object_mut) {
-            rewrite_refs(definition_body, &resolve);
+            rewrite_refs(definition_body, spec, &resolve);
         }
     }
 }
@@ -5129,7 +5228,7 @@ fn shape_hash(shape: &Schema) -> u64 {
 }
 
 impl<'a> EqualBodies<'a> {
-    fn new(definitions: &'a [Definition]) -> Self {
+    fn new(definitions: &'a [Definition], target: Option<SpecVersion>) -> Self {
         let count: usize = definitions.len();
         let mut classes: Self = Self {
             definitions,
@@ -5153,7 +5252,7 @@ impl<'a> EqualBodies<'a> {
             let mut shape: Schema = body.clone();
             let mut names: Vec<RefName> = Vec::new();
             if let Some(object) = shape.as_object_mut() {
-                for_each_ref(object, false, &mut |reference: &mut String| {
+                for_each_ref(object, target, false, &mut |reference: &mut String| {
                     let Some((name, rest)) = parse_provisional_ref(reference)
                         .filter(|&(name, _): &(usize, &str)| name < count)
                     else {
@@ -5911,6 +6010,7 @@ mod tests {
         scope.settle_definitions(
             &mut body,
             &super::repeated_resources::HandWrittenIds::default(),
+            None,
         );
         let expected: Vec<(bool, super::DefinitionIdentity, &str)> = vec![
             (false, super::DefinitionIdentity::Type("x".to_string()), "X"),
@@ -5962,6 +6062,7 @@ mod tests {
         scope.settle_definitions(
             &mut body,
             &super::repeated_resources::HandWrittenIds::default(),
+            None,
         );
         let names: Vec<String> = scope
             .definitions
@@ -7881,6 +7982,7 @@ mod tests {
             definitions: &mut [Definition],
             canonical: &mut [usize],
             body: &mut JsonSchema,
+            spec: Option<crate::json_schema::SpecVersion>,
         ) {
             loop {
                 let mut merge: Option<(usize, usize)> = None;
@@ -7921,12 +8023,12 @@ mod tests {
                     let (index, rest): (usize, &str) = parse_provisional_ref(reference)?;
                     (index == duplicate).then(|| format!("{}{rest}", provisional_ref(target)))
                 };
-                rewrite_refs(body, &resolve);
+                rewrite_refs(body, spec, &resolve);
                 for definition in definitions.iter_mut() {
                     if let Some(definition_body) =
                         definition.body.as_mut().and_then(Schema::as_object_mut)
                     {
-                        rewrite_refs(definition_body, &resolve);
+                        rewrite_refs(definition_body, spec, &resolve);
                     }
                 }
             }
@@ -7938,12 +8040,17 @@ mod tests {
         fn merged(
             definitions: &[Definition],
             body: &JsonSchema,
-            merge: fn(&mut [Definition], &mut [usize], &mut JsonSchema),
+            merge: fn(
+                &mut [Definition],
+                &mut [usize],
+                &mut JsonSchema,
+                Option<crate::json_schema::SpecVersion>,
+            ),
         ) -> Merged {
             let mut definitions: Vec<Definition> = definitions.to_vec();
             let mut body: JsonSchema = body.clone();
             let mut canonical: Vec<usize> = (0..definitions.len()).collect();
-            merge(&mut definitions, &mut canonical, &mut body);
+            merge(&mut definitions, &mut canonical, &mut body, None);
             let bodies: Vec<Option<String>> = definitions
                 .iter()
                 .map(|definition: &Definition| {
@@ -29372,5 +29479,279 @@ mod tests {
             serde_json::json!({}),
         );
         assert_eq!(expected, actual);
+    }
+
+    // --- A ref inside a raw keyword an older target reads as a schema moves with the standalone ---
+
+    /// A standalone with `B` in `container` whose one `prefixItems` entry is `entry`.
+    fn prefix_items_entry_standalone(
+        container: &str,
+        b: serde_json::Value,
+        entry: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut definitions: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        definitions.insert("B".to_string(), b);
+        let mut standalone: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        standalone.insert(
+            "prefixItems".to_string(),
+            serde_json::Value::Array(vec![entry]),
+        );
+        standalone.insert(
+            container.to_string(),
+            serde_json::Value::Object(definitions),
+        );
+        serde_json::Value::Object(standalone)
+    }
+
+    /// For each of [`UNKNOWN_KEYWORD_TARGETS`]: no ref dangles, and a target before 2020-12 gives
+    /// `draft`.
+    fn resolving_with_draft_verdicts(draft: &[bool]) -> Vec<DanglingAndVerdicts> {
+        UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let verdicts: Vec<bool> =
+                    if dialect.spec_version() == Some(SpecVersion::Draft202012) {
+                        Vec::new()
+                    } else {
+                        draft.to_vec()
+                    };
+                ([Vec::new(), Vec::new()], verdicts)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_in_a_raw_items_list_under_prefix_items_resolves_on_every_target() {
+        let expected: [Vec<DanglingAndVerdicts>; 2] =
+            [true, true].map(|_| resolving_with_draft_verdicts(&[true, false]));
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!([["s"]]), serde_json::json!([[1]])];
+        let actual: [Vec<DanglingAndVerdicts>; 2] = ["definitions", "$defs"].map(|container| {
+            dangling_refs_and_draft_verdicts(
+                &prefix_items_entry_standalone(
+                    container,
+                    serde_json::json!({"type": "string"}),
+                    serde_json::json!({"items": [{"$ref": format!("#/{container}/B")}]}),
+                ),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_in_a_raw_additional_items_under_prefix_items_resolves_on_every_target() {
+        let expected: [Vec<DanglingAndVerdicts>; 2] =
+            [true, true].map(|_| resolving_with_draft_verdicts(&[true, false]));
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!([[1, "s"]]), serde_json::json!([[1, 1]])];
+        let actual: [Vec<DanglingAndVerdicts>; 2] = ["definitions", "$defs"].map(|container| {
+            dangling_refs_and_draft_verdicts(
+                &prefix_items_entry_standalone(
+                    container,
+                    serde_json::json!({"type": "string"}),
+                    serde_json::json!({
+                        "items": [true],
+                        "additionalItems": {"$ref": format!("#/{container}/B")}
+                    }),
+                ),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_in_raw_dependencies_under_prefix_items_resolves_on_every_target() {
+        let expected: [Vec<DanglingAndVerdicts>; 2] =
+            [true, true].map(|_| resolving_with_draft_verdicts(&[true, false]));
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!([{"x": 1, "y": 1}]),
+            serde_json::json!([{"x": 1}]),
+        ];
+        let actual: [Vec<DanglingAndVerdicts>; 2] = ["definitions", "$defs"].map(|container| {
+            dangling_refs_and_draft_verdicts(
+                &prefix_items_entry_standalone(
+                    container,
+                    serde_json::json!({"required": ["y"]}),
+                    serde_json::json!({"dependencies": {"x": {"$ref": format!("#/{container}/B")}}}),
+                ),
+                &instances,
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// The ref names the nested resource's own `C`, so it stays as it is; `B` beside it moves.
+    #[test]
+    fn a_ref_in_a_raw_items_list_of_a_nested_resource_resolves_on_every_target() {
+        let expected: Vec<DanglingAndVerdicts> = resolving_with_draft_verdicts(&[true, false]);
+        let standalone: serde_json::Value = serde_json::json!({
+            "definitions": {"B": {"type": "string"}},
+            "prefixItems": [
+                {
+                    "$id": "https://example.com/nested",
+                    "definitions": {"C": {"type": "integer"}},
+                    "items": [{"$ref": "#/definitions/C"}]
+                },
+                {"items": [{"$ref": "#/definitions/B"}]}
+            ]
+        });
+        let actual: Vec<DanglingAndVerdicts> = dangling_refs_and_draft_verdicts(
+            &standalone,
+            &[
+                serde_json::json!([[1], ["s"]]),
+                serde_json::json!([["s"], ["s"]]),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `#f` entry is a plain-name anchor of the standalone, so its ref resolves against it.
+    #[test]
+    fn a_ref_in_an_items_list_beside_a_fragment_only_id_resolves_on_every_target() {
+        let expected: Vec<DanglingAndVerdicts> = resolving_with_draft_verdicts(&[true, false]);
+        let standalone: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {"B": {"type": "string"}},
+            "items": [{"$id": "#f", "items": [true], "additionalItems": {"$ref": "#/definitions/B"}}]
+        });
+        let actual: Vec<DanglingAndVerdicts> = dangling_refs_and_draft_verdicts(
+            &standalone,
+            &[serde_json::json!([[1, "s"]]), serde_json::json!([[1, 1]])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Two standalones each name a different `B`; each raw ref keeps its own.
+    #[test]
+    fn refs_in_raw_items_lists_of_two_standalones_with_clashing_definitions_resolve_on_every_target()
+     {
+        let expected: Vec<DanglingAndVerdicts> =
+            resolving_with_draft_verdicts(&[true, false, false]);
+        let standalone = |b: &str| -> JsonSchema {
+            serde_json::from_value(serde_json::json!({
+                "definitions": {"B": {"type": b}},
+                "prefixItems": [{"items": [{"$ref": "#/definitions/B"}]}]
+            }))
+            .expect("a schema")
+        };
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!({"s": [["x"]], "t": [[1]]}),
+            serde_json::json!({"s": [[1]], "t": [[1]]}),
+            serde_json::json!({"s": [["x"]], "t": [["x"]]}),
+        ];
+        let actual: Vec<DanglingAndVerdicts> = UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(*dialect));
+                let s: JsonSchema = generator.inline_subschema(standalone("string"));
+                let t: JsonSchema = generator.inline_subschema(standalone("integer"));
+                let generated: GeneratedSchema = generator
+                    .into_root_schema(object_schema(&[("s", s), ("t", t)]))
+                    .expect("generated");
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let document: serde_json::Value = generated.to_value();
+                let verdicts: Vec<bool> =
+                    if dialect.spec_version() == Some(SpecVersion::Draft202012) {
+                        Vec::new()
+                    } else {
+                        instances
+                            .iter()
+                            .map(|instance| instance_is_valid(&document, instance))
+                            .collect()
+                    };
+                ([dangling_refs(&model), dangling_refs(&document)], verdicts)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The model is 2020-12, which reads neither `additionalItems` nor an `items` list, so only
+    /// the standalone and the document are compared.
+    #[test]
+    fn a_recursive_ref_in_a_raw_additional_items_keeps_the_standalones_verdicts_on_2019_09() {
+        let expected: ([Vec<String>; 2], [Vec<bool>; 2]) = (
+            [Vec::new(), Vec::new()],
+            [vec![true, false], vec![true, false]],
+        );
+        let standalone: serde_json::Value = serde_json::json!({
+            "$defs": {"A": {"items": [{"type": "integer"}]}},
+            "type": "array",
+            "items": [{"type": "integer"}, {"type": "string"}],
+            "additionalItems": {"$recursiveRef": "#"}
+        });
+        let instances: [serde_json::Value; 2] = [
+            serde_json::json!([1, "a", [1, "b"]]),
+            serde_json::json!([1, "a", [1, 2]]),
+        ];
+        let mut own: serde_json::Value = standalone.clone();
+        own["$schema"] = serde_json::Value::String(SCHEMA_2019_09.to_string());
+        let generated: GeneratedSchema =
+            inlined_beside_root_property(TargetDialect::Draft201909, standalone);
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: serde_json::Value = generated.to_value();
+        let actual: ([Vec<String>; 2], [Vec<bool>; 2]) = (
+            [dangling_refs(&model), dangling_refs(&document)],
+            [
+                instances
+                    .iter()
+                    .map(|instance| instance_is_valid(&own, instance))
+                    .collect(),
+                instances
+                    .iter()
+                    .map(|instance| {
+                        instance_is_valid(&document, &serde_json::json!({"s": instance}))
+                    })
+                    .collect(),
+            ],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$id` type `T3` whose raw `dependencies` holds the ref to resource `T2` in an `items`
+    /// list: `T2` is embedded and the ref resolves to it.
+    #[test]
+    fn a_resource_ref_in_a_raw_items_list_resolves_on_2019_09() {
+        let expected: ([Vec<String>; 2], Vec<bool>) = ([Vec::new(), Vec::new()], vec![true, false]);
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft201909));
+        let mut t3: JsonSchema = JsonSchema::default();
+        let t2_ref: serde_json::Value = serde_json::to_value(generator.resource_subschema(
+            "a::T2",
+            "T2",
+            "https://example.com/t2",
+            |_| JsonSchema {
+                id: Some("https://example.com/t2".to_string()),
+                ..object_schema(&[("v", string_schema())])
+            },
+        ))
+        .expect("json");
+        t3.extensions.insert(
+            "dependencies".to_string(),
+            serde_json::json!({"x": {"properties": {"y": {"items": [true, t2_ref]}}}}),
+        );
+        let t3_resource: JsonSchema =
+            generator.resource_subschema("a::T3", "T3", "https://example.com/t3", |_| JsonSchema {
+                id: Some("https://example.com/t3".to_string()),
+                ..t3
+            });
+        let generated: GeneratedSchema = generator
+            .into_root_schema(object_schema(&[("t", t3_resource)]))
+            .expect("generated");
+        let model: serde_json::Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: serde_json::Value = generated.to_value();
+        let actual: ([Vec<String>; 2], Vec<bool>) = (
+            [dangling_refs(&model), dangling_refs(&document)],
+            [
+                serde_json::json!({"t": {"x": 1, "y": [1, {"v": "s"}]}}),
+                serde_json::json!({"t": {"x": 1, "y": [1, {"v": 1}]}}),
+            ]
+            .iter()
+            .map(|instance| instance_is_valid(&document, instance))
+            .collect(),
+        );
+        assert_eq!(expected, actual, "{document}");
     }
 }
