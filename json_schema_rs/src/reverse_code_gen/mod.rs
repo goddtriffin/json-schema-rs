@@ -1735,10 +1735,18 @@ impl SchemaGenerator {
     /// refs follow what moved. A ref to a dropped location that holds no schema is a
     /// [`ReverseCodeGenError::UnrepresentableKeyword`] when the document is finished. Without
     /// `$schema`, or under one this crate does not know, the schema is read in the target's
-    /// draft. On a draft-04 target a schema without `$schema` reads draft 4's `id` as its
-    /// identifier, at any depth, naming its resources and anchors; `$id` also names them there,
-    /// as in the model.
+    /// draft. There, on a draft 4-7 or 2019-09 target, an array `items` (at any
+    /// depth, nested resources included, outside one with its own `$schema`) becomes
+    /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
+    /// the model reads the tuple as the target does. On a draft-04 target a schema without
+    /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
+    /// anchors; `$id` also names them there, as in the model.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
+        let read_in_target_draft: bool = schema
+            .schema
+            .as_deref()
+            .and_then(SpecVersion::from_schema_uri)
+            .is_none();
         read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
         let written_in_2019_09: bool = schema
@@ -1749,6 +1757,11 @@ impl SchemaGenerator {
         let errors: Vec<ReverseCodeGenError> =
             upgrade::read_in_own_draft(&mut schema, self.settings.target());
         self.report_errors(errors);
+        if read_in_target_draft {
+            let errors: Vec<ReverseCodeGenError> =
+                upgrade::read_array_items_in_target_draft(&mut schema, self.settings.target());
+            self.report_errors(errors);
+        }
         let target: Option<SpecVersion> = self.settings.target().spec_version();
         // Read in its own 2019-09 (its `$schema` gone), the standalone keeps its `$recursiveRef`s,
         // which no other target reads as a reference. Each one the standalone fixes becomes the
@@ -31546,6 +31559,259 @@ mod tests {
             Err(vec![unrepresentable_on_2019_09("$dynamicAnchor", "")]);
         let actual: Result<(), Vec<ReverseCodeGenError>> =
             generated_2019_09_root(root).map(|_: GeneratedSchema| ());
+        assert_eq!(expected, actual);
+    }
+
+    /// The targets whose draft has the array form of `items`, then the targets whose `items` is
+    /// one schema, each with the `$schema` its standalone is read in.
+    const ARRAY_ITEMS_TARGETS: [(TargetDialect, &str); 6] = [
+        (TargetDialect::Draft201909, SCHEMA_2019_09),
+        (TargetDialect::Draft07, DRAFT_07_URI),
+        (TargetDialect::Draft06, DRAFT_06_URI),
+        (TargetDialect::Draft04, DRAFT_04_URI),
+        (TargetDialect::Draft202012, SCHEMA_2020_12),
+        (TargetDialect::OpenApi31, SCHEMA_2020_12),
+    ];
+
+    /// For each of [`ARRAY_ITEMS_TARGETS`] and each standalone, the standalone's, the model's
+    /// and the document's verdicts on `instances`.
+    fn array_items_verdicts(
+        standalones: &[serde_json::Value],
+        instances: &[serde_json::Value],
+    ) -> Vec<Vec<Vec<bool>>> {
+        ARRAY_ITEMS_TARGETS
+            .iter()
+            .flat_map(|(dialect, schema_uri): &(TargetDialect, &str)| {
+                standalones.iter().map(|standalone: &serde_json::Value| {
+                    standalone_model_and_document_verdicts(
+                        *dialect, schema_uri, standalone, instances,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// `verdicts` from the standalone, the model and the document, for each of `standalones`
+    /// on each draft target with array `items`, then `in_2020_12` likewise on 2020-12 and
+    /// `OpenAPI` 3.1.
+    fn agreed_verdicts(
+        standalones: usize,
+        verdicts: &[bool],
+        in_2020_12: &[bool],
+    ) -> Vec<Vec<Vec<bool>>> {
+        ARRAY_ITEMS_TARGETS
+            .iter()
+            .flat_map(|(dialect, _): &(TargetDialect, &str)| {
+                let verdicts: &[bool] = match dialect {
+                    TargetDialect::Draft202012 | TargetDialect::OpenApi31 => in_2020_12,
+                    _ => verdicts,
+                };
+                vec![vec![verdicts.to_vec(); 3]; standalones]
+            })
+            .collect()
+    }
+
+    /// A tuple of one string and nothing else, written without `$schema`: as a kept-whole nested
+    /// resource, a nested resource applied in place, the standalone's own resource, and no
+    /// resource at all; then with no resource under a `$schema` this crate does not know, which
+    /// is read in the target's draft too.
+    fn array_items_standalones() -> [serde_json::Value; 5] {
+        let tuple: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/r",
+            "items": [{"type": "string"}],
+            "additionalItems": false
+        });
+        [
+            serde_json::json!({"$defs": {"R": tuple.clone()}, "$ref": "#/$defs/R"}),
+            serde_json::json!({"properties": {"p": tuple.clone()}, "$ref": "#/properties/p"}),
+            tuple,
+            serde_json::json!({"items": [{"type": "string"}], "additionalItems": false}),
+            serde_json::json!({
+                "$schema": "https://example.com/custom",
+                "items": [{"type": "string"}],
+                "additionalItems": false
+            }),
+        ]
+    }
+
+    /// A string; an integer; a string and then more.
+    fn array_items_instances() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!(["x"]),
+            serde_json::json!([1]),
+            serde_json::json!(["x", 1]),
+        ]
+    }
+
+    /// Without `$schema`, or under one this crate does not know, array `items` and
+    /// `additionalItems` read in the target's draft: the tuple there, and on 2020-12 and
+    /// `OpenAPI` 3.1 an `items` that is no schema. The model and the document agree with the
+    /// standalone on every target, nested resource or not.
+    #[test]
+    fn array_items_without_schema_keep_the_standalones_verdicts_on_every_target() {
+        let expected: Vec<Vec<Vec<bool>>> =
+            agreed_verdicts(5, &[true, false, false], &[false, false, false]);
+        let actual: Vec<Vec<Vec<bool>>> =
+            array_items_verdicts(&array_items_standalones(), &array_items_instances());
+        assert_eq!(expected, actual);
+    }
+
+    /// Refs to the first item schema and through `additionalItems`, from the standalone's root
+    /// and from inside a kept-whole nested resource, follow `items` to `prefixItems` and
+    /// `additionalItems` to `items` in the model.
+    #[test]
+    fn refs_into_array_items_without_schema_keep_the_standalones_verdicts_on_every_target() {
+        let standalones = |dialect: TargetDialect| -> Vec<serde_json::Value> {
+            let id: &str = if dialect == TargetDialect::Draft04 {
+                "id"
+            } else {
+                "$id"
+            };
+            vec![
+                serde_json::json!({
+                    "items": [{"type": "string"}],
+                    "additionalItems": {"$ref": "#/items/0"}
+                }),
+                serde_json::json!({
+                    "$defs": {"R": {
+                        id: "https://example.com/r",
+                        "items": [{"type": "string"}],
+                        "additionalItems": {"$ref": "#/items/0"}
+                    }},
+                    "$ref": "#/$defs/R"
+                }),
+                serde_json::json!({
+                    "properties": {"rest": {"$ref": "#/additionalItems"}},
+                    "items": [{"type": "string"}],
+                    "additionalItems": {"type": "string"}
+                }),
+            ]
+        };
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!(["x", "y"]),
+            serde_json::json!(["x", 1]),
+            serde_json::json!({"rest": "x"}),
+            serde_json::json!({"rest": 1}),
+        ];
+        let expected: Vec<Vec<Vec<bool>>> = ARRAY_ITEMS_TARGETS
+            .iter()
+            .flat_map(|(dialect, _): &(TargetDialect, &str)| {
+                let in_2020_12: bool = matches!(
+                    dialect,
+                    TargetDialect::Draft202012 | TargetDialect::OpenApi31
+                );
+                [
+                    [true, false, true, true],
+                    [true, false, true, true],
+                    [true, false, true, false],
+                ]
+                .map(|verdicts: [bool; 4]| {
+                    let verdicts: [bool; 4] = if in_2020_12 { [false; 4] } else { verdicts };
+                    vec![verdicts.to_vec(); 3]
+                })
+                .to_vec()
+            })
+            .collect();
+        let actual: Vec<Vec<Vec<bool>>> = ARRAY_ITEMS_TARGETS
+            .iter()
+            .flat_map(|(dialect, schema_uri): &(TargetDialect, &str)| {
+                standalones(*dialect)
+                    .into_iter()
+                    .map(|standalone: serde_json::Value| {
+                        standalone_model_and_document_verdicts(
+                            *dialect,
+                            schema_uri,
+                            &standalone,
+                            &instances,
+                        )
+                    })
+                    .collect::<Vec<Vec<Vec<bool>>>>()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A kept-whole nested resource with a `$schema` of its own reads its array `items` in that
+    /// draft on every target, whatever the target's draft.
+    #[test]
+    fn array_items_in_a_nested_resource_with_its_own_schema_keep_the_standalones_verdicts() {
+        let standalones: [serde_json::Value; 1] = [serde_json::json!({
+            "$defs": {"R": {
+                "$schema": DRAFT_07_URI,
+                "$id": "https://example.com/r",
+                "items": [{"type": "string"}],
+                "additionalItems": false
+            }},
+            "$ref": "#/$defs/R"
+        })];
+        let expected: Vec<Vec<Vec<bool>>> =
+            agreed_verdicts(1, &[true, false, false], &[true, false, false]);
+        let actual: Vec<Vec<Vec<bool>>> =
+            array_items_verdicts(&standalones, &array_items_instances());
+        assert_eq!(expected, actual);
+    }
+
+    /// For each target, the inlined kept-whole resource `R` in the model, then in the document.
+    fn kept_whole_tuple_in_model_and_document() -> Vec<[serde_json::Value; 2]> {
+        ARRAY_ITEMS_TARGETS
+            .iter()
+            .map(|(dialect, _): &(TargetDialect, &str)| {
+                let generated: GeneratedSchema =
+                    inlined_beside_root_property(*dialect, array_items_standalones()[0].clone());
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let document: serde_json::Value = generated.to_value();
+                let definitions: &str = match dialect {
+                    TargetDialect::Draft07 | TargetDialect::Draft06 | TargetDialect::Draft04 => {
+                        "/definitions/R"
+                    }
+                    TargetDialect::OpenApi31 => "/components/schemas/R",
+                    _ => "/$defs/R",
+                };
+                let model_definitions: &str = match dialect {
+                    TargetDialect::OpenApi31 => "/components/schemas/R",
+                    _ => "/$defs/R",
+                };
+                [
+                    model
+                        .pointer(model_definitions)
+                        .cloned()
+                        .unwrap_or_default(),
+                    document.pointer(definitions).cloned().unwrap_or_default(),
+                ]
+            })
+            .collect()
+    }
+
+    /// The model holds the tuple as `prefixItems` / `items` on the targets with array `items`,
+    /// and the document writes it back as array `items` / `additionalItems` (draft 4 spells the
+    /// identifier `id`). On 2020-12 and `OpenAPI` 3.1 both hold it as written.
+    #[test]
+    fn array_items_without_schema_become_prefix_items_only_in_the_models_of_array_items_targets() {
+        let model: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/r",
+            "prefixItems": [{"type": "string"}],
+            "items": false
+        });
+        let written: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/r",
+            "items": [{"type": "string"}],
+            "additionalItems": false
+        });
+        let draft_04: serde_json::Value = serde_json::json!({
+            "id": "https://example.com/r",
+            "items": [{"type": "string"}],
+            "additionalItems": false
+        });
+        let expected: Vec<[serde_json::Value; 2]> = vec![
+            [model.clone(), written.clone()],
+            [model.clone(), written.clone()],
+            [model.clone(), written.clone()],
+            [model, draft_04],
+            [written.clone(), written.clone()],
+            [written.clone(), written],
+        ];
+        let actual: Vec<[serde_json::Value; 2]> = kept_whole_tuple_in_model_and_document();
         assert_eq!(expected, actual);
     }
 }
