@@ -3340,8 +3340,10 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   2019-09 a `$ref` hides the `$id` beside it, so a resource whose root is a `$ref` is wrapped when the source
   evaluates siblings, or when nothing beside it asserts; else `$ref` is an error. A keyword the source
   ignores but the target would evaluate (`if` from draft 6 to 7, `const` from 4 to 6, content keywords from 4
-  or 6 to 7) is an error, and so are draft 7's asserting content keywords on drafts 4 and 6. A 2020-12 target
-  writes the model as is.
+  or 6 to 7) is an error, and so are draft 7's asserting content keywords on drafts 4 and 6. A 2020-12 or
+  OpenAPI 3.1 target writes the model as is, except that an embedded draft-4 resource's bounds are written
+  back as booleans in the JSON beside the model (its `$schema` reads them as draft 4 there too); the model
+  keeps them numeric.
 - **Refs follow the schemas the conversion moves.** Renames along a pointer (`$defs`, `prefixItems`,
   `items`, `dependent*`) would leave `#/properties/x/$defs/Y` dangling, so `ref_tails.rs` maps each
   fragment ref token by token by what the token is at that spot (keyword, entry name, index), reading each
