@@ -18,7 +18,7 @@ _Bowtie skips the suite's `format-assertion` cases for drafts 4 to 2020-12 (and 
 | `java-networknt-json-schema-validator` | com.networknt-json-schema-validator | java | 3.0.6 |
 | `js-ajv` | ajv | javascript | 8.20.0 |
 | `js-hyperjump` | hyperjump-json-schema | javascript | 1.18.0 |
-| `localhost/json-schema-rs` (ours) | json-schema-rs | rust | 0.1.1 |
+| `localhost/json-schema-rs` (ours) | json-schema-rs | rust | 0.1.2 |
 | `python-jsonschema` | jsonschema | python | 4.26.0 |
 | `rust-boon` | boon | rust | 0.6.1 |
 | `rust-jsonschema` | jsonschema | rust | 0.47.0 |
