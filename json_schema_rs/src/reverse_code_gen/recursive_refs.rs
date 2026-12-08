@@ -135,7 +135,7 @@ const MODEL_ANCHOR: &str = "recursiveAnchor";
 /// dynamic scope with `"$recursiveAnchor": true` (2019-09 core §8.2.4.2), and a `$dynamicRef` to
 /// a `$dynamicAnchor` resolves to the outermost resource in the dynamic scope with that
 /// `$dynamicAnchor` (2020-12 core §8.2.3.2). So each anchored resource root gets
-/// `"$dynamicAnchor": "recursiveAnchor"` (a name no anchor of the model uses, with a numeric
+/// `"$dynamicAnchor": "recursiveAnchor"` (a name no anchor or ref of the model uses, with a numeric
 /// suffix otherwise), and each such `$recursiveRef` becomes a `$dynamicRef` to that anchor in its
 /// initial target's resource (beside a `$dynamicRef` already there, in an appended `allOf`
 /// entry). A `$recursiveRef` with no such form is an
@@ -251,8 +251,9 @@ fn dynamic_ref_uri(
 
 /// Gives each of `anchored_roots` in `document` `"$dynamicAnchor": name` and writes the
 /// `$recursiveRef` at each pointer of `rewrites` as its `$dynamicRef` ([`settle_model`]).
-/// Returns the pointers where that cannot be written (a root with a `$dynamicAnchor` already,
-/// or a `$dynamicRef` beside an `allOf` that is no list).
+/// A root with a `$dynamicAnchor` already is skipped: 2019-09 does not define that keyword, so
+/// the document is already an error there. Returns the pointers where a `$dynamicRef` cannot be
+/// written (beside a `$dynamicRef` and an `allOf` that is no list).
 fn write_dynamic_refs(
     document: &mut Value,
     anchored_roots: &BTreeSet<String>,
@@ -261,15 +262,13 @@ fn write_dynamic_refs(
 ) -> Vec<String> {
     let mut unrepresentable: Vec<String> = Vec::new();
     for root in anchored_roots {
-        if let Some(Value::Object(object)) = document.pointer_mut(root) {
-            if object.contains_key("$dynamicAnchor") {
-                unrepresentable.push(root.clone());
-            } else {
-                object.insert(
-                    "$dynamicAnchor".to_string(),
-                    Value::String(name.to_string()),
-                );
-            }
+        if let Some(Value::Object(object)) = document.pointer_mut(root)
+            && !object.contains_key("$dynamicAnchor")
+        {
+            object.insert(
+                "$dynamicAnchor".to_string(),
+                Value::String(name.to_string()),
+            );
         }
     }
     for (pointer, reference) in rewrites {
@@ -314,7 +313,9 @@ fn report(mut pointers: Vec<String>, errors: &mut Vec<ReverseCodeGenError>) {
 }
 
 /// [`MODEL_ANCHOR`], with the first numeric suffix that makes it a name no `$anchor`,
-/// `$dynamicAnchor` or `$id` fragment anywhere in `document` uses.
+/// `$dynamicAnchor` or `$id` fragment, and no plain-name fragment of a `$ref`, `$dynamicRef` or
+/// `$recursiveRef`, anywhere in `document` uses. A ref to the name would otherwise resolve to
+/// the minted anchor in the model while it dangles in the document.
 fn unused_anchor_name(document: &Value) -> String {
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut stack: Vec<&Value> = vec![document];
@@ -324,6 +325,17 @@ fn unused_anchor_name(document: &Value) -> String {
                 for keyword in ["$anchor", "$dynamicAnchor", "$id", "id"] {
                     if let Some(text) = object.get(keyword).and_then(Value::as_str) {
                         used.insert(text.rsplit_once('#').map_or(text, |(_, name)| name));
+                    }
+                }
+                for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
+                    if let Some((_, fragment)) = object
+                        .get(keyword)
+                        .and_then(Value::as_str)
+                        .and_then(|text: &str| text.split_once('#'))
+                        && !fragment.is_empty()
+                        && !fragment.starts_with('/')
+                    {
+                        used.insert(fragment);
                     }
                 }
                 stack.extend(object.values());

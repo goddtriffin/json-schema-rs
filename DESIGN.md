@@ -3215,7 +3215,7 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
 - **In the 2020-12 model, a 2019-09 `$recursiveRef` left dynamic is a `$dynamicRef`.** The model reads
   `$recursiveRef` as an unknown keyword, so it would accept what the document rejects. Once the document is
   converted (`recursive_refs::settle_model`), each anchored resource root of the model gets
-  `"$dynamicAnchor": "recursiveAnchor"` (a numeric suffix when an anchor or `$id` fragment uses the name), and
+  `"$dynamicAnchor": "recursiveAnchor"` (a numeric suffix when an anchor, an `$id` fragment or a plain-name ref fragment uses the name), and
   each such `$recursiveRef` becomes `"$dynamicRef": "#recursiveAnchor"` (prefixed by a URI reference to its
   initial target's resource when that is another resource; beside a `$dynamicRef`, in an appended `allOf`
   entry). Both resolve to the outermost resource in the dynamic scope with the anchor, so model and document

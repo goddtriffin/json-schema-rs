@@ -31494,4 +31494,58 @@ mod tests {
             generated_2019_09_root(root).map(|_: GeneratedSchema| ());
         assert_eq!(expected, actual);
     }
+
+    /// The model, the document and `root` read as 2019-09 give one verdict on each instance,
+    /// where `root` (with a `$recursiveRef` left dynamic) has a property `d` holding `reference`
+    /// to a name nothing in it defines.
+    fn verdicts_with_a_dangling_ref(
+        reference: serde_json::Value,
+    ) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
+        let mut root: serde_json::Value = hand_written_root_capturing_a_recursive_ref();
+        root["properties"]["d"] = reference;
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!({"d": {}}), serde_json::json!({"v": "x"})];
+        let own: serde_json::Value = as_2019_09(root.clone());
+        let expected: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect();
+            2
+        ];
+        let generated: GeneratedSchema = generated_2019_09_root(root).expect("generated");
+        let actual: Vec<Vec<bool>> = model_and_document_verdicts(&generated, &instances);
+        (expected, actual)
+    }
+
+    /// A dangling `"$ref": "#recursiveAnchor"` keeps dangling in the model: the minted anchor
+    /// takes another name.
+    #[test]
+    fn a_dangling_ref_to_the_minted_anchor_name_dangles_in_the_model_too() {
+        let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) =
+            verdicts_with_a_dangling_ref(serde_json::json!({"$ref": "#recursiveAnchor"}));
+        assert_eq!(expected, actual);
+    }
+
+    /// A dangling ref to the minted anchor name in another resource keeps dangling in the model.
+    #[test]
+    fn a_dangling_ref_to_the_minted_anchor_name_in_another_resource_dangles_in_the_model_too() {
+        let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) = verdicts_with_a_dangling_ref(
+            serde_json::json!({"$ref": "https://example.com/r#recursiveAnchor"}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// An anchored root with a `$dynamicAnchor` already is reported once, for the keyword
+    /// 2019-09 does not define, and not again as a `$recursiveRef` at the root.
+    #[test]
+    fn an_anchored_root_with_a_dynamic_anchor_reports_only_the_dynamic_anchor() {
+        let mut root: serde_json::Value = hand_written_root_capturing_a_recursive_ref();
+        root["$dynamicAnchor"] = serde_json::json!("node");
+        let expected: Result<(), Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable_on_2019_09("$dynamicAnchor", "")]);
+        let actual: Result<(), Vec<ReverseCodeGenError>> =
+            generated_2019_09_root(root).map(|_: GeneratedSchema| ());
+        assert_eq!(expected, actual);
+    }
 }
