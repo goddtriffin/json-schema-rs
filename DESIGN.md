@@ -1481,6 +1481,22 @@ class escape, legacy octal escapes), which are outside the grammar the specs poi
 enumerates every short pattern that compiles only after the rewrite and checks it matches like the
 original without `u`.
 
+**Long alternations** (`ecma_regex.rs`). `regress` builds `a|b|c|…` as a chain nested one level per
+alternative and walks it recursively, in time quadratic in its length: 60,000 alternatives (a 120 KB
+string) overflow an 8 MiB stack, and a `format: "regex"` instance is untrusted input. So before
+`regress` sees a pattern, every alternation of more than 8 alternatives is regrouped, in linear time,
+into a balanced tree of non-capturing groups of at most 8 (`(?:a|…|h)|(?:i|…)`). Alternation is
+associative and tried left to right, and the groups capture nothing, so matches and group numbers are
+unchanged. `regress` nests at most 256 disjunctions, so with at most 8 alternatives in each its
+recursion fits a 2 MiB thread stack, also in a debug build. The added groups count towards that
+limit (one level per factor of 8 in an alternation's length): a pattern nested within a few levels of
+it is refused when it holds a long alternation, a guard against a crash (AGENTS.md).
+
+- **Why not refuse long alternations:** a length or count limit rejects valid patterns, an artificial
+  limit; regrouping keeps every pattern `regress` could compile, bar the nesting case above.
+- **Why not a separate grammar check for `format: "regex"`:** its verdict must be `regress`'s, and
+  `pattern` compiles through `regress` anyway, so a second parser would have to track it exactly.
+
 **Fast path for the regular subset** (`simple_pattern.rs`). `regress` backtracks and allocates on every
 match. A pattern with no backreference, lookaround or word boundary (ASCII sets, groups, alternation,
 quantifiers, `^` / `$` only at the edges of a top-level alternative) describes a regular language, so
