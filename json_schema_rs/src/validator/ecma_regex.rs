@@ -21,6 +21,9 @@
 //! recursively, in time quadratic in its length. Before `regress` sees a pattern, every
 //! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
 //! non-capturing groups of at most that many (see [`regroup_alternatives`]).
+//!
+//! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
+//! backtracker (see [`EcmaRegex`]).
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -396,20 +399,147 @@ pub(crate) fn u_form(pattern: &str) -> Cow<'_, str> {
     rewrite(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
+/// Whether `pattern` repeats a group or backreference inside a repeated group, so that `regress`
+/// runs one loop inside another (see [`EcmaRegex`]). A quantifier is any `*`, `+`, `?` or braced
+/// quantifier after a `)` or a backreference (`\1`, `\k<name>`). The scan is linear in the
+/// pattern and may over-report (a group of one character that `regress` runs as a plain
+/// one-character loop, a quantifier on a lookahead that `regress` refuses), never under-report.
+fn has_nested_loops(pattern: &str) -> bool {
+    let bytes: &[u8] = pattern.as_bytes();
+    let is_quantifier = |at: usize| -> bool {
+        match bytes.get(at) {
+            Some(b'*' | b'+' | b'?') => true,
+            Some(b'{') => braced_quantifier_len(&pattern[at..]).is_some(),
+            _ => false,
+        }
+    };
+    // For each open group, whether its body holds a loop so far; the pattern's own body first.
+    let mut holds_loop: Vec<bool> = vec![false];
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => {
+                let reference_end: Option<usize> = match bytes.get(at + 1) {
+                    Some(b'1'..=b'9') => Some(
+                        at + 1
+                            + bytes[at + 1..]
+                                .iter()
+                                .take_while(|b| b.is_ascii_digit())
+                                .count(),
+                    ),
+                    Some(b'k') if bytes.get(at + 2) == Some(&b'<') => bytes[at + 3..]
+                        .iter()
+                        .position(|&b| b == b'>')
+                        .map(|close| at + 3 + close + 1),
+                    _ => None,
+                };
+                match reference_end {
+                    Some(end) => {
+                        if is_quantifier(end) {
+                            *holds_loop.last_mut().expect("the pattern's own body") = true;
+                        }
+                        at = end;
+                    }
+                    None => at += 2,
+                }
+            }
+            b'[' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at += 2,
+                        b']' => {
+                            at += 1;
+                            break;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            b'(' => {
+                holds_loop.push(false);
+                at += 1 + group_prefix_len(&bytes[at + 1..]);
+            }
+            b')' if holds_loop.len() > 1 => {
+                let inner: bool = holds_loop.pop().expect("an open group");
+                at += 1;
+                let repeated: bool = is_quantifier(at);
+                if repeated && inner {
+                    return true;
+                }
+                *holds_loop.last_mut().expect("the pattern's own body") |= repeated || inner;
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
+/// A pattern compiled by `regress`, matched by the `regress` backend that answers it correctly.
+///
+/// `regress` 0.12.0's backtracking backend forgets a loop's iteration count when a loop inside
+/// another loop starts again and the match later backtracks into one of its earlier runs. The
+/// count is then wrong: `(?:(?:a?b?)?c)*(?=x)` against `"ac"` pushes backtracking states
+/// without end until the process aborts, and `(?:(?:a?a){2})+a` misses `"aaa"`. A pattern with
+/// a loop inside a loop ([`has_nested_loops`]) is therefore matched by `regress`'s other
+/// backend, which copies every loop count into each path it tries, so it backtracks exactly as
+/// ECMA-262 does at a constant factor of the cost. Every other pattern keeps the backtracking
+/// backend.
+#[derive(Debug)]
+pub(crate) struct EcmaRegex {
+    regex: regress::Regex,
+    nested_loops: bool,
+}
+
+impl EcmaRegex {
+    fn new(regex: regress::Regex, pattern: &str) -> Self {
+        Self {
+            regex,
+            nested_loops: has_nested_loops(pattern),
+        }
+    }
+
+    /// Whether the pattern matches somewhere in `text` (ECMA-262 search semantics).
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        if self.nested_loops {
+            regress::backends::find::<regress::backends::PikeVMExecutor<'_, '_>>(
+                &self.regex,
+                text,
+                0,
+            )
+            .next()
+            .is_some()
+        } else {
+            self.regex.find(text).is_some()
+        }
+    }
+
+    /// The compiled `regress` regex.
+    #[cfg(test)]
+    pub(crate) fn regex(&self) -> &regress::Regex {
+        &self.regex
+    }
+}
+
 /// `pattern` compiled with Unicode semantics. A pattern the `u` grammar refuses is rewritten
 /// (see the module docs) and compiled again; when that fails too, the error is the one for the
 /// pattern as written.
-pub(crate) fn compile(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    compile_u(pattern).or_else(|error| {
-        rewrite(pattern)
-            .and_then(|rewritten| compile_u(&rewritten).ok())
-            .ok_or(error)
-    })
+pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
+    match compile_u(pattern) {
+        Ok(regex) => Ok(EcmaRegex::new(regex, pattern)),
+        Err(error) => rewrite(pattern)
+            .and_then(|rewritten| {
+                compile_u(&rewritten)
+                    .ok()
+                    .map(|regex| EcmaRegex::new(regex, &rewritten))
+            })
+            .ok_or(error),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, regroup_alternatives, rewrite};
+    use super::{compile, has_nested_loops, regroup_alternatives, rewrite};
     use std::borrow::Cow;
     use std::ops::Range;
 
@@ -535,9 +665,10 @@ mod tests {
         for pattern in patterns {
             let original: regress::Regex =
                 regress::Regex::with_flags(pattern, "u").expect("valid pattern");
-            let regrouped: regress::Regex = compile(pattern).expect("valid pattern");
+            let compiled = compile(pattern).expect("valid pattern");
+            let regrouped: &regress::Regex = compiled.regex();
             for text in texts {
-                if groups(&regrouped, text) != groups(&original, text) {
+                if groups(regrouped, text) != groups(&original, text) {
                     mismatches.push((pattern, text));
                 }
             }
@@ -579,7 +710,7 @@ mod tests {
     /// Whether `pattern` compiles, and if so whether it finds a match in `text`.
     fn finds(pattern: &str, text: &str) -> Result<bool, String> {
         compile(pattern)
-            .map(|regex| regex.find(text).is_some())
+            .map(|regex| regex.is_match(text))
             .map_err(|error| error.to_string())
     }
 
@@ -761,7 +892,7 @@ mod tests {
                     continue;
                 };
                 for text in &texts {
-                    if groups(&rewritten, text) != groups(&original, text) {
+                    if groups(rewritten.regex(), text) != groups(&original, text) {
                         mismatches.push((pattern.clone(), text.clone()));
                     }
                 }
@@ -769,5 +900,120 @@ mod tests {
         }
         let expected: Vec<(String, String)> = Vec::new();
         assert_eq!(expected, mismatches);
+    }
+
+    #[test]
+    fn has_nested_loops_finds_repeated_group_or_backreference_in_repeated_group() {
+        let patterns: [&str; 12] = [
+            "(?:(?:a?b?)?c)*",
+            "((ab)+)?",
+            "(?:(?:ab){2}){3}",
+            "(?:(?:ab)+c){2,}",
+            "(?:x(?:ab){1,3})?",
+            "(?:x(?:ab)??)*",
+            "(?:(?=(?:ab)+c)ab)+",
+            "(?:((?:ab)*))+",
+            "(a)(?:\\1+b)*",
+            "(?<n>a)(?:\\k<n>*b)+",
+            "(?<n>a)(?:b\\k<n>{2})?",
+            "[(]((?:ab)+c)*",
+        ];
+        let actual: Vec<(&str, bool)> =
+            patterns.iter().map(|p| (*p, has_nested_loops(p))).collect();
+        let expected: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, true)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn has_nested_loops_ignores_single_loops_and_literal_parentheses() {
+        let patterns: [&str; 14] = [
+            "",
+            "^a*b+c?$",
+            "(?:a*b)*",
+            "(?:ab)*(?:cd)*",
+            "(?:(?:ab)c)*",
+            "(?:ab){2}",
+            "(a)\\1*",
+            "(?:a\\1b)*(a)",
+            "\\((?:ab)*\\)*",
+            "[()*](?:ab)*[)]*",
+            "(?:ab)*\\k<n>(?<n>c)",
+            "(?:a{)*",
+            "(?:ab)*)*",
+            "((?:ab)c\\)*",
+        ];
+        let actual: Vec<(&str, bool)> =
+            patterns.iter().map(|p| (*p, has_nested_loops(p))).collect();
+        let expected: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, false)).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Patterns with a loop inside a loop match as ECMA-262 does (verdicts from V8's
+    /// `new RegExp(pattern, "u").test(text)`), including those `regress`'s backtracker answered
+    /// wrongly or never finished.
+    #[test]
+    fn nested_loop_patterns_match_like_ecma_262() {
+        let cases: [(&str, &str, bool); 27] = [
+            ("(?:(?:a?b?)?c)*(?=x)", "ac", false),
+            ("(?:(?:a?b?)?c)*(?=x)", "acx", true),
+            ("(?:(?:a?b?)?c)*(?=x)", "abcbcx", true),
+            ("^(?:(?:a?b*)?c)*$", "acé", false),
+            ("^(?:(?:a?b*)?c)*$", "acbbcé", false),
+            ("^(?:(?:a?b*)?c)*$", "acbbc", true),
+            ("^(?:(?:a?b*)?c)*$é", "acbbcé", false),
+            ("(?:(?:a?b*)?)*(?=x)", "a", false),
+            ("(?:(?:a?b*)?)*(?=x)", "abx", true),
+            ("(?:(?:a|)*b)*x", "ab", false),
+            ("(?:(?:a|)*b)*x", "abx", true),
+            ("(?:(?:a|)*b)*x", "é", false),
+            ("(?:(?:a?a){2})+a", "aaa", true),
+            ("(?:(?:a?a){2})+a", "éaaa", true),
+            ("^(?:(?:a?a){2})+a$", "éaaa", false),
+            ("^(?:(?:a?a){2})+a$", "aaaa", true),
+            ("^(?:(?:ab){1,2}c)+$", "ababcabcé", false),
+            ("^(?:(?:ab){1,2}c)+$", "ababc", true),
+            ("^(?:(?:ab){1,2}c)+$", "abababc", false),
+            (
+                r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+                "é-x.b.com",
+                true,
+            ),
+            (
+                r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+                "é-.b.com",
+                false,
+            ),
+            (r"^(?:(a)|b)+\1$", "éaba", false),
+            (r"^(?:(a+)x)+\1$", "aaxaxa", true),
+            (r"^(?:(a+)x)+\1$", "aaxaxaa", false),
+            ("(?:(?=(?:ab)+c)ab)+c", "ababcé", true),
+            ("^(?:x(?:ab)??)*$", "xabxé", false),
+            ("^(?:x(?:ab)??)*$", "xabx", true),
+        ];
+        let actual: Vec<(&str, &str, bool)> = cases
+            .iter()
+            .map(|&(pattern, text, _)| {
+                let regex = compile(pattern).expect("valid pattern");
+                (pattern, text, regex.is_match(text))
+            })
+            .collect();
+        let expected: Vec<(&str, &str, bool)> = cases.to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    /// A pattern that compiles only after the rewrite is scanned in its rewritten form: the lone
+    /// `}` becomes `\}`, and the loops inside it are still found.
+    #[test]
+    fn rewritten_nested_loop_pattern_matches_like_ecma_262() {
+        let actual: (bool, bool) = (
+            compile("(?:(?:a?b?)?c})*(?=x)")
+                .expect("valid pattern")
+                .is_match("ac}"),
+            compile("(?:(?:a?b?)?c})*(?=x)")
+                .expect("valid pattern")
+                .is_match("ac}x"),
+        );
+        let expected: (bool, bool) = (false, true);
+        assert_eq!(expected, actual);
     }
 }

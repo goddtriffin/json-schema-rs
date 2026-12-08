@@ -1511,6 +1511,23 @@ holds a long alternation, a guard against a crash (AGENTS.md).
 - **Why not a separate grammar check for `format: "regex"`:** its verdict must be `regress`'s, and
   `pattern` compiles through `regress` anyway, so a second parser would have to track it exactly.
 
+**Loops inside loops** (`ecma_regex.rs`, `EcmaRegex`). `regress` 0.12.0's backtracking backend loses
+a loop's iteration count when a loop inside another loop starts over and the match later backtracks
+into an earlier run of it. The count is then wrong: `(?:(?:a?b?)?c)*(?=x)` against `"ac"` pushes
+backtracking states until memory runs out and the process aborts, and `(?:(?:a?a){2})+a` misses
+`"aaa"`. A linear scan of the compiled pattern finds every quantified group or backreference inside a
+quantified group, and such a pattern is matched by `regress`'s PikeVM backend instead. That backend
+copies every loop count into each path it tries, so it answers exactly as ECMA-262 does (backreferences
+and lookaround included), at a few times the backtracker's time and memory. Every
+other pattern keeps the backtracker. The scan over-reports rather than under-reports (a quantified
+one-character group counts as a loop), which costs speed, never a verdict.
+
+- **Why not a backtracking or memory budget:** `regress` 0.12.0 has no hook to stop a match.
+- **Why not refuse such patterns:** loops inside loops are common (`^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]+$`)
+  and valid ECMA-262; refusing them is an artificial limit.
+- **Why not a patched or vendored `regress`:** a crates.io release cannot depend on a git fork, and a
+  copy of the engine is code we would have to maintain.
+
 **Fast path for the regular subset** (`simple_pattern.rs`). `regress` backtracks and allocates on every
 match. A pattern with no backreference, lookaround or word boundary (ASCII sets, groups, alternation,
 quantifiers, `^` / `$` only at the edges of a top-level alternative) describes a regular language, so

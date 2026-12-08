@@ -348,10 +348,10 @@ mod tests {
     /// Whether `pattern` matches somewhere in each of `texts`, under the ECMA-262 engine and
     /// under the linear engine (`None` when the linear engine refuses it).
     fn both(pattern: &str, texts: &[&str]) -> (Vec<bool>, Option<Vec<bool>>) {
-        let ecma: regress::Regex = ecma_regex::compile(pattern).expect("valid ECMA-262");
+        let ecma: ecma_regex::EcmaRegex = ecma_regex::compile(pattern).expect("valid ECMA-262");
         let linear: Option<regex::Regex> = compile(pattern, DEFAULT_SIZE_LIMIT).ok();
         (
-            texts.iter().map(|t| ecma.find(t).is_some()).collect(),
+            texts.iter().map(|t| ecma.is_match(t)).collect(),
             linear.map(|r| texts.iter().map(|t| r.is_match(t)).collect()),
         )
     }

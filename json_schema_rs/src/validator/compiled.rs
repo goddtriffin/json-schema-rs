@@ -406,7 +406,7 @@ pub enum RegexEngine {
 /// A compiled regular expression, in the engine it was compiled for.
 #[derive(Debug)]
 pub(crate) enum Matcher {
-    Ecma(regress::Regex),
+    Ecma(ecma_regex::EcmaRegex),
     #[cfg(feature = "linear-regex")]
     Linear(regex::Regex),
 }
@@ -438,7 +438,7 @@ impl Pattern {
         {
             Some(matched) => matched,
             None => match &self.regex {
-                Matcher::Ecma(regex) => regex.find(text).is_some(),
+                Matcher::Ecma(regex) => regex.is_match(text),
                 #[cfg(feature = "linear-regex")]
                 Matcher::Linear(regex) => regex.is_match(text),
             },
