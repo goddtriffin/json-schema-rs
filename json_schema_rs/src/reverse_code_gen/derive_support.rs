@@ -2747,7 +2747,12 @@ pub enum VariantShape {
         /// Its type's `json_schema_flattened`: the object an internal tag merges into.
         flattened: SchemaFn,
     },
-    /// Several unnamed fields: an array of exactly their schemas.
+    /// A newtype variant whose field serde skips: read as a unit variant, except that
+    /// adjacently tagged its content is still required (serde reads an absent content as the
+    /// field's type, which a type other than `Option` rejects).
+    SkippedNewtype,
+    /// A tuple variant: an array of exactly the schemas of the fields serde reads, which may
+    /// be one or none.
     Tuple(&'static [SchemaFn]),
     /// Named fields.
     Struct(ObjectSpec),
@@ -2947,11 +2952,12 @@ fn string_values(mut values: Vec<serde_json::Value>) -> JsonSchema {
 }
 
 /// The schema of a variant's fields on their own (an untagged variant, an external or
-/// adjacent payload): `null` for a unit variant, the field's schema for a newtype, an array
-/// of exactly the fields' schemas for a tuple, an object for named fields.
+/// adjacent payload): `null` for a unit variant (or a newtype whose field serde skips), the
+/// field's schema for a newtype, an array of exactly the fields' schemas for a tuple, an object
+/// for named fields.
 fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonSchema {
     match shape {
-        VariantShape::Unit => JsonSchema {
+        VariantShape::Unit | VariantShape::SkippedNewtype => JsonSchema {
             type_: Some(JsonType::Null.into()),
             ..JsonSchema::default()
         },
@@ -2995,7 +3001,10 @@ fn external_branch(
     other_names: &[serde_json::Value],
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
-    let unit: bool = matches!(variant.shape, VariantShape::Unit);
+    let unit: bool = matches!(
+        variant.shape,
+        VariantShape::Unit | VariantShape::SkippedNewtype
+    );
     if unit && !spec.flattened {
         if variant.other {
             return Some(tag_schema(variant, other_names));
@@ -3174,7 +3183,7 @@ fn internal_branch(
     let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
     let mut object: JsonSchema = match variant.shape {
         // serde ignores every key but the tag, `deny_unknown_fields` or not.
-        VariantShape::Unit | VariantShape::Tuple(_) => JsonSchema {
+        VariantShape::Unit | VariantShape::SkippedNewtype | VariantShape::Tuple(_) => JsonSchema {
             type_: Some(JsonType::Object.into()),
             ..JsonSchema::default()
         },

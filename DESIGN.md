@@ -3437,6 +3437,13 @@ errors at the attribute.
   presence only and evaluate no property, so they never force `unevaluatedProperties`. A variant alias joins
   the tag's `enum`; an aliased externally tagged variant with payload is a `oneOf` of one single-key object
   per name.
+- **`skip` in tuples:** a tuple struct or tuple variant is an array of exactly the fields serde reads, so a
+  field marked `skip` or `skip_deserializing` takes no element (every field skipped: an empty array), as a
+  skipped named field takes no property. `skip_serializing` alone keeps its element: deserialize wins (#222).
+  A newtype struct reads its one field whatever its attributes, as serde does. A newtype variant whose field
+  is skipped reads as a unit variant (serde_derive's `effective_style`), except adjacently tagged, where
+  serde still requires the content and reads it as the field's type, so the content must be `null`.
+  An internally tagged tuple variant is still an error by its declared field count, as in serde.
 - `#[json_schema(with = "Type")]` and `schema_with = "path"` mirror schemars' attributes of the same names.
 
 ### Flattened fields
