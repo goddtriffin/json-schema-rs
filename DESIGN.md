@@ -3592,11 +3592,12 @@ present there):
 - a `patternProperties` pattern `p` matching hidden keys becomes `^(?!(?:k1|...)$)[\s\S]*?(?:p)` (compiled
   as the validator does, ECMA-262 with `u`); this needs lookahead, which the `linear-regex` engine refuses;
 - `required` of a hidden key can never hold: `allOf` gains `{"not": {}}` (not `false`, which draft 4 lacks;
-  appended so no pointer moves). A schema of a copy that holds a reference and declares no identifier,
-  anchor or definitions in it becomes `{"not": {}}` whole instead: a failing schema gives no annotations, so
-  nothing else in it counts, and the twins its refs would call for are never made (structs that flatten each
-  other would make one for each set of keys their ancestors hide). Dependencies triggered by a hidden key go; one requiring
-  a hidden key becomes `{"not": {}}` in the same keyword family, so a target that ignores one ignores both;
+  appended so no pointer moves). A schema of a copy that holds a reference and declares no identifier, anchor
+  or definitions in it becomes `{"not": {}}` whole instead: a failing schema gives no annotations, so nothing
+  else in it counts, and the twins its refs would call for are never made (structs that flatten each other
+  would make one for each set of keys their ancestors hide). Dependencies triggered by a hidden key go; one
+  requiring a hidden key becomes `{"not": {}}` in the same keyword family, so a target that ignores one
+  ignores both;
 - `minProperties` / `maxProperties` add the count of hidden keys when it is fixed;
   `UnflattenableKeyword` when a hidden key may be absent (an exact count over optional keys needs a branch
   per subset), and for an object-valued `const` or `enum` (compares the whole object).
@@ -3732,18 +3733,18 @@ Serde's representations, variants in declaration order.
   Payloads of one name are numbered in the order they are met. Held once (a recursive root and its own
   definition count as one holder), it is written in place, as is every payload under `inline_subschemas` and
   one that declares an identifier. A payload and its closed copies (see [Flattened twins](#flattened-fields))
-  are named alike. The flattened body of a type is built once per resource, even one that holds a `$ref` to a type
-  still being built: the ref is the same wherever the body goes. A flattened named type's part is shared the
-  same way, so structs that flatten each other grow the document by one definition a struct, and the work
+  are named alike. The flattened body of a type is built once per resource, even one that holds a `$ref` to a
+  type still being built: the ref is the same wherever the body goes. A flattened named type's part is shared
+  the same way, so structs that flatten each other grow the document by one definition a struct, and the work
   and the document grow linearly with their flattened fields, not with the ways through them. The keys of a
-  type that flattens or holds others (`KeyWalk`) are read once a walk, those that depend on the way to them
-  (a type below holds one on the way again) included: a struct that flattens reads a buffered copy and takes
-  no keys either way. Keys the same on every way are kept for later walks. Structs that flatten each other
-  and share no required key still grow exponentially: each nested struct sees a different set of the keys
-  its ancestors read, so each set needs its own twin. So do tagged enums that hold each other in place in a
-  cycle. Unused definitions go and payloads settle before resources are placed or
-  merged, so neither leaves a resource nothing refers to, nor keeps equal resources apart. Rejected: a
-  definition for a payload held once (small types would read worse).
+  type that flattens or holds others (`KeyWalk`) are read once a walk, those that depend on the way to them (a
+  type below holds one on the way again) included: a struct that flattens reads a buffered copy and takes no
+  keys either way. Keys the same on every way are kept for later walks. Structs that flatten each other and
+  share no required key still grow exponentially: each nested struct sees a different set of the keys its
+  ancestors read, so each set needs its own twin. So do tagged enums that hold each other in place in a cycle.
+  Unused definitions go and payloads settle before resources are placed or merged, so neither leaves a
+  resource nothing refers to, nor keeps equal resources apart. Rejected: a definition for a payload held once
+  (small types would read worse).
 - **`flatten_single_entry`** makes a one-variant untagged enum its payload's schema with the container's
   annotations on top (the derive's side of codegen's `flatten_single_entry_combinators`). A payload that is
   a schema resource keeps the combinator, since moving it would change what its `$id` and refs resolve

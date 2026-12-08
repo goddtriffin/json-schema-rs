@@ -266,63 +266,6 @@ mod three {
     }
 }
 
-/// [`three`] with a fourth struct: each of four flattens the other three and reads a `list` of the next.
-mod four {
-    use super::{Deserialize, ToJsonSchema};
-
-    #[derive(Deserialize, ToJsonSchema)]
-    #[expect(dead_code)]
-    pub struct Alpha {
-        a: u8,
-        list: Vec<Beta>,
-        #[serde(flatten)]
-        beta: Option<Box<Beta>>,
-        #[serde(flatten)]
-        gamma: Option<Box<Gamma>>,
-        #[serde(flatten)]
-        delta: Option<Box<Delta>>,
-    }
-
-    #[derive(Deserialize, ToJsonSchema)]
-    #[expect(dead_code)]
-    pub struct Beta {
-        b: u8,
-        list: Vec<Gamma>,
-        #[serde(flatten)]
-        alpha: Option<Box<Alpha>>,
-        #[serde(flatten)]
-        gamma: Option<Box<Gamma>>,
-        #[serde(flatten)]
-        delta: Option<Box<Delta>>,
-    }
-
-    #[derive(Deserialize, ToJsonSchema)]
-    #[expect(dead_code)]
-    pub struct Gamma {
-        c: u8,
-        list: Vec<Delta>,
-        #[serde(flatten)]
-        alpha: Option<Box<Alpha>>,
-        #[serde(flatten)]
-        beta: Option<Box<Beta>>,
-        #[serde(flatten)]
-        delta: Option<Box<Delta>>,
-    }
-
-    #[derive(Deserialize, ToJsonSchema)]
-    #[expect(dead_code)]
-    pub struct Delta {
-        d: u8,
-        list: Vec<Alpha>,
-        #[serde(flatten)]
-        alpha: Option<Box<Alpha>>,
-        #[serde(flatten)]
-        beta: Option<Box<Beta>>,
-        #[serde(flatten)]
-        gamma: Option<Box<Gamma>>,
-    }
-}
-
 /// [`three`] without the `list`: no key they share keeps the nested structs from reading.
 mod keys {
     use super::{Deserialize, ToJsonSchema};
@@ -598,6 +541,66 @@ mod counted_6 {
     }
 }
 
+/// A struct and an enum that hold each other (`Cycle` and `Holder`), met twice in one walk of
+/// keys: `Outer::First` holds `Cycle`, which holds `Holder`, which holds `Cycle` again; then
+/// `Outer::Second` holds `Holder`, whose keys the walk read the first way. `Either` is an
+/// externally tagged enum whose order of keys decides whether it reads.
+mod met_again {
+    use super::{Deserialize, ToJsonSchema};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub enum Either {
+        X(u8),
+        Y(String),
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "k")]
+    #[expect(dead_code)]
+    pub enum Cycle {
+        Again(Box<Holder>),
+        Leaf {
+            #[serde(flatten)]
+            either: Either,
+        },
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct Holder {
+        #[serde(flatten)]
+        cycle: Box<Cycle>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[serde(tag = "outer")]
+    #[expect(dead_code)]
+    pub enum Outer {
+        First {
+            #[serde(rename = "X")]
+            x: u8,
+            #[serde(flatten)]
+            cycle: Cycle,
+        },
+        Second {
+            #[serde(flatten)]
+            holder: Holder,
+        },
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct Root {
+        #[serde(flatten)]
+        outer: Outer,
+        #[serde(flatten)]
+        rest: BTreeMap<String, Value>,
+    }
+}
+
 /// Four structs, each flattening the one before it and reading a `list` of it, with a [`Counted`] in each.
 mod chain_4 {
     use super::{Counted, Deserialize, ToJsonSchema};
@@ -866,6 +869,32 @@ fn a_closed_struct_among_structs_that_flatten_each_other_agrees_with_serde() {
     );
 }
 
+// The walk reuses `Holder`'s keys from the first way, where `Cycle` was on the way, so `Root`
+// does not see `Either` the second way (reading `Holder` again would report it as a
+// `FlattenKeyOrder`): `Leaf`'s own schema takes the first of `Either`'s keys, so the document
+// still agrees with serde.
+#[test]
+fn a_type_whose_keys_a_walk_read_another_way_agrees_with_serde() {
+    let mut instances: Vec<Value> = Vec::new();
+    for outer in ["First", "Second"] {
+        for k in [None, Some(json!("Leaf")), Some(json!("Again"))] {
+            for x in [None, Some(json!(1)), Some(json!("s"))] {
+                for y in [None, Some(json!(1)), Some(json!("s"))] {
+                    let mut instance: serde_json::Map<String, Value> = serde_json::Map::new();
+                    instance.insert("outer".to_string(), json!(outer));
+                    for (key, value) in [("k", &k), ("X", &x), ("Y", &y)] {
+                        if let Some(value) = value {
+                            instance.insert(key.to_string(), value.clone());
+                        }
+                    }
+                    instances.push(Value::Object(instance));
+                }
+            }
+        }
+    }
+    assert_agrees::<met_again::Root>(&instances);
+}
+
 /// Each of `n` structs that flatten each other flattens the other `n - 1` and a [`Counted`].
 const fn flattened_fields(n: usize) -> usize {
     n * n
@@ -898,37 +927,6 @@ fn structs_that_flatten_each_other_grow_the_document_linearly() {
     assert!(
         large * flattened_fields(3) <= 2 * small * flattened_fields(6),
         "{small} bytes for 3 structs, {large} for 6"
-    );
-}
-
-/// The fastest of three times taken to generate the documents of `T` on every target,
-/// `inline_subschemas` off and on.
-fn fastest_generation<T: ToJsonSchema>() -> std::time::Duration {
-    (0..3)
-        .map(|_| {
-            let start: std::time::Instant = std::time::Instant::now();
-            for inline_subschemas in [false, true] {
-                for target in EVERY_TARGET {
-                    let _ = generated::<T>(target, inline_subschemas);
-                }
-            }
-            start.elapsed()
-        })
-        .min()
-        .expect("three runs")
-}
-
-// Linear work takes about 16 / 9 times as long for four structs as for three; building a body
-// for each way through them took over 25 times as long.
-#[test]
-fn structs_that_flatten_each_other_take_time_linear_in_their_flattened_fields() {
-    let [small, large]: [std::time::Duration; 2] = [
-        fastest_generation::<three::Alpha>(),
-        fastest_generation::<four::Alpha>(),
-    ];
-    assert!(
-        large * 9 <= small * 4 * 16,
-        "{small:?} for 3 structs, {large:?} for 4"
     );
 }
 

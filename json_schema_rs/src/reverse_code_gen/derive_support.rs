@@ -127,7 +127,17 @@ impl KeyWalk {
     ) -> FlattenedKeys {
         if let Some((keys, by_way)) = self.known.get(id) {
             if *by_way {
-                // They depend on a way the walk took before, so everything on this one does.
+                // They depend on a way the walk took before, so everything on this one does. The
+                // keys, and what the type says of itself (`first_only`, `content`, `denies`,
+                // `closed`, `optional`, `endless`), are the same either way. `reads_unnamed` is
+                // too: a type on a cycle meets a type on the way below it on every way, which
+                // reads unnamed keys. `lenient` and `strict` lack only what the type on the way
+                // adds: when that is lenient, so is the field that held it the first way, which
+                // takes no key, so the parent that holds both ways is lenient and takes no strict
+                // key after it.
+                // `nested` may lack the enums met the second way: that leaves out only a
+                // `FlattenKeyOrder` report of an outer type, as each type on the way judges its
+                // own fields with keys read afresh (see `derive_flatten_each_other.rs`).
                 self.reentered = Some(0);
             }
             return keys.clone();
@@ -1104,12 +1114,13 @@ fn any_variant_key(strict: JsonSchema) -> JsonSchema {
     }
 }
 
-/// The keys of `keys` (those an `Option` flattened field may take, less the keys `taken` before
-/// it, which it never sees) that a reader judges when the field leaves them in the buffer (see
+/// The keys of `keys` (those an `Option` flattened field may take, less the keys `taken` before it,
+/// which it never sees) that a reader judges when the field leaves them in the buffer (see
 /// [`leftover_check`]) in `spec`, given the keys of the flattened fields `later` after it: all of
-/// them in a `deny_unknown_fields` parent, which rejects every key left, or before a later flattened field that reads the map whole (one
-/// taking no key of its own); otherwise those a later flattened field takes too. A later field
-/// taking only other keys never sees them, and the parent ignores them.
+/// them in a `deny_unknown_fields` parent, which rejects every key left, or before a later
+/// flattened field that reads the map whole (one taking no key of its own); otherwise those a later
+/// flattened field takes too. A later field taking only other keys never sees them, and the parent
+/// ignores them.
 fn judged_leftovers<'k>(
     spec: &ObjectSpec,
     later: &[FlattenedKeys],
