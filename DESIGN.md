@@ -426,6 +426,12 @@ there and reach them by `$ref`.
 Because only content is read, the registry is the same whichever `$ref` reached the keyword and in whatever
 order (`#/x/A/x-foo/enum/0` makes `A` a schema because `A` has `properties`, and `A`'s `const` stays data).
 
+**Dialect.** A schema there is parsed as discovery reads it, as it would be under `$defs`: one whose id opens a
+resource in its own `$schema`'s dialect (2020-12 core §8.1.1), any other in the dialect of the resource it is
+in, and each resource embedded in it in its own. So a draft-04 resource under OpenAPI 3.1's
+`components/schemas` keeps draft 4's boolean `exclusiveMinimum`. A `$schema` beside no id opens nothing and
+names nothing, there as under `$defs`.
+
 **When.** The first `$ref` whose pointer enters an unknown keyword classifies that keyword's whole subtree
 once and discovers every schema in it, as for `$defs`: ids, anchors and dynamic anchors see each other, an id
 opens its resource for the `$ref`s under it, collisions are `DuplicateId` / `DuplicateAnchor`, and a dangling

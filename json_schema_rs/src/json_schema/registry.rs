@@ -41,7 +41,7 @@
 //! target schema and the scope to carry into it.
 
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
-use super::json_schema::{JsonSchema, Schema, SchemaRef};
+use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
 use super::settings::{DialectSettings, JsonSchemaSettings};
 use super::spec_version::SpecVersion;
 use crate::error_list::ErrorList;
@@ -2147,12 +2147,26 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         if let Some(index) = self.detached_at.get(&key) {
             return Ok(*index);
         }
-        let dialect: Dialect = self.registry.resources[scope.0].dialect;
+        // Read as discovery reads it, wherever it sits (under an unknown keyword the document's
+        // own parse never reached it): in its own `$schema`'s dialect when it opens a resource
+        // (2020-12 core §8.1.1), else in the dialect of the resource it is in, and each resource
+        // embedded in it in its own. Forcing a draft holds only where the document forced one.
+        let parent: Dialect = self.registry.resources[scope.0].dialect;
+        let dialect: Dialect = match value {
+            Value::Object(o)
+                if opens_embedded_resource(parent, o.contains_key("$ref"), |key: &str| {
+                    o.get(key).and_then(Value::as_str)
+                }) =>
+            {
+                self.resource_dialect(Node::Raw(o), document, parent)
+            }
+            _ => parent,
+        };
         let mut settings: JsonSchemaSettings = self.settings.clone();
         settings.disallow_unknown_fields = false;
-        settings.forced_spec_version = Some(dialect.spec_version);
-        let schema: Schema =
-            Schema::new_from_serde_value(value, &settings).map_err(|e| RegistryError::Parse {
+        settings.forced_spec_version = self.dialect_settings(document).forced_spec_version;
+        let schema: Schema = Schema::new_from_serde_value_in_dialect(value, dialect, &settings)
+            .map_err(|e| RegistryError::Parse {
                 uri: target_uri.to_string(),
                 reason: e.to_string(),
             })?;
@@ -3174,6 +3188,159 @@ mod tests {
             }]);
         let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(
             &json!({"x": {"A": {"$anchor": "a", "type": "string"}}, "$ref": "#a"}),
+            &[],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The roots that hold a draft-04 resource under an unknown keyword: every later draft.
+    const LATER_THAN_DRAFT4: [Option<&str>; 5] = [
+        None,
+        Some(DRAFT2020),
+        Some(DRAFT2019),
+        Some(DRAFT7),
+        Some(DRAFT6),
+    ];
+
+    /// `schema` with the `$schema` `schema_uri` added (none: as is).
+    fn with_schema_uri(mut schema: Value, schema_uri: Option<&str>) -> Value {
+        if let (Some(uri), Value::Object(o)) = (schema_uri, &mut schema) {
+            o.insert("$schema".to_string(), json!(uri));
+        }
+        schema
+    }
+
+    /// A draft-04 resource with exclusive bounds 5 and 9 (written as draft 4's booleans), its
+    /// `#a` and `#/definitions/b` refs reaching draft-04 bounds of its own (1 and 8).
+    fn draft4_resource_with_boolean_bounds() -> Value {
+        json!({
+            "$schema": DRAFT4,
+            "id": "https://example.com/d.json",
+            "$id": "https://example.com/d.json",
+            "minimum": 5,
+            "exclusiveMinimum": true,
+            "maximum": 9,
+            "exclusiveMaximum": true,
+            "definitions": {
+                "a": {"id": "#a", "minimum": 1, "exclusiveMinimum": true},
+                "b": {"maximum": 8, "exclusiveMaximum": true}
+            },
+            "allOf": [{"$ref": "#a"}, {"$ref": "#/definitions/b"}]
+        })
+    }
+
+    #[test]
+    fn a_draft4_resource_under_an_unknown_keyword_is_read_in_draft4_by_every_ref_form() {
+        let refs: [&str; 4] = [
+            "#/x/I",
+            "#/x/I/allOf/0",
+            "https://example.com/d.json",
+            "https://example.com/d.json#/definitions/b",
+        ];
+        let instances: [Value; 5] = [json!(5), json!(6), json!(7.5), json!(8), json!(9)];
+        let mut expected: Vec<(Option<&str>, &str, Result<Vec<bool>, Vec<RegistryError>>)> =
+            Vec::new();
+        let mut actual: Vec<(Option<&str>, &str, Result<Vec<bool>, Vec<RegistryError>>)> =
+            Vec::new();
+        for schema_uri in LATER_THAN_DRAFT4 {
+            for ref_str in refs {
+                let verdicts: Vec<bool> = match ref_str {
+                    "#/x/I/allOf/0" => vec![true, true, true, true, true],
+                    "https://example.com/d.json#/definitions/b" => {
+                        vec![true, true, true, false, false]
+                    }
+                    _ => vec![false, true, true, false, false],
+                };
+                expected.push((schema_uri, ref_str, Ok(verdicts)));
+                // The pointer into `x` declares the resource's id for the ref by id.
+                let schema: Value = with_schema_uri(
+                    json!({
+                        "x": {"I": draft4_resource_with_boolean_bounds()},
+                        "allOf": [{"$ref": "#/x/I/definitions/a"}, {"$ref": ref_str}]
+                    }),
+                    schema_uri,
+                );
+                actual.push((
+                    schema_uri,
+                    ref_str,
+                    unknown_keyword_verdicts(&schema, &instances),
+                ));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft4_resource_below_a_schema_under_an_unknown_keyword_is_read_in_draft4() {
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            vec![Ok(vec![false, true, true, false, false, true]); 5];
+        let instances: [Value; 6] = [
+            json!({"p": 5}),
+            json!({"p": 6}),
+            json!({"p": 7.5}),
+            json!({"p": 8}),
+            json!({"p": 9}),
+            json!({"q": 1}),
+        ];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> = LATER_THAN_DRAFT4
+            .into_iter()
+            .map(|schema_uri: Option<&str>| {
+                // The shape `OpenAPI` 3.1 writes: entries under `components/schemas`.
+                let schema: Value = with_schema_uri(
+                    json!({
+                        "components": {"schemas": {"Root": {
+                            "properties": {
+                                "p": draft4_resource_with_boolean_bounds(),
+                                "q": {"$ref": "#/components/schemas/Q"}
+                            }
+                        }, "Q": {"type": "integer"}}},
+                        "allOf": [{"$ref": "#/components/schemas/Root"}]
+                    }),
+                    schema_uri,
+                );
+                unknown_keyword_verdicts(&schema, &instances)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_later_draft_resource_under_a_draft4_roots_unknown_keyword_is_read_in_its_own_draft() {
+        // Draft 4 reads a count written `2.0` as no integer; the later drafts read it as 2.
+        let expected: Vec<Result<Vec<bool>, Vec<RegistryError>>> = vec![Ok(vec![false, true]); 4];
+        let actual: Vec<Result<Vec<bool>, Vec<RegistryError>>> =
+            [DRAFT2020, DRAFT2019, DRAFT7, DRAFT6]
+                .into_iter()
+                .map(|own: &str| {
+                    let schema: Value = json!({
+                        "$schema": DRAFT4,
+                        "x": {"I": {
+                            "$schema": own,
+                            "id": "https://example.com/l.json",
+                            "minLength": 2.0
+                        }},
+                        "allOf": [{"$ref": "#/x/I"}]
+                    });
+                    unknown_keyword_verdicts(&schema, &[json!("a"), json!("ab")])
+                })
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft4_schema_uri_that_opens_no_resource_under_an_unknown_keyword_is_ignored() {
+        // Without an `$id` the object is no resource root, so its `$schema` names nothing
+        // (2020-12 core §8.1.1) and its bounds are read in 2020-12, where a boolean is no bound.
+        let expected: Result<Vec<bool>, Vec<RegistryError>> = Err(vec![RegistryError::Parse {
+            uri: "json-schema:///#/x/I".to_string(),
+            reason: "invalid JSON Schema: invalid type: boolean `true`, expected a JSON number"
+                .to_string(),
+        }]);
+        let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(
+            &json!({
+                "x": {"I": {"$schema": DRAFT4, "minimum": 5, "exclusiveMinimum": true}},
+                "allOf": [{"$ref": "#/x/I"}]
+            }),
             &[],
         );
         assert_eq!(expected, actual);

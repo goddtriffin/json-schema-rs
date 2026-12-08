@@ -30920,16 +30920,6 @@ mod tests {
             .expect("generated")
     }
 
-    /// The targets whose documents this library validates as their target reads them. `OpenAPI`
-    /// 3.1 is left out until issue #651 is fixed.
-    const VALIDATED_TARGETS: [TargetDialect; 5] = [
-        TargetDialect::Draft04,
-        TargetDialect::Draft06,
-        TargetDialect::Draft07,
-        TargetDialect::Draft201909,
-        TargetDialect::Draft202012,
-    ];
-
     /// A standalone whose property `p` is a draft-04 resource with exclusive bounds 5 and 9.
     fn draft_04_resource_with_exclusive_bounds() -> serde_json::Value {
         serde_json::json!({
@@ -30998,8 +30988,8 @@ mod tests {
     /// `$schema` as the same bounds), and the document is written in the target: both give the
     /// standalone's verdicts.
     #[test]
-    fn an_embedded_draft_04_resource_keeps_the_standalones_verdicts_on_every_validated_target() {
-        let expected: Vec<(TargetDialect, [Vec<bool>; 3])> = VALIDATED_TARGETS
+    fn an_embedded_draft_04_resource_keeps_the_standalones_verdicts_on_every_target() {
+        let expected: Vec<(TargetDialect, [Vec<bool>; 3])> = ALL_TARGETS
             .into_iter()
             .map(|target: TargetDialect| {
                 let verdicts: Vec<bool> = vec![false, true, true, false];
@@ -31013,7 +31003,7 @@ mod tests {
             serde_json::json!(8),
             serde_json::json!(9),
         ];
-        let actual: Vec<(TargetDialect, [Vec<bool>; 3])> = VALIDATED_TARGETS
+        let actual: Vec<(TargetDialect, [Vec<bool>; 3])> = ALL_TARGETS
             .into_iter()
             .map(|target: TargetDialect| {
                 let generated: GeneratedSchema = inlined_parsed(target, &standalone);
@@ -31135,9 +31125,9 @@ mod tests {
     }
 
     #[test]
-    fn nested_draft_04_resources_keep_the_standalones_verdicts_on_every_validated_target() {
+    fn nested_draft_04_resources_keep_the_standalones_verdicts_on_every_target() {
         let verdicts: Vec<bool> = vec![false, true, false, false, false, true];
-        let expected: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = VALIDATED_TARGETS
+        let expected: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = ALL_TARGETS
             .into_iter()
             .map(|target: TargetDialect| (target, Vec::new(), [verdicts.clone(), verdicts.clone()]))
             .collect();
@@ -31150,7 +31140,7 @@ mod tests {
             serde_json::json!({"r": [3]}),
         ];
         let standalone: serde_json::Value = nested_draft_04_resources();
-        let actual: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = VALIDATED_TARGETS
+        let actual: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = ALL_TARGETS
             .into_iter()
             .map(|target: TargetDialect| {
                 let document: serde_json::Value = inlined_parsed(target, &standalone).to_value();
