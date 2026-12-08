@@ -1782,7 +1782,8 @@ impl SchemaGenerator {
                 && !resource_uri::is_resource(&schema))
             .then(|| schema.clone());
             let mut unread: Vec<ReverseCodeGenError> = Vec::new();
-            let dynamic: Vec<String> = recursive_refs::settle_standalone(&mut schema, false, &mut unread);
+            let dynamic: Vec<String> =
+                recursive_refs::settle_standalone(&mut schema, false, &mut unread);
             self.report_errors(unread);
             let scope: &mut Scope = self.current_scope();
             match anchored_root {
@@ -27066,6 +27067,8 @@ mod tests {
     /// it goes. (On 2019-09 an enclosing anchored root could capture it.)
     #[test]
     fn an_inlined_root_scoped_2019_09_recursive_ref_keeps_the_standalone_verdicts_off_2019_09() {
+        /// The model and document verdicts of one standalone's instances, or the errors.
+        type Outcome = Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>;
         let dialects: [TargetDialect; 5] = [
             TargetDialect::Draft04,
             TargetDialect::Draft06,
@@ -27075,7 +27078,7 @@ mod tests {
         ];
         let cases: Vec<(serde_json::Value, Vec<serde_json::Value>)> =
             root_scoped_2019_09_recursive_refs();
-        let expected: Vec<Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>>> = dialects
+        let expected: Vec<Vec<Outcome>> = dialects
             .iter()
             .map(|_| {
                 cases
@@ -27092,7 +27095,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let actual: Vec<Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>>> = dialects
+        let actual: Vec<Vec<Outcome>> = dialects
             .iter()
             .map(|dialect: &TargetDialect| {
                 cases
