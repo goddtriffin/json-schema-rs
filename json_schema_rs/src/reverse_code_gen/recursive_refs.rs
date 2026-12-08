@@ -15,7 +15,8 @@
 //! `$ref` does. Any other one depends on the dynamic scope and stays as written.
 //!
 //! [`settle_standalone`] applies the same rule to a standalone schema before it is inlined, so
-//! an enclosing resource root with the anchor cannot capture what the standalone fixes.
+//! an enclosing resource root with the anchor cannot capture what the standalone fixes, and so a
+//! 2019-09 standalone on a target that does not read `$recursiveRef` keeps its targets.
 //!
 //! [`GeneratedSchema::schema`]: super::GeneratedSchema::schema
 //! [`GeneratedSchema::to_value`]: super::GeneratedSchema::to_value
@@ -66,7 +67,7 @@ pub(super) fn settle(
 }
 
 /// Writes each `$recursiveRef` of the standalone schema `schema` (read in the 2020-12 model on a
-/// 2019-09 target) whose target the standalone, as a document of its own, fixes as a `$ref` (see
+/// 2019-09 target, or read as 2019-09 on another) whose target the standalone, as a document of its own, fixes as a `$ref` (see
 /// the module docs), before [`SchemaGenerator::inline_subschema`] inlines it. Once inlined, a
 /// resource root of the enclosing document with `"$recursiveAnchor": true` is in every dynamic
 /// scope that reaches the standalone, so it would capture a `$recursiveRef` the standalone resolves
