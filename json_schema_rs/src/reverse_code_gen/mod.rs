@@ -4775,7 +4775,8 @@ fn for_each_ref(
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
 ///
 /// The value of an unknown keyword (one neither table reads as subschemas and the schema's own
-/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft) is read only for the generator's own refs (provisional and resource refs):
+/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft) is read only
+/// for the generator's own refs (provisional and resource refs):
 /// [`SchemaGenerator::inline_subschema`] writes them into the schemas there that a ref reaches
 /// (see [`inlined_unknown_keywords`]), so they resolve and keep their definitions alive like any
 /// other. A ref a user wrote there may be data, so it is not visited.
