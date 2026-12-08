@@ -1397,10 +1397,7 @@ impl<'r> Builder<'_, 'r> {
             if nullable {
                 return Ok(TypeNode::Null);
             }
-            return Ok(TypeNode::Enum(super::EnumNode {
-                values: sort_values(values),
-                annotations,
-            }));
+            return value_enum(values, annotations);
         }
         let types: TypeSet = facts.types;
         if types.is_empty() {
@@ -2901,6 +2898,35 @@ fn dedup_values(values: Vec<Value>) -> Vec<Value> {
         }
     }
     out
+}
+
+/// The enum of `values` (an `enum` / `const`, without `null`), once every number in them
+/// (however deep inside arrays and objects) has a Rust literal that holds it exactly, as the
+/// generated enum writes each value as a literal.
+///
+/// # Errors
+///
+/// [`CodeGenError::InexactNumber`] for the first number that has none.
+fn value_enum(values: Vec<Value>, annotations: Annotations) -> CodeGenResult<TypeNode> {
+    let mut stack: Vec<&Value> = values.iter().collect();
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Number(n) => {
+                if crate::code_gen::rust_backend::number_literal(n).is_none() {
+                    return Err(CodeGenError::InexactNumber {
+                        number: n.to_string(),
+                    });
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => stack.extend(map.values()),
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
+    Ok(TypeNode::Enum(super::EnumNode {
+        values: sort_values(values),
+        annotations,
+    }))
 }
 
 /// Enum values in their fixed order: strings alphabetically when all are strings, otherwise by

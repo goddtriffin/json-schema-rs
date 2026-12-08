@@ -1101,6 +1101,17 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
     hand-written `Serialize` (the exact JSON value) and `Deserialize` (through `serde_json::Value`, matched
     by JSON equality, so `1.0` matches `1`), and each variant carries `#[json_schema(value = <json>)]` for
     schema generation.
+  - **Number literals hold the exact value.** Values are written as literals inside `serde_json::json!`,
+    where an unsuffixed integer is an `i32`: beyond it the literal would not compile (`overflowing_literals`),
+    and inside the macro's expansion, where lints are not reported, it would wrap to another value. So an
+    integer outside `i32` carries the suffix of the type that holds it (`3_000_000_000_i64`, `_u64` above
+    `i64::MAX`), a non-integer is its `f64` text, and long digit runs are grouped for
+    `clippy::unreadable_literal`. An integer beyond `u64` is in the default build already the nearest `f64`
+    when the schema is read (see [Arbitrary precision](#arbitrary-precision)), and is written as that float.
+    With `arbitrary-precision` a number keeps its text, and one that no `i64`, `u64` or finite `f64` holds
+    exactly (`2^64 + 1`, `0.10000000000000000001`, `1e400`) fails generation with
+    `CodeGenError::InexactNumber` rather than change value: generated code compares through the user's
+    `serde_json`, which may not have the feature.
   - `null` among other values makes the enum `Option<Enum>`; no values is an enum with no variants.
   - Variant names avoid clippy's `enum_variant_names` (see [Lint-clean output](#lint-clean-output)).
   - A union whose branches are string enums becomes one string enum (see [anyOf](#anyof)).

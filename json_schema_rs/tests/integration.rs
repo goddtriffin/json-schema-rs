@@ -1510,6 +1510,7 @@ const SCENARIOS: &[&str] = &[
     "unknown_keys_captured",
     "unknown_keys_dropped",
     "non_string_enum",
+    "wide_integer_enum_and_const",
     "flatten_single_entry_combinators",
     "self_validating",
     "self_validating_error_variant",
@@ -2024,6 +2025,50 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         level(r#"{"level":null}"#),
         serde_json::to_value(serde_json::from_str::<compile_test::Root>(r#"{"level":"high"}"#).unwrap()).unwrap(),
         serde_json::from_str::<compile_test::Root>(r#"{"level":"low"}"#).is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "wide_integer_enum_and_const" => (
+                r#"{"type":"object","properties":{"big":{"const":-3000000000},"tag":{"enum":[1,123456,2147483647,-2147483648,2147483648,-2147483649,9223372036854775807,-9223372036854775808,9223372036854775808,18446744073709551615,1e20,[3000000000]]}},"required":["big","tag"]}"#,
+                default_code_gen.clone(),
+                r##"fn main() {
+    // Each value round-trips exactly; the values the literals would wrap to as `i32` are rejected.
+    let round_trip = |tag: &str| -> Option<serde_json::Value> {
+        let text: String = format!(r#"{{"big":-3000000000,"tag":{tag}}}"#);
+        serde_json::from_str::<compile_test::Root>(&text)
+            .ok()
+            .map(|root: compile_test::Root| serde_json::to_value(root).unwrap())
+    };
+    let tags: [&str; 12] = [
+        "1",
+        "123456",
+        "2147483647",
+        "-2147483648",
+        "2147483648",
+        "-2147483649",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551615",
+        "1e20",
+        "[3000000000]",
+    ];
+    let expected: (Vec<Option<serde_json::Value>>, [bool; 4]) = (
+        tags.iter()
+            .map(|tag: &&str| Some(serde_json::from_str(&format!(r#"{{"big":-3000000000,"tag":{tag}}}"#)).unwrap()))
+            .collect(),
+        [true, true, true, true],
+    );
+    let actual: (Vec<Option<serde_json::Value>>, [bool; 4]) = (
+        tags.iter().map(|tag: &&str| round_trip(tag)).collect(),
+        [
+            serde_json::from_str::<compile_test::Root>(r#"{"big":1294967296,"tag":1}"#).is_err(),
+            round_trip("-1").is_none(),
+            round_trip("0").is_none(),
+            round_trip("[-1294967296]").is_none(),
+        ],
     );
     assert_eq!(expected, actual);
 }
