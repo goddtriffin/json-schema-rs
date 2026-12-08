@@ -3152,6 +3152,14 @@ as a separate document.
   `format` that asserts in draft 4-7; draft 4's integer that rejects `1.0`; a 2019-09 `$recursiveRef` on a
   2020-12 or OpenAPI 3.1 target (it resolves like `$ref`). A draft-04 standalone that its `id` makes a
   resource is kept as written.
+- **A standalone without `$schema` names its identifiers in the target's draft.** On a draft-04 target,
+  `inline_subschema` first spells every draft-04 `id` of such a standalone as the model's `$id`, at any depth
+  outside an embedded resource with its own `$schema`, so the walks that read the model's `$id` (embedding a
+  resource whole, anchors, refs) see the resources and anchors draft 4 reads. It is the identifier part of
+  `read_in_own_draft` alone: the rest of that conversion drops keywords draft 4 lacks, while the model of a
+  draft-04 target may hold them (`$id` too). A schema with both `$id` and `id` is left as written. Rejected:
+  teaching each walk to read `id` (every walk would need it, and `schema()` would keep an `id` 2020-12
+  ignores).
 - **One rule for where `$schema` switches dialect.** Every reader (the parser, the converter's upgrade walk,
   the anchor and dynamic-anchor walks, identifier detection) calls `opens_embedded_resource`: a `$schema`
   names a subschema's dialect only where the enclosing draft's id keyword is a string with a non-empty part
