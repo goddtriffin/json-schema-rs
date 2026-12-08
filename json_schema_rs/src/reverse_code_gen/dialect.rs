@@ -18,7 +18,7 @@ use super::unknown_keywords::{RefPointers, tokens_of};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
-    ContentMode, Dialect, ExclusiveBounds, RefSiblings, SpecVersion, SubschemaPosition,
+    ContentMode, Dialect, ExclusiveBounds, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition,
     embedded_spec_version,
 };
 use crate::number::{cmp_num, json_equal};
@@ -1152,6 +1152,92 @@ fn convert_bound(
     }
     map.insert(inclusive.to_string(), Value::Number(bound));
     map.insert(exclusive.to_string(), Value::Bool(true));
+}
+
+/// Whether `uri`, a `$schema`, names a draft whose exclusive bounds are draft 4's booleans.
+fn names_boolean_bounds(uri: &str) -> bool {
+    SpecVersion::from_schema_uri(uri).is_some_and(|version: SpecVersion| {
+        Dialect::for_spec_version(version).exclusive_bounds == ExclusiveBounds::BooleanModifier
+    })
+}
+
+/// Whether a schema below the root of `document`, or a value in its raw keywords, has a
+/// `$schema` naming a draft with boolean exclusive bounds: only then can it embed a resource
+/// whose bounds [`write_boolean_bounds`] has to write back. Iterative.
+pub(super) fn may_embed_boolean_bounds(document: &JsonSchema) -> bool {
+    let mut schemas: Vec<&JsonSchema> = Vec::new();
+    let mut raw: Vec<&Value> = Vec::new();
+    let (children, extensions) = document.subschemas();
+    schemas.extend(children);
+    raw.extend(extensions.values());
+    while let Some(schema) = schemas.pop() {
+        if schema.schema.as_deref().is_some_and(names_boolean_bounds) {
+            return true;
+        }
+        let (children, extensions) = schema.subschemas();
+        schemas.extend(children);
+        raw.extend(extensions.values());
+    }
+    while let Some(value) = raw.pop() {
+        match value {
+            Value::Object(map) => {
+                if map
+                    .get("$schema")
+                    .and_then(Value::as_str)
+                    .is_some_and(names_boolean_bounds)
+                {
+                    return true;
+                }
+                raw.extend(map.values());
+            }
+            Value::Array(items) => raw.extend(items),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Writes the numeric exclusive bounds of every embedded resource of draft 4 in `schema` back
+/// as draft 4's booleans beside `minimum` / `maximum`, for a target that reads the model as
+/// written (2020-12, `OpenAPI` 3.1). The parser rewrote them into the numeric shape the model
+/// holds; left so, they would sit under a draft-4 `$schema` that reads them as invalid. The
+/// walk switches dialects where the parser does ([`embedded_spec_version`]) and follows each
+/// dialect's keyword table, so it reaches exactly the schemas the parser normalised. `root`
+/// marks the document root, whose `$schema` names the document's dialect. Iterative.
+pub(super) fn write_boolean_bounds(schema: &mut Value, root: bool) {
+    let mut stack: Vec<(&mut Value, Dialect, bool)> = vec![(schema, Dialect::default(), root)];
+    while let Some((node, parent, root)) = stack.pop() {
+        let Value::Object(map) = node else {
+            continue;
+        };
+        let dialect: Dialect = if root {
+            parent
+        } else {
+            embedded_spec_version(map, parent).map_or(parent, Dialect::for_spec_version)
+        };
+        if dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
+            convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
+            convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
+        }
+        for (key, child) in map.iter_mut() {
+            let Some(position) = dialect.keyword(key).and_then(|keyword| keyword.subschemas) else {
+                continue;
+            };
+            match (position, child) {
+                (
+                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                    Value::Array(items),
+                ) => stack.extend(items.iter_mut().map(|item| (item, dialect, false))),
+                (SubschemaPosition::Map, Value::Object(entries)) => {
+                    stack.extend(entries.values_mut().map(|entry| (entry, dialect, false)));
+                }
+                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                    stack.push((child, dialect, false));
+                }
+                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+            }
+        }
+    }
 }
 
 impl Converter<'_> {
@@ -4774,6 +4860,41 @@ mod tests {
         let actual: Result<[Vec<bool>; 2], Vec<ReverseCodeGenError>> =
             verdicts(TargetDialect::Draft202012, &body, &instances)
                 .map(|(verdicts, _): ([Vec<bool>; 2], bool)| verdicts);
+        assert_eq!(expected, actual);
+    }
+
+    /// `value` as a schema model.
+    fn model(value: Value) -> JsonSchema {
+        serde_json::from_value(value).expect("a schema")
+    }
+
+    #[test]
+    fn may_embed_boolean_bounds_finds_a_draft_04_schema_below_the_root() {
+        let expected: [bool; 2] = [true, true];
+        let actual: [bool; 2] = [
+            may_embed_boolean_bounds(&model(json!({
+                "properties": {"p": {"$schema": "http://json-schema.org/draft-04/schema#"}}
+            }))),
+            may_embed_boolean_bounds(&model(json!({
+                "prefixItems": [{"$schema": "http://json-schema.org/draft-04/schema#"}]
+            }))),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn may_embed_boolean_bounds_ignores_the_root_and_other_drafts() {
+        let expected: [bool; 2] = [false, false];
+        let actual: [bool; 2] = [
+            may_embed_boolean_bounds(&model(json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "exclusiveMinimum": 1
+            }))),
+            may_embed_boolean_bounds(&model(json!({
+                "properties": {"p": {"$schema": "http://json-schema.org/draft-07/schema#"}},
+                "prefixItems": [{"$schema": "https://json-schema.org/draft/2019-09/schema"}]
+            }))),
+        ];
         assert_eq!(expected, actual);
     }
 }

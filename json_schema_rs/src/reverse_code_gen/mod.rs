@@ -3875,7 +3875,8 @@ fn definitions_path(settings: &ReverseCodeGenSettings) -> Result<String, Reverse
 /// Sets the finished document's `$schema` and places the definitions under `path`. For a target
 /// that is not 2020-12 the document is also converted to it, once, here: the 2020-12 model
 /// stays exact (its `$schema` is 2020-12's, so it validates as the types define) and the
-/// converted JSON is kept beside it.
+/// converted JSON is kept beside it. A 2020-12 target keeps the model as written, except the
+/// bounds of an embedded draft-4 resource, which the JSON beside it spells as draft 4 does.
 fn finish_document(
     settings: &ReverseCodeGenSettings,
     path: &str,
@@ -3903,7 +3904,22 @@ fn finish_document(
         anchors::ids_to_anchors(target, &mut body, &mut definitions, path, errors);
         enter_definitions(target, model_path, &mut body, &mut definitions);
         body.schema = schema_uri;
-        return GeneratedSchema::native(place_definitions(body, model_path, definitions, errors));
+        let document: JsonSchema = place_definitions(body, model_path, definitions, errors);
+        if !dialect::may_embed_boolean_bounds(&document) {
+            return GeneratedSchema::native(document);
+        }
+        // An embedded draft-4 resource is read in draft 4 here too, so its bounds are written
+        // as draft 4 spells them; the definitions are schemas wherever they are placed.
+        let mut written: serde_json::Value = to_json(&document);
+        dialect::write_boolean_bounds(&mut written, true);
+        if !holds_schemas(target, model_path)
+            && let Some(serde_json::Value::Object(entries)) = written.pointer_mut(model_path)
+        {
+            for entry in entries.values_mut() {
+                dialect::write_boolean_bounds(entry, false);
+            }
+        }
+        return GeneratedSchema::converted(document, written);
     }
     // The model's fragment ids become anchors here, but what the walk reports is reported from
     // the converted document below, by the positions it has there (`items/0`, not
@@ -30875,5 +30891,334 @@ mod tests {
             "$id",
             serde_json::json!({"$anchor": "n"})
         );
+    }
+
+    // --- an embedded draft-04 resource keeps draft 4's exclusive bounds on every target ---
+
+    /// Where [`inlined_parsed`] places the inlined standalone on `target`.
+    fn inlined_pointer(target: TargetDialect) -> &'static str {
+        match target {
+            TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
+                "/definitions/Inlined"
+            }
+            TargetDialect::Draft201909 | TargetDialect::Draft202012 => "/$defs/Inlined",
+            TargetDialect::OpenApi30 | TargetDialect::OpenApi31 => "/components/schemas/Inlined",
+        }
+    }
+
+    /// `standalone`, parsed as a document (so an embedded draft-04 resource is read in draft 4),
+    /// inlined as the property `s` of the root, generated for `target`.
+    fn inlined_parsed(target: TargetDialect, standalone: &serde_json::Value) -> GeneratedSchema {
+        let parsed: Schema = Schema::try_from(standalone.to_string().as_str()).expect("a schema");
+        let Some(parsed) = parsed.as_object() else {
+            unreachable!("an object schema");
+        };
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(target));
+        let inlined: JsonSchema = generator.inline_subschema(parsed.clone());
+        generator
+            .into_root_schema(object_schema(&[("s", inlined)]))
+            .expect("generated")
+    }
+
+    /// The targets whose documents this library validates as their target reads them. An
+    /// `OpenAPI` 3.1 document keeps its definitions under `/components/schemas`, no schema
+    /// position of 2020-12: the validator reads a draft-04 resource there in 2020-12, not by
+    /// its own `$schema`, and fails to load its boolean bounds.
+    const VALIDATED_TARGETS: [TargetDialect; 5] = [
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+        TargetDialect::Draft202012,
+    ];
+
+    /// A standalone whose property `p` is a draft-04 resource with exclusive bounds 5 and 9.
+    fn draft_04_resource_with_exclusive_bounds() -> serde_json::Value {
+        serde_json::json!({
+            "properties": {
+                "p": {
+                    "$schema": DRAFT_04_URI,
+                    "$id": "https://example.com/d.json",
+                    "minimum": 5,
+                    "exclusiveMinimum": true,
+                    "maximum": 9,
+                    "exclusiveMaximum": true
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn an_embedded_draft_04_resource_writes_its_exclusive_bounds_as_draft_04_on_every_target() {
+        let as_written: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/d.json",
+            "$schema": DRAFT_04_URI,
+            "minimum": 5,
+            "exclusiveMinimum": true,
+            "maximum": 9,
+            "exclusiveMaximum": true
+        });
+        let converted: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/d.json",
+            "exclusiveMinimum": 5,
+            "exclusiveMaximum": 9
+        });
+        let expected: Vec<(TargetDialect, serde_json::Value)> = vec![
+            (
+                TargetDialect::Draft04,
+                serde_json::json!({
+                    "$schema": DRAFT_04_URI,
+                    "id": "https://example.com/d.json",
+                    "minimum": 5,
+                    "exclusiveMinimum": true,
+                    "maximum": 9,
+                    "exclusiveMaximum": true
+                }),
+            ),
+            (TargetDialect::Draft06, converted.clone()),
+            (TargetDialect::Draft07, converted),
+            (TargetDialect::Draft201909, as_written.clone()),
+            (TargetDialect::Draft202012, as_written.clone()),
+            (TargetDialect::OpenApi31, as_written),
+        ];
+        let standalone: serde_json::Value = draft_04_resource_with_exclusive_bounds();
+        let actual: Vec<(TargetDialect, serde_json::Value)> = ALL_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let document: serde_json::Value = inlined_parsed(target, &standalone).to_value();
+                let pointer: String = format!("{}/properties/p", inlined_pointer(target));
+                (
+                    target,
+                    document.pointer(&pointer).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The model stays 2020-12 (its bounds numeric, which this library reads under a draft-04
+    /// `$schema` as the same bounds), and the document is written in the target: both give the
+    /// standalone's verdicts.
+    #[test]
+    fn an_embedded_draft_04_resource_keeps_the_standalones_verdicts_on_every_validated_target() {
+        let expected: Vec<(TargetDialect, [Vec<bool>; 3])> = VALIDATED_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let verdicts: Vec<bool> = vec![false, true, true, false];
+                (target, [verdicts.clone(), verdicts.clone(), verdicts])
+            })
+            .collect();
+        let standalone: serde_json::Value = draft_04_resource_with_exclusive_bounds();
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!(5),
+            serde_json::json!(6),
+            serde_json::json!(8),
+            serde_json::json!(9),
+        ];
+        let actual: Vec<(TargetDialect, [Vec<bool>; 3])> = VALIDATED_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let generated: GeneratedSchema = inlined_parsed(target, &standalone);
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let document: serde_json::Value = generated.to_value();
+                let verdicts = |schema: &serde_json::Value, wrap: bool| -> Vec<bool> {
+                    instances
+                        .iter()
+                        .map(|p: &serde_json::Value| {
+                            let instance: serde_json::Value = if wrap {
+                                serde_json::json!({"s": {"p": p}})
+                            } else {
+                                serde_json::json!({"p": p})
+                            };
+                            instance_is_valid(schema, &instance)
+                        })
+                        .collect()
+                };
+                (
+                    target,
+                    [
+                        verdicts(&standalone, false),
+                        verdicts(&model, true),
+                        verdicts(&document, true),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-04 resource `p` whose `#a` and `#/definitions/b` refs reach exclusive bounds of
+    /// its own, holding a 2020-12 resource `q` (named by draft 4's `id`) with a numeric bound; a draft-07 resource `r`
+    /// whose `items` list holds a draft-04 resource.
+    fn nested_draft_04_resources() -> serde_json::Value {
+        serde_json::json!({
+            "properties": {
+                "p": {
+                    "$schema": DRAFT_04_URI,
+                    "$id": "https://example.com/p.json",
+                    "definitions": {
+                        "a": {"id": "#a", "minimum": 1, "exclusiveMinimum": true},
+                        "b": {"maximum": 9, "exclusiveMaximum": true}
+                    },
+                    "allOf": [{"$ref": "#a"}, {"$ref": "#/definitions/b"}],
+                    "properties": {
+                        "q": {
+                            "$schema": SCHEMA_2020_12,
+                            "id": "https://example.com/q.json",
+                            "exclusiveMinimum": 0
+                        }
+                    }
+                },
+                "r": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "$id": "https://example.com/r.json",
+                    "items": [{
+                        "$schema": DRAFT_04_URI,
+                        "$id": "https://example.com/i.json",
+                        "minimum": 2,
+                        "exclusiveMinimum": true
+                    }]
+                }
+            }
+        })
+    }
+
+    /// [`nested_draft_04_resources`] with a subschema `t` whose draft-04 `$schema` opens no
+    /// resource (it has no `$id`), so it is read in 2020-12 and keeps its numeric bound.
+    #[test]
+    fn nested_resources_write_exclusive_bounds_in_their_own_draft_on_2020_12_and_openapi_3_1() {
+        let inlined: serde_json::Value = serde_json::json!({
+            "properties": {
+                "p": {
+                    "$schema": DRAFT_04_URI,
+                    "$id": "https://example.com/p.json",
+                    "definitions": {
+                        "a": {"id": "#a", "minimum": 1, "exclusiveMinimum": true},
+                        "b": {"maximum": 9, "exclusiveMaximum": true}
+                    },
+                    "allOf": [{"$ref": "#a"}, {"$ref": "#/definitions/b"}],
+                    "properties": {
+                        "q": {
+                            "$schema": SCHEMA_2020_12,
+                            "id": "https://example.com/q.json",
+                            "exclusiveMinimum": 0
+                        }
+                    }
+                },
+                "r": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "$id": "https://example.com/r.json",
+                    "items": [{
+                        "$schema": DRAFT_04_URI,
+                        "$id": "https://example.com/i.json",
+                        "minimum": 2,
+                        "exclusiveMinimum": true
+                    }]
+                },
+                "t": {"$schema": DRAFT_04_URI, "exclusiveMinimum": 3}
+            }
+        });
+        let expected: Vec<serde_json::Value> = vec![inlined.clone(), inlined];
+        let mut standalone: serde_json::Value = nested_draft_04_resources();
+        standalone["properties"]["t"] =
+            serde_json::json!({"$schema": DRAFT_04_URI, "exclusiveMinimum": 3});
+        let actual: Vec<serde_json::Value> = [TargetDialect::Draft202012, TargetDialect::OpenApi31]
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let document: serde_json::Value = inlined_parsed(target, &standalone).to_value();
+                document
+                    .pointer(inlined_pointer(target))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nested_draft_04_resources_keep_the_standalones_verdicts_on_every_validated_target() {
+        let verdicts: Vec<bool> = vec![false, true, false, false, false, true];
+        let expected: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = VALIDATED_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| (target, Vec::new(), [verdicts.clone(), verdicts.clone()]))
+            .collect();
+        let instances: [serde_json::Value; 6] = [
+            serde_json::json!({"p": 1}),
+            serde_json::json!({"p": 2}),
+            serde_json::json!({"p": 9}),
+            serde_json::json!({"p": {"q": 0}}),
+            serde_json::json!({"r": [2]}),
+            serde_json::json!({"r": [3]}),
+        ];
+        let standalone: serde_json::Value = nested_draft_04_resources();
+        let actual: Vec<(TargetDialect, Vec<String>, [Vec<bool>; 2])> = VALIDATED_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let document: serde_json::Value = inlined_parsed(target, &standalone).to_value();
+                let own: Vec<bool> = instances
+                    .iter()
+                    .map(|instance| instance_is_valid(&standalone, instance))
+                    .collect();
+                let written: Vec<bool> = instances
+                    .iter()
+                    .map(|instance| {
+                        instance_is_valid(&document, &serde_json::json!({"s": instance}))
+                    })
+                    .collect();
+                (target, dangling_refs(&document), [own, written])
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A generated resource `T` with a draft-04 `$schema` and a numeric exclusive bound, used
+    /// twice so it is placed among the definitions: those are schemas wherever they go (`/$defs` on 2020-12,
+    /// `/components/schemas` on `OpenAPI` 3.1).
+    #[test]
+    fn a_draft_04_resource_definition_writes_its_exclusive_bounds_as_draft_04() {
+        let definition: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_04_URI,
+            "$id": "https://example.com/t",
+            "type": "integer",
+            "minimum": 5,
+            "exclusiveMinimum": true
+        });
+        let expected: Vec<(TargetDialect, serde_json::Value)> = vec![
+            (TargetDialect::Draft202012, definition.clone()),
+            (TargetDialect::OpenApi31, definition),
+        ];
+        let actual: Vec<(TargetDialect, serde_json::Value)> =
+            [TargetDialect::Draft202012, TargetDialect::OpenApi31]
+                .into_iter()
+                .map(|target: TargetDialect| {
+                    let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(target));
+                    let resource: JsonSchema =
+                        generator.resource_subschema("a::T", "T", "https://example.com/t", |_| {
+                            JsonSchema {
+                                schema: Some(DRAFT_04_URI.to_string()),
+                                id: Some("https://example.com/t".to_string()),
+                                exclusive_minimum: Some(serde_json::Number::from(5)),
+                                ..integer_schema()
+                            }
+                        });
+                    let document: serde_json::Value = generator
+                        .into_root_schema(object_schema(&[
+                            ("t", resource.clone()),
+                            ("u", resource),
+                        ]))
+                        .expect("generated")
+                        .to_value();
+                    let pointer: &str = match target {
+                        TargetDialect::OpenApi31 => "/components/schemas/T",
+                        _ => "/$defs/T",
+                    };
+                    (
+                        target,
+                        document.pointer(pointer).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect();
+        assert_eq!(expected, actual);
     }
 }
