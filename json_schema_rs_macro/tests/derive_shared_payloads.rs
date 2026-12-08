@@ -551,18 +551,19 @@ fn a_payload_built_inside_its_own_type_is_built_again_elsewhere() {
     ]);
 }
 
-/// Declares enums that each hold the one before twice, with `$deny` added to `#[serde(...)]`.
+/// Declares enums that each hold the one before twice, each tagged with the string after its name,
+/// with `$deny` added to `#[serde(...)]`.
 macro_rules! ladder {
-    ([$($deny:ident)?] $first:ident $($rest:ident)*) => {
+    ([$($deny:ident)?] $first:ident $first_tag:tt $($rest:tt)*) => {
         #[derive(Deserialize, ToJsonSchema)]
-        #[serde(tag = "start" $(, $deny)?)]
+        #[serde(tag = $first_tag $(, $deny)?)]
         #[expect(dead_code)]
         pub(super) enum $first { A { v: bool }, B { w: bool } }
         ladder!(@ [$($deny)?] $first $($rest)*);
     };
-    (@ [$($deny:ident)?] $below:ident $level:ident $($rest:ident)*) => {
+    (@ [$($deny:ident)?] $below:ident $level:ident $tag:tt $($rest:tt)*) => {
         #[derive(Deserialize, ToJsonSchema)]
-        #[serde(tag = "type" $(, $deny)?)]
+        #[serde(tag = $tag $(, $deny)?)]
         #[expect(dead_code)]
         pub(super) enum $level {
             A(Box<$below>),
@@ -574,16 +575,28 @@ macro_rules! ladder {
     (@ [$($deny:ident)?] $last:ident) => {};
 }
 
+/// Each level tagged with its own key.
 mod open {
     use super::{Deserialize, ToJsonSchema};
-    ladder!([] L00 L01 L02 L03 L04 L05 L06 L07 L08 L09 L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20
-        L21 L22 L23 L24);
+    ladder!([] L00 "t0" L01 "t1" L02 "t2" L03 "t3" L04 "t4" L05 "t5" L06 "t6" L07 "t7" L08 "t8"
+        L09 "t9" L10 "t10" L11 "t11" L12 "t12" L13 "t13" L14 "t14" L15 "t15" L16 "t16" L17 "t17"
+        L18 "t18" L19 "t19" L20 "t20" L21 "t21" L22 "t22" L23 "t23" L24 "t24");
 }
 
 mod closed {
     use super::{Deserialize, ToJsonSchema};
-    ladder!([deny_unknown_fields] L00 L01 L02 L03 L04 L05 L06 L07 L08 L09 L10 L11 L12 L13 L14 L15
-        L16 L17 L18 L19 L20 L21 L22 L23 L24);
+    ladder!([deny_unknown_fields] L00 "t0" L01 "t1" L02 "t2" L03 "t3" L04 "t4" L05 "t5" L06 "t6"
+        L07 "t7" L08 "t8" L09 "t9" L10 "t10" L11 "t11" L12 "t12" L13 "t13" L14 "t14" L15 "t15"
+        L16 "t16" L17 "t17" L18 "t18" L19 "t19" L20 "t20" L21 "t21" L22 "t22" L23 "t23" L24 "t24");
+}
+
+/// Every level above the first tagged with one key, `type`.
+mod shared_tag {
+    use super::{Deserialize, ToJsonSchema};
+    ladder!([] L00 "start" L01 "type" L02 "type" L03 "type" L04 "type" L05 "type" L06 "type"
+        L07 "type" L08 "type" L09 "type" L10 "type" L11 "type" L12 "type" L13 "type" L14 "type"
+        L15 "type" L16 "type" L17 "type" L18 "type" L19 "type" L20 "type" L21 "type" L22 "type"
+        L23 "type" L24 "type");
 }
 
 #[test]
@@ -597,11 +610,106 @@ fn each_level_of_nested_enums_adds_one_shared_payload() {
     assert_eq!(expected, actual);
 }
 
+// A closed payload allows the tags of the levels above it, so a level's payload has a closed
+// twin for each level above it that holds it: 48 definitions as open, and 23 + 22 + ... + 1 twins.
 #[test]
-fn each_level_of_closed_nested_enums_adds_one_shared_payload() {
-    let expected: usize = definition_names::<open::L24>().len();
+fn each_level_of_closed_nested_enums_adds_one_twin_a_level_above_it() {
+    let expected: usize = 48 + 23 * 24 / 2;
     let actual: usize = definition_names::<closed::L24>().len();
     assert_eq!(expected, actual);
+}
+
+/// An instance of the ladder's level `level` (`t{level}` down to `t0`), taking variant `variant`
+/// at each level, with `extra` added.
+fn ladder_instance(level: usize, variant: &str, extra: &[(&str, Value)]) -> Value {
+    let mut instance: Map<String, Value> = (0..=level)
+        .map(|tag| (format!("t{tag}"), json!(variant)))
+        .collect();
+    instance.insert("v".to_string(), json!(true));
+    for (key, value) in extra {
+        instance.insert((*key).to_string(), value.clone());
+    }
+    Value::Object(instance)
+}
+
+#[test]
+fn nested_enums_with_a_tag_a_level_agree_with_serde() {
+    let cases: Vec<(Value, bool)> = vec![
+        (ladder_instance(4, "A", &[]), true),
+        (ladder_instance(4, "B", &[("t0", json!("A"))]), true),
+        (ladder_instance(4, "A", &[("t2", json!("C"))]), false),
+        (ladder_instance(4, "A", &[("v", json!(1))]), false),
+        (ladder_instance(3, "A", &[]), false),
+        (
+            ladder_instance(4, "A", &[("t4", json!("Again")), ("levels", json!([]))]),
+            true,
+        ),
+    ];
+    assert_agrees::<open::L04>(&cases);
+    let closed_cases: Vec<(Value, bool)> = vec![
+        (ladder_instance(4, "A", &[]), true),
+        (ladder_instance(4, "A", &[("unknown", json!(1))]), false),
+    ];
+    assert_agrees::<closed::L04>(&closed_cases);
+}
+
+// serde reads a level's payload without the level's tag, so the payload's own tagged variants
+// (the same tag) never read: they reject every object, and refer to no level below.
+#[test]
+fn nested_enums_sharing_a_tag_keep_only_the_payload_the_top_level_holds() {
+    let expected: Vec<String> = vec!["L23Flattened".to_string(), "L24".to_string()];
+    let actual: Vec<String> = definition_names::<shared_tag::L24>();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_payload_whose_variants_need_its_holders_tag_is_written_as_rejecting_every_object() {
+    let variant = |name: &str| -> Value {
+        json!({
+            "type": "object",
+            "properties": {"type": {"type": "string", "const": name}},
+            "required": ["type"],
+            "allOf": [{"$ref": "#/$defs/L01Flattened"}]
+        })
+    };
+    let level = json!({"oneOf": [
+        variant("A"),
+        variant("B"),
+        {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "const": "Again"},
+                "levels": {"type": "array", "items": {"$ref": "#/$defs/L02"}}
+            },
+            "required": ["type", "levels"]
+        }
+    ]});
+    let mut expected: Value = level.clone();
+    expected["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    expected["$defs"] = json!({
+        "L01Flattened": {"oneOf": [{"not": {}}, {"not": {}}, {"not": {}}]},
+        "L02": level
+    });
+    let actual: Value = generated::<shared_tag::L02>(TargetDialect::Draft202012, false).to_value();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn nested_enums_sharing_a_tag_agree_with_serde() {
+    assert_agrees::<shared_tag::L04>(&[
+        (json!({"type": "A", "start": "A", "v": true}), false),
+        (json!({"type": "B", "start": "B", "w": true}), false),
+        (json!({"type": "Again", "levels": []}), true),
+        (
+            json!({"type": "Again", "levels": [{"type": "Again", "levels": []}]}),
+            true,
+        ),
+        (
+            json!({"type": "Again", "levels": [{"type": "A", "start": "A", "v": true}]}),
+            false,
+        ),
+        (json!({"type": "Again"}), false),
+    ]);
 }
 
 json_schema_to_rust!(
