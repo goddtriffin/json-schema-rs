@@ -3211,7 +3211,22 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
   the finished document (`recursive_refs::settle`), since only it knows all resources, and first on the
   standalone as a document of its own (`settle_standalone`), since once inlined an anchored root of the
   enclosing document would capture a `$recursiveRef` the standalone resolves to its own resource. Any other
-  `$recursiveRef` depends on the evaluation path and stays as written.
+  `$recursiveRef` depends on the evaluation path and stays as written in the document.
+- **In the 2020-12 model, a 2019-09 `$recursiveRef` left dynamic is a `$dynamicRef`.** The model reads
+  `$recursiveRef` as an unknown keyword, so it would accept what the document rejects. Once the document is
+  converted (`recursive_refs::settle_model`), each anchored resource root of the model gets
+  `"$dynamicAnchor": "recursiveAnchor"` (a numeric suffix when an anchor, an `$id` fragment or a plain-name ref fragment uses the name), and
+  each such `$recursiveRef` becomes `"$dynamicRef": "#recursiveAnchor"` (prefixed by a URI reference to its
+  initial target's resource when that is another resource; beside a `$dynamicRef`, in an appended `allOf`
+  entry). Both resolve to the outermost resource in the dynamic scope with the anchor, so model and document
+  give one verdict, and `to_value()` is unchanged. The name is minted only in the model, never in a written
+  document, so the 2020-12 rejection below does not apply. `UnrepresentableKeyword` where the forms differ:
+  an initial target outside the document or no resource root (a `$dynamicAnchor` counts anywhere in its
+  resource, `$recursiveAnchor` only on its root), a resource no URI reference from the ref's resource names
+  (the document root without `$id`), a ref that leaves the document (an outside resource could capture it),
+  and a ref or anchored root inside a schema with its own `$schema`. Rejected: leaving the model as written
+  (model and document disagree); erroring on every dynamic `$recursiveRef` (refuses documents 2019-09 writes
+  exactly).
 - **Off 2019-09, a standalone read as 2019-09 settles its own `$recursiveRef`s.** On every other target
   `$recursiveRef` is an unknown keyword, so one kept from a 2019-09 standalone applies nothing (or, in a
   validator that resolves it anyway, goes to the document root). No schema outside the standalone reads
