@@ -3208,11 +3208,16 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
   `$recursiveRef` depends on the evaluation path and stays as written.
 - **Off 2019-09, a standalone read as 2019-09 settles its own `$recursiveRef`s.** On every other target
   `$recursiveRef` is an unknown keyword, so one kept from a 2019-09 standalone applies nothing (or, in a
-  validator that resolves it anyway, goes to the document root). `settle_standalone` writes each one the
-  standalone fixes as its `$ref`, which the ref walkers then point at the inlined body. One whose target
-  depends on the dynamic scope (a nested anchored resource under the anchored standalone root, or a ref
-  leaving the standalone) is `UnrepresentableKeyword` at its standalone pointer; `OpenAPI` 3.0 reports it
-  while converting, as every unknown keyword. Rejected: `$dynamicRef` with a minted `$dynamicAnchor` on
+  validator that resolves it anyway, goes to the document root). No schema outside the standalone reads
+  `$recursiveAnchor` there, so only the standalone's anchors decide, along every path the document can
+  enter it: through its root, or straight into a nested `$id` resource by its URI. A `$recursiveRef`
+  outside every nested resource is reached only through the root, the outermost resource of its dynamic
+  scope: it goes to the root when the root and its initial target both have `"$recursiveAnchor": true`
+  (written `"$ref": "#"`), else to its initial target. `settle_standalone` writes each fixed one as that
+  `$ref`, which the ref walkers then point at the inlined body. One whose target depends on the path (in a
+  nested resource, with an anchored initial target that is not the only anchored resource root, or a ref
+  leaving the standalone) is `UnrepresentableKeyword` at its standalone pointer, once per pointer however
+  often the standalone is inlined; `OpenAPI` 3.0 reports it while converting, as every unknown keyword. Rejected: `$dynamicRef` with a minted `$dynamicAnchor` on
   2020-12 (invents a public anchor name, and draft 4-7 and `OpenAPI` 3.0 have no form anyway). A
   standalone without `$schema` reads in the target's draft, and a 2019-09 resource keeps its `$schema`, so
   both keep `$recursiveRef` as written.
