@@ -1725,9 +1725,9 @@ impl SchemaGenerator {
     /// refs follow what moved. A ref to a dropped location that holds no schema is a
     /// [`ReverseCodeGenError::UnrepresentableKeyword`] when the document is finished. Without
     /// `$schema`, or under one this crate does not know, the schema is read in the target's
-    /// draft. On a draft-04 target a schema without `$schema` names its resources and anchors
-    /// with draft 4's `id`, at any depth, as one whose `$schema` names draft 4 does; `$id` also
-    /// names them there, as in the model.
+    /// draft. On a draft-04 target a schema without `$schema` reads draft 4's `id` as its
+    /// identifier, at any depth, naming its resources and anchors; `$id` also names them there,
+    /// as in the model.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
