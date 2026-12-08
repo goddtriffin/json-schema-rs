@@ -76,10 +76,13 @@ pub(super) fn settle(
 ///
 /// With `own_scope` (a target other than 2019-09, where no enclosing schema reads
 /// `$recursiveAnchor`), only the standalone's anchors decide, along every path the enclosing
-/// document can enter it: through its root, or straight into a nested `$id` resource. A
-/// `$recursiveRef` outside every nested resource is reached only through the root, the outermost
-/// resource of its dynamic scope, so its target is fixed: the root when the root and the initial
-/// target both have the anchor (written `"$ref": "#"`), else the initial target.
+/// document can enter it: through its root, or straight into a nested `$id` resource, which can
+/// then put itself in the dynamic scope before any ref it reaches. A `$recursiveRef` is fixed
+/// exactly when its initial target lacks `"$recursiveAnchor": true`; or the initial target is
+/// the only resource root with it and no ref leaves the standalone; or the standalone root is the
+/// only resource root with it and the ref sits outside every nested resource or points at the
+/// root, when it goes to the root (written `"$ref": "#"`). Any other one, such as one beside an
+/// anchored nested resource root that is not its initial target, is left dynamic.
 ///
 /// Returns the JSON Pointer in `schema` of every `$recursiveRef` left as written, whose target
 /// depends on the path that reaches it (or is outside the standalone): an enclosing root with
@@ -310,17 +313,26 @@ fn partition_recursive_refs(values: &[(String, Value)], own_scope: bool) -> Part
             }
         });
         let target: String = target.unwrap_or_default();
+        // Only the initial target can be an anchored resource in the dynamic scope.
+        let only_target_anchored: bool =
+            !leaves && !root_anchored && anchored_roots.iter().all(|root: &String| *root == target);
+        // The root is the only anchored resource: no nested resource puts an anchor in the
+        // dynamic scope before the ref.
+        let only_root_anchored: bool = root_anchored && anchored_roots.iter().all(String::is_empty);
+        // With `own_scope`, a ref in the root's resource has the root in every dynamic scope
+        // that reaches it, as the outermost (and only) anchored resource.
+        let to_root: bool = own_scope && index == 0 && only_root_anchored;
         let fixed: bool = !anchored
-            || target.is_empty() && root_anchored
-            || !leaves
-                && !root_anchored
-                && anchored_roots.iter().all(|root: &String| *root == target)
-            // Reached only through the root, the outermost resource in its dynamic scope, so
-            // only the root's anchor decides.
-            || own_scope && index == 0 && !root_anchored;
+            || only_target_anchored
+            || target.is_empty()
+                && if own_scope {
+                    only_root_anchored
+                } else {
+                    root_anchored
+                };
         if fixed {
             partition.fixed.push(pointer);
-        } else if own_scope && index == 0 {
+        } else if to_root {
             partition.to_root.push(pointer);
         } else {
             partition.dynamic.push(pointer);

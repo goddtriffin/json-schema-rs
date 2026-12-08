@@ -3210,15 +3210,18 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
   `$recursiveRef` is an unknown keyword, so one kept from a 2019-09 standalone applies nothing (or, in a
   validator that resolves it anyway, goes to the document root). No schema outside the standalone reads
   `$recursiveAnchor` there, so only the standalone's anchors decide, along every path the document can
-  enter it: through its root, or straight into a nested `$id` resource by its URI. A `$recursiveRef`
-  outside every nested resource is reached only through the root, the outermost resource of its dynamic
-  scope: it goes to the root when the root and its initial target both have `"$recursiveAnchor": true`
-  (written `"$ref": "#"`), else to its initial target. `settle_standalone` writes each fixed one as that
-  `$ref`, which the ref walkers then point at the inlined body. One whose target depends on the path (in a
-  nested resource, with an anchored initial target that is not the only anchored resource root, or a ref
-  leaving the standalone) is `UnrepresentableKeyword` at its standalone pointer, once per pointer however
-  often the standalone is inlined; `OpenAPI` 3.0 reports it while converting, as every unknown keyword. Rejected: `$dynamicRef` with a minted `$dynamicAnchor` on
-  2020-12 (invents a public anchor name, and draft 4-7 and `OpenAPI` 3.0 have no form anyway). A
+  enter it: through its root, or straight into a nested `$id` resource by its URI, which then puts itself
+  in the dynamic scope before any ref it reaches. So a `$recursiveRef` is fixed exactly when: its initial
+  target lacks `"$recursiveAnchor": true` (it goes there); or its initial target is the only resource root
+  with the anchor and no ref leaves the standalone (it goes there); or the standalone root is the only
+  resource root with the anchor and the ref sits outside every nested resource or points at the root (it
+  goes to the root, written `"$ref": "#"`). `settle_standalone` writes each fixed one as that `$ref`, which
+  the ref walkers then point at the inlined body. Any other one is `UnrepresentableKeyword` at its
+  standalone pointer, a correct error over a silently wrong schema: an anchored nested resource that is
+  not the initial target may enter the scope first (`m: {"$id": ".../n", "$recursiveAnchor": true,
+  "$ref": ".../r#/$defs/A"}` sends A's ref to `n`), so it errors even when nothing refs back. Reported once
+  per pointer however often the standalone is inlined; `OpenAPI` 3.0 reports it while converting, as every
+  unknown keyword. Rejected: `$dynamicRef` with a minted `$dynamicAnchor` on 2020-12 (invents a public anchor name, and draft 4-7 and `OpenAPI` 3.0 have no form anyway). A
   standalone without `$schema` reads in the target's draft, and a 2019-09 resource keeps its `$schema`, so
   both keep `$recursiveRef` as written.
 - **Errors where no form is faithful (2019-09).** A path-dependent `$recursiveRef` that an anchored resource
