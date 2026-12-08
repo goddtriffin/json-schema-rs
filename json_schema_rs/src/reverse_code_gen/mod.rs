@@ -1735,14 +1735,18 @@ impl SchemaGenerator {
     /// refs follow what moved. A ref to a dropped location that holds no schema is a
     /// [`ReverseCodeGenError::UnrepresentableKeyword`] when the document is finished. Without
     /// `$schema`, or under one this crate does not know, the schema is read in the target's
-    /// draft. Without `$schema`, on a draft 4-7 or 2019-09 target, an array `items` (at any
+    /// draft. There, on a draft 4-7 or 2019-09 target, an array `items` (at any
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
-    /// the model reads the tuple as the target does. On a draft-04 target a schema without `$schema` reads draft 4's `id` as its
-    /// identifier, at any depth, naming its resources and anchors; `$id` also names them there,
-    /// as in the model.
+    /// the model reads the tuple as the target does. On a draft-04 target a schema without
+    /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
+    /// anchors; `$id` also names them there, as in the model.
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
-        let read_in_target_draft: bool = schema.schema.is_none();
+        let read_in_target_draft: bool = schema
+            .schema
+            .as_deref()
+            .and_then(SpecVersion::from_schema_uri)
+            .is_none();
         read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
         let written_in_2019_09: bool = schema
@@ -31609,8 +31613,9 @@ mod tests {
 
     /// A tuple of one string and nothing else, written without `$schema`: as a kept-whole nested
     /// resource, a nested resource applied in place, the standalone's own resource, and no
-    /// resource at all.
-    fn array_items_standalones() -> [serde_json::Value; 4] {
+    /// resource at all; then with no resource under a `$schema` this crate does not know, which
+    /// is read in the target's draft too.
+    fn array_items_standalones() -> [serde_json::Value; 5] {
         let tuple: serde_json::Value = serde_json::json!({
             "$id": "https://example.com/r",
             "items": [{"type": "string"}],
@@ -31621,6 +31626,11 @@ mod tests {
             serde_json::json!({"properties": {"p": tuple.clone()}, "$ref": "#/properties/p"}),
             tuple,
             serde_json::json!({"items": [{"type": "string"}], "additionalItems": false}),
+            serde_json::json!({
+                "$schema": "https://example.com/custom",
+                "items": [{"type": "string"}],
+                "additionalItems": false
+            }),
         ]
     }
 
@@ -31633,13 +31643,14 @@ mod tests {
         ]
     }
 
-    /// Without `$schema`, array `items` and `additionalItems` read in the target's draft: the
-    /// tuple there, and on 2020-12 and `OpenAPI` 3.1 an `items` that is no schema. The model and
-    /// the document agree with the standalone on every target, nested resource or not.
+    /// Without `$schema`, or under one this crate does not know, array `items` and
+    /// `additionalItems` read in the target's draft: the tuple there, and on 2020-12 and
+    /// `OpenAPI` 3.1 an `items` that is no schema. The model and the document agree with the
+    /// standalone on every target, nested resource or not.
     #[test]
     fn array_items_without_schema_keep_the_standalones_verdicts_on_every_target() {
         let expected: Vec<Vec<Vec<bool>>> =
-            agreed_verdicts(4, &[true, false, false], &[false, false, false]);
+            agreed_verdicts(5, &[true, false, false], &[false, false, false]);
         let actual: Vec<Vec<Vec<bool>>> =
             array_items_verdicts(&array_items_standalones(), &array_items_instances());
         assert_eq!(expected, actual);

@@ -30,10 +30,11 @@
 //! no schema of the standalone is left as written, and one to a dropped location that holds no
 //! schema is a [`ReverseCodeGenError::UnrepresentableKeyword`].
 //!
-//! A standalone without `$schema` is read in the target's draft, and the model holds most of it as
-//! written: the converter writes the model's keywords back in that draft, and the model's 2020-12
-//! dialect reads `dependencies`, `definitions` and (once [`super::SchemaGenerator::inline_subschema`]
-//! spells it `$id`) draft 4's `id` as the target does. The array form of `items` is the exception:
+//! A standalone without `$schema`, or under one this crate does not know, is read in the target's
+//! draft, and the model holds most of it as written: the converter writes the model's keywords
+//! back in that draft, and the model's 2020-12 dialect reads `dependencies`, `definitions` and
+//! (once [`super::SchemaGenerator::inline_subschema`] spells it `$id`) draft 4's `id` as the
+//! target does. The array form of `items` is the exception:
 //! 2020-12 gives `items` one schema, so [`read_array_items_in_target_draft`] rewrites only that
 //! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
 //! follow. The converter writes them back as array `items` / `additionalItems`.
@@ -213,10 +214,11 @@ pub(super) fn read_in_own_draft(
     rewrite(schema, &original, dialect, Rewrite::OwnDraft, target)
 }
 
-/// Rewrites the array form of `items` of `schema`, a standalone without `$schema` read in the
-/// `target`'s draft, into the model's form, at any depth outside the embedded resources with a
-/// `$schema` of their own: an array `items` becomes `prefixItems` and its `additionalItems`
-/// becomes `items`, and every ref to what moved follows it. 2020-12 gives `items` one schema, so
+/// Rewrites the array form of `items` of `schema`, a standalone read in the `target`'s draft
+/// (without `$schema`, or under one this crate does not know), into the model's form, at any
+/// depth outside the embedded resources with a `$schema` of their own: an array `items` becomes
+/// `prefixItems` and its `additionalItems` becomes `items`, and every ref to what moved follows
+/// it. 2020-12 gives `items` one schema, so
 /// the model would read the array as no schema at all, while the document the converter writes
 /// from `prefixItems` reads it as the target does. A schema that holds `prefixItems` beside it
 /// is left as written. On targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1),
@@ -239,14 +241,27 @@ pub(super) fn read_array_items_in_target_draft(
         }
         _ => return Vec::new(),
     };
-    if schema.schema.is_some() {
-        return Vec::new();
-    }
     let original: Value = match serde_json::to_value(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
+    if !holds_array_items(&original) {
+        return Vec::new();
+    }
     rewrite(schema, &original, dialect, Rewrite::ArrayItems, target)
+}
+
+/// Whether any object in `value`, at any depth, holds an array `items`: a cheap check that
+/// spares the walk of a schema with nothing to rewrite.
+fn holds_array_items(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            object.get("items").is_some_and(Value::is_array)
+                || object.values().any(holds_array_items)
+        }
+        Value::Array(values) => values.iter().any(holds_array_items),
+        _ => false,
+    }
 }
 
 /// Replaces `schema` with `original` (its JSON) rewritten as `rewrite` says, read as `dialect`,
