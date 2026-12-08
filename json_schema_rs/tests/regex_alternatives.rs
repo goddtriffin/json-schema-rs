@@ -172,8 +172,9 @@ fn nested_long_alternations(depth: usize, closed: bool) -> String {
 
 #[test]
 fn format_regex_check_time_grows_linearly_with_nested_long_alternations() {
-    // Nested 7,000 deep, past `regress`'s 256 levels, so invalid. 16 times the depth takes about
-    // 16 times as long when linear, 256 times when each level copies the levels inside it.
+    // Nested 7,000 deep, past `regress`'s 256 levels, so invalid. The scan stops at level 256, so
+    // time stays near flat past the cutoff; it grew 256 times when each level copied the levels
+    // inside it.
     let ratios: Vec<f64> = on_stack(1 << 30, || {
         [true, false]
             .into_iter()
