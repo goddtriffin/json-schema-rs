@@ -184,6 +184,22 @@ impl Schema {
         parse_value(Cow::Borrowed(value), settings)
     }
 
+    /// [`Schema::new_from_serde_value`] for a schema below a document's root, read in `dialect`
+    /// (the dialect of the resource it is in, or of the one it opens) whatever its own `$schema`
+    /// says, and each schema resource embedded in it in its own dialect ([`embedded_dialect`]).
+    pub(crate) fn new_from_serde_value_in_dialect(
+        value: &serde_json::Value,
+        dialect: Dialect,
+        settings: &JsonSchemaSettings,
+    ) -> JsonSchemaParseResult<Self> {
+        check_nesting(value)?;
+        let resolved: ResolvedDialect = ResolvedDialect {
+            dialect,
+            warnings: Vec::new(),
+        };
+        parse_value_in_dialect(Cow::Borrowed(value), &resolved, settings)
+    }
+
     /// [`Schema::new_from_serde_value`] for a value the caller does not need: its strings move
     /// into the model and its maps are freed as they are read, so the two are never both whole.
     pub(crate) fn new_from_owned_serde_value(
