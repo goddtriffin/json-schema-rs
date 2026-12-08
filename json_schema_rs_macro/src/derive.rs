@@ -890,6 +890,31 @@ fn serde_skipped(attrs: &[Attribute]) -> SynResult<bool> {
     Ok(serde_has(attrs, "skip")? || serde_has(attrs, "skip_deserializing")?)
 }
 
+/// The fields of a tuple struct or tuple variant that serde reads, in order: one element each.
+/// A field serde never reads (`skip`, `skip_deserializing`) takes no element; serde fills it in
+/// from its default. A newtype keeps its one field whatever its attributes (see
+/// [`skipped_newtype`]).
+fn read_tuple_fields<'a>(fields: impl Iterator<Item = &'a Field>) -> SynResult<Vec<&'a Field>> {
+    let mut read: Vec<&Field> = Vec::new();
+    for field in fields {
+        if !serde_skipped(&field.attrs)? {
+            read.push(field);
+        }
+    }
+    Ok(read)
+}
+
+/// Whether `variant` is a newtype variant whose field serde never reads: `serde_derive` reads it as
+/// a unit variant (its `effective_style`). A newtype struct ignores `skip` on its field.
+fn skipped_newtype(variant: &Variant) -> SynResult<bool> {
+    Ok(match &variant.fields {
+        Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
+            serde_skipped(&unnamed.unnamed[0].attrs)?
+        }
+        _ => false,
+    })
+}
+
 /// Whether `attrs` set the boolean `#[json_schema(...)]` argument `flag` (see [`flag_value`]).
 fn json_schema_flag(attrs: &[Attribute], flag: &str) -> SynResult<bool> {
     json_schema_arg(attrs, flag)?.map_or(Ok(false), |meta: Meta| flag_value(&meta, flag))
@@ -1167,9 +1192,8 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
             return expand_newtype_to_json_schema(&name, attrs, &unnamed.unnamed[0], false);
         }
         Fields::Unnamed(unnamed) => {
-            let items: Vec<Type> = unnamed
-                .unnamed
-                .iter()
+            let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
+                .into_iter()
                 .map(|field: &Field| replace_self(&field.ty, &name))
                 .collect();
             quote! {
@@ -1980,7 +2004,7 @@ fn expand_enum_to_json_schema(
 
     let mut value_enum: bool = tag.is_none() && !untagged;
     for variant in &variants {
-        value_enum &= matches!(variant.fields, Fields::Unit)
+        value_enum &= (matches!(variant.fields, Fields::Unit) || skipped_newtype(variant)?)
             && !serde_has(&variant.attrs, "untagged")?
             && !serde_has(&variant.attrs, "other")?;
     }
@@ -2257,7 +2281,9 @@ fn buffered_variant_keys(
                     variant_object_spec(name, variant, named, (fields_rule, denies))?;
                 quote! { #support::VariantReads::Struct(#spec) }
             }
-            Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
+            Fields::Unnamed(unnamed)
+                if unnamed.unnamed.len() == 1 && !skipped_newtype(variant)? =>
+            {
                 let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantReads::Newtype(
@@ -2296,7 +2322,9 @@ fn variant_closures(
         let reads_copy: bool = buffered_variant_tag(variant, internal_tag, untagged)?.is_some();
         closures.push(match &variant.fields {
             Fields::Named(_) if reads_copy => quote! { #support::VariantClosure::Fixed(#denies) },
-            Fields::Unnamed(unnamed) if reads_copy && unnamed.unnamed.len() == 1 => {
+            Fields::Unnamed(unnamed)
+                if reads_copy && unnamed.unnamed.len() == 1 && !skipped_newtype(variant)? =>
+            {
                 let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantClosure::Newtype(
@@ -2348,6 +2376,9 @@ fn enum_spec_body(
         let doc: Vec<&Expr> = doc_exprs(&variant.attrs);
         let shape: TokenStream2 = match &variant.fields {
             Fields::Unit => quote! { #support::VariantShape::Unit },
+            Fields::Unnamed(_) if skipped_newtype(variant)? => {
+                quote! { #support::VariantShape::SkippedNewtype }
+            }
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
                 let ty: Type = replace_self(&schema_type(&unnamed.unnamed[0])?, name);
                 quote! {
@@ -2358,9 +2389,8 @@ fn enum_spec_body(
                 }
             }
             Fields::Unnamed(unnamed) => {
-                let items: Vec<Type> = unnamed
-                    .unnamed
-                    .iter()
+                let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
+                    .into_iter()
                     .map(|field: &Field| Ok(replace_self(&schema_type(field)?, name)))
                     .collect::<SynResult<Vec<Type>>>()?;
                 quote! {
