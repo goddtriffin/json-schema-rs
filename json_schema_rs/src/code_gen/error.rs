@@ -14,7 +14,8 @@ pub type CodeGenResult<T> = Result<T, CodeGenError>;
 /// branches, an empty `anyOf`, `"type": []`) becomes a type with no values. The errors are
 /// `$ref` registries that cannot be built (an unresolved reference, a duplicate `$id`, ...),
 /// subschemas kept raw by the schema model that do not parse, schemas that cannot be embedded
-/// for self-validating types, settings that cannot be applied, and I/O failures.
+/// for self-validating types, settings that cannot be applied, `enum` / `const` numbers no Rust
+/// literal holds exactly (with `arbitrary-precision`), and I/O failures.
 #[derive(Debug)]
 pub enum CodeGenError {
     /// I/O error while writing output, or a schema document that cannot be serialized for
@@ -41,6 +42,11 @@ pub enum CodeGenError {
     /// that is not a Rust path, a patch for a type that is not generated, a new name that is not
     /// a Rust identifier or clashes), one problem per entry.
     Customization(Vec<String>),
+    /// An `enum` or `const` value holds a number that no Rust literal of the generated code holds
+    /// exactly: an integer beyond `i64` / `u64` that is not an exact `f64`, a decimal with more
+    /// precision than an `f64`, or one beyond its range. Only `arbitrary-precision` keeps such a
+    /// number as written; without it, it is already the nearest `f64` when the schema is read.
+    InexactNumber { number: String },
 }
 
 impl fmt::Display for CodeGenError {
@@ -60,6 +66,10 @@ impl fmt::Display for CodeGenError {
             CodeGenError::Customization(problems) => {
                 write!(f, "the settings cannot be applied: {}", problems.join("; "))
             }
+            CodeGenError::InexactNumber { number } => write!(
+                f,
+                "the enum / const value {number} has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64"
+            ),
             CodeGenError::SelfValidation(e) => {
                 write!(
                     f,
@@ -76,7 +86,8 @@ impl std::error::Error for CodeGenError {
             CodeGenError::Io(e) => Some(e),
             CodeGenError::RefResolution { .. }
             | CodeGenError::InvalidSubschema { .. }
-            | CodeGenError::Customization(_) => None,
+            | CodeGenError::Customization(_)
+            | CodeGenError::InexactNumber { .. } => None,
             CodeGenError::Batch { source, .. } => Some(source.as_ref()),
             CodeGenError::Registry(e) => Some(e),
             CodeGenError::SelfValidation(e) => Some(e.as_ref()),

@@ -141,7 +141,9 @@ pub(crate) fn prepare_graph(
 ///
 /// - [`CodeGenError::Batch`] with the schema's index when one schema fails: its registry cannot
 ///   be built (a document that cannot be retrieved, a duplicate `$id`, ...), a `$ref` does not
-///   resolve, or (with self-validating types) the schema cannot be embedded.
+///   resolve, (with self-validating types) the schema cannot be embedded, or (with
+///   `arbitrary-precision`) an `enum` / `const` number has no exact Rust literal
+///   ([`CodeGenError::InexactNumber`]).
 /// - [`CodeGenError::InvalidSubschema`] when a `then` / `else`, `patternProperties` or
 ///   `x-rust-type` `parameters` subschema does not parse.
 /// - [`CodeGenError::Customization`] when the settings cannot be applied.
@@ -1392,8 +1394,73 @@ fn escape(s: &str) -> String {
     quoted[1..quoted.len() - 1].to_string()
 }
 
+/// `number` as a Rust literal that holds exactly its value, or `None` when no `i64`, `u64` or
+/// finite `f64` does (only possible with `arbitrary-precision`, which keeps numbers as written:
+/// `18446744073709551617`, `0.10000000000000000001`, `1e400`).
+///
+/// An unsuffixed integer literal is an `i32` in `serde_json::json!`, so an integer outside `i32`
+/// carries the suffix of the type that holds it (`3_000_000_000_i64`,
+/// `18_446_744_073_709_551_615_u64`): unsuffixed it would fail to compile, and inside a macro
+/// expansion, where lints are not reported, wrap to another value. A non-integer is the shortest
+/// `f64` text, a float literal. Digits are grouped as `clippy::unreadable_literal` asks.
+pub(crate) fn number_literal(number: &serde_json::Number) -> Option<String> {
+    let (text, suffix): (String, &str) = if let Some(i) = number.as_i64() {
+        let suffix: &str = if i32::try_from(i).is_ok() { "" } else { "_i64" };
+        (i.to_string(), suffix)
+    } else if let Some(u) = number.as_u64() {
+        (u.to_string(), "_u64")
+    } else {
+        let held: serde_json::Number = serde_json::Number::from_f64(number.as_f64()?)?;
+        if number::cmp_num(number, &held) != std::cmp::Ordering::Equal {
+            return None;
+        }
+        (held.to_string(), "")
+    };
+    Some(format!("{}{suffix}", group_digits(&text)))
+}
+
+/// `literal` (a decimal number: sign, digits, an optional fraction and exponent) with its
+/// integer and fraction digits grouped in threes, as clippy suggests, when either has more than
+/// five digits (the length at which `clippy::unreadable_literal` fires); otherwise unchanged.
+fn group_digits(literal: &str) -> String {
+    let (sign, rest): (&str, &str) = match literal.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", literal),
+    };
+    let (mantissa, exponent): (&str, &str) = match rest.find(['e', 'E']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (integer, fraction): (&str, Option<&str>) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (mantissa, None),
+    };
+    if integer.len() <= 5 && fraction.is_none_or(|f: &str| f.len() <= 5) {
+        return literal.to_string();
+    }
+    let mut out: String = String::with_capacity(literal.len() + literal.len() / 3);
+    out.push_str(sign);
+    for (i, digit) in integer.chars().enumerate() {
+        if i > 0 && (integer.len() - i) % 3 == 0 {
+            out.push('_');
+        }
+        out.push(digit);
+    }
+    if let Some(fraction) = fraction {
+        out.push('.');
+        for (i, digit) in fraction.chars().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                out.push('_');
+            }
+            out.push(digit);
+        }
+    }
+    out.push_str(exponent);
+    out
+}
+
 /// `value` as Rust tokens for `serde_json::json!` (and the derive's `value = ...`): strings and
-/// keys as Rust string literals, numbers as written, built iteratively.
+/// keys as Rust string literals, numbers as [`number_literal`]s, built iteratively.
 fn json_tokens(value: &Value) -> String {
     enum Part<'a> {
         Value(&'a Value),
@@ -1412,7 +1479,11 @@ fn json_tokens(value: &Value) -> String {
         match value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(&b.to_string()),
-            Value::Number(n) => out.push_str(&n.to_string()),
+            // The type graph rejects an enum value with a number no literal holds
+            // (`CodeGenError::InexactNumber`), so the fallback is never taken.
+            Value::Number(n) => {
+                out.push_str(&number_literal(n).unwrap_or_else(|| n.to_string()));
+            }
             Value::String(s) => {
                 let _ = write!(out, "{s:?}");
             }
@@ -3611,7 +3682,9 @@ const UNIQUE_ITEMS_OPTIONAL_NULLABLE_INTEGER: &str = "
 mod tests {
     use super::CodeGenError;
     use super::{CodeGenBackend, CodeGenInput, RustBackend, generate_rust};
-    use super::{lint_clean_variant_names, unique_idents, value_variant_base};
+    use super::{
+        group_digits, lint_clean_variant_names, number_literal, unique_idents, value_variant_base,
+    };
     use crate::code_gen::settings::{
         CodeGenSettings, DedupeMode, FormatTypes, MapType, ModelNameSource, TypePatch,
         UniqueItemsType, UnknownProperties, Visibility,
@@ -5844,6 +5917,249 @@ pub struct Root {
 }
 
 "#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `number_literal` of each JSON number text, as read by this build's `serde_json`.
+    fn literals(texts: &[&str]) -> Vec<Option<String>> {
+        texts
+            .iter()
+            .map(|text: &&str| number_literal(&serde_json::from_str(text).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn number_literal_leaves_i32_integers_unsuffixed() {
+        let expected: Vec<Option<String>> = vec![
+            Some("0".to_string()),
+            Some("1".to_string()),
+            Some("-7".to_string()),
+            Some("99999".to_string()),
+            Some("2_147_483_647".to_string()),
+            Some("-2_147_483_648".to_string()),
+        ];
+        let actual: Vec<Option<String>> =
+            literals(&["0", "1", "-7", "99999", "2147483647", "-2147483648"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn number_literal_suffixes_integers_beyond_i32_with_the_type_that_holds_them() {
+        let expected: Vec<Option<String>> = vec![
+            Some("2_147_483_648_i64".to_string()),
+            Some("-2_147_483_649_i64".to_string()),
+            Some("3_000_000_000_i64".to_string()),
+            Some("-3_000_000_000_i64".to_string()),
+            Some("9_223_372_036_854_775_807_i64".to_string()),
+            Some("-9_223_372_036_854_775_808_i64".to_string()),
+            Some("9_223_372_036_854_775_808_u64".to_string()),
+            Some("18_446_744_073_709_551_615_u64".to_string()),
+        ];
+        let actual: Vec<Option<String>> = literals(&[
+            "2147483648",
+            "-2147483649",
+            "3000000000",
+            "-3000000000",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551615",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn number_literal_writes_non_integers_as_float_literals() {
+        let expected: Vec<Option<String>> = vec![
+            Some("1.5".to_string()),
+            Some("-0.25".to_string()),
+            Some("123_456.5".to_string()),
+            Some("0.123_456_7".to_string()),
+            Some("1e+300".to_string()),
+        ];
+        let actual: Vec<Option<String>> =
+            literals(&["1.5", "-0.25", "123456.5", "0.1234567", "1e300"]);
+        assert_eq!(expected, actual);
+    }
+
+    /// Without `arbitrary-precision` a number beyond `u64` is read as the nearest `f64`, so its
+    /// literal is that `f64`, the value every `serde_json` without the feature reads.
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn number_literal_of_an_integer_beyond_u64_is_the_f64_it_was_read_as() {
+        let expected: Vec<Option<String>> = vec![
+            Some("1e+20".to_string()),
+            Some("1.844_674_407_370_955_2e+19".to_string()),
+            Some("-1e+20".to_string()),
+        ];
+        let actual: Vec<Option<String>> = literals(&[
+            "100000000000000000000",
+            "18446744073709551617",
+            "-100000000000000000000",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    /// With `arbitrary-precision` a number keeps its exact value: an integer beyond `u64` that is
+    /// an exact `f64` is written as that float; any other has no literal.
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn number_literal_of_an_inexact_number_is_none() {
+        let expected: Vec<Option<String>> = vec![
+            Some("1e+20".to_string()),
+            Some("1.0".to_string()),
+            None,
+            None,
+            None,
+            None,
+        ];
+        let actual: Vec<Option<String>> = literals(&[
+            "100000000000000000000",
+            "1.0",
+            "18446744073709551617",
+            "-9223372036854775809",
+            "0.10000000000000000001",
+            "1e400",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn group_digits_groups_only_parts_longer_than_five_digits() {
+        let expected: Vec<String> = vec![
+            "12345".to_string(),
+            "-12345.12345".to_string(),
+            "123_456".to_string(),
+            "-1_234_567".to_string(),
+            "12_345.123_456".to_string(),
+            "1.234_567e-7".to_string(),
+            "1e+20".to_string(),
+        ];
+        let actual: Vec<String> = [
+            "12345",
+            "-12345.12345",
+            "123456",
+            "-1234567",
+            "12345.123456",
+            "1.234567e-7",
+            "1e+20",
+        ]
+        .iter()
+        .map(|text: &&str| group_digits(text))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn wide_integer_enum_and_const_emit_suffixed_literals() {
+        let json = r#"{"type":"object","properties":{"big":{"const":-3000000000},"tag":{"enum":[1,2147483648,18446744073709551615,-9223372036854775808,[3000000000]]}},"required":["big","tag"]}"#;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings = default_settings();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+pub enum Big {
+    #[json_schema(value = -3_000_000_000_i64)]
+    NMinus3000000000,
+}
+
+impl Serialize for Big {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::NMinus3000000000 => serde_json::json!(-3_000_000_000_i64),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Big {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!(-3_000_000_000_i64)) {
+            return Ok(Self::NMinus3000000000);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "-3000000000")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+pub enum Tag {
+    #[json_schema(value = -9_223_372_036_854_775_808_i64)]
+    NMinus9223372036854775808,
+    #[json_schema(value = 1)]
+    N1,
+    #[json_schema(value = 18_446_744_073_709_551_615_u64)]
+    N18446744073709551615,
+    #[json_schema(value = 2_147_483_648_i64)]
+    N2147483648,
+    #[json_schema(value = [3_000_000_000_i64])]
+    Array,
+}
+
+impl Serialize for Tag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::NMinus9223372036854775808 => serde_json::json!(-9_223_372_036_854_775_808_i64),
+            Self::N1 => serde_json::json!(1),
+            Self::N18446744073709551615 => serde_json::json!(18_446_744_073_709_551_615_u64),
+            Self::N2147483648 => serde_json::json!(2_147_483_648_i64),
+            Self::Array => serde_json::json!([3_000_000_000_i64]),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Tag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!(-9_223_372_036_854_775_808_i64)) {
+            return Ok(Self::NMinus9223372036854775808);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
+            return Ok(Self::N1);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(18_446_744_073_709_551_615_u64)) {
+            return Ok(Self::N18446744073709551615);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(2_147_483_648_i64)) {
+            return Ok(Self::N2147483648);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!([3_000_000_000_i64])) {
+            return Ok(Self::Array);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "-9223372036854775808, 1, 18446744073709551615, 2147483648, [3000000000]")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    pub big: Big,
+    pub tag: Tag,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// With `arbitrary-precision`, an `enum` / `const` number no literal holds exactly fails
+    /// generation instead of rounding to the nearest `f64`.
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn inexact_enum_number_fails_generation() {
+        let json = r#"{"type":"object","properties":{"big":{"enum":[1,[18446744073709551617]]}}}"#;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings = default_settings();
+        let actual: String = generate_rust(&[schema], &settings)
+            .err()
+            .map_or_else(String::new, |e: CodeGenError| e.to_string());
+        let expected: &str = "schema at index 0: the enum / const value 18446744073709551617 has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64";
         assert_eq!(expected, actual);
     }
 
