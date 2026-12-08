@@ -7,7 +7,8 @@
 //! and against the Rust type itself (every value fits where it goes, every required field is
 //! there, a typed `format` string is valid for its format, which a draft that only annotates
 //! formats does not check). A value either check rejects, or a type whose shape codegen cannot
-//! see (an external type), gets no impl, so the generated `default()` never panics.
+//! see (an external type), gets no impl, so the generated `default()` never panics. A `null`
+//! default the Rust type cannot hold is skipped as if absent, before either check.
 
 use super::rust_validators::{self, EmbeddedSet};
 use super::type_graph::{Annotations, StringFormat, TypeGraph, TypeId, TypeNode, ValidationTarget};
@@ -65,10 +66,16 @@ fn annotations(graph: &TypeGraph, id: TypeId) -> Option<&Annotations> {
     }
 }
 
-/// The default of item `id`, before any check.
+/// The default of item `id`, before any check. A `null` default the Rust type cannot hold
+/// counts as absent (schemas often write `"type": "string", "default": null` to mean "no
+/// default"), so the other defaults still make one.
 fn candidate(graph: &TypeGraph, id: TypeId) -> Option<Value> {
-    if let Some(value) = annotations(graph, id).and_then(|a| a.default.clone()) {
-        return Some(value);
+    let usable = |ty: TypeId, value: &Value| !value.is_null() || fits(graph, ty, value, 0);
+    if let Some(value) = annotations(graph, id)
+        .and_then(|a| a.default.as_ref())
+        .filter(|value| usable(id, value))
+    {
+        return Some(value.clone());
     }
     let TypeNode::Object(object) = graph.node(id) else {
         return None;
@@ -76,7 +83,12 @@ fn candidate(graph: &TypeGraph, id: TypeId) -> Option<Value> {
     let fields: Map<String, Value> = object
         .fields
         .iter()
-        .filter_map(|f| f.default.clone().map(|d| (f.json_key.clone(), d)))
+        .filter_map(|f| {
+            f.default
+                .as_ref()
+                .filter(|d| usable(f.ty, d))
+                .map(|d| (f.json_key.clone(), d.clone()))
+        })
         .collect();
     (!fields.is_empty()).then_some(Value::Object(fields))
 }
