@@ -117,7 +117,9 @@ impl CompiledSchema {
             (Keyword::PatternProperties(patterns), Value::Object(object)) => {
                 for key in object.keys() {
                     for (regex, child) in patterns {
-                        if self.pattern(*regex).is_match(key) {
+                        // A key too long to match within the memory limit gets no defaults;
+                        // validating the instance reports the limit.
+                        if self.pattern(*regex).is_match(key) == Some(true) {
                             children.push((*child, Step::Key(key.as_str().into())));
                         }
                     }
@@ -125,7 +127,7 @@ impl CompiledSchema {
             }
             (Keyword::AdditionalProperties { node, known }, Value::Object(object)) => {
                 for key in object.keys() {
-                    if !self.is_known(known, key) {
+                    if self.is_known(known, key) == Ok(false) {
                         children.push((*node, Step::Key(key.as_str().into())));
                     }
                 }

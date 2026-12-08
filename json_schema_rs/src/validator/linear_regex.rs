@@ -351,7 +351,10 @@ mod tests {
         let ecma: ecma_regex::EcmaRegex = ecma_regex::compile(pattern).expect("valid ECMA-262");
         let linear: Option<regex::Regex> = compile(pattern, DEFAULT_SIZE_LIMIT).ok();
         (
-            texts.iter().map(|t| ecma.is_match(t)).collect(),
+            texts
+                .iter()
+                .map(|t| ecma.is_match(t).expect("within the memory limit"))
+                .collect(),
             linear.map(|r| texts.iter().map(|t| r.is_match(t)).collect()),
         )
     }

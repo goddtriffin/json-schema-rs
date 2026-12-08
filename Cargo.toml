@@ -64,7 +64,11 @@ proc-macro2 = "1.0.107"
 quote = "1.0.47"
 # Without its default features: the members enable only the Unicode tables and engines they use.
 regex = { version = "1.13.1", default-features = false }
-regress = "0.12.0"
+# Pinned exactly: the validator calls `regress::backends` (`#[doc(hidden)]`, so not covered by
+# semver) to run patterns with a loop inside a loop on the PikeVM backend, working around the 0.12.0
+# backtracker bug ridiculousfish/regress#219 (DESIGN.md, *pattern*). Drop the pin, the PikeVM
+# routing and its memory limit once a release holds the fix (941e2d8 on `master`).
+regress = "=0.12.0"
 reqwest = "0.13.5"
 rust_decimal = "1.43.0"
 schemafy_lib = "0.6.0"

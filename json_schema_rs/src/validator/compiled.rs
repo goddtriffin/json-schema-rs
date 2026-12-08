@@ -389,7 +389,11 @@ impl fmt::Debug for CompiledCustomKeyword {
 pub enum RegexEngine {
     /// ECMA-262 regular expressions, as the specification requires: every pattern a schema may
     /// hold compiles. A backtracking engine, so a crafted pattern can take time exponential in
-    /// the length of the string it matches.
+    /// the length of the string it matches. A pattern with a loop inside a loop runs on a
+    /// backend whose memory grows with the string; a match estimated over 64 MiB is not run,
+    /// and validation fails with [`ValidationErrorKind::PatternMemoryLimitExceeded`].
+    ///
+    /// [`ValidationErrorKind::PatternMemoryLimitExceeded`]: crate::ValidationErrorKind::PatternMemoryLimitExceeded
     #[default]
     Ecma,
     /// A linear-time engine (the `regex` crate): matching takes time linear in the length of
@@ -429,19 +433,30 @@ impl PartialEq for Pattern {
 }
 
 impl Pattern {
-    /// Whether the pattern matches somewhere in `text` (ECMA-262 search semantics).
-    pub(crate) fn is_match(&self, text: &str) -> bool {
+    /// Whether the pattern matches somewhere in `text` (ECMA-262 search semantics); `None` when
+    /// matching `text` would exceed the ECMA engine's memory limit for a pattern with a loop
+    /// inside a loop (see [`ecma_regex::EcmaRegex`]), so no engine runs it.
+    pub(crate) fn is_match(&self, text: &str) -> Option<bool> {
         match self
             .simple
             .as_ref()
             .and_then(|simple| simple.is_match(text))
         {
-            Some(matched) => matched,
+            Some(matched) => Some(matched),
             None => match &self.regex {
                 Matcher::Ecma(regex) => regex.is_match(text),
                 #[cfg(feature = "linear-regex")]
-                Matcher::Linear(regex) => regex.is_match(text),
+                Matcher::Linear(regex) => Some(regex.is_match(text)),
             },
+        }
+    }
+
+    /// Whether [`Pattern::is_match`] may return `None`.
+    pub(crate) fn may_exceed_limit(&self) -> bool {
+        match &self.regex {
+            Matcher::Ecma(regex) => regex.may_exceed_limit(),
+            #[cfg(feature = "linear-regex")]
+            Matcher::Linear(_) => false,
         }
     }
 }
@@ -456,7 +471,9 @@ pub(crate) struct Node {
     /// annotations must be collected.
     pub(crate) has_unevaluated: bool,
     /// Whether every keyword is an assertion on the instance alone (see [`Keyword::is_leaf`]):
-    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping.
+    /// the node applies no subschema, so it is decided without the evaluator's bookkeeping. A
+    /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
+    /// not a leaf.
     pub(crate) leaf: bool,
 }
 
@@ -2209,7 +2226,14 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 Keyword::UnevaluatedProperties(_) | Keyword::UnevaluatedItems(_)
             )
         });
-        let leaf: bool = !keywords.is_empty() && keywords.iter().all(Keyword::is_leaf);
+        // A `pattern` that may refuse a string as over the memory limit is evaluated where the
+        // limit's error can be reported, so its node is not a leaf.
+        let leaf: bool = !keywords.is_empty()
+            && keywords.iter().all(|keyword| {
+                keyword.is_leaf()
+                    && !matches!(keyword, Keyword::Pattern(id)
+                        if self.patterns[id.0 as usize].may_exceed_limit())
+            });
         Node {
             keywords: keywords.into_boxed_slice(),
             scope,

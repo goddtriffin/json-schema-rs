@@ -1518,15 +1518,35 @@ backtracking states until memory runs out and the process aborts, and `(?:(?:a?a
 `"aaa"`. A linear scan of the compiled pattern finds every quantified group or backreference inside a
 quantified group, and such a pattern is matched by `regress`'s PikeVM backend instead. That backend
 copies every loop count into each path it tries, so it answers exactly as ECMA-262 does (backreferences
-and lookaround included), at a few times the backtracker's time and memory. Every
-other pattern keeps the backtracker. The scan over-reports rather than under-reports (a quantified
-one-character group counts as a loop), which costs speed, never a verdict.
+and lookaround included). Every other pattern keeps the backtracker. The scan over-reports rather than
+under-reports (a quantified one-character group counts as a loop), which costs speed, never a verdict.
 
-- **Why not a backtracking or memory budget:** `regress` 0.12.0 has no hook to stop a match.
+- **The real cost.** `regress` 0.12's "PikeVM" is not linear: it is a depth-first search that clones its
+  whole state, every capture group and loop count, at each split, and holds about one pending state per
+  byte of the string. Memory is linear in the string times the pattern's groups and loops: the hostname
+  pattern `^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$` needs 152 MB on a 1 MB string (the backtracker
+  4.6 MB), and 64 capturing groups inside a loop inside a loop need more than 4 GiB on 5 MB. Time is several
+  times the backtracker's (10x on that hostname case); an unanchored pattern also loses `regress`'s
+  first-character prefilter, so its search starts at every position (`(?:(?:ab)+c)+` over 10 MB of `z`:
+  0.28 s against 0.001 s). Exponential backtracking on a hostile pattern is unchanged.
+- **A memory limit bounds it** (`PIKEVM_MEMORY_LIMIT`, 64 MiB). Before a match, the PikeVM's memory is
+  estimated as the string's length in bytes × (1 + capturing groups + quantifiers) × 32 bytes, a bound
+  over the measured cost (152, 105 and 137 bytes per byte against estimates of 256, 128 and 160). Over the
+  limit no engine runs: validation fails with `PatternMemoryLimitExceeded` (pattern, string length,
+  limit). Like `DepthLimitExceeded` it is a crash guard (AGENTS.md) and the whole result, never one failed
+  branch, so `not` cannot pass on it; a `patternProperties` key too long to match fires it the same way.
+  The hostname pattern admits 256 KiB, a thousand times the longest hostname. Strings that long under such
+  a pattern can use `RegexEngine::Linear`, which needs no PikeVM. A constant, not a builder option: the
+  limit only stands in for the upstream fix and goes with it.
+- **Why not a backtracking budget:** `regress` 0.12.0 has no hook to stop a match; the estimate needs
+  none, since it is decided before the match from the pattern and the string's length.
 - **Why not refuse such patterns:** loops inside loops are common (`^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]+$`)
   and valid ECMA-262; refusing them is an artificial limit.
 - **Why not a patched or vendored `regress`:** a crates.io release cannot depend on a git fork, and a
   copy of the engine is code we would have to maintain.
+- **`regress` is pinned to `=0.12.0`** (root `Cargo.toml`): `regress::backends` is `#[doc(hidden)]`, outside
+  semver. The pin, the PikeVM routing and its limit go once a release holds the upstream fix (941e2d8 on
+  `master`, ridiculousfish/regress#219).
 
 **Fast path for the regular subset** (`simple_pattern.rs`). `regress` backtracks and allocates on every
 match. A pattern with no backreference, lookaround or word boundary (ASCII sets, groups, alternation,
@@ -1557,6 +1577,10 @@ runs `pattern` and `patternProperties` on the `regex` crate, linear in the strin
   cache, not a limit on what is accepted, so a full one costs speed, never a verdict, and a long string
   cannot grow it.
 - `format: "regex"` stays ECMA-262 under either engine: it parses the string, never matches with it.
+- **Under the default `Ecma` engine, memory is bounded too, for one case:** a pattern with a loop inside a
+  loop runs on `regress`'s PikeVM, whose memory grows with the string; a match estimated over 64 MiB is
+  not run and fails with `PatternMemoryLimitExceeded` (see *pattern*, *Loops inside loops*). Time is not
+  bounded there: only `Linear` bounds it.
 - **Why not a time limit on `regress`** (as corvus's `pattern_match_limit` or jsonschema's
   `backtrack_limit` on fancy-regex): `regress` has no hook to stop a match, and a linear engine removes
   the cost instead of capping it.

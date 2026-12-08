@@ -3,6 +3,9 @@
 //! memory. The strings either hold a non-ASCII character or the pattern a lookahead, so the match
 //! reaches `regress` rather than the ASCII automaton.
 //!
+//! A match that would need more memory than the engine's limit (64 MiB) is not run: validation
+//! fails with `PatternMemoryLimitExceeded` alone.
+//!
 //! The tests that once aborted the process run in a child process (this test binary filtered to
 //! one test) under an address-space limit and a timeout, so a regression fails the child instead
 //! of exhausting the machine. Those are Linux only: they rely on `ulimit -v` and `timeout`.
@@ -25,7 +28,8 @@ fn matches_pattern(pattern: &str, instance: &str) -> bool {
 #[cfg(target_os = "linux")]
 mod bounded {
     use super::{compile, matches_pattern};
-    use serde_json::json;
+    use json_schema_rs::{CompiledSchema, ValidationErrorKind};
+    use serde_json::{Value, json};
     use std::process::{Command, Output};
 
     /// Environment variable naming the test a child process runs for real.
@@ -144,6 +148,86 @@ mod bounded {
             },
         );
     }
+
+    /// The 147-byte pattern with 64 capturing groups inside a loop inside a loop, whose match
+    /// against 5 MB once needed more than 4 GiB: the match is not run, and the result is the
+    /// memory limit's error alone, under `pattern`, `not` and `patternProperties` alike.
+    #[test]
+    fn sixty_four_groups_in_nested_loop_over_five_mb_reports_memory_limit() {
+        in_limited_child(
+            "sixty_four_groups_in_nested_loop_over_five_mb_reports_memory_limit",
+            || {
+                let pattern: String =
+                    format!("(?:(?:ab)+{}.*{})+(?=y)", "(".repeat(64), ")".repeat(64));
+                let text: String = format!("ab{}", "x".repeat(5 << 20));
+                let kinds = |compiled: &CompiledSchema, instance: &Value| {
+                    compiled
+                        .validate(instance)
+                        .err()
+                        .map(|errors| errors.into_iter().map(|e| e.kind).collect::<Vec<_>>())
+                };
+                let over_limit: ValidationErrorKind =
+                    ValidationErrorKind::PatternMemoryLimitExceeded {
+                        pattern: pattern.clone(),
+                        length: text.len(),
+                        limit: 64 << 20,
+                    };
+                let mut object: serde_json::Map<String, Value> = serde_json::Map::new();
+                object.insert(text.clone(), json!(1));
+                let actual = (
+                    pattern.len(),
+                    kinds(&compile(&json!({ "pattern": pattern })), &json!(text)),
+                    kinds(
+                        &compile(&json!({ "not": { "pattern": pattern } })),
+                        &json!(text),
+                    ),
+                    kinds(
+                        &compile(&json!({ "patternProperties": { pattern.as_str(): true } })),
+                        &Value::Object(object.clone()),
+                    ),
+                    kinds(
+                        &compile(&json!({
+                            "patternProperties": { pattern.as_str(): true },
+                            "additionalProperties": false
+                        })),
+                        &Value::Object(object),
+                    ),
+                    matches_pattern(&pattern, "abxy"),
+                );
+                let expected = (
+                    147,
+                    Some(vec![over_limit.clone()]),
+                    Some(vec![over_limit.clone()]),
+                    Some(vec![over_limit.clone()]),
+                    Some(vec![over_limit]),
+                    true,
+                );
+                assert_eq!(expected, actual);
+            },
+        );
+    }
+}
+
+/// A hostname pattern with a loop inside a loop validates hostnames of normal size (at most 253
+/// bytes) exactly; the non-ASCII class makes the match reach `regress`.
+#[test]
+fn hostname_pattern_validates_normal_size_hostnames() {
+    let pattern: &str = r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$";
+    let longest: String = format!("{0}.{1}.{0}.{1}.com", "é".repeat(31), "a".repeat(61));
+    let cases: [(&str, bool); 6] = [
+        ("é-x.b.com", true),
+        ("café.example.org", true),
+        ("é-.b.com", false),
+        ("é..com", false),
+        ("é.example.c", false),
+        (&longest, true),
+    ];
+    let actual: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|&(instance, _)| (instance, matches_pattern(pattern, instance)))
+        .collect();
+    let expected: Vec<(&str, bool)> = cases.to_vec();
+    assert_eq!((253, expected), (longest.len(), actual));
 }
 
 /// A counted loop inside a loop: `regress`'s backtracker lost the inner count when it

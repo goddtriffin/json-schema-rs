@@ -25,6 +25,7 @@ use super::compiled::{
     PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
 };
 use super::content::{Content, ContentFailure};
+use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::instance::{Instance, InstanceObject, InstanceRef, type_name};
 use super::name_index::PropertyTable;
@@ -249,10 +250,11 @@ struct Context {
     depth: usize,
     /// Schema resources entered, outermost first (only when a dynamic reference needs them).
     dynamic_scope: Vec<Scope>,
-    /// The error of the depth guard, when it fired. Once set, every evaluation fails at once
-    /// and the result is that one error: a branch cut short by the guard must not read as a
-    /// branch that failed (which would make `not` pass, or `anyOf` report a mismatch).
-    depth_exceeded: Option<ValidationError>,
+    /// The error of a crash guard, when one fired: the depth guard, or a pattern match over the
+    /// memory limit ([`ValidationErrorKind::is_guard`]). Once set, every evaluation fails at
+    /// once and the result is that one error: a branch cut short by the guard must not read as
+    /// a branch that failed (which would make `not` pass, or `anyOf` report a mismatch).
+    guard: Option<ValidationError>,
     /// The trace mode's record, made on its first unit (`None` in the other modes, so their
     /// contexts stay a pointer larger than without the trace).
     trace: Option<Box<TraceRecord>>,
@@ -480,7 +482,7 @@ impl<I: Instance> Iterator for ErrorIter<'_, I> {
                     .and_then(|errors| errors.into_iter().next());
                 self.state = match &first {
                     Some(error) => ErrorIterState::First {
-                        depth: matches!(error.kind, ValidationErrorKind::DepthLimitExceeded { .. }),
+                        depth: error.kind.is_guard(),
                     },
                     None => ErrorIterState::Rest(Vec::new().into_iter()),
                 };
@@ -494,13 +496,14 @@ impl<I: Instance> Iterator for ErrorIter<'_, I> {
                     .err()
                     .unwrap_or_default();
                 let mut rest: std::vec::IntoIter<ValidationError> = errors.into_iter();
-                // The full evaluation gives the first error again, unless the depth guard fired
+                // The full evaluation gives the first error again, unless a crash guard fired
                 // after it: its result is then the guard's error alone, which follows it.
                 let guard_alone: bool = !depth
                     && rest.len() == 1
-                    && rest.as_slice().first().is_some_and(|error| {
-                        matches!(error.kind, ValidationErrorKind::DepthLimitExceeded { .. })
-                    });
+                    && rest
+                        .as_slice()
+                        .first()
+                        .is_some_and(|error| error.kind.is_guard());
                 if !guard_alone {
                     rest.next();
                 }
@@ -788,7 +791,7 @@ impl CompiledSchema {
     pub fn is_valid<I: Instance>(&self, instance: &I) -> bool {
         let mut cx: Context = self.context();
         self.eval::<Verdict, _>(self.root, instance, &Location::ROOT, &mut cx, None)
-            && cx.depth_exceeded.is_none()
+            && cx.guard.is_none()
     }
 
     /// Whether `instance` is valid against every node of `nodes` (entry points from
@@ -798,14 +801,14 @@ impl CompiledSchema {
         let mut cx: Context = self.context();
         nodes.iter().all(|id| {
             self.eval::<Verdict, _>(*id, instance, &Location::ROOT, &mut cx, None)
-                && cx.depth_exceeded.is_none()
+                && cx.guard.is_none()
         })
     }
 
     /// The result of an evaluation in collect mode: the depth guard's error alone when it fired.
     #[inline]
     fn collected(valid: bool, cx: Context) -> ValidationResult {
-        if let Some(error) = cx.depth_exceeded {
+        if let Some(error) = cx.guard {
             return Err(vec![error]);
         }
         if valid && cx.errors.is_empty() {
@@ -826,7 +829,7 @@ impl CompiledSchema {
             .trace
             .take()
             .map_or_else(TraceRecord::default, |trace| *trace);
-        (valid, trace, cx.depth_exceeded)
+        (valid, trace, cx.guard)
     }
 
     /// Evaluates `instance` once in the trace mode for its annotations and its errors: the
@@ -844,7 +847,7 @@ impl CompiledSchema {
         instance: &I,
     ) -> Result<(ValidationResult, TraceRecord), Vec<ValidationError>> {
         let (valid, mut cx): (bool, Context) = self.traced(instance, false);
-        if let Some(error) = cx.depth_exceeded.take() {
+        if let Some(error) = cx.guard.take() {
             return Err(vec![error]);
         }
         let trace: TraceRecord = cx
@@ -891,7 +894,7 @@ impl CompiledSchema {
         let mut cx: Context = self.context();
         let valid: bool =
             self.eval::<Collect, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        if let Some(error) = cx.depth_exceeded {
+        if let Some(error) = cx.guard {
             return Err(vec![error]);
         }
         if valid && cx.errors.is_empty() {
@@ -920,7 +923,7 @@ impl CompiledSchema {
         };
         let valid: bool =
             self.eval::<Limited, _>(self.root, instance, &Location::ROOT, &mut cx, None);
-        if let Some(error) = cx.depth_exceeded {
+        if let Some(error) = cx.guard {
             cx.errors.push(error);
         }
         if valid && cx.errors.is_empty() {
@@ -1274,7 +1277,7 @@ impl CompiledSchema {
         if node.keywords.is_empty() {
             return true;
         }
-        if cx.depth_exceeded.is_some() {
+        if cx.guard.is_some() {
             return false;
         }
         if cx.depth >= DEPTH_LIMIT {
@@ -1326,7 +1329,7 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf && cx.depth_exceeded.is_none() && cx.depth < DEPTH_LIMIT)
+        (node.leaf && cx.guard.is_none() && cx.depth < DEPTH_LIMIT)
             .then(|| self.leaf_valid(&node.keywords, instance))
     }
 
@@ -1343,7 +1346,7 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf && cx.depth_exceeded.is_none() && cx.depth < DEPTH_LIMIT)
+        (node.leaf && cx.guard.is_none() && cx.depth < DEPTH_LIMIT)
             .then(|| self.leaf_valid_all(&node.keywords, instances))
     }
 
@@ -1424,8 +1427,10 @@ impl CompiledSchema {
             }),
             Keyword::Pattern(id) => {
                 let pattern: &Pattern = self.pattern(*id);
+                // A pattern that may exceed the memory limit never sits in a leaf (see
+                // `Node::leaf`), so `None` does not occur here.
                 instances.all(|instance| match instance.view() {
-                    InstanceRef::String(s) => pattern.is_match(s),
+                    InstanceRef::String(s) => pattern.is_match(s) == Some(true),
                     _ => true,
                 })
             }
@@ -1442,10 +1447,35 @@ impl CompiledSchema {
         }
     }
 
+    /// Fires the crash guard for `pattern`, which could not match a string of `length` bytes
+    /// within the ECMA engine's memory limit (see [`Pattern::is_match`]).
+    #[cold]
+    #[inline(never)]
+    fn pattern_limit_exceeded(
+        &self,
+        location: &Location<'_>,
+        keyword: Kw,
+        pattern: &Pattern,
+        length: usize,
+        cx: &mut Context,
+    ) {
+        if cx.guard.is_none() {
+            cx.guard = Some(self.error_at(
+                location,
+                Some(keyword),
+                ValidationErrorKind::PatternMemoryLimitExceeded {
+                    pattern: pattern.source.clone(),
+                    length,
+                    limit: ecma_regex::PIKEVM_MEMORY_LIMIT,
+                },
+            ));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn depth_exceeded(&self, location: &Location<'_>, cx: &mut Context) {
-        cx.depth_exceeded = Some(self.error_at(
+        cx.guard = Some(self.error_at(
             location,
             None,
             ValidationErrorKind::DepthLimitExceeded {
@@ -2301,7 +2331,11 @@ impl CompiledSchema {
             }
             Keyword::Pattern(id) => {
                 let pattern: &Pattern = self.pattern(*id);
-                pattern.is_match(s)
+                let Some(matched) = pattern.is_match(s) else {
+                    self.pattern_limit_exceeded(at.location, Kw::Pattern, pattern, s.len(), cx);
+                    return false;
+                };
+                matched
                     || fail!(
                         M,
                         self,
@@ -2423,15 +2457,27 @@ impl CompiledSchema {
         }
     }
 
-    /// Whether `name` is one `properties` or `patternProperties` covers.
-    pub(crate) fn is_known(&self, known: &KnownProperties, name: &str) -> bool {
-        known
+    /// Whether `name` is one `properties` or `patternProperties` covers; `Err` with the first
+    /// pattern that could not match it within the memory limit (see [`Pattern::is_match`]),
+    /// when no name or other pattern covers it.
+    pub(crate) fn is_known(&self, known: &KnownProperties, name: &str) -> Result<bool, RegexId> {
+        if known
             .names
             .is_some_and(|id| self.property_table(id).contains(name))
-            || known
-                .patterns
-                .iter()
-                .any(|id| self.pattern(*id).is_match(name))
+        {
+            return Ok(true);
+        }
+        let mut over_limit: Option<RegexId> = None;
+        for id in &known.patterns {
+            match self.pattern(*id).is_match(name) {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => {
+                    over_limit.get_or_insert(*id);
+                }
+            }
+        }
+        over_limit.map_or(Ok(false), Err)
     }
 
     fn object_assertion<M: Mode, I: Instance>(
@@ -2495,18 +2541,35 @@ impl CompiledSchema {
                     )
             ),
             Keyword::NoAdditionalProperties(known) => {
-                each!(M, object.iter().map(|(key, _)| key), |key| self
-                    .is_known(known, key)
-                    || fail!(
-                        M,
-                        self,
-                        cx,
-                        &at.location.key(key, Via::None),
-                        Kw::AdditionalProperties,
-                        ValidationErrorKind::DisallowedAdditionalProperty {
-                            property: key.to_string(),
+                each!(
+                    M,
+                    object.iter().map(|(key, _)| key),
+                    |key| match self.is_known(known, key) {
+                        Ok(known) => {
+                            known
+                                || fail!(
+                                    M,
+                                    self,
+                                    cx,
+                                    &at.location.key(key, Via::None),
+                                    Kw::AdditionalProperties,
+                                    ValidationErrorKind::DisallowedAdditionalProperty {
+                                        property: key.to_string(),
+                                    }
+                                )
                         }
-                    ))
+                        Err(id) => {
+                            self.pattern_limit_exceeded(
+                                &at.location.key(key, Via::None),
+                                Kw::PatternProperties,
+                                self.pattern(id),
+                                key.len(),
+                                cx,
+                            );
+                            false
+                        }
+                    }
+                )
             }
             _ => true,
         }
@@ -2623,7 +2686,7 @@ impl CompiledSchema {
         }
         let errors: usize = cx.errors.len();
         let choices: usize = cx.choices.as_ref().map_or(0, |choices| choices.0.len());
-        let depth_exceeded: bool = cx.depth_exceeded.is_some();
+        let guarded: bool = cx.guard.is_some();
         let via: Via<'_> = Via::Member(Kw::Properties);
         let mut unknown: bool = false;
         let valid: bool = each!(
@@ -2650,7 +2713,7 @@ impl CompiledSchema {
                 object,
                 at,
                 cx,
-                (unknown, errors, choices, depth_exceeded),
+                (unknown, errors, choices, guarded),
             );
         }
         valid
@@ -2669,7 +2732,7 @@ impl CompiledSchema {
         cx: &mut Context,
         start: (bool, usize, usize, bool),
     ) {
-        let (unknown, errors, choices, depth_exceeded) = start;
+        let (unknown, errors, choices, guarded) = start;
         if M::ALL {
             if unknown {
                 // The verbose trace keeps every unit where it was made; the error list puts the unknown
@@ -2704,8 +2767,8 @@ impl CompiledSchema {
                 .map(|(key, _)| key)
                 .any(|key| !table.contains(key))
         {
-            if !depth_exceeded {
-                cx.depth_exceeded = None;
+            if !guarded {
+                cx.guard = None;
             }
             if let Some(recorded) = cx.choices.as_mut() {
                 recorded.0.truncate(choices);
@@ -2723,11 +2786,29 @@ impl CompiledSchema {
     ) -> bool {
         each!(
             M,
-            object.iter().enumerate().flat_map(|(i, kv)| patterns
+            object
                 .iter()
-                .filter(|(pattern, _)| self.pattern(*pattern).is_match(kv.0))
-                .map(move |(pattern, node)| (i, kv, *pattern, node))),
-            |(i, (key, value), pattern, node)| {
+                .enumerate()
+                .flat_map(
+                    |(i, kv)| patterns.iter().filter_map(move |(pattern, node)| {
+                        match self.pattern(*pattern).is_match(kv.0) {
+                            Some(true) => Some((i, kv, *pattern, node, false)),
+                            Some(false) => None,
+                            None => Some((i, kv, *pattern, node, true)),
+                        }
+                    })
+                ),
+            |(i, (key, value), pattern, node, over_limit)| {
+                if over_limit {
+                    self.pattern_limit_exceeded(
+                        &at.location.key(key, Via::None),
+                        Kw::PatternProperties,
+                        self.pattern(pattern),
+                        key.len(),
+                        cx,
+                    );
+                    return false;
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -2752,8 +2833,22 @@ impl CompiledSchema {
             object
                 .iter()
                 .enumerate()
-                .filter(|(_, (key, _))| !self.is_known(known, key)),
-            |(i, (key, value))| {
+                .filter_map(|(i, kv)| match self.is_known(known, kv.0) {
+                    Ok(true) => None,
+                    Ok(false) => Some((i, kv, None)),
+                    Err(id) => Some((i, kv, Some(id))),
+                }),
+            |(i, (key, value), over_limit)| {
+                if let Some(id) = over_limit {
+                    self.pattern_limit_exceeded(
+                        &at.location.key(key, Via::None),
+                        Kw::PatternProperties,
+                        self.pattern(id),
+                        key.len(),
+                        cx,
+                    );
+                    return false;
+                }
                 if let Some(evaluated) = evaluated.as_deref_mut() {
                     evaluated.mark(i);
                 }
@@ -3260,7 +3355,7 @@ impl CompiledSchema {
             self.eval::<M::Branch, _>(node, at.instance, &branch, cx, None)
         });
         // A branch cut short by the depth guard did not fail: it must not make `not` pass.
-        if cx.depth_exceeded.is_some() {
+        if cx.guard.is_some() {
             return false;
         }
         !matched
