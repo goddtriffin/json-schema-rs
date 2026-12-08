@@ -3320,8 +3320,11 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
   the document is loaded from (see the placeholder bases in `resource_uri.rs`). The entries the root already
   holds at the path count as definitions, so a generated definition merged into one is reached the same way.
   - A ref inside a nested resource stays: `#/..` would resolve against that resource. So does every ref in a
-    hand-written entry. When such a ref names a schema in another definition that no pointer from the document
-    body enters, and the ref sits in the body or in a definition the build enters (from the body, or by a
+    hand-written entry, a `$dynamicRef` to a `$dynamicAnchor` (by pointer it would be static,
+    [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)), and a ref
+    inside an unknown keyword a ref enters (see [Schemas inside unknown keywords](#schemas-inside-unknown-keywords);
+    the keyword may hold data, so it is never rewritten). When such a ref names a schema in another definition
+    that no pointer from the document body enters, and the ref sits in the body or in a definition the build enters (from the body, or by a
     pointer or such a ref in an entered definition), a root `$defs` entry enters it: `"EnteredDefinitions": {"$defs": {"X": {"$ref":
     "#/$defs/models/X"}}}` (a suffix `2`, `3`, ... keeps it apart from the names the root has). The build
     resolves the entry, and validation never evaluates it. Forward codegen builds no type from it: the entry
@@ -3334,8 +3337,6 @@ path, inlining, the `$schema` written and number formats; the default is spec-ex
     chose (and OpenAPI components).
   - A ref to an `$id` that a schema in the root also has stays: the registry finds that schema, and a pointer
     would make it read both (`DuplicateId`).
-  - A `$dynamicRef` to a `$dynamicAnchor` stays too: by pointer it would be static
-    ([2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/json-schema-core#section-8.2.3.2)).
   - Rejected: pointers only where the ref would dangle. Whether it does depends on which keyword each pointer
     enters: under `/$defs/models` every definition is an unknown keyword of its own, and a definition named
     `enum` makes `components/schemas` read as a schema, whose `enum` is data.

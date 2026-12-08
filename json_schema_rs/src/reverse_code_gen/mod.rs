@@ -12666,6 +12666,317 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The targets with `$dynamicRef`, each with its default definitions path, `/x/y` and a path
+    /// that ends at a schema (see [`settings_with_default_and_unknown_paths`]).
+    fn dynamic_ref_settings() -> Vec<ReverseCodeGenSettings> {
+        settings_with_default_and_unknown_paths()
+            .into_iter()
+            .filter(|settings: &ReverseCodeGenSettings| {
+                matches!(
+                    settings.dialect,
+                    Some(TargetDialect::Draft202012 | TargetDialect::OpenApi31)
+                )
+            })
+            .collect()
+    }
+
+    /// The root `root` beside the definitions of `definitions`, a standalone of `$defs` only,
+    /// inlined alone, so no ref of the generator enters them.
+    fn generated_beside_inlined_definitions(
+        settings: ReverseCodeGenSettings,
+        definitions: &serde_json::Value,
+        root: &serde_json::Value,
+    ) -> GeneratedSchema {
+        let mut generator: SchemaGenerator = SchemaGenerator::new(settings);
+        generator.inline_subschema(serde_json::from_value(definitions.clone()).expect("a schema"));
+        generator
+            .into_root_schema(serde_json::from_value(root.clone()).expect("a schema"))
+            .expect("generated")
+    }
+
+    /// Whether `{"a": 1}` and `{"a": "s"}` are valid against `original`, then against the model
+    /// and the document of `generated`.
+    fn original_model_and_document_verdicts(
+        original: &serde_json::Value,
+        generated: &GeneratedSchema,
+    ) -> Vec<Vec<bool>> {
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!({"a": 1}), serde_json::json!({"a": "s"})];
+        let mut verdicts: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(original, instance))
+                .collect(),
+        ];
+        verdicts.extend(model_and_document_verdicts(generated, &instances));
+        verdicts
+    }
+
+    /// [`original_model_and_document_verdicts`] of the root `root` beside the definitions
+    /// `definitions` (see [`generated_beside_inlined_definitions`]), the original being `root`
+    /// with `definitions` merged in, for each of `all_settings`.
+    fn root_beside_definitions_verdicts(
+        all_settings: Vec<ReverseCodeGenSettings>,
+        definitions: &serde_json::Value,
+        root: &serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
+        let mut original: serde_json::Value = root.clone();
+        original["$defs"] = definitions["$defs"].clone();
+        all_settings
+            .into_iter()
+            .map(|settings: ReverseCodeGenSettings| {
+                let generated: GeneratedSchema =
+                    generated_beside_inlined_definitions(settings, definitions, root);
+                original_model_and_document_verdicts(&original, &generated)
+            })
+            .collect()
+    }
+
+    /// An integer definition `X` declaring the `$dynamicAnchor` `x`.
+    fn dynamic_anchor_x() -> serde_json::Value {
+        serde_json::json!({"$defs": {"X": {"$dynamicAnchor": "x", "type": "integer"}}})
+    }
+
+    #[test]
+    fn a_dynamic_ref_in_the_root_to_a_dynamic_anchor_of_a_definition_keeps_the_originals_verdicts()
+    {
+        let settings: Vec<ReverseCodeGenSettings> = dynamic_ref_settings();
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 3]; settings.len()];
+        let actual: Vec<Vec<Vec<bool>>> = root_beside_definitions_verdicts(
+            settings,
+            &dynamic_anchor_x(),
+            &serde_json::json!({"properties": {"a": {"$dynamicRef": "#x"}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_ref_in_the_root_to_a_dynamic_anchor_in_components_schemas_stays_and_enters_it() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$defs": {"EnteredDefinitions": {"$defs": {"X": {"$ref": "#/components/schemas/X"}}}},
+            "components": {"schemas": {
+                "Inlined": {},
+                "X": {"$dynamicAnchor": "x", "type": "integer"}
+            }},
+            "properties": {"a": {"$dynamicRef": "#x"}}
+        });
+        let actual: serde_json::Value = generated_beside_inlined_definitions(
+            settings_for(TargetDialect::OpenApi31),
+            &dynamic_anchor_x(),
+            &serde_json::json!({"properties": {"a": {"$dynamicRef": "#x"}}}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_ref_to_a_dynamic_anchor_of_an_entered_definition_adds_no_entering_definition() {
+        let expected: serde_json::Value = serde_json::json!({
+            "components": {"schemas": {
+                "Inlined": {},
+                "X": {"$dynamicAnchor": "x", "type": "integer"}
+            }},
+            "properties": {
+                "a": {"$dynamicRef": "#x"},
+                "b": {"$ref": "#/components/schemas/X"}
+            }
+        });
+        let actual: serde_json::Value = generated_beside_inlined_definitions(
+            settings_for(TargetDialect::OpenApi31),
+            &dynamic_anchor_x(),
+            &serde_json::json!({"properties": {
+                "a": {"$dynamicRef": "#x"},
+                "b": {"$ref": "#x"}
+            }}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_ref_in_the_root_to_a_plain_anchor_of_a_definition_is_written_as_a_pointer() {
+        let expected: serde_json::Value = serde_json::json!({
+            "components": {"schemas": {"X": {"$anchor": "x", "type": "integer"}}},
+            "properties": {"a": {"$dynamicRef": "#/components/schemas/X"}}
+        });
+        let actual: serde_json::Value = generated_beside_inlined_definitions(
+            settings_for(TargetDialect::OpenApi31),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}}),
+            &serde_json::json!({"properties": {"a": {"$dynamicRef": "#x"}}}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dynamic_ref_between_definitions_to_a_dynamic_anchor_resolves_on_every_dynamic_target_and_path()
+     {
+        let settings: Vec<ReverseCodeGenSettings> = dynamic_ref_settings();
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; settings.len()];
+        let standalone: serde_json::Value = serde_json::json!({
+            "$defs": {
+                "X": {"$dynamicAnchor": "x", "type": "integer"},
+                "Y": {"$dynamicRef": "#x"}
+            },
+            "properties": {"a": {"$ref": "#/$defs/Y"}}
+        });
+        let actual: Vec<Vec<Vec<bool>>> = settings
+            .into_iter()
+            .map(|settings: ReverseCodeGenSettings| {
+                model_and_document_verdicts(
+                    &generated_with_inlined(settings, standalone.clone(), serde_json::json!({})),
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A standalone whose property `a` refs, through the unknown keyword `x-foo`, a ref to the
+    /// anchor `x` of an integer definition.
+    fn ref_under_an_unknown_keyword() -> serde_json::Value {
+        serde_json::json!({
+            "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+            "x-foo": {"A": {"$ref": "#x"}},
+            "properties": {"a": {"$ref": "#/x-foo/A"}}
+        })
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_under_an_entered_unknown_keyword_keeps_the_standalones_verdicts() {
+        let all_settings: Vec<ReverseCodeGenSettings> = settings_with_default_and_unknown_paths();
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 3]; all_settings.len()];
+        let actual: Vec<Vec<Vec<bool>>> =
+            standalone_inlined_verdicts(all_settings, &ref_under_an_unknown_keyword());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_under_an_entered_unknown_keyword_keeps_the_standalones_verdicts() {
+        let all_settings: Vec<ReverseCodeGenSettings> = settings_with_default_and_unknown_paths();
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 3]; all_settings.len()];
+        let actual: Vec<Vec<Vec<bool>>> = standalone_inlined_verdicts(
+            all_settings,
+            &serde_json::json!({
+                "$defs": {"X": {"$id": "https://e.com/x", "type": "integer"}},
+                "x-foo": {"A": {"$ref": "https://e.com/x"}},
+                "properties": {"a": {"$ref": "#/x-foo/A"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `{"a": 1}` and `{"a": "s"}` are valid against `standalone`, then, as root property
+    /// `s`, against the model and the document of `standalone` inlined, for each of
+    /// `all_settings`.
+    fn standalone_inlined_verdicts(
+        all_settings: Vec<ReverseCodeGenSettings>,
+        standalone: &serde_json::Value,
+    ) -> Vec<Vec<Vec<bool>>> {
+        all_settings
+            .into_iter()
+            .map(|settings: ReverseCodeGenSettings| {
+                let generated: GeneratedSchema =
+                    generated_with_inlined(settings, standalone.clone(), serde_json::json!({}));
+                let mut verdicts: Vec<Vec<bool>> = vec![
+                    [serde_json::json!({"a": 1}), serde_json::json!({"a": "s"})]
+                        .iter()
+                        .map(|instance: &serde_json::Value| instance_is_valid(standalone, instance))
+                        .collect(),
+                ];
+                verdicts.extend(model_and_document_verdicts(
+                    &generated,
+                    &[
+                        serde_json::json!({"s": {"a": 1}}),
+                        serde_json::json!({"s": {"a": "s"}}),
+                    ],
+                ));
+                verdicts
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_under_an_entered_unknown_keyword_stays_and_enters_its_definition() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "EnteredDefinitions": {"$defs": {"X": {"$ref": "#/$defs/models/X"}}},
+                "models": {
+                    "Inlined": {
+                        "x-foo": {"A": {"$ref": "#x"}},
+                        "properties": {"a": {"$ref": "#/$defs/models/Inlined/x-foo/A"}}
+                    },
+                    "X": {"$anchor": "x", "type": "integer"}
+                }
+            },
+            "properties": {"s": {"$ref": "#/$defs/models/Inlined"}}
+        });
+        let actual: serde_json::Value = generated_with_inlined(
+            ReverseCodeGenSettings {
+                definitions_path: Some("/$defs/models".to_string()),
+                ..settings_for(TargetDialect::Draft202012)
+            },
+            ref_under_an_unknown_keyword(),
+            serde_json::json!({}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_under_an_unknown_keyword_no_ref_enters_enters_no_definition() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"models": {
+                "Inlined": {
+                    "x-foo": {"A": {"$ref": "#x"}},
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"$ref": "#/$defs/models/Inlined/properties/a"}
+                    }
+                },
+                "X": {"$anchor": "x", "type": "integer"}
+            }},
+            "properties": {"s": {"$ref": "#/$defs/models/Inlined"}}
+        });
+        let actual: serde_json::Value = generated_with_inlined(
+            ReverseCodeGenSettings {
+                definitions_path: Some("/$defs/models".to_string()),
+                ..settings_for(TargetDialect::Draft202012)
+            },
+            serde_json::json!({
+                "$defs": {"X": {"$anchor": "x", "type": "integer"}},
+                "x-foo": {"A": {"$ref": "#x"}},
+                "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}}
+            }),
+            serde_json::json!({}),
+        )
+        .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_under_an_entered_unknown_keyword_of_the_root_keeps_the_originals_verdicts()
+     {
+        let expected: Vec<Vec<Vec<bool>>> =
+            vec![vec![vec![true, false]; 3]; 3 * JSON_SCHEMA_TARGETS.len()];
+        let actual: Vec<Vec<Vec<bool>>> = root_beside_definitions_verdicts(
+            settings_with_default_and_unknown_paths(),
+            &serde_json::json!({"$defs": {"X": {"$anchor": "x", "type": "integer"}}}),
+            &serde_json::json!({
+                "x-foo": {"A": {"$ref": "#x"}},
+                "properties": {"a": {"$ref": "#/x-foo/A"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
     /// [`ref_verdicts`] of a ref to `https://e.com/x`, the `$id` of a string definition and of a
     /// schema in the root `root`, wherever the dialect finds no schemas in the definitions.
     fn shadowed_id_verdicts(root: &serde_json::Value) -> Vec<Vec<Vec<bool>>> {

@@ -14,9 +14,8 @@
 //! Official-suite failures are tracked separately in `suite_xfail.json`.
 
 use json_schema_rs::{
-    CodeGenSettings, GenerateRustOutput, JsonPointer, JsonSchema, JsonSchemaSettings,
-    ReverseCodeGenSettings, Schema, SchemaGenerator, TargetDialect, ValidateError, ValidationError,
-    ValidationErrorKind, generate_rust, validate,
+    CodeGenSettings, GenerateRustOutput, JsonPointer, JsonSchemaSettings, Schema, ValidateError,
+    ValidationError, ValidationErrorKind, generate_rust, validate,
 };
 use serde_json::json;
 use std::io::Read;
@@ -122,43 +121,26 @@ fn known_failure_harness_reports_child_pass() {
     assert_eq!(expected, actual);
 }
 
+/// A body that panics counts as "still failing", so the wrapper passes.
+#[test]
+fn known_failure_harness_passes_while_the_body_panics() {
+    known_failure(0, || panic!("still failing"));
+}
+
+/// A body that completes is an unexpected pass, so the wrapper fails.
+#[test]
+fn known_failure_harness_fails_once_the_body_passes() {
+    let expected: bool = true;
+    let actual: bool = catch_unwind(|| known_failure(0, || {})).is_err();
+    assert_eq!(expected, actual);
+}
+
 /// A child that matches no test is reported as not run, never as "still failing".
 #[test]
 fn known_failure_harness_reports_child_not_run() {
     let expected: Outcome = Outcome::NotRun;
     let actual: Outcome = run_child("known_failure_harness_no_such_test");
     assert_eq!(expected, actual);
-}
-
-// --- #523: a $dynamicRef to a $dynamicAnchor under components/schemas ---
-
-#[test]
-fn a_dynamic_ref_to_a_dynamic_anchor_in_components_schemas_resolves() {
-    known_failure(523, || {
-        let mut generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings {
-            dialect: Some(TargetDialect::OpenApi31),
-            ..ReverseCodeGenSettings::default()
-        });
-        let schema = |value: serde_json::Value| -> JsonSchema {
-            serde_json::from_value(value).expect("a schema")
-        };
-        // Only the definition is wanted: a ref to the inlined schema would enter the definitions.
-        generator.inline_subschema(schema(
-            json!({"$defs": {"X": {"$dynamicAnchor": "x", "type": "integer"}}}),
-        ));
-        let root: JsonSchema = schema(json!({"properties": {"a": {"$dynamicRef": "#x"}}}));
-        let document: String = generator
-            .into_root_schema(root)
-            .expect("generated")
-            .to_value()
-            .to_string();
-        let expected: Vec<bool> = vec![true, false];
-        let actual: Vec<bool> = vec![
-            is_valid(&document, r#"{"a": 1}"#),
-            is_valid(&document, r#"{"a": "s"}"#),
-        ];
-        assert_eq!(expected, actual);
-    });
 }
 
 fn parse(schema_json: &str) -> Schema {
