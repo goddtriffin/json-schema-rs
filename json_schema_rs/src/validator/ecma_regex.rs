@@ -16,8 +16,12 @@
 //! Everything else is left as written, so constructs that are not valid ECMA-262 (`\a`, `\_`,
 //! unbalanced groups) and the other Annex B extensions (quantified lookaheads, ranges with a class
 //! escape, legacy octal escapes) remain errors, reported for the pattern as written.
+//!
+//! `regress` builds `a|b|c|…` as a chain nested one level per alternative and walks it
+//! recursively, in time quadratic in its length. Before `regress` sees a pattern, every
+//! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
+//! non-capturing groups of at most that many (see [`regroup_alternatives`]).
 
-#[cfg(feature = "linear-regex")]
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::LazyLock;
@@ -128,11 +132,265 @@ fn rewrite(pattern: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// The most alternatives one disjunction holds when `regress` compiles it. `regress` nests at
+/// most 256 disjunctions, so with this many alternatives in each its recursion stays within a
+/// 2 MiB thread stack, also in a debug build.
+const MAX_ALTERNATIVES: usize = 8;
+
+/// The most disjunctions `regress` nests, the pattern's own included. It refuses a pattern that
+/// opens one more without reading on.
+const MAX_NESTED_DISJUNCTIONS: usize = 256;
+
+/// The length of the group prefix after a `(` (`?:`, `?=`, `?!`, `?<=`, `?<!`, `?<name>`, the
+/// modifiers of `?ims-ims:`), where `rest` is what follows the `(`; 0 for a plain capturing
+/// group. A prefix `regress` rejects ends early, which leaves the pattern invalid.
+fn group_prefix_len(rest: &[u8]) -> usize {
+    match rest {
+        [b'?', b':' | b'=' | b'!', ..] => 2,
+        [b'?', b'<', b'=' | b'!', ..] => 3,
+        [b'?', b'<', name @ ..] => {
+            2 + name
+                .iter()
+                .position(|b| matches!(b, b'>' | b'|' | b'(' | b')' | b'['))
+                .filter(|&end| name[end] == b'>')
+                .map_or(0, |end| end + 1)
+        }
+        [b'?', modifiers @ ..] => {
+            let letters: usize = modifiers
+                .iter()
+                .take_while(|b| b.is_ascii_alphabetic() || **b == b'-')
+                .count();
+            if modifiers.get(letters) == Some(&b':') {
+                2 + letters
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// A byte of a pattern that structures its disjunctions.
+enum Token {
+    /// A `(` at `start`, whose body starts at `body`, after the group prefix.
+    Open { start: usize, body: usize },
+    /// A `|` at this offset.
+    Bar(usize),
+    /// A `)` at this offset.
+    Close(usize),
+}
+
+/// The next [`Token`] in `bytes` from `*at`, which it moves past the token. A `|`, `(` or `)`
+/// inside a class or after `\` is a literal.
+fn next_token(bytes: &[u8], at: &mut usize) -> Option<Token> {
+    while *at < bytes.len() {
+        let start: usize = *at;
+        match bytes[start] {
+            b'\\' => *at += 2,
+            b'[' => {
+                *at += 1;
+                while *at < bytes.len() {
+                    match bytes[*at] {
+                        b'\\' => *at += 2,
+                        b']' => {
+                            *at += 1;
+                            break;
+                        }
+                        _ => *at += 1,
+                    }
+                }
+            }
+            b'(' => {
+                *at += 1 + group_prefix_len(&bytes[start + 1..]);
+                return Some(Token::Open { start, body: *at });
+            }
+            b'|' => {
+                *at += 1;
+                return Some(Token::Bar(start));
+            }
+            b')' => {
+                *at += 1;
+                return Some(Token::Close(start));
+            }
+            _ => *at += 1,
+        }
+    }
+    None
+}
+
+/// One disjunction open while writing the regrouped pattern: how many alternatives it has, how
+/// many levels of groups they are regrouped into (0 when at most [`MAX_ALTERNATIVES`]), and which
+/// alternative is being written.
+struct Disjunction {
+    alternatives: usize,
+    levels: usize,
+    current: usize,
+}
+
+impl Disjunction {
+    fn new(alternatives: usize) -> Self {
+        let mut levels: usize = 0;
+        let mut groups: usize = alternatives;
+        while groups > MAX_ALTERNATIVES {
+            groups = groups.div_ceil(MAX_ALTERNATIVES);
+            levels += 1;
+        }
+        Self {
+            alternatives,
+            levels,
+            current: 0,
+        }
+    }
+
+    /// How many of the added groups open before the current alternative: one per level at
+    /// which it starts a group.
+    fn opens(&self) -> usize {
+        self.levels_where(self.current)
+    }
+
+    /// How many of the added groups close after the current alternative: one per level at
+    /// which it ends a group.
+    fn closes(&self) -> usize {
+        if self.current + 1 == self.alternatives {
+            self.levels
+        } else {
+            self.levels_where(self.current + 1)
+        }
+    }
+
+    /// The number of levels at which a group starts at alternative `index`: a group at level
+    /// `l` holds `MAX_ALTERNATIVES^l` alternatives.
+    fn levels_where(&self, index: usize) -> usize {
+        let mut size: usize = 1;
+        (0..self.levels)
+            .take_while(|_| {
+                size = size.saturating_mul(MAX_ALTERNATIVES);
+                index.is_multiple_of(size)
+            })
+            .count()
+    }
+}
+
+/// `pattern` with every disjunction of more than [`MAX_ALTERNATIVES`] alternatives regrouped into
+/// a balanced tree of non-capturing groups of at most that many (`(?:a|…|h)|(?:i|…)`), in time
+/// linear in the pattern. Alternation is associative and tried left to right, and the groups
+/// capture nothing, so the pattern matches and numbers its groups as before.
+///
+/// One scan counts each disjunction's alternatives; a second writes the pattern once, slices of
+/// it between the added `(?:` and `)`. An unclosed group is regrouped up to the end of the
+/// pattern. After a `)` that closes no group, or at a `(` that `regress` refuses as nested too
+/// deeply, the pattern is kept as written, since `regress` refuses it there without reading on.
+///
+/// The added groups count towards `regress`'s limit of 256 nested disjunctions, so a pattern
+/// within a few levels of that limit is refused when it has a long alternation.
+fn regroup_alternatives(pattern: &str) -> Cow<'_, str> {
+    if bytecount_bars(pattern) < MAX_ALTERNATIVES {
+        return Cow::Borrowed(pattern);
+    }
+    let bytes: &[u8] = pattern.as_bytes();
+    // The alternatives of each disjunction, in the order they open, the pattern's own first; and
+    // where the scan stops.
+    let mut alternatives: Vec<usize> = vec![1];
+    let mut open: Vec<usize> = vec![0];
+    let mut end: usize = bytes.len();
+    let mut at: usize = 0;
+    while let Some(token) = next_token(bytes, &mut at) {
+        match token {
+            Token::Open { start, .. } if open.len() >= MAX_NESTED_DISJUNCTIONS => {
+                end = start;
+                break;
+            }
+            Token::Open { .. } => {
+                open.push(alternatives.len());
+                alternatives.push(1);
+            }
+            Token::Bar(_) => {
+                let index: usize = *open.last().expect("the pattern's own disjunction");
+                alternatives[index] += 1;
+            }
+            Token::Close(_) if open.len() > 1 => {
+                open.pop();
+            }
+            Token::Close(start) => {
+                end = start;
+                break;
+            }
+        }
+    }
+    if alternatives.iter().all(|&count| count <= MAX_ALTERNATIVES) {
+        return Cow::Borrowed(pattern);
+    }
+
+    // Every structural byte is ASCII, so each slice taken sits on character boundaries. Before
+    // `end` the tokens are the ones counted above, and every `)` closes a group.
+    let bytes: &[u8] = &bytes[..end];
+    let mut out: String = String::with_capacity(pattern.len() + pattern.len() / 2 + 16);
+    let mut counts = alternatives.into_iter();
+    let mut stack: Vec<Disjunction> = vec![Disjunction::new(
+        counts.next().expect("the pattern's own disjunction"),
+    )];
+    push_repeated(&mut out, "(?:", stack[0].opens());
+    let mut copied: usize = 0;
+    at = 0;
+    while let Some(token) = next_token(bytes, &mut at) {
+        match token {
+            Token::Open { body, .. } => {
+                out.push_str(&pattern[copied..body]);
+                copied = body;
+                let disjunction: Disjunction =
+                    Disjunction::new(counts.next().expect("counted in the first scan"));
+                push_repeated(&mut out, "(?:", disjunction.opens());
+                stack.push(disjunction);
+            }
+            Token::Bar(start) => {
+                out.push_str(&pattern[copied..start]);
+                copied = start + 1;
+                let disjunction: &mut Disjunction = stack.last_mut().expect("an open disjunction");
+                push_repeated(&mut out, ")", disjunction.closes());
+                out.push('|');
+                disjunction.current += 1;
+                push_repeated(&mut out, "(?:", disjunction.opens());
+            }
+            Token::Close(start) => {
+                out.push_str(&pattern[copied..start]);
+                copied = start;
+                let disjunction: Disjunction = stack.pop().expect("an open group");
+                push_repeated(&mut out, ")", disjunction.closes());
+            }
+        }
+    }
+    out.push_str(&pattern[copied..end]);
+    while let Some(disjunction) = stack.pop() {
+        push_repeated(&mut out, ")", disjunction.closes());
+    }
+    out.push_str(&pattern[end..]);
+    Cow::Owned(out)
+}
+
+/// Appends `count` copies of `text` to `out`.
+fn push_repeated(out: &mut String, text: &str, count: usize) {
+    for _ in 0..count {
+        out.push_str(text);
+    }
+}
+
+/// The number of `|` bytes in `pattern`: an upper bound on any disjunction's alternatives, less
+/// one.
+fn bytecount_bars(pattern: &str) -> usize {
+    pattern.bytes().filter(|&b| b == b'|').count()
+}
+
+/// `pattern` compiled by `regress` with the `u` flag, its long alternations regrouped (see
+/// [`regroup_alternatives`]).
+fn compile_u(pattern: &str) -> Result<regress::Regex, regress::Error> {
+    regress::Regex::with_flags(&regroup_alternatives(pattern), "u")
+}
+
 /// `pattern` as the `u` grammar accepts it: as written, or rewritten (see the module docs) when
 /// only the rewritten form is accepted.
 #[cfg(feature = "linear-regex")]
 pub(crate) fn u_form(pattern: &str) -> Cow<'_, str> {
-    if regress::Regex::with_flags(pattern, "u").is_ok() {
+    if compile_u(pattern).is_ok() {
         return Cow::Borrowed(pattern);
     }
     rewrite(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
@@ -142,17 +400,181 @@ pub(crate) fn u_form(pattern: &str) -> Cow<'_, str> {
 /// (see the module docs) and compiled again; when that fails too, the error is the one for the
 /// pattern as written.
 pub(crate) fn compile(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    regress::Regex::with_flags(pattern, "u").or_else(|error| {
+    compile_u(pattern).or_else(|error| {
         rewrite(pattern)
-            .and_then(|rewritten| regress::Regex::with_flags(&rewritten, "u").ok())
+            .and_then(|rewritten| compile_u(&rewritten).ok())
             .ok_or(error)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compile, rewrite};
+    use super::{compile, regroup_alternatives, rewrite};
+    use std::borrow::Cow;
     use std::ops::Range;
+
+    /// `pattern` regrouped, and whether it was left as written.
+    fn regrouped(pattern: &str) -> (bool, String) {
+        let result: Cow<'_, str> = regroup_alternatives(pattern);
+        (matches!(result, Cow::Borrowed(_)), result.into_owned())
+    }
+
+    #[test]
+    fn regroup_keeps_eight_alternatives() {
+        let actual: (bool, String) = regrouped("a|b|c|d|e|f|g|h");
+        let expected: (bool, String) = (true, "a|b|c|d|e|f|g|h".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_splits_nine_alternatives() {
+        let actual: (bool, String) = regrouped("a|b|c|d|e|f|g|h|i");
+        let expected: (bool, String) = (false, "(?:a|b|c|d|e|f|g|h)|(?:i)".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_keeps_empty_alternatives() {
+        let actual: (bool, String) = regrouped("||||||||");
+        let expected: (bool, String) = (false, "(?:|||||||)|(?:)".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_nests_until_each_group_has_at_most_eight() {
+        let pattern: String = (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join("|");
+        let actual: (bool, String) = regrouped(&pattern);
+        let expected: (bool, String) = (
+            false,
+            "(?:(?:0|1|2|3|4|5|6|7)|(?:8|9|10|11|12|13|14|15)|(?:16|17|18|19|20|21|22|23)\
+             |(?:24|25|26|27|28|29|30|31)|(?:32|33|34|35|36|37|38|39)|(?:40|41|42|43|44|45|46|47)\
+             |(?:48|49|50|51|52|53|54|55)|(?:56|57|58|59|60|61|62|63))|(?:(?:64))"
+                .to_string(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_splits_inside_every_kind_of_group() {
+        let prefixes: [&str; 9] = [
+            "(", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?<n>", "(?i:", "(?-i:",
+        ];
+        let actual: Vec<(bool, String)> = prefixes
+            .iter()
+            .map(|prefix| regrouped(&format!("x{prefix}a|b|c|d|e|f|g|h|i)y")))
+            .collect();
+        let expected: Vec<(bool, String)> = prefixes
+            .iter()
+            .map(|prefix| (false, format!("x{prefix}(?:a|b|c|d|e|f|g|h)|(?:i))y")))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_splits_inner_and_outer_alternations() {
+        let actual: (bool, String) = regrouped("(a|b|c|d|e|f|g|h|i)|1|2|3|4|5|6|7|8");
+        let expected: (bool, String) = (
+            false,
+            "(?:((?:a|b|c|d|e|f|g|h)|(?:i))|1|2|3|4|5|6|7)|(?:8)".to_string(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_ignores_bars_in_class_and_after_backslash() {
+        let actual: (bool, String) = regrouped(r"[|||||||||]\|\|\|\|\|\|\|\|\||[\]|]");
+        let expected: (bool, String) = (true, r"[|||||||||]\|\|\|\|\|\|\|\|\||[\]|]".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_splits_unclosed_group_to_end() {
+        let actual: (bool, String) = regrouped("(a|b|c|d|e|f|g|h|i");
+        let expected: (bool, String) = (false, "((?:a|b|c|d|e|f|g|h)|(?:i)".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_keeps_text_after_unmatched_close() {
+        let actual: (bool, String) = regrouped("a|b|c|d|e|f|g|h|i)|1|2|3|4|5|6|7|8|9");
+        let expected: (bool, String) = (
+            false,
+            "(?:a|b|c|d|e|f|g|h)|(?:i))|1|2|3|4|5|6|7|8|9".to_string(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regroup_keeps_non_ascii_text() {
+        let actual: (bool, String) = regrouped("é|ü|\\ß|[ø|]|a|b|c|d|\u{1F600}");
+        let expected: (bool, String) =
+            (false, "(?:é|ü|\\ß|[ø|]|a|b|c|d)|(?:\u{1F600})".to_string());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regrouped_patterns_match_and_capture_like_originals() {
+        let groups = |regex: &regress::Regex, text: &str| -> Option<Vec<Option<Range<usize>>>> {
+            regex.find(text).map(|m| {
+                std::iter::once(Some(m.range()))
+                    .chain(m.groups().skip(1))
+                    .collect()
+            })
+        };
+        let patterns: [&str; 7] = [
+            "^(?:(a)|(b)|(c)|(d)|(e)|(f)|(g)|(h)|(i)|(j))$",
+            "x|xy|xyz|xyzw|y|yz|z|zw|w|xyzwx",
+            "(?<=a|b|c|d|e|f|g|h|i)z",
+            "(a)|(b)|(c)|(d)|(e)|(f)|(g)|(h)|(i)\\9",
+            "(?<n>a)|(?<n>b)|(?<n>c)|(?<n>d)|(?<n>e)|(?<n>f)|(?<n>g)|(?<n>h)|(?<n>i)",
+            "|||||||||a",
+            "^(?:a|b|c|d|e|f|g|h|i)+$",
+        ];
+        let texts: [&str; 9] = ["a", "i", "j", "xyzwx", "iz", "ii", "abcdefghi", "", "q"];
+        let mut mismatches: Vec<(&str, &str)> = Vec::new();
+        for pattern in patterns {
+            let original: regress::Regex =
+                regress::Regex::with_flags(pattern, "u").expect("valid pattern");
+            let regrouped: regress::Regex = compile(pattern).expect("valid pattern");
+            for text in texts {
+                if groups(&regrouped, text) != groups(&original, text) {
+                    mismatches.push((pattern, text));
+                }
+            }
+        }
+        let expected: Vec<(&str, &str)> = Vec::new();
+        assert_eq!(expected, mismatches);
+    }
+
+    #[test]
+    fn regrouped_invalid_patterns_stay_invalid() {
+        let patterns: [&str; 6] = [
+            "(?<a|b>x)|1|2|3|4|5|6|7|8",
+            "\\k<a|b>|1|2|3|4|5|6|7|8",
+            "\\u{1|2}|1|2|3|4|5|6|7|8",
+            "(?x|y)|1|2|3|4|5|6|7|8",
+            "(?<n>a)(?<n>b)|1|2|3|4|5|6|7|8",
+            "((a|b|c|d|e|f|g|h|i)",
+        ];
+        let actual: Vec<bool> = patterns.iter().map(|p| compile(p).is_ok()).collect();
+        let expected: Vec<bool> = vec![false; patterns.len()];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn regrouping_counts_towards_regress_nesting_limit() {
+        // The pattern's disjunction and 255 groups fill `regress`'s 256 levels: eight
+        // alternatives in the innermost group fit, nine need one more level.
+        let nested = |alternatives: &str| -> String {
+            format!("{}{alternatives}{}", "(?:".repeat(255), ")".repeat(255))
+        };
+        let actual: (bool, bool) = (
+            compile(&nested("a|b|c|d|e|f|g|h")).is_ok(),
+            compile(&nested("a|b|c|d|e|f|g|h|i")).is_ok(),
+        );
+        let expected: (bool, bool) = (true, false);
+        assert_eq!(expected, actual);
+    }
 
     /// Whether `pattern` compiles, and if so whether it finds a match in `text`.
     fn finds(pattern: &str, text: &str) -> Result<bool, String> {
