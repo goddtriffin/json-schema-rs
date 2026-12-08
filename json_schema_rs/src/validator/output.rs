@@ -23,6 +23,7 @@ use super::instance::Instance;
 use crate::json_pointer::{self, JsonPointer};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Which output format to render (2020-12 core §12.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -536,8 +537,6 @@ fn branch_absolute(error: &ValidationError, keyword_len: usize) -> Option<String
 /// A node of the `detailed` tree while it is built: a unit and its children's indexes.
 struct TreeNode {
     unit: OutputUnit,
-    /// For branch nodes: the keyword and instance locations, to find the node again.
-    key: Option<(String, String)>,
     children: Vec<usize>,
 }
 
@@ -545,9 +544,11 @@ struct TreeNode {
 fn detailed(errors: &[ValidationError]) -> OutputUnit {
     let mut nodes: Vec<TreeNode> = vec![TreeNode {
         unit: branch_unit(),
-        key: None,
         children: Vec::new(),
     }];
+    // Each branch node by its parent and its keyword and instance locations, so finding it costs
+    // the same however many siblings it has.
+    let mut branches: HashMap<(usize, String, String), usize> = HashMap::new();
     // (parent node, error, how many of its subschemas the parent already stands for)
     let mut pending: Vec<(usize, &ValidationError, usize)> =
         errors.iter().rev().map(|error| (0, error, 0)).collect();
@@ -557,37 +558,31 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
             let keyword_location: String = error.keyword_location.truncate(keyword_len).to_string();
             let instance_location: String =
                 error.instance_location.truncate(instance_len).to_string();
-            let key: (String, String) = (keyword_location, instance_location);
-            let found: Option<usize> = nodes[current]
-                .children
-                .iter()
-                .copied()
-                .find(|child| nodes[*child].key.as_ref() == Some(&key));
-            current = if let Some(child) = found {
-                child
+            let key: (usize, String, String) = (current, keyword_location, instance_location);
+            current = if let Some(child) = branches.get(&key) {
+                *child
             } else {
                 nodes.push(TreeNode {
                     unit: OutputUnit {
                         valid: false,
-                        keyword_location: key.0.clone(),
+                        keyword_location: key.1.clone(),
                         absolute_keyword_location: branch_absolute(error, keyword_len),
-                        instance_location: key.1.clone(),
+                        instance_location: key.2.clone(),
                         error: None,
                         annotation: None,
                         errors: Vec::new(),
                         annotations: Vec::new(),
                     },
-                    key: Some(key),
                     children: Vec::new(),
                 });
                 let child: usize = nodes.len() - 1;
                 nodes[current].children.push(child);
+                branches.insert(key, child);
                 child
             };
         }
         nodes.push(TreeNode {
             unit: error_unit(error),
-            key: None,
             children: Vec::new(),
         });
         let leaf: usize = nodes.len() - 1;
@@ -872,6 +867,107 @@ mod tests {
             &json!({"a": 1}),
             OutputFormat::Detailed,
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn detailed_groups_many_siblings_each_under_its_own_branch() {
+        // The serialized text, so a change of order or of field order shows too.
+        let expected: &str = r#"{
+  "valid": false,
+  "keywordLocation": "",
+  "instanceLocation": "",
+  "errors": [
+    {
+      "valid": false,
+      "keywordLocation": "/minItems",
+      "instanceLocation": "",
+      "error": "array has 3 item(s), minimum is 4"
+    },
+    {
+      "valid": false,
+      "keywordLocation": "/items",
+      "instanceLocation": "/0",
+      "errors": [
+        {
+          "valid": false,
+          "keywordLocation": "/items/minProperties",
+          "instanceLocation": "/0",
+          "error": "object has 1 propert(ies), minimum is 2"
+        },
+        {
+          "valid": false,
+          "keywordLocation": "/items/properties/a",
+          "instanceLocation": "/0/a",
+          "errors": [
+            {
+              "valid": false,
+              "keywordLocation": "/items/properties/a/minimum",
+              "instanceLocation": "/0/a",
+              "error": "value 3 is below minimum 5"
+            },
+            {
+              "valid": false,
+              "keywordLocation": "/items/properties/a/multipleOf",
+              "instanceLocation": "/0/a",
+              "error": "value 3 is not a multiple of 2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "valid": false,
+      "keywordLocation": "/items",
+      "instanceLocation": "/1",
+      "errors": [
+        {
+          "valid": false,
+          "keywordLocation": "/items/minProperties",
+          "instanceLocation": "/1",
+          "error": "object has 1 propert(ies), minimum is 2"
+        },
+        {
+          "valid": false,
+          "keywordLocation": "/items/properties/a",
+          "instanceLocation": "/1/a",
+          "errors": [
+            {
+              "valid": false,
+              "keywordLocation": "/items/properties/a/minimum",
+              "instanceLocation": "/1/a",
+              "error": "value 3 is below minimum 5"
+            },
+            {
+              "valid": false,
+              "keywordLocation": "/items/properties/a/multipleOf",
+              "instanceLocation": "/1/a",
+              "error": "value 3 is not a multiple of 2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "valid": false,
+      "keywordLocation": "/items/minProperties",
+      "instanceLocation": "/2",
+      "error": "object has 1 propert(ies), minimum is 2"
+    }
+  ]
+}"#;
+        let output: Output = compile(&json!({
+            "items": {
+                "properties": {"a": {"minimum": 5, "multipleOf": 2}},
+                "minProperties": 2
+            },
+            "minItems": 4
+        }))
+        .evaluate(
+            &json!([{"a": 3}, {"a": 3}, {"a": 6}]),
+            OutputFormat::Detailed,
+        );
+        let actual: String = serde_json::to_string_pretty(&output).expect("output serializes");
         assert_eq!(expected, actual);
     }
 
