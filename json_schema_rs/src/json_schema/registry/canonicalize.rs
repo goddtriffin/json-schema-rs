@@ -331,6 +331,39 @@ mod tests {
     }
 
     #[test]
+    fn null_default_is_kept() {
+        let expected: Value =
+            json!({"properties": {"z": {"default": null, "type": ["null", "string"]}}});
+        let actual: Value = canonicalize(
+            &json!({"properties": {"z": {"type": ["string", "null"], "default": null}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn absent_default_stays_absent() {
+        let expected: Value = json!({"properties": {"z": {"type": ["null", "string"]}}});
+        let actual: Value =
+            canonicalize(&json!({"properties": {"z": {"type": ["string", "null"]}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn null_const_enum_and_examples_are_kept() {
+        let expected: Value = json!({"properties": {
+            "c": {"const": null},
+            "e": {"enum": [1, null]},
+            "x": {"examples": [null]}
+        }});
+        let actual: Value = canonicalize(&json!({"properties": {
+            "c": {"const": null},
+            "e": {"enum": [1, null]},
+            "x": {"examples": [null]}
+        }}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn enum_of_one_value_becomes_const() {
         let expected: Value = json!({"const": {"a": 1}});
         let actual: Value = canonicalize(&json!({"enum": [{"a": 1}, {"a": 1}]}));

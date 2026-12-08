@@ -686,6 +686,40 @@ mod tests {
     }
 
     #[test]
+    fn null_default_is_kept_in_place_and_in_an_inlined_target() {
+        for defs in ["$defs", "definitions"] {
+            let root: Value = json!({
+                "properties": {
+                    "z": {"type": ["null", "string"], "default": null},
+                    "a": {"$ref": format!("#/{defs}/n")}
+                },
+                defs: {"n": {"type": ["null", "number"], "default": null}}
+            });
+            let expected: Value = json!({
+                "properties": {
+                    "z": {"type": ["null", "string"], "default": null},
+                    "a": {"type": ["null", "number"], "default": null}
+                }
+            });
+            let actual: Value = dereference(&root, &[]).expect("dereference");
+            assert_eq!(expected, actual, "{defs}");
+        }
+    }
+
+    #[test]
+    fn null_default_beside_a_reference_is_merged_into_its_target() {
+        let root: Value = json!({
+            "properties": {"a": {"$ref": "#/$defs/n", "default": null}},
+            "$defs": {"n": {"type": ["null", "number"]}}
+        });
+        let expected: Value = json!({
+            "properties": {"a": {"type": ["null", "number"], "default": null}}
+        });
+        let actual: Value = dereference(&root, &[]).expect("dereference");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn annotations_beside_a_reference_are_merged_into_its_target() {
         let root: Value = json!({
             "properties": {"a": {"$ref": "#/$defs/n", "description": "An amount"}},

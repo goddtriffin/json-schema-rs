@@ -4037,6 +4037,17 @@ fn cli_validate_apply_defaults_prints_payload_with_defaults() {
 }
 
 #[test]
+fn cli_validate_apply_defaults_inserts_a_null_default() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"properties":{"z":{"type":["string","null"],"default":null,"title":"t"}}}"#,
+        "{}",
+        &["--apply-defaults"],
+    );
+    let expected: (i32, String, String) = (0, "{\n  \"z\": null\n}\n".to_string(), String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_apply_defaults_reports_errors_without_payload() {
     let actual: (i32, String, String) = run_cli_validate_streams(
         r#"{"properties":{"port":{"type":"string","default":8080}}}"#,
@@ -6022,6 +6033,34 @@ fn cli_canonicalize_prints_the_canonical_schema_to_stdout() {
     let actual: (i32, String, String) = cli_canonicalize_from(&path, &["-s", "order.json"]);
     let expected: (i32, String, String) = (0, LOOSE_ORDER_CANONICAL.to_string(), String::new());
     assert_eq!(expected, actual);
+}
+
+/// A schema whose property `z` has `"default": null`.
+const NULL_DEFAULT: &str =
+    r#"{"properties":{"z":{"type":["string","null"],"default":null,"title":"t"}}}"#;
+
+#[test]
+fn cli_bundle_dereference_and_canonicalize_keep_a_null_default() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[("s.json", NULL_DEFAULT)]);
+    for (command, run) in [
+        (
+            "bundle",
+            cli_bundle_from as fn(&Path, &[&str]) -> (i32, String, String),
+        ),
+        ("dereference", cli_dereference_from),
+        ("canonicalize", cli_canonicalize_from),
+    ] {
+        let (code, stdout, stderr): (i32, String, String) = run(&path, &["-s", "s.json"]);
+        let expected: (i32, Option<serde_json::Value>, String) =
+            (0, Some(serde_json::Value::Null), String::new());
+        let output: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
+        let actual: (i32, Option<serde_json::Value>, String) = (
+            code,
+            output["properties"]["z"].get("default").cloned(),
+            stderr,
+        );
+        assert_eq!(expected, actual, "{command}");
+    }
 }
 
 #[test]

@@ -524,7 +524,7 @@ pub struct JsonSchema {
     pub format: Option<String>,
 
     /// The `default` annotation: a default value for the instance. It does not affect
-    /// validation.
+    /// validation. `"default": null` is `Some(Value::Null)`; `None` means no `default` key.
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     pub default_value: Option<serde_json::Value>,
 
@@ -804,7 +804,7 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                         27,
                         schema.default_value,
                         "default",
-                        map.next_value_seed(Optional(DataValue))?
+                        map.next_value_seed(DataValue).map(Some)?
                     );
                 }
                 Field::Deprecated => {
@@ -4707,13 +4707,70 @@ mod tests {
     }
 
     #[test]
-    fn parse_default_null_accepted() {
+    fn parse_default_null_is_some_null() {
         let json = r#"{"type":"string","default":null}"#;
         let schema: JsonSchema = serde_json::from_str(json).expect("parse");
-        // Serde deserializes JSON null into Option<Value> as None; we assert the parsed value.
+        let expected: Option<serde_json::Value> = Some(serde_json::Value::Null);
+        let actual: Option<serde_json::Value> = schema.default_value.clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parse_default_absent_is_none() {
+        let json = r#"{"type":"string"}"#;
+        let schema: JsonSchema = serde_json::from_str(json).expect("parse");
         let expected: Option<serde_json::Value> = None;
         let actual: Option<serde_json::Value> = schema.default_value.clone();
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parse_default_null_round_trips_through_model_and_value() {
+        let json = r#"{"type":["null","string"],"default":null}"#;
+        let schema: JsonSchema = serde_json::from_str(json).expect("parse");
+        let expected: serde_json::Value =
+            serde_json::json!({"type": ["null", "string"], "default": null});
+        let actual: serde_json::Value = serde_json::to_value(&schema).expect("serialize");
+        assert_eq!(expected, actual);
+        let round_trip: JsonSchema = serde_json::from_value(actual).expect("round-trip");
+        assert_eq!(schema, round_trip);
+    }
+
+    #[test]
+    fn parse_default_null_twice_is_duplicate() {
+        let json = r#"{"default":null,"default":null}"#;
+        let result: Result<JsonSchema, _> = serde_json::from_str(json);
+        let actual: bool = result
+            .expect_err("duplicate")
+            .to_string()
+            .contains("duplicate field `default`");
+        assert!(actual);
+    }
+
+    #[test]
+    fn parse_default_null_kept_in_every_draft() {
+        for dialect in [
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/draft-06/schema#",
+            "http://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft/2019-09/schema",
+            "https://json-schema.org/draft/2020-12/schema",
+        ] {
+            let json: String = format!(
+                r#"{{"$schema":"{dialect}","properties":{{"z":{{"type":["string","null"],"default":null}}}}}}"#
+            );
+            let schema: JsonSchema = Schema::try_from(json.as_str())
+                .expect("parse")
+                .into_object()
+                .expect("schema object");
+            let expected: Option<&serde_json::Value> = Some(&serde_json::Value::Null);
+            let actual: Option<&serde_json::Value> = schema
+                .properties
+                .get("z")
+                .and_then(Schema::as_object)
+                .and_then(|z| z.default_value.as_ref());
+            assert_eq!(expected, actual, "{dialect}");
+        }
     }
 
     #[test]

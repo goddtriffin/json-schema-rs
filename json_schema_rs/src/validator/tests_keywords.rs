@@ -6581,6 +6581,89 @@ fn defaults_fill_missing_property() {
 }
 
 #[test]
+fn defaults_fill_missing_property_with_null() {
+    let expected: (bool, Value) = (true, json!({"z": null}));
+    let actual: (bool, Value) = with_defaults(
+        &schema(r#"{"properties":{"z":{"type":["string","null"],"default":null}}}"#),
+        json!({}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn defaults_without_default_leave_property_missing() {
+    let expected: (bool, Value) = (true, json!({}));
+    let actual: (bool, Value) = with_defaults(
+        &schema(r#"{"properties":{"z":{"type":["string","null"]}}}"#),
+        json!({}),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A `null` default is inserted even where `null` is invalid; validation then reports it.
+#[test]
+fn defaults_insert_null_that_fails_type() {
+    let expected: (bool, Value) = (false, json!({"z": null}));
+    let actual: (bool, Value) = with_defaults(
+        &schema(r#"{"properties":{"z":{"type":"string","default":null}}}"#),
+        json!({}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn defaults_keep_present_property_over_null_default() {
+    let expected: (bool, Value) = (true, json!({"z": "a"}));
+    let actual: (bool, Value) = with_defaults(
+        &schema(r#"{"properties":{"z":{"type":["string","null"],"default":null}}}"#),
+        json!({"z": "a"}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn defaults_null_come_from_ref_target_in_defs_and_definitions() {
+    for json in [
+        r##"{"properties":{"a":{"$ref":"#/$defs/d"}},"$defs":{"d":{"default":null}}}"##,
+        r##"{"properties":{"a":{"$ref":"#/definitions/d"}},"definitions":{"d":{"default":null}}}"##,
+    ] {
+        let expected: (bool, Value) = (true, json!({"a": null}));
+        let actual: (bool, Value) = with_defaults(&schema(json), json!({}));
+        assert_eq!(expected, actual, "{json}");
+    }
+}
+
+#[test]
+fn defaults_null_of_property_wins_over_ref_target() {
+    let expected: (bool, Value) = (true, json!({"a": null}));
+    let actual: (bool, Value) = with_defaults(
+        &schema(
+            r##"{"properties":{"a":{"$ref":"#/$defs/d","default":null}},"$defs":{"d":{"default":"x"}}}"##,
+        ),
+        json!({}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn defaults_fill_null_in_every_draft() {
+    for version in [
+        SpecVersion::Draft04,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ] {
+        let expected: (bool, Value) = (true, json!({"z": null}));
+        let actual: (bool, Value) = with_defaults(
+            &schema_in(r#"{"properties":{"z":{"default":null}}}"#, version),
+            json!({}),
+        );
+        assert_eq!(expected, actual, "{version:?}");
+    }
+}
+
+#[test]
 fn defaults_keep_present_property() {
     let expected: (bool, Value) = (true, json!({"a": 2}));
     let actual: (bool, Value) = with_defaults(
