@@ -5,6 +5,7 @@
 //! is [`OfflineRetriever`](super::OfflineRetriever). The CLI and the `json_schema_to_rust!` macro
 //! use a [`FileRetriever`] (see DESIGN.md, *Schema registry*).
 
+use super::json_schema::skip_bom;
 use super::registry::{Retrieve, RetrieveError};
 use fluent_uri::Iri;
 use fluent_uri::pct_enc::EString;
@@ -75,7 +76,8 @@ fn local_file_path(uri: &str) -> Result<PathBuf, String> {
 /// outside the root is read. A URI that names no local file is
 /// [`RetrieveError::UnsupportedUri`], a file outside the root [`RetrieveError::OutsideFileRoot`],
 /// a root or file that cannot be read [`RetrieveError::FileRootUnreadable`] or
-/// [`RetrieveError::Io`], and a file that is not JSON [`RetrieveError::NotJson`].
+/// [`RetrieveError::Io`], and a file that is not JSON [`RetrieveError::NotJson`]. A leading
+/// byte order mark is skipped, as RFC 8259 §8.1 allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRetriever {
     root: PathBuf,
@@ -115,7 +117,7 @@ impl Retrieve for FileRetriever {
         }
         let text: String =
             std::fs::read_to_string(&path).map_err(|e| RetrieveError::io(path.clone(), &e))?;
-        serde_json::from_str(&text).map_err(|e| RetrieveError::NotJson {
+        serde_json::from_str(skip_bom(&text)).map_err(|e| RetrieveError::NotJson {
             path: Some(path),
             message: e.to_string(),
         })
@@ -126,7 +128,8 @@ impl Retrieve for FileRetriever {
 /// redirect policy, proxy and TLS settings). Any other scheme is
 /// [`RetrieveError::UnsupportedUri`], a request that fails or a status that is not a success
 /// [`RetrieveError::Http`] (with the status, `Some(404)` for a missing document), and a body that
-/// is not JSON [`RetrieveError::NotJson`].
+/// is not JSON [`RetrieveError::NotJson`]. A leading byte order mark is skipped, as RFC 8259
+/// §8.1 allows.
 ///
 /// Only with the `http` feature. Retrieving a URL a schema names lets that schema make network
 /// requests from the machine running the generator or validator, so enable it only for schemas
@@ -189,7 +192,7 @@ impl Retrieve for HttpRetriever {
         let text: String = response
             .text()
             .map_err(|e| http(&e, format!("the response body cannot be read: {e}")))?;
-        serde_json::from_str(&text).map_err(|e| RetrieveError::NotJson {
+        serde_json::from_str(skip_bom(&text)).map_err(|e| RetrieveError::NotJson {
             path: None,
             message: e.to_string(),
         })
@@ -280,6 +283,9 @@ mod tests {
         std::fs::create_dir(&root).expect("mkdir");
         std::fs::write(root.join("a.json"), r#"{"type":"string"}"#).expect("write");
         std::fs::write(root.join("bad.json"), "{").expect("write");
+        std::fs::write(root.join("bom.json"), "\u{FEFF}{\"type\":\"string\"}").expect("write");
+        std::fs::write(root.join("bom_only.json"), "\u{FEFF}").expect("write");
+        std::fs::write(root.join("two_boms.json"), "\u{FEFF}\u{FEFF}{}").expect("write");
         std::fs::write(dir.path().join("outside.json"), "{}").expect("write");
         (dir, root)
     }
@@ -353,6 +359,42 @@ mod tests {
     }
 
     #[test]
+    fn file_retriever_skips_leading_byte_order_mark() {
+        let (_dir, root) = tree();
+        let retriever: FileRetriever = FileRetriever::new(&root);
+        let expected: Result<Value, RetrieveError> = Ok(json!({"type": "string"}));
+        let actual: Result<Value, RetrieveError> =
+            retriever.retrieve(&uri_of(&root.join("bom.json")));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_retriever_reports_byte_order_mark_alone_as_not_json() {
+        let (_dir, root) = tree();
+        let path: PathBuf = root.join("bom_only.json").canonicalize().expect("path");
+        let retriever: FileRetriever = FileRetriever::new(&root);
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
+            path: Some(path.clone()),
+            message: "EOF while parsing a value at line 1 column 0".to_string(),
+        });
+        let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&path));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_retriever_skips_only_one_byte_order_mark() {
+        let (_dir, root) = tree();
+        let path: PathBuf = root.join("two_boms.json").canonicalize().expect("path");
+        let retriever: FileRetriever = FileRetriever::new(&root);
+        let expected: Result<Value, RetrieveError> = Err(RetrieveError::NotJson {
+            path: Some(path.clone()),
+            message: "expected value at line 1 column 1".to_string(),
+        });
+        let actual: Result<Value, RetrieveError> = retriever.retrieve(&uri_of(&path));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     #[cfg(not(windows))]
     fn file_retriever_reports_missing_file() {
         let (_dir, root) = tree();
@@ -403,6 +445,16 @@ mod tests {
     #[cfg(feature = "http")]
     fn http_retriever_fetches_json_document() {
         let url: String = serve_once("200 OK", r#"{"type":"string"}"#);
+        let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
+        let expected: Result<Value, RetrieveError> = Ok(json!({"type": "string"}));
+        let actual: Result<Value, RetrieveError> = retriever.retrieve(&url);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[cfg(feature = "http")]
+    fn http_retriever_skips_leading_byte_order_mark() {
+        let url: String = serve_once("200 OK", "\u{FEFF}{\"type\":\"string\"}");
         let retriever: super::HttpRetriever = super::HttpRetriever::new().expect("client");
         let expected: Result<Value, RetrieveError> = Ok(json!({"type": "string"}));
         let actual: Result<Value, RetrieveError> = retriever.retrieve(&url);

@@ -1,0 +1,1 @@
+﻿{"title":"Order","type":"object","properties":{"item":{"$ref":"item.json"}},"required":["item"]}

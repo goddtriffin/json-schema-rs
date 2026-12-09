@@ -4034,6 +4034,12 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 - **One parse entry point.** `Schema::new_from_*` (with `JsonSchemaSettings`) and `TryFrom` (default
   settings) are the only ways to parse a document. Codegen, the CLI and the macro take the `Schema` they
   return, so draft resolution, strict parsing and the metaschema check happen in one place.
+- **A leading byte order mark is skipped** wherever JSON text is read: `Schema::new_from_*`,
+  `FileRetriever`, `HttpRetriever`, and the CLI's payloads and `--cgs-patch` file. Windows tools write one by
+  default (PowerShell's `Out-File -Encoding utf8`, Notepad's "UTF-8 with BOM"), and
+  [RFC 8259 §8.1](https://www.rfc-editor.org/rfc/rfc8259#section-8.1) lets a parser ignore it. Only the
+  first character: a second BOM, or one after whitespace, is still invalid JSON. Rejected: an error that
+  names the BOM, since editors show such a file as plain JSON. `serde-saphyr` already skips one in YAML.
 - **Settings follow the pipeline stage.** `JsonSchemaSettings` decide how a schema is read (draft,
   dialect overrides, strictness); `CodeGenSettings` decide what codegen writes and are
   language-agnostic, passed to every `CodeGenBackend`. The CLI's flag prefixes mirror them: `--jss-` for

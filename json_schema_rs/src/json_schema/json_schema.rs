@@ -118,7 +118,8 @@ impl Schema {
     }
 
     /// Parses a JSON Schema document (a schema object or a boolean schema) from a string with
-    /// the given settings.
+    /// the given settings. A leading byte order mark (U+FEFF) is skipped, as RFC 8259 §8.1
+    /// allows.
     ///
     /// When [`JsonSchemaSettings::disallow_unknown_fields`] is `false`, unknown keys
     /// are ignored (lenient). When `true`, a key the document's draft does not define as a
@@ -142,10 +143,11 @@ impl Schema {
     /// - [`JsonSchemaParseError::UnknownSchemaUri`] alone, when `$schema` is unrecognised under
     ///   [`UnknownSchemaUri::Reject`](super::UnknownSchemaUri::Reject).
     pub fn new_from_str(json: &str, settings: &JsonSchemaSettings) -> JsonSchemaParseResult<Self> {
-        parse_raw(RawSchema::Str(json), settings)
+        parse_raw(RawSchema::Str(skip_bom(json)), settings)
     }
 
-    /// Parses a JSON Schema document from a byte slice with the given settings.
+    /// Parses a JSON Schema document from a byte slice with the given settings. A leading UTF-8
+    /// byte order mark (`EF BB BF`) is skipped, as RFC 8259 §8.1 allows.
     ///
     /// # Errors
     ///
@@ -154,7 +156,7 @@ impl Schema {
         slice: &[u8],
         settings: &JsonSchemaSettings,
     ) -> JsonSchemaParseResult<Self> {
-        parse_raw(RawSchema::Slice(slice), settings)
+        parse_raw(RawSchema::Slice(skip_bom_bytes(slice)), settings)
     }
 
     /// Parses a JSON Schema document from an already-parsed [`serde_json::Value`] with the given
@@ -811,6 +813,20 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
         }
         Ok(schema)
     }
+}
+
+/// The byte order mark U+FEFF, as UTF-8 writes it (`EF BB BF`).
+const UTF8_BOM: &str = "\u{FEFF}";
+
+/// `text` without a leading byte order mark. RFC 8259 §8.1 lets a parser ignore one, and
+/// Windows tools write one by default; `serde_json` refuses it.
+pub(crate) fn skip_bom(text: &str) -> &str {
+    text.strip_prefix(UTF8_BOM).unwrap_or(text)
+}
+
+/// [`skip_bom`] for bytes.
+fn skip_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM.as_bytes()).unwrap_or(bytes)
 }
 
 /// Raw schema text, parsed with the matching `serde_json` entry point.
@@ -5661,6 +5677,150 @@ mod metaschema_check_tests {
             r#"{"$schema":"http://json-schema.org/draft-04/schema#","minLength":2.0}"#,
             &validating(),
         );
+        assert_eq!(expected, actual);
+    }
+}
+
+#[cfg(test)]
+mod byte_order_mark_tests {
+    use super::Schema;
+    use crate::json_schema::{JsonSchemaParseErrors, JsonSchemaSettings, MetaschemaCheck};
+
+    const BOM: &str = "\u{FEFF}";
+
+    /// Documents that take each parse path: the direct model parse, a boolean schema, the
+    /// draft-4 retry through a `Value` (boolean `exclusiveMinimum`), the draft-4 `id` value
+    /// pass, and both ref forms.
+    const DOCUMENTS: [&str; 6] = [
+        r#"{"type":"string","minLength":2}"#,
+        "true",
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","minimum":1,"exclusiveMinimum":true}"#,
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","id":"http://example.com/a","minItems":2}"#,
+        r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"a":{"type":"integer"}},"$ref":"#/definitions/a"}"##,
+        r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"http://example.com/b","$defs":{"a":{"$id":"c","$anchor":"x","type":"integer"}},"$ref":"#/$defs/a"}"##,
+    ];
+
+    /// Lenient (the default), strict, and the metaschema check: each reads the text its own way.
+    fn every_settings() -> [JsonSchemaSettings; 3] {
+        [
+            JsonSchemaSettings::default(),
+            JsonSchemaSettings::builder()
+                .disallow_unknown_fields(true)
+                .build(),
+            JsonSchemaSettings::builder()
+                .metaschema_check(MetaschemaCheck::Validate)
+                .build(),
+        ]
+    }
+
+    /// Every error's message, for comparing results.
+    fn messages(result: Result<Schema, JsonSchemaParseErrors>) -> Result<Schema, Vec<String>> {
+        result.map_err(|errors| errors.into_iter().map(|e| e.to_string()).collect())
+    }
+
+    /// Parses `text` with every text entry point under `settings`: `new_from_str`,
+    /// `new_from_slice`, `new_from_reader` and `new_from_path`.
+    fn parse_every_way(
+        text: &str,
+        settings: &JsonSchemaSettings,
+    ) -> [Result<Schema, Vec<String>>; 4] {
+        let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+        let path: std::path::PathBuf = dir.path().join("schema.json");
+        std::fs::write(&path, text).expect("write");
+        [
+            messages(Schema::new_from_str(text, settings)),
+            messages(Schema::new_from_slice(text.as_bytes(), settings)),
+            messages(Schema::new_from_reader(text.as_bytes(), settings)),
+            messages(Schema::new_from_path(&path, settings)),
+        ]
+    }
+
+    #[test]
+    fn leading_bom_parses_like_the_document_without_it() {
+        for settings in every_settings() {
+            for document in DOCUMENTS {
+                let expected: Result<Schema, Vec<String>> =
+                    messages(Schema::new_from_str(document, &settings));
+                assert!(expected.is_ok(), "{document}: {expected:?}");
+                for actual in parse_every_way(&format!("{BOM}{document}"), &settings) {
+                    assert_eq!(expected, actual, "{document}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leading_bom_keeps_the_errors_of_the_document_without_it() {
+        let strict: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .disallow_unknown_fields(true)
+            .build();
+        let validating: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .metaschema_check(MetaschemaCheck::Validate)
+            .build();
+        let cases: [(&str, &JsonSchemaSettings); 3] = [
+            ("{", &JsonSchemaSettings::default()),
+            (r#"{"typo":1}"#, &strict),
+            (r#"{"required":["a","a"]}"#, &validating),
+        ];
+        for (document, settings) in cases {
+            let expected: Result<Schema, Vec<String>> =
+                messages(Schema::new_from_str(document, settings));
+            assert!(expected.is_err(), "{document}");
+            for actual in parse_every_way(&format!("{BOM}{document}"), settings) {
+                assert_eq!(expected, actual, "{document}");
+            }
+        }
+    }
+
+    #[test]
+    fn bom_alone_is_not_a_document() {
+        let expected: Result<Schema, Vec<String>> = Err(vec![
+            "invalid JSON Schema: EOF while parsing a value at line 1 column 0".to_string(),
+        ]);
+        for actual in parse_every_way(BOM, &JsonSchemaSettings::default()) {
+            assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn only_one_leading_bom_is_skipped() {
+        let expected: Result<Schema, Vec<String>> = Err(vec![
+            "invalid JSON Schema: expected value at line 1 column 1".to_string(),
+        ]);
+        for actual in parse_every_way(&format!("{BOM}{BOM}true"), &JsonSchemaSettings::default()) {
+            assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn bom_after_whitespace_is_not_skipped() {
+        let expected: Result<Schema, Vec<String>> = Err(vec![
+            "invalid JSON Schema: expected value at line 1 column 2".to_string(),
+        ]);
+        for actual in parse_every_way(&format!(" {BOM}true"), &JsonSchemaSettings::default()) {
+            assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn bom_inside_a_string_is_kept() {
+        let schema: Schema = Schema::new_from_str(
+            &format!(r#"{BOM}{{"const":"{BOM}a"}}"#),
+            &JsonSchemaSettings::default(),
+        )
+        .expect("parse");
+        let expected: Option<serde_json::Value> = Some(serde_json::json!("\u{FEFF}a"));
+        let actual: Option<serde_json::Value> = schema
+            .as_object()
+            .and_then(|object| object.const_value.clone());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn truncated_bom_bytes_are_not_skipped() {
+        let expected: bool = true;
+        let actual: bool =
+            Schema::new_from_slice(b"\xEF\xBBtrue", &JsonSchemaSettings::default()).is_err();
         assert_eq!(expected, actual);
     }
 }
