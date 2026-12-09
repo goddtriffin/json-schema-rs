@@ -1102,7 +1102,10 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
   the conjunction's type set) become a Rust enum.
   - **All strings:** unit variants with the value as serde's name (`rename_all` / `rename`; see
     [Codegen](#codegen)), sorted, deriving `PartialEq, Eq, Hash, PartialOrd, Ord` so they work as map
-    keys and `uniqueItems` set items.
+    keys and `uniqueItems` set items. They derive `json_schema_rs_macro::Deserialize`, which reads a
+    variant from its JSON string only: serde's derive also reads an externally tagged unit variant from
+    `{"a": null}` (and, from a buffered copy, `{"a": {}}`), which the schema rejects. Unknown strings get
+    serde's `unknown variant` message, other input `invalid type: ..., expected enum Name`.
   - **Other or mixed values:** serde cannot name a non-string unit variant, so the enum gets a
     hand-written `Serialize` (the exact JSON value) and `Deserialize` (through `serde_json::Value`, matched
     by JSON equality, so `1.0` matches `1`), and each variant carries `#[json_schema(value = <json>)]` for
@@ -2608,14 +2611,16 @@ structs of several hundred fields (package.json's ESLint rules) take minutes to 
   the same slots and the cleanup stays linear. Taking costs small structs a little, hence the threshold.
 - **Cold paths stay out of line**: the `missing field` error, skipping unknown values.
 - **Semantics and messages are serde's derive's** for the attributes codegen emits, which are exactly the ones it
-  accepts; any other attribute, a generic struct, an enum or a tuple struct is a compile error at its span. It
-  reads a JSON object only: serde also reads a struct from a JSON array positionally, which no object schema
-  allows.
+  accepts; any other attribute, a generic type, an enum with a payload variant or a tuple struct is a compile
+  error at its span. It reads a JSON object only: serde also reads a struct from a JSON array positionally,
+  which no object schema allows.
 - **`#[allow(deprecated)]` on the impl**, as serde's derive does: a deprecated field would warn, and `#[expect]`
   cannot be used because the lint fires only when such a field exists. This is inside the derive's expansion,
   not in the generated source.
-- Enums, unions and newtypes keep their own `Deserialize` (serde's derive for string enums, hand-written for the
-  rest).
+- **String enums** (unit variants only; container `rename_all`, variant `rename`) derive it too: the visitor
+  takes a JSON string only (`deserialize_str`), matched to a variant by a non-generic `__variant`, so
+  `{"a": null}` is rejected (see [enum](#enum)). Unions, value enums and newtypes keep their own
+  `Deserialize` (hand-written, or serde's under `#[serde(transparent)]`).
 
 ### Names
 

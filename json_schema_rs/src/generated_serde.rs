@@ -590,6 +590,15 @@ pub mod __private {
         E::unknown_field(key.as_str(), keys)
     }
 
+    /// The `unknown variant` error for the string `value` (serde's message, listing the enum's
+    /// `variants`). Out of line and cold: only a rejected string takes it.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn unknown_variant<E: de::Error>(value: &str, variants: &'static [&'static str]) -> E {
+        E::unknown_variant(value, variants)
+    }
+
     /// What the type of a field with no `default` and no `deserialize_with` makes of its key's
     /// absence: `None` for an `Option`, else a `missing field` error (serde's derive rule).
     ///

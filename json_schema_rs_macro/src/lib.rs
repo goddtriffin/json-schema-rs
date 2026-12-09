@@ -84,8 +84,9 @@
 //! Cargo rebuilds the invoking crate when any schema file the macro read changes: every path
 //! input and every file a schema `$ref`s.
 //!
-//! Generated structs derive this crate's `Deserialize`, which reads wide structs in code that
-//! grows linearly with their fields (see [`macro@Deserialize`]).
+//! Generated structs and string enums derive this crate's `Deserialize`, which reads wide structs
+//! in code that grows linearly with their fields and string enums from their strings only (see
+//! [`macro@Deserialize`]).
 //!
 //! For reverse codegen (Rust → JSON Schema), use `#[derive(ToJsonSchema)]` on a struct or enum.
 //! It describes the type as serde deserializes it, naming properties and enum values as serde
@@ -312,9 +313,10 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
     }
 }
 
-/// `serde::Deserialize` for a struct with named fields, as generated code derives it. Each field
-/// reads through one call to a shared generic reader, so an optimized build of a wide struct
-/// stays fast where serde's derive takes time superlinear in the field count.
+/// `serde::Deserialize` for a struct with named fields or a string enum, as generated code
+/// derives it. Each field reads through one call to a shared generic reader, so an optimized
+/// build of a wide struct stays fast where serde's derive takes time superlinear in the field
+/// count.
 ///
 /// It reads a JSON object (a map, expecting `struct Name`) with serde's derive semantics and
 /// error messages for the serde attributes codegen emits:
@@ -324,9 +326,19 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
 ///   `flatten` for the map of additional properties (at most one field, with no `rename` or
 ///   `default`, not beside `deny_unknown_fields`; its `deserialize_with` reads each value).
 ///
-/// Any other serde attribute, a generic struct, an enum, a tuple or unit struct, or two fields
-/// with one key is a compile error. `#[json_schema(crate = "path")]` names the library's path
-/// (default `::json_schema_rs`).
+/// On an enum of unit variants (a generated string enum) it reads each variant from its serde
+/// name (variant `rename`, else its name under the container's `rename_all`) as a JSON string,
+/// expecting `enum Name`, and from nothing else: serde's derive also reads `{"Name": null}`,
+/// which the enum's schema rejects. Unknown strings get serde's `unknown variant` message. Its
+/// serde attributes:
+///
+/// - container: `rename_all`, and `deny_unknown_fields` (ignored: no variant has fields, and
+///   `extra_attrs` may put it on every generated type);
+/// - variant: `rename`.
+///
+/// Any other serde attribute, a generic type, an enum with a payload variant, a tuple or unit
+/// struct, or two fields with one key (two variants with one name) is a compile error.
+/// `#[json_schema(crate = "path")]` names the library's path (default `::json_schema_rs`).
 #[proc_macro_derive(Deserialize, attributes(serde, json_schema))]
 pub fn derive_deserialize(input: TokenStream) -> TokenStream {
     let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
