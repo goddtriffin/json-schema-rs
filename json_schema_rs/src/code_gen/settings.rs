@@ -353,7 +353,9 @@ pub struct CodeGenSettings {
     pub extra_attrs: Vec<String>,
     /// Changes to single generated types, keyed by the name the type would otherwise get: a new
     /// name, and derives and attributes for that type only (see [`TypePatch`]). Generating fails
-    /// when a key names no generated type, or a new name is not a Rust identifier or clashes.
+    /// when a key names no generated type, or a new name is not a Rust identifier or clashes. A
+    /// patch keyed by a nullable root's alias (`pub type Root = Option<RootInner>;`) renames the
+    /// alias and gives its derives and attributes to `RootInner`.
     pub patches: BTreeMap<String, TypePatch>,
     /// Subschemas generated as a type of the user's instead of a generated one, in order (the
     /// first match wins; see [`TypeConversion`]); default none. The subschema's type, and every

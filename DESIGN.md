@@ -2709,7 +2709,10 @@ on traversal order.
   newtype is an alias, `pub type Root = Option<RootInner>;`: only the `Option` reads every valid instance, so it
   is the root type (`GenerateRustOutput::root_types`, `root_name`), and the inner type wanting the same name
   (`Root`, the title or `root_name`) takes `Inner` after it. An inner type named by a `$defs` key keeps it
-  (`pub type Root = Option<Foo>;`). The rejected alternative, the struct keeping the name and the alias taking
+  (`pub type Root = Option<Foo>;`). When another type already wants `RootInner` (a `$defs/RootInner`, a title or
+  a property `rootInner`), that type keeps it and the root's type takes the first free `RootInner0`,
+  `RootInner1`, .... A patch keyed by the root's name renames the alias, and its derives and attributes land on
+  the inner type, since a plain alias takes none. The rejected alternative, the struct keeping the name and the alias taking
   a new one (`NullableRoot`), would make `root_name` name a type that rejects `null`.
 - **A proposal with no letters or digits** (a title `"!!"`) is skipped rather than sanitized to nothing.
 - **Clashes are resolved by context first.** Two items clash when they want the same name and would be visible in
