@@ -18,10 +18,10 @@ use super::unknown_keywords::{RefPointers, tokens_of};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
-    ContentMode, Dialect, ExclusiveBounds, JsonSchema, RefSiblings, SpecVersion, SubschemaPosition,
-    embedded_spec_version,
+    ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
+    SubschemaPosition, embedded_spec_version,
 };
-use crate::number::{cmp_num, json_equal};
+use crate::number::{cmp_num, json_equal, least_common_multiple};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -986,6 +986,13 @@ impl<'a> Converter<'a> {
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
         }
+        if dialect.integer_semantics == IntegerSemantics::Numeric
+            && self
+                .target_table
+                .is_some_and(|table: Dialect| table.integer_semantics == IntegerSemantics::Lexical)
+        {
+            self.convert_integer(map, at, &mut reported);
+        }
 
         if written_as("dependentRequired", dialect, target.spec_version()) == "dependencies" {
             self.convert_dependent(map, at, &mut reported);
@@ -1064,6 +1071,68 @@ impl<'a> Converter<'a> {
             _ => {
                 map.insert("enum".to_string(), Value::Array(vec![value]));
             }
+        }
+    }
+
+    /// Draft 4's `integer` is lexical: a number written with a fraction or exponent (`1.0`) is
+    /// none, where the source's takes any number with a zero fraction. So the type is written
+    /// `number` (dropped when `number` is a type too), and a `multipleOf` keeps it to whole
+    /// numbers: `1`, or the least common multiple of `1` and the one already there (which only
+    /// applies to numbers, like `integer`). One that has none (not a positive number) gets
+    /// `{"multipleOf": 1}` in its `allOf`; a malformed `allOf` leaves no place, so `type` is
+    /// reported.
+    fn convert_integer(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        reported: &mut BTreeSet<String>,
+    ) {
+        let is_integer = |ty: &Value| -> bool { ty.as_str() == Some("integer") };
+        let with_number: bool = match map.get("type") {
+            Some(Value::String(ty)) if ty == "integer" => false,
+            Some(Value::Array(types)) if types.iter().any(is_integer) => {
+                types.iter().any(|ty: &Value| ty.as_str() == Some("number"))
+            }
+            _ => return,
+        };
+        if with_number {
+            if let Some(Value::Array(types)) = map.get_mut("type") {
+                types.retain(|ty: &Value| !is_integer(ty));
+            }
+            return;
+        }
+        let one: Number = Number::from(1_u8);
+        let multiple: Option<Number> = match map.get("multipleOf") {
+            None => Some(one.clone()),
+            Some(Value::Number(existing)) => least_common_multiple(&[existing, &one]),
+            Some(_) => None,
+        };
+        if let Some(multiple) = multiple {
+            map.insert("multipleOf".to_string(), Value::Number(multiple));
+        } else {
+            let mut whole: Map<String, Value> = Map::new();
+            whole.insert("multipleOf".to_string(), Value::Number(one));
+            let whole: Value = Value::Object(whole);
+            match map.get_mut("allOf") {
+                Some(Value::Array(items)) => items.push(whole),
+                Some(_) => {
+                    self.report("type", at);
+                    reported.insert("type".to_string());
+                    return;
+                }
+                None => {
+                    map.insert("allOf".to_string(), Value::Array(vec![whole]));
+                }
+            }
+        }
+        match map.get_mut("type") {
+            Some(Value::Array(types)) => {
+                for ty in types.iter_mut().filter(|ty: &&mut Value| is_integer(ty)) {
+                    *ty = Value::String("number".to_string());
+                }
+            }
+            Some(ty) => *ty = Value::String("number".to_string()),
+            None => {}
         }
     }
 
@@ -2834,7 +2903,8 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "multipleOf": 1,
+                            "type": "number"
                         }
                     },
                     "id": "https://example.com/r.json",
@@ -3087,7 +3157,8 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "multipleOf": 1,
+                            "type": "number"
                         }
                     },
                     "id": "https://example.com/r.json",
@@ -3340,7 +3411,8 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "multipleOf": 1,
+                            "type": "number"
                         }
                     },
                     "id": "https://example.com/r.json",
@@ -3592,7 +3664,8 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "multipleOf": 1,
+                            "type": "number"
                         }
                     },
                     "id": "https://example.com/r.json",
@@ -4895,6 +4968,241 @@ mod tests {
                 "prefixItems": [{"$schema": "https://json-schema.org/draft/2019-09/schema"}]
             }))),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_is_a_whole_number_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": "number", "multipleOf": 1}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::Draft04, json!({"type": "integer"}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_stays_integer_from_draft_06() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> =
+            vec![Ok(json!({"type": "integer"})); 4];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = [
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+            TargetDialect::Draft201909,
+            TargetDialect::Draft202012,
+        ]
+        .map(|target: TargetDialect| converted(target, json!({"type": "integer"})))
+        .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn number_without_integer_is_unchanged_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": ["number", "string"], "multipleOf": 0.5}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"type": ["number", "string"], "multipleOf": 0.5}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_among_types_is_number_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": ["string", "number", "null"], "multipleOf": 1}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"type": ["string", "integer", "null"]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_beside_number_is_dropped_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": ["number", "string"]}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"type": ["integer", "number", "string"]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_keeps_a_whole_multiple_of_in_draft_04() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"type": "number", "multipleOf": 3})),
+            Ok(json!({"type": "number", "multipleOf": 2.0})),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            converted(
+                TargetDialect::Draft04,
+                json!({"type": "integer", "multipleOf": 3}),
+            ),
+            converted(
+                TargetDialect::Draft04,
+                json!({"type": "integer", "multipleOf": 2.0}),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_with_a_fractional_multiple_of_takes_the_least_common_multiple_in_draft_04() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"type": "number", "multipleOf": 1})),
+            Ok(json!({"type": "number", "multipleOf": 3})),
+            Ok(json!({"type": "number", "multipleOf": 3})),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = [0.5, 1.5, 0.3]
+            .map(|multiple: f64| {
+                converted(
+                    TargetDialect::Draft04,
+                    json!({"type": "integer", "multipleOf": multiple}),
+                )
+            })
+            .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    /// No `multipleOf` holds both when their least common multiple has no exact number.
+    #[test]
+    fn integer_with_a_multiple_of_beyond_exact_digits_asserts_whole_numbers_in_an_all_of_in_draft_04()
+     {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"type": "number", "multipleOf": 1e300, "allOf": [{"multipleOf": 1}]})),
+            Ok(json!({
+                "type": "number",
+                "multipleOf": 1e300,
+                "allOf": [{"minimum": 0}, {"multipleOf": 1}]
+            })),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            converted(
+                TargetDialect::Draft04,
+                json!({"type": "integer", "multipleOf": 1e300}),
+            ),
+            converted(
+                TargetDialect::Draft04,
+                json!({"type": "integer", "multipleOf": 1e300, "allOf": [{"minimum": 0}]}),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_with_no_place_for_whole_numbers_is_unrepresentable_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable(TargetDialect::Draft04, "type", "")]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"type": "integer", "multipleOf": "x", "allOf": {}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_in_subschemas_is_a_whole_number_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "properties": {"n": {"type": "number", "multipleOf": 1, "minimum": 0}},
+            "not": {"type": "number", "multipleOf": 1},
+            "definitions": {"I": {"type": "number", "multipleOf": 1}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({
+                "properties": {"n": {"type": "integer", "minimum": 0}},
+                "not": {"type": "integer"},
+                "$defs": {"I": {"type": "integer"}}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$ref` sibling joins the `allOf` the `$ref` moved into.
+    #[test]
+    fn integer_beside_a_ref_is_a_whole_number_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "allOf": [{"$ref": "#/definitions/A"}],
+            "type": "number",
+            "multipleOf": 1,
+            "definitions": {"A": {"minimum": 1}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"$ref": "#/$defs/A", "type": "integer", "$defs": {"A": {"minimum": 1}}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// An embedded draft-04 resource reads `integer` as draft 4 does, so it stays; one of
+    /// draft 6 or later reads it as the model does.
+    #[test]
+    fn integer_in_an_embedded_resource_follows_its_draft_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "definitions": {
+                "Four": {"$schema": SpecVersion::Draft04.schema_uri(), "id": "https://e.com/4", "type": "integer"},
+                "Seven": {"id": "https://e.com/7", "type": "number", "multipleOf": 1}
+            }
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({
+                "$defs": {
+                    "Four": {"$schema": SpecVersion::Draft04.schema_uri(), "$id": "https://e.com/4", "type": "integer"},
+                    "Seven": {"$schema": SpecVersion::Draft07.schema_uri(), "$id": "https://e.com/7", "type": "integer"}
+                }
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The rows of the issue: the model (2020-12) and the draft-04 document agree on every
+    /// instance, `1.0` included, and the document passes its metaschema.
+    #[test]
+    fn integer_keeps_its_verdicts_in_draft_04() {
+        let instances: [Value; 5] = [json!(1), json!(1.0), json!(1.5), json!("a"), json!(null)];
+        let bodies: [Value; 5] = [
+            json!({"type": "integer"}),
+            json!({"type": ["integer", "string"]}),
+            json!({"not": {"type": "integer"}}),
+            json!({"type": "integer", "multipleOf": 0.5}),
+            json!({"type": ["integer", "number"]}),
+        ];
+        let expected: Vec<Verdicts> = [
+            vec![true, true, false, false, false],
+            vec![true, true, false, true, false],
+            vec![false, false, true, true, true],
+            vec![true, true, false, false, false],
+            vec![true, true, true, false, false],
+        ]
+        .map(|verdicts: Vec<bool>| Ok(([verdicts.clone(), verdicts], true)))
+        .to_vec();
+        let actual: Vec<Verdicts> = bodies
+            .iter()
+            .map(|body: &Value| verdicts(TargetDialect::Draft04, body, &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_property_keeps_its_verdicts_in_draft_04() {
+        let body: Value =
+            json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0}}});
+        let instances: [Value; 4] = [
+            json!({"n": 2}),
+            json!({"n": 2.0}),
+            json!({"n": 2.5}),
+            json!({"n": -1.0}),
+        ];
+        let expected: Verdicts = Ok((
+            [
+                vec![true, true, false, false],
+                vec![true, true, false, false],
+            ],
+            true,
+        ));
+        let actual: Verdicts = verdicts(TargetDialect::Draft04, &body, &instances);
         assert_eq!(expected, actual);
     }
 }

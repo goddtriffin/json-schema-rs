@@ -877,12 +877,14 @@
                       "x": {
                         "maximum": 2147483647,
                         "minimum": -2147483648,
-                        "type": "integer"
+                        "multipleOf": 1,
+                        "type": "number"
                       },
                       "y": {
                         "maximum": 2147483647,
                         "minimum": -2147483648,
-                        "type": "integer"
+                        "multipleOf": 1,
+                        "type": "number"
                       }
                     },
                     "required": [
@@ -924,7 +926,8 @@
                   "repeat": {
                     "maximum": 4294967295,
                     "minimum": 0,
-                    "type": "integer"
+                    "multipleOf": 1,
+                    "type": "number"
                   }
                 },
                 "required": [

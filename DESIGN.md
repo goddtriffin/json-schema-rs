@@ -3364,12 +3364,18 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `prefixItems` / `items` | 2019-09, drafts 4-7 | array `items` / `additionalItems` | `prefixItems` beside an `additionalItems` (no 2020-12 keyword) is an error, since the rename would take its place; OpenAPI 3.0 has no array `items` |
 | `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with an `enum` present, the value if a member, else `{"not": {}}` | draft 4's metaschema requires a non-empty `enum` |
 | numeric `exclusiveMinimum` / `exclusiveMaximum` | draft 4, OpenAPI 3.0 | boolean modifier on `minimum` / `maximum` | keeps the tighter of the two bounds, the exclusive one on a tie |
+| `type` `integer` | draft 4 | `number` with `multipleOf: 1` (the least common multiple with a `multipleOf` there, else `{"multipleOf": 1}` in `allOf`); dropped beside `number` | draft 4's [integer](#integer) is lexical, so `1.0` would stop matching; a whole `multipleOf` applies only to numbers, as `integer` does. A malformed `allOf` and `multipleOf` leave no place: error |
 | `dependentRequired` / `dependentSchemas` | before 2019-09 | `dependencies`; a property in both becomes an `allOf` of `{"required"}` and the schema | not an object: error (nothing to move) |
 | `examples` | OpenAPI 3.0 | one `example` | several: error |
 | any other keyword the target lacks | all | `UnrepresentableKeyword` | see *Errors, never approximations* |
 | `type` with `null` | OpenAPI 3.0 | `nullable: true` beside the one other type; several types become an `anyOf` of one single-type schema each, carrying every other keyword; `null` alone is `{"nullable": true, "enum": [null]}` (the 3.0.3 idiom) | exact: each keyword ignores instances of other types; with an `enum` lacking `null`, a `null`-only type is `{"not": {}}` |
 | boolean subschemas | draft 4, OpenAPI 3.0 | `{}` / `{"not": {}}` | except where `additionalProperties` / `additionalItems` take a boolean |
 
+- **Draft 4 gets a whole `number`, not `integer`.** The document must give the model's verdicts, and the
+  model's `integer` takes `1.0`. Rejected: keeping `integer` for a derived Rust integer, whose serde rejects
+  `1.0` too (the converter cannot tell derived from hand-written schemas, and `schema()` and `to_value()`
+  would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
+  draft-04 resource kept as written keeps its `integer`.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
   resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4) is
   converted from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as

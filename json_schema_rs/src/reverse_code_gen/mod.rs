@@ -9006,7 +9006,7 @@ mod tests {
 
     #[test]
     fn a_hand_written_root_is_converted_to_the_target() {
-        let expected: Result<String, Vec<ReverseCodeGenError>> = Ok(r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true,"minimum":0,"type":"integer"}"#.to_string());
+        let expected: Result<String, Vec<ReverseCodeGenError>> = Ok(r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true,"minimum":0,"multipleOf":1,"type":"number"}"#.to_string());
         let actual: Result<String, Vec<ReverseCodeGenError>> = converted_document(
             TargetDialect::Draft04,
             serde_json::json!({"type": "integer", "exclusiveMinimum": 0}),
@@ -9090,7 +9090,8 @@ mod tests {
             "$schema": "http://json-schema.org/draft-04/schema#",
             "exclusiveMinimum": true,
             "minimum": 0,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
         });
         let body: JsonSchema =
             serde_json::from_value(serde_json::json!({"type": "integer", "exclusiveMinimum": 0}))
@@ -14160,7 +14161,7 @@ mod tests {
 
     /// The tests of one draft 4-7 target, whose identifier keyword is `$id_keyword`.
     macro_rules! fragment_id_model_tests {
-        ($dialect:expr, $schema_uri:literal, $id_keyword:literal) => {
+        ($dialect:expr, $schema_uri:literal, $id_keyword:literal, $nested_n:expr) => {
             use super::*;
 
             const DIALECT: TargetDialect = $dialect;
@@ -14295,7 +14296,7 @@ mod tests {
                         "Abs": {
                             $id_keyword: "https://example.com/abs.json",
                             "definitions": {
-                                "N": {$id_keyword: "#n", "type": "integer"},
+                                "N": $nested_n,
                                 "XA": {$id_keyword: "x.json#a", "type": "string"}
                             },
                             "properties": {"n": {"$ref": "#n"}, "x": {"$ref": "x.json#a"}}
@@ -14537,7 +14538,8 @@ mod tests {
         fragment_id_model_tests!(
             TargetDialect::Draft04,
             "http://json-schema.org/draft-04/schema#",
-            "id"
+            "id",
+            serde_json::json!({"id": "#n", "type": "number", "multipleOf": 1})
         );
 
         /// A definition with the hand-written draft-04 identifier `"id": "#a"`.
@@ -14605,7 +14607,7 @@ mod tests {
         fn a_draft_04_fragment_id_in_a_raw_definition_stays_an_id_in_the_document() {
             let expected: serde_json::Value = serde_json::json!({
                 "id": "https://example.com/abs.json",
-                "definitions": {"N": {"id": "#n", "type": "integer"}},
+                "definitions": {"N": {"id": "#n", "type": "number", "multipleOf": 1}},
                 "properties": {"n": {"$ref": "#n"}}
             });
             let actual: serde_json::Value = draft_04_fragment_id_in_a_resource()
@@ -14767,7 +14769,8 @@ mod tests {
         fragment_id_model_tests!(
             TargetDialect::Draft06,
             "http://json-schema.org/draft-06/schema#",
-            "$id"
+            "$id",
+            serde_json::json!({"$id": "#n", "type": "integer"})
         );
     }
 
@@ -14775,7 +14778,8 @@ mod tests {
         fragment_id_model_tests!(
             TargetDialect::Draft07,
             "http://json-schema.org/draft-07/schema#",
-            "$id"
+            "$id",
+            serde_json::json!({"$id": "#n", "type": "integer"})
         );
 
         /// Draft 7 has no `$anchor`: the resource reads it as an unknown keyword, in the model
@@ -16012,7 +16016,7 @@ mod tests {
             "definitions": {
                 "Inlined": {
                     "properties": {
-                        "t": {"items": [{"type": "string"}], "additionalItems": {"type": "integer"}},
+                        "t": {"items": [{"type": "string"}], "additionalItems": {"type": "number", "multipleOf": 1}},
                         "u": {"$ref": "#/definitions/Inlined/properties/t/items/0"},
                         "v": {"$ref": "#/definitions/Inlined/properties/t/additionalItems"}
                     }
@@ -16108,7 +16112,7 @@ mod tests {
                         "r": {
                             "id": "https://example.com/r.json",
                             "properties": {
-                                "t": {"items": [{}], "additionalItems": {"type": "integer"}},
+                                "t": {"items": [{}], "additionalItems": {"type": "number", "multipleOf": 1}},
                                 "u": {"$ref": "#/properties/t/additionalItems"}
                             }
                         },
@@ -16409,7 +16413,8 @@ mod tests {
             "definitions": {
                 "H": {
                     "additionalItems": {
-                        "type": "integer"
+                        "multipleOf": 1,
+                        "type": "number"
                     },
                     "items": [
                         {
@@ -20610,7 +20615,7 @@ mod tests {
     /// The document a 2020-12 standalone `id_beside_ref_with_own_definitions_in` inlines to on
     /// a draft 4-7 target (`$schema` `uri`, `$id` keyword `id_keyword`): `x` is a resource
     /// embedded whole, and its wrapped `$ref` resolves against its `$id`, so it still names its
-    /// own integer `B`.
+    /// own integer `B` (a whole `number` in draft 4).
     fn id_beside_ref_kept_from_2020_12(uri: &str, id_keyword: &str) -> serde_json::Value {
         let mut expected: serde_json::Value = serde_json::json!({
             "$schema": uri,
@@ -20626,6 +20631,10 @@ mod tests {
         });
         expected["definitions"]["Inlined"]["properties"]["x"][id_keyword] =
             serde_json::json!("https://example.com/x.json");
+        if uri == DRAFT_04_URI {
+            expected["definitions"]["Inlined"]["properties"]["x"]["definitions"]["B"] =
+                serde_json::json!({"type": "number", "multipleOf": 1});
+        }
         expected
     }
 
