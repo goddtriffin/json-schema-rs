@@ -8065,3 +8065,220 @@ fn cli_generate_rust_adding_a_file_keeps_valid_module_names() {
     );
     assert_eq!(expected, actual);
 }
+
+/// `text` with a leading UTF-8 byte order mark, as Windows tools write JSON files.
+fn with_bom(text: &str) -> String {
+    format!("\u{FEFF}{text}")
+}
+
+#[test]
+fn cli_validate_schema_and_payload_files_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", &with_bom(NAMED)),
+        ("a.json", &with_bom(r#"{"name":"a"}"#)),
+        ("b.json", &with_bom(r#"{"name":1}"#)),
+    ]);
+    let actual: (i32, String, String) =
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json", "-p", "b.json"]);
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "b.json: /name: expected string, got number\nerror: 1 payload(s) failed validation with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_payload_on_stdin_with_a_bom() {
+    let (_, actual): (String, (i32, String)) =
+        run_cli_validate(NAMED, &with_bom(r#"{"name":1}"#), &[]);
+    let expected: (i32, String) = (
+        1,
+        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_schema_on_stdin_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[("a.json", r#"{"name":1}"#)]);
+    let output = output_with_stdin(
+        Command::new(jsonschemars_bin())
+            .current_dir(&path)
+            .args(["validate", "-s", "-", "-p", "a.json"]),
+        &with_bom(NAMED),
+    );
+    let actual: (i32, String) = (
+        output.status.code().expect("exit code"),
+        String::from_utf8(output.stderr).expect("utf8 stderr"),
+    );
+    let expected: (i32, String) = (
+        1,
+        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The error points where it does without the BOM: an editor does not show one.
+#[test]
+fn cli_validate_unparseable_payload_with_a_bom_reports_the_same_position() {
+    let (_, actual): (String, (i32, String)) =
+        run_cli_validate(r#"{"type":"object"}"#, &with_bom("{"), &[]);
+    let expected: (i32, String) = (
+        2,
+        "error: invalid JSON payload: EOF while parsing an object at line 1 column 1\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_schema_with_a_bom_alone_is_not_json() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", "\u{FEFF}"), ("a.json", "{}")]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "error: s.json: invalid JSON Schema: EOF while parsing a value at line 1 column 0\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_payload_with_two_boms_is_not_json() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", NAMED), ("a.json", &with_bom(&with_bom("{}")))]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "error: invalid JSON payload: expected value at line 1 column 1\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_retrieves_a_ref_file_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", &with_bom(ORDER_REFS_CUSTOMER)),
+        ("customer.json", &with_bom(CUSTOMER)),
+    ]);
+    let actual: (i32, String) =
+        cli_validate_from(&path, "order.json", r#"{"customer":{"name":7}}"#, &[]);
+    let expected: (i32, String) = (
+        1,
+        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_resource_file_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", ORDER_WITH_ID),
+        ("vendored-customer.json", &with_bom(CUSTOMER_WITH_ID)),
+    ]);
+    let actual: (i32, String) = cli_validate_from(
+        &path,
+        "order.json",
+        r#"{"customer":{"name":7}}"#,
+        &["-r", "vendored-customer.json"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_without_schema_reads_a_named_schema_file_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", &with_bom(NAMED)),
+        ("a.json", &with_bom(r#"{"$schema":"s.json","name":1}"#)),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-p", "a.json"]);
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_yaml_schema_and_payload_with_a_bom() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.yaml",
+            &with_bom("type: object\nproperties:\n  name:\n    type: string\nrequired: [name]\n"),
+        ),
+        ("a.yml", &with_bom("name: 7\n")),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.yaml", "-p", "a.yml"]);
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_schema_and_ref_file_with_a_bom_match_the_files_without_it() {
+    let (_plain_dir, plain): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", ORDER_REFS_CUSTOMER),
+        ("customer.json", CUSTOMER),
+    ]);
+    let (_bom_dir, bom): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", &with_bom(ORDER_REFS_CUSTOMER)),
+        ("customer.json", &with_bom(CUSTOMER)),
+    ]);
+    let expected: (i32, String, String) = cli_bundle_from(&plain, &["-s", "order.json"]);
+    assert_eq!(0, expected.0, "{}", expected.2);
+    let actual: (i32, String, String) = cli_bundle_from(&bom, &["-s", "order.json"]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_input_and_ref_file_with_a_bom_match_the_files_without_it() {
+    let (_plain_dir, plain): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", ORDER_REFS_CUSTOMER),
+        ("customer.json", CUSTOMER),
+    ]);
+    let (_bom_dir, bom): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("order.json", &with_bom(ORDER_REFS_CUSTOMER)),
+        ("customer.json", &with_bom(CUSTOMER)),
+    ]);
+    let expected: (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&plain, &["order.json"], &[]);
+    assert!(expected.0, "{}", expected.2);
+    let actual: (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&bom, &["order.json"], &[]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_patch_file_with_a_bom() {
+    let (_plain_dir, plain): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("basket.json", BASKET),
+        ("patch.json", r#"{"Veg":{"rename":"Vegetable"}}"#),
+    ]);
+    let (_bom_dir, bom): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("basket.json", BASKET),
+        ("patch.json", &with_bom(r#"{"Veg":{"rename":"Vegetable"}}"#)),
+    ]);
+    let args: [&str; 2] = ["--cgs-patch", "patch.json"];
+    let expected: (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&plain, &["basket.json"], &args);
+    assert!(expected.0, "{}", expected.2);
+    let actual: (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&bom, &["basket.json"], &args);
+    assert_eq!(expected, actual);
+}

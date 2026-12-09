@@ -4,7 +4,7 @@ use super::retrieval::{CliRetriever, RefRetrieval};
 use super::stderr::write_stderr_line;
 use super::utils::{
     collect_schema_entries, display_schema_path, print_dialect_warnings, read_schema_from_path,
-    write_mod_rs_files,
+    skip_bom, write_mod_rs_files,
 };
 use clap::ArgMatches;
 use json_schema_rs::{
@@ -132,7 +132,8 @@ pub(crate) fn run_generate(
 fn read_patches(path: &Path) -> Result<BTreeMap<String, TypePatch>, String> {
     let fail = |reason: String| format!("--cgs-patch {}: {reason}", path.display());
     let text: String = fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(skip_bom(text.as_bytes())).map_err(|e| fail(e.to_string()))?;
     let serde_json::Value::Object(entries) = value else {
         return Err(fail(
             "expected an object of type names to patches".to_string(),
