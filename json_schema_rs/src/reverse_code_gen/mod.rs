@@ -31220,6 +31220,198 @@ mod tests {
         );
     }
 
+    // --- a resource nested in a standalone, with its own draft-04 `$schema`, is named by its
+    // `id` in the model as in the document ---
+
+    /// A standalone without `$schema` whose property `s` is a draft-04 resource with its own
+    /// `$schema`, named by `id`, that its property `u` refers to by URI.
+    fn standalone_with_a_nested_draft_04_resource() -> serde_json::Value {
+        serde_json::json!({
+            "properties": {
+                "s": {"$schema": DRAFT_04_URI, "id": "https://example.com/r4.json", "type": "string"},
+                "u": {"$ref": "https://example.com/r4.json"}
+            }
+        })
+    }
+
+    /// Instances of [`standalone_with_a_nested_draft_04_resource`]: valid, `u` not a string,
+    /// `s` not a string.
+    fn nested_draft_04_resource_instances() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"s": "x", "u": "x"}),
+            serde_json::json!({"u": 1}),
+            serde_json::json!({"s": 1}),
+        ]
+    }
+
+    /// Each of `instances` checked against `standalone` read in `schema_uri` (unless it has
+    /// its own `$schema`), then, as root property `s`, against the model and the document of
+    /// `standalone` inlined for `dialect`; or the keywords the document could not express.
+    fn inlined_standalone_verdicts(
+        dialect: TargetDialect,
+        schema_uri: &str,
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>> {
+        let generated: GeneratedSchema = generated_result_with_inlined(
+            settings_for(dialect),
+            standalone.clone(),
+            serde_json::json!({}),
+        )?;
+        let mut own: serde_json::Value = standalone.clone();
+        if own.get("$schema").is_none() {
+            own["$schema"] = serde_json::Value::String(schema_uri.to_string());
+        }
+        let wrapped: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|instance: &serde_json::Value| serde_json::json!({"s": instance}))
+            .collect();
+        let mut verdicts: Vec<Vec<bool>> = vec![
+            instances
+                .iter()
+                .map(|instance: &serde_json::Value| instance_is_valid(&own, instance))
+                .collect(),
+        ];
+        verdicts.extend(model_and_document_verdicts(&generated, &wrapped));
+        Ok(verdicts)
+    }
+
+    #[test]
+    fn a_nested_draft_04_resource_with_its_own_schema_is_named_by_id_in_the_model() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "Inlined": {
+                    "properties": {
+                        "s": {
+                            "$schema": DRAFT_04_URI,
+                            "$id": "https://example.com/r4.json",
+                            "type": "string"
+                        },
+                        "u": {"$ref": "https://example.com/r4.json"}
+                    }
+                }
+            },
+            "properties": {"s": {"$ref": "#/$defs/Inlined"}}
+        });
+        let actual: serde_json::Value = model_value(&generated_with_inlined(
+            settings_for(TargetDialect::Draft04),
+            standalone_with_a_nested_draft_04_resource(),
+            serde_json::json!({}),
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_nested_draft_04_resource_with_its_own_schema_resolves_in_model_and_document() {
+        let expected: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        let actual: [Vec<String>; 2] = model_and_document_dangling_refs(&generated_with_inlined(
+            settings_for(TargetDialect::Draft04),
+            standalone_with_a_nested_draft_04_resource(),
+            serde_json::json!({}),
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    /// The standalone, the model and the document agree on every target. On draft 4 `id`
+    /// names the resource, so `u` is a string. On 2019-09, 2020-12 and `OpenAPI` 3.1 the
+    /// subschema with only `id` is no resource there, so its `$schema` reads nothing and the
+    /// ref dangles: all three reject every instance. Drafts 6-7 and `OpenAPI` 3.0 cannot hold
+    /// a `$schema` below the root.
+    #[test]
+    fn a_nested_draft_04_resource_with_its_own_schema_keeps_the_standalones_verdicts() {
+        let unrepresentable =
+            |dialect: TargetDialect, keyword: &str| ReverseCodeGenError::UnrepresentableKeyword {
+                dialect,
+                keyword: keyword.to_string(),
+                pointer: "/properties/s/properties/s".to_string(),
+            };
+        let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
+            Ok(vec![vec![true, false, false]; 3]),
+            Err(vec![unrepresentable(TargetDialect::Draft06, "$schema")]),
+            Err(vec![unrepresentable(TargetDialect::Draft07, "$schema")]),
+            Ok(vec![vec![false, false, false]; 3]),
+            Ok(vec![vec![false, false, false]; 3]),
+            Err(vec![
+                unrepresentable(TargetDialect::OpenApi30, "$schema"),
+                unrepresentable(TargetDialect::OpenApi30, "id"),
+            ]),
+            Ok(vec![vec![false, false, false]; 3]),
+        ];
+        let actual: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = [
+            (TargetDialect::Draft04, DRAFT_04_URI),
+            (TargetDialect::Draft06, DRAFT_06_URI),
+            (TargetDialect::Draft07, DRAFT_07_URI),
+            (TargetDialect::Draft201909, SCHEMA_2019_09),
+            (TargetDialect::Draft202012, SCHEMA_2020_12),
+            (TargetDialect::OpenApi30, DRAFT_04_URI),
+            (TargetDialect::OpenApi31, SCHEMA_2020_12),
+        ]
+        .into_iter()
+        .map(|(dialect, schema_uri)| {
+            inlined_standalone_verdicts(
+                dialect,
+                schema_uri,
+                &standalone_with_a_nested_draft_04_resource(),
+                &nested_draft_04_resource_instances(),
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// On a draft-04 target, refs into the nested draft-04 resource by a fragment-only `id`
+    /// anchor, by its URI and a pointer, and from inside it by a pointer, and the resource
+    /// under `definitions` named by URI and by pointer, keep the standalone's verdicts.
+    #[test]
+    fn refs_into_a_nested_draft_04_resource_with_its_own_schema_keep_the_standalones_verdicts() {
+        let anchored: serde_json::Value = serde_json::json!({
+            "properties": {
+                "s": {
+                    "$schema": DRAFT_04_URI,
+                    "id": "https://example.com/r4.json",
+                    "definitions": {"A": {"id": "#a", "type": "string"}},
+                    "properties": {"p": {"$ref": "#/definitions/A"}}
+                },
+                "u": {"$ref": "https://example.com/r4.json#a"},
+                "w": {"$ref": "https://example.com/r4.json#/definitions/A"}
+            }
+        });
+        let under_definitions: serde_json::Value = serde_json::json!({
+            "definitions": {
+                "R": {"$schema": DRAFT_04_URI, "id": "https://example.com/r4.json", "type": "string"}
+            },
+            "properties": {
+                "u": {"$ref": "https://example.com/r4.json"},
+                "w": {"$ref": "#/definitions/R"}
+            }
+        });
+        let instances: [serde_json::Value; 4] = [
+            serde_json::json!({"s": {"p": "x"}, "u": "x", "w": "x"}),
+            serde_json::json!({"s": {"p": 1}}),
+            serde_json::json!({"u": 1}),
+            serde_json::json!({"w": 1}),
+        ];
+        let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
+            Ok(vec![vec![true, false, false, false]; 3]),
+            Ok(vec![vec![true, true, false, false]; 3]),
+        ];
+        let actual: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> =
+            [anchored, under_definitions]
+                .iter()
+                .map(|standalone: &serde_json::Value| {
+                    inlined_standalone_verdicts(
+                        TargetDialect::Draft04,
+                        DRAFT_04_URI,
+                        standalone,
+                        &instances,
+                    )
+                })
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
     // --- an embedded draft-04 resource keeps draft 4's exclusive bounds on every target ---
 
     /// Where [`inlined_parsed`] places the inlined standalone on `target`.
