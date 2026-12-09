@@ -1078,7 +1078,7 @@ impl<'a> Converter<'a> {
     /// none, where the source's takes any number with a zero fraction. So the type is written
     /// `number` (dropped when `number` is a type too), and a `multipleOf` keeps it to whole
     /// numbers: `1`, or the least common multiple of `1` and the one already there (which only
-    /// applies to numbers, like `integer`). One that has none (not a positive number) gets
+    /// applies to numbers, like `integer`); a whole one with no exact least common multiple stays. One that has none (not a positive number) gets
     /// `{"multipleOf": 1}` in its `allOf`; a malformed `allOf` leaves no place, so `type` is
     /// reported.
     fn convert_integer(
@@ -1107,9 +1107,14 @@ impl<'a> Converter<'a> {
             Some(Value::Number(existing)) => least_common_multiple(&[existing, &one]),
             Some(_) => None,
         };
+        let whole_already: bool = matches!(
+            map.get("multipleOf"),
+            Some(Value::Number(existing))
+                if existing.is_u64() || existing.as_f64().is_some_and(|f: f64| f > 0.0 && f.is_finite() && f.fract() == 0.0)
+        );
         if let Some(multiple) = multiple {
             map.insert("multipleOf".to_string(), Value::Number(multiple));
-        } else {
+        } else if !whole_already {
             let mut whole: Map<String, Value> = Map::new();
             whole.insert("multipleOf".to_string(), Value::Number(one));
             let whole: Value = Value::Object(whole);
@@ -5065,16 +5070,16 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// No `multipleOf` holds both when their least common multiple has no exact number.
+    /// A `multipleOf` that is already a whole number rules out non-integers, so it stays as is
+    /// when the least common multiple has no exact number.
     #[test]
-    fn integer_with_a_multiple_of_beyond_exact_digits_asserts_whole_numbers_in_an_all_of_in_draft_04()
-     {
+    fn integer_with_a_whole_multiple_of_beyond_exact_digits_keeps_it_in_draft_04() {
         let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
-            Ok(json!({"type": "number", "multipleOf": 1e300, "allOf": [{"multipleOf": 1}]})),
+            Ok(json!({"type": "number", "multipleOf": 1e300})),
             Ok(json!({
                 "type": "number",
                 "multipleOf": 1e300,
-                "allOf": [{"minimum": 0}, {"multipleOf": 1}]
+                "allOf": [{"minimum": 0}]
             })),
         ];
         let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
@@ -5161,7 +5166,15 @@ mod tests {
     /// instance, `1.0` included, and the document passes its metaschema.
     #[test]
     fn integer_keeps_its_verdicts_in_draft_04() {
-        let instances: [Value; 5] = [json!(1), json!(1.0), json!(1.5), json!("a"), json!(null)];
+        let instances: [Value; 7] = [
+            json!(1),
+            json!(1.0),
+            json!(1.5),
+            json!("a"),
+            json!(null),
+            json!(1e2),
+            json!(-0.0),
+        ];
         let bodies: [Value; 5] = [
             json!({"type": "integer"}),
             json!({"type": ["integer", "string"]}),
@@ -5170,11 +5183,11 @@ mod tests {
             json!({"type": ["integer", "number"]}),
         ];
         let expected: Vec<Verdicts> = [
-            vec![true, true, false, false, false],
-            vec![true, true, false, true, false],
-            vec![false, false, true, true, true],
-            vec![true, true, false, false, false],
-            vec![true, true, true, false, false],
+            vec![true, true, false, false, false, true, true],
+            vec![true, true, false, true, false, true, true],
+            vec![false, false, true, true, true, false, false],
+            vec![true, true, false, false, false, true, true],
+            vec![true, true, true, false, false, true, true],
         ]
         .map(|verdicts: Vec<bool>| Ok(([verdicts.clone(), verdicts], true)))
         .to_vec();
