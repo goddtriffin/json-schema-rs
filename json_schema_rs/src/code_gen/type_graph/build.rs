@@ -1838,7 +1838,7 @@ impl<'r> Builder<'_, 'r> {
                     origin: value.pointer.clone(),
                     key_name: context.key_name.clone(),
                     parent: context.parent.clone(),
-                    is_root: false,
+                    is_root: context.is_root,
                 },
             )?;
             return Ok(TypeNode::Option(inner));
