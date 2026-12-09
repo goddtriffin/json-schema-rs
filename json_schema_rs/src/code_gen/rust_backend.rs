@@ -224,6 +224,34 @@ impl Placement {
         }
         placed
     }
+
+    /// Moves the derives and attributes of each root alias's patch onto the named type its root
+    /// is an `Option` of, since a plain alias takes none: `patches: {"Root": {derives: ["Hash"]}}`
+    /// lands on `RootInner`, the struct that was the root before it gained the alias. A derive or
+    /// attribute that type already has is not repeated.
+    fn forward_alias_patches(&mut self, graph: &TypeGraph) {
+        for (schema, patch) in self.alias_patches.iter_mut().enumerate() {
+            let Some(patch) = patch else {
+                continue;
+            };
+            let root: TypeId = graph.schemas[schema].root;
+            let inner: TypeId = graph.peel(root);
+            if inner == root || !self.items.contains_key(&inner) {
+                continue;
+            }
+            let target: &mut TypePatch = self.node_patches.entry(inner).or_default();
+            for derive in std::mem::take(&mut patch.derives) {
+                if !target.derives.contains(&derive) {
+                    target.derives.push(derive);
+                }
+            }
+            for attr in std::mem::take(&mut patch.attrs) {
+                if !target.attrs.contains(&attr) {
+                    target.attrs.push(attr);
+                }
+            }
+        }
+    }
 }
 
 /// An item that needs a name: a named node, or the type alias for a schema's root.
@@ -284,13 +312,11 @@ struct Plan {
 }
 
 impl Plan {
-    /// The name of schema `schema`'s root type: its root alias, else the named item its root
-    /// peels to.
+    /// The name of schema `schema`'s root type: its root alias, else the named item its root is.
     fn root_type(&self, graph: &TypeGraph, schema: usize) -> String {
         self.root_aliases[schema].clone().unwrap_or_else(|| {
-            let root: TypeId = graph.peel(graph.schemas[schema].root);
             self.items
-                .get(&root)
+                .get(&graph.schemas[schema].root)
                 .map(|(_, name)| name.clone())
                 .expect("a root without an alias is a named item")
         })
@@ -310,8 +336,10 @@ impl Plan {
         for &id in users.keys() {
             candidates.push((best_proposal(graph, id), ItemKey::Node(id), home_of(id)));
         }
+        // A root that is not itself a named item gets an alias, a nullable struct, enum or union
+        // included (`pub type Root = Option<RootInner>;`): only the alias reads `null`.
         for (schema, roots) in graph.schemas.iter().enumerate() {
-            if !graph.is_named(graph.peel(roots.root)) {
+            if !graph.is_named(roots.root) {
                 candidates.push((
                     root_alias_proposal(graph, schema, roots.root),
                     ItemKey::RootAlias(schema),
@@ -342,6 +370,7 @@ impl Plan {
                 (Home::Shared, Home::Schema(s)) | (Home::Schema(s), Home::Shared) => uses_shared[s],
             }
         };
+        let wanted: Vec<(String, Home)> = cede_root_names(graph, &candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = qualify_collisions(&wanted, &candidates, &clash);
         let given: Vec<bool> = candidates
             .iter()
@@ -357,7 +386,9 @@ impl Plan {
         let graph: &TypeGraph = graph;
         let homes: Vec<Home> = candidates.iter().map(|(_, _, home)| *home).collect();
         let patched: Vec<Option<&TypePatch>> = apply_patches(settings, &homes, &mut names, clash)?;
-        let placed: Placement = Placement::new(graph.schemas.len(), candidates, names, &patched);
+        let mut placed: Placement =
+            Placement::new(graph.schemas.len(), candidates, names, &patched);
+        placed.forward_alias_patches(graph);
         let set_kind: Option<SetKind> = SetKind::from_setting(settings.unique_items);
         let set_item: Vec<bool> = if set_kind.is_some() {
             set_item_nodes(graph, settings.map_type)
@@ -734,6 +765,63 @@ fn best_proposal(graph: &TypeGraph, id: TypeId) -> NameProposal {
             text: "Unnamed".to_string(),
             qualifier: None,
         })
+}
+
+/// `wanted` with the named type inside each nullable root renamed `{name}Inner` when it wants
+/// its root alias's name (`Root`, the root's title or `root_name`): the alias is what reads every
+/// valid instance, so it keeps the root's name. A `$defs` key stays as written. When another item
+/// it `clash`es with already wants `{name}Inner` (a `$defs/RootInner`, a title `RootInner`, a
+/// property `rootInner`), that item keeps it and the root's type takes the first free
+/// `{name}Inner0`, `{name}Inner1`, ...
+fn cede_root_names(
+    graph: &TypeGraph,
+    candidates: &[Candidate],
+    mut wanted: Vec<(String, Home)>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    let nodes: HashMap<TypeId, usize> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, key, _))| match key {
+            ItemKey::Node(id) => Some((*id, index)),
+            ItemKey::RootAlias(_) => None,
+        })
+        .collect();
+    let mut renamed: BTreeSet<usize> = BTreeSet::new();
+    for (alias, (_, key, _)) in candidates.iter().enumerate() {
+        let ItemKey::RootAlias(schema) = key else {
+            continue;
+        };
+        let Some(&item) = nodes.get(&graph.peel(graph.schemas[*schema].root)) else {
+            continue;
+        };
+        if candidates[item].0.tier != NameTier::Definition && wanted[item].0 == wanted[alias].0 {
+            renamed.insert(item);
+        }
+    }
+    for item in renamed {
+        let home: Home = wanted[item].1;
+        let taken = |name: &str| -> bool {
+            wanted
+                .iter()
+                .enumerate()
+                .any(|(other, (base, other_home))| {
+                    other != item && base == name && clash(home, *other_home)
+                })
+        };
+        let mut name: String = format!("{}Inner", wanted[item].0);
+        if taken(&name) {
+            let base: String = name;
+            // At most `wanted.len()` names are taken, so one of the first `wanted.len() + 1`
+            // numbers is free.
+            name = (0..=wanted.len())
+                .map(|n: usize| format!("{base}{n}"))
+                .find(|candidate: &String| !taken(candidate))
+                .expect("some numbered name is free");
+        }
+        wanted[item].0 = name;
+    }
+    wanted
 }
 
 /// The name proposal for schema `schema`'s root type alias: only proposals made at that root
@@ -4784,9 +4872,10 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A root whose type is `["object", "null"]` reads as `object` and still emits its struct.
+    /// A root whose type is `["object", "null"]` is an `Option` of its struct, named after the
+    /// root alias.
     #[test]
-    fn root_type_object_or_null_with_properties_emits_struct() {
+    fn root_type_object_or_null_with_properties_emits_option_alias_of_struct() {
         let json = r#"{"type":["object","null"],"properties":{"name":{"type":"string"}}}"#;
         let schema: Schema = serde_json::from_str(json).unwrap();
         let settings: CodeGenSettings = default_settings();
@@ -4798,12 +4887,14 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
-pub struct Root {
+pub struct RootInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
+
+pub type Root = Option<RootInner>;
 
 "#;
         assert_eq!(expected, actual);
@@ -15979,6 +16070,8 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
+pub type Root = Option<RootOneOf>;
+
 "##;
         assert_eq!(expected, actual);
     }
@@ -17246,6 +17339,427 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         });
         let expected: Vec<String> = vec!["Same".to_string(), "Same".to_string()];
         let actual: Vec<String> = root_types_of(&[shared_root.clone(), shared_root]);
+        assert_eq!(expected, actual);
+    }
+
+    // --- Nullable roots: the alias reads `null`, the named type inside takes `Inner` ---
+
+    /// The generated buffer of the one schema `value`, with the default test settings.
+    fn generated_one(value: &serde_json::Value) -> String {
+        let output: super::GenerateRustOutput = generate_rust(
+            &schemas_of(std::slice::from_ref(value)),
+            &default_settings(),
+        )
+        .unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    #[test]
+    fn nullable_struct_root_any_of_names_the_branch_after_the_root() {
+        let actual: String = generated_one(&serde_json::json!({
+            "anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]
+        }));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct RootInner {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = Option<RootInner>;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_titled_recursive_root_alias_takes_the_title() {
+        let actual: String = generated_one(&serde_json::json!({
+            "title": "Person", "type": ["object", "null"], "properties": {"child": {"$ref": "#"}}
+        }));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[json_schema(title = "Person")]
+pub struct PersonInner {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub child: json_schema_rs::Nullable<Box<PersonInner>>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Person = Option<PersonInner>;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_root_ref_keeps_the_definition_name() {
+        let actual: String = generated_one(&serde_json::json!({
+            "anyOf": [{"$ref": "#/$defs/Foo"}, {"type": "null"}],
+            "$defs": {"Foo": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        }));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Foo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = Option<Foo>;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_types_names_the_alias_of_a_nullable_named_root() {
+        let expected: Vec<String> = vec!["Root".to_string(); 9];
+        let actual: Vec<String> = [
+            serde_json::json!({"type": ["object", "null"], "properties": {"a": {"type": "string"}}}),
+            serde_json::json!({"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]}),
+            serde_json::json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}),
+            serde_json::json!({"enum": [1, "a", null, true, {"a": 1}, [1]]}),
+            serde_json::json!({"oneOf": [{"const": "a"}, {"const": "b"}, {"type": "null"}]}),
+            serde_json::json!({"type": ["null", "object", "string"]}),
+            serde_json::json!({"oneOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}, {"type": "string"}, {"type": "null"}]}),
+            serde_json::json!({
+                "anyOf": [{"$ref": "#/$defs/Foo"}, {"type": "null"}],
+                "$defs": {"Foo": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            }),
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "anyOf": [{"$ref": "#/definitions/Foo"}, {"type": "null"}],
+                "definitions": {"Foo": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            }),
+        ]
+        .iter()
+        .flat_map(|value| root_types_of(std::slice::from_ref(value)))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Each schema's root type and every item name, sorted (`pub struct X` / `pub enum X` /
+    /// `pub type X`).
+    fn item_names(
+        value: &serde_json::Value,
+        settings: &CodeGenSettings,
+    ) -> (Vec<String>, Vec<String>) {
+        let output: super::GenerateRustOutput =
+            generate_rust(&schemas_of(std::slice::from_ref(value)), settings).unwrap();
+        let text: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let mut names: Vec<String> = text
+            .lines()
+            .filter_map(|line| {
+                ["pub struct ", "pub enum ", "pub type "]
+                    .iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))
+            })
+            .map(|rest| {
+                rest.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        (output.root_types, names)
+    }
+
+    #[test]
+    fn nullable_named_roots_name_the_inner_type_after_the_alias() {
+        let expected: Vec<(Vec<String>, Vec<String>)> = [
+            ("Root", vec!["Root", "RootInner"]),
+            ("Root", vec!["Root", "RootInner"]),
+            ("Root", vec!["Root", "RootInner"]),
+            ("Root", vec!["Root", "RootInner"]),
+            ("Root", vec!["Root", "RootInner"]),
+            ("Root", vec!["Root", "RootA", "RootOneOf"]),
+            ("Root", vec!["Foo", "Root"]),
+        ]
+        .into_iter()
+        .map(|(root, names)| {
+            (
+                vec![root.to_string()],
+                names.into_iter().map(str::to_string).collect(),
+            )
+        })
+        .collect();
+        let actual: Vec<(Vec<String>, Vec<String>)> = [
+            serde_json::json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}),
+            serde_json::json!({"enum": [1, "a", null, true, {"a": 1}, [1]]}),
+            serde_json::json!({"oneOf": [{"const": "a"}, {"const": "b"}, {"type": "null"}]}),
+            serde_json::json!({"type": ["null", "object", "string"]}),
+            serde_json::json!({"type": ["object", "null"], "properties": {"a": {"type": "string"}}}),
+            serde_json::json!({"oneOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}, {"type": "string"}, {"type": "null"}]}),
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "anyOf": [{"$ref": "#/definitions/Foo"}, {"type": "null"}],
+                "definitions": {"Foo": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            }),
+        ]
+        .iter()
+        .map(|value| item_names(value, &default_settings()))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_root_alias_takes_the_given_root_name() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .root_name("Config")
+            .build();
+        let expected: (Vec<String>, Vec<String>) = (
+            vec!["Config".to_string()],
+            vec!["Config".to_string(), "ConfigInner".to_string()],
+        );
+        let actual: (Vec<String>, Vec<String>) = item_names(
+            &serde_json::json!({
+                "title": "Veg", "type": ["object", "null"], "properties": {"a": {"type": "string"}}
+            }),
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_constrained_string_root_is_an_option_of_its_newtype() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(true)
+            .build();
+        let expected: (Vec<String>, Vec<String>) = (
+            vec!["Root".to_string()],
+            vec!["Root".to_string(), "RootInner".to_string()],
+        );
+        let actual: (Vec<String>, Vec<String>) = item_names(
+            &serde_json::json!({"type": ["string", "null"], "minLength": 1}),
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_scalar_root_stays_one_alias() {
+        let expected: (Vec<String>, Vec<String>) =
+            (vec!["Root".to_string()], vec!["Root".to_string()]);
+        let actual: (Vec<String>, Vec<String>) = item_names(
+            &serde_json::json!({"type": ["string", "null"]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_nullable_struct_root_has_no_alias() {
+        let expected: (Vec<String>, Vec<String>) =
+            (vec!["Root".to_string()], vec!["Root".to_string()]);
+        let actual: (Vec<String>, Vec<String>) = item_names(
+            &serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_types_names_each_alias_of_a_nullable_root_shared_by_two_schemas() {
+        let shared_root: serde_json::Value = serde_json::json!({
+            "title": "Same", "type": ["object", "null"], "properties": {"a": {"type": "string"}}
+        });
+        let expected: Vec<String> = vec!["Same".to_string(), "Same".to_string()];
+        let actual: Vec<String> = root_types_of(&[shared_root.clone(), shared_root]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_root_inner_name_taken_moves_the_root_type_to_the_next_free_name() {
+        let expected: Vec<(Vec<String>, Vec<String>)> = [
+            ("Root", vec!["Root", "RootInner", "RootInner0"]),
+            ("Root", vec!["Root", "RootInner", "RootInner0"]),
+            ("Foo", vec!["Foo", "FooInner", "FooInner0"]),
+            ("Root", vec!["Root", "RootInner", "RootInner0"]),
+            (
+                "Root",
+                vec!["Root", "RootInner", "RootInner0", "RootInner1"],
+            ),
+        ]
+        .into_iter()
+        .map(|(root, names)| {
+            (
+                vec![root.to_string()],
+                names.into_iter().map(str::to_string).collect(),
+            )
+        })
+        .collect();
+        let actual: Vec<(Vec<String>, Vec<String>)> = [
+            serde_json::json!({
+                "type": ["object", "null"],
+                "properties": {"a": {"$ref": "#/$defs/RootInner"}},
+                "$defs": {"RootInner": {"type": "object", "properties": {"b": {"type": "string"}}}}
+            }),
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": ["object", "null"],
+                "properties": {"a": {"$ref": "#/definitions/RootInner"}},
+                "definitions": {"RootInner": {"type": "object", "properties": {"b": {"type": "string"}}}}
+            }),
+            serde_json::json!({
+                "title": "Foo",
+                "type": ["object", "null"],
+                "properties": {"a": {"title": "FooInner", "type": "object", "properties": {"b": {"type": "string"}}}}
+            }),
+            serde_json::json!({
+                "type": ["object", "null"],
+                "properties": {"rootInner": {"type": "object", "properties": {"b": {"type": "string"}}}}
+            }),
+            serde_json::json!({
+                "type": ["object", "null"],
+                "properties": {
+                    "a": {"$ref": "#/$defs/RootInner0"},
+                    "rootInner": {"type": "object", "properties": {"b": {"type": "string"}}}
+                },
+                "$defs": {"RootInner0": {"type": "object", "properties": {"c": {"type": "string"}}}}
+            }),
+        ]
+        .iter()
+        .map(|value| item_names(value, &default_settings()))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$defs/RootInner` keeps its name; the nullable root's struct takes `RootInner0`.
+    #[test]
+    fn nullable_root_inner_name_taken_by_a_definition_golden() {
+        let actual: String = generated_one(&serde_json::json!({
+            "type": ["object", "null"],
+            "properties": {"a": {"$ref": "#/$defs/RootInner"}},
+            "$defs": {"RootInner": {"type": "object", "properties": {"b": {"type": "string"}}}}
+        }));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct RootInner {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct RootInner0 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<RootInner>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = Option<RootInner0>;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A patch keyed by a nullable root's name renames the alias, and its derives and attributes
+    /// land on the struct inside, which a plain alias cannot carry.
+    #[test]
+    fn nullable_root_patch_derives_and_attrs_land_on_the_inner_type() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .patch(
+                "Root",
+                TypePatch {
+                    derives: vec!["Hash".to_string()],
+                    attrs: vec!["non_exhaustive".to_string()],
+                    ..TypePatch::default()
+                },
+            )
+            .build();
+        let output: super::GenerateRustOutput = generate_rust(
+            &schemas_of(&[serde_json::json!({
+                "type": ["object", "null"], "properties": {"a": {"type": "string"}}
+            })]),
+            &settings,
+        )
+        .unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema, Hash)]
+#[non_exhaustive]
+pub struct RootInner {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = Option<RootInner>;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// Two schemas sharing one nullable root, each patched by its alias's name: the shared struct
+    /// gets each derive once.
+    #[test]
+    fn nullable_shared_root_patches_add_each_derive_once() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .patch(
+                "Same",
+                TypePatch {
+                    derives: vec!["Hash".to_string()],
+                    ..TypePatch::default()
+                },
+            )
+            .build();
+        let shared_root: serde_json::Value = serde_json::json!({
+            "title": "Same", "type": ["object", "null"], "properties": {"a": {"type": "string"}}
+        });
+        let output: super::GenerateRustOutput =
+            generate_rust(&schemas_of(&[shared_root.clone(), shared_root]), &settings).unwrap();
+        let actual: String = String::from_utf8(output.shared.clone().unwrap_or_default()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema, Hash)]
+#[json_schema(title = "Same")]
+pub struct SameInner {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
         assert_eq!(expected, actual);
     }
 
@@ -20149,8 +20663,8 @@ pub struct Root {
         assert_eq!(expected, actual);
     }
 
-    /// A nullable root array of itself: the root newtype holds the array, and each item is
-    /// `Option<Root>`.
+    /// A nullable root array of itself: a newtype holds the array, each item is
+    /// `Option<RootInner>`, and the root alias reads `null`.
     #[test]
     fn recursive_nullable_root_array_is_newtype() {
         let actual: String =
@@ -20161,7 +20675,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
 #[serde(transparent)]
-pub struct Root(pub Vec<Option<Root>>);
+pub struct RootInner(pub Vec<Option<RootInner>>);
+
+pub type Root = Option<RootInner>;
 
 ";
         assert_eq!(expected, actual);

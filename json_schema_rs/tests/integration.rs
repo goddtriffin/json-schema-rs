@@ -1504,6 +1504,8 @@ const SCENARIOS: &[&str] = &[
     "oneof_const_discriminated",
     "nullable_anyof_option",
     "nullable_one_of_union",
+    "nullable_struct_root",
+    "nullable_union_root",
     "string_branches_one_variant",
     "type_array_integer_number",
     "nullable_absent_vs_null",
@@ -1869,6 +1871,72 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         parse(r#"{"value":"a"}"#),
         parse(r#"{"value":3}"#),
         parse(r#"{"value":1.5}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "nullable_struct_root" => (
+                r##"{"title":"Person","type":["object","null"],"properties":{"name":{"type":"string"},"child":{"$ref":"#"}},"required":["name"]}"##,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::{Person, PersonInner};
+    let parse = |json: &str| -> Option<serde_json::Value> {
+        serde_json::from_str::<Person>(json)
+            .ok()
+            .map(|person| serde_json::to_value(&person).unwrap())
+    };
+    let validated = |json: serde_json::Value| -> Option<String> {
+        PersonInner::try_from(json).ok().map(|person| person.name)
+    };
+    let expected: ([Option<serde_json::Value>; 4], [Option<String>; 2]) = (
+        [
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!({"name": "a", "child": {"name": "b", "child": null}})),
+            None,
+            None,
+        ],
+        [Some("a".to_string()), None],
+    );
+    let actual: ([Option<serde_json::Value>; 4], [Option<String>; 2]) = (
+        [
+            parse("null"),
+            parse(r#"{"name":"a","child":{"name":"b","child":null}}"#),
+            parse("1"),
+            parse("{}"),
+        ],
+        [
+            validated(serde_json::json!({"name": "a"})),
+            validated(serde_json::json!({"name": "a", "child": 1})),
+        ],
+    );
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "nullable_union_root" => (
+                r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"string"},{"type":"null"}]}"#,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::{Root, RootOneOf};
+    let parse = |json: &str| -> Option<Option<String>> {
+        serde_json::from_str::<Root>(json).ok().map(|root| match root {
+            Some(RootOneOf::String(value)) => Some(value),
+            Some(RootOneOf::Variant0(object)) => Some(object.a),
+            None => None,
+        })
+    };
+    let expected: [Option<Option<String>>; 4] = [
+        Some(None),
+        Some(Some("s".to_string())),
+        Some(Some("x".to_string())),
+        None,
+    ];
+    let actual: [Option<Option<String>>; 4] = [
+        parse("null"),
+        parse(r#""s""#),
+        parse(r#"{"a":"x"}"#),
+        parse("1"),
     ];
     assert_eq!(expected, actual);
 }
