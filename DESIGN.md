@@ -3852,6 +3852,18 @@ which applies the attributes at run time. Per-field cost is the constant plus th
 `json_schema_with`, which exists once per type; compile time grows linearly and only in static data. A
 `static` cannot name `Self`, so `Self` in a field type is replaced by the type's name.
 
+### Cost of the finishing passes
+
+Correctness outranks speed (AGENTS.md, *Priorities, in order*), and schema generation and forward codegen pay
+for it with passes over the whole document after it is built. Schema generation settles definitions, rewrites
+fragment `$id`s into `$anchor`s and reports duplicate anchors, converts ref tails and keywords to the target
+dialect, settles `$dynamicAnchor` and `$recursiveRef`, and shares repeated embedded resources; forward codegen
+checks names, resources and references and merges identical self-validating types. Each pass walks the
+document once, so its cost is linear, and on small inputs, where the work itself is a few microseconds, it is
+most of the time: on the benchmark's small fixtures our schema generation takes about 2 to 3.5 times as long
+as schemars, and our codegen about 5 to 7 times as long as schemafy, which does neither. Schema compile has no
+such pass and takes about 0.6 times as long as `jsonschema`. A pass is added only when a spec rule needs it.
+
 ## Architecture
 
 ### Crates
