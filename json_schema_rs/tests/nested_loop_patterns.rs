@@ -168,7 +168,7 @@ mod bounded {
                 };
                 let over_limit: ValidationErrorKind =
                     ValidationErrorKind::PatternMemoryLimitExceeded {
-                        pattern: pattern.clone(),
+                        pattern: pattern.as_str().into(),
                         length: text.len(),
                         limit: 64 << 20,
                     };

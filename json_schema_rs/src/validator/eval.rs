@@ -20,9 +20,9 @@
 //! evaluated again in the collect mode, only to attach their errors as the failure's causes.
 
 use super::compiled::{
-    CompiledCustomKeyword, CompiledSchema, Contains, CustomKeywordId, DynamicRef, EnumId, EnumList,
-    Keyword, KnownProperties, Kw, Node, NodeAnnotation, NodeAnnotations, NodeId, Pattern, Pick,
-    PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
+    CompiledCustomKeyword, CompiledSchema, ConstValue, Contains, CustomKeywordId, DynamicRef,
+    EnumId, EnumList, Keyword, KnownProperties, Kw, Node, NodeAnnotation, NodeAnnotations, NodeId,
+    Pattern, Pick, PrefixItems, RegexId, Required, Union, UserFormat, UserFormatId,
 };
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
@@ -1386,7 +1386,7 @@ impl CompiledSchema {
                 integer_semantics,
             } => instances.all(|instance| types.matches(instance, *integer_semantics)),
             Keyword::Const(expected) => {
-                instances.all(|instance| number::json_equal(instance, &**expected))
+                instances.all(|instance| number::json_equal(instance, &expected.value))
             }
             Keyword::Enum(id) => {
                 let list: &EnumList = self.enum_list(*id);
@@ -1464,7 +1464,7 @@ impl CompiledSchema {
                 location,
                 Some(keyword),
                 ValidationErrorKind::PatternMemoryLimitExceeded {
-                    pattern: pattern.source.clone(),
+                    pattern: Arc::clone(&pattern.source),
                     length,
                     limit: ecma_regex::PIKEVM_MEMORY_LIMIT,
                 },
@@ -2163,11 +2163,11 @@ impl CompiledSchema {
 
     fn const_check<M: Mode, I: Instance>(
         &self,
-        expected: &Value,
+        expected: &ConstValue,
         at: At<'_, '_, I>,
         cx: &mut Context,
     ) -> bool {
-        number::json_equal(at.instance, expected)
+        number::json_equal(at.instance, &expected.value)
             || fail!(
                 M,
                 self,
@@ -2175,7 +2175,7 @@ impl CompiledSchema {
                 at.location,
                 Kw::Const,
                 ValidationErrorKind::NotConst {
-                    expected: value_to_display_string(expected),
+                    expected: Arc::clone(expected.display()),
                     actual: value_to_display_string(&at.instance.to_value()),
                 }
             )
@@ -2343,7 +2343,7 @@ impl CompiledSchema {
                         at.location,
                         Kw::Pattern,
                         ValidationErrorKind::PatternMismatch {
-                            pattern: pattern.source.clone(),
+                            pattern: Arc::clone(&pattern.source),
                             value: s.to_string(),
                         }
                     )

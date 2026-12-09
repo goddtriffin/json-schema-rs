@@ -1388,7 +1388,7 @@ mod tests {
             .0
             .patterns
             .iter()
-            .map(|pattern| pattern.source.clone())
+            .map(|pattern| pattern.source.to_string())
             .collect();
         assert_eq!(expected, actual);
     }

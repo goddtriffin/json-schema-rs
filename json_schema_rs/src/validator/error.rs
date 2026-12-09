@@ -352,8 +352,9 @@ pub enum ValidationErrorKind {
     },
     /// Schema had `const` but the instance value was not equal to the const value.
     NotConst {
-        /// Serialized expected (const) value (for user-facing context).
-        expected: String,
+        /// Serialized expected (const) value (for user-facing context). Every error against the
+        /// same `const` shares this one string.
+        expected: Arc<str>,
         /// Serialized actual instance value (for user-facing context).
         actual: String,
     },
@@ -408,8 +409,9 @@ pub enum ValidationErrorKind {
     },
     /// Schema had `pattern` but the string did not match the ECMA 262 regex.
     PatternMismatch {
-        /// The schema's pattern value (ECMA 262 regex string).
-        pattern: String,
+        /// The schema's pattern value (ECMA 262 regex string). Every error against the same
+        /// pattern shares this one string.
+        pattern: Arc<str>,
         /// The instance string value (for user-facing context).
         value: String,
     },
@@ -515,7 +517,7 @@ pub enum ValidationErrorKind {
     /// `linear-regex` feature) matches such strings in bounded memory.
     PatternMemoryLimitExceeded {
         /// The pattern, as written in the schema.
-        pattern: String,
+        pattern: Arc<str>,
         /// The string's length in bytes (the string itself is left out: it is large).
         length: usize,
         /// The memory limit, in bytes.
