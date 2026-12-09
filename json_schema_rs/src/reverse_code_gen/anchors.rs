@@ -25,8 +25,10 @@
 
 use super::error::ReverseCodeGenError;
 use super::escape_pointer_token;
+use super::inlined_unknown_keywords::{Reading, refs_in_entered_keywords};
 use super::resource_uri::{Placed, parent_segments, place, placeholder_bases, starts_resource};
 use super::settings::TargetDialect;
+use super::unknown_keywords::tokens_of;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::{
     Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition, opens_embedded_resource,
@@ -715,12 +717,13 @@ impl Collected {
 ///
 /// The `hand_written` entries the root already holds at `path` declare identifiers too, but their
 /// refs stay as written, as do those inside a resource embedded in the root resource, where `#/..`
-/// would resolve against that resource. When such a ref names a schema of another definition that
-/// no pointer from the body enters, and the build enters the definition the ref sits in, a root
-/// `$defs` entry enters it with a pointer in its own `$defs` (see [`enter`]): the registry
-/// resolves it while validation never evaluates it. With `separate`, each
-/// entry at `path` is an unknown keyword of its own (the path ends at a schema); otherwise one
-/// pointer into `path` enters all of them.
+/// would resolve against that resource, a `$dynamicRef` to a `$dynamicAnchor`, and those inside an
+/// unknown keyword a ref enters, which may hold data. When such a ref names a schema of another
+/// definition that no pointer from the body enters, and the build enters the definition the ref
+/// sits in, a root `$defs` entry enters it with a pointer in its own `$defs` (see [`enter`]): the
+/// registry resolves it while validation never evaluates it. With `separate`, each entry at `path`
+/// is an unknown keyword of its own (the path ends at a schema); otherwise one pointer into `path`
+/// enters all of them.
 pub(super) fn refs_to_pointers(
     target: TargetDialect,
     body: &mut JsonSchema,
@@ -791,21 +794,84 @@ pub(super) fn refs_to_pointers(
         .map(|(unit, name)| (name.as_str(), unit))
         .collect();
     let resources: Resources = Resources::new(resources, climbs);
-    let (entered, edges): (Vec<bool>, Vec<Vec<usize>>) = write_pointers(
+    let (mut entered, edges, kept_dynamic): (Vec<bool>, Vec<Vec<usize>>, Vec<KeptRef>) =
+        write_pointers(
+            version,
+            body,
+            definitions,
+            &resources,
+            path,
+            &by_name,
+            units.len(),
+        );
+    let mut kept: Vec<KeptRef> = kept;
+    kept.extend(kept_dynamic);
+    kept.extend(keep_refs_in_entered_keywords(
         version,
         body,
         definitions,
         &resources,
         path,
         &by_name,
-        units.len(),
-    );
+        &mut entered,
+    ));
     let needed: Vec<usize> =
         unentered_targets(&resources, &kept, &entered, edges, path, &by_name, separate);
     if !needed.is_empty() {
         let names: Vec<&str> = needed.iter().map(|&unit| units[unit].as_str()).collect();
         enter(body, path, &names);
     }
+}
+
+/// Keeps each ref inside an unknown keyword that a ref enters in `body` or in `definitions` at
+/// `path`: such a keyword may hold data, so the ref stays as written, but the registry follows it.
+/// A pointer from the body into a definition enters it; returns the other refs.
+fn keep_refs_in_entered_keywords(
+    version: SpecVersion,
+    body: &JsonSchema,
+    definitions: &BTreeMap<String, Schema>,
+    resources: &Resources,
+    path: &str,
+    by_name: &HashMap<&str, usize>,
+    entered: &mut [bool],
+) -> Vec<KeptRef> {
+    let mut kept: Vec<KeptRef> = Vec::new();
+    // The refs inside unknown keywords that a ref enters stay as written, since such a keyword
+    // may hold data, but the registry follows them.
+    let path_tokens: Vec<String> = tokens_of(path);
+    let definition_tokens: Vec<Vec<String>> = definitions
+        .iter()
+        .filter(|(_, definition)| definition.as_object().is_some())
+        .map(|(name, _)| {
+            let mut tokens: Vec<String> = path_tokens.clone();
+            tokens.push(name.clone());
+            tokens
+        })
+        .collect();
+    let mut roots: Vec<(&[String], &JsonSchema)> = vec![(&[], body)];
+    roots.extend(
+        definition_tokens
+            .iter()
+            .map(Vec::as_slice)
+            .zip(definitions.values().filter_map(Schema::as_object)),
+    );
+    let reading: Reading = Reading::new(Some(version));
+    for (root, reference) in refs_in_entered_keywords(&roots, reading, &path_tokens) {
+        let definition: Option<usize> = root.checked_sub(1);
+        if definition.is_none()
+            && resources.target(0, &reference, false).is_none()
+            && let Some(unit) = pointer_unit(&reference, path, by_name)
+        {
+            entered[unit] = true;
+            continue;
+        }
+        kept.push(KeptRef {
+            resource: 0,
+            definition,
+            reference,
+        });
+    }
+    kept
 }
 
 /// Writes each ref of the root resource, in `body` and in the generated `definitions`, that
@@ -819,11 +885,13 @@ fn write_pointers(
     path: &str,
     by_name: &HashMap<&str, usize>,
     units: usize,
-) -> (Vec<bool>, Vec<Vec<usize>>) {
+) -> (Vec<bool>, Vec<Vec<usize>>, Vec<KeptRef>) {
     // The definitions a ref of the body enters by pointer, and those each definition's pointers
     // enter (once the build enters it).
     let mut entered: Vec<bool> = vec![false; units];
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units];
+    // Each `$dynamicRef` to a `$dynamicAnchor` of a definition, which stays as written.
+    let mut kept: Vec<KeptRef> = Vec::new();
     let mut rewrite =
         |node: &mut Node<'_>, place: Place, id: Option<String>, from: Option<usize>| {
             if id.is_some() {
@@ -839,6 +907,13 @@ fn write_pointers(
                     let pointer: String = format!("{}{below}", declaration.pointer);
                     *reference = format!("#{}", pointer_to_fragment(&pointer));
                     Some(declaration.definition)
+                } else if is_dynamic_ref && resources.target(0, reference, false).is_some() {
+                    kept.push(KeptRef {
+                        resource: 0,
+                        definition: from,
+                        reference: reference.clone(),
+                    });
+                    None
                 } else {
                     pointer_unit(reference, path, by_name)
                 };
@@ -860,7 +935,7 @@ fn write_pointers(
             rewrite(node, place, id, Some(unit))
         });
     }
-    (entered, edges)
+    (entered, edges, kept)
 }
 
 /// The definitions that the `kept` refs name a schema in and that the build must enter, beyond

@@ -88,8 +88,29 @@ struct Walk<'a> {
     stack: Vec<(Node<'a>, usize)>,
     /// The refs read.
     references: Vec<&'a str>,
-    /// The unknown keywords read: the index of their schema's location, name and value.
-    keywords: Vec<(usize, &'a str, &'a Value)>,
+    /// The unknown keywords read.
+    keywords: Vec<Keyword<'a>>,
+    /// The root being read.
+    root: usize,
+}
+
+/// An unknown keyword [`Walk`] read.
+struct Keyword<'a> {
+    /// The index of its schema's location.
+    at: usize,
+    name: &'a str,
+    value: &'a Value,
+    /// The root it sits in.
+    root: usize,
+}
+
+impl Keyword<'_> {
+    /// Its location: its schema's JSON Pointer tokens, then its name.
+    fn location(&self, walk: &Walk<'_>) -> Vec<String> {
+        let mut location: Vec<String> = walk.tokens(self.at);
+        location.push(self.name.to_string());
+        location
+    }
 }
 
 /// The index of the root's location, which has no tokens.
@@ -171,7 +192,12 @@ impl<'a> Walk<'a> {
         }
         let (position, list): (SubschemaPosition, bool) = match self.reading.held(key) {
             Held::Unknown => {
-                self.keywords.push((at, key, value));
+                self.keywords.push(Keyword {
+                    at,
+                    name: key,
+                    value,
+                    root: self.root,
+                });
                 return;
             }
             Held::Data => return,
@@ -216,36 +242,83 @@ impl<'a> Walk<'a> {
 /// in another: the walk does not look for keywords inside an unknown keyword's value, since
 /// [`for_each_entered_schema`] reads all of it.
 pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec<Vec<String>> {
-    let mut walk: Walk<'_> = Walk {
+    let (walk, refs, _): (Walk<'_>, RefPointers, _) = enter(&[(&[], standalone)], reading);
+    walk.keywords
+        .iter()
+        .enumerate()
+        .filter(|(id, _)| refs.is_entered(*id))
+        .map(|(_, keyword)| keyword.location(&walk))
+        .collect()
+}
+
+/// The refs inside the unknown keywords that a ref enters in a document made of `roots`, each
+/// a schema at its JSON Pointer tokens, outside nested resources (a root that starts a resource
+/// is one too), read by `reading`. Each comes with the index of the root it sits in. A keyword
+/// of the first root at or below the tokens `skipped` counts for entering others, but its refs
+/// are not returned.
+pub(super) fn refs_in_entered_keywords(
+    roots: &[(&[String], &JsonSchema)],
+    reading: Reading,
+    skipped: &[String],
+) -> Vec<(usize, String)> {
+    let (walk, _, found): (Walk<'_>, RefPointers, Vec<(usize, String)>) = enter(roots, reading);
+    found
+        .into_iter()
+        .filter(|(id, _)| {
+            let keyword: &Keyword<'_> = &walk.keywords[*id];
+            keyword.root != 0 || !keyword.location(&walk).starts_with(skipped)
+        })
+        .map(|(id, reference)| (walk.keywords[id].root, reference))
+        .collect()
+}
+
+/// Walks `roots` (see [`refs_in_entered_keywords`]) and enters their unknown keywords: the walk,
+/// the refs matched against its keywords, and each ref read inside an entered keyword with the
+/// keyword's index.
+fn enter<'a>(
+    roots: &[(&[String], &'a JsonSchema)],
+    reading: Reading,
+) -> (Walk<'a>, RefPointers, Vec<(usize, String)>) {
+    let mut walk: Walk<'a> = Walk {
         reading,
         locations: Vec::new(),
-        stack: vec![(Node::Typed(standalone), ROOT)],
+        stack: Vec::new(),
         references: Vec::new(),
         keywords: Vec::new(),
+        root: 0,
     };
-    while let Some((node, at)) = walk.stack.pop() {
-        match node {
-            Node::Typed(schema) => walk.typed(schema, at),
-            Node::Raw(Value::Object(object)) if !starts_resource(object) => {
-                for (key, value) in object {
-                    walk.keyword(key, value, at);
+    for (root, &(tokens, schema)) in roots.iter().enumerate() {
+        walk.root = root;
+        let mut at: usize = ROOT;
+        for token in tokens {
+            at = walk.child(at, Cow::Owned(token.clone()));
+        }
+        walk.stack.push((Node::Typed(schema), at));
+        while let Some((node, at)) = walk.stack.pop() {
+            match node {
+                Node::Typed(schema) => walk.typed(schema, at),
+                Node::Raw(Value::Object(object)) if !starts_resource(object) => {
+                    for (key, value) in object {
+                        walk.keyword(key, value, at);
+                    }
                 }
+                Node::Raw(_) => {}
             }
-            Node::Raw(_) => {}
         }
     }
-    if walk.keywords.is_empty() {
-        return Vec::new();
-    }
     let mut refs: RefPointers = RefPointers::new();
+    let mut found: Vec<(usize, String)> = Vec::new();
+    if walk.keywords.is_empty() {
+        return (walk, refs, found);
+    }
     for reference in &walk.references {
         refs.add(reference);
     }
-    for (at, name, _) in &walk.keywords {
-        refs.add_keyword(walk.tokens(*at), (*name).to_string());
+    for keyword in &walk.keywords {
+        refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());
     }
     while let Some(id) = refs.next_entered() {
-        let mut value: Value = walk.keywords[id].2.clone();
+        let mut value: Value = walk.keywords[id].value.clone();
         for_each_entered_schema(&mut value, reading, &mut |schema: &mut Map<
             String,
             Value,
@@ -253,20 +326,12 @@ pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec
             for keyword in REFERENCE_KEYWORDS {
                 if let Some(Value::String(reference)) = schema.get(keyword) {
                     refs.add(reference);
+                    found.push((id, reference.clone()));
                 }
             }
         });
     }
-    walk.keywords
-        .iter()
-        .enumerate()
-        .filter(|(id, _)| refs.is_entered(*id))
-        .map(|(_, (at, name, _))| {
-            let mut location: Vec<String> = walk.tokens(*at);
-            location.push((*name).to_string());
-            location
-        })
-        .collect()
+    (walk, refs, found)
 }
 
 /// Whether the raw schema `object` starts a resource.
