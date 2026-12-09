@@ -1,14 +1,18 @@
 //! Deeply nested schema documents: every entry point that reads a schema from a value rejects
 //! one nested past `SCHEMA_NESTING_LIMIT` with an error instead of overflowing the stack, and a
-//! schema at the limit goes through every later pass. Each test runs on a 2 MiB thread, the
-//! default for a spawned thread.
+//! schema at the limit goes through every later pass. A schema built in code, which nothing
+//! bounds, drops, clones, compares and formats without recursion, and every pass that recurses
+//! over it rejects one past the limit. Each test runs on a 2 MiB thread, the default for a
+//! spawned thread.
 
+use json_schema_rs::json_schema::DEFAULT_BASE_URI;
 use json_schema_rs::{
-    CodeGenSettings, CompiledSchema, JsonSchema, JsonSchemaSettings, Registry,
-    SCHEMA_NESTING_LIMIT, Schema, generate_rust,
+    CodeGenSettings, CompiledSchema, JsonSchema, JsonSchemaSettings, JsonType, Registry,
+    SCHEMA_NESTING_LIMIT, Schema, TypeSet, generate_rust,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 /// The depth of the `serde_json::from_value` tests: `from_value` drops the rest of a rejected
 /// value itself, recursively, so it is one that `Value`'s own `Drop` survives on a 2 MiB stack.
@@ -233,30 +237,6 @@ fn registry_rejects_a_referenced_document_nested_100k_deep() {
 }
 
 #[test]
-fn registry_rejects_a_ref_into_an_unknown_keyword_nested_10k_deep() {
-    let expected: bool = true;
-    let actual: bool = on_small_stack(|| {
-        // Built in code: a document this deep cannot be parsed, by design.
-        let mut schema: JsonSchema = JsonSchema {
-            ref_: Some("#/x".to_string()),
-            ..JsonSchema::default()
-        };
-        schema
-            .extensions
-            .insert("x".to_string(), nested("items", 10_000, json!({})));
-        let rejected: bool = Registry::new(&schema)
-            .map(drop)
-            .map_err(|errors| errors.to_string())
-            .is_err_and(|message| message.ends_with(&too_deep_at(&"/items".repeat(127))));
-        if let Some(x) = schema.extensions.remove("x") {
-            drop_iteratively(x);
-        }
-        rejected
-    });
-    assert_eq!(expected, actual);
-}
-
-#[test]
 fn a_document_at_the_limit_goes_through_every_pass() {
     let expected: (bool, bool, bool, bool) = (true, false, true, true);
     let actual: (bool, bool, bool, bool) = on_small_stack(|| {
@@ -464,5 +444,567 @@ fn a_big_number_in_a_data_position_keeps_every_digit_with_arbitrary_precision() 
         .and_then(|schema: Schema| {
             serde_json::to_string(&schema).map_err(|error| error.to_string())
         });
+    assert_eq!(expected, actual);
+}
+
+/// The depth of the model tests: far past what a 2 MiB stack survives with one frame per level.
+const MODEL_DEPTH: usize = 100_000;
+
+/// A schema built in code: `levels` schema objects nested under `items` around `leaf`.
+fn model_items(levels: usize, leaf: Schema) -> Schema {
+    let mut schema: Schema = leaf;
+    for _ in 0..levels {
+        schema = Schema::from(JsonSchema {
+            items: Some(schema),
+            ..JsonSchema::default()
+        });
+    }
+    schema
+}
+
+/// A schema built in code holding a value `value()` builds in each data position:
+/// `extensions`, `const`, `enum`, `default` and `examples`.
+fn models_holding(value: impl Fn() -> Value) -> Vec<Schema> {
+    let mut extension: JsonSchema = JsonSchema::default();
+    extension.extensions.insert("not".to_string(), value());
+    vec![
+        Schema::from(extension),
+        Schema::from(JsonSchema {
+            const_value: Some(value()),
+            ..JsonSchema::default()
+        }),
+        Schema::from(JsonSchema {
+            enum_values: Some(vec![value()]),
+            ..JsonSchema::default()
+        }),
+        Schema::from(JsonSchema {
+            default_value: Some(value()),
+            ..JsonSchema::default()
+        }),
+        Schema::from(JsonSchema {
+            examples: Some(vec![value()]),
+            ..JsonSchema::default()
+        }),
+    ]
+}
+
+/// [`models_holding`] a value `MODEL_DEPTH` objects deep, built without recursion.
+fn models_holding_deep_values() -> Vec<Schema> {
+    models_holding(|| nested("items", MODEL_DEPTH, json!({})))
+}
+
+/// The serialize error of each of [`models_holding_deep_values`]: the pointer to the first
+/// container past the limit.
+fn too_deep_in_each_data_position() -> Vec<Result<(), String>> {
+    let items_after = |containers: usize| "/items".repeat(SCHEMA_NESTING_LIMIT - containers);
+    vec![
+        Err(too_deep_at(&format!("/not{}", items_after(1)))),
+        Err(too_deep_at(&format!("/const{}", items_after(1)))),
+        Err(too_deep_at(&format!("/enum/0{}", items_after(2)))),
+        Err(too_deep_at(&format!("/default{}", items_after(1)))),
+        Err(too_deep_at(&format!("/examples/0{}", items_after(2)))),
+    ]
+}
+
+#[test]
+fn dropping_a_model_nested_100k_deep_does_not_overflow() {
+    let expected: bool = true;
+    let actual: bool = on_small_stack(|| {
+        drop(model_items(MODEL_DEPTH, Schema::Bool(true)));
+        true
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn dropping_a_model_holding_values_nested_100k_deep_does_not_overflow() {
+    let expected: bool = true;
+    let actual: bool = on_small_stack(|| {
+        drop(models_holding_deep_values());
+        true
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cloning_a_model_nested_100k_deep_gives_an_equal_model() {
+    let expected: bool = true;
+    let actual: bool = on_small_stack(|| {
+        let schema: Schema = model_items(MODEL_DEPTH, Schema::Bool(false));
+        schema.clone() == schema
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cloning_a_model_holding_values_nested_100k_deep_gives_equal_models() {
+    let expected: bool = true;
+    let actual: bool = on_small_stack(|| {
+        let models: Vec<Schema> = models_holding_deep_values();
+        models.clone() == models
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn models_nested_100k_deep_that_differ_at_the_bottom_are_not_equal() {
+    let expected: bool = false;
+    let actual: bool = on_small_stack(|| {
+        model_items(MODEL_DEPTH, Schema::Bool(true))
+            == model_items(MODEL_DEPTH, Schema::Bool(false))
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn models_holding_values_nested_100k_deep_that_differ_at_the_bottom_are_not_equal() {
+    let expected: Vec<bool> = vec![false; 5];
+    let actual: Vec<bool> = on_small_stack(|| {
+        let others: Vec<Schema> = models_holding(|| nested("items", MODEL_DEPTH, json!({"a": 1})));
+        models_holding_deep_values()
+            .iter()
+            .zip(&others)
+            .map(|(a, b): (&Schema, &Schema)| a == b)
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn debug_of_a_model_nested_100k_deep_is_cut_off_past_the_limit() {
+    let expected: (usize, bool) = (SCHEMA_NESTING_LIMIT, true);
+    let actual: (usize, bool) = on_small_stack(|| {
+        let text: String = format!("{:?}", model_items(MODEL_DEPTH, Schema::Bool(true)));
+        (
+            text.matches("JsonSchema {").count(),
+            text.contains("Object(..)"),
+        )
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn debug_of_a_model_holding_values_nested_100k_deep_is_cut_off_past_the_limit() {
+    // One level is the schema object holding the value.
+    let expected: Vec<usize> = vec![SCHEMA_NESTING_LIMIT - 1; 5];
+    let actual: Vec<usize> = on_small_stack(|| {
+        models_holding_deep_values()
+            .iter()
+            .map(|schema: &Schema| format!("{schema:?}").matches("Object {").count())
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn debug_of_a_shallow_model_matches_the_derived_format() {
+    let expected: String = "Object(JsonSchema { schema: None, id: None, ref_: None, type_: None, \
+        defs: None, definitions: None, properties: {}, additional_properties: None, \
+        required: None, title: Some(\"t\"), description: None, comment: None, \
+        enum_values: Some([Array [Number(1)]]), const_value: Some(Object {\"a\": Null}), \
+        items: Some(Bool(false)), unique_items: None, min_items: None, max_items: None, \
+        minimum: None, maximum: None, exclusive_minimum: None, exclusive_maximum: None, \
+        multiple_of: None, min_length: None, max_length: None, pattern: None, format: None, \
+        default_value: None, deprecated: None, examples: None, all_of: None, any_of: None, \
+        one_of: None, extensions: {\"x\": String(\"y\")}, dialect_settings: None })"
+        .to_string();
+    let mut schema: JsonSchema = JsonSchema {
+        title: Some("t".to_string()),
+        enum_values: Some(vec![json!([1])]),
+        const_value: Some(json!({"a": null})),
+        items: Some(Schema::Bool(false)),
+        ..JsonSchema::default()
+    };
+    schema.extensions.insert("x".to_string(), json!("y"));
+    let actual: String = format!("{:?}", Schema::from(schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn serializing_a_model_nested_100k_deep_fails_past_the_limit() {
+    let expected: Result<(), String> = Err(too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT)));
+    let actual: Result<(), String> = on_small_stack(|| {
+        serde_json::to_string(&model_items(MODEL_DEPTH, Schema::Bool(true)))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn serializing_a_model_holding_values_nested_100k_deep_fails_past_the_limit() {
+    let expected: Vec<Result<(), String>> = too_deep_in_each_data_position();
+    let actual: Vec<Result<(), String>> = on_small_stack(|| {
+        models_holding_deep_values()
+            .iter()
+            .map(|schema: &Schema| {
+                serde_json::to_string(schema)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn serializing_a_model_inside_another_value_checks_it() {
+    let expected: Result<(), String> = Err(too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT)));
+    let actual: Result<(), String> = on_small_stack(|| {
+        let schemas: Vec<Schema> = vec![
+            Schema::Bool(true),
+            model_items(MODEL_DEPTH, Schema::Bool(true)),
+        ];
+        serde_json::to_string(&schemas)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn generate_rust_rejects_a_model_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "schema at index 0: \"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
+        too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        generate_rust(
+            &[model_items(MODEL_DEPTH, Schema::Bool(true))][..],
+            &CodeGenSettings::default(),
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn generate_rust_rejects_a_model_holding_values_nested_100k_deep() {
+    let expected: Vec<Result<(), String>> = too_deep_in_each_data_position()
+        .into_iter()
+        .map(|error: Result<(), String>| {
+            error.map_err(|reason: String| {
+                format!("schema at index 0: \"{DEFAULT_BASE_URI}\" is not a valid schema: {reason}")
+            })
+        })
+        .collect();
+    let actual: Vec<Result<(), String>> = on_small_stack(|| {
+        models_holding_deep_values()
+            .into_iter()
+            .map(|schema: Schema| {
+                generate_rust(&[schema][..], &CodeGenSettings::default())
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn registry_rejects_a_root_built_in_code_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "\"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
+        too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        let schema: Schema = model_items(MODEL_DEPTH, Schema::Bool(true));
+        Registry::new(&schema)
+            .map(drop)
+            .map_err(|errors| errors.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn registry_rejects_an_owned_root_built_in_code_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "\"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
+        too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        Registry::builder()
+            .build_owned(model_items(MODEL_DEPTH, Schema::Bool(true)))
+            .map(drop)
+            .map_err(|errors| errors.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn registry_rejects_a_ref_into_an_unknown_keyword_built_in_code_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "\"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
+        too_deep_at(&format!("/x{}", "/items".repeat(SCHEMA_NESTING_LIMIT - 1)))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        let mut schema: JsonSchema = JsonSchema {
+            ref_: Some("#/x".to_string()),
+            ..JsonSchema::default()
+        };
+        schema
+            .extensions
+            .insert("x".to_string(), nested("items", MODEL_DEPTH, json!({})));
+        let schema: Schema = Schema::from(schema);
+        Registry::new(&schema)
+            .map(drop)
+            .map_err(|errors| errors.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn registry_rejects_a_parsed_document_built_in_code_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "\"https://example.com/deep.json\" is not a valid schema: {}",
+        too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        let deep: Schema = model_items(MODEL_DEPTH, Schema::Bool(true));
+        let root: Schema = Schema::try_from(&json!({"$ref": "https://example.com/deep.json"}))
+            .expect("root parses");
+        Registry::builder()
+            .parsed_document("https://example.com/deep.json", &deep)
+            .build(&root)
+            .map(drop)
+            .map_err(|errors| errors.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+/// Each subschema and data position at the bottom of an `items` chain, as a model built in code
+/// and as the document it serializes to.
+fn model_leaves() -> Vec<(Schema, Value)> {
+    let object = || Schema::from(JsonSchema::default());
+    let one = || -> BTreeMap<String, Schema> { BTreeMap::from([("a".to_string(), object())]) };
+    let with = |set: &dyn Fn(&mut JsonSchema)| -> Schema {
+        let mut schema: JsonSchema = JsonSchema::default();
+        set(&mut schema);
+        Schema::from(schema)
+    };
+    vec![
+        (
+            with(&|s| s.properties = one()),
+            json!({"properties": {"a": {}}}),
+        ),
+        (with(&|s| s.defs = Some(one())), json!({"$defs": {"a": {}}})),
+        (
+            with(&|s| s.definitions = Some(one())),
+            json!({"definitions": {"a": {}}}),
+        ),
+        (
+            with(&|s| s.additional_properties = Some(object())),
+            json!({"additionalProperties": {}}),
+        ),
+        (
+            with(&|s| s.all_of = Some(vec![object()])),
+            json!({"allOf": [{}]}),
+        ),
+        (
+            with(&|s| s.any_of = Some(vec![object()])),
+            json!({"anyOf": [{}]}),
+        ),
+        (
+            with(&|s| s.one_of = Some(vec![object()])),
+            json!({"oneOf": [{}]}),
+        ),
+        (
+            with(&|s| s.type_ = Some(TypeSet::from_iter([JsonType::String, JsonType::Null]))),
+            json!({"type": ["null", "string"]}),
+        ),
+        (
+            with(&|s| s.required = Some(vec!["a".to_string()])),
+            json!({"required": ["a"]}),
+        ),
+        (
+            with(&|s| s.enum_values = Some(vec![json!([])])),
+            json!({"enum": [[]]}),
+        ),
+        (
+            with(&|s| s.const_value = Some(json!({"a": []}))),
+            json!({"const": {"a": []}}),
+        ),
+        (
+            with(&|s| s.default_value = Some(json!([]))),
+            json!({"default": []}),
+        ),
+        (
+            with(&|s| s.examples = Some(vec![json!({})])),
+            json!({"examples": [{}]}),
+        ),
+        (
+            with(&|s| {
+                s.extensions.insert("x-a".to_string(), json!([]));
+            }),
+            json!({"x-a": []}),
+        ),
+    ]
+}
+
+/// The arrays and objects `value` nests, counting itself.
+fn containers_deep(value: &Value) -> usize {
+    let mut deepest: usize = 0;
+    let mut stack: Vec<(usize, &Value)> = vec![(1, value)];
+    while let Some((depth, value)) = stack.pop() {
+        let children: Vec<&Value> = match value {
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(map) => map.values().collect(),
+            _ => continue,
+        };
+        deepest = deepest.max(depth);
+        stack.extend(children.into_iter().map(|child: &Value| (depth + 1, child)));
+    }
+    deepest
+}
+
+#[test]
+fn serialize_and_parse_agree_at_the_limit_in_every_position() {
+    // Each leaf under an `items` chain making it exactly as deep as the limit, then one level
+    // deeper: serializing the model and parsing its document fail alike, at the same pointer.
+    let leaves: usize = model_leaves().len();
+    let expected: Vec<[bool; 2]> = vec![[true, true]; leaves];
+    let actual: Vec<[bool; 2]> = on_small_stack(|| {
+        model_leaves()
+            .into_iter()
+            .map(|(model, document): (Schema, Value)| {
+                let base: usize = SCHEMA_NESTING_LIMIT - containers_deep(&document);
+                [base, base + 1].map(|levels: usize| {
+                    let model: Schema = model_items(levels, model.clone());
+                    let document: Value = nested("items", levels, document.clone());
+                    let serialized: Result<Value, String> =
+                        serde_json::to_value(&model).map_err(|error| error.to_string());
+                    let parsed: Result<Value, String> =
+                        parse_error(document.clone()).map(|()| document).map_err(
+                            |errors: String| errors.lines().next().unwrap_or_default().to_string(),
+                        );
+                    serialized == parsed
+                })
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+/// [`model_leaves`], and the positions only a registry tells apart: a boolean subschema, and
+/// unknown keywords that hold subschemas in the draft (walked by the registry) or not, each with
+/// values that are and are not subschemas. The last ones are read in draft 7.
+fn registry_leaves() -> Vec<(Schema, Value, Option<&'static str>)> {
+    let with = |key: &str, value: Value| -> Schema {
+        let mut schema: JsonSchema = JsonSchema::default();
+        schema.extensions.insert(key.to_string(), value);
+        Schema::from(schema)
+    };
+    let draft7: &str = "http://json-schema.org/draft-07/schema#";
+    let mut leaves: Vec<(Schema, Value, Option<&str>)> = model_leaves()
+        .into_iter()
+        .map(|(model, document): (Schema, Value)| (model, document, None))
+        .collect();
+    leaves.push((
+        Schema::from(JsonSchema {
+            properties: BTreeMap::from([("a".to_string(), Schema::Bool(true))]),
+            ..JsonSchema::default()
+        }),
+        json!({"properties": {"a": true}}),
+        None,
+    ));
+    let raw: [(&str, Value, Option<&str>); 9] = [
+        ("not", json!({"not": {}}), None),
+        ("not", json!([[]]), None),
+        ("prefixItems", json!([{}, true, [[]]]), None),
+        ("prefixItems", json!([]), None),
+        (
+            "patternProperties",
+            json!({"a": {"b": {}}, "c": [[]]}),
+            None,
+        ),
+        ("patternProperties", json!({}), None),
+        (
+            "dependencies",
+            json!({"a": ["b"], "c": {"d": {}}}),
+            Some(draft7),
+        ),
+        ("additionalItems", json!({"not": {}}), Some(draft7)),
+        ("prefixItems", json!([[]]), Some(draft7)),
+    ];
+    leaves.extend(
+        raw.into_iter()
+            .map(|(key, value, draft)| (with(key, value.clone()), holding(key, value), draft)),
+    );
+    leaves
+}
+
+#[test]
+fn registry_and_serialize_agree_at_the_limit_in_every_position() {
+    // Each leaf under an `items` chain making it exactly as deep as the limit, then one level
+    // deeper: the registry, which checks nesting as it discovers the model, accepts and rejects
+    // it exactly as serializing does, at the same pointer.
+    let leaves: usize = registry_leaves().len();
+    let expected: Vec<[bool; 2]> = vec![[true, true]; leaves];
+    let actual: Vec<[bool; 2]> = on_small_stack(|| {
+        registry_leaves()
+            .into_iter()
+            .map(|(model, document, draft): (Schema, Value, Option<&str>)| {
+                let base: usize = SCHEMA_NESTING_LIMIT - containers_deep(&document);
+                [base, base + 1].map(|levels: usize| {
+                    let mut model: Schema = model_items(levels, model.clone());
+                    if let (Schema::Object(root), Some(draft)) = (&mut model, draft) {
+                        root.schema = Some(draft.to_string());
+                    }
+                    let serialized: Result<(), String> =
+                        serde_json::to_value(&model).map(drop).map_err(|error| {
+                            format!("\"{DEFAULT_BASE_URI}\" is not a valid schema: {error}")
+                        });
+                    let registry: Result<(), String> = Registry::new(&model)
+                        .map(drop)
+                        .map_err(|errors| errors.to_string());
+                    // Each fits at `base`; serializing passes there.
+                    (levels == base) == serialized.is_ok() && serialized == registry
+                })
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_registry_checks_only_the_parsed_documents_it_uses() {
+    // A parsed document nested past the limit that no `$ref` loads is never walked, so it
+    // does not fail the registry; once a `$ref` loads it, it does.
+    let expected: [Result<(), String>; 2] = [
+        Ok(()),
+        Err(format!(
+            "\"https://example.com/deep.json\" is not a valid schema: {}",
+            too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+        )),
+    ];
+    let actual: [Result<(), String>; 2] = on_small_stack(|| {
+        let deep: Schema = model_items(MODEL_DEPTH, Schema::Bool(true));
+        [json!({}), json!({"$ref": "https://example.com/deep.json"})].map(|root: Value| {
+            let root: Schema = Schema::try_from(&root).expect("root parses");
+            Registry::builder()
+                .parsed_document("https://example.com/deep.json", &deep)
+                .build(&root)
+                .map(drop)
+                .map_err(|errors| errors.to_string())
+        })
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_model_at_the_limit_serializes_and_parses_back_equal() {
+    let expected: Vec<bool> = vec![true; model_leaves().len()];
+    let actual: Vec<bool> = on_small_stack(|| {
+        model_leaves()
+            .into_iter()
+            .map(|(model, document): (Schema, Value)| {
+                let model: Schema =
+                    model_items(SCHEMA_NESTING_LIMIT - containers_deep(&document), model);
+                let value: Value = serde_json::to_value(&model).expect("serializes");
+                Schema::try_from(&value).is_ok_and(|parsed: Schema| parsed == model)
+            })
+            .collect()
+    });
     assert_eq!(expected, actual);
 }

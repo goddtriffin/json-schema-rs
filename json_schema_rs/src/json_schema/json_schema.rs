@@ -25,26 +25,6 @@ use std::io::Read;
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 
-/// Returns true when `required` should be omitted from serialized output (None or empty).
-#[expect(clippy::ref_option)]
-fn skip_required(v: &Option<Vec<String>>) -> bool {
-    v.as_ref().is_none_or(Vec::is_empty)
-}
-
-/// Returns true when a defs/definitions map should be omitted from serialized output (None or
-/// empty).
-#[expect(clippy::ref_option)]
-fn skip_defs_map(v: &Option<BTreeMap<String, Schema>>) -> bool {
-    v.as_ref().is_none_or(BTreeMap::is_empty)
-}
-
-/// Returns true when an `allOf` / `anyOf` / `oneOf` list should be omitted from serialized
-/// output (None or empty).
-#[expect(clippy::ref_option)]
-fn skip_schema_list(v: &Option<Vec<Schema>>) -> bool {
-    v.as_ref().is_none_or(Vec::is_empty)
-}
-
 /// A JSON Schema at any schema position: a boolean schema or a schema object.
 ///
 /// `true` accepts every instance (like `{}`) and `false` accepts none. Every subschema position
@@ -95,10 +75,19 @@ impl Schema {
 
     /// The owned schema object, or `None` for a boolean schema.
     #[must_use]
-    pub fn into_object(self) -> Option<JsonSchema> {
-        match self {
+    pub fn into_object(mut self) -> Option<JsonSchema> {
+        match &mut self {
             Schema::Bool(_) => None,
-            Schema::Object(schema) => Some(*schema),
+            Schema::Object(schema) => Some(std::mem::take(&mut **schema)),
+        }
+    }
+
+    /// The boxed schema object, or the boolean schema's value. `Schema` implements `Drop`, so
+    /// its box cannot be moved out by a pattern.
+    pub(crate) fn into_box(mut self) -> Result<Box<JsonSchema>, bool> {
+        match &mut self {
+            Schema::Bool(value) => Err(*value),
+            Schema::Object(schema) => Ok(std::mem::take(schema)),
         }
     }
 
@@ -404,172 +393,135 @@ impl<'de> DeserializeSeed<'de> for NonNegativeInteger {
 /// Every keyword the model holds is a field; every other key of the object (a keyword this
 /// model does not hold, such as `not` or `if`, an `x-` extension, or any unknown key) is kept
 /// in [`extensions`](Self::extensions), so parsing then serializing loses nothing.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Default)]
 pub struct JsonSchema {
     /// The `$schema` keyword: the metaschema URI that selects the document's draft, unless the
     /// settings force one ([`JsonSchemaSettings::forced_spec_version`]).
-    #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
 
     /// The `$id` keyword, as written. Draft 4 names a schema resource with `id` instead, which
     /// stays in [`extensions`](Self::extensions); a `$id` there is an unknown keyword that
     /// declares nothing. The [`Registry`](super::Registry) reads the keyword of each resource's
     /// draft.
-    #[serde(rename = "$id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
     /// The `$ref` keyword: a URI reference to another schema, as written. The
     /// [`Registry`](super::Registry) resolves it against the base URI of its resource.
-    #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub ref_: Option<String>,
 
     /// The `type` keyword: the set of JSON types an instance may have. `None` when absent (any
     /// type). Read with [`TypeSet`] queries.
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<TypeSet>,
 
     /// Reusable subschemas (draft 2019-09+). Stored and round-tripped.
-    #[serde(rename = "$defs", skip_serializing_if = "skip_defs_map")]
     pub defs: Option<BTreeMap<String, Schema>>,
 
     /// Reusable subschemas (legacy drafts). Stored and round-tripped.
-    #[serde(skip_serializing_if = "skip_defs_map")]
     pub definitions: Option<BTreeMap<String, Schema>>,
 
     /// The `properties` keyword: the schema of each named property. Empty when absent; `null`
     /// reads as empty.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, Schema>,
 
     /// The `additionalProperties` keyword: the schema for the values of properties that neither
     /// `properties` nor `patternProperties` covers. `None` when absent, which allows them like
     /// `true`; `false` forbids them.
-    #[serde(
-        rename = "additionalProperties",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub additional_properties: Option<Schema>,
 
     /// Required property names at this object level. When absent, all properties are optional.
-    #[serde(skip_serializing_if = "skip_required")]
     pub required: Option<Vec<String>>,
 
     /// The `title` annotation: a short name for the schema.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 
     /// The `description` annotation: a human-readable explanation of the schema.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
     /// The `$comment` keyword (draft 7+): a note for schema maintainers. It does not affect
     /// validation and is not an annotation.
-    #[serde(rename = "$comment", skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 
     /// The `enum` keyword: the instance must equal one of these values.
-    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
     pub enum_values: Option<Vec<serde_json::Value>>,
 
     /// The `const` keyword (draft 6+): the instance must equal this value (numbers by value: `1`
     /// equals `1.0`). `"const": null` is `Some(Value::Null)`.
-    #[serde(rename = "const", skip_serializing_if = "Option::is_none")]
     pub const_value: Option<serde_json::Value>,
 
     /// The `items` keyword in its single-schema form: the schema of every array element. The
     /// array form (tuple typing, drafts 4 to 2019-09) is kept in
     /// [`extensions`](Self::extensions) under `items`.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Schema>,
 
     /// The `uniqueItems` keyword: when `true`, the elements of an array instance must be unique
     /// (JSON equality).
-    #[serde(rename = "uniqueItems", skip_serializing_if = "Option::is_none")]
     pub unique_items: Option<bool>,
 
     /// The `minItems` keyword: the minimum number of elements of an array instance.
-    #[serde(rename = "minItems", skip_serializing_if = "Option::is_none")]
     pub min_items: Option<u64>,
 
     /// The `maxItems` keyword: the maximum number of elements of an array instance.
-    #[serde(rename = "maxItems", skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u64>,
 
     /// Inclusive lower bound for numeric instances, held exactly as written (an integer stays an
     /// integer).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<serde_json::Number>,
 
     /// Inclusive upper bound for numeric instances, held exactly as written.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub maximum: Option<serde_json::Number>,
 
     /// Exclusive lower bound for numeric instances (draft 6+ form). A draft-4 document's boolean
     /// `exclusiveMinimum: true` is read at parse time as this bound with `minimum`'s value (see
     /// [`ExclusiveBounds`]).
-    #[serde(rename = "exclusiveMinimum", skip_serializing_if = "Option::is_none")]
     pub exclusive_minimum: Option<serde_json::Number>,
 
     /// Exclusive upper bound for numeric instances; the counterpart of
     /// [`exclusive_minimum`](Self::exclusive_minimum).
-    #[serde(rename = "exclusiveMaximum", skip_serializing_if = "Option::is_none")]
     pub exclusive_maximum: Option<serde_json::Number>,
 
     /// A numeric instance must be an integer multiple of this value (decided exactly; see
     /// DESIGN.md, *multipleOf*). Parsing rejects zero and negative values, which every draft
     /// forbids.
-    #[serde(rename = "multipleOf", skip_serializing_if = "Option::is_none")]
     pub multiple_of: Option<serde_json::Number>,
 
     /// The `minLength` keyword: the minimum length of a string instance, in Unicode code points.
-    #[serde(rename = "minLength", skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u64>,
 
     /// The `maxLength` keyword: the maximum length of a string instance, in Unicode code points.
-    #[serde(rename = "maxLength", skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u64>,
 
     /// The `pattern` keyword: an ECMA 262 regular expression; a string instance is valid when the
     /// pattern matches anywhere in it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
 
     /// The `format` keyword: the name of a semantic format (e.g. `"uuid"`). Whether it asserts
     /// or only annotates follows the dialect's [`FormatMode`](super::FormatMode).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
 
     /// The `default` annotation: a default value for the instance. It does not affect
     /// validation. `"default": null` is `Some(Value::Null)`; `None` means no `default` key.
-    #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     pub default_value: Option<serde_json::Value>,
 
     /// The `deprecated` annotation (draft 2019-09+): when `true`, the instance should not be
     /// used. It does not affect validation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
 
     /// The `examples` annotation (draft 6+): example instances. It does not affect validation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub examples: Option<Vec<serde_json::Value>>,
 
     /// The `allOf` keyword: the instance must be valid against every subschema.
-    #[serde(rename = "allOf", skip_serializing_if = "skip_schema_list")]
     pub all_of: Option<Vec<Schema>>,
 
     /// The `anyOf` keyword: the instance must be valid against at least one subschema.
-    #[serde(rename = "anyOf", skip_serializing_if = "skip_schema_list")]
     pub any_of: Option<Vec<Schema>>,
 
     /// The `oneOf` keyword: the instance must be valid against exactly one subschema.
-    #[serde(rename = "oneOf", skip_serializing_if = "skip_schema_list")]
     pub one_of: Option<Vec<Schema>>,
 
     /// Every key of the schema object that no field above holds, with its value as written:
     /// keywords this model does not hold (`not`, `if`, `patternProperties`, ...), `x-`
     /// extensions and unknown keys. Serialized after the fields, in key order. A key that a
     /// field holds never appears here when parsed; one inserted by hand would be written twice.
-    #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
 
     /// The dialect settings this root was parsed with, when any is set (a forced or default
@@ -577,7 +529,6 @@ pub struct JsonSchema {
     /// when absent). [`JsonSchema::dialect`] and the [`Registry`](super::Registry) read them;
     /// the registry applies them to every schema resource of the document. `None` on every
     /// subschema. Not serialized.
-    #[serde(skip)]
     pub dialect_settings: Option<DialectSettings>,
 }
 
@@ -3482,7 +3433,8 @@ mod tests {
     #[test]
     fn object_or_empty_reads_boolean_as_empty_object() {
         let expected: &JsonSchema = &JsonSchema::default();
-        let actual: &JsonSchema = Schema::Bool(false).object_or_empty();
+        let schema: Schema = Schema::Bool(false);
+        let actual: &JsonSchema = schema.object_or_empty();
         assert_eq!(expected, actual);
     }
 

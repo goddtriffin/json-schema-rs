@@ -215,7 +215,38 @@ One keyword table and one model serve both modes; there is no second strict stru
 - **Rejected: growing the stack** (`stacker`). It adds a C build step for every user, does nothing on wasm,
   and turns a stack overflow into unbounded memory. **Rejected: an iterative `Deserialize`**: serde drives
   the recursion, so a generic `Deserialize` cannot avoid it.
-- A `JsonSchema` built in code is not checked; its derived `Drop`, `Clone` and `Serialize` recurse.
+- **A schema built in code is bounded where it is used.** Nothing bounds a model assembled field by field,
+  or a deep `Value` put into `extensions`, `const`, `enum`, `default` or `examples`, so the model's own
+  traits and the passes over it never recurse once per level unchecked:
+  - `Serialize` (hand-written) checks the whole tree first and fails with the `DepthLimitExceeded` message
+    when the document it would write nests past the limit. The check recurses at most one level past the
+    limit and allocates nothing; only a tree that fails is walked again, with an explicit stack, for the
+    error's path. It counts the
+    containers exactly as that document nests them (an empty `properties` or `allOf` is skipped, a `type`
+    of one type is a string), so a model serializes exactly when its document parses back. Only the
+    outermost schema on a thread checks; the recursion under it is then bounded. Reverse codegen writes
+    its models without the check: it reads each rewrite back, which reports one past the limit.
+  - The `Registry` checks each model document it uses (its root and each `parsed_document` a `$ref`
+    loads) as it discovers it, and stops with `RegistryError::Parse`. Each stack entry of the discovery
+    walk carries its depth, so only the values the walk does not enter (data and unknown keywords) are
+    checked on their own, and only a document that fails is walked again, for the error's path. A
+    `parsed_document` nothing loads is never walked: codegen gives each input's registry every other input,
+    and checking them all would cost inputs × their total size. Retrieved documents and metaschemas were
+    parsed, so they are bounded already. Codegen, the compiler and `validate` all build a registry first,
+    so none of their recursive walks sees a model past the limit.
+  - `Drop`, `Clone` and `PartialEq` recurse natively for the first `SCHEMA_NESTING_LIMIT` levels on a
+    thread (as deep as the derived impls went on a parsed schema, and as fast), and walk anything deeper
+    with an explicit stack. A walk that only ever used the stack made compiling a schema 10–20% slower,
+    by `make benchmark`.
+  - `Drop` sits on `Schema`; past the budget it empties each schema object and array or object value
+    into the stack before it drops. `JsonSchema` gets no `Drop`: that would forbid moving fields out of it and
+    building one with `..Default::default()`. So a `Schema::Object` can no longer be destructured by value
+    (`Schema::into_object` takes it out), and a bare `JsonSchema` drops a deep value it holds itself with
+    `Value`'s own recursive `Drop`; its subschemas still drop as above.
+  - `Debug` keeps the derived format but prints `..` past `SCHEMA_NESTING_LIMIT` levels.
+  - Each of these impls destructures every field of `JsonSchema`, so a new field fails to compile until it
+    is handled in `json_schema/model_traits.rs`, in the nesting check in `json_schema/depth.rs` and in the
+    registry's (`typed_data_fits`).
 
 #### Embedded resources of another draft
 

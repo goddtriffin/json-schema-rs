@@ -4366,7 +4366,10 @@ mod tests {
 
     #[test]
     fn deeply_nested_instance_does_not_stack_overflow() {
-        const DEPTH: usize = 200;
+        // As deep as a model may nest: each level adds a schema and its `properties`, and the
+        // leaf adds three (itself, its `properties` and their `value`). Deeper models are
+        // rejected (tests/deep_nesting.rs).
+        const DEPTH: usize = (crate::SCHEMA_NESTING_LIMIT - 3) / 2;
         let mut inner: JsonSchema = JsonSchema {
             type_: Some(JsonType::Object.into()),
             properties: {

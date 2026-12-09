@@ -204,7 +204,7 @@ pub(super) fn read_in_own_draft(
         }
         return Vec::new();
     }
-    let mut original: Value = match serde_json::to_value(&*schema) {
+    let mut original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
@@ -241,7 +241,7 @@ pub(super) fn read_array_items_in_target_draft(
         }
         _ => return Vec::new(),
     };
-    let original: Value = match serde_json::to_value(&*schema) {
+    let original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
@@ -304,7 +304,8 @@ fn rewrite(
 /// The error for a standalone `schema` that does not convert into the model.
 fn invalid_schema(schema: &JsonSchema, error: &serde_json::Error) -> ReverseCodeGenError {
     ReverseCodeGenError::InvalidSchema {
-        json: serde_json::to_string(schema).unwrap_or_default(),
+        json: crate::json_schema::to_value_unchecked(schema)
+            .map_or_else(|_| String::new(), |json: Value| json.to_string()),
         reason: error.to_string(),
     }
 }

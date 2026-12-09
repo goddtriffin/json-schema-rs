@@ -2,6 +2,7 @@
 //! limit*).
 
 use super::error::JsonSchemaParseError;
+use super::json_schema::{JsonSchema, Schema, SchemaRef};
 use crate::json_pointer::JsonPointer;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -286,23 +287,305 @@ pub(super) fn check_nesting(value: &Value) -> Result<(), JsonSchemaParseError> {
             continue;
         };
         if stack.len() == SCHEMA_NESTING_LIMIT {
-            let segments: Vec<String> = stack
-                .iter()
-                .map(|(step, _)| *step)
-                .chain([step])
-                .filter_map(|step| match step {
-                    Step::Root => None,
-                    Step::Index(i) => Some(i.to_string()),
-                    Step::Key(key) => Some(key.to_string()),
-                })
-                .collect();
-            let path: JsonPointer = JsonPointer::from_segments(segments.iter().map(String::as_str));
-            return Err(JsonSchemaParseError::DepthLimitExceeded {
-                limit: SCHEMA_NESTING_LIMIT,
-                path,
-            });
+            return Err(too_deep(stack.iter().map(|(step, _)| *step).chain([step])));
         }
         stack.push((step, children));
+    }
+    Ok(())
+}
+
+/// The error for the container reached through `steps`, the first past the limit.
+fn too_deep<'v>(steps: impl Iterator<Item = Step<'v>>) -> JsonSchemaParseError {
+    let segments: Vec<String> = steps
+        .filter_map(|step| match step {
+            Step::Root => None,
+            Step::Index(i) => Some(i.to_string()),
+            Step::Key(key) => Some(key.to_string()),
+        })
+        .collect();
+    let path: JsonPointer = JsonPointer::from_segments(segments.iter().map(String::as_str));
+    JsonSchemaParseError::DepthLimitExceeded {
+        limit: SCHEMA_NESTING_LIMIT,
+        path,
+    }
+}
+
+/// One container of the document a schema model serializes to.
+#[derive(Clone, Copy)]
+enum Node<'v> {
+    /// A schema object.
+    Schema(&'v JsonSchema),
+    /// An object of subschemas (`$defs`, `definitions`, `properties`).
+    Schemas(&'v BTreeMap<String, Schema>),
+    /// An array of subschemas (`allOf`, `anyOf`, `oneOf`).
+    List(&'v [Schema]),
+    /// An array of values (`enum`, `examples`).
+    Values(&'v [Value]),
+    /// An array or object value.
+    Value(&'v Value),
+    /// An array of strings (`type`, `required`): it holds no container.
+    Strings,
+}
+
+impl<'v> Node<'v> {
+    /// The node of a schema in a subschema position: a boolean schema is no container.
+    fn schema(schema: &'v Schema) -> Option<Self> {
+        schema.as_object().map(Node::Schema)
+    }
+
+    /// The node of a value: only arrays and objects are containers.
+    fn value(value: &'v Value) -> Option<Self> {
+        matches!(value, Value::Array(_) | Value::Object(_)).then_some(Node::Value(value))
+    }
+
+    /// Appends the containers this one holds, in the order [`Serialize`](serde::Serialize)
+    /// writes them.
+    fn children(self, out: &mut Vec<(Step<'v>, Node<'v>)>) {
+        match self {
+            Node::Schema(schema) => schema_children(schema, out),
+            Node::Schemas(map) => out.extend(
+                map.iter()
+                    .filter_map(|(key, schema)| Some((Step::Key(key), Node::schema(schema)?))),
+            ),
+            Node::List(list) => out.extend(
+                list.iter()
+                    .enumerate()
+                    .filter_map(|(i, schema)| Some((Step::Index(i), Node::schema(schema)?))),
+            ),
+            Node::Values(values) => out.extend(
+                values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, value)| Some((Step::Index(i), Node::value(value)?))),
+            ),
+            Node::Value(value) => {
+                if let Some(mut children) = Children::of(value) {
+                    while let Some((step, child)) = children.next() {
+                        if let Some(node) = Node::value(child) {
+                            out.push((step, node));
+                        }
+                    }
+                }
+            }
+            Node::Strings => {}
+        }
+    }
+}
+
+/// Appends the containers of the object `schema` serializes to, as its `Serialize` writes
+/// them: every field is listed, so a new one fails to compile until it is placed here.
+fn schema_children<'v>(schema: &'v JsonSchema, out: &mut Vec<(Step<'v>, Node<'v>)>) {
+    let JsonSchema {
+        schema: _,
+        id: _,
+        ref_: _,
+        type_,
+        defs,
+        definitions,
+        properties,
+        additional_properties,
+        required,
+        title: _,
+        description: _,
+        comment: _,
+        enum_values,
+        const_value,
+        items,
+        unique_items: _,
+        min_items: _,
+        max_items: _,
+        minimum: _,
+        maximum: _,
+        exclusive_minimum: _,
+        exclusive_maximum: _,
+        multiple_of: _,
+        min_length: _,
+        max_length: _,
+        pattern: _,
+        format: _,
+        default_value,
+        deprecated: _,
+        examples,
+        all_of,
+        any_of,
+        one_of,
+        extensions,
+        dialect_settings: _,
+    } = schema;
+    let mut push = |key: &'static str, node: Option<Node<'v>>| {
+        if let Some(node) = node {
+            out.push((Step::Key(key), node));
+        }
+    };
+    push(
+        "type",
+        type_
+            .as_ref()
+            .filter(|types| types.single().is_none())
+            .map(|_| Node::Strings),
+    );
+    let schemas =
+        |map: &'v BTreeMap<String, Schema>| (!map.is_empty()).then_some(Node::Schemas(map));
+    push("$defs", defs.as_ref().and_then(schemas));
+    push("definitions", definitions.as_ref().and_then(schemas));
+    push("properties", schemas(properties));
+    push(
+        "additionalProperties",
+        additional_properties.as_ref().and_then(Node::schema),
+    );
+    push(
+        "required",
+        required
+            .as_ref()
+            .filter(|names| !names.is_empty())
+            .map(|_| Node::Strings),
+    );
+    push("enum", enum_values.as_deref().map(Node::Values));
+    push("const", const_value.as_ref().and_then(Node::value));
+    push("items", items.as_ref().and_then(Node::schema));
+    push("default", default_value.as_ref().and_then(Node::value));
+    push("examples", examples.as_deref().map(Node::Values));
+    let list = |list: &'v Vec<Schema>| (!list.is_empty()).then_some(Node::List(list));
+    push("allOf", all_of.as_ref().and_then(list));
+    push("anyOf", any_of.as_ref().and_then(list));
+    push("oneOf", one_of.as_ref().and_then(list));
+    out.extend(
+        extensions
+            .iter()
+            .filter_map(|(key, value)| Some((Step::Key(key), Node::value(value)?))),
+    );
+}
+
+/// Whether the containers of the schema object `schema`, at `depth`, all nest within the limit,
+/// counted as [`schema_children`] counts them. Recurses, at most [`SCHEMA_NESTING_LIMIT`] + 1
+/// levels deep: it allocates nothing, so it is the fast path of [`check_model_nesting`].
+pub(super) fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
+    let JsonSchema {
+        schema: _,
+        id: _,
+        ref_: _,
+        type_,
+        defs,
+        definitions,
+        properties,
+        additional_properties,
+        required,
+        title: _,
+        description: _,
+        comment: _,
+        enum_values,
+        const_value,
+        items,
+        unique_items: _,
+        min_items: _,
+        max_items: _,
+        minimum: _,
+        maximum: _,
+        exclusive_minimum: _,
+        exclusive_maximum: _,
+        multiple_of: _,
+        min_length: _,
+        max_length: _,
+        pattern: _,
+        format: _,
+        default_value,
+        deprecated: _,
+        examples,
+        all_of,
+        any_of,
+        one_of,
+        extensions,
+        dialect_settings: _,
+    } = schema;
+    if depth > SCHEMA_NESTING_LIMIT {
+        return false;
+    }
+    let child: usize = depth + 1;
+    let room: bool = child <= SCHEMA_NESTING_LIMIT;
+    let sub = |schema: &Schema, depth: usize| match schema {
+        Schema::Object(schema) => schema_fits(schema, depth),
+        Schema::Bool(_) => true,
+    };
+    let map = |map: &BTreeMap<String, Schema>| {
+        map.is_empty() || (room && map.values().all(|schema| sub(schema, child + 1)))
+    };
+    let list = |list: &Vec<Schema>| {
+        list.is_empty() || (room && list.iter().all(|schema| sub(schema, child + 1)))
+    };
+    let values = |values: &Vec<Value>| {
+        room && values
+            .iter()
+            .all(|value: &Value| value_fits(value, child + 1))
+    };
+    type_
+        .as_ref()
+        .is_none_or(|types| types.single().is_some() || room)
+        && required
+            .as_ref()
+            .is_none_or(|names| names.is_empty() || room)
+        && defs.as_ref().is_none_or(map)
+        && definitions.as_ref().is_none_or(map)
+        && map(properties)
+        && additional_properties
+            .as_ref()
+            .is_none_or(|schema| sub(schema, child))
+        && items.as_ref().is_none_or(|schema| sub(schema, child))
+        && all_of.as_ref().is_none_or(list)
+        && any_of.as_ref().is_none_or(list)
+        && one_of.as_ref().is_none_or(list)
+        && enum_values.as_ref().is_none_or(values)
+        && examples.as_ref().is_none_or(values)
+        && const_value
+            .as_ref()
+            .is_none_or(|value| value_fits(value, child))
+        && default_value
+            .as_ref()
+            .is_none_or(|value| value_fits(value, child))
+        && extensions.values().all(|value| value_fits(value, child))
+}
+
+/// Whether `value`, at `depth`, nests its containers within the limit. Recurses, at most
+/// [`SCHEMA_NESTING_LIMIT`] + 1 levels deep.
+pub(super) fn value_fits(value: &Value, depth: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            depth <= SCHEMA_NESTING_LIMIT && items.iter().all(|item| value_fits(item, depth + 1))
+        }
+        Value::Object(map) => {
+            depth <= SCHEMA_NESTING_LIMIT && map.values().all(|item| value_fits(item, depth + 1))
+        }
+        _ => true,
+    }
+}
+
+/// Fails with [`JsonSchemaParseError::DepthLimitExceeded`] when the document `schema`
+/// serializes to nests arrays and objects deeper than [`SCHEMA_NESTING_LIMIT`], pointing at the
+/// first container past it in the order `Serialize` writes them; so a schema built in code
+/// passes exactly when its document parses back. [`schema_fits`] decides it; only a schema too
+/// deep is walked again, with an explicit stack, for the error's path.
+pub(super) fn check_model_nesting(schema: SchemaRef<'_>) -> Result<(), JsonSchemaParseError> {
+    let SchemaRef::Object(root) = schema else {
+        return Ok(());
+    };
+    if schema_fits(root, 1) {
+        return Ok(());
+    }
+    let mut path: Vec<Step<'_>> = Vec::new();
+    let mut stack: Vec<(usize, Step<'_>, Node<'_>)> = vec![(1, Step::Root, Node::Schema(root))];
+    let mut children: Vec<(Step<'_>, Node<'_>)> = Vec::new();
+    while let Some((depth, step, node)) = stack.pop() {
+        path.truncate(depth - 1);
+        path.push(step);
+        if depth > SCHEMA_NESTING_LIMIT {
+            return Err(too_deep(path.iter().copied()));
+        }
+        node.children(&mut children);
+        stack.extend(
+            children
+                .drain(..)
+                .rev()
+                .map(|(step, node)| (depth + 1, step, node)),
+        );
     }
     Ok(())
 }
@@ -318,4 +601,104 @@ pub(super) fn drop_iteratively(value: Value) {
             _ => {}
         }
     }
+}
+
+/// Whether `value` is an array or an object, which `Value`'s own `Drop`, `Clone`, `PartialEq`
+/// and `Debug` recurse into.
+pub(super) fn is_container(value: &Value) -> bool {
+    matches!(value, Value::Array(_) | Value::Object(_))
+}
+
+/// Takes the arrays and objects out of `value` into `out`, leaving it shallow: dropping it then
+/// recurses no further. [`drop_iteratively`] for a value inside a schema being dropped.
+pub(super) fn detach_containers(value: &mut Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Array(items) => out.extend(std::mem::take(items).into_iter().filter(is_container)),
+        Value::Object(map) => out.extend(
+            std::mem::take(map)
+                .into_iter()
+                .map(|(_, v)| v)
+                .filter(is_container),
+        ),
+        _ => {}
+    }
+}
+
+/// The empty container of `value`'s kind, or a copy of a scalar.
+fn shallow_copy(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(Vec::with_capacity(items.len())),
+        Value::Object(_) => Value::Object(Map::new()),
+        scalar => scalar.clone(),
+    }
+}
+
+/// Puts `child`, reached through `step`, into the container `parent` being copied.
+fn put(parent: &mut Value, step: Step<'_>, child: Value) {
+    match (parent, step) {
+        (Value::Array(items), Step::Index(_)) => items.push(child),
+        (Value::Object(map), Step::Key(key)) => {
+            map.insert(key.to_string(), child);
+        }
+        _ => {}
+    }
+}
+
+/// A copy of `value`, as `Value::clone` makes it but without recursion.
+pub(super) fn clone_value(value: &Value) -> Value {
+    let Some(children) = Children::of(value) else {
+        return value.clone();
+    };
+    let mut stack: Vec<(Step<'_>, Children<'_>, Value)> =
+        vec![(Step::Root, children, shallow_copy(value))];
+    while let Some((_, open, copy)) = stack.last_mut() {
+        if let Some((step, child)) = open.next() {
+            match Children::of(child) {
+                Some(children) => stack.push((step, children, shallow_copy(child))),
+                None => put(copy, step, child.clone()),
+            }
+            continue;
+        }
+        let Some((step, _, done)) = stack.pop() else {
+            break;
+        };
+        match stack.last_mut() {
+            Some((_, _, parent)) => put(parent, step, done),
+            None => return done,
+        }
+    }
+    Value::Null
+}
+
+/// Whether `a` equals `b`, as `Value`'s `PartialEq` decides but without recursion.
+pub(super) fn values_eq(a: &Value, b: &Value) -> bool {
+    let mut stack: Vec<(&Value, &Value)> = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        match (a, b) {
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                stack.extend(a.iter().zip(b));
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for (key, a) in a {
+                    let Some(b) = b.get(key) else {
+                        return false;
+                    };
+                    stack.push((a, b));
+                }
+            }
+            // Different kinds, or two scalars: compared without recursion.
+            (a, b) => {
+                if a != b {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }

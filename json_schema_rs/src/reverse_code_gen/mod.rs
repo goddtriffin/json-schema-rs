@@ -4090,7 +4090,10 @@ fn read_back<T: serde::de::DeserializeOwned>(
         Ok(schema) => Some(schema),
         Err(error) => {
             errors.push(ReverseCodeGenError::InvalidSchema {
-                json: serde_json::to_string(original).unwrap_or_default(),
+                json: crate::json_schema::to_value_unchecked(original).map_or_else(
+                    |_| String::new(),
+                    |json: serde_json::Value| json.to_string(),
+                ),
                 reason: error.to_string(),
             });
             None
@@ -4098,9 +4101,11 @@ fn read_back<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// `schema` as JSON.
+/// `schema` as JSON. A model built from Rust types may nest past
+/// [`SCHEMA_NESTING_LIMIT`](crate::SCHEMA_NESTING_LIMIT); it is written all the same, and
+/// [`read_back`] reports it.
 fn to_json(schema: &impl serde::Serialize) -> serde_json::Value {
-    let Ok(value) = serde_json::to_value(schema) else {
+    let Ok(value) = crate::json_schema::to_value_unchecked(schema) else {
         unreachable!("a schema serializes to JSON");
     };
     value
@@ -4521,7 +4526,7 @@ fn write_payloads_in_place(
         if payloads.contains(&index) {
             continue;
         }
-        let Some(Schema::Object(mut schema)) = definitions[index].body.take() else {
+        let Some(Ok(mut schema)) = definitions[index].body.take().map(Schema::into_box) else {
             continue;
         };
         move_payloads_into(&mut schema, definitions, &payloads, hand_written_ids);
@@ -4548,7 +4553,7 @@ fn move_payloads_into(
             .and_then(parse_provisional_ref)
             .filter(|(index, rest)| rest.is_empty() && payloads.contains(index))
             .map(|(index, _)| index)
-            && let Some(Schema::Object(payload)) = definitions[index].body.take()
+            && let Some(Ok(payload)) = definitions[index].body.take().map(Schema::into_box)
         {
             match written_in_place(node, payload, hand_written_ids) {
                 Ok(written) => *node = *written,

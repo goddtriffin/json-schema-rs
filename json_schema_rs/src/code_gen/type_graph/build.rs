@@ -437,9 +437,9 @@ fn parse_raw(value: &Value, dialect: Dialect) -> CodeGenResult<Box<JsonSchema>> 
             reason: e.to_string(),
         }
     })?;
-    match parsed {
-        Schema::Object(schema) => Ok(schema),
-        Schema::Bool(value) => Err(CodeGenError::InvalidSubschema {
+    match parsed.into_box() {
+        Ok(schema) => Ok(schema),
+        Err(value) => Err(CodeGenError::InvalidSubschema {
             reason: format!("expected a schema object, found `{value}`"),
         }),
     }
@@ -536,7 +536,9 @@ const CONVERSION_IGNORED: [&str; 8] = [
 /// `schema` serialized as the parser models it, without its top-level annotations: what a
 /// [`TypeConversion`](crate::TypeConversion) compares.
 fn conversion_key(schema: &JsonSchema) -> Value {
-    let mut value: Value = serde_json::to_value(schema).unwrap_or(Value::Null);
+    // Unchecked: a conversion schema was parsed, and an input schema went through its
+    // registry, so both nest within the limit.
+    let mut value: Value = crate::json_schema::to_value_unchecked(schema).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut value {
         for key in CONVERSION_IGNORED {
             map.remove(key);
@@ -576,8 +578,8 @@ fn conversion_keys(settings: &CodeGenSettings) -> CodeGenResult<Vec<(Value, &str
             ));
         }
         match Schema::new_from_serde_value(&conversion.schema, &JsonSchemaSettings::default()) {
-            Ok(Schema::Object(schema)) => {
-                out.push((conversion_key(&schema), conversion.rust_type.as_str()));
+            Ok(Schema::Object(ref schema)) => {
+                out.push((conversion_key(schema), conversion.rust_type.as_str()));
             }
             Ok(Schema::Bool(_)) => problems.push(format!(
                 "conversion schema {} is a boolean schema, not an object",

@@ -77,7 +77,7 @@ impl GeneratedSchema {
         if let Some(value) = &self.converted {
             return value.clone();
         }
-        let Ok(value) = serde_json::to_value(&self.schema) else {
+        let Ok(value) = crate::json_schema::to_value_unchecked(&self.schema) else {
             unreachable!("a schema serializes to JSON");
         };
         value
