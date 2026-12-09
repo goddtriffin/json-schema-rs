@@ -3590,7 +3590,9 @@ body (`json_schema_flattened`), then:
    `#[serde(other)]` variant, or a one-key object of one holding `null` or `{}`). An externally tagged enum
    takes the one variant key there (`{"properties": {<keys>: true}, "oneOf": [{"required": [<key>]}, ...]}`);
    with two or more, the order decides which, so none counts (`{"not": {"oneOf": ...}}`). A key the parent
-   or an earlier part takes drops out. Any other part keeps `true`: a reader of the whole map takes nothing,
+   or an earlier part takes drops out, but for an earlier `Option` part's adjacently tagged content, which
+   that part leaves when it rejects the tag before it. An adjacently tagged enum of one variant is a plain
+   object, but an `Option` of it is such a part too, not merged as a struct. Any other part keeps `true`: a reader of the whole map takes nothing,
    and a struct stops at the first key it rejects, so which keys it took depends on the order (stricter
    than serde where such a part takes keys before it fails). A reader of the whole map (a struct that flattens, an internally tagged
    or untagged enum, an untagged variant) that is not `deny_unknown_fields` leaves keys it does not read to

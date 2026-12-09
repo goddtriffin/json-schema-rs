@@ -962,6 +962,9 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     let mut unseen: BTreeSet<String> = BTreeSet::new();
     // Each part's `rejected_takes`, in the order of `parts`.
     let mut rejected: Vec<Option<Vec<Schema>>> = Vec::new();
+    // The adjacently tagged content keys earlier `Option` parts may leave in the map (see
+    // `rejected_takes`).
+    let mut may_leave: BTreeSet<String> = BTreeSet::new();
     let each_takes: Vec<FlattenedKeys> = taken_by_each(generator, spec.flattens);
     for (flatten, taken_keys) in spec.flattens.iter().zip(&each_takes) {
         let (mut inner, name): (JsonSchema, Option<String>) = flattened_read(generator, flatten);
@@ -986,7 +989,9 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         let (inner_closures, inner_checks): (Vec<Schema>, Vec<Schema>) =
             inner_map_checks.into_iter().partition(is_closure_check);
         allowed.extend(keys.iter().map(|key: &&str| (*key).to_string()));
-        if !is_plain_object(&inner) {
+        // An adjacently tagged enum of one variant is a plain object, but an `Option` of it takes
+        // keys as any adjacently tagged enum does, not as a struct (see `rejected_takes`).
+        if !is_plain_object(&inner) || optional && taken_keys.content.is_some() {
             parts_take_keys &= !keys.is_empty();
             // A part after a map evaluates keys the map read too; a part that takes no key
             // leaves every key it evaluates to the maps, wherever they are.
@@ -995,9 +1000,17 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             inner = shared_part(generator, name, inner);
             let hidden: HiddenKeys = part_hidden_keys(&required, &taken, &exactly_one, keys);
             allow_parent_keys(generator, &mut inner, &hidden);
-            rejected.push(rejected_takes(taken_keys, &taken, optional));
+            rejected.push(rejected_takes(taken_keys, &taken, &may_leave, optional));
             parts.push(flattened_part(inner, optional));
-            unseen.extend(always_taken(taken_keys, optional));
+            for key in always_taken(taken_keys, optional) {
+                may_leave.remove(&key);
+                unseen.insert(key);
+            }
+            if let Some(content) = taken_keys.content.as_ref().filter(|_| optional)
+                && (!taken.contains(content.key) || may_leave.contains(content.key))
+            {
+                may_leave.insert(content.key.to_string());
+            }
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
@@ -1057,7 +1070,8 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
 
 /// The tags serde reads before the adjacently tagged `content`: a string naming a variant (any
 /// string for a `#[serde(other)]` variant), or a one-key object of such a key holding `null` or
-/// an empty object (serde reads the tag as a unit variant).
+/// an empty object (serde reads the tag as a unit variant). The names schema is built once and
+/// serves both forms; an `enum` of strings needs no `type`.
 fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
     let names: JsonSchema = if content.any_tag {
         JsonSchema {
@@ -1065,14 +1079,18 @@ fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
             ..JsonSchema::default()
         }
     } else {
-        string_values(
-            content
-                .tags
-                .iter()
-                .map(|tag: &&str| serde_json::Value::String((*tag).to_string()))
-                .collect(),
-        )
+        JsonSchema {
+            type_: None,
+            ..string_values(
+                content
+                    .tags
+                    .iter()
+                    .map(|tag: &&str| serde_json::Value::String((*tag).to_string()))
+                    .collect(),
+            )
+        }
     };
+    let names: Schema = Schema::from(names);
     let mut unit: JsonSchema = JsonSchema {
         type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
         ..JsonSchema::default()
@@ -1094,7 +1112,7 @@ fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
         serde_json::to_value(&names).unwrap_or(serde_json::Value::Bool(true)),
     );
     JsonSchema {
-        any_of: Some(vec![Schema::from(names), Schema::from(one_key)]),
+        any_of: Some(vec![names, Schema::from(one_key)]),
         ..JsonSchema::default()
     }
 }
@@ -1123,10 +1141,14 @@ fn evaluate_rejected_takes(
 }
 
 /// What serde takes out of the map when it reads a flattened `Option` of a type with the keys
-/// `taken_keys`, after the keys `taken` (which the type never sees), and the type rejects the
-/// object: `anyOf` branches, each passing when it may and naming the keys it takes, that
-/// replace the `true` of [`flattened_part`]. `None` keeps the `true`, which evaluates nothing, and
-/// is all a field that is not `optional` gets.
+/// `taken_keys`, after the keys `taken` (which the type never sees, but for those of
+/// `may_leave`: an earlier `Option` part's content, which it leaves when it rejects the tag
+/// before it), and the type rejects the object: `anyOf` branches, each passing when it may and
+/// naming the keys it takes, that replace the `true` of [`flattened_part`]. `None` keeps the
+/// `true`, which evaluates nothing, and is all a field that is not `optional` gets.
+///
+/// An adjacently tagged enum of one variant is a plain object, but serde reads it the same way:
+/// it is a part, not merged as a struct.
 ///
 /// An adjacently tagged enum takes the tag whenever it is there, and the content unless the tag
 /// comes first and serde rejects it: whatever the order, when the tag is missing or one serde
@@ -1137,12 +1159,13 @@ fn evaluate_rejected_takes(
 fn rejected_takes(
     taken_keys: &FlattenedKeys,
     taken: &BTreeSet<String>,
+    may_leave: &BTreeSet<String>,
     optional: bool,
 ) -> Option<Vec<Schema>> {
     if !optional {
         return None;
     }
-    let seen = |key: &&str| !taken.contains(*key);
+    let seen = |key: &&str| !taken.contains(*key) || may_leave.contains(*key);
     let names = |keys: &[(&str, Schema)]| -> Schema {
         Schema::from(JsonSchema {
             properties: keys

@@ -379,3 +379,90 @@ fn a_deny_unknown_fields_parent_rejects_every_key_of_an_option_that_reads_the_ma
         &serde,
     );
 }
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "k", content = "v")]
+#[expect(dead_code)]
+enum AdjacentOfOne {
+    P(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideOptionalAdjacentOfOne {
+    #[serde(flatten)]
+    b: Option<AdjacentOfOne>,
+}
+
+// An enum of one variant is a plain object, but serde reads it as any adjacently tagged enum: it
+// takes the content after a tag it reads, whatever the content holds.
+#[test]
+fn a_deny_unknown_fields_parent_allows_what_a_rejected_adjacent_option_of_one_variant_takes() {
+    assert_agrees::<DeniesBesideOptionalAdjacentOfOne>(
+        &[
+            json!({}),
+            json!({"k": "P", "v": 1}),
+            json!({"k": "P", "v": "x"}),
+            json!({"k": {"P": null}, "v": "x"}),
+            json!({"k": "P"}),
+            json!({"v": "x"}),
+            json!({"k": "Q", "v": 1}),
+            json!({"k": 0, "v": 1}),
+            json!({"k": "P", "v": 1, "q": 1}),
+        ],
+        &[true, true, true, true, true, true, false, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideOptionalAdjacentAndAdjacentOfOne {
+    #[serde(flatten)]
+    a: Option<Adjacent>,
+    #[serde(flatten)]
+    b: Option<AdjacentOfOne>,
+}
+
+#[test]
+fn a_deny_unknown_fields_parent_allows_what_rejected_adjacent_options_with_separate_keys_take() {
+    assert_agrees::<DeniesBesideOptionalAdjacentAndAdjacentOfOne>(
+        &[
+            json!({"t": "A", "z": 1, "k": "P", "v": 1}),
+            json!({"t": "A", "z": "s", "k": "P", "v": "x"}),
+            json!({"k": "P", "v": "x"}),
+            json!({"t": "A", "z": "s", "v": "x"}),
+            json!({"t": "C", "z": 1, "k": "P", "v": 1}),
+            json!({"t": "A", "z": 1, "k": "Q", "v": 1}),
+        ],
+        &[true, true, true, true, false, false],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideTwoOptionalAdjacent {
+    #[serde(flatten)]
+    a: Option<Adjacent>,
+    #[serde(flatten)]
+    b: Option<Adjacent>,
+}
+
+// The first takes the tag; when it rejects the tag before the content, it leaves the content,
+// and the second, which sees no tag, takes it.
+#[test]
+fn a_later_adjacent_option_takes_the_content_an_earlier_one_leaves() {
+    assert_agrees::<DeniesBesideTwoOptionalAdjacent>(
+        &[
+            json!({"t": "X", "z": 1}),
+            json!({"t": "A", "z": 1}),
+            json!({"t": "A", "z": "s"}),
+            json!({"z": 1}),
+            json!({"t": 0, "z": 1}),
+            json!({"t": "X", "z": 1, "q": 1}),
+        ],
+        &[true, true, true, true, true, false],
+    );
+}
