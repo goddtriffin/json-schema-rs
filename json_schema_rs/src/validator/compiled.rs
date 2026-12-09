@@ -418,7 +418,9 @@ pub(crate) enum Matcher {
 /// A compiled regular expression and its source.
 #[derive(Debug)]
 pub(crate) struct Pattern {
-    pub(crate) source: String,
+    /// The pattern as written. Shared, so each `PatternMismatch` error holds a handle to it
+    /// instead of a copy.
+    pub(crate) source: Arc<str>,
     pub(crate) regex: Matcher,
     /// The greedy matcher, when the pattern is in the subset it decides exactly.
     pub(crate) simple: Option<SimplePattern>,
@@ -634,6 +636,40 @@ impl EnumList {
     }
 }
 
+/// A `const` value and, once an error needs it, the value serialized for error messages.
+#[derive(Debug)]
+pub(crate) struct ConstValue {
+    pub(crate) value: Value,
+    /// Serialized at the first error that needs it (a failing combinator's causes can report
+    /// one `const` many times), then shared by every `NotConst` error against it.
+    display: OnceLock<Arc<str>>,
+}
+
+impl ConstValue {
+    pub(crate) fn new(value: Value) -> ConstValue {
+        ConstValue {
+            value,
+            display: OnceLock::new(),
+        }
+    }
+
+    /// The value serialized for error messages. Shared, so each `NotConst` error holds a
+    /// handle to it instead of serializing the value again.
+    pub(crate) fn display(&self) -> &Arc<str> {
+        self.display.get_or_init(|| {
+            Arc::from(serde_json::to_string(&self.value).unwrap_or_else(|_| "?".to_string()))
+        })
+    }
+}
+
+impl PartialEq for ConstValue {
+    /// Two `const` keywords with the same value validate alike, whether or not either has
+    /// been serialized yet.
+    fn eq(&self, other: &ConstValue) -> bool {
+        self.value == other.value
+    }
+}
+
 /// One keyword, compiled. Rare or large payloads are boxed (or kept in a side table of the
 /// [`CompiledSchema`]), so the common keywords stay small.
 #[derive(Debug, PartialEq)]
@@ -644,7 +680,7 @@ pub(crate) enum Keyword {
         types: TypeSet,
         integer_semantics: IntegerSemantics,
     },
-    Const(Box<Value>),
+    Const(Box<ConstValue>),
     Enum(EnumId),
     Minimum(Number),
     Maximum(Number),
@@ -1560,7 +1596,7 @@ impl CompiledSchema {
             .keywords
             .iter()
             .find_map(|keyword| match keyword {
-                Keyword::Const(value) => value.as_str().map(|s| BTreeSet::from([s])),
+                Keyword::Const(value) => value.value.as_str().map(|s| BTreeSet::from([s])),
                 Keyword::Enum(id) => self
                     .enum_values(*id)
                     .iter()
@@ -2615,7 +2651,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 )]
                 let id: RegexId = RegexId(self.patterns.len() as u32);
                 self.patterns.push(Pattern {
-                    source: pattern.to_string(),
+                    source: Arc::from(pattern),
                     regex,
                     simple: SimplePattern::parse(pattern),
                 });
@@ -2746,7 +2782,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             });
         }
         if let Some(value) = parts.const_value {
-            out.push(Keyword::Const(Box::new(value.clone())));
+            out.push(Keyword::Const(Box::new(ConstValue::new(value.clone()))));
         }
         if let Some(values) = parts.enum_values {
             out.push(Keyword::Enum(self.intern_enum(values)));
@@ -3554,7 +3590,7 @@ mod tests {
         compiled
             .patterns
             .iter()
-            .map(|pattern| pattern.source.clone())
+            .map(|pattern| pattern.source.to_string())
             .collect()
     }
 

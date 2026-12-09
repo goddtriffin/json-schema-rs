@@ -172,7 +172,7 @@ fn const_with_minimum_reports_const_when_above_minimum() {
     let actual: ValidationResult = validate_usable(&schema, &json!(12));
     let expected: ValidationResult = Err(vec![ValidationError::new(
         ValidationErrorKind::NotConst {
-            expected: "5".to_string(),
+            expected: "5".into(),
             actual: "12".to_string(),
         },
         root(),
@@ -188,7 +188,7 @@ fn const_with_minimum_reports_both_when_both_fail() {
     let expected: ValidationResult = Err(vec![
         ValidationError::new(
             ValidationErrorKind::NotConst {
-                expected: "5".to_string(),
+                expected: "5".into(),
                 actual: "3".to_string(),
             },
             root(),
@@ -441,7 +441,7 @@ fn typeless_pattern_rejects_non_matching_string() {
     let actual: ValidationResult = validate_usable(&schema, &json!("b"));
     let expected: ValidationResult = Err(vec![ValidationError::new(
         ValidationErrorKind::PatternMismatch {
-            pattern: "^a".to_string(),
+            pattern: "^a".into(),
             value: "b".to_string(),
         },
         root(),
@@ -4459,7 +4459,7 @@ fn simple_pattern_and_regex_fallback_report_alike() {
     let expected: ValidationResult = Err(vec![
         ValidationError::new(
             ValidationErrorKind::PatternMismatch {
-                pattern: "^[a-z]+$".to_string(),
+                pattern: "^[a-z]+$".into(),
                 value: "ab1".to_string(),
             },
             ptr("/1"),
@@ -4467,7 +4467,7 @@ fn simple_pattern_and_regex_fallback_report_alike() {
         ),
         ValidationError::new(
             ValidationErrorKind::PatternMismatch {
-                pattern: "^[a-z]+$".to_string(),
+                pattern: "^[a-z]+$".into(),
                 value: "abé".to_string(),
             },
             ptr("/3"),
@@ -4597,6 +4597,200 @@ fn different_enum_lists_keep_separate_allowed_lists() {
 }
 
 // --- ECMA-262 patterns the `u` grammar refuses ---
+
+/// Where each `NotConst` error's `expected` string lives, in error order.
+fn const_strings(errors: &[ValidationError]) -> Vec<*const u8> {
+    errors
+        .iter()
+        .filter_map(|error| match &error.kind {
+            ValidationErrorKind::NotConst { expected, .. } => Some(expected.as_ptr()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every error against one `const` shares its serialized value instead of serializing it
+/// again, so many errors against a large `const` cost linear time and memory.
+#[test]
+fn validate_const_errors_share_one_expected_string() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"const":["a","b","c"]}}"#));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!([1, 2, 3, 4]))
+        .expect_err("no item equals the const");
+    let actual: Vec<*const u8> = const_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn iter_errors_const_errors_share_one_expected_string() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"const":["a","b","c"]}}"#));
+    let errors: Vec<ValidationError> = compiled.iter_errors(&json!([1, 2, 3, 4])).collect();
+    let actual: Vec<*const u8> = const_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn validate_with_defaults_const_errors_share_one_expected_string() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"default":1}},"additionalProperties":{"const":{"k":[1,2]}}}"#,
+    ));
+    let mut instance: Value = json!({"x": 1, "y": 2, "z": 3});
+    let errors: Vec<ValidationError> = compiled
+        .validate_with_defaults(&mut instance)
+        .expect_err("no extra property equals the const");
+    let actual: Vec<*const u8> = const_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 3];
+    assert_eq!(expected, actual);
+}
+
+/// Every draft with `const` (06 on) shares it, through `#/definitions` and `#/$defs` alike,
+/// and the shared string is the serialized value.
+#[test]
+fn const_errors_share_one_expected_string_in_every_draft() {
+    for (version, defs) in [
+        (SpecVersion::Draft06, "definitions"),
+        (SpecVersion::Draft07, "definitions"),
+        (SpecVersion::Draft201909, "$defs"),
+        (SpecVersion::Draft202012, "$defs"),
+    ] {
+        let compiled: CompiledSchema = compile(&schema_in(
+            &format!(
+                r##"{{"{defs}":{{"c":{{"const":{{"k":[1,"x"]}}}}}},"items":{{"$ref":"#/{defs}/c"}}}}"##
+            ),
+            version,
+        ));
+        let errors: Vec<ValidationError> = compiled
+            .validate(&json!([1, 2, 3]))
+            .expect_err("no item equals the const");
+        let pointers: Vec<*const u8> = const_strings(&errors);
+        let expected: (Vec<*const u8>, Vec<&str>) =
+            (vec![pointers[0]; 3], vec![r#"{"k":[1,"x"]}"#; 3]);
+        let actual: (Vec<*const u8>, Vec<&str>) = (
+            pointers,
+            errors
+                .iter()
+                .filter_map(|error| match &error.kind {
+                    ValidationErrorKind::NotConst { expected, .. } => Some(&**expected),
+                    _ => None,
+                })
+                .collect(),
+        );
+        assert_eq!(expected, actual, "{version:?}");
+    }
+}
+
+/// The causes a failing `anyOf` reports against one `const` share it too.
+#[test]
+fn const_errors_under_a_failing_any_of_share_one_expected_string() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"items":{"anyOf":[{"const":"a"},{"type":"string"}]}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!([1, 2, 3]))
+        .expect_err("no item is a string");
+    let actual: Vec<*const u8> = errors
+        .iter()
+        .flat_map(|error| match &error.kind {
+            ValidationErrorKind::NoSubschemaMatched { causes, .. } => const_strings(causes),
+            _ => Vec::new(),
+        })
+        .collect();
+    let expected: Vec<*const u8> = vec![actual[0]; 3];
+    assert_eq!(expected, actual);
+}
+
+/// Different `const` keywords keep their own strings.
+#[test]
+fn different_consts_keep_separate_expected_strings() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"const":"x"},"b":{"const":"y"}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": 2, "b": 2}))
+        .expect_err("neither value equals its const");
+    let strings: Vec<*const u8> = const_strings(&errors);
+    let expected: bool = true;
+    let actual: bool = strings.len() == 2 && strings[0] != strings[1];
+    assert_eq!(expected, actual);
+}
+
+/// A `const` that never fails is never serialized, and one that does is serialized as written.
+#[test]
+fn const_error_reports_the_serialized_value() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"const":{"b":[1.5,null,"s"]}},"z":{"const":1}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": 2, "z": 1}))
+        .expect_err("a misses its const");
+    let expected: Vec<String> =
+        vec![r#"/a: value 2 does not match const (expected: {"b":[1.5,null,"s"]})"#.to_string()];
+    let actual: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert_eq!(expected, actual);
+}
+
+/// Where each `PatternMismatch` error's `pattern` lives, in error order.
+fn pattern_strings(errors: &[ValidationError]) -> Vec<*const u8> {
+    errors
+        .iter()
+        .filter_map(|error| match &error.kind {
+            ValidationErrorKind::PatternMismatch { pattern, .. } => Some(pattern.as_ptr()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every error against one `pattern` shares its source instead of copying it.
+#[test]
+fn validate_pattern_errors_share_one_pattern_string() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"pattern":"^[a-z]+$"}}"#));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!(["1", "2", "3", "4"]))
+        .expect_err("no item matches");
+    let actual: Vec<*const u8> = pattern_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn iter_errors_pattern_errors_share_one_pattern_string() {
+    let compiled: CompiledSchema = compile(&schema(r#"{"items":{"pattern":"^[a-z]+$"}}"#));
+    let errors: Vec<ValidationError> = compiled.iter_errors(&json!(["1", "2", "3", "4"])).collect();
+    let actual: Vec<*const u8> = pattern_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 4];
+    assert_eq!(expected, actual);
+}
+
+/// Equal patterns in different schemas compile once, so their errors share one source too.
+#[test]
+fn equal_patterns_share_one_pattern_string() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"pattern":"^x"},"b":{"pattern":"^x"}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": "y", "b": "y"}))
+        .expect_err("neither value matches");
+    let actual: Vec<*const u8> = pattern_strings(&errors);
+    let expected: Vec<*const u8> = vec![actual[0]; 2];
+    assert_eq!(expected, actual);
+}
+
+/// Different patterns keep their own sources.
+#[test]
+fn different_patterns_keep_separate_pattern_strings() {
+    let compiled: CompiledSchema = compile(&schema(
+        r#"{"properties":{"a":{"pattern":"^x"},"b":{"pattern":"^z"}}}"#,
+    ));
+    let errors: Vec<ValidationError> = compiled
+        .validate(&json!({"a": "y", "b": "y"}))
+        .expect_err("neither value matches");
+    let strings: Vec<*const u8> = pattern_strings(&errors);
+    let expected: bool = true;
+    let actual: bool = strings.len() == 2 && strings[0] != strings[1];
+    assert_eq!(expected, actual);
+}
 
 /// Parses the schema `value` with the default settings.
 fn schema_value(value: &Value) -> JsonSchema {
@@ -5159,7 +5353,7 @@ const SHAPES: &str = r#"{"oneOf":[
 fn not_const(path: &str, keyword_location: &str, expected: &str, actual: &str) -> ValidationError {
     ValidationError::new(
         ValidationErrorKind::NotConst {
-            expected: expected.to_string(),
+            expected: expected.into(),
             actual: actual.to_string(),
         },
         ptr(path),
@@ -6467,7 +6661,7 @@ fn masked_kinds_leave_out_instance_values() {
             allowed: ["\"a\"".to_string(), "\"b\"".to_string()].into(),
         },
         ValidationErrorKind::NotConst {
-            expected: "\"a\"".to_string(),
+            expected: "\"a\"".into(),
             actual: "\"secret\"".to_string(),
         },
         ValidationErrorKind::BelowMinimum {
@@ -6491,7 +6685,7 @@ fn masked_kinds_leave_out_instance_values() {
             actual: number(7),
         },
         ValidationErrorKind::PatternMismatch {
-            pattern: "^a".to_string(),
+            pattern: "^a".into(),
             value: "secret".to_string(),
         },
         ValidationErrorKind::InvalidFormat {

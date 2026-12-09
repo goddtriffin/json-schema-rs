@@ -1832,7 +1832,7 @@ mod tests {
                 expected: e,
                 actual: a,
                 ..
-            } if e == "\"expected\"" && a == "\"actual\""
+            } if &**e == "\"expected\"" && a == "\"actual\""
         ));
     }
 
@@ -1930,7 +1930,7 @@ mod tests {
     fn validation_error_not_const_display() {
         let err: ValidationError = ValidationError::new(
             ValidationErrorKind::NotConst {
-                expected: "\"foo\"".to_string(),
+                expected: "\"foo\"".into(),
                 actual: "\"bar\"".to_string(),
             },
             JsonPointer::root(),
@@ -4687,7 +4687,7 @@ mod tests {
         let instance = json!("1");
         let expected: ValidationResult = Err(vec![ValidationError::new(
             ValidationErrorKind::PatternMismatch {
-                pattern: r"^\p{Letter}$".to_string(),
+                pattern: r"^\p{Letter}$".into(),
                 value: "1".to_string(),
             },
             JsonPointer::root(),
@@ -4720,7 +4720,7 @@ mod tests {
         let instance = json!("12a3");
         let expected: ValidationResult = Err(vec![ValidationError::new(
             ValidationErrorKind::PatternMismatch {
-                pattern: "^[0-9]+$".to_string(),
+                pattern: "^[0-9]+$".into(),
                 value: "12a3".to_string(),
             },
             JsonPointer::root(),
@@ -4789,7 +4789,7 @@ mod tests {
             ),
             ValidationError::new(
                 ValidationErrorKind::PatternMismatch {
-                    pattern: "^[0-9]+$".to_string(),
+                    pattern: "^[0-9]+$".into(),
                     value: "12a".to_string(),
                 },
                 JsonPointer::root(),
@@ -5550,7 +5550,7 @@ mod tests {
     fn const_null_rejects_zero() {
         let expected: ValidationResult = Err(vec![ValidationError::new(
             ValidationErrorKind::NotConst {
-                expected: "null".to_string(),
+                expected: "null".into(),
                 actual: "0".to_string(),
             },
             JsonPointer::root(),

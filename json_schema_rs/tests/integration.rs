@@ -1008,7 +1008,7 @@ fn integration_validator_pattern_mismatch_fails() {
     let expected: Result<(), ValidateError> = Err(ValidateError::Instance(vec![
         json_schema_rs::ValidationError::new(
             json_schema_rs::ValidationErrorKind::PatternMismatch {
-                pattern: "^[0-9]+$".to_string(),
+                pattern: "^[0-9]+$".into(),
                 value: "12a3".to_string(),
             },
             json_schema_rs::JsonPointer::root(),

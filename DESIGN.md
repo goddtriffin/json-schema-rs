@@ -1179,6 +1179,8 @@ Spec: [2020-12 validation §6.1.3](https://json-schema.org/draft/2020-12/draft-b
 
 - **Validator:** the instance must equal the value (`NotConst`). `"const": null` is a present constraint,
   not an absent keyword. `const` and `enum` are independent: when both are present, both must hold.
+  `NotConst::expected` is an `Arc<str>` serialized at the first error and shared by every later error
+  against the same `const`, so many misses against a large `const` cost linear time and memory.
 - **Codegen:** a one-value `enum` (same node, same emission), so in a conjunction consts and enums
   intersect, and conflicting values leave an enum with no variants. A required `const` string field makes
   untagged variants exact (see [anyOf](#anyof)).
@@ -1511,7 +1513,8 @@ satisfies both, so no draft-specific setting exists. Everything here applies to 
 property escape and `.` matches a whole code point, as the suite's `ecmascript-regex` tests expect.
 Each pattern compiles once per schema compilation, interned by source, so equal `pattern` and
 `patternProperties` keys share one regex. A pattern that does not compile makes the schema unusable
-(`CompileError::InvalidPattern`).
+(`CompileError::InvalidPattern`). `PatternMismatch::pattern` is an `Arc<str>` holding the interned source,
+so every error against one pattern shares it.
 
 **Accepted dialect** (`ecma_regex.rs`). The spec asks for Unicode **semantics**, not the stricter `u`
 **grammar**, so we accept the ECMA-262 grammar without `u` and evaluate with `u` semantics. When
