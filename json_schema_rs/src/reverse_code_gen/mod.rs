@@ -31,7 +31,9 @@ use crate::json_schema::{
     Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition,
     opens_embedded_resource,
 };
-use derive_support::DefinitionName;
+/// A preferred `$defs` key for [`SchemaGenerator`]'s named-subschema methods: any `&str`,
+/// `&String`, `&Cow<str>` or `&Box<str>`.
+pub use derive_support::DefinitionName;
 use resource_uri::Placed;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -575,6 +577,10 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::named_subschema`], writing the body where it is used only when
     /// `inline`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     fn named_subschema_inlined(
         &mut self,
         schema_id: &str,
@@ -635,6 +641,10 @@ impl SchemaGenerator {
     /// When the type is already being built or inlined (a type that flattens itself), this is
     /// `fallback` (the type's `$ref`) instead, so building always ends. A body that holds no such
     /// `$ref` is the same at every use, and is built once per resource.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn inline_named(
         &mut self,
         schema_id: &str,
@@ -799,6 +809,10 @@ impl SchemaGenerator {
     ///
     /// A type that holds itself with no named type on the way (`from = "Vec<Self>"`) has a
     /// definition of its own instead (preferred `$defs` key `name`), so the recursion is a `$ref`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     fn forwarded_subschema<T: ?Sized>(
         &mut self,
         name: impl DefinitionName,
@@ -890,7 +904,8 @@ impl SchemaGenerator {
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let buffered: bool = self.reader == Reader::Buffered;
-        let strict: JsonSchema = self.resource_subschema(schema_id, &name, id, build);
+        let strict: JsonSchema =
+            self.resource_subschema(schema_id, derive_support::ByRef(&name), id, build);
         if !buffered {
             return strict;
         }
@@ -913,6 +928,10 @@ impl SchemaGenerator {
     /// own. A kept twin that would declare an anchor the current resource already declares
     /// falls back to `partner` ([`Scope::fall_back_on_clashing_anchors`]). Errors building the
     /// copies reports are dropped: the strict build has reported each once already.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     fn buffered_resource_twin(
         &mut self,
         schema_id: &str,
@@ -1000,6 +1019,10 @@ impl SchemaGenerator {
     /// # Errors
     ///
     /// See [`SchemaGenerator::into_root_schema`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn into_named_root_schema(
         mut self,
         schema_id: &str,
@@ -1035,6 +1058,10 @@ impl SchemaGenerator {
     /// # Errors
     ///
     /// See [`SchemaGenerator::into_root_schema`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn into_resource_root_schema(
         mut self,
         schema_id: &str,

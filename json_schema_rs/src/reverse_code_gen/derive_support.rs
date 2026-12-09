@@ -25,15 +25,18 @@ pub trait DefinitionName {
     fn definition_name(&self) -> Cow<'_, str>;
 }
 
-impl DefinitionName for &str {
+impl<T: AsRef<str> + ?Sized> DefinitionName for &T {
     fn definition_name(&self) -> Cow<'_, str> {
-        Cow::Borrowed(self)
+        Cow::Borrowed((**self).as_ref())
     }
 }
 
-impl<N: DefinitionName + ?Sized> DefinitionName for &N {
+/// A borrowed [`DefinitionName`], to pass one on without moving it.
+pub(super) struct ByRef<'a, N: ?Sized>(pub(super) &'a N);
+
+impl<N: DefinitionName + ?Sized> DefinitionName for ByRef<'_, N> {
     fn definition_name(&self) -> Cow<'_, str> {
-        (**self).definition_name()
+        self.0.definition_name()
     }
 }
 

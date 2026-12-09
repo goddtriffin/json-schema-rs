@@ -4604,3 +4604,62 @@ fn type_array_rejects_unlisted_type() {
 
 /// A custom metaschema whose `$vocabulary` makes `format` assert.
 const FORMAT_ASSERTION_META: &str = r#"{"$id":"https://example.com/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"$dynamicAnchor":"meta"}"#;
+
+/// A hand-written `ToJsonSchema` impl names definitions with `&String`, `&format!(..)` and `&str`.
+struct HandWritten;
+
+impl json_schema_rs::ToJsonSchema for HandWritten {
+    fn json_schema() -> json_schema_rs::ReverseCodeGenResult {
+        let mut generator: json_schema_rs::SchemaGenerator =
+            json_schema_rs::SchemaGenerator::default();
+        let body: JsonSchema = Self::json_schema_with(&mut generator);
+        generator
+            .into_root_schema(body)
+            .map(json_schema_rs::GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut json_schema_rs::SchemaGenerator) -> JsonSchema {
+        let owned: String = String::from("Owned");
+        let owned_ref: JsonSchema =
+            generator.named_subschema("a::Owned", &owned, |_| JsonSchema::default());
+        let formatted: JsonSchema =
+            generator.named_subschema("a::Formatted", &format!("Fmt{}", 1), |_| {
+                JsonSchema::default()
+            });
+        let plain: JsonSchema =
+            generator.named_subschema("a::Str", "Str", |_| JsonSchema::default());
+        let inlined: JsonSchema = generator.inline_named(
+            "a::Inline",
+            &owned,
+            |_| JsonSchema::default(),
+            |_| JsonSchema::default(),
+        );
+        let resource: JsonSchema = generator.resource_subschema(
+            "a::Res",
+            &format!("Res{}", 2),
+            "https://example.com/res",
+            |_| JsonSchema::default(),
+        );
+        JsonSchema {
+            all_of: Some(vec![
+                owned_ref.into(),
+                formatted.into(),
+                plain.into(),
+                inlined.into(),
+                resource.into(),
+            ]),
+            ..JsonSchema::default()
+        }
+    }
+}
+
+#[test]
+fn hand_written_to_json_schema_accepts_string_references_as_definition_names() {
+    let schema: JsonSchema =
+        <HandWritten as json_schema_rs::ToJsonSchema>::json_schema().expect("schema");
+    let defs = schema.defs.expect("defs");
+    let keys: Vec<&str> = defs.keys().map(String::as_str).collect();
+    assert!(keys.contains(&"Owned"), "{keys:?}");
+    assert!(keys.contains(&"Fmt1"), "{keys:?}");
+    assert!(keys.contains(&"Str"), "{keys:?}");
+}
