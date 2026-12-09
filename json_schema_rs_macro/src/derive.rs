@@ -8,10 +8,10 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
-use syn::visit_mut::VisitMut;
+use syn::visit::Visit;
 use syn::{
-    Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
-    Result as SynResult, Token, Type, Variant,
+    Attribute, DeriveInput, Error, Expr, Field, Fields, Generics, Ident, Lit, LitStr, Meta,
+    Result as SynResult, Token, Type, Variant, WherePredicate,
 };
 
 /// Collects the values of `#[doc = ...]` attributes (what `///` desugars to), in order.
@@ -47,23 +47,162 @@ fn doc_description_expr(exprs: &[&Expr]) -> TokenStream2 {
     quote! { #support::doc_description(&[#(#exprs),*]) }
 }
 
-/// `ty` with every `Self` path replaced by `name`, so the type can be named inside a `static`
-/// in the generated body fn (a nested item cannot use the outer impl's `Self`).
-fn replace_self(ty: &Type, name: &Ident) -> Type {
-    struct ReplaceSelf<'a>(&'a Ident);
-    impl VisitMut for ReplaceSelf<'_> {
-        fn visit_path_mut(&mut self, path: &mut syn::Path) {
-            if let Some(first) = path.segments.first_mut()
-                && first.ident == "Self"
+/// The generics of the impls for `input`: its own, with the container's
+/// `#[json_schema(bound = "...")]` predicates added, else the inferred ones (see
+/// [`inferred_bounds`]).
+fn bounded_generics(input: &DeriveInput) -> SynResult<Generics> {
+    let predicates: Vec<WherePredicate> = match str_attr(&input.attrs, "bound")? {
+        Some(bound) => bound
+            .parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
+            .map_err(|error: Error| {
+                Error::new(
+                    bound.span(),
+                    format!("json_schema(bound = \"{}\"): {error}", bound.value()),
+                )
+            })?
+            .into_iter()
+            .collect(),
+        None => inferred_bounds(&input.generics, &read_types(input)?),
+    };
+    let mut generics: Generics = input.generics.clone();
+    if !predicates.is_empty() {
+        generics.make_where_clause().predicates.extend(predicates);
+    }
+    Ok(generics)
+}
+
+/// `T: ToJsonSchema` for each type parameter of `generics` that `types` use, as `serde_derive`
+/// bounds `T: Deserialize` (and schemars `T: JsonSchema`): a parameter only inside a
+/// `PhantomData` is not bounded, and a path from a parameter (`T::Item`, `<T as Tr>::Item`) is
+/// bounded whole, since its parameter need not implement the trait itself.
+fn inferred_bounds(generics: &Generics, types: &[Type]) -> Vec<WherePredicate> {
+    /// The bounded types found so far, in order and without repeats.
+    struct Uses<'a> {
+        params: Vec<&'a Ident>,
+        bounded: Vec<Type>,
+    }
+    impl Uses<'_> {
+        fn bound(&mut self, ty: Type) {
+            let tokens: String = quote!(#ty).to_string();
+            if !self
+                .bounded
+                .iter()
+                .any(|bounded: &Type| quote!(#bounded).to_string() == tokens)
             {
-                first.ident = self.0.clone();
+                self.bounded.push(ty);
             }
-            syn::visit_mut::visit_path_mut(self, path);
+        }
+
+        /// Whether `ty` uses a type parameter at all.
+        fn mentions_param(&self, ty: &Type) -> bool {
+            let mut inner: Uses<'_> = Uses {
+                params: self.params.clone(),
+                bounded: Vec::new(),
+            };
+            inner.visit_type(ty);
+            !inner.bounded.is_empty()
         }
     }
-    let mut ty: Type = ty.clone();
-    ReplaceSelf(name).visit_type_mut(&mut ty);
-    ty
+    impl<'ast> Visit<'ast> for Uses<'_> {
+        fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+            if let Some(qself) = &ty.qself {
+                if self.mentions_param(&qself.ty) {
+                    self.bound(Type::Path(ty.clone()));
+                }
+                return;
+            }
+            let path: &syn::Path = &ty.path;
+            if path.leading_colon.is_none()
+                && let Some(first) = path.segments.first()
+                && self.params.contains(&&first.ident)
+            {
+                self.bound(Type::Path(ty.clone()));
+                return;
+            }
+            // `PhantomData<T>` is the same whatever `T` is, as serde_derive hardcodes it.
+            if path
+                .segments
+                .last()
+                .is_some_and(|segment: &syn::PathSegment| segment.ident == "PhantomData")
+            {
+                return;
+            }
+            syn::visit::visit_type_path(self, ty);
+        }
+    }
+    let mut uses: Uses<'_> = Uses {
+        params: generics
+            .type_params()
+            .map(|param: &syn::TypeParam| &param.ident)
+            .collect(),
+        bounded: Vec::new(),
+    };
+    if uses.params.is_empty() {
+        return Vec::new();
+    }
+    for ty in types {
+        uses.visit_type(ty);
+    }
+    uses.bounded
+        .into_iter()
+        .map(|ty: Type| syn::parse_quote!(#ty: __json_schema_rs::ToJsonSchema))
+        .collect()
+}
+
+/// Every type whose `ToJsonSchema` the derive of `input` uses: the `from` / `try_from` type, the
+/// field of a newtype or transparent struct, else the schema type of every field serde reads
+/// (none for one with `schema_with`, which names a function).
+fn read_types(input: &DeriveInput) -> SynResult<Vec<Type>> {
+    if let Some(ty) = forwarded_type(&input.ident, &input.attrs)? {
+        return Ok(vec![ty]);
+    }
+    if let Some(field) = transparent_field(&input.ident, &input.attrs, &input.data)? {
+        return Ok(vec![field.ty]);
+    }
+    let mut types: Vec<Type> = Vec::new();
+    match &input.data {
+        syn::Data::Struct(data_struct) => match &data_struct.fields {
+            Fields::Named(named) => named_field_types(named.named.iter(), &mut types)?,
+            Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
+                types.push(unnamed.unnamed[0].ty.clone());
+            }
+            Fields::Unnamed(unnamed) => types.extend(
+                read_tuple_fields(unnamed.unnamed.iter())?
+                    .into_iter()
+                    .map(|field: &Field| field.ty.clone()),
+            ),
+            Fields::Unit => {}
+        },
+        syn::Data::Enum(data_enum) => {
+            for variant in read_variants(data_enum)? {
+                match &variant.fields {
+                    Fields::Named(named) => named_field_types(named.named.iter(), &mut types)?,
+                    Fields::Unnamed(_) if skipped_newtype(variant)? => {}
+                    Fields::Unnamed(unnamed) => {
+                        for field in read_tuple_fields(unnamed.unnamed.iter())? {
+                            types.push(schema_type(field)?);
+                        }
+                    }
+                    Fields::Unit => {}
+                }
+            }
+        }
+        syn::Data::Union(_) => {}
+    }
+    Ok(types)
+}
+
+/// Pushes to `types` the schema type of each of the named `fields` serde reads that has one.
+fn named_field_types<'a>(
+    fields: impl Iterator<Item = &'a Field>,
+    types: &mut Vec<Type>,
+) -> SynResult<()> {
+    for field in fields {
+        if !serde_skipped(&field.attrs)? && field_str_attr(field, "schema_with")?.is_none() {
+            types.push(schema_type(field)?);
+        }
+    }
+    Ok(())
 }
 
 /// The type of value a `#[json_schema(...)]` key takes.
@@ -83,16 +222,18 @@ enum ValueKind {
     Json,
 }
 
-const CONTAINER_KEYS: [(&str, ValueKind); 5] = [
+const CONTAINER_KEYS: [(&str, ValueKind); 6] = [
     ("crate", ValueKind::String),
+    ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
 ];
 
-const NEWTYPE_KEYS: [(&str, ValueKind); 13] = [
+const NEWTYPE_KEYS: [(&str, ValueKind); 14] = [
     ("crate", ValueKind::String),
+    ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
@@ -107,8 +248,9 @@ const NEWTYPE_KEYS: [(&str, ValueKind); 13] = [
     ("pattern", ValueKind::String),
 ];
 
-const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 7] = [
+const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 8] = [
     ("crate", ValueKind::String),
+    ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
@@ -151,7 +293,7 @@ enum Position {
     /// A `#[serde(untagged)]` enum: `one_of` and `flatten_single_entry` shape its branches.
     UntaggedEnum,
     /// A type serde reads through `#[serde(from)]` / `#[serde(try_from)]`: its schema is the
-    /// source type's, so nothing but `crate` applies.
+    /// source type's, so nothing but `crate` and `bound` applies.
     Forwarded,
     /// A named field of a struct or of a struct variant.
     Field,
@@ -173,7 +315,7 @@ impl Position {
             Position::Struct | Position::Enum => &CONTAINER_KEYS,
             Position::Newtype => &NEWTYPE_KEYS,
             Position::UntaggedEnum => &UNTAGGED_ENUM_KEYS,
-            Position::Forwarded => &[("crate", ValueKind::String)],
+            Position::Forwarded => &[("crate", ValueKind::String), ("bound", ValueKind::String)],
             Position::Field => &FIELD_KEYS,
             Position::NewtypeField | Position::ForwardedNewtypeField | Position::TupleField => &[],
             Position::VariantField => &[("with", ValueKind::String)],
@@ -1134,18 +1276,20 @@ pub(crate) fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
 }
 
 fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
+    let generics: Generics = bounded_generics(&input)?;
     let name: Ident = input.ident;
     let attrs: &[Attribute] = &input.attrs;
+    let target: (&Ident, &Generics) = (&name, &generics);
 
     if let Some(ty) = forwarded_type(&name, attrs)? {
-        return Ok(forwarding_impl(&name, &ty));
+        return Ok(forwarding_impl(&name, &generics, &ty));
     }
     if let Some(field) = transparent_field(&name, attrs, &input.data)? {
-        return expand_newtype_to_json_schema(&name, attrs, &field, true);
+        return expand_newtype_to_json_schema(target, attrs, &field, true);
     }
 
     if let syn::Data::Enum(data_enum) = &input.data {
-        return expand_enum_to_json_schema(&name, attrs, data_enum);
+        return expand_enum_to_json_schema(target, attrs, data_enum);
     }
 
     let syn::Data::Struct(data_struct) = &input.data else {
@@ -1162,7 +1306,6 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
         Fields::Named(named) => {
             let rule: Option<RenameRule> = rename_rule_from_attrs(attrs, "rename_all")?;
             let spec: TokenStream2 = object_spec(
-                &name,
                 &name.to_string(),
                 named.named.iter(),
                 rule,
@@ -1174,33 +1317,31 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
                     flattened_keys_literal(&keys, &alias_groups, (false, None), denies)
                 } else {
                     quote! {
-                        static SPEC: #support::ObjectSpec = #spec;
                         #support::object_flattened_keys(
                             visiting,
                             <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                            &SPEC,
+                            const { &#spec },
                         )
                     }
                 },
             );
             quote! {
-                static SPEC: #support::ObjectSpec = #spec;
-                #support::object_schema(generator, &SPEC)
+                #support::object_schema(generator, const { &#spec })
             }
         }
         Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-            return expand_newtype_to_json_schema(&name, attrs, &unnamed.unnamed[0], false);
+            return expand_newtype_to_json_schema(target, attrs, &unnamed.unnamed[0], false);
         }
         Fields::Unnamed(unnamed) => {
             let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
                 .into_iter()
-                .map(|field: &Field| replace_self(&field.ty, &name))
+                .map(|field: &Field| field.ty.clone())
                 .collect();
             quote! {
-                static ITEMS: &[#support::SchemaFn] = &[
-                    #(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*
-                ];
-                #support::tuple_schema(generator, ITEMS)
+                #support::tuple_schema(
+                    generator,
+                    const { &[#(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*] },
+                )
             }
         }
         // A unit struct deserializes from `null` (and, from a buffered copy, from an empty
@@ -1211,7 +1352,7 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     };
     let body: TokenStream2 = with_container(&container, &schema_expr);
     Ok(named_type_impl(
-        &name,
+        target,
         container.id.as_deref(),
         &body,
         None,
@@ -1388,10 +1529,7 @@ fn transparent_field(
             )
         })?
     };
-    Ok(Some(Field {
-        ty: replace_self(&field.ty, name),
-        ..field.clone()
-    }))
+    Ok(Some(field.clone()))
 }
 
 /// Whether serde can read a `transparent` struct as `field` (`serde_derive`'s `allow_transparent`
@@ -1424,13 +1562,14 @@ fn reads_absent_const(ty: &Type) -> TokenStream2 {
 /// The impl of a type serde reads as another type `ty`: every item is `ty`'s, so the type
 /// has exactly `ty`'s schema and shares its `$defs` entry. Only a type that holds itself with no
 /// named type on the way has an entry of its own (`derive_support::forwarded_schema`).
-fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
+fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2 {
     let support: TokenStream2 = support();
-    let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
+    let name_expr: TokenStream2 = preferred_name(name, generics);
     let reads_absent: TokenStream2 = reads_absent_const(ty);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         #[allow(deprecated)]
-        impl __json_schema_rs::ToJsonSchema for #name {
+        impl #impl_generics __json_schema_rs::ToJsonSchema for #name #ty_generics #where_clause {
             #reads_absent
 
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
@@ -1446,7 +1585,7 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
             fn json_schema_with(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
-                #support::forwarded_schema::<Self, #ty>(generator, #name_lit)
+                #support::forwarded_schema::<Self, #ty>(generator, #name_expr)
             }
 
             fn json_schema_flattened(
@@ -1468,14 +1607,13 @@ fn forwarding_impl(name: &Ident, ty: &Type) -> TokenStream2 {
     }
 }
 
-/// The constant `ObjectSpec` expression of the named fields `fields` of type `name` (a struct
-/// or a struct variant), keys named by `rule`; `container_default` is the container's
+/// The constant `ObjectSpec` expression of the named fields `fields` of the struct or struct
+/// variant `label`, keys named by `rule`; `container_default` is the container's
 /// `#[serde(default)]`, which makes every field optional.
 ///
 /// Fields serde never reads (`skip`, `skip_deserializing`) are left out; `#[serde(flatten)]`
 /// fields become flatten entries, merged into the object by the library.
 fn object_spec<'a>(
-    name: &Ident,
     label: &str,
     fields: impl Iterator<Item = &'a Field>,
     rule: Option<RenameRule>,
@@ -1501,7 +1639,6 @@ fn object_spec<'a>(
                 }
                 None => field.ty.clone(),
             };
-            let ty: Type = replace_self(&ty, name);
             let field_name: String = field
                 .ident
                 .as_ref()
@@ -1515,7 +1652,7 @@ fn object_spec<'a>(
             });
             continue;
         }
-        field_specs.push(field_spec(name, field, rule, container_default)?);
+        field_specs.push(field_spec(field, rule, container_default)?);
     }
     Ok(quote! {
         #support::ObjectSpec {
@@ -1543,12 +1680,11 @@ fn schema_type(field: &Field) -> SynResult<Type> {
     }
 }
 
-/// Whether a (non-flattened) field of type `name` is required, as a constant `bool` expression:
+/// Whether a (non-flattened) field is required, as a constant `bool` expression:
 /// by `#[json_schema(required)]` (`is_required`), or because serde does not fill it in when
 /// absent. `own_schema` says that the field has its type's schema, so the type implements
 /// `ToJsonSchema`.
 fn field_required(
-    name: &Ident,
     field: &Field,
     is_required: bool,
     container_default: bool,
@@ -1563,7 +1699,7 @@ fn field_required(
         let required: bool = is_required || !has_default;
         quote! { #required }
     } else if own_schema {
-        let ty: Type = replace_self(&field.ty, name);
+        let ty: &Type = &field.ty;
         quote! { !<#ty as __json_schema_rs::ToJsonSchema>::READS_ABSENT }
     } else {
         let required: bool = !name_reads_absent(&field.ty);
@@ -1611,7 +1747,6 @@ fn strips_option(field: &Field, is_required: bool, container_default: bool) -> S
 /// schema. `#[json_schema(with = "Type")]` gives the field `Type`'s schema, and
 /// `#[json_schema(schema_with = "path")]` the schema `path(generator)` returns.
 fn field_spec(
-    name: &Ident,
     field: &Field,
     rule: Option<RenameRule>,
     container_default: bool,
@@ -1629,8 +1764,7 @@ fn field_spec(
     let schema_with: Option<String> = field_str_attr(field, "schema_with")?;
     let with: Option<String> = field_str_attr(field, "with")?;
     let own_schema: bool = schema_with.is_none() && with.is_none();
-    let required: TokenStream2 =
-        field_required(name, field, is_required, container_default, own_schema)?;
+    let required: TokenStream2 = field_required(field, is_required, container_default, own_schema)?;
     let positional: TokenStream2 =
         positional_spec(field, strip_option && own_schema, container_default)?;
     let schema_fn: TokenStream2 = if let Some(path) = schema_with {
@@ -1649,7 +1783,6 @@ fn field_spec(
         } else {
             ty.clone()
         };
-        let schema_ty: Type = replace_self(&schema_ty, name);
         quote! { <#schema_ty as __json_schema_rs::ToJsonSchema>::json_schema_with }
     };
     // `#[json_schema(description = "...")]` replaces the doc comments (a blank one is no
@@ -1725,7 +1858,7 @@ fn field_spec(
 /// in `$defs` like a struct. serde reads an absent key as the field's type does only for a
 /// `transparent` struct: a newtype struct is an error there.
 fn expand_newtype_to_json_schema(
-    name: &Ident,
+    (name, generics): (&Ident, &Generics),
     attrs: &[Attribute],
     field: &Field,
     transparent: bool,
@@ -1805,13 +1938,33 @@ fn expand_newtype_to_json_schema(
         )
     };
     Ok(named_type_impl(
-        name,
+        (name, generics),
         id.as_deref(),
         &body,
         Some(&flattened_body),
         Some(&flattened_keys),
         transparent.then(|| reads_absent_const(ty)).as_ref(),
     ))
+}
+
+/// Whether each instantiation of a type with `generics` is a type of its own to the generator:
+/// it has a type or const parameter. Lifetimes do not count, since serde reads every lifetime
+/// alike.
+fn per_instantiation(generics: &Generics) -> bool {
+    generics.type_params().next().is_some() || generics.const_params().next().is_some()
+}
+
+/// The preferred `$defs` key of the type `name` with `generics`, as a `&str` expression: its
+/// name, or for each instantiation of a generic one its name with its arguments
+/// (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of their own.
+fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
+    if per_instantiation(generics) {
+        let support: TokenStream2 = support();
+        quote! { &#support::generic_name(::core::any::type_name::<Self>()) }
+    } else {
+        let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
+        quote! { #name_lit }
+    }
 }
 
 /// Emits the `ToJsonSchema` impl for a named type (derived struct or enum) whose schema body
@@ -1830,15 +1983,16 @@ fn expand_newtype_to_json_schema(
 /// A type with `id` is its own schema resource, built through the generator's resource
 /// methods so it carries the `$defs` its refs need and refers to itself as `#`.
 fn named_type_impl(
-    name: &Ident,
+    (name, generics): (&Ident, &Generics),
     id: Option<&str>,
     body: &TokenStream2,
     flattened_body: Option<&TokenStream2>,
     flattened_keys: Option<&TokenStream2>,
     reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
-    let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
-    let (root_call, subschema_call): (TokenStream2, TokenStream2) = generator_calls(&name_lit, id);
+    let name_expr: TokenStream2 = preferred_name(name, generics);
+    let (root_call, subschema_call): (TokenStream2, TokenStream2) =
+        generator_calls(&name_expr, id, name.span());
     let (flattened_fn, flattened_path): (TokenStream2, TokenStream2) = match flattened_body {
         Some(flattened_body) => (
             quote! {
@@ -1854,10 +2008,17 @@ fn named_type_impl(
         None => (quote! {}, quote! { Self::__json_schema_rs_body }),
     };
     let keys_fn: TokenStream2 = flattened_keys_fn(flattened_keys);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let schema_id: TokenStream2 = if per_instantiation(generics) {
+        quote! { ::core::any::type_name::<Self>() }
+    } else {
+        let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
+        quote! { ::core::concat!(::core::module_path!(), "::", #name_lit) }
+    };
     quote! {
         // A deprecated type is still described, as serde's derive reads and writes it.
         #[allow(deprecated)]
-        impl #name {
+        impl #impl_generics #name #ty_generics #where_clause {
             #[doc(hidden)]
             fn __json_schema_rs_body(
                 generator: &mut __json_schema_rs::SchemaGenerator,
@@ -1869,7 +2030,7 @@ fn named_type_impl(
         }
 
         #[allow(deprecated)]
-        impl __json_schema_rs::ToJsonSchema for #name {
+        impl #impl_generics __json_schema_rs::ToJsonSchema for #name #ty_generics #where_clause {
             #reads_absent
 
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
@@ -1896,7 +2057,7 @@ fn named_type_impl(
             ) -> __json_schema_rs::JsonSchema {
                 let schema: __json_schema_rs::JsonSchema = generator.inline_named(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
+                    #name_expr,
                     #flattened_path,
                     <Self as __json_schema_rs::ToJsonSchema>::json_schema_with,
                 );
@@ -1906,22 +2067,26 @@ fn named_type_impl(
             #keys_fn
 
             fn schema_id() -> &'static str {
-                ::core::concat!(::core::module_path!(), "::", #name_lit)
+                #schema_id
             }
         }
     }
 }
 
-/// The calls on the generator that make the document of the type named `name_lit`, and its schema
-/// as part of another.
-fn generator_calls(name_lit: &LitStr, id: Option<&str>) -> (TokenStream2, TokenStream2) {
+/// The calls on the generator that make the document of the type with the preferred `$defs` key
+/// `name_expr`, and its schema as part of another.
+fn generator_calls(
+    name_expr: &TokenStream2,
+    id: Option<&str>,
+    span: proc_macro2::Span,
+) -> (TokenStream2, TokenStream2) {
     if let Some(id) = id {
-        let id_lit: LitStr = LitStr::new(id, name_lit.span());
+        let id_lit: LitStr = LitStr::new(id, span);
         (
             quote! {
                 .into_resource_root_schema(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
+                    #name_expr,
                     #id_lit,
                     Self::__json_schema_rs_body,
                 )
@@ -1929,7 +2094,7 @@ fn generator_calls(name_lit: &LitStr, id: Option<&str>) -> (TokenStream2, TokenS
             quote! {
                 generator.derived_resource_subschema(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
+                    #name_expr,
                     #id_lit,
                     Self::__json_schema_rs_body,
                 )
@@ -1940,14 +2105,14 @@ fn generator_calls(name_lit: &LitStr, id: Option<&str>) -> (TokenStream2, TokenS
             quote! {
                 .into_named_root_schema(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
+                    #name_expr,
                     Self::__json_schema_rs_body,
                 )
             },
             quote! {
                 generator.named_subschema(
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_lit,
+                    #name_expr,
                     Self::__json_schema_rs_body,
                 )
             },
@@ -1977,7 +2142,7 @@ fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
 /// `enum_schema`, under serde's representation: external, internal (`tag`), adjacent (`tag`
 /// and `content`) or untagged, with `#[serde(untagged)]` variants after the tagged ones.
 fn expand_enum_to_json_schema(
-    name: &Ident,
+    (name, generics): (&Ident, &Generics),
     attrs: &[Attribute],
     data_enum: &syn::DataEnum,
 ) -> SynResult<TokenStream2> {
@@ -2034,7 +2199,7 @@ fn expand_enum_to_json_schema(
             true,
         )?;
         return Ok(named_type_impl(
-            name,
+            (name, generics),
             container.id.as_deref(),
             &body,
             Some(&with_container(&container, &flattened)),
@@ -2074,7 +2239,7 @@ fn expand_enum_to_json_schema(
         &enum_spec_body(name, &variants, &tagging, rule, (fields_rule, denies), true)?,
     ));
     Ok(named_type_impl(
-        name,
+        (name, generics),
         container.id.as_deref(),
         &with_container(&container, &body),
         flattened.as_ref(),
@@ -2228,16 +2393,13 @@ fn enum_flattened_keys_expr(
     }
     let buffered: Vec<TokenStream2> =
         buffered_variant_keys(name, variants, internal_tag, untagged, fields_rule, denies)?;
-    let closures: Vec<TokenStream2> =
-        variant_closures(name, variants, internal_tag, untagged, denies)?;
+    let closures: Vec<TokenStream2> = variant_closures(variants, internal_tag, untagged, denies)?;
     Ok(quote! {
-        static VARIANTS: &[#support::VariantKeys] = &[#(#buffered),*];
-        static CLOSURES: &[#support::VariantClosure] = &[#(#closures),*];
         #support::enum_flattened_keys(
             visiting,
             <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-            VARIANTS,
-            CLOSURES,
+            const { &[#(#buffered),*] },
+            const { &[#(#closures),*] },
         )
     })
 }
@@ -2258,17 +2420,17 @@ fn buffered_variant_tag(
     })
 }
 
-/// The payload type serde reads for the newtype variant field `field` of the enum `name` from a
+/// The payload type serde reads for the newtype variant field `field` from a
 /// buffered copy of the map: an `Option` payload reads as `Some` of its inner type
 /// (`deserialize_option` on a map), and its error is the variant's.
-fn buffered_payload_type(name: &Ident, field: &Field) -> SynResult<Type> {
+fn buffered_payload_type(field: &Field) -> SynResult<Type> {
     let mut ty: Type = schema_type(field)?;
     if field_str_attr(field, "with")?.is_none() {
         while is_option_type(&ty) {
             ty = optional_inner_type(&ty).clone();
         }
     }
-    Ok(replace_self(&ty, name))
+    Ok(ty)
 }
 
 /// The `VariantKeys` of each variant of the enum `name` that serde reads from a buffered copy of
@@ -2310,7 +2472,7 @@ fn buffered_variant_keys(
             Fields::Unnamed(unnamed)
                 if unnamed.unnamed.len() == 1 && !skipped_newtype(variant)? =>
             {
-                let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
+                let ty: Type = buffered_payload_type(&unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantReads::Newtype(
                         <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
@@ -2331,12 +2493,11 @@ fn buffered_variant_keys(
     Ok(found)
 }
 
-/// The `VariantClosure` of each variant of the enum `name` (`deny_unknown_fields` when
+/// The `VariantClosure` of each variant of an enum (`deny_unknown_fields` when
 /// `denies`) that serde reads from a buffered copy of the map: a struct variant rejects the keys
 /// it does not read when the enum denies them, a newtype variant when its payload does, and any
 /// other variant never does.
 fn variant_closures(
-    name: &Ident,
     variants: &[&Variant],
     internal_tag: Option<&str>,
     untagged: bool,
@@ -2351,7 +2512,7 @@ fn variant_closures(
             Fields::Unnamed(unnamed)
                 if reads_copy && unnamed.unnamed.len() == 1 && !skipped_newtype(variant)? =>
             {
-                let ty: Type = buffered_payload_type(name, &unnamed.unnamed[0])?;
+                let ty: Type = buffered_payload_type(&unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantClosure::Newtype(
                         <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
@@ -2375,7 +2536,6 @@ fn variant_object_spec(
     let variant_rule: Option<RenameRule> =
         rename_rule_from_attrs(&variant.attrs, "rename_all")?.or(fields_rule);
     object_spec(
-        name,
         &format!("{name}::{}", variant.ident),
         named.named.iter(),
         variant_rule,
@@ -2406,7 +2566,7 @@ fn enum_spec_body(
                 quote! { #support::VariantShape::SkippedNewtype }
             }
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                let ty: Type = replace_self(&schema_type(&unnamed.unnamed[0])?, name);
+                let ty: Type = schema_type(&unnamed.unnamed[0])?;
                 quote! {
                     #support::VariantShape::Newtype {
                         schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with,
@@ -2417,7 +2577,7 @@ fn enum_spec_body(
             Fields::Unnamed(unnamed) => {
                 let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
                     .into_iter()
-                    .map(|field: &Field| Ok(replace_self(&schema_type(field)?, name)))
+                    .map(schema_type)
                     .collect::<SynResult<Vec<Type>>>()?;
                 quote! {
                     #support::VariantShape::Tuple(&[
@@ -2447,13 +2607,17 @@ fn enum_spec_body(
         });
     }
     Ok(quote! {
-        static SPEC: #support::EnumSpec = #support::EnumSpec {
-            tagging: #tagging,
-            variants: &[#(#specs),*],
-            denies: #denies,
-            flattened: #flattened,
-        };
-        #support::enum_schema(generator, &SPEC)
+        #support::enum_schema(
+            generator,
+            const {
+                &#support::EnumSpec {
+                    tagging: #tagging,
+                    variants: &[#(#specs),*],
+                    denies: #denies,
+                    flattened: #flattened,
+                }
+            },
+        )
     })
 }
 
@@ -2504,11 +2668,10 @@ fn value_enum_body(
     } = container;
     Ok(quote! {
         let _ = generator;
-        static VALUES: &[#support::EnumValue] = &[#(#values),*];
         let (enum_values, const_value): (
             ::core::option::Option<::std::vec::Vec<::serde_json::Value>>,
             ::core::option::Option<::serde_json::Value>,
-        ) = #support::value_enum_keywords(VALUES);
+        ) = #support::value_enum_keywords(const { &[#(#values),*] });
         __json_schema_rs::JsonSchema {
             id: #id_expr,
             type_: #type_expr,
@@ -2548,7 +2711,7 @@ mod tests {
         source.find(needle).expect("needle in source")
     }
 
-    const STRUCT_KEYS: &str = "`crate`, `id`, `title`, `description` or `comment`";
+    const STRUCT_KEYS: &str = "`crate`, `bound`, `id`, `title`, `description` or `comment`";
     const FIELD_KEYS: &str = "`required`, `with`, `schema_with`, `description`, `default`, \
         `deprecated`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, \
         `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items` or \
@@ -2920,8 +3083,8 @@ mod tests {
         let source: &str = "#[json_schema(min_lenght = 1)] struct N(String);";
         let expected: Vec<Located> = vec![(
             "unknown json_schema key `min_lenght` on a newtype struct (did you mean \
-             `min_length`?); expected `crate`, `id`, `title`, `description`, `comment`, \
-             `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
+             `min_length`?); expected `crate`, `bound`, `id`, `title`, `description`, \
+             `comment`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
              `min_length`, `max_length` or `pattern`"
                 .to_string(),
             column(source, "min_lenght"),
@@ -2966,7 +3129,8 @@ mod tests {
         let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
         let expected: Vec<Located> = vec![(
             "unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
-             `crate`, `id`, `title`, `description`, `comment`, `one_of` or `flatten_single_entry`"
+             `crate`, `bound`, `id`, `title`, `description`, `comment`, `one_of` or \
+             `flatten_single_entry`"
                 .to_string(),
             column(source, "oneof"),
         )];
@@ -2986,12 +3150,12 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_type_takes_only_crate() {
+    fn forwarded_type_takes_only_crate_and_bound() {
         let source: &str =
             r#"#[serde(from = "u8")] #[json_schema(crate = "jsr", title = "T")] struct S(u8);"#;
         let expected: Vec<Located> = vec![(
             "json_schema key `title` does not apply to a type with `#[serde(from)]` or \
-             `#[serde(try_from)]`; it applies to structs and enums; expected `crate`"
+             `#[serde(try_from)]`; it applies to structs and enums; expected `crate` or `bound`"
                 .to_string(),
             column(source, "title"),
         )];
@@ -3376,6 +3540,173 @@ mod tests {
             .iter()
             .map(|written: &&str| closest_key(written, &names))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The where clause of the impls the derive emits for `source`.
+    fn derived_where_clause(source: &str) -> String {
+        let input: DeriveInput = syn::parse_str(source).expect("derive input");
+        let generics: syn::Generics = super::bounded_generics(&input).expect("bounds");
+        generics
+            .where_clause
+            .map_or_else(String::new, |clause: syn::WhereClause| {
+                quote::quote!(#clause).to_string()
+            })
+    }
+
+    #[test]
+    fn a_type_without_parameters_has_no_where_clause() {
+        let expected: &str = "";
+        let actual: String = derived_where_clause("struct S { a: u8 }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn each_read_type_parameter_is_bounded_once() {
+        let expected: &str =
+            "where A : __json_schema_rs :: ToJsonSchema , B : __json_schema_rs :: ToJsonSchema";
+        let actual: String =
+            derived_where_clause("struct S<A, B> { a: Vec<A>, b: Option<B>, c: A }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_lifetime_and_a_const_parameter_are_not_bounded() {
+        let expected: &str = "";
+        let actual: String =
+            derived_where_clause("struct S<'a, const N: usize> { a: &'a [u8; N] }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_only_in_phantom_data_is_not_bounded() {
+        let expected: &str = "";
+        let actual: String = derived_where_clause("struct S<T> { a: std::marker::PhantomData<T> }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_beside_phantom_data_is_bounded() {
+        let expected: &str = "where T : __json_schema_rs :: ToJsonSchema";
+        let actual: String = derived_where_clause("struct S<T> { a: PhantomData<T>, b: T }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_of_a_skipped_field_is_not_bounded() {
+        let expected: &str = "";
+        let actual: String =
+            derived_where_clause("struct S<T> { #[serde(skip_deserializing)] a: T }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_of_a_schema_with_field_is_not_bounded() {
+        let expected: &str = "";
+        let actual: String =
+            derived_where_clause(r#"struct S<T> { #[json_schema(schema_with = "f")] a: T }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_with_type_is_bounded_instead_of_the_field_type() {
+        let expected: &str = "where U : __json_schema_rs :: ToJsonSchema";
+        let actual: String =
+            derived_where_clause(r#"struct S<T, U> { #[json_schema(with = "Vec<U>")] a: T }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_of_a_skipped_variant_is_not_bounded() {
+        let expected: &str = "where B : __json_schema_rs :: ToJsonSchema";
+        let actual: String =
+            derived_where_clause("enum E<A, B> { #[serde(skip)] A(A), B { b: B } }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_parameter_of_a_skipped_newtype_variant_field_is_not_bounded() {
+        let expected: &str = "";
+        let actual: String = derived_where_clause("enum E<A> { A(#[serde(skip)] A), B }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_newtype_field_is_bounded_even_when_skipped() {
+        let expected: &str = "where T : __json_schema_rs :: ToJsonSchema";
+        let actual: String = derived_where_clause("struct S<T>(#[serde(skip)] T);");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_forwarded_type_bounds_the_source_type_parameters() {
+        let expected: &str = "where U : __json_schema_rs :: ToJsonSchema";
+        let actual: String =
+            derived_where_clause(r#"#[serde(from = "Vec<U>")] struct S<T, U> { a: T }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_transparent_struct_bounds_only_its_read_field() {
+        let expected: &str = "where T : __json_schema_rs :: ToJsonSchema";
+        let actual: String = derived_where_clause(
+            "#[serde(transparent)] struct S<T, U> { a: T, #[serde(skip)] b: U }",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_associated_type_path_is_bounded_whole() {
+        let expected: &str = "where T :: Item : __json_schema_rs :: ToJsonSchema , < U as Tr > :: Out : __json_schema_rs :: ToJsonSchema";
+        let actual: String =
+            derived_where_clause("struct S<T, U> { a: Vec<T::Item>, b: <U as Tr>::Out }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_existing_where_clause_keeps_its_predicates_first() {
+        let expected: &str = "where T : Copy , T : __json_schema_rs :: ToJsonSchema";
+        let actual: String = derived_where_clause("struct S<T> where T: Copy { a: T }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_bound_attribute_replaces_the_inferred_predicates() {
+        let expected: &str = "where T : Clone";
+        let actual: String =
+            derived_where_clause(r#"#[json_schema(bound = "T: Clone")] struct S<T> { a: T }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_empty_bound_attribute_leaves_no_where_clause() {
+        let expected: &str = "";
+        let actual: String =
+            derived_where_clause(r#"#[json_schema(bound = "")] struct S<T> { a: T }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_bound_that_is_not_where_predicates_is_an_error_at_the_value() {
+        let source: &str = r#"#[json_schema(bound = "T Clone")] struct S<T> { a: T }"#;
+        let expected: Vec<Located> = vec![(
+            "json_schema(bound = \"T Clone\"): expected `:`".to_string(),
+            column(source, r#""T Clone""#),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_bound_on_a_field_is_an_error() {
+        let expected: Option<String> = Some(
+            "json_schema key `bound` does not apply to a field; it applies to structs and enums; \
+             expected "
+                .to_string()
+                + FIELD_KEYS,
+        );
+        let actual: Option<String> =
+            expansion_error(r#"struct S<T> { #[json_schema(bound = "T: Clone")] a: T }"#);
         assert_eq!(expected, actual);
     }
 }

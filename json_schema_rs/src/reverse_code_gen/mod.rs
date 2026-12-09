@@ -32,7 +32,6 @@ use crate::json_schema::{
     opens_embedded_resource,
 };
 use resource_uri::Placed;
-use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Trait for types that can produce a JSON Schema.
@@ -239,7 +238,7 @@ enum TwinOf {
     /// A `from` or `try_from` type with a definition of its own (see
     /// [`SchemaGenerator::forwarded_subschema`]), by [`std::any::type_name`]; its own definition
     /// is in [`Scope::forwarded_definitions`].
-    Forwarded(TypeId, String),
+    Forwarded(&'static str),
     /// A type with `$id` (a resource, or an anchor), whose `$ref` is `partner` and whose body
     /// read strictly, built in the twin's resource without the identifier to compare with the
     /// twin, is the definition `baseline` (see [`SchemaGenerator::buffered_resource_twin`]).
@@ -251,9 +250,8 @@ impl TwinOf {
     /// [`TwinOf::Resource`], whose type always keeps its own `$ref`.
     fn identity(&self) -> Option<DefinitionIdentity> {
         match self {
-            TwinOf::Type(identity) | TwinOf::Forwarded(_, identity) => {
-                Some(DefinitionIdentity::Type(identity.clone()))
-            }
+            TwinOf::Type(identity) => Some(DefinitionIdentity::Type(identity.clone())),
+            TwinOf::Forwarded(identity) => Some(DefinitionIdentity::Type((*identity).to_string())),
             TwinOf::Resource { .. } => None,
         }
     }
@@ -298,7 +296,7 @@ struct Scope {
     tentative_root: Option<usize>,
     /// The `from` and `try_from` types that have a definition of their own (see
     /// [`SchemaGenerator::forwarded_subschema`]), and whether it is read from a buffered copy.
-    forwarded_definitions: BTreeMap<(TypeId, bool), usize>,
+    forwarded_definitions: BTreeMap<(&'static str, bool), usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
     inlined: Vec<InlinedSchema>,
@@ -359,9 +357,9 @@ struct Scope {
 #[derive(Debug, Default)]
 struct Forwarding {
     /// Read as a value ([`ToJsonSchema::json_schema_with`]).
-    values: BTreeSet<TypeId>,
+    values: BTreeSet<&'static str>,
     /// Read from a parent's map ([`ToJsonSchema::json_schema_flattened`]).
-    flattened: BTreeSet<TypeId>,
+    flattened: BTreeSet<&'static str>,
 }
 
 /// What a twin ([`SchemaGenerator::flattened_twin`]) copies: the index of a definition, the
@@ -797,24 +795,23 @@ impl SchemaGenerator {
     ///
     /// A type that holds itself with no named type on the way (`from = "Vec<Self>"`) has a
     /// definition of its own instead (preferred `$defs` key `name`), so the recursion is a `$ref`.
-    fn forwarded_subschema<T: 'static>(
+    fn forwarded_subschema<T: ?Sized>(
         &mut self,
         name: &str,
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let id: TypeId = TypeId::of::<T>();
-        let key: (TypeId, bool) = (id, self.reader == Reader::Buffered);
+        let id: &'static str = std::any::type_name::<T>();
+        let key: (&'static str, bool) = (id, self.reader == Reader::Buffered);
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.forwarded_definitions.get(&key) {
             return ref_schema(provisional_ref(index));
         }
         if !self.forwarding.values.insert(id) {
-            let identity: &str = std::any::type_name::<T>();
             let scope: &mut Scope = self.current_scope();
             let index: usize = if key.1 {
-                scope.push_buffered_twin(TwinOf::Forwarded(id, identity.to_string()), name)
+                scope.push_buffered_twin(TwinOf::Forwarded(id), name)
             } else {
-                scope.push_definition(identity, name)
+                scope.push_definition(id, name)
             };
             scope.forwarded_definitions.insert(key, index);
             return ref_schema(provisional_ref(index));
@@ -831,11 +828,8 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::forwarded_subschema`] where serde reads the type from its parent's own
     /// map. A type that holds itself there reads no object: serde never reaches an end.
-    fn forwarded_flattened<T: 'static>(
-        &mut self,
-        build: fn(&mut Self) -> JsonSchema,
-    ) -> JsonSchema {
-        let id: TypeId = TypeId::of::<T>();
+    fn forwarded_flattened<T: ?Sized>(&mut self, build: fn(&mut Self) -> JsonSchema) -> JsonSchema {
+        let id: &'static str = std::any::type_name::<T>();
         if !self.forwarding.flattened.insert(id) {
             return derive_support::never_schema();
         }
@@ -2254,7 +2248,7 @@ impl Scope {
     fn strict_definition(&self, of: &TwinOf) -> Option<usize> {
         match of {
             TwinOf::Type(schema_id) => self.type_definitions[0].get(schema_id).copied(),
-            TwinOf::Forwarded(id, _) => self.forwarded_definitions.get(&(*id, false)).copied(),
+            TwinOf::Forwarded(id) => self.forwarded_definitions.get(&(*id, false)).copied(),
             TwinOf::Resource { .. } => None,
         }
     }
