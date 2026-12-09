@@ -1196,7 +1196,7 @@ fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
     }
     one_key.extensions.insert(
         "propertyNames".to_string(),
-        serde_json::to_value(&names).unwrap_or(serde_json::Value::Bool(true)),
+        crate::json_schema::to_value_unchecked(&names).unwrap_or(serde_json::Value::Bool(true)),
     );
     JsonSchema {
         any_of: Some(vec![names, Schema::from(one_key)]),
@@ -1302,9 +1302,10 @@ fn rejected_takes(
             let mut not_one: JsonSchema = JsonSchema::default();
             not_one.extensions.insert(
                 "not".to_string(),
-                serde_json::to_value(&exactly_one).unwrap_or(serde_json::Value::Bool(true)),
+                crate::json_schema::to_value_unchecked(&exactly_one)
+                    .unwrap_or(serde_json::Value::Bool(true)),
             );
-            if let Schema::Object(each) = names(&each) {
+            if let Some(each) = names(&each).into_object() {
                 exactly_one.properties = each.properties;
             }
             Some(vec![Schema::from(exactly_one), Schema::from(not_one)])
@@ -1455,7 +1456,7 @@ fn leftover_check(
     let keys: &[&str] = taken_keys.keys;
     let typed = |key: &&str| -> Option<(String, serde_json::Value)> {
         let schema: &Schema = inner.properties.get(*key)?;
-        let value: serde_json::Value = serde_json::to_value(schema).ok()?;
+        let value: serde_json::Value = crate::json_schema::to_value_unchecked(schema).ok()?;
         (!accepts_all(&value)).then(|| ((*key).to_string(), value))
     };
     let mut others: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
@@ -1708,7 +1709,8 @@ fn object_of(
     } else if let Some(unnamed) = unnamed {
         schema.extensions.insert(
             "unevaluatedProperties".to_string(),
-            serde_json::to_value(unnamed).unwrap_or(serde_json::Value::Bool(false)),
+            crate::json_schema::to_value_unchecked(&unnamed)
+                .unwrap_or(serde_json::Value::Bool(false)),
         );
     }
     schema.all_of = (!parts.is_empty()).then_some(parts);
@@ -1828,8 +1830,9 @@ fn take_map_checks(
                 if is_map_check(&check) {
                     return hide_from_map_check(check, &hidden.keys);
                 }
-                let Schema::Object(mut check) = check else {
-                    return check;
+                let mut check: Box<JsonSchema> = match check.into_box() {
+                    Ok(check) => check,
+                    Err(value) => return Schema::Bool(value),
                 };
                 allow_parent_keys(generator, &mut check, hidden);
                 Schema::Object(check)
@@ -1846,7 +1849,7 @@ fn take_map_checks(
 /// keys, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas. It evaluates no property the object
 /// does not name, so it holds of the same object wherever it stands.
 fn is_presence_check(schema: &Schema, named: &BTreeMap<String, Schema>) -> bool {
-    let Ok(value) = serde_json::to_value(schema) else {
+    let Ok(value) = crate::json_schema::to_value_unchecked(schema) else {
         return false;
     };
     let mut stack: Vec<&serde_json::Value> = vec![&value];
@@ -1916,8 +1919,9 @@ fn closure_check<'a>(allowed: impl Iterator<Item = &'a String>) -> Schema {
 /// `check`, a map check (see [`is_map_check`]) of a struct merged into a parent after serde
 /// took the keys `taken`, as a check of the parent: the map never sees those keys either.
 fn hide_from_map_check(check: Schema, taken: &BTreeSet<String>) -> Schema {
-    let Schema::Object(mut check) = check else {
-        return check;
+    let mut check: Box<JsonSchema> = match check.into_box() {
+        Ok(check) => check,
+        Err(value) => return Schema::Bool(value),
     };
     for key in taken {
         check.properties.insert(key.clone(), Schema::Bool(true));
@@ -2048,7 +2052,7 @@ fn merge_unnamed(unnamed: Unnamed, additional: Option<Schema>) -> Unnamed {
         // A closed inner object claims only its own properties.
         Some(Schema::Bool(false)) => unnamed,
         None | Some(Schema::Bool(true)) => open_unless_typed(unnamed),
-        Some(Schema::Object(value)) if *value == JsonSchema::default() => {
+        Some(Schema::Object(ref value)) if **value == JsonSchema::default() => {
             open_unless_typed(unnamed)
         }
         // Every flattened map sees every key no field claims: the values match all.
@@ -2335,7 +2339,7 @@ fn allow_parent_keys(
     }
     let target: Option<SpecVersion> = generator.settings.target().spec_version();
     let mut twins: Vec<(usize, TwinKey)> = Vec::new();
-    let Ok(mut value) = serde_json::to_value(&*schema) else {
+    let Ok(mut value) = crate::json_schema::to_value_unchecked(&*schema) else {
         return;
     };
     allow_keys_in_place(generator, &mut value, hidden, &mut twins);
@@ -2355,7 +2359,7 @@ fn allow_parent_keys(
             );
             refer_to_body(&mut copy, &reference, target);
         }
-        if let Ok(mut value) = serde_json::to_value(&copy) {
+        if let Ok(mut value) = crate::json_schema::to_value_unchecked(&copy) {
             allow_keys_in_place(generator, &mut value, &keys, &mut twins);
             if let Ok(allowed) = serde_json::from_value::<JsonSchema>(value) {
                 copy = allowed;
@@ -3289,20 +3293,20 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
             .as_deref()
             .is_some_and(|reference: &str| generator.names_inlined_resource(reference))
     {
-        let Some(Schema::Object(branch)) = branches.pop() else {
+        let Some(branch) = branches.pop().and_then(Schema::into_object) else {
             unreachable!("matched one object branch");
         };
-        return *branch;
+        return branch;
     }
     if let [Schema::Object(branch)] = branches.as_slice()
         && !untagged_enum
         && branch.one_of.is_some()
     {
         // Every variant is tagged: the branches' own `oneOf` is the enum's.
-        let Some(Schema::Object(branch)) = branches.pop() else {
+        let Some(branch) = branches.pop().and_then(Schema::into_object) else {
             unreachable!("matched one object branch");
         };
-        return *branch;
+        return branch;
     }
     if one_of {
         JsonSchema {
@@ -3310,10 +3314,10 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
             ..JsonSchema::default()
         }
     } else if branches.len() == 1 && !untagged_enum {
-        match branches.pop() {
-            Some(Schema::Object(branch)) => *branch,
-            _ => JsonSchema::default(),
-        }
+        branches
+            .pop()
+            .and_then(Schema::into_object)
+            .unwrap_or_default()
     } else {
         JsonSchema {
             any_of: Some(branches),
@@ -3515,7 +3519,8 @@ fn sequence_schema(items: Vec<JsonSchema>, min_items: usize) -> JsonSchema {
     let prefix: Vec<serde_json::Value> = items
         .into_iter()
         .map(|item: JsonSchema| {
-            serde_json::to_value(Schema::from(item)).unwrap_or(serde_json::Value::Bool(true))
+            crate::json_schema::to_value_unchecked(&Schema::from(item))
+                .unwrap_or(serde_json::Value::Bool(true))
         })
         .collect();
     let len: u64 = u64::try_from(prefix.len()).unwrap_or(u64::MAX);
@@ -4548,7 +4553,7 @@ mod tests {
             .and_then(|parts: Vec<Schema>| parts.into_iter().next());
         // One branch per key, each closed to the other by `allow_parent_keys`.
         let expected: (Option<usize>, bool) = (Some(2), false);
-        let actual: (Option<usize>, bool) = match part {
+        let actual: (Option<usize>, bool) = match &part {
             Some(Schema::Object(part)) => {
                 (part.one_of.as_ref().map(Vec::len), part.any_of.is_some())
             }

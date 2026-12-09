@@ -40,6 +40,7 @@
 //! the node has an `$id`. [`Registry::resolve`] then maps the node's `$ref` (as written) to the
 //! target schema and the scope to carry into it.
 
+use super::depth::check_model_nesting;
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
 use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
 use super::settings::{DialectSettings, JsonSchemaSettings};
@@ -1143,6 +1144,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             if let Some(id) = id {
                 parsed_by_uri.entry(id).or_insert(index);
             }
+            // A document built in code can nest without limit; the walks recurse over it.
+            if let Err(error) = check_model_nesting(document) {
+                errors.push(RegistryError::Parse {
+                    uri: retrieval.to_string(),
+                    reason: error.to_string(),
+                });
+            }
             parsed_documents.push((retrieval, document));
         }
         if let Some(errors) = ErrorList::from_vec(errors) {
@@ -1187,6 +1195,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// registry is returned only when there was none.
     fn build(mut self, root: DocumentRoot<'a>) -> Result<Registry<'a>, RegistryErrors> {
         let base: Uri = self.root_base.clone();
+        // A root built in code can nest without limit; the walks recurse over it.
+        if let Err(error) = check_model_nesting(root.schema_ref()) {
+            return Err(RegistryErrors::new(RegistryError::Parse {
+                uri: base.to_string(),
+                reason: error.to_string(),
+            }));
+        }
         self.add_document(base, root, None, Some(RegistryDocumentKind::Root));
         let root_scope: Scope = self.registry.documents[0].scope;
         for ref_str in std::mem::take(&mut self.entries) {

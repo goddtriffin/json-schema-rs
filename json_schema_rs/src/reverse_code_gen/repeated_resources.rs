@@ -216,8 +216,12 @@ pub(super) fn share_repeated_resources(
     }
     // Only resources at one URI are compared, each tree serialised once: a resource's JSON is
     // read where it sits, not copied, so nested resources cost their depth, not its square.
-    let trees: Vec<Value> = std::iter::once(serde_json::to_value(&*body))
-        .chain(definitions.values().map(serde_json::to_value))
+    let trees: Vec<Value> = std::iter::once(crate::json_schema::to_value_unchecked(&*body))
+        .chain(
+            definitions
+                .values()
+                .map(crate::json_schema::to_value_unchecked),
+        )
         .map(|tree| tree.unwrap_or(Value::Null))
         .collect();
     let same = |a: usize, b: usize| same_resources(&occurrences, &trees, &roots, a, b);

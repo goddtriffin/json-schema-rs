@@ -5,6 +5,8 @@ pub mod dialect;
 pub mod error;
 #[expect(clippy::module_inception)]
 pub mod json_schema;
+mod model_traits;
+pub(crate) use model_traits::to_value_unchecked;
 pub mod registry;
 pub mod retrievers;
 pub mod settings;

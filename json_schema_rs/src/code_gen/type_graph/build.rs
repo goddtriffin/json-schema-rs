@@ -437,9 +437,9 @@ fn parse_raw(value: &Value, dialect: Dialect) -> CodeGenResult<Box<JsonSchema>> 
             reason: e.to_string(),
         }
     })?;
-    match parsed {
-        Schema::Object(schema) => Ok(schema),
-        Schema::Bool(value) => Err(CodeGenError::InvalidSubschema {
+    match parsed.into_box() {
+        Ok(schema) => Ok(schema),
+        Err(value) => Err(CodeGenError::InvalidSubschema {
             reason: format!("expected a schema object, found `{value}`"),
         }),
     }
@@ -576,8 +576,8 @@ fn conversion_keys(settings: &CodeGenSettings) -> CodeGenResult<Vec<(Value, &str
             ));
         }
         match Schema::new_from_serde_value(&conversion.schema, &JsonSchemaSettings::default()) {
-            Ok(Schema::Object(schema)) => {
-                out.push((conversion_key(&schema), conversion.rust_type.as_str()));
+            Ok(Schema::Object(ref schema)) => {
+                out.push((conversion_key(schema), conversion.rust_type.as_str()));
             }
             Ok(Schema::Bool(_)) => problems.push(format!(
                 "conversion schema {} is a boolean schema, not an object",
