@@ -13,9 +13,38 @@ use super::{
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::marker::PhantomData;
+
+/// A preferred `$defs` key, given as a string or built only when a definition is first added,
+/// so a type whose key takes work to build (a generic type's) pays for it once, not at every use.
+pub trait DefinitionName {
+    /// The key.
+    fn definition_name(&self) -> Cow<'_, str>;
+}
+
+impl DefinitionName for &str {
+    fn definition_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<N: DefinitionName + ?Sized> DefinitionName for &N {
+    fn definition_name(&self) -> Cow<'_, str> {
+        (**self).definition_name()
+    }
+}
+
+/// A [`DefinitionName`] built by `F` when a definition is first added.
+pub struct LazyName<F>(pub F);
+
+impl<F: Fn() -> String> DefinitionName for LazyName<F> {
+    fn definition_name(&self) -> Cow<'_, str> {
+        Cow::Owned((self.0)())
+    }
+}
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
@@ -119,7 +148,7 @@ pub fn generic_name(type_name: &str) -> String {
 /// on the way, which gives it a definition of its own.
 pub fn forwarded_schema<T: ?Sized, S: ToJsonSchema>(
     generator: &mut SchemaGenerator,
-    name: &str,
+    name: impl DefinitionName,
 ) -> JsonSchema {
     generator.forwarded_subschema::<T>(name, S::json_schema_with)
 }

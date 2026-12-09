@@ -1954,13 +1954,16 @@ fn per_instantiation(generics: &Generics) -> bool {
     generics.type_params().next().is_some() || generics.const_params().next().is_some()
 }
 
-/// The preferred `$defs` key of the type `name` with `generics`, as a `&str` expression: its
-/// name, or for each instantiation of a generic one its name with its arguments
-/// (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of their own.
+/// The preferred `$defs` key of the type `name` with `generics`, as a `DefinitionName`
+/// expression: its name, or for each instantiation of a generic one its name with its arguments
+/// (`derive_support::generic_name`), so `Page<u8>` and `Page<String>` get keys of their own. The
+/// generic name is built only when a definition is first added.
 fn preferred_name(name: &Ident, generics: &Generics) -> TokenStream2 {
     if per_instantiation(generics) {
         let support: TokenStream2 = support();
-        quote! { &#support::generic_name(::core::any::type_name::<Self>()) }
+        quote! {
+            #support::LazyName(|| #support::generic_name(::core::any::type_name::<Self>()))
+        }
     } else {
         let name_lit: LitStr = LitStr::new(&name.to_string(), name.span());
         quote! { #name_lit }

@@ -573,3 +573,36 @@ fn a_where_clause_is_kept() {
     let actual: Value = document::<Clamped<u8>>();
     assert_eq!(expected, actual);
 }
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Def<T = u8, const N: usize = 3> {
+    bytes: Vec<u8>,
+    #[serde(skip)]
+    marker: PhantomData<T>,
+    #[serde(skip)]
+    length: PhantomData<[u8; N]>,
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct Defaulted {
+    plain: Def,
+    mapped: Page<std::collections::HashMap<String, u8>>,
+}
+
+/// Names come from rustc's `type_name`, which leaves out defaulted generic arguments: `Def<u8, 3>`
+/// is `Def` and `Page<HashMap<String, u8>>` has no `RandomState` in it. Pinned so a change in
+/// rustc fails here.
+#[test]
+fn names_leave_out_defaulted_generic_arguments() {
+    let document: Value = document::<Defaulted>();
+    let mut names: Vec<&str> = document["$defs"]
+        .as_object()
+        .expect("$defs")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(vec!["Def", "Page_for_HashMap_for_String_and_u8"], names);
+}
