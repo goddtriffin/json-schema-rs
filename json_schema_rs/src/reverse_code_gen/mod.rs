@@ -31321,13 +31321,12 @@ mod tests {
     /// a `$schema` below the root.
     #[test]
     fn a_nested_draft_04_resource_with_its_own_schema_keeps_the_standalones_verdicts() {
-        let unrepresentable = |dialect: TargetDialect, keyword: &str| {
-            ReverseCodeGenError::UnrepresentableKeyword {
+        let unrepresentable =
+            |dialect: TargetDialect, keyword: &str| ReverseCodeGenError::UnrepresentableKeyword {
                 dialect,
                 keyword: keyword.to_string(),
                 pointer: "/properties/s/properties/s".to_string(),
-            }
-        };
+            };
         let expected: Vec<Result<Vec<Vec<bool>>, Vec<ReverseCodeGenError>>> = vec![
             Ok(vec![vec![true, false, false]; 3]),
             Err(vec![unrepresentable(TargetDialect::Draft06, "$schema")]),
@@ -32307,5 +32306,4 @@ mod tests {
         let actual: Vec<[serde_json::Value; 2]> = kept_whole_tuple_in_model_and_document();
         assert_eq!(expected, actual);
     }
-
 }
