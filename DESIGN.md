@@ -2988,9 +2988,11 @@ Spec: [2020-12 core §8.2.4](https://json-schema.org/draft/2020-12/draft-bhutton
 
 - **Keyed by identity, never by name.** A named type's identity is `ToJsonSchema::schema_id()`; the derive
   returns `concat!(module_path!(), "::", "Name")`, expanded where the type is defined, so `a::Config` and
-  `b::Config` are two entries. A proc macro sees only the path written at the field, which cannot tell
-  whether `Config` and `crate::a::Config` are one type (schemars uses the same `schema_id` approach). The
-  default `schema_id` (`std::any::type_name`) serves hand-written impls.
+  `b::Config` are two entries. A type with a type or const parameter returns `std::any::type_name::<Self>()`
+  instead, so each instantiation is an entry of its own (`Page<u8>` and `Page<String>`); see *Generic
+  types*. A proc macro sees only the path written at the field, which cannot tell whether `Config` and
+  `crate::a::Config` are one type (schemars uses the same `schema_id` approach). The default `schema_id`
+  (`std::any::type_name`) serves hand-written impls.
 - **Names are assigned in one pass after generation**, because `$ref` strings are emitted while bodies are
   still being built and the full set of identities is known only at the end. `named_subschema` returns a
   provisional `#/$defs/#<index>` (a second `#` is not a valid URI character, so no hand-written `$ref` can
@@ -3865,8 +3867,47 @@ monomorphized one block per field and made the expansion of a wide struct a larg
 build. So the derive emits static data (`FieldSpec`, `EnumSpec`, `ObjectSpec`, value lists; numbers kept as
 written literals) and one call into the non-generic, `#[doc(hidden)]` `reverse_code_gen::derive_support`,
 which applies the attributes at run time. Per-field cost is the constant plus the field type's own
-`json_schema_with`, which exists once per type; compile time grows linearly and only in static data. A
-`static` cannot name `Self`, so `Self` in a field type is replaced by the type's name.
+`json_schema_with`, which exists once per type; compile time grows linearly and only in static data. The
+data is an inline `const { &... }` block, promoted to a static, rather than a named `static`: an item cannot
+use the impl's generic parameters or `Self`, and a const block can, so one shape serves generic and plain
+types alike and a field type keeps `Self` as written.
+
+### Generic types
+
+A struct or enum with type, lifetime or const parameters derives like any other; the impls carry its
+generics and where clause.
+
+- **Bounds are inferred as serde and schemars infer them**: `T: ToJsonSchema` for each type parameter the
+  schema reads, so `Page<T>` with `items: Vec<T>` gets `where T: ToJsonSchema` and `Page<NoSchema>` still
+  works when nothing reads `T`. Read means what the derive calls `json_schema_with` on: a field's type (or
+  its `with` type), a newtype's field, a transparent field, the `from`/`try_from` source. A skipped field or
+  variant, a `schema_with` field, and `PhantomData<T>` add no bound. An associated type (`T::Repr`,
+  `<T as Tr>::Out`) is bounded whole, not its parameter, since `T` itself need not have a schema. Lifetime
+  and const parameters need none.
+- **`#[json_schema(bound = "...")]` replaces the inferred bounds** with the given where predicates (`""`
+  adds none), for what inference gets wrong, such as a hand-written impl that needs no bound on `T`. The
+  derive reads its own attribute only, not `#[serde(bound)]`, as schemars does: serde's bounds are about
+  `Deserialize`, not `ToJsonSchema`.
+- **Identity per instantiation**: `schema_id` is `std::any::type_name::<Self>()`, which names the arguments,
+  so `Page<u8>` and `Page<String>` never share a `$defs` entry and `Page<u8>` used twice is one. Lifetimes
+  are erased in `type_name` (`'_`), matching that they cannot change a schema. A type whose only parameters
+  are lifetimes keeps the `module_path!` identity. schemars builds its id at run time into a
+  `Cow<'static, str>`; here `schema_id` returns `&'static str`, which `type_name` already is, so no
+  allocation or API change is needed. `type_name` is not guaranteed unique, but it includes the full path
+  of each argument, which is what the plain identity relies on too.
+- **Names are schemars-style, using Rust type names**: `Page_for_User`, `Pair_for_u8_and_String`,
+  `Page_for_Page_for_u8`, built at run time from `type_name` by `derive_support::generic_name` (each path
+  cut to its last segment, tuples `Tuple_of_...`, arrays `Array_of_...`, `()` `unit`, lifetimes left out).
+  schemars spells the arguments differently (`Page_for_uint8` where this is `Page_for_u8`). Two
+  instantiations that print the same name (`Page<a::User>`, `Page<b::User>`) are two identities, so the
+  usual collision rule suffixes both. The name is built when a type's definition is first added, not at
+  every use.
+- **Defaulted arguments are not named**: `type_name` leaves out generic arguments that equal their
+  defaults, so `Def<u8, 3>` with defaults `T = u8, N = 3` is plain `Def`, and `Page<HashMap<String, u8>>` is
+  `Page_for_HashMap_for_String_and_u8` because `RandomState` is hidden. A test pins both, so a change in
+  rustc fails loudly.
+- **`from`/`try_from` sources are keyed by `type_name`**, not `TypeId`, so a source type with a lifetime
+  (which `TypeId` cannot take, as it needs `'static`) works.
 
 ### Cost of the finishing passes
 

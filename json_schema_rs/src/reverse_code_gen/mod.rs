@@ -31,8 +31,10 @@ use crate::json_schema::{
     Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition,
     opens_embedded_resource,
 };
+/// A preferred `$defs` key for [`SchemaGenerator`]'s named-subschema methods: any `&str`,
+/// `&String`, `&Cow<str>` or `&Box<str>`.
+pub use derive_support::DefinitionName;
 use resource_uri::Placed;
-use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Trait for types that can produce a JSON Schema.
@@ -239,7 +241,7 @@ enum TwinOf {
     /// A `from` or `try_from` type with a definition of its own (see
     /// [`SchemaGenerator::forwarded_subschema`]), by [`std::any::type_name`]; its own definition
     /// is in [`Scope::forwarded_definitions`].
-    Forwarded(TypeId, String),
+    Forwarded(&'static str),
     /// A type with `$id` (a resource, or an anchor), whose `$ref` is `partner` and whose body
     /// read strictly, built in the twin's resource without the identifier to compare with the
     /// twin, is the definition `baseline` (see [`SchemaGenerator::buffered_resource_twin`]).
@@ -251,9 +253,8 @@ impl TwinOf {
     /// [`TwinOf::Resource`], whose type always keeps its own `$ref`.
     fn identity(&self) -> Option<DefinitionIdentity> {
         match self {
-            TwinOf::Type(identity) | TwinOf::Forwarded(_, identity) => {
-                Some(DefinitionIdentity::Type(identity.clone()))
-            }
+            TwinOf::Type(identity) => Some(DefinitionIdentity::Type(identity.clone())),
+            TwinOf::Forwarded(identity) => Some(DefinitionIdentity::Type((*identity).to_string())),
             TwinOf::Resource { .. } => None,
         }
     }
@@ -298,7 +299,7 @@ struct Scope {
     tentative_root: Option<usize>,
     /// The `from` and `try_from` types that have a definition of their own (see
     /// [`SchemaGenerator::forwarded_subschema`]), and whether it is read from a buffered copy.
-    forwarded_definitions: BTreeMap<(TypeId, bool), usize>,
+    forwarded_definitions: BTreeMap<(&'static str, bool), usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
     inlined: Vec<InlinedSchema>,
@@ -359,9 +360,9 @@ struct Scope {
 #[derive(Debug, Default)]
 struct Forwarding {
     /// Read as a value ([`ToJsonSchema::json_schema_with`]).
-    values: BTreeSet<TypeId>,
+    values: BTreeSet<&'static str>,
     /// Read from a parent's map ([`ToJsonSchema::json_schema_flattened`]).
-    flattened: BTreeSet<TypeId>,
+    flattened: BTreeSet<&'static str>,
 }
 
 /// What a twin ([`SchemaGenerator::flattened_twin`]) copies: the index of a definition, the
@@ -567,7 +568,7 @@ impl SchemaGenerator {
     pub fn named_subschema(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let inline: bool = self.settings.inline_subschemas;
@@ -576,10 +577,14 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::named_subschema`], writing the body where it is used only when
     /// `inline`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     fn named_subschema_inlined(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         inline: bool,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
@@ -600,9 +605,12 @@ impl SchemaGenerator {
             index
         } else {
             let index: usize = if reader == Reader::Buffered {
-                scope.push_buffered_twin(TwinOf::Type(schema_id.to_string()), name)
+                scope.push_buffered_twin(
+                    TwinOf::Type(schema_id.to_string()),
+                    &name.definition_name(),
+                )
             } else {
-                scope.push_type_definition(schema_id, name)
+                scope.push_type_definition(schema_id, &name.definition_name())
             };
             scope.pending.insert(index);
             let built_within: Option<usize> = self.built_within;
@@ -633,10 +641,14 @@ impl SchemaGenerator {
     /// When the type is already being built or inlined (a type that flattens itself), this is
     /// `fallback` (the type's `$ref`) instead, so building always ends. A body that holds no such
     /// `$ref` is the same at every use, and is built once per resource.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn inline_named(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         inline: impl FnOnce(&mut Self) -> JsonSchema,
         fallback: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
@@ -652,7 +664,7 @@ impl SchemaGenerator {
             .get(schema_id)
             .cloned()
         {
-            self.inlined_name = Some(name.to_string());
+            self.inlined_name = Some(name.definition_name().into_owned());
             return body;
         }
         let scope: &Scope = self.resource_scopes.last().unwrap_or(&self.document);
@@ -676,7 +688,7 @@ impl SchemaGenerator {
         if let Some(reentered) = reentered {
             let schema: JsonSchema = fallback(self);
             self.depends_on(reentered);
-            self.inlined_name = Some(name.to_string());
+            self.inlined_name = Some(name.definition_name().into_owned());
             return schema;
         }
         let depth: usize = self.inlining.len();
@@ -690,7 +702,7 @@ impl SchemaGenerator {
         if let Some(outside) = outside {
             self.depends_on(outside);
         }
-        self.inlined_name = Some(name.to_string());
+        self.inlined_name = Some(name.definition_name().into_owned());
         body
     }
 
@@ -797,24 +809,27 @@ impl SchemaGenerator {
     ///
     /// A type that holds itself with no named type on the way (`from = "Vec<Self>"`) has a
     /// definition of its own instead (preferred `$defs` key `name`), so the recursion is a `$ref`.
-    fn forwarded_subschema<T: 'static>(
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
+    fn forwarded_subschema<T: ?Sized>(
         &mut self,
-        name: &str,
+        name: impl DefinitionName,
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
-        let id: TypeId = TypeId::of::<T>();
-        let key: (TypeId, bool) = (id, self.reader == Reader::Buffered);
+        let id: &'static str = std::any::type_name::<T>();
+        let key: (&'static str, bool) = (id, self.reader == Reader::Buffered);
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.forwarded_definitions.get(&key) {
             return ref_schema(provisional_ref(index));
         }
         if !self.forwarding.values.insert(id) {
-            let identity: &str = std::any::type_name::<T>();
             let scope: &mut Scope = self.current_scope();
             let index: usize = if key.1 {
-                scope.push_buffered_twin(TwinOf::Forwarded(id, identity.to_string()), name)
+                scope.push_buffered_twin(TwinOf::Forwarded(id), &name.definition_name())
             } else {
-                scope.push_definition(identity, name)
+                scope.push_definition(id, &name.definition_name())
             };
             scope.forwarded_definitions.insert(key, index);
             return ref_schema(provisional_ref(index));
@@ -831,11 +846,8 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::forwarded_subschema`] where serde reads the type from its parent's own
     /// map. A type that holds itself there reads no object: serde never reaches an end.
-    fn forwarded_flattened<T: 'static>(
-        &mut self,
-        build: fn(&mut Self) -> JsonSchema,
-    ) -> JsonSchema {
-        let id: TypeId = TypeId::of::<T>();
+    fn forwarded_flattened<T: ?Sized>(&mut self, build: fn(&mut Self) -> JsonSchema) -> JsonSchema {
+        let id: &'static str = std::any::type_name::<T>();
         if !self.forwarding.flattened.insert(id) {
             return derive_support::never_schema();
         }
@@ -867,7 +879,7 @@ impl SchemaGenerator {
     pub fn resource_subschema(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         id: &str,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
@@ -887,12 +899,13 @@ impl SchemaGenerator {
     pub fn derived_resource_subschema(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         id: &str,
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let buffered: bool = self.reader == Reader::Buffered;
-        let strict: JsonSchema = self.resource_subschema(schema_id, name, id, build);
+        let strict: JsonSchema =
+            self.resource_subschema(schema_id, derive_support::ByRef(&name), id, build);
         if !buffered {
             return strict;
         }
@@ -915,10 +928,14 @@ impl SchemaGenerator {
     /// own. A kept twin that would declare an anchor the current resource already declares
     /// falls back to `partner` ([`Scope::fall_back_on_clashing_anchors`]). Errors building the
     /// copies reports are dropped: the strict build has reported each once already.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     fn buffered_resource_twin(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         partner: String,
         build: fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
@@ -930,8 +947,9 @@ impl SchemaGenerator {
             return ref_schema(provisional_ref(index));
         }
         let first_copy: usize = scope.definitions.len();
-        let twin: usize = scope.push_buffered_twin(TwinOf::Type(schema_id.to_string()), name);
-        let baseline: usize = scope.push_definition_twin(name);
+        let name: std::borrow::Cow<'_, str> = name.definition_name();
+        let twin: usize = scope.push_buffered_twin(TwinOf::Type(schema_id.to_string()), &name);
+        let baseline: usize = scope.push_definition_twin(&name);
         if parse_resource_ref(&partner).is_some() {
             scope.kept_resource_refs.insert(twin, partner.clone());
         }
@@ -963,7 +981,7 @@ impl SchemaGenerator {
     fn strict_resource_subschema(
         &mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         id: &str,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
@@ -977,7 +995,7 @@ impl SchemaGenerator {
             return self.named_subschema_inlined(schema_id, name, false, build);
         }
 
-        let index: usize = self.push_resource(schema_id, name, id);
+        let index: usize = self.push_resource(schema_id, &name.definition_name(), id);
         self.resource_scopes.push(Scope {
             resource: Some(schema_id.to_string()),
             ..Scope::default()
@@ -1001,15 +1019,21 @@ impl SchemaGenerator {
     /// # Errors
     ///
     /// See [`SchemaGenerator::into_root_schema`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn into_named_root_schema(
         mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> GeneratedSchemaResult {
         let index: usize = match self.document.type_definitions[0].get(schema_id) {
             Some(&index) => index,
-            None => self.document.push_type_definition(schema_id, name),
+            None => self
+                .document
+                .push_type_definition(schema_id, &name.definition_name()),
         };
         self.document.pending.insert(index);
         let body: JsonSchema = build(&mut self);
@@ -1034,16 +1058,20 @@ impl SchemaGenerator {
     /// # Errors
     ///
     /// See [`SchemaGenerator::into_root_schema`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
+    )]
     pub fn into_resource_root_schema(
         mut self,
         schema_id: &str,
-        name: &str,
+        name: impl DefinitionName,
         id: &str,
         build: impl FnOnce(&mut Self) -> JsonSchema,
     ) -> GeneratedSchemaResult {
         self.document.resource = Some(schema_id.to_string());
         if resource_uri::starts_resource(id) {
-            self.root_resource = Some(self.push_resource(schema_id, name, id));
+            self.root_resource = Some(self.push_resource(schema_id, &name.definition_name(), id));
         }
         let body: JsonSchema = build(&mut self);
         self.into_root_schema(body)
@@ -2254,7 +2282,7 @@ impl Scope {
     fn strict_definition(&self, of: &TwinOf) -> Option<usize> {
         match of {
             TwinOf::Type(schema_id) => self.type_definitions[0].get(schema_id).copied(),
-            TwinOf::Forwarded(id, _) => self.forwarded_definitions.get(&(*id, false)).copied(),
+            TwinOf::Forwarded(id) => self.forwarded_definitions.get(&(*id, false)).copied(),
             TwinOf::Resource { .. } => None,
         }
     }

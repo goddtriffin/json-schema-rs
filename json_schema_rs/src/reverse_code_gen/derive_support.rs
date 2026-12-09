@@ -13,9 +13,41 @@ use super::{
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::marker::PhantomData;
+
+/// A preferred `$defs` key, given as a string or built only when a definition is first added,
+/// so a type whose key takes work to build (a generic type's) pays for it once, not at every use.
+pub trait DefinitionName {
+    /// The key.
+    fn definition_name(&self) -> Cow<'_, str>;
+}
+
+impl<T: AsRef<str> + ?Sized> DefinitionName for &T {
+    fn definition_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed((**self).as_ref())
+    }
+}
+
+/// A borrowed [`DefinitionName`], to pass one on without moving it.
+pub(super) struct ByRef<'a, N: ?Sized>(pub(super) &'a N);
+
+impl<N: DefinitionName + ?Sized> DefinitionName for ByRef<'_, N> {
+    fn definition_name(&self) -> Cow<'_, str> {
+        self.0.definition_name()
+    }
+}
+
+/// A [`DefinitionName`] built by `F` when a definition is first added.
+pub struct LazyName<F>(pub F);
+
+impl<F: Fn() -> String> DefinitionName for LazyName<F> {
+    fn definition_name(&self) -> Cow<'_, str> {
+        Cow::Owned((self.0)())
+    }
+}
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
@@ -59,18 +91,73 @@ pub fn standalone_schema<T: ToJsonSchema + ?Sized>() -> ReverseCodeGenResult {
     function()
 }
 
+/// The preferred `$defs` key of one instantiation of a derived generic type, from its
+/// [`std::any::type_name`]: each path is cut to its last segment, and the arguments are spelled
+/// out as schemars spells them (`Page<User>` is `Page_for_User`, `Pair<A, B>` is
+/// `Pair_for_A_and_B`); a tuple is `Tuple_of_...`, `()` is `unit`, an array or slice is
+/// `Array_of_...`, and lifetimes (`'_`) are left out. Two instantiations whose keys collide
+/// still get separate definitions, suffixed as any shared name is.
+#[must_use]
+pub fn generic_name(type_name: &str) -> String {
+    let mut name: String = String::new();
+    let mut word: String = String::new();
+    let mut chars = type_name.chars().peekable();
+    // Appends `word` (an identifier or a number) to `name`, apart from a word just before it.
+    let flush = |name: &mut String, word: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        if name.ends_with(|c: char| c.is_alphanumeric()) {
+            name.push('_');
+        }
+        name.push_str(word);
+        word.clear();
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            _ if c.is_alphanumeric() || c == '_' => word.push(c),
+            // A path separator: only the last segment is kept.
+            ':' => word.clear(),
+            // A lifetime, and the comma after it.
+            '\'' if chars.peek() == Some(&'_') => {
+                chars.next();
+                if chars.peek() == Some(&',') {
+                    chars.next();
+                }
+            }
+            _ => {
+                flush(&mut name, &mut word);
+                match c {
+                    '<' => name.push_str("_for_"),
+                    ',' | ';' => name.push_str("_and_"),
+                    '(' if chars.peek() == Some(&')') => {
+                        chars.next();
+                        word.push_str("unit");
+                        flush(&mut name, &mut word);
+                    }
+                    '(' => name.push_str("Tuple_of_"),
+                    '[' => name.push_str("Array_of_"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    flush(&mut name, &mut word);
+    name
+}
+
 /// The `json_schema_with` of the type `T`, derived with the name `name`, that serde reads as `S`
 /// (`#[serde(from = "S")]`, `try_from`): `S`'s schema, unless `T` holds itself with no named type
 /// on the way, which gives it a definition of its own.
-pub fn forwarded_schema<T: 'static, S: ToJsonSchema>(
+pub fn forwarded_schema<T: ?Sized, S: ToJsonSchema>(
     generator: &mut SchemaGenerator,
-    name: &str,
+    name: impl DefinitionName,
 ) -> JsonSchema {
     generator.forwarded_subschema::<T>(name, S::json_schema_with)
 }
 
 /// The `json_schema_flattened` of the type `T` that serde reads as `S`.
-pub fn forwarded_flattened<T: 'static, S: ToJsonSchema>(
+pub fn forwarded_flattened<T: ?Sized, S: ToJsonSchema>(
     generator: &mut SchemaGenerator,
 ) -> JsonSchema {
     generator.forwarded_flattened::<T>(S::json_schema_flattened)
@@ -3689,7 +3776,7 @@ mod tests {
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
         NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
         VariantShape, any_variant_key, buffered_external_payload, doc_description,
-        enum_flattened_keys, is_presence_check, no_keys, no_keys_of_an_option,
+        enum_flattened_keys, generic_name, is_presence_check, no_keys, no_keys_of_an_option,
         object_flattened_keys, object_properties, object_schema, positional_schema, unit_schema,
         unit_struct_schema, value_enum_keywords,
     };
@@ -3697,6 +3784,72 @@ mod tests {
     use crate::reverse_code_gen::Reader;
     use crate::reverse_code_gen::{SchemaGenerator, TargetDialect};
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// `generic_name` of each `type_name`.
+    fn generic_names(type_names: &[&str]) -> Vec<String> {
+        type_names
+            .iter()
+            .map(|type_name: &&str| generic_name(type_name))
+            .collect()
+    }
+
+    #[test]
+    fn generic_name_keeps_the_last_segment_of_each_path() {
+        let expected: Vec<String> = vec![
+            "Page_for_User".to_string(),
+            "Page_for_Page_for_u8".to_string(),
+        ];
+        let actual: Vec<String> = generic_names(&[
+            "my_crate::Page<my_crate::models::User>",
+            "my_crate::Page<my_crate::Page<u8>>",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn generic_name_joins_arguments_with_and() {
+        let expected: Vec<String> = vec![
+            "Pair_for_u8_and_String".to_string(),
+            "Fixed_for_u8_and_3".to_string(),
+        ];
+        let actual: Vec<String> =
+            generic_names(&["a::Pair<u8, alloc::string::String>", "a::Fixed<u8, 3>"]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn generic_name_leaves_out_lifetimes() {
+        let expected: Vec<String> = vec![
+            "Labelled_for_u8".to_string(),
+            "Labelled_for_u8_and_bool".to_string(),
+            "Labelled_for_str".to_string(),
+        ];
+        let actual: Vec<String> = generic_names(&[
+            "a::Labelled<'_, u8>",
+            "a::Labelled<'_, '_, u8, bool>",
+            "a::Labelled<'_, &str>",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn generic_name_spells_out_tuples_units_and_arrays() {
+        let expected: Vec<String> = vec![
+            "T_for_Tuple_of_u8_and_bool".to_string(),
+            "T_for_unit".to_string(),
+            "T_for_Array_of_u8_and_4".to_string(),
+            "T_for_Array_of_u8".to_string(),
+            "T_for_dyn_Tr".to_string(),
+        ];
+        let actual: Vec<String> = generic_names(&[
+            "a::T<(u8, bool)>",
+            "a::T<()>",
+            "a::T<[u8; 4]>",
+            "a::T<&[u8]>",
+            "a::T<dyn a::Tr>",
+        ]);
+        assert_eq!(expected, actual);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

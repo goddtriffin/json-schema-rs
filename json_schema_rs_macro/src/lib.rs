@@ -92,10 +92,14 @@
 //! It describes the type as serde deserializes it, naming properties and enum values as serde
 //! does (`#[serde(rename = "...")]` on a field or variant, else its name under the container's
 //! `#[serde(rename_all = "...")]`). `#[json_schema(...)]` on the container sets its `title`,
-//! `description` (else the doc comments), `comment` and `id`, and `crate`, the library's path
-//! (default `::json_schema_rs`). A key the derive does not take where it is written (on the
-//! container, a field or a variant), a key given twice, or a value of the wrong type is a compile
-//! error at that key or value, which lists the keys that position takes and suggests the nearest.
+//! `description` (else the doc comments), `comment` and `id`, `crate`, the library's path
+//! (default `::json_schema_rs`), and `bound`, where predicates that replace the inferred `T:
+//! ToJsonSchema` bounds of a generic type (each type parameter the schema reads; a skipped field, a
+//! `schema_with` field or `PhantomData<T>` reads none). Each instantiation of a generic type is a
+//! definition of its own, named schemars-style, using Rust type names (`Page_for_User`). A key the
+//! derive does not take where it is written (on the container, a field or a variant), a key given
+//! twice, or a value of the wrong type is a compile error at that key or value, which lists the
+//! keys that position takes and suggests the nearest.
 
 mod derive;
 mod deserialize;
