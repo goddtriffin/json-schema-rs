@@ -2801,7 +2801,9 @@ from it.
   aliases: their constraints make them [constrained newtypes](#constrained-newtypes), and otherwise the Rust type
   holds exactly what the schema allows.
 - **Unions deserialize by validation.** An `anyOf` / `oneOf` union buffers the value once and returns the first
-  variant, in order, whose target the value satisfies and that deserializes. `anyOf` evaluates lazily; `oneOf`
+  variant, in order, whose target the value satisfies and that deserializes. A variant's target is its branch's
+  location, not that of the type inside its `Option`: a nullable branch (`anyOf: [X, {"type": "null"}]`) reads as
+  `Option<X>`, and X's location rejects the `null` the branch accepts. `anyOf` evaluates lazily; `oneOf`
   evaluates every variant (stopping at a second match) unless read trusted. With no fit, the error holds the
   union's own validation errors. `type`-array unions (and every union with the setting off) use
   `deserialize_untagged!` instead: their variants hold different JSON types, so first match is exact.

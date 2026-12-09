@@ -1,13 +1,14 @@
 //! Integration test: `json_schema_to_rust!` with unions: an `anyOf` of `$ref` branches and a
-//! string, a `const`-discriminated `oneOf`, a nullable `anyOf`, and a type array. Instances
-//! deserialize from the bare JSON value.
+//! string, a `const`-discriminated `oneOf`, a nullable `anyOf`, a type array, and a `oneOf`
+//! whose branch is a nullable `anyOf`. Instances deserialize from the bare JSON value.
 
 use json_schema_rs_macro::json_schema_to_rust;
 
 json_schema_to_rust!(
     r##"{"$defs":{"Cat":{"type":"object","properties":{"meow":{"type":"boolean"}},"required":["meow"],"additionalProperties":false},"Dog":{"type":"object","properties":{"bark":{"type":"integer"}},"required":["bark"],"additionalProperties":false}},"type":"object","properties":{"pets":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"},{"type":"string"}]}}},"required":["pets"]}"##,
     r#"{"type":"object","properties":{"shapes":{"type":"array","items":{"oneOf":[{"title":"Circle","type":"object","properties":{"kind":{"const":"circle"},"radius":{"type":"number"}},"required":["kind","radius"]},{"title":"Square","type":"object","properties":{"kind":{"const":"square"},"side":{"type":"number"}},"required":["kind","side"]}]}}},"required":["shapes"]}"#,
-    r#"{"type":"object","properties":{"label":{"anyOf":[{"type":"string"},{"type":"null"}]},"amount":{"type":["integer","number"]}},"required":["label","amount"]}"#
+    r#"{"type":"object","properties":{"label":{"anyOf":[{"type":"string"},{"type":"null"}]},"amount":{"type":["integer","number"]}},"required":["label","amount"]}"#,
+    r#"{"type":"object","properties":{"p":{"oneOf":[{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]},{"type":"string"}]}},"required":["p"]}"#
 );
 
 #[test]
@@ -78,6 +79,42 @@ fn nullable_anyof_is_option_and_type_array_is_union() {
         text_label.label.clone(),
         kind(&text_label.amount),
     );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn nullable_oneof_branch_reads_null_objects_and_strings() {
+    let parse = |json: &str| -> (Option<schema_3::POneOf>, Option<schema_3::POneOf>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<schema_3::Root>(json)
+                .ok()
+                .map(|root| root.p),
+            schema_3::Root::try_from(value).ok().map(|root| root.p),
+        )
+    };
+    let object = || -> Option<schema_3::POneOf> {
+        Some(schema_3::POneOf::Variant0(Some(schema_3::PVariant0 {
+            a: "x".to_string(),
+            additional: std::collections::BTreeMap::new(),
+        })))
+    };
+    let string = || -> Option<schema_3::POneOf> { Some(schema_3::POneOf::String("s".to_string())) };
+    let expected: [(Option<schema_3::POneOf>, Option<schema_3::POneOf>); 4] = [
+        (
+            Some(schema_3::POneOf::Variant0(None)),
+            Some(schema_3::POneOf::Variant0(None)),
+        ),
+        (object(), object()),
+        (string(), string()),
+        (None, None),
+    ];
+    let actual: [(Option<schema_3::POneOf>, Option<schema_3::POneOf>); 4] = [
+        parse(r#"{"p":null}"#),
+        parse(r#"{"p":{"a":"x"}}"#),
+        parse(r#"{"p":"s"}"#),
+        parse(r#"{"p":1}"#),
+    ];
     assert_eq!(expected, actual);
 }
 
