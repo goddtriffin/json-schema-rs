@@ -1,4 +1,4 @@
-//! Derive macro for `serde::Deserialize` on the structs codegen emits. The expansion is a map
+//! Derive macro for `serde::Deserialize` on the structs and string enums codegen emits. The expansion is a map
 //! visitor whose code grows linearly with the struct's fields: every field reads through one
 //! call to the shared generic `json_schema_rs::generated_serde::__private::read_field` (a
 //! constrained newtype field, or an `Option` of one, to the shared reader of its raw value, picked
@@ -109,14 +109,15 @@ fn field_spec(field: &syn::Field, errors: &mut Option<Error>) -> FieldSpec {
     spec
 }
 
-/// The `#[derive(Deserialize)]` expansion for a struct with named fields.
+/// The `#[derive(Deserialize)]` expansion for a struct with named fields or an enum of unit
+/// variants.
 pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
     let name: &Ident = &input.ident;
     let mut errors: Option<Error> = None;
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
         push_error(
             &mut errors,
-            Error::new(input.generics.span(), "generic structs are unsupported"),
+            Error::new(input.generics.span(), "generic types are unsupported"),
         );
     }
     let named = match &input.data {
@@ -124,12 +125,16 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
             Fields::Named(named) => Some(named),
             Fields::Unnamed(_) | Fields::Unit => None,
         },
-        Data::Enum(_) | Data::Union(_) => None,
+        Data::Enum(data) => return expand_string_enum(input, data, errors),
+        Data::Union(_) => None,
     };
     let Some(named) = named else {
         push_error(
             &mut errors,
-            Error::new(name.span(), "only structs with named fields are supported"),
+            Error::new(
+                name.span(),
+                "only structs with named fields and enums of unit variants are supported",
+            ),
         );
         return Err(errors.expect("an error"));
     };
@@ -195,6 +200,141 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
     }
     let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
     Ok(render(&krate, name, deny, &fields, flatten))
+}
+
+/// The expansion for an enum of unit variants, each read from its serde name (`rename`, else its
+/// name under the container's `rename_all`) as a JSON string, and from nothing else: serde's
+/// derive also reads an externally tagged unit variant from `{"Name": null}`, which a string
+/// enum's schema rejects. Why: DESIGN.md, *Codegen*, string enums. `errors` are those found so
+/// far.
+fn expand_string_enum(
+    input: &DeriveInput,
+    data: &syn::DataEnum,
+    mut errors: Option<Error>,
+) -> SynResult<TokenStream2> {
+    let name: &Ident = &input.ident;
+    let mut rule: Option<RenameRule> = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename_all") {
+                let lit: LitStr = meta.value()?.parse()?;
+                rule = Some(rename_rule_from_lit(&lit)?);
+                Ok(())
+            } else {
+                Err(meta.error("unsupported serde container attribute"))
+            }
+        });
+        if let Err(error) = parsed {
+            push_error(&mut errors, error);
+        }
+    }
+    let mut variants: Vec<(&Ident, String)> = Vec::with_capacity(data.variants.len());
+    for variant in &data.variants {
+        if !matches!(variant.fields, Fields::Unit) {
+            push_error(
+                &mut errors,
+                Error::new(variant.span(), "only unit variants are supported"),
+            );
+        }
+        let mut serde_name: Option<String> = None;
+        for attr in variant.attrs.iter().filter(|a| a.path().is_ident("serde")) {
+            let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("rename") {
+                    let lit: LitStr = meta.value()?.parse()?;
+                    serde_name = Some(lit.value());
+                    Ok(())
+                } else {
+                    Err(meta.error("unsupported serde variant attribute"))
+                }
+            });
+            if let Err(error) = parsed {
+                push_error(&mut errors, error);
+            }
+        }
+        let serde_name: String = serde_name.unwrap_or_else(|| {
+            let own: String = variant.ident.unraw().to_string();
+            match rule {
+                Some(rule) => rule.apply_to_variant(&own),
+                None => own,
+            }
+        });
+        if let Some((earlier, _)) = variants.iter().find(|(_, n)| *n == serde_name) {
+            push_error(
+                &mut errors,
+                Error::new(
+                    variant.span(),
+                    format!("name \"{serde_name}\" is also variant `{earlier}`'s"),
+                ),
+            );
+        }
+        variants.push((&variant.ident, serde_name));
+    }
+    if let Some(errors) = errors {
+        return Err(errors);
+    }
+    let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
+    Ok(render_string_enum(&krate, name, &variants))
+}
+
+/// The impl for the checked enum `name`, whose `variants` are each a unit variant and its serde
+/// name.
+fn render_string_enum(
+    krate: &syn::Path,
+    name: &Ident,
+    variants: &[(&Ident, String)],
+) -> TokenStream2 {
+    let private: TokenStream2 = quote! { #krate::generated_serde::__private };
+    let expecting: String = format!("enum {name}");
+    let names: Vec<&str> = variants.iter().map(|(_, n)| n.as_str()).collect();
+    let idents: Vec<&Ident> = variants.iter().map(|(ident, _)| *ident).collect();
+    quote! {
+        // A deprecated type or variant is still read, as serde's derive does.
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl<'de> ::serde::Deserialize<'de> for #name {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(
+                __deserializer: __D,
+            ) -> ::core::result::Result<Self, __D::Error> {
+                const __VARIANTS: &[&str] = &[#(#names),*];
+
+                // The variant a name reads as. Not generic, so the names are matched in one
+                // function that every input format's visitor shares.
+                fn __variant(__name: &str) -> ::core::option::Option<#name> {
+                    match __name {
+                        #(#names => ::core::option::Option::Some(#name::#idents),)*
+                        _ => ::core::option::Option::None,
+                    }
+                }
+
+                struct __Visitor;
+
+                impl<'de> ::serde::de::Visitor<'de> for __Visitor {
+                    type Value = #name;
+
+                    fn expecting(
+                        &self,
+                        __formatter: &mut ::core::fmt::Formatter<'_>,
+                    ) -> ::core::fmt::Result {
+                        __formatter.write_str(#expecting)
+                    }
+
+                    fn visit_str<__E: ::serde::de::Error>(
+                        self,
+                        __value: &str,
+                    ) -> ::core::result::Result<#name, __E> {
+                        match __variant(__value) {
+                            ::core::option::Option::Some(__read) => ::core::result::Result::Ok(__read),
+                            ::core::option::Option::None => ::core::result::Result::Err(
+                                #private::unknown_variant(__value, __VARIANTS),
+                            ),
+                        }
+                    }
+                }
+
+                ::serde::Deserializer::deserialize_str(__deserializer, __Visitor)
+            }
+        }
+    }
 }
 
 /// The tokens one field contributes to the impl.
@@ -621,7 +761,7 @@ mod tests {
     #[test]
     fn generic_struct_is_an_error() {
         let expected: Vec<(String, usize, usize)> =
-            vec![("generic structs are unsupported".to_string(), 1, 8)];
+            vec![("generic types are unsupported".to_string(), 1, 8)];
         let actual: Vec<(String, usize, usize)> = derive_errors("struct S<T> { a: T }");
         assert_eq!(expected, actual);
     }
@@ -629,7 +769,7 @@ mod tests {
     #[test]
     fn tuple_struct_is_an_error() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "only structs with named fields are supported".to_string(),
+            "only structs with named fields and enums of unit variants are supported".to_string(),
             1,
             7,
         )];
@@ -638,13 +778,57 @@ mod tests {
     }
 
     #[test]
-    fn enum_is_an_error() {
-        let expected: Vec<(String, usize, usize)> = vec![(
-            "only structs with named fields are supported".to_string(),
-            1,
-            5,
-        )];
-        let actual: Vec<(String, usize, usize)> = derive_errors("enum E { A }");
+    fn unit_enum_expands() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = derive_errors(
+            r#"#[serde(rename_all = "lowercase")] enum E { A, #[serde(rename = "b-b")] B, r#C }"#,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn empty_enum_expands() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = derive_errors("enum E {}");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_with_payload_variants_is_an_error_at_each() {
+        let expected: Vec<(String, usize, usize)> = vec![
+            ("only unit variants are supported".to_string(), 1, 12),
+            ("only unit variants are supported".to_string(), 1, 19),
+        ];
+        let actual: Vec<(String, usize, usize)> = derive_errors("enum E { A, B(u8), C { x: u8 } }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn generic_enum_is_an_error() {
+        let expected: Vec<(String, usize, usize)> =
+            vec![("generic types are unsupported".to_string(), 1, 6)];
+        let actual: Vec<(String, usize, usize)> = derive_errors("enum E<T> { A }");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unsupported_enum_attributes_are_errors_at_their_span() {
+        let expected: Vec<(String, usize, usize)> = vec![
+            ("unsupported serde container attribute".to_string(), 1, 8),
+            ("unsupported serde variant attribute".to_string(), 1, 47),
+        ];
+        let actual: Vec<(String, usize, usize)> =
+            derive_errors(r#"#[serde(deny_unknown_fields)] enum E { #[serde(alias = "x")] A }"#);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn repeated_variant_name_is_an_error() {
+        let expected: Vec<(String, usize, usize)> =
+            vec![("name \"a\" is also variant `A`'s".to_string(), 1, 47)];
+        let actual: Vec<(String, usize, usize)> = derive_errors(
+            r#"#[serde(rename_all = "lowercase")] enum E { A, #[serde(rename = "a")] B }"#,
+        );
         assert_eq!(expected, actual);
     }
 
