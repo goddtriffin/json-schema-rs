@@ -40,7 +40,7 @@
 //! the node has an `$id`. [`Registry::resolve`] then maps the node's `$ref` (as written) to the
 //! target schema and the scope to carry into it.
 
-use super::depth::check_model_nesting;
+use super::depth::{SCHEMA_NESTING_LIMIT, check_model_nesting, schema_fits, value_fits};
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
 use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
 use super::settings::{DialectSettings, JsonSchemaSettings};
@@ -1095,6 +1095,9 @@ struct Builder<'a, 'b> {
     entries: Vec<String>,
     /// See [`RegistryBuilder::vocabulary`].
     vocabularies: Vec<String>,
+    /// The error of a model document (one the caller built, so the parser did not bound it)
+    /// that nests past the limit; building stops at it. See [`Builder::add_document`].
+    too_deep: Option<RegistryError>,
 }
 
 impl<'a, 'b: 'a> Builder<'a, 'b> {
@@ -1144,13 +1147,6 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             if let Some(id) = id {
                 parsed_by_uri.entry(id).or_insert(index);
             }
-            // A document built in code can nest without limit; the walks recurse over it.
-            if let Err(error) = check_model_nesting(document) {
-                errors.push(RegistryError::Parse {
-                    uri: retrieval.to_string(),
-                    reason: error.to_string(),
-                });
-            }
             parsed_documents.push((retrieval, document));
         }
         if let Some(errors) = ErrorList::from_vec(errors) {
@@ -1187,6 +1183,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             walks: Vec::new(),
             entries: options.entries,
             vocabularies: options.vocabularies,
+            too_deep: None,
         })
     }
 
@@ -1195,14 +1192,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// registry is returned only when there was none.
     fn build(mut self, root: DocumentRoot<'a>) -> Result<Registry<'a>, RegistryErrors> {
         let base: Uri = self.root_base.clone();
-        // A root built in code can nest without limit; the walks recurse over it.
-        if let Err(error) = check_model_nesting(root.schema_ref()) {
-            return Err(RegistryErrors::new(RegistryError::Parse {
-                uri: base.to_string(),
-                reason: error.to_string(),
-            }));
-        }
         self.add_document(base, root, None, Some(RegistryDocumentKind::Root));
+        if let Some(error) = self.too_deep.take() {
+            return Err(RegistryErrors::new(error));
+        }
         let root_scope: Scope = self.registry.documents[0].scope;
         for ref_str in std::mem::take(&mut self.entries) {
             self.pending.push_back(PendingRef {
@@ -1224,6 +1217,11 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // reported at most once.
         let mut reported: usize = 0;
         loop {
+            // The walks over a document nested past the limit would recurse too deep.
+            if let Some(error) = self.too_deep.take() {
+                self.errors.push(error);
+                break;
+            }
             let (pending, step): (PendingRef, RefStep) =
                 if let Some(pending) = self.pending.pop_front() {
                     (pending, RefStep::Resolve)
@@ -1279,9 +1277,15 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             SchemaRef::Object(schema) => self.document_dialect(schema, inherited),
             SchemaRef::Bool(_) => inherited.unwrap_or_default(),
         };
+        let retrieval: String = uri.to_string();
         let scope: Scope = self.add_resource(uri, document, Vec::new(), dialect);
         let walked: DocumentRoot<'a> = root.clone();
         self.registry.documents.push(Document { root, scope, kind });
+        // A model the caller built (a borrowed root or parsed document, or an owned root) can
+        // nest without limit, and the walks after discovery recurse over it, so discovery
+        // checks its nesting. A retrieved document or metaschema was parsed here: bounded.
+        let bound: bool =
+            matches!(walked, DocumentRoot::Borrowed(_)) || kind == Some(RegistryDocumentKind::Root);
         let node: Option<Node<'_>> = walked.schema_ref().as_object().map(Node::Typed);
         if let Some(node) = node {
             let walk: usize = self.walks.len();
@@ -1289,7 +1293,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 document,
                 scope_changes: Vec::new(),
             });
-            self.discover(node, document, &[], scope, Some(walk));
+            let fits: bool = self.discover(node, document, &[], scope, Some(walk), bound);
+            // Only a model too deep is walked again, for the error's path.
+            if !fits && let Err(error) = check_model_nesting(walked.schema_ref()) {
+                self.too_deep.get_or_insert(RegistryError::Parse {
+                    uri: retrieval,
+                    reason: error.to_string(),
+                });
+            }
         }
     }
 
@@ -1591,6 +1602,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
 
     /// Walks every schema position under `node` (at `base_pointer` in `document`, whose parent
     /// scope is `parent_scope`), registering resources and anchors and queueing `$ref`s.
+    ///
+    /// With `bound`, `node` is a document root and the walk also checks that its arrays and
+    /// objects nest within [`SCHEMA_NESTING_LIMIT`], counted as its serialized document nests
+    /// them: each node's depth rides on its stack entry, and only the values the walk does not
+    /// enter (data and unknown keywords) are checked on their own. Returns `false`, and stops,
+    /// at the first node past the limit; always `true` without `bound`.
     fn discover(
         &mut self,
         node: Node<'_>,
@@ -1598,27 +1615,16 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         base_pointer: &[String],
         parent_scope: Scope,
         walk: Option<usize>,
-    ) {
+        bound: bool,
+    ) -> bool {
         // Path arena: each entry is (parent entry, segment); materialised only when needed.
         let mut paths: Vec<(usize, Segment<'_>)> = Vec::new();
-        let mut stack: DiscoveryStack<'_> = vec![(node, None, parent_scope)];
+        let mut stack: DiscoveryStack<'_> = vec![(node, None, parent_scope, 1)];
         let materialise = |paths: &Vec<(usize, Segment<'_>)>, at: Option<usize>| -> Vec<String> {
-            let mut rev: Vec<String> = Vec::new();
-            let mut cursor: Option<usize> = at;
-            while let Some(i) = cursor {
-                let (parent, segment) = paths[i];
-                rev.push(match segment {
-                    Segment::Key(k) => k.to_string(),
-                    Segment::Index(i) => i.to_string(),
-                });
-                cursor = (parent != usize::MAX).then_some(parent);
-            }
-            let mut out: Vec<String> = base_pointer.to_vec();
-            out.extend(rev.into_iter().rev());
-            out
+            materialise(base_pointer, paths, at)
         };
         let mut visit: usize = 0;
-        while let Some((node, path, parent_scope)) = stack.pop() {
+        while let Some((node, path, parent_scope, depth)) = stack.pop() {
             visit += 1;
             let dialect: Dialect = self.registry.resources[parent_scope.0].dialect;
             let mut scope: Scope = parent_scope;
@@ -1699,8 +1705,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                     origin,
                 });
             }
-            push_children(&mut stack, &mut paths, node, path, scope, dialect);
+            let depth: Option<usize> = bound.then_some(depth);
+            if !push_children(&mut stack, &mut paths, node, path, scope, dialect, depth) {
+                return false;
+            }
         }
+        true
     }
 
     /// Fills in the location of each failed `$ref` in `unlocated` (error index, walk, visit) by
@@ -1743,9 +1753,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut out: Vec<(usize, String)> = Vec::new();
         let mut changes = scope_changes.iter().peekable();
         let mut paths: Vec<(usize, Segment<'_>)> = Vec::new();
-        let mut stack: DiscoveryStack<'_> = vec![(node, None, document.scope)];
+        let mut stack: DiscoveryStack<'_> = vec![(node, None, document.scope, 1)];
         let mut visit: usize = 0;
-        while let Some((node, path, parent_scope)) = stack.pop() {
+        while let Some((node, path, parent_scope, _)) = stack.pop() {
             visit += 1;
             let scope: Scope = match changes.next_if(|(at, _)| *at == visit) {
                 Some((_, scope)) => *scope,
@@ -1755,7 +1765,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 out.push((visit, encoded_pointer(&[], &paths, path)));
             }
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
-            push_children(&mut stack, &mut paths, node, path, scope, dialect);
+            push_children(&mut stack, &mut paths, node, path, scope, dialect, None);
         }
         out
     }
@@ -2098,7 +2108,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             match value {
                 Value::Object(o) if known_schema || is_schema_content(o, dialect) => {
                     if !known_schema {
-                        self.discover(Node::Raw(o), document, &at, scope, None);
+                        self.discover(Node::Raw(o), document, &at, scope, None, false);
                     }
                     let inner: Scope = self.registry.enter_node(scope, Node::Raw(o));
                     let dialect: Dialect = self.registry.resources[inner.0].dialect;
@@ -2190,7 +2200,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         self.detached_at.insert(key, index);
         // Discover it so the `$ref`s inside a value no schema position reached are resolved.
         if discover && let Value::Object(obj) = value {
-            self.discover(Node::Raw(obj), document, pointer, scope, None);
+            self.discover(Node::Raw(obj), document, pointer, scope, None, false);
         }
         Ok(index)
     }
@@ -2203,12 +2213,25 @@ thread_local! {
     static CLASSIFIED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A discovery work stack: a node, its path-arena entry, and the scope of its parent.
-type DiscoveryStack<'r> = Vec<(Node<'r>, Option<usize>, Scope)>;
+#[cfg(test)]
+thread_local! {
+    /// The nodes [`push_children`] has checked for nesting on this thread, so a test can check
+    /// that only the documents a registry uses are checked.
+    static NESTING_CHECKED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A discovery work stack: a node, its path-arena entry, the scope of its parent, and its depth
+/// in arrays and objects (the document root is 1).
+type DiscoveryStack<'r> = Vec<(Node<'r>, Option<usize>, Scope, usize)>;
 
 /// Pushes `node`'s children (in `dialect`, at `path` in the arena) onto a discovery stack, so
 /// they are popped in schema order. Children go straight onto the stack, and the children of one
 /// keyword share that keyword's arena entry, so a node costs no allocation of its own.
+///
+/// `bound` is `node`'s depth when the walk checks nesting (see [`Builder::discover`]): a child
+/// schema is one level deeper, or two under a keyword whose value is an object or array of
+/// them. Returns whether `node` and the values the walk does not enter nest within the limit;
+/// `true` without `bound`.
 fn push_children<'r>(
     stack: &mut DiscoveryStack<'r>,
     paths: &mut Vec<(usize, Segment<'r>)>,
@@ -2216,16 +2239,31 @@ fn push_children<'r>(
     path: Option<usize>,
     scope: Scope,
     dialect: Dialect,
-) {
+    bound: Option<usize>,
+) -> bool {
+    #[cfg(test)]
+    if bound.is_some() {
+        NESTING_CHECKED_NODES.with(|nodes| nodes.set(nodes.get() + 1));
+    }
+    let depth: usize = bound.unwrap_or(1);
+    if depth > SCHEMA_NESTING_LIMIT {
+        return false;
+    }
     let start: usize = stack.len();
     let mut children: Children<'_, 'r> = Children {
         stack,
         paths,
         scope,
         parent: path.unwrap_or(usize::MAX),
+        depth,
+        bound: bound.is_some(),
+        fits: true,
     };
     match node {
         Node::Typed(schema) => {
+            if bound.is_some() {
+                children.fits = typed_data_fits(schema, depth);
+            }
             let singles: [(&'r str, Option<&'r Schema>); 2] = [
                 ("items", schema.items.as_ref()),
                 (
@@ -2268,7 +2306,70 @@ fn push_children<'r>(
         }
         Node::Raw(obj) => children.keywords(obj, dialect),
     }
+    let fits: bool = children.fits;
     stack[start..].reverse();
+    fits
+}
+
+/// Whether the typed fields of the schema object `schema`, at `depth`, that discovery does not
+/// walk nest within the limit: its data (`const`, `default`, `enum`, `examples`), and the
+/// arrays and objects its keywords' values open. Its extensions are checked as they are walked
+/// ([`Children::keywords`]), and its subschemas when they are visited.
+fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
+    // Every field is listed, so a new one fails to compile until it is placed here or walked.
+    let JsonSchema {
+        schema: _,
+        id: _,
+        ref_: _,
+        // An array of strings, one level deeper: within the limit, as checked below.
+        type_: _,
+        required: _,
+        // Subschemas, visited by the walk; their map or array is one level deeper.
+        defs: _,
+        definitions: _,
+        properties: _,
+        additional_properties: _,
+        items: _,
+        all_of: _,
+        any_of: _,
+        one_of: _,
+        title: _,
+        description: _,
+        comment: _,
+        enum_values,
+        const_value,
+        unique_items: _,
+        min_items: _,
+        max_items: _,
+        minimum: _,
+        maximum: _,
+        exclusive_minimum: _,
+        exclusive_maximum: _,
+        multiple_of: _,
+        min_length: _,
+        max_length: _,
+        pattern: _,
+        format: _,
+        default_value,
+        deprecated: _,
+        examples,
+        // Checked as they are walked.
+        extensions: _,
+        dialect_settings: _,
+    } = schema;
+    if depth >= SCHEMA_NESTING_LIMIT {
+        // No container fits under it: the full check is as cheap and covers every field.
+        return schema_fits(schema, depth);
+    }
+    let values = |values: &Vec<Value>| values.iter().all(|value| value_fits(value, depth + 2));
+    const_value
+        .as_ref()
+        .is_none_or(|value| value_fits(value, depth + 1))
+        && default_value
+            .as_ref()
+            .is_none_or(|value| value_fits(value, depth + 1))
+        && enum_values.as_ref().is_none_or(values)
+        && examples.as_ref().is_none_or(values)
 }
 
 /// The children [`push_children`] is pushing.
@@ -2278,6 +2379,12 @@ struct Children<'s, 'r> {
     scope: Scope,
     /// The node's arena entry (`usize::MAX` = the walk's root).
     parent: usize,
+    /// The node's depth (see [`DiscoveryStack`]).
+    depth: usize,
+    /// Whether the walk checks nesting.
+    bound: bool,
+    /// Whether every value checked so far nests within the limit.
+    fits: bool,
 }
 
 impl<'r> Children<'_, 'r> {
@@ -2289,7 +2396,8 @@ impl<'r> Children<'_, 'r> {
     /// The subschema that is the value of `keyword`.
     fn single(&mut self, keyword: &'r str, child: Node<'r>) {
         let at: usize = self.entry(self.parent, Segment::Key(keyword));
-        self.stack.push((child, Some(at), self.scope));
+        self.stack
+            .push((child, Some(at), self.scope, self.depth + 1));
     }
 
     /// The subschemas in the value of `keyword`, each with its segment under it. The keyword's
@@ -2302,31 +2410,45 @@ impl<'r> Children<'_, 'r> {
                 None => *keyword_at.insert(self.entry(self.parent, Segment::Key(keyword))),
             };
             let at: usize = self.entry(parent, segment);
-            self.stack.push((child, Some(at), self.scope));
+            self.stack
+                .push((child, Some(at), self.scope, self.depth + 2));
         }
     }
 
     /// The subschemas in raw `keywords`: only the keywords whose value holds subschemas in
-    /// `dialect`.
+    /// `dialect`. When the walk checks nesting, any other value is checked here.
     fn keywords(
         &mut self,
         keywords: impl IntoIterator<Item = (&'r String, &'r Value)>,
         dialect: Dialect,
     ) {
         for (key, value) in keywords {
-            if let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) {
-                self.raw(key, value, position);
+            match dialect.keyword(key).and_then(|k| k.subschemas) {
+                Some(position) => self.raw(key, value, position),
+                None if self.bound && self.fits => {
+                    self.fits = value_fits(value, self.depth + 1);
+                }
+                None => {}
             }
         }
     }
 
-    /// The subschemas of `value`, the value of a keyword at `position`.
+    /// The subschemas of `value`, the value of a keyword at `position`. When the walk checks
+    /// nesting, the parts of `value` that are not subschemas are checked here.
     fn raw(&mut self, keyword: &'r str, value: &'r Value, position: SubschemaPosition) {
+        let check: bool = self.bound && self.fits;
+        let inner: usize = self.depth + 2;
         match (position, value) {
             (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, Value::Object(o)) => {
                 self.single(keyword, Node::Raw(o));
             }
             (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+                if check {
+                    self.fits = inner - 1 <= SCHEMA_NESTING_LIMIT
+                        && items
+                            .iter()
+                            .all(|item| item.is_object() || value_fits(item, inner));
+                }
                 self.nested(
                     keyword,
                     items.iter().enumerate().filter_map(|(i, item)| {
@@ -2335,6 +2457,12 @@ impl<'r> Children<'_, 'r> {
                 );
             }
             (SubschemaPosition::Map, Value::Object(map)) => {
+                if check {
+                    self.fits = inner - 1 <= SCHEMA_NESTING_LIMIT
+                        && map
+                            .values()
+                            .all(|item| item.is_object() || value_fits(item, inner));
+                }
                 self.nested(
                     keyword,
                     map.iter().filter_map(|(key, item)| {
@@ -2342,9 +2470,30 @@ impl<'r> Children<'_, 'r> {
                     }),
                 );
             }
-            _ => {}
+            _ => {
+                if check {
+                    self.fits = value_fits(value, self.depth + 1);
+                }
+            }
         }
     }
+}
+
+/// The JSON Pointer segments of path-arena entry `at` (`None` = `base` itself) under `base`.
+fn materialise(base: &[String], paths: &[(usize, Segment<'_>)], at: Option<usize>) -> Vec<String> {
+    let mut rev: Vec<String> = Vec::new();
+    let mut cursor: Option<usize> = at;
+    while let Some(i) = cursor {
+        let (parent, segment) = paths[i];
+        rev.push(match segment {
+            Segment::Key(k) => k.to_string(),
+            Segment::Index(i) => i.to_string(),
+        });
+        cursor = (parent != usize::MAX).then_some(parent);
+    }
+    let mut out: Vec<String> = base.to_vec();
+    out.extend(rev.into_iter().rev());
+    out
 }
 
 /// The encoded JSON Pointer of path-arena entry `at` (`None` = `base` itself) under `base`, built
@@ -2803,8 +2952,9 @@ mod tests {
         crate::json_pointer::JsonPointer::try_from(pointer).expect("valid JSON Pointer")
     }
     use super::{
-        CLASSIFIED_KEYS, DEFAULT_BASE_URI, Registry, RegistryDocumentKind, RegistryError,
-        RegistryErrors, Resolved, RetrieveError, Scope, UnknownRef, parse_uri, strict_spelling,
+        CLASSIFIED_KEYS, DEFAULT_BASE_URI, NESTING_CHECKED_NODES, Registry, RegistryDocumentKind,
+        RegistryError, RegistryErrors, Resolved, RetrieveError, Scope, UnknownRef, parse_uri,
+        strict_spelling,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::{Dialect, FormatMode, VocabularyKind, VocabularySet};
@@ -3813,6 +3963,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nesting_is_checked_only_in_the_documents_a_registry_uses() {
+        // Codegen gives each input's registry every other input as a parsed document, so a
+        // check of every parsed document would cost inputs × their total size. Only the root
+        // and the parsed document its `$ref` loads are walked: 1 node and 3 nodes.
+        let documents: Vec<Schema> = (0..50)
+            .map(|_| Schema::from(parse(&json!({"properties": {"a": {}, "b": {}}}))))
+            .collect();
+        let root: JsonSchema = parse(&json!({"$ref": "https://example.com/0.json"}));
+        let expected: Vec<usize> = vec![1 + 3, 1 + 3];
+        let actual: Vec<usize> = [1, documents.len()]
+            .into_iter()
+            .map(|count: usize| {
+                let mut builder: super::RegistryBuilder<'_> = Registry::builder();
+                for (i, document) in documents.iter().take(count).enumerate() {
+                    builder =
+                        builder.parsed_document(format!("https://example.com/{i}.json"), document);
+                }
+                NESTING_CHECKED_NODES.with(|nodes| nodes.set(0));
+                builder.build(&root).expect("registry builds");
+                NESTING_CHECKED_NODES.with(std::cell::Cell::get)
+            })
+            .collect();
+        assert_eq!(expected, actual);
     }
 
     /// The verdict on each of `instances` of `schema`, built with `given` documents and a

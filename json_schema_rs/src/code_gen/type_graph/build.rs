@@ -536,7 +536,9 @@ const CONVERSION_IGNORED: [&str; 8] = [
 /// `schema` serialized as the parser models it, without its top-level annotations: what a
 /// [`TypeConversion`](crate::TypeConversion) compares.
 fn conversion_key(schema: &JsonSchema) -> Value {
-    let mut value: Value = serde_json::to_value(schema).unwrap_or(Value::Null);
+    // Unchecked: a conversion schema was parsed, and an input schema went through its
+    // registry, so both nest within the limit.
+    let mut value: Value = crate::json_schema::to_value_unchecked(schema).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut value {
         for key in CONVERSION_IGNORED {
             map.remove(key);

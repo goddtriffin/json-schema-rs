@@ -737,9 +737,11 @@ impl fmt::Debug for JsonSchema {
 }
 
 /// `schema` as a JSON value, without the nesting check of [`JsonSchema`]'s `Serialize`. Only for
-/// models reverse codegen builds from Rust types, whose nesting the Rust source bounds: it writes
-/// them as JSON to rewrite them and reads the rewrite back, which reports one past the limit as
-/// an error of its own.
+/// models already bounded, or bounded later:
+/// - codegen's schemas, which were parsed or went through a registry;
+/// - models reverse codegen builds from Rust types, whose nesting the Rust source bounds: it
+///   writes them as JSON to rewrite them and reads the rewrite back, which reports one past the
+///   limit as an error of its own.
 pub(crate) fn to_value_unchecked<T: Serialize + ?Sized>(
     schema: &T,
 ) -> Result<Value, serde_json::Error> {

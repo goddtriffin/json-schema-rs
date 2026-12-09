@@ -459,7 +459,7 @@ fn schema_children<'v>(schema: &'v JsonSchema, out: &mut Vec<(Step<'v>, Node<'v>
 /// Whether the containers of the schema object `schema`, at `depth`, all nest within the limit,
 /// counted as [`schema_children`] counts them. Recurses, at most [`SCHEMA_NESTING_LIMIT`] + 1
 /// levels deep: it allocates nothing, so it is the fast path of [`check_model_nesting`].
-fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
+pub(super) fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
     let JsonSchema {
         schema: _,
         id: _,
@@ -546,7 +546,7 @@ fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
 
 /// Whether `value`, at `depth`, nests its containers within the limit. Recurses, at most
 /// [`SCHEMA_NESTING_LIMIT`] + 1 levels deep.
-fn value_fits(value: &Value, depth: usize) -> bool {
+pub(super) fn value_fits(value: &Value, depth: usize) -> bool {
     match value {
         Value::Array(items) => {
             depth <= SCHEMA_NESTING_LIMIT && items.iter().all(|item| value_fits(item, depth + 1))

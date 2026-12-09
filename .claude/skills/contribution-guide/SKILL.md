@@ -129,7 +129,7 @@ Run `make test` to confirm correctness at the **end of an implementation round**
 
 ### Adding New JSON Schema Support
 
-- Add a schema model field only when the library reads the keyword: add the field to `JsonSchema` (`json_schema/json_schema.rs`), its key to the `schema_fields!` table there, and its `set!` arm to the hand-written `Deserialize` (the next index; grow `seen`). Then handle it where the compiler points: the hand-written `Serialize` (its JSON name and when it is skipped), `Clone`, `PartialEq`, `Debug` and `Drop` in `json_schema/model_traits.rs`, and the nesting check in `json_schema/depth.rs` if it holds a subschema or a container. Every other key stays in `JsonSchema::extensions`. See DESIGN.md, *Schema model: struct, not enum*.
+- Add a schema model field only when the library reads the keyword: add the field to `JsonSchema` (`json_schema/json_schema.rs`), its key to the `schema_fields!` table there, and its `set!` arm to the hand-written `Deserialize` (the next index; grow `seen`). Then handle it where the compiler points: the hand-written `Serialize` (its JSON name and when it is skipped), `Clone`, `PartialEq`, `Debug` and `Drop` in `json_schema/model_traits.rs`, the nesting check in `json_schema/depth.rs` and `typed_data_fits` in `json_schema/registry.rs` if it holds a subschema or a container. Every other key stays in `JsonSchema::extensions`. See DESIGN.md, *Schema model: struct, not enum*.
 - For an unsupported keyword or type, decide the behaviour (ignore or fail) and record it in DESIGN.md, and in README.md if users see it.
 
 ## Repository layout

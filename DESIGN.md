@@ -226,9 +226,14 @@ One keyword table and one model serve both modes; there is no second strict stru
     of one type is a string), so a model serializes exactly when its document parses back. Only the
     outermost schema on a thread checks; the recursion under it is then bounded. Reverse codegen writes
     its models without the check: it reads each rewrite back, which reports one past the limit.
-  - The `Registry` checks its root and every `parsed_document` the same way, as
-    `RegistryError::Parse`. Codegen, the compiler and `validate` all build a registry first, so none of
-    their recursive walks sees a model past the limit.
+  - The `Registry` checks each model document it uses (its root and each `parsed_document` a `$ref`
+    loads) as it discovers it, and stops with `RegistryError::Parse`. Each stack entry of the discovery
+    walk carries its depth, so only the values the walk does not enter (data and unknown keywords) are
+    checked on their own, and only a document that fails is walked again, for the error's path. A
+    `parsed_document` nothing loads is never walked: codegen gives each input's registry every other input,
+    and checking them all would cost inputs × their total size. Retrieved documents and metaschemas were
+    parsed, so they are bounded already. Codegen, the compiler and `validate` all build a registry first,
+    so none of their recursive walks sees a model past the limit.
   - `Drop`, `Clone` and `PartialEq` recurse natively for the first `SCHEMA_NESTING_LIMIT` levels on a
     thread (as deep as the derived impls went on a parsed schema, and as fast), and walk anything deeper
     with an explicit stack. A walk that only ever used the stack made compiling a schema 10–20% slower,
@@ -240,7 +245,8 @@ One keyword table and one model serve both modes; there is no second strict stru
     `Value`'s own recursive `Drop`; its subschemas still drop as above.
   - `Debug` keeps the derived format but prints `..` past `SCHEMA_NESTING_LIMIT` levels.
   - Each of these impls destructures every field of `JsonSchema`, so a new field fails to compile until it
-    is handled in `json_schema/model_traits.rs` and in the nesting check in `json_schema/depth.rs`.
+    is handled in `json_schema/model_traits.rs`, in the nesting check in `json_schema/depth.rs` and in the
+    registry's (`typed_data_fits`).
 
 #### Embedded resources of another draft
 

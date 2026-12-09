@@ -718,6 +718,21 @@ fn registry_rejects_a_root_built_in_code_nested_100k_deep() {
 }
 
 #[test]
+fn registry_rejects_an_owned_root_built_in_code_nested_100k_deep() {
+    let expected: Result<(), String> = Err(format!(
+        "\"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
+        too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+    ));
+    let actual: Result<(), String> = on_small_stack(|| {
+        Registry::builder()
+            .build_owned(model_items(MODEL_DEPTH, Schema::Bool(true)))
+            .map(drop)
+            .map_err(|errors| errors.to_string())
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn registry_rejects_a_ref_into_an_unknown_keyword_built_in_code_nested_100k_deep() {
     let expected: Result<(), String> = Err(format!(
         "\"{DEFAULT_BASE_URI}\" is not a valid schema: {}",
@@ -867,6 +882,112 @@ fn serialize_and_parse_agree_at_the_limit_in_every_position() {
                 })
             })
             .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+/// [`model_leaves`], and the positions only a registry tells apart: a boolean subschema, and
+/// unknown keywords that hold subschemas in the draft (walked by the registry) or not, each with
+/// values that are and are not subschemas. The last ones are read in draft 7.
+fn registry_leaves() -> Vec<(Schema, Value, Option<&'static str>)> {
+    let with = |key: &str, value: Value| -> Schema {
+        let mut schema: JsonSchema = JsonSchema::default();
+        schema.extensions.insert(key.to_string(), value);
+        Schema::from(schema)
+    };
+    let draft7: &str = "http://json-schema.org/draft-07/schema#";
+    let mut leaves: Vec<(Schema, Value, Option<&str>)> = model_leaves()
+        .into_iter()
+        .map(|(model, document): (Schema, Value)| (model, document, None))
+        .collect();
+    leaves.push((
+        Schema::from(JsonSchema {
+            properties: BTreeMap::from([("a".to_string(), Schema::Bool(true))]),
+            ..JsonSchema::default()
+        }),
+        json!({"properties": {"a": true}}),
+        None,
+    ));
+    let raw: [(&str, Value, Option<&str>); 9] = [
+        ("not", json!({"not": {}}), None),
+        ("not", json!([[]]), None),
+        ("prefixItems", json!([{}, true, [[]]]), None),
+        ("prefixItems", json!([]), None),
+        (
+            "patternProperties",
+            json!({"a": {"b": {}}, "c": [[]]}),
+            None,
+        ),
+        ("patternProperties", json!({}), None),
+        (
+            "dependencies",
+            json!({"a": ["b"], "c": {"d": {}}}),
+            Some(draft7),
+        ),
+        ("additionalItems", json!({"not": {}}), Some(draft7)),
+        ("prefixItems", json!([[]]), Some(draft7)),
+    ];
+    leaves.extend(
+        raw.into_iter()
+            .map(|(key, value, draft)| (with(key, value.clone()), holding(key, value), draft)),
+    );
+    leaves
+}
+
+#[test]
+fn registry_and_serialize_agree_at_the_limit_in_every_position() {
+    // Each leaf under an `items` chain making it exactly as deep as the limit, then one level
+    // deeper: the registry, which checks nesting as it discovers the model, accepts and rejects
+    // it exactly as serializing does, at the same pointer.
+    let leaves: usize = registry_leaves().len();
+    let expected: Vec<[bool; 2]> = vec![[true, true]; leaves];
+    let actual: Vec<[bool; 2]> = on_small_stack(|| {
+        registry_leaves()
+            .into_iter()
+            .map(|(model, document, draft): (Schema, Value, Option<&str>)| {
+                let base: usize = SCHEMA_NESTING_LIMIT - containers_deep(&document);
+                [base, base + 1].map(|levels: usize| {
+                    let mut model: Schema = model_items(levels, model.clone());
+                    if let (Schema::Object(root), Some(draft)) = (&mut model, draft) {
+                        root.schema = Some(draft.to_string());
+                    }
+                    let serialized: Result<(), String> =
+                        serde_json::to_value(&model).map(drop).map_err(|error| {
+                            format!("\"{DEFAULT_BASE_URI}\" is not a valid schema: {error}")
+                        });
+                    let registry: Result<(), String> = Registry::new(&model)
+                        .map(drop)
+                        .map_err(|errors| errors.to_string());
+                    // Each fits at `base`; serializing passes there.
+                    (levels == base) == serialized.is_ok() && serialized == registry
+                })
+            })
+            .collect()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_registry_checks_only_the_parsed_documents_it_uses() {
+    // A parsed document nested past the limit that no `$ref` loads is never walked, so it
+    // does not fail the registry; once a `$ref` loads it, it does.
+    let expected: [Result<(), String>; 2] = [
+        Ok(()),
+        Err(format!(
+            "\"https://example.com/deep.json\" is not a valid schema: {}",
+            too_deep_at(&"/items".repeat(SCHEMA_NESTING_LIMIT))
+        )),
+    ];
+    let actual: [Result<(), String>; 2] = on_small_stack(|| {
+        let deep: Schema = model_items(MODEL_DEPTH, Schema::Bool(true));
+        [json!({}), json!({"$ref": "https://example.com/deep.json"})].map(|root: Value| {
+            let root: Schema = Schema::try_from(&root).expect("root parses");
+            Registry::builder()
+                .parsed_document("https://example.com/deep.json", &deep)
+                .build(&root)
+                .map(drop)
+                .map_err(|errors| errors.to_string())
+        })
     });
     assert_eq!(expected, actual);
 }
