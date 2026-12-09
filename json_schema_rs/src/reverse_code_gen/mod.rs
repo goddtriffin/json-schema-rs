@@ -12812,7 +12812,7 @@ mod tests {
     fn a_dynamic_ref_between_definitions_to_a_dynamic_anchor_resolves_on_every_dynamic_target_and_path()
      {
         let settings: Vec<ReverseCodeGenSettings> = dynamic_ref_settings();
-        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; settings.len()];
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 3]; settings.len()];
         let standalone: serde_json::Value = serde_json::json!({
             "$defs": {
                 "X": {"$dynamicAnchor": "x", "type": "integer"},
@@ -12820,18 +12820,7 @@ mod tests {
             },
             "properties": {"a": {"$ref": "#/$defs/Y"}}
         });
-        let actual: Vec<Vec<Vec<bool>>> = settings
-            .into_iter()
-            .map(|settings: ReverseCodeGenSettings| {
-                model_and_document_verdicts(
-                    &generated_with_inlined(settings, standalone.clone(), serde_json::json!({})),
-                    &[
-                        serde_json::json!({"s": {"a": 1}}),
-                        serde_json::json!({"s": {"a": "s"}}),
-                    ],
-                )
-            })
-            .collect();
+        let actual: Vec<Vec<Vec<bool>>> = standalone_inlined_verdicts(settings, &standalone);
         assert_eq!(expected, actual);
     }
 
