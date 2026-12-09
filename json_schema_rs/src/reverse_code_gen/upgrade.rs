@@ -1196,7 +1196,10 @@ mod tests {
             Ok(json!({
                 "$schema": DRAFT_04,
                 "type": "object",
-                "properties": {"s": {"items": [{"type": "integer"}], "additionalItems": false}}
+                "properties": {"s": {
+                    "items": [{"type": "number", "multipleOf": 1}],
+                    "additionalItems": false
+                }}
             })),
             Ok(json!({
                 "$schema": "http://json-schema.org/draft-06/schema#",
@@ -1249,7 +1252,13 @@ mod tests {
 
     #[test]
     fn a_dynamic_anchor_of_a_draft_2019_09_schema_is_dropped_on_every_target() {
-        let expected: Vec<Option<Value>> = vec![Some(json!({"type": "integer"})); 5];
+        let expected: Vec<Option<Value>> = vec![
+            Some(json!({"type": "number", "multipleOf": 1})),
+            Some(json!({"type": "integer"})),
+            Some(json!({"type": "integer"})),
+            Some(json!({"type": "integer"})),
+            Some(json!({"type": "integer"})),
+        ];
         let actual: Vec<Option<Value>> = TARGETS
             .iter()
             .map(|target: &TargetDialect| {

@@ -430,7 +430,8 @@
               "size": {
                 "maximum": 18446744073709551615,
                 "minimum": 0,
-                "type": "integer"
+                "multipleOf": 1,
+                "type": "number"
               }
             },
             "required": [

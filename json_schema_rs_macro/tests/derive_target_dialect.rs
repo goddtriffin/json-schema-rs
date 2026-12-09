@@ -243,7 +243,13 @@ fn order_in_draft_04() {
         "type": "object",
         "definitions": {"Address": address_schema()},
         "properties": {
-            "quantity": {"type": "integer", "minimum": 0, "maximum": 255, "exclusiveMinimum": true},
+            "quantity": {
+                "type": "number",
+                "multipleOf": 1,
+                "minimum": 0,
+                "maximum": 255,
+                "exclusiveMinimum": true
+            },
             "nicknames": {"type": "array", "items": {"type": ["null", "string"]}},
             "buyer": {"$ref": "#/definitions/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/definitions/Address"}]}
@@ -713,10 +719,10 @@ fn a_deny_unknown_fields_struct_flattening_an_enum_keeps_unevaluated_properties_
 
 #[test]
 fn a_resource_id_is_id_in_draft_04_and_dollar_id_in_draft_07() {
-    let leaf = |id_keyword: &str| -> Value {
+    let leaf = |id_keyword: &str, v: Value| -> Value {
         json!({
             "type": "object",
-            "properties": {"v": {"type": "integer", "minimum": 0, "maximum": 255}},
+            "properties": {"v": v},
             "required": ["v"],
             id_keyword: "https://example.com/leaf.json"
         })
@@ -725,14 +731,14 @@ fn a_resource_id_is_id_in_draft_04_and_dollar_id_in_draft_07() {
         Ok(json!({
             "$schema": "http://json-schema.org/draft-04/schema#",
             "type": "object",
-            "definitions": {"Leaf": leaf("id")},
+            "definitions": {"Leaf": leaf("id", json!({"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255}))},
             "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
             "required": ["leaf"]
         })),
         Ok(json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
-            "definitions": {"Leaf": leaf("$id")},
+            "definitions": {"Leaf": leaf("$id", json!({"type": "integer", "minimum": 0, "maximum": 255}))},
             "properties": {"leaf": {"$ref": "#/definitions/Leaf"}},
             "required": ["leaf"]
         })),
