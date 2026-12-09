@@ -1220,20 +1220,33 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
     ))
 }
 
+/// An adjacently tagged enum's `(tag, content)` keys, the names and aliases of the variants
+/// serde reads, and whether one is `#[serde(other)]` (see `AdjacentContent`).
+type Adjacent<'a> = ((&'a str, &'a str), Vec<LitStr>, bool);
+
 /// A constant `FlattenedKeys` of `keys`, with the names of each aliased field `alias_groups`,
-/// taking only the first found when `first_only`, with the adjacently tagged content key
-/// `content`, with no nested enum, of a type that is `#[serde(deny_unknown_fields)]` when
-/// `denies` (it takes its keys out of the map, so it never sees another one).
+/// taking only the first found when `first_only`, of the adjacently tagged enum `adjacent`,
+/// with no nested enum, of a type that is `#[serde(deny_unknown_fields)]` when `denies` (it
+/// takes its keys out of the map, so it never sees another one).
 fn flattened_keys_literal(
     keys: &[LitStr],
     alias_groups: &[Vec<LitStr>],
-    (first_only, content): (bool, Option<&str>),
+    (first_only, adjacent): (bool, Option<Adjacent<'_>>),
     denies: bool,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
-    let content: TokenStream2 = content.map_or_else(
+    let content: TokenStream2 = adjacent.map_or_else(
         || quote! { ::core::option::Option::None },
-        |content: &str| quote! { ::core::option::Option::Some(#content) },
+        |((tag, content), tags, any_tag): Adjacent<'_>| {
+            quote! {
+                ::core::option::Option::Some(#support::AdjacentContent {
+                    key: #content,
+                    tag: #tag,
+                    tags: &[#(#tags),*],
+                    any_tag: #any_tag,
+                })
+            }
+        },
     );
     let alias_groups: Vec<TokenStream2> = alias_groups
         .iter()
@@ -2154,20 +2167,24 @@ fn enum_taken_keys(
             false,
         )),
         (Some(_), None) => Ok((Vec::new(), false)),
-        (None, _) => {
-            let mut keys: Vec<LitStr> = Vec::new();
-            for variant in &data_enum.variants {
-                if serde_skipped(&variant.attrs)? {
-                    continue;
-                }
-                let span: proc_macro2::Span = variant.ident.span();
-                let variant_name: String = variant_external_name(variant, rule)?;
-                keys.push(LitStr::new(&variant_name, span));
-                keys.extend(serde_aliases(&variant.attrs, &variant_name, span)?);
-            }
-            Ok((keys, true))
-        }
+        (None, _) => Ok((variant_names(data_enum, rule)?, true)),
     }
+}
+
+/// Every name and alias of a variant of `data_enum` (names under `rule`) that serde reads: the
+/// keys of an externally tagged enum, the tags of an adjacently tagged one.
+fn variant_names(data_enum: &syn::DataEnum, rule: Option<RenameRule>) -> SynResult<Vec<LitStr>> {
+    let mut names: Vec<LitStr> = Vec::new();
+    for variant in &data_enum.variants {
+        if serde_skipped(&variant.attrs)? {
+            continue;
+        }
+        let span: proc_macro2::Span = variant.ident.span();
+        let variant_name: String = variant_external_name(variant, rule)?;
+        names.push(LitStr::new(&variant_name, span));
+        names.extend(serde_aliases(&variant.attrs, &variant_name, span)?);
+    }
+    Ok(names)
 }
 
 /// The `json_schema_flattened_keys` statements of the enum `name` (`data_enum`, of which serde
@@ -2192,11 +2209,20 @@ fn enum_flattened_keys_expr(
     if !buffers {
         let (keys, first_only): (Vec<LitStr>, bool) =
             enum_taken_keys(data_enum, rule, tag, content, untagged)?;
-        let content: Option<&str> = content.filter(|_| tag.is_some());
+        let adjacent: Option<Adjacent<'_>> = match (tag, content) {
+            (Some(tag), Some(content)) => {
+                let mut any_tag: bool = false;
+                for variant in &data_enum.variants {
+                    any_tag |= serde_has(&variant.attrs, "other")?;
+                }
+                Some(((tag, content), variant_names(data_enum, rule)?, any_tag))
+            }
+            _ => None,
+        };
         return Ok(flattened_keys_literal(
             &keys,
             &[],
-            (first_only, content),
+            (first_only, adjacent),
             false,
         ));
     }

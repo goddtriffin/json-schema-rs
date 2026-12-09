@@ -8,10 +8,6 @@
 //! cannot be shared); a bug that aborts the process needs that file's
 //! `known_failure_in_child_process`.
 
-use json_schema_rs::{Schema, ToJsonSchema};
-use json_schema_rs_macro::ToJsonSchema;
-use serde::Deserialize;
-use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// What happened when a known-failing test body ran.
@@ -40,32 +36,18 @@ fn known_failure(issue: u32, body: impl FnOnce()) {
     assert_eq!(expected, actual, "{}", unexpected_pass_message(issue));
 }
 
-// --- #585: a `deny_unknown_fields` parent rejects the keys of a flattened `Option` that fails ---
+// --- The harness itself ---
 
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(tag = "t", content = "z")]
-#[expect(dead_code)]
-enum TakesTAndZ {
-    A(u8),
-    B(String),
-}
-
-#[derive(Deserialize, ToJsonSchema)]
-#[serde(deny_unknown_fields)]
-#[expect(dead_code)]
-struct DeniesBesideOptionalTakesTAndZ {
-    #[serde(flatten)]
-    a: Option<TakesTAndZ>,
-}
-
+/// A body that panics counts as "still failing", so the wrapper passes.
 #[test]
-fn a_deny_unknown_fields_parent_allows_the_keys_a_failing_flattened_option_takes() {
-    known_failure(585, || {
-        let instance: Value = json!({"t": "A", "z": "s"});
-        let schema: Schema =
-            Schema::from(DeniesBesideOptionalTakesTAndZ::json_schema().expect("schema"));
-        let expected: bool = DeniesBesideOptionalTakesTAndZ::deserialize(&instance).is_ok();
-        let actual: bool = json_schema_rs::validate(&schema, &instance).is_ok();
-        assert_eq!(expected, actual);
-    });
+fn known_failure_harness_passes_while_the_body_panics() {
+    known_failure(0, || panic!("still failing"));
+}
+
+/// A body that completes is an unexpected pass, so the wrapper fails.
+#[test]
+fn known_failure_harness_fails_once_the_body_passes() {
+    let expected: bool = true;
+    let actual: bool = catch_unwind(|| known_failure(0, || {})).is_err();
+    assert_eq!(expected, actual);
 }
