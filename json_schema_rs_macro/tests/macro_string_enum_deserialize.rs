@@ -1,8 +1,9 @@
 //! Integration test: a generated string enum reads exactly its schema's strings. serde's derive
 //! would also read an externally tagged unit variant from `{"a": null}`, which the schema
 //! rejects; the generated `Deserialize` reads a JSON string only. Covered for a root enum, an
-//! enum property, a `const`, a nullable enum, an empty enum, from text, from a
-//! `serde_json::Value` and through `FromStr`.
+//! enum property, a `const`, a nullable enum, an empty enum, strings that need escaping, from
+//! text, from a `serde_json::Value`, through `FromStr` and with `extra_attrs` adding
+//! `#[serde(deny_unknown_fields)]` to every type.
 
 use json_schema_rs_macro::json_schema_to_rust;
 
@@ -11,6 +12,23 @@ json_schema_to_rust!(
     r#"{"type":"object","properties":{"status":{"enum":["open","closed"]},"key":{"const":"only"},"maybe":{"type":["string","null"],"enum":["x","y",null]}},"required":["status","key","maybe"]}"#,
     r#"{"type":"object","additionalProperties":false,"properties":{"never":{"type":"string","enum":[]}}}"#
 );
+
+/// Strings that need escaping in JSON or Rust, checked against the schema validator.
+mod escaped {
+    json_schema_rs_macro::json_schema_to_rust!(r#"{"enum":["a\"b","é","\u0000",""]}"#);
+
+    /// The schema the enum above is generated from.
+    pub const SCHEMA: &str = r#"{"enum":["a\"b","é","\u0000",""]}"#;
+}
+
+/// `extra_attrs` (and the CLI's `--cgs-attr`) puts `#[serde(deny_unknown_fields)]` on every
+/// type: serde's derive accepts it on an enum of unit variants, so the generated one must too.
+mod deny_unknown {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"type":"string","enum":["a","b"]}"#,
+        extra_attrs = [serde(deny_unknown_fields)]
+    );
+}
 
 use schema_0::Root as Letter;
 use schema_1::{Key, Maybe, Root, Status};
@@ -137,5 +155,78 @@ fn empty_string_enum_rejects_every_string_and_map() {
         .iter()
         .map(|json: &&str| error::<schema_2::Root>(json))
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn escaped_strings_read_exactly_as_the_validator_accepts() {
+    let schema_value: serde_json::Value =
+        serde_json::from_str(escaped::SCHEMA).expect("schema parses");
+    let schema: json_schema_rs::Schema =
+        json_schema_rs::Schema::try_from(&schema_value).expect("schema compiles");
+    let instances: [&str; 14] = [
+        r#""a\"b""#,
+        r#""é""#,
+        r#""\u0000""#,
+        r#""""#,
+        r#""\u00e9""#,
+        r#""a\u0022b""#,
+        r#""a\\\"b""#,
+        r#""ab""#,
+        r#""e""#,
+        r#""\u00c9""#,
+        r#"" ""#,
+        r#"{"é":null}"#,
+        r#"{"":null}"#,
+        "null",
+    ];
+    let expected: Vec<(&str, bool)> = instances
+        .iter()
+        .map(|text: &&str| {
+            let instance: serde_json::Value = serde_json::from_str(text).expect("instance parses");
+            (*text, json_schema_rs::validate(&schema, &instance).is_ok())
+        })
+        .collect();
+    let actual: Vec<(&str, bool)> = instances
+        .iter()
+        .map(|text: &&str| (*text, reads::<escaped::schema_0::Root>(text)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn escaped_strings_cover_both_verdicts() {
+    let expected: Vec<bool> = vec![true, true, true, true, true, true, false, false];
+    let actual: Vec<bool> = [
+        r#""a\"b""#,
+        r#""é""#,
+        r#""\u0000""#,
+        r#""""#,
+        r#""\u00e9""#,
+        r#""a\u0022b""#,
+        r#""a\\\"b""#,
+        r#"{"é":null}"#,
+    ]
+    .iter()
+    .map(|text: &&str| reads::<escaped::schema_0::Root>(text))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn deny_unknown_fields_extra_attr_reads_string_enums() {
+    let expected: (Vec<deny_unknown::schema_0::Root>, String, String) = (
+        vec![
+            deny_unknown::schema_0::Root::A,
+            deny_unknown::schema_0::Root::B,
+        ],
+        "invalid type: map, expected enum Root at line 1 column 0".to_string(),
+        "unknown variant `c`, expected `a` or `b` at line 1 column 3".to_string(),
+    );
+    let actual: (Vec<deny_unknown::schema_0::Root>, String, String) = (
+        serde_json::from_str(r#"["a", "b"]"#).expect("letters"),
+        error::<deny_unknown::schema_0::Root>(r#"{"a": null}"#),
+        error::<deny_unknown::schema_0::Root>(r#""c""#),
+    );
     assert_eq!(expected, actual);
 }

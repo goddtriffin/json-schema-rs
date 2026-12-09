@@ -1,9 +1,10 @@
-//! Derive macro for `serde::Deserialize` on the structs and string enums codegen emits. The expansion is a map
-//! visitor whose code grows linearly with the struct's fields: every field reads through one
-//! call to the shared generic `json_schema_rs::generated_serde::__private::read_field` (a
-//! constrained newtype field, or an `Option` of one, to the shared reader of its raw value, picked
-//! by method lookup on `__private::Reader`), and keys are matched once, by the non-generic
-//! `__field_index` it emits. Why: DESIGN.md, *Struct `Deserialize`*. The attributes it accepts:
+//! Derive macro for `serde::Deserialize` on the structs and string enums codegen emits. A
+//! struct's expansion is a map visitor whose code grows linearly with its fields: every field
+//! reads through one call to the shared generic
+//! `json_schema_rs::generated_serde::__private::read_field` (a constrained newtype field, or an
+//! `Option` of one, to the shared reader of its raw value, picked by method lookup on
+//! `__private::Reader`), and keys are matched once, by the non-generic `__field_index` it emits.
+//! Why: DESIGN.md, *Struct `Deserialize`*. The attributes it accepts:
 //! [`macro@crate::Deserialize`].
 
 use crate::rename_rule::rename_rule_from_lit;
@@ -205,8 +206,10 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
 /// The expansion for an enum of unit variants, each read from its serde name (`rename`, else its
 /// name under the container's `rename_all`) as a JSON string, and from nothing else: serde's
 /// derive also reads an externally tagged unit variant from `{"Name": null}`, which a string
-/// enum's schema rejects. Why: DESIGN.md, *Codegen*, string enums. `errors` are those found so
-/// far.
+/// enum's schema rejects. Why: DESIGN.md, *Codegen*, string enums. A container
+/// `deny_unknown_fields` is accepted and changes nothing, as in serde (an enum of unit variants
+/// has no fields), so `extra_attrs` can put it on every generated type. `errors` are those found
+/// so far.
 fn expand_string_enum(
     input: &DeriveInput,
     data: &syn::DataEnum,
@@ -216,7 +219,9 @@ fn expand_string_enum(
     let mut rule: Option<RenameRule> = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("serde")) {
         let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("rename_all") {
+            if meta.path.is_ident("deny_unknown_fields") {
+                Ok(())
+            } else if meta.path.is_ident("rename_all") {
                 let lit: LitStr = meta.value()?.parse()?;
                 rule = Some(rename_rule_from_lit(&lit)?);
                 Ok(())
@@ -815,10 +820,21 @@ mod tests {
     fn unsupported_enum_attributes_are_errors_at_their_span() {
         let expected: Vec<(String, usize, usize)> = vec![
             ("unsupported serde container attribute".to_string(), 1, 8),
-            ("unsupported serde variant attribute".to_string(), 1, 47),
+            ("unsupported serde variant attribute".to_string(), 1, 43),
         ];
         let actual: Vec<(String, usize, usize)> =
-            derive_errors(r#"#[serde(deny_unknown_fields)] enum E { #[serde(alias = "x")] A }"#);
+            derive_errors(r#"#[serde(expecting = "x")] enum E { #[serde(alias = "x")] A }"#);
+        assert_eq!(expected, actual);
+    }
+
+    /// `extra_attrs` may put `deny_unknown_fields` on every generated type; on an enum of unit
+    /// variants serde's derive accepts it and reads the same, so this derive ignores it.
+    #[test]
+    fn deny_unknown_fields_on_enum_changes_nothing() {
+        let expected: String = expansion(r#"#[serde(rename_all = "lowercase")] enum E { A, B }"#);
+        let actual: String = expansion(
+            r#"#[serde(deny_unknown_fields)] #[serde(rename_all = "lowercase", deny_unknown_fields)] enum E { A, B }"#,
+        );
         assert_eq!(expected, actual);
     }
 
