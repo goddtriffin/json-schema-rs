@@ -3581,9 +3581,20 @@ body (`json_schema_flattened`), then:
    flattened map-plus-struct also stays on drafts 4-7;
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, and a
    `deny_unknown_fields` parent closes itself with `unevaluatedProperties: false`; an `Option` field wraps
-   the part as `anyOf: [part, true]`. That is stricter than serde when the part takes keys and then fails:
-   serde gives `None` with the keys gone, while the failed branch leaves them unevaluated
-   (https://github.com/goddtriffin/json-schema-rs/issues/585). A reader of the whole map (a struct that flattens, an internally tagged
+   the part as `anyOf: [part, true]`. When the parent's `unevaluatedProperties` judges keys (`false`, or a
+   later map's value schema), the `true` becomes branches that evaluate the keys serde takes when the part
+   rejects the object and gives `None` (`rejected_takes`), so only the keys serde leaves are judged. An
+   adjacently tagged enum takes its tag whenever it is there (`{"properties": {"t": true}}`), and its
+   content unless the tag comes first and serde rejects it (`{"properties": {"t": <tags>, "c": true}}`;
+   `<tags>` is what serde reads as a tag before the content: a variant name or alias, any string with a
+   `#[serde(other)]` variant, or a one-key object of one holding `null` or `{}`). An externally tagged enum
+   takes the one variant key there (`{"properties": {<keys>: true}, "oneOf": [{"required": [<key>]}, ...]}`);
+   with two or more, the order decides which, so none counts (`{"not": {"oneOf": ...}}`). A key the parent
+   or an earlier part takes drops out, but for an earlier `Option` part's adjacently tagged content, which
+   that part leaves when it rejects the tag before it. An adjacently tagged enum of one variant is a plain
+   object, but an `Option` of it is such a part too, not merged as a struct. Any other part keeps `true`: a reader of the whole map takes nothing,
+   and a struct stops at the first key it rejects, so which keys it took depends on the order (stricter
+   than serde where such a part takes keys before it fails). A reader of the whole map (a struct that flattens, an internally tagged
    or untagged enum, an untagged variant) that is not `deny_unknown_fields` leaves keys it does not read to
    later fields, and its schema does not close over them either, so the parent judges them. A closed reader
    keeps its closure (see below), and so does an externally tagged enum read as a newtype payload (serde_json
