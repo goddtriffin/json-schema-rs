@@ -3592,6 +3592,12 @@ errors at the attribute.
   is skipped reads as a unit variant (serde_derive's `effective_style`), except adjacently tagged, where
   serde still requires the content and reads it as the field's type, so the content must be `null`.
   An internally tagged tuple variant is still an error by its declared field count, as in serde.
+- **`default` in tuples:** serde reads a tuple's elements in order and, once the array runs out, fills in
+  each remaining field from its default (the field's `default`, or the tuple struct's) or rejects the
+  array. So `minItems` is one past the last read field without a default (`0` under a container
+  `default`), and `maxItems` stays the number of read fields. serde_derive allows a default before a field
+  without one only in a tuple variant; nothing may be left out there. A newtype reads its field's value,
+  never an array, so a default there changes nothing.
 - `#[json_schema(with = "Type")]` and `schema_with = "path"` mirror schemars' attributes of the same names.
 
 ### Std types

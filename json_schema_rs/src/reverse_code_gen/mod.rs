@@ -6125,10 +6125,9 @@ macro_rules! tuple_schema {
                 }
 
                 fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                    derive_support::tuple_schema(
-                        generator,
-                        &[$(<$element as ToJsonSchema>::json_schema_with),+],
-                    )
+                    let items: &[derive_support::SchemaFn] =
+                        &[$(<$element as ToJsonSchema>::json_schema_with),+];
+                    derive_support::tuple_schema(generator, items, items.len())
                 }
             }
         )*

@@ -1046,6 +1046,24 @@ fn read_tuple_fields<'a>(fields: impl Iterator<Item = &'a Field>) -> SynResult<V
     Ok(read)
 }
 
+/// How many of the tuple fields serde reads, `read` (see [`read_tuple_fields`]), an array must
+/// hold: one past the last without a default. serde reads the elements in order and, once the
+/// array runs out, fills in each remaining field from its default (its own `#[serde(default)]`, or
+/// the tuple struct's when `container_default`) or rejects the array (`serde_derive`'s
+/// `expr_is_missing_seq`).
+fn required_tuple_len(read: &[&Field], container_default: bool) -> SynResult<usize> {
+    if container_default {
+        return Ok(0);
+    }
+    let mut required: usize = 0;
+    for (index, field) in read.iter().enumerate() {
+        if !serde_has(&field.attrs, "default")? {
+            required = index + 1;
+        }
+    }
+    Ok(required)
+}
+
 /// Whether `variant` is a newtype variant whose field serde never reads: `serde_derive` reads it as
 /// a unit variant (its `effective_style`). A newtype struct ignores `skip` on its field.
 fn skipped_newtype(variant: &Variant) -> SynResult<bool> {
@@ -1333,14 +1351,14 @@ fn expand_body(input: DeriveInput) -> SynResult<TokenStream2> {
             return expand_newtype_to_json_schema(target, attrs, &unnamed.unnamed[0], false);
         }
         Fields::Unnamed(unnamed) => {
-            let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
-                .into_iter()
-                .map(|field: &Field| field.ty.clone())
-                .collect();
+            let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
+            let required: usize = required_tuple_len(&read, serde_has(attrs, "default")?)?;
+            let items: Vec<&Type> = read.iter().map(|field: &&Field| &field.ty).collect();
             quote! {
                 #support::tuple_schema(
                     generator,
                     const { &[#(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*] },
+                    #required,
                 )
             }
         }
@@ -2578,14 +2596,18 @@ fn enum_spec_body(
                 }
             }
             Fields::Unnamed(unnamed) => {
-                let items: Vec<Type> = read_tuple_fields(unnamed.unnamed.iter())?
+                let read: Vec<&Field> = read_tuple_fields(unnamed.unnamed.iter())?;
+                // serde takes no `default` on an enum, so only a field's own counts.
+                let required: usize = required_tuple_len(&read, false)?;
+                let items: Vec<Type> = read
                     .into_iter()
                     .map(schema_type)
                     .collect::<SynResult<Vec<Type>>>()?;
                 quote! {
-                    #support::VariantShape::Tuple(&[
-                        #(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*
-                    ])
+                    #support::VariantShape::Tuple {
+                        items: &[#(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*],
+                        required: #required,
+                    }
                 }
             }
             Fields::Named(named) => {
