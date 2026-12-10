@@ -2562,7 +2562,11 @@ Run in this order, each for a reason the next one needs:
 5. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
    through `Option`); `Vec`, maps and `Box` already give indirection. It starts from each root, then its
    definitions, so the same edges are boxed on every run.
-6. **`box_large_values`** (see *Large values are boxed*).
+6. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
+   with a cycle, over the edges from a union to the unions its variants are (through `Option` and `Box`; a
+   struct's fields and an array's items are other values). Only these unions guard their reads against an
+   in-place loop (see *Self-validating types*).
+7. **`box_large_values`** (see *Large values are boxed*).
 
 **Deduplication.** Structurally identical named types merge, within a schema and across schemas, unless
 `DedupeMode::Disabled`. The pass refines a partition (start with classes by own content, split by children's
@@ -2814,8 +2818,14 @@ from it.
   tries its next variant: `1` reads as the `integer` variant. The unions being read are a thread-local stack;
   a union's value is its address (through `ValueRef`, which a buffered union's variants read its buffer with too,
   the buffer standing for the value it was given), and only the unions reading the same value are checked.
+  Only unions the `in_place_loops` pass marks pay for this: their `deserialize_union!` ends in `in_place_loop` and
+  reads through `deserialize_union_in_place`; every other union reads as before, with no stack. That is enough,
+  since a union reached in place between two members of a loop is itself a member, and an unmarked union outside
+  the loop is never on the stack: the first marked union under it starts the stack, buffering the value when it
+  was given no address.
   Rejected: depth-counting re-entries to mirror the validator's path, which reads the same JSON as a deeper
-  nesting of the same variants.
+  nesting of the same variants, and picks a variant the validator never chose; guarding every union, which costs
+  union-heavy fixtures with no loop (k8s-deployment deserialize +13%).
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union

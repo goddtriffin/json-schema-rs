@@ -13,7 +13,7 @@ pub(crate) use build::{RawSubschemas, TargetSources, build};
 
 use crate::json_schema::{IntegerSemantics, JsonType};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Index of a node in a [`TypeGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -445,6 +445,10 @@ pub(crate) struct TypeGraph {
     /// walk built them, each with the position of the variant it reads (recorded by `dedup`,
     /// which may merge a variant with an equivalent type of another location).
     pub(crate) variant_targets: HashMap<TypeId, Vec<(usize, Option<ValidationTarget>)>>,
+    /// The unions on an in-place loop: each reaches itself through its variants' types, so its
+    /// generated `Deserialize` guards against reading the same value again inside itself. Set by
+    /// [`passes::in_place_loops`].
+    pub(crate) in_place_loops: BTreeSet<TypeId>,
 }
 
 impl TypeGraph {

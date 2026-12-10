@@ -43,10 +43,17 @@
 //! stack; [`ValueRef`] gives each union its value's address, and a buffered union's variants read
 //! its buffer through a [`ValueRef`] too, standing for the value it was given. A union reads the
 //! same value only inside the unions reading it, so the check walks back only over those.
+//!
+//! Only unions on an in-place loop pay for this: codegen marks the unions that reach themselves
+//! through their variants' types (`Option` and `Box` looked through), and only those read through
+//! [`TypeValidators::deserialize_union_in_place`]. A union reached in place between two marked
+//! unions of one loop is on that loop too, so it is marked. An unmarked union outside the loop is
+//! never on the stack: the first marked union under it starts the stack, buffering the value
+//! when the unmarked union gave it no address.
 
 use super::compiled::{CompiledEntries, Keyword, LocatedEntries, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
-use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_union_value};
+use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_any_union_value, take_union_value};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
 use crate::error_list::ErrorList;
 use crate::json_schema::{
@@ -290,23 +297,63 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        let union: (usize, &'static str) = (std::ptr::from_ref(self.validators).addr(), self.name);
-        let given: Option<UnionValue> = take_union_value();
+        if let (Some(address), Some(union)) = (take_union_value(), self.union)
+            && let Some(position) = self
+                .validators
+                .recorded_variant(address, union, self.variants)
+        {
+            return T::read_variant(position, deserializer);
+        }
+        let value: Value = Value::deserialize(deserializer)?;
+        self.validators
+            .read_union(
+                self.kind,
+                self.union,
+                self.variants,
+                &value,
+                |position, value| T::read_variant(position, value),
+            )
+            .map_err(|error: Option<TypeValidationError>| match error {
+                Some(error) => D::Error::custom(error),
+                None => D::Error::custom(format!(
+                    "{value} does not deserialize into a {} variant whose schema it satisfies",
+                    self.name
+                )),
+            })
+    }
+}
+
+/// Reads a union on an in-place loop through [`TypeValidators::deserialize_union_in_place`]:
+/// as [`UnionVisitor`], also failing a read of a value the union is already reading (see the
+/// module docs, *In-place loops*).
+struct InPlaceUnionVisitor<'v, 'a, T>(UnionVisitor<'v, 'a, T>);
+
+impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        let this: UnionVisitor<'_, '_, T> = self.0;
+        let union: (usize, &'static str) = (std::ptr::from_ref(this.validators).addr(), this.name);
+        let given: Option<UnionValue> = take_any_union_value();
         let mut same: Option<usize> = None;
         if let Some(given) = given {
             let (value, again): (usize, bool) = Reading::start(union, given.address);
             if again {
                 return Err(D::Error::custom(format!(
                     "the {} union reads its own value again: an in-place loop",
-                    self.name
+                    this.name
                 )));
             }
             same = Some(value);
             if given.container
-                && let Some(index) = self.union
+                && let Some(index) = this.union
                 && let Some(position) =
-                    self.validators
-                        .recorded_variant(given.address, index, self.variants)
+                    this.validators
+                        .recorded_variant(given.address, index, this.variants)
             {
                 let reading: Reading = Reading {
                     union,
@@ -325,10 +372,10 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
         };
         reading
             .enter(|| {
-                self.validators.read_union(
-                    self.kind,
-                    self.union,
-                    self.variants,
+                this.validators.read_union(
+                    this.kind,
+                    this.union,
+                    this.variants,
                     &value,
                     |position, value| T::read_variant(position, ValueRef(value)),
                 )
@@ -337,7 +384,7 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
                 Some(error) => D::Error::custom(error),
                 None => D::Error::custom(format!(
                     "{value} does not deserialize into a {} variant whose schema it satisfies",
-                    self.name
+                    this.name
                 )),
             })
     }
@@ -797,14 +844,42 @@ impl<'a> TypeValidators<'a> {
         )
     }
 
+    /// [`TypeValidators::deserialize_union`] for a union on an in-place loop (codegen marks
+    /// them): also fails, with a `D::Error`, a read of a value the union is already reading, so
+    /// the union outside it tries its next variant (see the module docs, *In-place loops*).
+    ///
+    /// # Errors
+    ///
+    /// See [`TypeValidators::deserialize_union`].
+    ///
+    /// # Panics
+    ///
+    /// When `union` or an entry of `variants` is not a type of these validators.
+    pub fn deserialize_union_in_place<'de, D: Deserializer<'de>, T: UnionVariants>(
+        &self,
+        deserializer: D,
+        name: &'static str,
+        kind: UnionMatch,
+        union: Option<usize>,
+        variants: &[usize],
+    ) -> Result<T, D::Error> {
+        deserializer.deserialize_newtype_struct(
+            UNION_TOKEN,
+            InPlaceUnionVisitor(UnionVisitor {
+                validators: self,
+                name,
+                kind,
+                union,
+                variants,
+                union_type: std::marker::PhantomData,
+            }),
+        )
+    }
+
     /// The position in `variants` of the variant the recorded choice for the value at
     /// `address` names, for the union of type `union`: `None` when nothing was recorded, or the
     /// branch is not exactly one variant's.
     fn recorded_variant(&self, address: usize, union: usize, variants: &[usize]) -> Option<usize> {
-        // Outside `TypeValidators::deserialize`, as in a buffered union's variants.
-        if CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().is_empty()) {
-            return None;
-        }
         let (schema, types) = self.compiled().ok()?;
         let mut unions = types[union].iter().flat_map(|node: &NodeId| {
             schema
@@ -1032,7 +1107,10 @@ impl<'a> TypeValidators<'a> {
 /// The `Deserialize` of a generated `anyOf` / `oneOf` union, through
 /// [`TypeValidators::deserialize_union`]: `name`, the validators static, the [`UnionMatch`]
 /// variant, the union's type index (or `None`), the variants' type indexes, and one arm per
-/// variant position reading it from the deserializer bound to `value`.
+/// variant position reading it from the deserializer bound to `value`. A trailing
+/// `in_place_loop` marks a union on an in-place loop, read through
+/// [`TypeValidators::deserialize_union_in_place`] instead (see the `generated` module docs,
+/// *In-place loops*).
 ///
 /// ```ignore
 /// json_schema_rs::deserialize_union!(Shape, TYPE_VALIDATORS, OneOf, Some(4), [1, 3], |value| {
@@ -1045,6 +1123,24 @@ macro_rules! deserialize_union {
     (
         $name:ident, $validators:expr, $kind:ident, $union:expr, [$($variant:expr),* $(,)?],
         |$value:ident| { $($position:pat => $read:expr),+ $(,)? }
+    ) => {
+        $crate::deserialize_union!(
+            @read deserialize_union, $name, $validators, $kind, $union, [$($variant),*],
+            |$value| { $($position => $read),+ }
+        );
+    };
+    (
+        $name:ident, $validators:expr, $kind:ident, $union:expr, [$($variant:expr),* $(,)?],
+        |$value:ident| { $($position:pat => $read:expr),+ $(,)? }, in_place_loop
+    ) => {
+        $crate::deserialize_union!(
+            @read deserialize_union_in_place, $name, $validators, $kind, $union, [$($variant),*],
+            |$value| { $($position => $read),+ }
+        );
+    };
+    (
+        @read $method:ident, $name:ident, $validators:expr, $kind:ident, $union:expr,
+        [$($variant:expr),*], |$value:ident| { $($position:pat => $read:expr),+ }
     ) => {
         #[allow(deprecated)]
         impl $crate::UnionVariants for $name {
@@ -1063,7 +1159,7 @@ macro_rules! deserialize_union {
             fn deserialize<D: ::serde::Deserializer<'de>>(
                 deserializer: D,
             ) -> ::core::result::Result<Self, D::Error> {
-                $validators.deserialize_union(
+                $validators.$method(
                     deserializer,
                     stringify!($name),
                     $crate::UnionMatch::$kind,

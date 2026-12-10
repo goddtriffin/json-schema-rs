@@ -34,9 +34,18 @@ pub(crate) struct UnionValue {
     pub(crate) container: bool,
 }
 
-/// The value the union being deserialized reads, when [`ValueRef`] gave it; taken, so a later
-/// union never sees it.
-pub(crate) fn take_union_value() -> Option<UnionValue> {
+/// The address of the value the union being deserialized reads, when [`ValueRef`] gave it and
+/// it is an object or an array; taken, so a later union never sees it.
+pub(crate) fn take_union_value() -> Option<usize> {
+    take_any_union_value()
+        .filter(|value: &UnionValue| value.container)
+        .map(|value: UnionValue| value.address)
+}
+
+/// The value the union being deserialized reads, of any JSON type, when [`ValueRef`] gave it;
+/// taken, so a later union never sees it. A union on an in-place loop needs scalars' addresses
+/// too (see [`generated`](super::generated), *In-place loops*).
+pub(crate) fn take_any_union_value() -> Option<UnionValue> {
     UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.replace(None))
 }
 
