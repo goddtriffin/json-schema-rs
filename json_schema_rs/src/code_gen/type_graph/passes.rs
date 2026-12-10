@@ -317,7 +317,7 @@ fn record_variant_targets(graph: &mut TypeGraph) {
             let mut targets: Vec<(usize, Option<ValidationTarget>)> = Vec::new();
             for (position, v) in union.variants.iter().enumerate() {
                 if v.branches.is_empty() {
-                    targets.push((position, graph.targets[graph.peel(v.ty).index()].clone()));
+                    targets.push((position, branch_target(graph, v.ty)));
                 } else {
                     targets.extend(v.branches.iter().map(|t| (position, t.clone())));
                 }
@@ -329,6 +329,21 @@ fn record_variant_targets(graph: &mut TypeGraph) {
         }
     }
     graph.variant_targets = recorded;
+}
+
+/// The target of a one-branch variant: the first one down its `Option` / `Box` chain. The
+/// branch's own node is outermost, so a nullable branch (`Option<X>`) validates at the branch,
+/// which accepts `null`, not at `X`, which rejects it.
+fn branch_target(graph: &TypeGraph, mut id: TypeId) -> Option<ValidationTarget> {
+    loop {
+        if let Some(target) = &graph.targets[id.index()] {
+            return Some(target.clone());
+        }
+        match graph.node(id) {
+            TypeNode::Option(inner) | TypeNode::Box(inner) => id = *inner,
+            _ => return None,
+        }
+    }
 }
 
 /// Makes one node of every cycle without a named node a recursive newtype

@@ -1506,6 +1506,9 @@ const SCENARIOS: &[&str] = &[
     "nullable_one_of_union",
     "nullable_struct_root",
     "nullable_union_root",
+    "nullable_union_branch",
+    "nullable_union_branch_definitions",
+    "nullable_union_branch_root",
     "string_branches_one_variant",
     "type_array_integer_number",
     "nullable_absent_vs_null",
@@ -1941,6 +1944,131 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
     assert_eq!(expected, actual);
 }
 "##,
+            ),
+            "nullable_union_branch" => (
+                r##"{"$id":"https://example.com/root.json","type":"object","properties":{"p":{"oneOf":[{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]},{"type":"string"}]},"q":{"anyOf":[{"type":["object","null"],"properties":{"b":{"type":"integer"}},"required":["b"]},{"type":"boolean"}]},"r":{"oneOf":[{"anyOf":[{"type":"string","minLength":2},{"type":"null"}]},{"anyOf":[{"type":"integer"},{"type":"null"}]}]},"s":{"oneOf":[{"$ref":"#/$defs/n"},{"type":"integer"}]},"t":{"anyOf":[{"anyOf":[{"type":"string"},{"type":"null"}]},{"anyOf":[{"type":"integer"},{"type":"null"}]}]},"u":{"oneOf":[{"$ref":"m.json"},{"type":"string"}]}},"$defs":{"n":{"type":["string","null"]},"m":{"$id":"m.json","anyOf":[{"type":"object","properties":{"c":{"type":"boolean"}},"required":["c"]},{"type":"null"}]}}}"##,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::Root;
+    let read = |root: Root| -> String {
+        [
+            format!("{:?}", root.p),
+            format!("{:?}", root.q),
+            format!("{:?}", root.r),
+            format!("{:?}", root.s),
+            format!("{:?}", root.t),
+            format!("{:?}", root.u),
+        ]
+        .into_iter()
+        .filter(|field| field != "None")
+        .collect::<Vec<String>>()
+        .join(",")
+    };
+    let parse = |json: &str| -> (Option<String>, Option<String>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<Root>(json).ok().map(read),
+            Root::try_from(value).ok().map(read),
+        )
+    };
+    let both = |read: Option<&str>| -> (Option<String>, Option<String>) {
+        (read.map(str::to_string), read.map(str::to_string))
+    };
+    let expected: Vec<(Option<String>, Option<String>)> = vec![
+        both(Some(r#"Some(Variant0(Some(PVariant0 { a: "x", additional: {} })))"#)),
+        both(Some(r#"Some(String("s"))"#)),
+        both(Some("Some(Variant0(None))")),
+        both(None),
+        both(Some("Some(Variant0(None))")),
+        both(Some("Some(Boolean(true))")),
+        both(None),
+        both(Some(r#"Some(String(Some(RVariant0("ab"))))"#)),
+        both(None),
+        both(Some("Some(String(None))")),
+        both(Some("Some(String(None))")),
+        both(Some("Some(Integer(Some(3)))")),
+        both(Some("Some(Unnamed(None))")),
+        both(Some("Some(Unnamed(Some(Unnamed { c: true, additional: {} })))")),
+        both(None),
+    ];
+    let actual: Vec<(Option<String>, Option<String>)> = vec![
+        parse(r#"{"p":{"a":"x"}}"#),
+        parse(r#"{"p":"s"}"#),
+        parse(r#"{"p":null}"#),
+        parse(r#"{"p":1}"#),
+        parse(r#"{"q":null}"#),
+        parse(r#"{"q":true}"#),
+        parse(r#"{"r":null}"#),
+        parse(r#"{"r":"ab"}"#),
+        parse(r#"{"r":"a"}"#),
+        parse(r#"{"s":null}"#),
+        parse(r#"{"t":null}"#),
+        parse(r#"{"t":3}"#),
+        parse(r#"{"u":null}"#),
+        parse(r#"{"u":{"c":true}}"#),
+        parse(r#"{"u":{}}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "nullable_union_branch_definitions" => (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"n":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]}},"type":"object","properties":{"p":{"oneOf":[{"$ref":"#/definitions/n"},{"type":"string"}]}}}"##,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::{POneOf, Root};
+    let parse = |json: &str| -> (Option<Option<POneOf>>, Option<Option<POneOf>>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<Root>(json).ok().map(|root| root.p),
+            Root::try_from(value).ok().map(|root| root.p),
+        )
+    };
+    let expected: [(Option<Option<POneOf>>, Option<Option<POneOf>>); 3] = [
+        (Some(Some(POneOf::Unnamed(None))), Some(Some(POneOf::Unnamed(None)))),
+        (
+            Some(Some(POneOf::String("s".to_string()))),
+            Some(Some(POneOf::String("s".to_string()))),
+        ),
+        (None, None),
+    ];
+    let actual: [(Option<Option<POneOf>>, Option<Option<POneOf>>); 3] = [
+        parse(r#"{"p":null}"#),
+        parse(r#"{"p":"s"}"#),
+        parse(r#"{"p":{}}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "nullable_union_branch_root" => (
+                r#"{"oneOf":[{"anyOf":[{"enum":[[1]]},{"type":"null"}]}]}"#,
+                default_code_gen.clone(),
+                r#"fn main() {
+    use compile_test::{RootOneOf, RootVariant0};
+    let parse = |json: &str| -> (Option<RootOneOf>, Option<RootOneOf>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<RootOneOf>(json).ok(),
+            RootOneOf::try_from(value).ok(),
+        )
+    };
+    let expected: [(Option<RootOneOf>, Option<RootOneOf>); 3] = [
+        (Some(RootOneOf::Variant0(None)), Some(RootOneOf::Variant0(None))),
+        (
+            Some(RootOneOf::Variant0(Some(RootVariant0::Array))),
+            Some(RootOneOf::Variant0(Some(RootVariant0::Array))),
+        ),
+        (None, None),
+    ];
+    let actual: [(Option<RootOneOf>, Option<RootOneOf>); 3] = [
+        parse("null"),
+        parse("[1]"),
+        parse("[2]"),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
             ),
             "string_branches_one_variant" => (
                 r#"{"type":"object","properties":{"parser":{"anyOf":[{"const":"flow"},{"const":"babel"},{"type":"string","minLength":2}]}},"required":["parser"]}"#,
