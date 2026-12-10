@@ -4980,6 +4980,79 @@ fn pattern_properties_rejects_escaped_letter_e() {
     assert_eq!(expected, actual);
 }
 
+/// The error of a `pattern` (at `location`) that quantifies an assertion: `regress` accepts a
+/// quantified `\b` or `\B`, so the reason is the one it gives for `^*`.
+fn quantified_assertion_in_schema(
+    pattern: &str,
+    location: &JsonPointer,
+) -> Result<(), ValidateError> {
+    Err(ValidateError::Schema(SchemaError::Compile(
+        CompileErrors::new(CompileError::InvalidPattern {
+            location: location.to_string(),
+            pattern: pattern.to_string(),
+            reason: regex_reason("^*"),
+        }),
+    )))
+}
+
+#[test]
+fn pattern_rejects_quantified_word_boundary() {
+    let actual: Result<(), ValidateError> = pattern_result(r"a\b+", "a");
+    let expected: Result<(), ValidateError> =
+        quantified_assertion_in_schema(r"a\b+", &ptr("/pattern"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_rejects_braced_quantified_non_word_boundary() {
+    let actual: Result<(), ValidateError> = pattern_result(r"\B{2}", "a");
+    let expected: Result<(), ValidateError> =
+        quantified_assertion_in_schema(r"\B{2}", &ptr("/pattern"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_rejects_quantified_anchor() {
+    let actual: Result<(), ValidateError> = pattern_result("^*", "a");
+    let expected: Result<(), ValidateError> =
+        quantified_assertion_in_schema("^*", &ptr("/pattern"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_accepts_quantified_group_holding_word_boundary() {
+    let actual: Result<(), ValidateError> = pattern_result(r"(?:\b)+a", "a");
+    let expected: Result<(), ValidateError> = Ok(());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_properties_rejects_quantified_word_boundary() {
+    let actual: Result<(), ValidateError> = pattern_properties_result(r"\b*", "a");
+    let expected: Result<(), ValidateError> =
+        quantified_assertion_in_schema(r"\b*", &pattern_properties_key(r"\b*"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_properties_rejects_lazy_quantified_non_word_boundary() {
+    let actual: Result<(), ValidateError> = pattern_properties_result(r"\B+?", "a");
+    let expected: Result<(), ValidateError> =
+        quantified_assertion_in_schema(r"\B+?", &pattern_properties_key(r"\B+?"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_properties_accepts_backspace_class_quantified() {
+    let actual: Result<(), ValidateError> = pattern_properties_result(r"^[\b]*a$", "a");
+    let expected: Result<(), ValidateError> = Err(ValidateError::Instance(vec![expected_integer(
+        "/a",
+        "/patternProperties/^[\\b]*a$/type",
+        "string",
+    )]));
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn format_regex_accepts_escaped_hyphen() {
     let actual: ValidationResult = format_regex_result(r"^a\-b$");
@@ -5033,6 +5106,62 @@ fn format_regex_rejects_escaped_letter_a() {
 fn format_regex_rejects_escaped_letter_e() {
     let actual: ValidationResult = format_regex_result(r"\e");
     let expected: ValidationResult = invalid_regex_format(r"\e");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_quantified_word_boundary() {
+    let actual: ValidationResult = format_regex_result(r"a\b+");
+    let expected: ValidationResult = invalid_regex_format(r"a\b+");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_braced_quantified_non_word_boundary() {
+    let actual: ValidationResult = format_regex_result(r"\B{2}");
+    let expected: ValidationResult = invalid_regex_format(r"\B{2}");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_optional_word_boundary() {
+    let actual: ValidationResult = format_regex_result(r"\b?");
+    let expected: ValidationResult = invalid_regex_format(r"\b?");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_quantified_anchor() {
+    let actual: ValidationResult = format_regex_result("^*");
+    let expected: ValidationResult = invalid_regex_format("^*");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_quantified_lookahead() {
+    let actual: ValidationResult = format_regex_result("(?=a)*");
+    let expected: ValidationResult = invalid_regex_format("(?=a)*");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_rejects_quantified_lookbehind() {
+    let actual: ValidationResult = format_regex_result("(?<=a)*");
+    let expected: ValidationResult = invalid_regex_format("(?<=a)*");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_accepts_escaped_backslash_before_quantified_b() {
+    let actual: ValidationResult = format_regex_result(r"\\b+");
+    let expected: ValidationResult = Ok(());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn format_regex_accepts_word_boundary_before_lone_brace() {
+    let actual: ValidationResult = format_regex_result(r"\b{,2}");
+    let expected: ValidationResult = Ok(());
     assert_eq!(expected, actual);
 }
 
@@ -6262,6 +6391,21 @@ fn linear_engine_reports_invalid_pattern_as_ecma() {
             location: "/pattern".to_string(),
             pattern: "(".to_string(),
             reason: regex_reason("("),
+        }));
+    assert_eq!(expected, actual);
+}
+
+/// A quantified `\b`, which ECMA-262 rejects, is rejected under the linear engine too.
+#[test]
+#[cfg(feature = "linear-regex")]
+fn linear_engine_rejects_quantified_word_boundary() {
+    let actual: Result<(), CompileErrors> =
+        compile_with(r#"{"pattern":"a\\b+"}"#, &linear()).map(|_| ());
+    let expected: Result<(), CompileErrors> =
+        Err(CompileErrors::new(CompileError::InvalidPattern {
+            location: "/pattern".to_string(),
+            pattern: r"a\b+".to_string(),
+            reason: regex_reason("^*"),
         }));
     assert_eq!(expected, actual);
 }
