@@ -16,30 +16,244 @@
 //! assert_eq!("/required: array has duplicate items (value: \"a\")", errors[0].to_string());
 //! ```
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::json_pointer::JsonPointer;
+use crate::json_schema::dialect::{Dialect, SubschemaPosition};
+use crate::json_schema::json_schema::embedded_dialect;
 use crate::json_schema::registry::METASCHEMAS;
 use crate::json_schema::{JsonSchemaSettings, Registry, Schema, SpecVersion};
-use crate::validator::{CompiledSchema, ValidationResult};
+use crate::validator::{CompiledSchema, ValidationError, ValidationResult};
 
 /// Validates `schema` against the metaschema of the draft its `$schema` names, or of Draft
-/// 2020-12 when `$schema` is absent or names no draft from 4 to 2020-12. Every failure is listed;
-/// its instance location points into `schema`.
+/// 2020-12 when `$schema` is absent or names no draft from 4 to 2020-12. An embedded schema
+/// resource whose own `$schema` names another draft (2020-12 core §8.1.1) is validated against
+/// that draft's metaschema instead. Every failure is listed; its instance location points into
+/// `schema`.
 ///
 /// # Errors
 ///
 /// One [`ValidationError`](crate::ValidationError) per way `schema` does not conform.
 pub fn validate(schema: &Value) -> ValidationResult {
-    metaschema(draft_of(schema)).validate(schema)
+    validate_resources(
+        schema,
+        Dialect::for_spec_version(draft_of(schema)),
+        true,
+        &JsonSchemaSettings::default(),
+    )
 }
 
 /// Whether `schema` conforms to its draft's metaschema (see [`validate`]), stopping at the first
 /// failure.
 #[must_use]
 pub fn is_valid(schema: &Value) -> bool {
-    metaschema(draft_of(schema)).is_valid(schema)
+    resources(
+        schema,
+        Dialect::for_spec_version(draft_of(schema)),
+        true,
+        &JsonSchemaSettings::default(),
+    )
+    .iter()
+    .all(|resource| metaschema(resource.version).is_valid(resource.value.as_ref()))
+}
+
+/// Validates `document`, read in `dialect` with `settings`, against the metaschema of each of
+/// its schema resources' own draft (see [`resources`]); `check_root` `false` leaves the root
+/// resource unchecked, but not the resources of other drafts it embeds. Every failure is
+/// listed, its instance location pointing into `document`.
+pub(crate) fn validate_resources(
+    document: &Value,
+    dialect: Dialect,
+    check_root: bool,
+    settings: &JsonSchemaSettings,
+) -> ValidationResult {
+    let mut errors: Vec<ValidationError> = Vec::new();
+    for resource in resources(document, dialect, check_root, settings) {
+        if let Err(found) = metaschema(resource.version).validate(resource.value.as_ref()) {
+            errors.extend(found.into_iter().map(|mut error: ValidationError| {
+                if !resource.at.is_empty() {
+                    error.instance_location = JsonPointer::from_segments(
+                        resource
+                            .at
+                            .segments()
+                            .chain(error.instance_location.segments()),
+                    );
+                }
+                error
+            }));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// One part of a document checked against one metaschema.
+struct CheckedResource<'a> {
+    /// Where the part is in the document.
+    at: JsonPointer,
+    /// The part as checked: the resource itself, or a copy with each embedded resource of
+    /// another metaschema replaced by `{}`.
+    value: Cow<'a, Value>,
+    /// The draft whose metaschema checks it.
+    version: SpecVersion,
+}
+
+/// The parts of `document`, read in `dialect` with `settings`, to check, each against its own
+/// draft's metaschema, in walk order: the root resource (when `check_root`), then each embedded
+/// schema resource whose `$schema` names a draft with another metaschema ([`embedded_dialect`]),
+/// breadth first. Each part holds `{}` in place of the resources of other metaschemas it
+/// embeds, which every metaschema accepts as a subschema, so each resource is checked once, by
+/// its own draft's rules; the resource of the same metaschema stays part of the enclosing one. A
+/// part of drafts 0 to 3, whose metaschemas are not embedded, is left out, but the resources of
+/// other drafts in it are not. A document with no `$schema` below its root is one part, not
+/// copied. Iterative.
+fn resources<'a>(
+    document: &'a Value,
+    dialect: Dialect,
+    check_root: bool,
+    settings: &JsonSchemaSettings,
+) -> Vec<CheckedResource<'a>> {
+    if !has_nested_schema_key(document) {
+        return if check_root && has_metaschema(dialect.spec_version) {
+            vec![CheckedResource {
+                at: JsonPointer::root(),
+                value: Cow::Borrowed(document),
+                version: dialect.spec_version,
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut checked: Vec<CheckedResource<'a>> = Vec::new();
+    let mut pending: Vec<(JsonPointer, &'a Value, Dialect, bool)> =
+        vec![(JsonPointer::root(), document, dialect, check_root)];
+    let mut next: usize = 0;
+    while let Some((at, value, dialect, check)) = pending.get(next).cloned() {
+        next += 1;
+        let others: Vec<(JsonPointer, &'a Value, Dialect)> =
+            other_metaschema_resources(value, dialect, settings);
+        if check && has_metaschema(dialect.spec_version) {
+            let value: Cow<'a, Value> = if others.is_empty() {
+                Cow::Borrowed(value)
+            } else {
+                let mut copy: Value = value.clone();
+                for (inner, _, _) in &others {
+                    if let Some(slot) = copy.pointer_mut(inner.as_str()) {
+                        *slot = Value::Object(Map::new());
+                    }
+                }
+                Cow::Owned(copy)
+            };
+            checked.push(CheckedResource {
+                at: at.clone(),
+                value,
+                version: dialect.spec_version,
+            });
+        }
+        pending.extend(others.into_iter().map(|(inner, value, dialect)| {
+            let at: JsonPointer = JsonPointer::from_segments(at.segments().chain(inner.segments()));
+            (at, value, dialect, true)
+        }));
+    }
+    checked
+}
+
+/// The embedded schema resources directly in `resource` (a resource of `dialect`, not inside
+/// another one of them) whose draft has another metaschema than `dialect`'s, each with its
+/// pointer within `resource` and its dialect. Resources of the same metaschema are walked
+/// through, in their own dialect. Iterative.
+fn other_metaschema_resources<'a>(
+    resource: &'a Value,
+    dialect: Dialect,
+    settings: &JsonSchemaSettings,
+) -> Vec<(JsonPointer, &'a Value, Dialect)> {
+    let own: Option<&'static str> = own_metaschema(dialect.spec_version);
+    let mut found: Vec<(JsonPointer, &'a Value, Dialect)> = Vec::new();
+    let mut stack: Vec<(JsonPointer, &'a Value, Dialect)> =
+        vec![(JsonPointer::root(), resource, dialect)];
+    while let Some((at, node, parent)) = stack.pop() {
+        let Value::Object(map) = node else {
+            continue;
+        };
+        let dialect: Dialect = if at.is_empty() {
+            parent
+        } else {
+            match embedded_dialect(map, parent, settings) {
+                Some(embedded) if own_metaschema(embedded.spec_version) != own => {
+                    found.push((at, node, embedded));
+                    continue;
+                }
+                Some(embedded) => embedded,
+                None => parent,
+            }
+        };
+        let mut children: Vec<(JsonPointer, &'a Value)> = Vec::new();
+        for (key, child) in map {
+            let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
+                continue;
+            };
+            let keyword_at: JsonPointer = at.push(key);
+            match (position, child) {
+                (
+                    SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                    Value::Array(items),
+                ) => {
+                    for (index, item) in items.iter().enumerate() {
+                        children.push((keyword_at.push(&index.to_string()), item));
+                    }
+                }
+                (SubschemaPosition::Map, Value::Object(entries)) => {
+                    for (name, entry) in entries {
+                        children.push((keyword_at.push(name), entry));
+                    }
+                }
+                (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => {
+                    children.push((keyword_at, child));
+                }
+                (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+            }
+        }
+        // Reversed so the stack visits subschemas in map order.
+        stack.extend(
+            children
+                .into_iter()
+                .rev()
+                .map(|(at, child)| (at, child, dialect)),
+        );
+    }
+    found
+}
+
+/// Whether any object below `root`, at any position, has a `$schema` key: the cheap screen
+/// before [`other_metaschema_resources`]' keyword-guided walk, so a document of one draft pays
+/// one lookup per object. Iterative.
+fn has_nested_schema_key(root: &Value) -> bool {
+    let mut stack: Vec<&Value> = match root {
+        Value::Object(map) => map.values().collect(),
+        Value::Array(items) => items.iter().collect(),
+        _ => return false,
+    };
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if map.contains_key("$schema") {
+                    return true;
+                }
+                stack.extend(map.values().filter(|v| v.is_object() || v.is_array()));
+            }
+            Value::Array(items) => {
+                stack.extend(items.iter().filter(|v| v.is_object() || v.is_array()));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The draft whose metaschema checks `schema`.
@@ -64,19 +278,42 @@ pub(crate) fn has_metaschema(version: SpecVersion) -> bool {
 /// The compiled metaschema of `version` (draft 4's for drafts 0 to 5).
 pub(crate) fn metaschema(version: SpecVersion) -> &'static CompiledSchema {
     static COMPILED: [OnceLock<CompiledSchema>; 5] = [const { OnceLock::new() }; 5];
-    let (slot, uri): (usize, &str) = match version {
+    let uri: &'static str = metaschema_uri(version);
+    let slot: usize = match version {
         SpecVersion::Draft00
         | SpecVersion::Draft01
         | SpecVersion::Draft02
         | SpecVersion::Draft03
         | SpecVersion::Draft04
-        | SpecVersion::Draft05 => (0, "http://json-schema.org/draft-04/schema"),
-        SpecVersion::Draft06 => (1, "http://json-schema.org/draft-06/schema"),
-        SpecVersion::Draft07 => (2, "http://json-schema.org/draft-07/schema"),
-        SpecVersion::Draft201909 => (3, "https://json-schema.org/draft/2019-09/schema"),
-        SpecVersion::Draft202012 => (4, "https://json-schema.org/draft/2020-12/schema"),
+        | SpecVersion::Draft05 => 0,
+        SpecVersion::Draft06 => 1,
+        SpecVersion::Draft07 => 2,
+        SpecVersion::Draft201909 => 3,
+        SpecVersion::Draft202012 => 4,
     };
     COMPILED[slot].get_or_init(|| compile(uri))
+}
+
+/// The URI of `version`'s own embedded metaschema; `None` for drafts 0 to 3, which have none.
+fn own_metaschema(version: SpecVersion) -> Option<&'static str> {
+    has_metaschema(version).then(|| metaschema_uri(version))
+}
+
+/// The URI of the embedded metaschema [`metaschema`] gives for `version` (draft 4's for drafts 0
+/// to 5).
+fn metaschema_uri(version: SpecVersion) -> &'static str {
+    match version {
+        SpecVersion::Draft00
+        | SpecVersion::Draft01
+        | SpecVersion::Draft02
+        | SpecVersion::Draft03
+        | SpecVersion::Draft04
+        | SpecVersion::Draft05 => "http://json-schema.org/draft-04/schema",
+        SpecVersion::Draft06 => "http://json-schema.org/draft-06/schema",
+        SpecVersion::Draft07 => "http://json-schema.org/draft-07/schema",
+        SpecVersion::Draft201909 => "https://json-schema.org/draft/2019-09/schema",
+        SpecVersion::Draft202012 => "https://json-schema.org/draft/2020-12/schema",
+    }
 }
 
 /// Compiles the embedded metaschema at `uri`. The embedded documents are fixed, so a failure is a
@@ -261,6 +498,45 @@ mod tests {
             "items": [{"type": "string"}],
             "definitions": {"a": {}}
         });
+        let expected: (bool, bool) = (true, true);
+        let actual: (bool, bool) = (validate(&schema).is_ok(), is_valid(&schema));
+        assert_eq!(expected, actual);
+    }
+
+    /// A 2020-12 document embedding a draft-4 resource, valid by draft 4's metaschema only, beside
+    /// another draft-4 resource with `required: []`, which draft 4's metaschema rejects.
+    fn embedding_draft4_resources() -> Value {
+        json!({
+            "$defs": {
+                "a": {
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "$id": "https://e.com/a.json",
+                    "minimum": 5,
+                    "exclusiveMinimum": true
+                },
+                "b": {
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "$id": "https://e.com/b.json",
+                    "required": []
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn validate_checks_each_embedded_resource_against_its_own_draft() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "/$defs/b/required: array has 0 item(s), minimum is 1".to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = validate(&embedding_draft4_resources())
+            .map_err(|errors| errors.iter().map(ValidationError::to_string).collect());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn is_valid_checks_each_embedded_resource_against_its_own_draft() {
+        let mut schema: Value = embedding_draft4_resources();
+        schema["$defs"]["b"]["required"] = json!(["x"]);
         let expected: (bool, bool) = (true, true);
         let actual: (bool, bool) = (validate(&schema).is_ok(), is_valid(&schema));
         assert_eq!(expected, actual);

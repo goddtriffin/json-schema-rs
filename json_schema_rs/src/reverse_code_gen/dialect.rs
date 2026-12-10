@@ -4479,8 +4479,7 @@ mod tests {
     }
 
     /// Every target that converts it reads it as the model does, in a document that conforms
-    /// to its metaschema. The 2019-09 metaschema reads the resource as 2019-09, not by its own
-    /// `$schema`, so it rejects draft 4's boolean bound there.
+    /// to its metaschema, the embedded resource to draft 4's.
     #[test]
     fn an_embedded_draft_04_resource_reads_the_same_in_every_target() {
         let instances: [Value; 5] = [5, 6, 9, 10]
@@ -4492,12 +4491,9 @@ mod tests {
             .expect("five instances");
         let expected: Vec<Verdicts> = CONVERTING
             .iter()
-            .map(|target: &TargetDialect| {
+            .map(|_: &TargetDialect| {
                 let verdicts: Vec<bool> = vec![false, true, true, false, true];
-                Ok((
-                    [verdicts.clone(), verdicts],
-                    *target != TargetDialect::Draft201909,
-                ))
+                Ok(([verdicts.clone(), verdicts], true))
             })
             .collect();
         let actual: Vec<Verdicts> = CONVERTING
