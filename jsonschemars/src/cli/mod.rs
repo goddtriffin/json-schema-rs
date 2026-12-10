@@ -6,6 +6,7 @@ mod stdout;
 mod transform;
 mod utils;
 mod validate;
+mod yaml;
 
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::{
@@ -426,7 +427,7 @@ pub fn run() {
                         .short('s')
                         .long("schema")
                         .value_name("FILE")
-                        .help("Path to the JSON Schema file (YAML when it ends in .yaml or .yml). Use \"-\" for stdin. If omitted, each payload's `$schema` property names its schema, resolved against the payload's file"),
+                        .help("Path to the JSON Schema file (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. If omitted, each payload's `$schema` property names its schema, resolved against the payload's file"),
                 )
                 .arg(
                     Arg::new("payload")
@@ -434,7 +435,7 @@ pub fn run() {
                         .long("payload")
                         .value_name("FILE")
                         .action(clap::ArgAction::Append)
-                        .help("Path to a JSON payload to validate (YAML when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
+                        .help("Path to a JSON payload to validate (YAML 1.2 when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
                 )
                 .arg(
                     Arg::new("resource")

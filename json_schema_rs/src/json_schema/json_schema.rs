@@ -1220,15 +1220,20 @@ fn may_contain_key(raw: RawSchema<'_>, needle: &str) -> bool {
 /// dialect has [`IntegerSemantics::Lexical`] and the text can contain a count keyword (the model
 /// stores `2.0` as `2`, so only the `Value` still has the written form). A `\u` escape could
 /// spell one, so it always answers `true`; text that is not UTF-8 also answers `true` and is
-/// left to the parser. Unless a draft is forced, a document of a later draft is also redone
-/// when its text can name a draft-4 metaschema (an embedded resource of draft 4 has draft-4
-/// shapes to normalise): a `\u` escape could spell one, so it answers `true` too. The text is
-/// scanned at most three times.
+/// left to the parser. Under [`ExclusiveBounds::BooleanModifier`], the text can contain an
+/// `exclusiveMinimum` / `exclusiveMaximum` key: a boolean one in a subschema the model keeps as
+/// a raw value (`not`, `dependencies`, `patternProperties`, `additionalItems`, and in later
+/// drafts `if` and the rest) parses directly but still needs [`normalize_draft4_shapes`].
+/// Unless a draft is forced, a document of a later draft is also redone when its text can name
+/// a draft-4 metaschema (an embedded resource of draft 4 has draft-4 shapes to normalise): a
+/// `\u` escape could spell one, so it answers `true` too. The text is scanned at most four
+/// times.
 fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaSettings) -> bool {
     let lexical_counts: bool = dialect.integer_semantics == IntegerSemantics::Lexical;
+    let boolean_bounds: bool = dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
     let embedded: bool =
         settings.forced_spec_version.is_none() && !needs_draft4_normalization(dialect);
-    if !lexical_counts && !embedded {
+    if !lexical_counts && !boolean_bounds && !embedded {
         return false;
     }
     let text: &str = match raw {
@@ -1241,6 +1246,7 @@ fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaS
     let bytes: &[u8] = text.as_bytes();
     memmem::find(bytes, b"\\u").is_some()
         || (lexical_counts && contains_count_key(text))
+        || (boolean_bounds && memmem::find(bytes, b"\"exclusiveM").is_some())
         || (embedded && may_name_draft4_metaschema(bytes))
 }
 
@@ -5277,6 +5283,90 @@ mod tests {
         let actual: String = reserialize(
             r#"{"$schema":"http://json-schema.org/draft-04/schema#","exclusiveMinimum":true,"maximum":3,"exclusiveMaximum":false}"#,
             &JsonSchemaSettings::default(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Every draft-4 subschema position the model keeps as a raw value (`not`,
+    /// `additionalItems`, `patternProperties`, `dependencies`) parses directly in lenient mode;
+    /// its boolean bounds are normalised all the same, in drafts 3 and 4, from text and from a
+    /// `Value`.
+    #[test]
+    fn lenient_parse_normalizes_draft4_boolean_bounds_in_raw_subschemas() {
+        let body: &str = r#""not":{"minimum":100,"exclusiveMinimum":true},"additionalItems":{"maximum":5,"exclusiveMaximum":true},"patternProperties":{"^a":{"minimum":1,"exclusiveMinimum":false}},"dependencies":{"b":{"maximum":2,"exclusiveMaximum":true},"c":["d"]}"#;
+        let uris: [&str; 2] = [
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/draft-03/schema#",
+        ];
+        let expected: Vec<(String, String)> = uris
+            .iter()
+            .map(|uri: &&str| {
+                let normalized: String = format!(
+                    r#"{{"$schema":"{uri}","additionalItems":{{"exclusiveMaximum":5}},"dependencies":{{"b":{{"exclusiveMaximum":2}},"c":["d"]}},"not":{{"exclusiveMinimum":100}},"patternProperties":{{"^a":{{"minimum":1}}}}}}"#
+                );
+                (normalized.clone(), normalized)
+            })
+            .collect();
+        let actual: Vec<(String, String)> = uris
+            .iter()
+            .map(|uri: &&str| {
+                let json: String = format!(r#"{{"$schema":"{uri}",{body}}}"#);
+                let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+                let from_value: JsonSchema = Schema::try_from(&value)
+                    .expect("parse")
+                    .into_object()
+                    .expect("schema object");
+                (
+                    reserialize(&json, &JsonSchemaSettings::default()),
+                    String::try_from(&from_value).expect("serialize"),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A raw subschema nested in a typed one (`properties` → `not`) is normalised too.
+    #[test]
+    fn lenient_parse_normalizes_draft4_boolean_bounds_under_typed_then_raw_subschema() {
+        let expected: &str = r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":{"not":{"exclusiveMaximum":3}}}}"#;
+        let actual: String = reserialize(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":{"not":{"maximum":3,"exclusiveMaximum":true}}}}"#,
+            &JsonSchemaSettings::default(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4's boolean bounds hang on [`ExclusiveBounds`], not on its lexical counts: with
+    /// `IntegerSemantics::Numeric` set, a boolean bound under `not` is still normalised.
+    #[test]
+    fn lenient_parse_normalizes_draft4_boolean_bounds_under_not_with_numeric_integers() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .integer_semantics(IntegerSemantics::Numeric)
+            .build();
+        let expected: &str = r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":{"exclusiveMinimum":100}}"#;
+        let actual: String = reserialize(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":{"minimum":100,"exclusiveMinimum":true}}"#,
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `ExclusiveBounds::BooleanModifier` setting normalises a 2020-12 document's raw
+    /// subschemas too (`not`, `if` / `then` / `else`, `contains`, `propertyNames`,
+    /// `dependentSchemas`, `prefixItems`, `unevaluatedItems`, `unevaluatedProperties`,
+    /// `contentSchema`).
+    #[test]
+    fn exclusive_bounds_setting_normalizes_raw_subschemas_in_2020_12() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .exclusive_bounds(ExclusiveBounds::BooleanModifier)
+            .build();
+        let bound: &str = r#"{"minimum":1,"exclusiveMinimum":true}"#;
+        let expected: &str = r#"{"contains":{"exclusiveMinimum":1},"contentSchema":{"exclusiveMinimum":1},"dependentSchemas":{"a":{"exclusiveMinimum":1}},"else":{"exclusiveMinimum":1},"if":{"exclusiveMinimum":1},"not":{"exclusiveMinimum":1},"prefixItems":[{"exclusiveMinimum":1}],"propertyNames":{"exclusiveMinimum":1},"then":{"exclusiveMinimum":1},"unevaluatedItems":{"exclusiveMinimum":1},"unevaluatedProperties":{"exclusiveMinimum":1}}"#;
+        let actual: String = reserialize(
+            &format!(
+                r#"{{"not":{bound},"if":{bound},"then":{bound},"else":{bound},"contains":{bound},"propertyNames":{bound},"dependentSchemas":{{"a":{bound}}},"prefixItems":[{bound}],"unevaluatedItems":{bound},"unevaluatedProperties":{bound},"contentSchema":{bound}}}"#
+            ),
+            &settings,
         );
         assert_eq!(expected, actual);
     }

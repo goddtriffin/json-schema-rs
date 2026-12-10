@@ -5280,6 +5280,43 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A draft-4 boolean bound under `not` is normalised like one at the root: `not` of
+    /// "above 100" accepts 99 and 100 and rejects 101.
+    #[test]
+    fn draft4_boolean_exclusive_minimum_under_not() {
+        let schema: String =
+            format!(r#"{{"$schema":"{DRAFT4}","not":{{"minimum":100,"exclusiveMinimum":true}}}}"#);
+        let expected: Vec<bool> = vec![true, true, false];
+        let actual: Vec<bool> = ["99", "100", "101"]
+            .iter()
+            .map(|instance: &&str| is_valid(&schema, instance))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft-4 boolean bounds in `additionalItems`, `patternProperties` and `dependencies`
+    /// are read as bounds, inclusive or exclusive as written.
+    #[test]
+    fn draft4_boolean_exclusive_bounds_in_raw_subschemas() {
+        let schema: String = format!(
+            r#"{{"$schema":"{DRAFT4}","items":[{{}}],"additionalItems":{{"maximum":5,"exclusiveMaximum":true}},"patternProperties":{{"^a":{{"minimum":1,"exclusiveMinimum":false}}}},"dependencies":{{"b":{{"properties":{{"b":{{"maximum":2,"exclusiveMaximum":true}}}}}}}}}}"#
+        );
+        let instances: [&str; 6] = [
+            "[0, 4]",
+            "[0, 5]",
+            r#"{"a": 1}"#,
+            r#"{"a": 0}"#,
+            r#"{"b": 1}"#,
+            r#"{"b": 2}"#,
+        ];
+        let expected: Vec<bool> = vec![true, false, true, false, true, false];
+        let actual: Vec<bool> = instances
+            .iter()
+            .map(|instance: &&str| is_valid(&schema, instance))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn draft4_false_exclusive_maximum_keeps_inclusive_boundary() {
         let expected: bool = true;

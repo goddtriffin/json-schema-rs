@@ -269,7 +269,10 @@ Draft 4's boolean `exclusiveMinimum` / `exclusiveMaximum` is rewritten at parse 
 bound the model holds ([Numbers](#numbers)); identifiers are not normalised (see [$id](#id)). Lenient
 parsing goes straight from text to the model and re-parses through a `Value` only when needed (the text
 can contain an `exclusiveM...` key, a count checked lexically, or a draft-4 metaschema URI), so a document
-of one draft pays only a scan of its text. Strict parsing always goes through a `Value`, because the
+of one draft pays only a scan of its text. The `exclusiveM...` scan runs even when the direct parse
+succeeds: a subschema the model keeps as a raw value (`not`, `dependencies`, `patternProperties`,
+`additionalItems`, and `if` and the later keywords under the `ExclusiveBounds` setting) holds a boolean
+bound without failing that parse. Strict parsing always goes through a `Value`, because the
 dialect must be known before unknown keys are rejected.
 
 ### $id
@@ -2426,7 +2429,22 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   `/$ref` prefix on evaluation paths, which is honest: evaluation does go through that `$ref`.
 - **YAML:** `.yaml` / `.yml` schema, resource and payload files are parsed with `serde-saphyr` into a
   `Value`. Stdin stays JSON (no extension to go by), and retrieved documents stay JSON, since retrieval is the
-  library's `FileRetriever`, which takes no YAML dependency.
+  library's `FileRetriever`, which takes no YAML dependency. Plain scalars resolve by the
+  [YAML 1.2 core schema](https://yaml.org/spec/1.2.2/#103-core-schema), the one JSON-compatible YAML is
+  written against: only `true` / `false` (any of their three cases) are booleans, so `NO` and `on` are
+  strings, `<<` is an ordinary key, and a number spelling outside the schema (`1_000`, `0b11`, `-0x10`)
+  is a string. `serde-saphyr` follows YAML 1.1 for the rest and has no setting that reads `012` as the
+  core schema's decimal integer 12 (it gives the float 12.0, which draft 4's `integer` rejects), so the
+  CLI reads every scalar with its source span and re-resolves each number from its written text.
+  An explicit tag is the author's choice and wins over the core schema: `!!int` reads the scalar as an
+  integer in any spelling `serde-saphyr` accepts (`0b11` is 3, `0xff`, `1_000`), `!!float` makes a float
+  (`1` is 1.0), `!!str` stays a string, and a quoted scalar under `!!int` / `!!float` is read from its
+  content (`!!int "12"` is 12). `!!bool` follows `serde-saphyr`'s strict booleans, so `!!bool yes` is an
+  error. `serde-saphyr` does not report tags to a visitor, so the CLI reads them from the source in
+  front of the scalar (the `!!` and verbatim `!<tag:yaml.org,2002:...>` forms, anchors allowed between),
+  on the scalar's own line. A tag on the line before its scalar (`a: !!float` then `1` on the next
+  line) is ignored, so the value reads by the core rules and is 1; a tag word in a comment never tags.
+  `!!int 012` stays `serde-saphyr`'s `invalid u64` error.
 - **HTTP options** (`--connect-timeout`, `--timeout`, `-k/--insecure`, `--cacert`, all needing
   `--allow-remote-refs`) live in the CLI only: it builds a `reqwest` blocking client and hands it to
   `HttpRetriever::with_client`. Rejected: a library options struct restating reqwest's builder, and TLS
