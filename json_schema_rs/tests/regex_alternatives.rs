@@ -196,3 +196,36 @@ fn format_regex_check_time_grows_linearly_with_nested_long_alternations() {
         "16x the depth took {ratios:.1?}x as long (closed, unclosed)"
     );
 }
+
+/// `^(?:(?<n>a)|(?<n>a)|…)\k<n>$` with `groups` groups named `n`.
+fn shared_name_backreference(groups: usize) -> String {
+    format!("^(?:{})\\k<n>$", vec!["(?<n>a)"; groups].join("|"))
+}
+
+/// The groups of one name that overflow a 256 KiB stack when `regress` lowers the backreference.
+const SHARED_NAME_GROUPS: usize = 2_500;
+
+#[test]
+fn format_regex_accepts_backreference_to_2500_groups_of_one_name_on_256_kib_thread() {
+    let actual: bool = on_stack(256 * 1024, || {
+        is_valid_regex_format(&shared_name_backreference(SHARED_NAME_GROUPS))
+    });
+    let expected: bool = true;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_with_backreference_to_2500_groups_of_one_name_compiles_and_matches_on_256_kib_thread() {
+    let actual: (bool, bool, bool) = on_stack(256 * 1024, || {
+        let compiled: CompiledSchema =
+            compile(&json!({"pattern": shared_name_backreference(SHARED_NAME_GROUPS)}))
+                .expect("compile");
+        (
+            compiled.is_valid(&json!("aa")),
+            compiled.is_valid(&json!("a")),
+            compiled.is_valid(&json!("b")),
+        )
+    });
+    let expected: (bool, bool, bool) = (true, false, false);
+    assert_eq!(expected, actual);
+}

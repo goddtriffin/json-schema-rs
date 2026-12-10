@@ -1537,6 +1537,15 @@ assertion is an error in both grammars (`^*`, `(?<=a)*`, `\b+`, `\B{2}`); `regre
 enumerates every short pattern that compiles only after the rewrite and checks it matches like the
 original without `u`.
 
+**Lone surrogates** (`ecma_regex.rs`). A Rust string holds no surrogate, so a lone surrogate escape
+(`\ud83d` with no low surrogate escape after it, `\u{d83d}`) matches nothing, but a quantifier with a
+minimum of 0 still matches it zero times: `^a\ud83d*$` matches `"a"`, as Node.js does with `u`.
+`regress` 0.12.0's backtracker fails the whole quantified term instead, so before `regress` sees a
+pattern each lone surrogate escape outside a class becomes the empty class `[]`, which matches nothing
+and repeats zero times. A surrogate pair written as two escapes (`\ud83d\ude00`) is one code point and
+stays; inside a class a surrogate is a member or a range endpoint, which `regress` handles, so classes
+stay as written. The linear engine translates lone surrogates to a class that matches nothing itself.
+
 **Long alternations** (`ecma_regex.rs`). `regress` builds `a|b|c|…` as a chain nested one level per
 alternative and walks it recursively, in time quadratic in its length: 60,000 alternatives (a 120 KB
 string) overflow an 8 MiB stack, and a `format: "regex"` instance is untrusted input. So before
@@ -1550,6 +1559,15 @@ fits a 2 MiB thread stack, also in a debug build. Both scans stop at a `(` neste
 which `regress` refuses without reading on. The added groups count towards the limit (one level per
 factor of 8 in an alternation's length): a pattern nested within a few levels of it is refused when it
 holds a long alternation, a guard against a crash (AGENTS.md).
+
+`regress` lowers a named backreference to several groups of one name (`(?<n>a)|(?<n>b)|…` then
+`\k<n>`) into a chain nested one level per group; 2,500 groups overflow a 256 KiB stack. Two or more
+groups of a name are written out first as the concatenation of the numbered backreferences they stand
+for, in group order, in a non-capturing group (`(?:\1\2…)`). That is exact under ECMA-262: at most one
+group of a name takes part in a match, and a backreference to a group that did not takes part matches
+empty, so the concatenation matches the participating group's capture and nothing else. (An
+alternation would not: an unset group's alternative matches empty and wins.) It is flat, so it needs
+no regrouping. A group name written with a `\u` escape is left to `regress`, which decodes it.
 
 - **Why not refuse long alternations:** a length or count limit rejects valid patterns, an artificial
   limit; regrouping keeps every pattern `regress` could compile, bar the nesting case above.

@@ -17,6 +17,12 @@
 //! unbalanced groups) and the other Annex B extensions (quantified lookaheads, ranges with a class
 //! escape, legacy octal escapes) remain errors, reported for the pattern as written.
 //!
+//! A lone surrogate escape outside a class (`\ud83d` with no low surrogate escape after it,
+//! `\u{d83d}`) matches nothing, as no Rust string holds a surrogate. `regress` 0.12.0's
+//! backtracker fails a whole quantified term on one, so `^a\ud83d*$` would miss `"a"`; every
+//! pattern has them replaced by the empty class `[]` before `regress` sees it (see
+//! [`without_lone_surrogates`]), which matches nothing and lets a quantifier match zero times.
+//!
 //! A quantified assertion is an error in both grammars. `regress` refuses `^*`, `$+`, `(?<=a)*`
 //! and, under `u`, `(?=a)*`, but accepts a quantified `\b` or `\B`, so [`compile`] refuses those.
 //!
@@ -25,10 +31,15 @@
 //! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
 //! non-capturing groups of at most that many (see [`regroup_alternatives`]).
 //!
+//! `regress` also lowers a named backreference to several groups of one name into such a chain,
+//! one level per group; one to two or more groups is written out as the concatenation of numbered
+//! backreferences first, which is flat (see [`expand_shared_name_backreferences`]).
+//!
 //! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
 //! backtracker (see [`EcmaRegex`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::LazyLock;
 
@@ -136,6 +147,187 @@ fn rewrite(pattern: &str) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// The code point of the `\u` escape at the start of `rest` (`\uXXXX`, `\u{X…}`, or a
+/// `\uXXXX\uXXXX` surrogate pair, which the `u` flag reads as one code point) and the escape's
+/// length in bytes; `None` when `rest` does not start with a well-formed one.
+fn unicode_escape(rest: &str) -> Option<(u32, usize)> {
+    let hex4 = |at: usize| -> Option<u32> {
+        let digits: &str = rest.get(at..at + 4)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    };
+    let body: &str = rest.strip_prefix("\\u")?;
+    if let Some(braced) = body.strip_prefix('{') {
+        let close: usize = braced.find('}')?;
+        let digits: &str = &braced[..close];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value: u32 = u32::from_str_radix(digits, 16).ok()?;
+        return Some((value, 3 + close + 1));
+    }
+    let high: u32 = hex4(2)?;
+    if (0xD800..=0xDBFF).contains(&high)
+        && rest[6..].starts_with("\\u")
+        && let Some(low) = hex4(8).filter(|low| (0xDC00..=0xDFFF).contains(low))
+    {
+        return Some((0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00), 12));
+    }
+    Some((high, 6))
+}
+
+/// `pattern` with each lone surrogate escape outside a class (`\ud83d` with no low surrogate
+/// escape after it, `\ude00` on its own, `\u{d83d}`) replaced by the empty class `[]`.
+///
+/// A Rust string holds no surrogate, so the escape matches nothing, and `[]` matches nothing too.
+/// `regress` 0.12.0's backtracker fails a whole quantified term when its atom is a surrogate,
+/// even where the quantifier may match it zero times: `^a\ud83d*$` misses `"a"`. A quantified
+/// `[]` matches zero times as ECMA-262 says. Inside a class a surrogate is one member among
+/// others, which `regress` handles, and a range needs its endpoints, so classes are left as
+/// written. A surrogate pair stays as written: it is one code point.
+fn without_lone_surrogates(pattern: &str) -> Cow<'_, str> {
+    let bytes: &[u8] = pattern.as_bytes();
+    let mut out: String = String::new();
+    let mut copied: usize = 0;
+    let mut in_class: bool = false;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if !in_class && bytes.get(at + 1) == Some(&b'u') => {
+                match unicode_escape(&pattern[at..]) {
+                    Some((value, len)) => {
+                        if (0xD800..=0xDFFF).contains(&value) {
+                            out.push_str(&pattern[copied..at]);
+                            out.push_str("[]");
+                            copied = at + len;
+                        }
+                        at += len;
+                    }
+                    None => at += 2,
+                }
+            }
+            b'\\' => at += 2,
+            b'[' if !in_class => {
+                in_class = true;
+                at += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(pattern);
+    }
+    out.push_str(&pattern[copied..]);
+    Cow::Owned(out)
+}
+
+/// The end of the class that starts at `at` (a `[`): the index after its `]`, or the pattern's
+/// end when it is unclosed.
+fn class_end(bytes: &[u8], mut at: usize) -> usize {
+    at += 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b']' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// `pattern` with each named backreference to two or more groups of one name (`\k<n>` after
+/// `(?<n>a)|(?<n>b)|…`) written as the non-capturing group of the numbered backreferences to
+/// those groups, in group order: `(?:\1\2…)`.
+///
+/// Under ECMA-262 at most one of the groups of a name takes part in a match, and a backreference
+/// to a group that did not takes part matches the empty string. So the concatenation of the
+/// numbered backreferences matches exactly what `\k<n>` does: the participating group's capture,
+/// and nothing for the others. (An alternation of them would not: an unset group's alternative
+/// matches empty and wins.) `regress` lowers the backreference to a chain nested one level per
+/// group, which it walks recursively: 5,000 groups overflow a 2 MiB thread stack. The
+/// concatenation is flat. The group keeps a following quantifier or digit with the whole. A name
+/// written with a `\u` escape is left to `regress`, which decodes it, as is a pattern with no such
+/// backreference.
+fn expand_shared_name_backreferences(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("\\k<") {
+        return Cow::Borrowed(pattern);
+    }
+    let bytes: &[u8] = pattern.as_bytes();
+    // The number of each capturing group, by name, counted as `regress` counts them.
+    let mut numbers: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut groups: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'[' => at = class_end(bytes, at),
+            b'(' => {
+                match &bytes[at + 1..] {
+                    [b'?', b'<', b'=' | b'!', ..] => {}
+                    [b'?', b'<', name @ ..] => {
+                        groups += 1;
+                        if let Some(len) = name.iter().position(|&b| b == b'>') {
+                            let name: &str = &pattern[at + 3..at + 3 + len];
+                            if name.contains('\\') {
+                                return Cow::Borrowed(pattern);
+                            }
+                            numbers.entry(name).or_default().push(groups);
+                        }
+                    }
+                    [b'?', ..] => {}
+                    _ => groups += 1,
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    let mut out: String = String::new();
+    let mut copied: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if pattern[at..].starts_with("\\k<") => {
+                let shared: Option<(usize, &Vec<usize>)> = pattern[at + 3..]
+                    .find('>')
+                    .and_then(|len| {
+                        numbers
+                            .get(&pattern[at + 3..at + 3 + len])
+                            .map(|groups| (at + 3 + len + 1, groups))
+                    })
+                    .filter(|(_, groups)| groups.len() > 1);
+                match shared {
+                    Some((end, groups)) => {
+                        out.push_str(&pattern[copied..at]);
+                        out.push_str("(?:");
+                        for group in groups {
+                            write!(out, "\\{group}").expect("writing to a String");
+                        }
+                        out.push(')');
+                        copied = end;
+                        at = end;
+                    }
+                    None => at += 2,
+                }
+            }
+            b'\\' => at += 2,
+            b'[' => at = class_end(bytes, at),
+            _ => at += 1,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(pattern);
+    }
+    out.push_str(&pattern[copied..]);
+    Cow::Owned(out)
 }
 
 /// The most alternatives one disjunction holds when `regress` compiles it. `regress` nests at
@@ -386,10 +578,14 @@ fn bytecount_bars(pattern: &str) -> usize {
     pattern.bytes().filter(|&b| b == b'|').count()
 }
 
-/// `pattern` compiled by `regress` with the `u` flag, its long alternations regrouped (see
+/// `pattern` compiled by `regress` with the `u` flag, its lone surrogate escapes replaced (see
+/// [`without_lone_surrogates`]), its backreferences to many groups of one name written out (see
+/// [`expand_shared_name_backreferences`]) and its long alternations regrouped (see
 /// [`regroup_alternatives`]).
 fn compile_u(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    regress::Regex::with_flags(&regroup_alternatives(pattern), "u")
+    let pattern: Cow<'_, str> = without_lone_surrogates(pattern);
+    let pattern: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
+    regress::Regex::with_flags(&regroup_alternatives(&pattern), "u")
 }
 
 /// `pattern` as the `u` grammar accepts it: as written, or rewritten (see the module docs) when
@@ -678,10 +874,79 @@ pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
     Ok(regex)
 }
 
+/// Patterns with surrogate escapes, a string, and whether the pattern finds a match in it, as
+/// Node.js answers with the `u` flag. A Rust string holds no surrogate, so a lone surrogate escape
+/// matches nothing, yet a quantifier with a minimum of 0 still matches it zero times.
+#[cfg(test)]
+pub(crate) const SURROGATE_ESCAPE_CASES: &[(&str, &str, bool)] = &[
+    // Quantified outside a class: zero repetitions match.
+    (r"^a\ud83d*$", "a", true),
+    (r"^\ud83d?$", "", true),
+    (r"^a\ud83d{0,3}$", "a", true),
+    (r"^a\ud83d{0}$", "a", true),
+    (r"^a\ud83d*?$", "a", true),
+    (r"^a\ud83d??$", "a", true),
+    (r"^a\ude00*$", "a", true),
+    (r"^a\ud83d*b$", "ab", true),
+    (r"^a\ud83d?\ud83d?$", "a", true),
+    (r"^a(?:\ud83d)*$", "a", true),
+    (r"^a(\ud83d)?$", "a", true),
+    (r"\ud83d*", "x", true),
+    (r"^\u{d83d}?$", "", true),
+    (r"^\u{D83D}*$", "", true),
+    (r"^\u{0000dfff}{0,2}$", "", true),
+    // A quantifier that needs one repetition cannot match.
+    (r"^a\ud83d+$", "a", false),
+    (r"^a\ud83d{1,}$", "a", false),
+    (r"^a\ud83d{1}$", "a", false),
+    (r"^\u{d83d}+$", "", false),
+    (r"\ud83d", "a", false),
+    (r"\ud83d", "", false),
+    (r"^a\ud83d*\ude00$", "a", false),
+    (r"^a\ud83d*\ude00$", "a\u{1F600}", false),
+    // A loop inside a loop (the PikeVM backend).
+    (r"^(?:(?:a\ud83d*)+)+$", "aa", true),
+    (r"^(?:(?:a\ud83d+)+)+$", "aa", false),
+    // Alternation.
+    (r"^(?:a|\ud83d)$", "a", true),
+    (r"^(?:\ud83d|)a$", "a", true),
+    (r"^(?:\ud83d|b)$", "a", false),
+    // Classes, ranges with surrogate endpoints included.
+    (r"^a[\ud83d]*$", "a", true),
+    (r"^[\ud83d]?$", "", true),
+    (r"^[\ud83d]$", "a", false),
+    (r"^[\u{d83d}]?$", "", true),
+    (r"^[^\ud83d]$", "\u{1F600}", true),
+    (r"^[\ud800-\udbff]$", "\u{1F600}", false),
+    (r"^[\ud800-\udfff]$", "\u{E000}", false),
+    (r"^[\ud83d-\ude00]$", "\u{1F600}", false),
+    (r"^[a-\ud83d]$", "\u{436}", true),
+    (r"^[a-\ud83d]$", "\u{E000}", false),
+    (r"^[\udfff-\uffff]$", "\u{E000}", true),
+    (r"^[\udfff-\uffff]$", "\u{D7FF}", false),
+    // Surrogate pairs written as two escapes are one code point; braced escapes do not pair.
+    (r"^\ud83d\ude00$", "\u{1F600}", true),
+    (r"^\ud83d\ude00*$", "", true),
+    (r"^\ud83d\ude00*$", "\u{1F600}\u{1F600}", true),
+    (r"^[\ud83d\ude00]$", "\u{1F600}", true),
+    (r"^[\ud83d\ude00]*$", "\u{1F600}\u{1F600}", true),
+    (r"^\u{1F600}$", "\u{1F600}", true),
+    (r"^\u{d83d}\u{de00}$", "\u{1F600}", false),
+    (r"^\ud83d\u{de00}$", "\u{1F600}", false),
+    (r"^(?:\ud83d)\ude00$", "\u{1F600}", false),
+    // An escaped backslash before `u` is no escape.
+    (r"^\\ud83d*$", "\\ud83", true),
+    (r"^\\\ud83d*$", "\\", true),
+    // A pattern that compiles only after the identity escape rewrite.
+    (r"^\-\ud83d*$", "-", true),
+];
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PIKEVM_MEMORY_LIMIT, PatternShape, compile, has_nested_loops, regroup_alternatives, rewrite,
+        EcmaRegex, PIKEVM_MEMORY_LIMIT, PatternShape, SURROGATE_ESCAPE_CASES, compile,
+        expand_shared_name_backreferences, has_nested_loops, regroup_alternatives, rewrite,
+        without_lone_surrogates,
     };
     use std::borrow::Cow;
     use std::ops::Range;
@@ -934,6 +1199,146 @@ mod tests {
         let actual: bool = compile("{1}]").is_err();
         let expected: bool = true;
         assert_eq!(expected, actual);
+    }
+
+    /// Each surrogate escape case whose verdict differs from Node.js's, with the verdict found.
+    #[test]
+    fn surrogate_escapes_match_like_node_with_u_flag() {
+        let expected: Vec<(&str, &str, Result<bool, String>)> = Vec::new();
+        let actual: Vec<(&str, &str, Result<bool, String>)> = SURROGATE_ESCAPE_CASES
+            .iter()
+            .map(|&(pattern, text, verdict)| (pattern, text, verdict, finds(pattern, text)))
+            .filter(|(_, _, verdict, found)| found.as_ref() != Ok(verdict))
+            .map(|(pattern, text, _, found)| (pattern, text, found))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn without_lone_surrogates_replaces_lone_escapes_outside_classes() {
+        let expected: Vec<&str> = vec![
+            r"^a[]*$",
+            r"[]?",
+            r"[][]",
+            r"a[]{0,2}b",
+            r"[]+[]",
+            r"([]|a)",
+        ];
+        let actual: Vec<Cow<'_, str>> = [
+            r"^a\ud83d*$",
+            r"\u{D83D}?",
+            r"\u{d83d}\u{de00}",
+            r"a\ude00{0,2}b",
+            r"\ud83d+\u{0dfff}",
+            r"(\udbff|a)",
+        ]
+        .iter()
+        .map(|pattern| without_lone_surrogates(pattern))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn without_lone_surrogates_keeps_pairs_classes_and_other_escapes() {
+        let patterns: [&str; 10] = [
+            r"\ud83d\ude00",
+            r"\ud83d\ude00*",
+            r"[\ud83d]*",
+            r"[\ud800-\udbff]",
+            r"[a-\u{d83d}]",
+            r"\u{1F600}",
+            r"\u0041",
+            r"\\ud83d",
+            r"\u{}\u12\u{d83d",
+            r"[\]\ud83d]",
+        ];
+        let expected: Vec<bool> = vec![true; patterns.len()];
+        let actual: Vec<bool> = patterns
+            .iter()
+            .map(|pattern| matches!(without_lone_surrogates(pattern), Cow::Borrowed(_)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `count` alternatives `(?<n>…)`, one per letter from `a`, in a non-capturing group.
+    fn shared_name_groups(count: usize) -> String {
+        let alternatives: Vec<String> = (b'a'..)
+            .take(count)
+            .map(|letter| format!("(?<n>{})", char::from(letter)))
+            .collect();
+        format!("(?:{})", alternatives.join("|"))
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_concatenates_the_groups() {
+        let expected: String = format!(
+            "(x){}(?:\\2\\3\\4\\5\\6\\7\\8\\9\\10)+[\\k<n>]\\\\k<n>",
+            shared_name_groups(9)
+        );
+        let pattern: String = format!("(x){}\\k<n>+[\\k<n>]\\\\k<n>", shared_name_groups(9));
+        let actual: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_counts_groups_like_regress() {
+        let expected: String = format!(
+            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}(?:\\3\\4\\5\\6\\7\\8\\9\\10\\11)",
+            shared_name_groups(9)
+        );
+        let pattern: String = format!(
+            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}\\k<n>",
+            shared_name_groups(9)
+        );
+        let actual: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_keeps_other_backreferences() {
+        let patterns: [String; 5] = [
+            format!("{}\\k<m>", shared_name_groups(9)),
+            format!("{}\\k<n", shared_name_groups(9)),
+            format!("{}(?<\\u006E>z)\\k<n>", shared_name_groups(9)),
+            shared_name_groups(9),
+            format!("{}\\k<n>", "(?<n>a)"),
+        ];
+        let expected: Vec<bool> = vec![true; patterns.len()];
+        let actual: Vec<bool> = patterns
+            .iter()
+            .map(|pattern| matches!(expand_shared_name_backreferences(pattern), Cow::Borrowed(_)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A backreference to groups of one name matches as ECMA-262 says (checked against Node): the
+    /// participating group's capture, and nothing for the groups that did not take part.
+    #[test]
+    fn shared_name_backreferences_match_like_ecma_262() {
+        let cases: [(&str, &str, bool); 13] = [
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "aa", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "bb", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "a", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "b", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "ab", false),
+            (r"^(?:(a)|(b))+\1\2$", "abb", true),
+            (r"^(?:(a)|(b))+\1\2$", "ab", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "a", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "baa", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "bbb", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>5$", "aa5", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>5$", "a5", false),
+            (r"^(?:(?<n>a)|(?<n>b)|z)\k<n>$", "z", true),
+        ];
+        let mut mismatches: Vec<(&str, &str, bool)> = Vec::new();
+        for (pattern, text, expected) in cases {
+            let regex: EcmaRegex = compile(pattern).expect("compiles");
+            if regex.regex().find(text).is_some() != expected {
+                mismatches.push((pattern, text, expected));
+            }
+        }
+        let expected: Vec<(&str, &str, bool)> = Vec::new();
+        assert_eq!(expected, mismatches);
     }
 
     /// Whether each of `patterns` compiles.
