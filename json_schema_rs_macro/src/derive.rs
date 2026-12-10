@@ -2565,6 +2565,30 @@ fn variant_object_spec(
     )
 }
 
+/// Whether serde reads the newtype variant `variant` (field `field`) adjacently tagged without its
+/// content key, as a constant `bool` expression. `serde_derive` reads an absent content through
+/// its missing-field deserializer as the field's type, whatever the field's own attributes,
+/// unless the variant has `deserialize_with` or `with`; only a type that reads an absent value
+/// (`ToJsonSchema::READS_ABSENT`) accepts that. `own_schema` says that the field has its type's
+/// schema, so the type implements `ToJsonSchema`; otherwise its name decides.
+fn variant_reads_absent(
+    variant: &Variant,
+    field: &Field,
+    own_schema: bool,
+) -> SynResult<TokenStream2> {
+    let custom_deserializer: bool =
+        serde_has(&variant.attrs, "deserialize_with")? || serde_has(&variant.attrs, "with")?;
+    let ty: &Type = &field.ty;
+    Ok(if custom_deserializer {
+        quote! { false }
+    } else if own_schema {
+        quote! { <#ty as __json_schema_rs::ToJsonSchema>::READS_ABSENT }
+    } else {
+        let reads_absent: bool = name_reads_absent(ty);
+        quote! { #reads_absent }
+    })
+}
+
 /// Statements building the enum's schema through the library's `enum_schema` from a static
 /// `EnumSpec`; `flattened` selects the shape serde reads under `#[serde(flatten)]`.
 fn enum_spec_body(
@@ -2583,15 +2607,21 @@ fn enum_spec_body(
         let doc: Vec<&Expr> = doc_exprs(&variant.attrs);
         let shape: TokenStream2 = match &variant.fields {
             Fields::Unit => quote! { #support::VariantShape::Unit },
-            Fields::Unnamed(_) if skipped_newtype(variant)? => {
-                quote! { #support::VariantShape::SkippedNewtype }
+            Fields::Unnamed(unnamed) if skipped_newtype(variant)? => {
+                let reads_absent: TokenStream2 =
+                    variant_reads_absent(variant, &unnamed.unnamed[0], false)?;
+                quote! { #support::VariantShape::SkippedNewtype { reads_absent: #reads_absent } }
             }
             Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
-                let ty: Type = schema_type(&unnamed.unnamed[0])?;
+                let field: &Field = &unnamed.unnamed[0];
+                let ty: Type = schema_type(field)?;
+                let own_schema: bool = field_str_attr(field, "with")?.is_none();
+                let reads_absent: TokenStream2 = variant_reads_absent(variant, field, own_schema)?;
                 quote! {
                     #support::VariantShape::Newtype {
                         schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with,
                         flattened: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
+                        reads_absent: #reads_absent,
                     }
                 }
             }

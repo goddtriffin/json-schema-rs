@@ -3592,7 +3592,8 @@ errors at the attribute.
   skipped named field takes no property. `skip_serializing` alone keeps its element: deserialize wins (#222).
   A newtype struct reads its one field whatever its attributes, as serde does. A newtype variant whose field
   is skipped reads as a unit variant (serde_derive's `effective_style`), except adjacently tagged, where
-  serde still requires the content and reads it as the field's type, so the content must be `null`.
+  serde reads an absent content as the field's type (optional for an `Option`, required otherwise), and a
+  present content must be `null`.
   An internally tagged tuple variant is still an error by its declared field count, as in serde.
 - **`default` in tuples:** serde reads a tuple's elements in order and, once the array runs out, fills in
   each remaining field from its default (the field's `default`, or the tuple struct's) or rejects the
@@ -3876,7 +3877,11 @@ Serde's representations, variants in declaration order.
   compile time. `type: string` is written only when every value is a serde name. One variant is `const`; no
   variants is `"enum": []`, matching nothing (an uninhabited type).
 - **Tagged** representations (external, internal, adjacent) use `oneOf`, because tags make branches disjoint.
-  An adjacently tagged unit variant's content is optional `null`, as serde reads it. A tagged object
+  An adjacently tagged unit variant's content is optional `null`, as serde reads it. serde reads an absent
+  content through its missing-field deserializer: a newtype variant's content is optional when its field's
+  type reads an absent value (`ToJsonSchema::READS_ABSENT`: `Option`, `Nullable`, a `Box` or transparent
+  wrapper of one) and the variant has no `deserialize_with`. A tuple or struct variant always needs it, as
+  does `()`. A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged

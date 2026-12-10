@@ -3166,11 +3166,20 @@ pub enum VariantShape {
         schema: SchemaFn,
         /// Its type's `json_schema_flattened`: the object an internal tag merges into.
         flattened: SchemaFn,
+        /// Whether serde reads the variant adjacently tagged without its content key: it reads
+        /// an absent content as the field's type through its own deserializer
+        /// ([`ToJsonSchema::READS_ABSENT`](super::ToJsonSchema::READS_ABSENT): an `Option`, a
+        /// `Box` of one), unless the variant has `deserialize_with`.
+        reads_absent: bool,
     },
     /// A newtype variant whose field serde skips: read as a unit variant, except that
-    /// adjacently tagged its content is still required (serde reads an absent content as the
-    /// field's type, which a type other than `Option` rejects).
-    SkippedNewtype,
+    /// adjacently tagged an absent content is read as the field's type, so the content is
+    /// required unless that type reads an absent value.
+    SkippedNewtype {
+        /// Whether the field's type reads an absent value (an `Option`, a `Box` of one), so
+        /// serde reads the variant adjacently tagged without its content key.
+        reads_absent: bool,
+    },
     /// A tuple variant: an array of the schemas of the fields serde reads, which may be one or
     /// none, of at least `required` elements (see [`tuple_schema`]).
     Tuple {
@@ -3382,7 +3391,7 @@ fn string_values(mut values: Vec<serde_json::Value>) -> JsonSchema {
 /// for named fields.
 fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonSchema {
     match shape {
-        VariantShape::Unit | VariantShape::SkippedNewtype => JsonSchema {
+        VariantShape::Unit | VariantShape::SkippedNewtype { .. } => JsonSchema {
             type_: Some(JsonType::Null.into()),
             ..JsonSchema::default()
         },
@@ -3434,7 +3443,7 @@ fn external_branch(
 ) -> Option<JsonSchema> {
     let unit: bool = matches!(
         variant.shape,
-        VariantShape::Unit | VariantShape::SkippedNewtype
+        VariantShape::Unit | VariantShape::SkippedNewtype { .. }
     );
     if unit && !spec.flattened {
         if variant.other {
@@ -3615,7 +3624,7 @@ fn internal_branch(
     let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
     let mut object: JsonSchema = match variant.shape {
         // serde ignores every key but the tag, `deny_unknown_fields` or not.
-        VariantShape::Unit | VariantShape::SkippedNewtype | VariantShape::Tuple { .. } => {
+        VariantShape::Unit | VariantShape::SkippedNewtype { .. } | VariantShape::Tuple { .. } => {
             JsonSchema {
                 type_: Some(JsonType::Object.into()),
                 ..JsonSchema::default()
@@ -3759,7 +3768,8 @@ pub fn reads_buffered(generator: &SchemaGenerator) -> bool {
 }
 
 /// An adjacently tagged variant's branch: `{tag: name, content: payload}`, the content
-/// absent or `null` for a unit variant, and no other key when the enum denies unknown keys.
+/// absent or `null` for a unit variant, absent or the payload for a newtype variant whose field
+/// reads an absent value, and no other key when the enum denies unknown keys.
 fn adjacent_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
@@ -3775,7 +3785,15 @@ fn adjacent_branch(
     );
     let mut required: Vec<String> = vec![tag.to_string()];
     let payload: JsonSchema = payload_schema(generator, variant.shape);
-    if !matches!(variant.shape, VariantShape::Unit) {
+    // serde reads an absent content as a unit, or as a newtype's field through serde's
+    // missing-field deserializer, which only an `Option` (`deserialize_option`) reads.
+    let reads_absent: bool = match variant.shape {
+        VariantShape::Unit => true,
+        VariantShape::Newtype { reads_absent, .. }
+        | VariantShape::SkippedNewtype { reads_absent } => reads_absent,
+        VariantShape::Tuple { .. } | VariantShape::Struct(_) => false,
+    };
+    if !reads_absent {
         required.push(content.to_string());
     }
     properties.insert(content.to_string(), Schema::from(payload));
@@ -5000,6 +5018,7 @@ mod tests {
             VariantShape::Newtype {
                 schema: integer_schema,
                 flattened: integer_schema,
+                reads_absent: false,
             },
             TargetDialect::Draft202012,
         );

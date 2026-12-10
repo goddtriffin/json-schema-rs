@@ -16190,6 +16190,7 @@ mod tests {
         shape: derive_support::VariantShape::Newtype {
             schema: fragment_id_branch,
             flattened: fragment_id_branch,
+            reads_absent: false,
         },
         untagged: false,
         other: false,
@@ -16202,6 +16203,7 @@ mod tests {
         shape: derive_support::VariantShape::Newtype {
             schema: resource_branch,
             flattened: resource_branch,
+            reads_absent: false,
         },
         untagged: false,
         other: false,
@@ -18418,6 +18420,7 @@ mod tests {
             shape: derive_support::VariantShape::Newtype {
                 schema: inlined_closed_body,
                 flattened: inlined_closed_body,
+                reads_absent: false,
             },
             untagged: false,
             other: false,
@@ -18828,6 +18831,7 @@ mod tests {
             shape: derive_support::VariantShape::Newtype {
                 schema: named_closed_object,
                 flattened: named_closed_object,
+                reads_absent: false,
             },
             untagged: false,
             other: false,
@@ -18858,6 +18862,7 @@ mod tests {
             shape: derive_support::VariantShape::Newtype {
                 schema: inlined_ref_to_a_closed_defs_entry,
                 flattened: inlined_ref_to_a_closed_defs_entry,
+                reads_absent: false,
             },
             untagged: false,
             other: false,
@@ -20323,6 +20328,7 @@ mod tests {
                     shape: derive_support::VariantShape::Newtype {
                         schema: $schema,
                         flattened: $schema,
+                        reads_absent: false,
                     },
                     untagged: false,
                     other: false,
@@ -20524,6 +20530,7 @@ mod tests {
             shape: derive_support::VariantShape::Newtype {
                 schema: inlined_any_of_a_ref_to_a_closed_entry,
                 flattened: inlined_any_of_a_ref_to_a_closed_entry,
+                reads_absent: false,
             },
             untagged: false,
             other: false,
@@ -22478,6 +22485,7 @@ mod tests {
                     shape: derive_support::VariantShape::Newtype {
                         schema: $body,
                         flattened: $body,
+                        reads_absent: false,
                     },
                     untagged: false,
                     other: false,
@@ -29316,6 +29324,7 @@ mod tests {
             shape: derive_support::VariantShape::Newtype {
                 schema: inlined_object_of_at_most_one_property,
                 flattened: inlined_object_of_at_most_one_property,
+                reads_absent: false,
             },
             untagged: false,
             other: false,
