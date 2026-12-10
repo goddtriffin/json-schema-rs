@@ -477,11 +477,15 @@ impl RenameRule {
                     '-'
                 };
                 let screaming: bool = matches!(self, Self::ScreamingSnake | Self::ScreamingKebab);
+                // serde writes the kebab rules as the snake name with every `_` replaced by
+                // `-`, the variant's own underscores included.
                 for (i, ch) in variant.char_indices() {
                     if i > 0 && ch.is_uppercase() {
                         out.push(separator);
                     }
-                    out.push(if screaming {
+                    out.push(if ch == '_' {
+                        separator
+                    } else if screaming {
                         ch.to_ascii_uppercase()
                     } else {
                         ch.to_ascii_lowercase()
@@ -672,6 +676,37 @@ mod tests {
     fn rename_rule_screaming_kebab_case() {
         let expected: (String, String) = ("USER-ID-V2".to_string(), "USER-ID-V2".to_string());
         let actual: (String, String) = rename_applied("SCREAMING-KEBAB-CASE");
+        assert_eq!(expected, actual);
+    }
+
+    /// A variant's own `_` under each rule that splits words: serde builds the kebab rules
+    /// from the snake name with every `_` replaced by `-`.
+    #[test]
+    fn rename_rule_variant_with_underscores() {
+        let expected: Vec<(&str, String)> = vec![
+            ("snake_case", "lower_case|a__b|__leading".to_string()),
+            (
+                "SCREAMING_SNAKE_CASE",
+                "LOWER_CASE|A__B|__LEADING".to_string(),
+            ),
+            ("kebab-case", "lower-case|a--b|--leading".to_string()),
+            (
+                "SCREAMING-KEBAB-CASE",
+                "LOWER-CASE|A--B|--LEADING".to_string(),
+            ),
+        ];
+        let actual: Vec<(&str, String)> = expected
+            .iter()
+            .map(|(name, _)| {
+                let rule: super::RenameRule =
+                    super::RenameRule::from_serde_name(name).expect("known rule");
+                let names: Vec<String> = ["lower_case", "A_B", "_Leading"]
+                    .iter()
+                    .map(|variant: &&str| rule.apply_to_variant(variant))
+                    .collect();
+                (*name, names.join("|"))
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
