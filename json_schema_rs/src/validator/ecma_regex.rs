@@ -17,6 +17,9 @@
 //! unbalanced groups) and the other Annex B extensions (quantified lookaheads, ranges with a class
 //! escape, legacy octal escapes) remain errors, reported for the pattern as written.
 //!
+//! A quantified assertion is an error in both grammars. `regress` refuses `^*`, `$+`, `(?<=a)*`
+//! and, under `u`, `(?=a)*`, but accepts a quantified `\b` or `\B`, so [`compile`] refuses those.
+//!
 //! `regress` builds `a|b|c|…` as a chain nested one level per alternative and walks it
 //! recursively, in time quadratic in its length. Before `regress` sees a pattern, every
 //! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
@@ -612,20 +615,67 @@ impl EcmaRegex {
     }
 }
 
+/// Whether `pattern` puts a quantifier (`*`, `+`, `?` or braced) right after a word boundary
+/// assertion `\b` or `\B` outside a class. ECMA-262 has no such production, with the `u` flag
+/// or without it (`Term :: Assertion` takes no `Quantifier`; Annex B makes only lookaheads
+/// quantifiable), but `regress` 0.12 accepts it. Inside a class `\b` is a backspace, an atom.
+fn has_quantified_word_boundary(pattern: &str) -> bool {
+    let bytes: &[u8] = pattern.as_bytes();
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => {
+                at += 2;
+                if matches!(bytes.get(at - 1), Some(b'b' | b'B')) {
+                    match bytes.get(at) {
+                        Some(b'*' | b'+' | b'?') => return true,
+                        Some(b'{') if braced_quantifier_len(&pattern[at..]).is_some() => {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b'[' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at += 2,
+                        b']' => {
+                            at += 1;
+                            break;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
 /// `pattern` compiled with Unicode semantics. A pattern the `u` grammar refuses is rewritten
 /// (see the module docs) and compiled again; when that fails too, the error is the one for the
-/// pattern as written.
+/// pattern as written. A quantified `\b` or `\B`, which `regress` accepts, is refused (see
+/// [`has_quantified_word_boundary`]).
 pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
-    match compile_u(pattern) {
-        Ok(regex) => Ok(EcmaRegex::new(regex, pattern)),
+    let regex: EcmaRegex = match compile_u(pattern) {
+        Ok(regex) => EcmaRegex::new(regex, pattern),
         Err(error) => rewrite(pattern)
             .and_then(|rewritten| {
                 compile_u(&rewritten)
                     .ok()
                     .map(|regex| EcmaRegex::new(regex, &rewritten))
             })
-            .ok_or(error),
+            .ok_or(error)?,
+    };
+    if has_quantified_word_boundary(pattern) {
+        return Err(regress::Error {
+            text: "Quantifier not allowed here".to_string(),
+        });
     }
+    Ok(regex)
 }
 
 #[cfg(test)]
@@ -883,6 +933,107 @@ mod tests {
     fn compile_rejects_quantifier_with_nothing_to_repeat() {
         let actual: bool = compile("{1}]").is_err();
         let expected: bool = true;
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether each of `patterns` compiles.
+    fn compiles(patterns: &[&str]) -> Vec<(String, bool)> {
+        patterns
+            .iter()
+            .map(|pattern| (pattern.to_string(), compile(pattern).is_ok()))
+            .collect()
+    }
+
+    /// Each pattern with the same verdict.
+    fn all(patterns: &[&str], verdict: bool) -> Vec<(String, bool)> {
+        patterns
+            .iter()
+            .map(|pattern| (pattern.to_string(), verdict))
+            .collect()
+    }
+
+    /// ECMA-262 refuses a quantified `\b` or `\B` with the `u` flag and without it (Node: "Nothing
+    /// to repeat" for every one).
+    #[test]
+    fn compile_rejects_quantified_word_boundary() {
+        let patterns: [&str; 22] = [
+            r"a\b+",
+            r"\B{2}",
+            r"\b*",
+            r"\b?",
+            r"\B+",
+            r"\B*?",
+            r"\b+?",
+            r"\b{1,}",
+            r"\b{1,2}",
+            r"\B{0}",
+            r"(a\b*)",
+            r"x|\b?",
+            r"\-\b+",
+            r"]\B{2}",
+            r"\\\b+",
+            r"\c\b+",
+            r"[\]\b]+\b+",
+            r"\b{2,3}?",
+            r"\b??",
+            r"é\b+",
+            r"😀\B*",
+            r"\uD83D\uDE00\b+",
+        ];
+        let actual: Vec<(String, bool)> = compiles(&patterns);
+        let expected: Vec<(String, bool)> = all(&patterns, false);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn compile_reports_quantified_word_boundary_like_quantified_anchor() {
+        let actual: Result<bool, String> = finds(r"\b+", "");
+        let expected: Result<bool, String> = finds("^*", "");
+        assert_eq!(expected, actual);
+    }
+
+    /// A word boundary that is not quantified, a `\b` (backspace) in a class, an escaped
+    /// backslash before `b`, a quantified group holding `\b`, and a `{` after `\b` that starts no
+    /// quantifier (Annex B `ExtendedPatternCharacter`) are all valid ECMA-262 without `u`.
+    #[test]
+    fn compile_accepts_unquantified_word_boundary() {
+        let patterns: [&str; 12] = [
+            r"\b",
+            r"\bx+",
+            r"\Ba?",
+            r"[\b]+",
+            r"\\b+",
+            r"(?:\b)+",
+            r"\b{",
+            r"\b{,2}",
+            r"\cb+",
+            r"[\]\b]",
+            r"\b{a}",
+            r"(?i:\b)+",
+        ];
+        let actual: Vec<(String, bool)> = compiles(&patterns);
+        let expected: Vec<(String, bool)> = all(&patterns, true);
+        assert_eq!(expected, actual);
+    }
+
+    /// Every other quantified assertion is refused too: anchors and lookbehinds in both grammars,
+    /// lookaheads under `u` (the Annex B `QuantifiableAssertion` is left out, see the module docs).
+    #[test]
+    fn compile_rejects_other_quantified_assertions() {
+        let patterns: [&str; 10] = [
+            "^*",
+            "$+",
+            "^{2}",
+            "a$?",
+            "(?=a)*",
+            "(?!a)+",
+            "(?=a){2}",
+            r"\-(?=a)*",
+            "(?<=a)*",
+            "(?<!a)?",
+        ];
+        let actual: Vec<(String, bool)> = compiles(&patterns);
+        let expected: Vec<(String, bool)> = all(&patterns, false);
         assert_eq!(expected, actual);
     }
 

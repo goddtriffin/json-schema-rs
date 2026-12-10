@@ -1531,7 +1531,9 @@ compiles is never rewritten, so its compile cost is unchanged):
 Everything else stays an error, reported for the pattern as written: identity escapes of
 `ID_Continue` characters (`\a`, `\_`: invalid in both grammars; the suite requires `\a` to be an
 invalid `format: "regex"`) and the other Annex B extensions (quantified lookaheads, class ranges with a
-class escape, legacy octal escapes), which are outside the grammar the specs point to. A permanent test
+class escape, legacy octal escapes), which are outside the grammar the specs point to. A quantified
+assertion is an error in both grammars (`^*`, `(?<=a)*`, `\b+`, `\B{2}`); `regress` accepts a quantified
+`\b` or `\B`, so a linear scan refuses those after it compiles. A permanent test
 enumerates every short pattern that compiles only after the rewrite and checks it matches like the
 original without `u`.
 

@@ -3794,9 +3794,9 @@ mod tests {
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
         NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
         VariantShape, any_variant_key, buffered_external_payload, doc_description,
-        enum_flattened_keys, generic_name, is_presence_check, no_keys, no_keys_of_an_option,
-        object_flattened_keys, object_properties, object_schema, positional_schema, unit_schema,
-        unit_struct_schema, value_enum_keywords,
+        enum_flattened_keys, generic_name, is_presence_check, keys_matching, no_keys,
+        no_keys_of_an_option, object_flattened_keys, object_properties, object_schema,
+        positional_schema, unit_schema, unit_struct_schema, value_enum_keywords,
     };
     use crate::json_schema::{JsonSchema, JsonType, Schema};
     use crate::reverse_code_gen::Reader;
@@ -5063,6 +5063,31 @@ mod tests {
         let expected: JsonSchema = body.clone();
         let actual: JsonSchema =
             buffered_external_payload(body, VariantShape::Struct(object), TargetDialect::OpenApi30);
+        assert_eq!(expected, actual);
+    }
+
+    /// The keys `pattern` matches among `a`, `ab` and `b`.
+    fn keys_matched_by(pattern: &str) -> Vec<String> {
+        let keys: BTreeSet<String> = ["a", "ab", "b"].map(String::from).into();
+        keys_matching(pattern, &keys)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// A quantified word boundary is not ECMA-262, so no validator applies the pattern and it
+    /// matches no key.
+    #[test]
+    fn keys_matching_skips_quantified_word_boundary() {
+        let actual: Vec<Vec<String>> = vec![keys_matched_by(r"a\b+"), keys_matched_by(r"\B{2}")];
+        let expected: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keys_matching_applies_unquantified_word_boundary() {
+        let actual: Vec<String> = keys_matched_by(r"a\b");
+        let expected: Vec<String> = vec!["a".to_string()];
         assert_eq!(expected, actual);
     }
 }
