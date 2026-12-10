@@ -28,7 +28,7 @@ pub use settings::{
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::{is_schema_content, parse_uri};
 use crate::json_schema::{
-    Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition,
+    Dialect, JsonSchema, JsonType, RefSiblings, Schema, SpecVersion, SubschemaPosition, TypeSet,
     opens_embedded_resource,
 };
 /// A preferred `$defs` key for [`SchemaGenerator`]'s named-subschema methods: any `&str`,
@@ -6572,6 +6572,380 @@ impl ToJsonSchema for std::time::Duration {
     }
 }
 
+wrapper_schema!(
+    impl<T: ?Sized> for &T,
+    impl<T: ?Sized> for &mut T,
+);
+
+/// `T`'s schema with `null` allowed, as for `Option<T>`: serde writes a `Weak` as what it
+/// upgrades to (`null` once dropped) and reads it as an `Option<T>`, dropping the value (serde's
+/// `rc` feature), so a `Weak` field may be absent too.
+macro_rules! weak_schema {
+    ($($weak:ty),* $(,)?) => {
+        $(
+            impl<T: ToJsonSchema> ToJsonSchema for $weak {
+                const READS_ABSENT: bool = true;
+
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    Option::<T>::json_schema_with(generator)
+                }
+
+                fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+                    Option::<T>::json_schema_flattened(generator)
+                }
+
+                fn json_schema_flattened_keys(
+                    visiting: &mut derive_support::KeyWalk,
+                ) -> derive_support::FlattenedKeys {
+                    Option::<T>::json_schema_flattened_keys(visiting)
+                }
+            }
+        )*
+    };
+}
+
+weak_schema!(std::rc::Weak<T>, std::sync::Weak<T>);
+
+/// [`ToJsonSchema`] for the atomics, which serde reads and writes as the value they hold.
+macro_rules! atomic_schema {
+    ($($width:literal: $atomic:ident => $value:ty),* $(,)?) => {
+        $(
+            #[cfg(target_has_atomic = $width)]
+            impl ToJsonSchema for std::sync::atomic::$atomic {
+                fn json_schema() -> ReverseCodeGenResult {
+                    <$value>::json_schema()
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    <$value>::json_schema_with(generator)
+                }
+            }
+        )*
+    };
+}
+
+atomic_schema!(
+    "8": AtomicBool => bool,
+    "8": AtomicI8 => i8,
+    "8": AtomicU8 => u8,
+    "16": AtomicI16 => i16,
+    "16": AtomicU16 => u16,
+    "32": AtomicI32 => i32,
+    "32": AtomicU32 => u32,
+    "64": AtomicI64 => i64,
+    "64": AtomicU64 => u64,
+    "ptr": AtomicIsize => isize,
+    "ptr": AtomicUsize => usize,
+);
+
+/// serde reads a `PhantomData` as a unit struct (`null`) and writes it as one.
+impl<T: ?Sized> ToJsonSchema for std::marker::PhantomData<T> {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(null_schema())
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        derive_support::unit_struct_schema(generator)
+    }
+}
+
+/// The variant `name` of an externally tagged enum, holding a `T`, as the derive describes one.
+const fn newtype_variant<T: ToJsonSchema>(name: &'static str) -> derive_support::VariantSpec {
+    derive_support::VariantSpec {
+        name,
+        aliases: &[],
+        doc: &[],
+        shape: derive_support::VariantShape::Newtype {
+            schema: T::json_schema_with,
+            flattened: T::json_schema_flattened,
+            reads_absent: T::READS_ABSENT,
+        },
+        untagged: false,
+        other: false,
+    }
+}
+
+/// The schema of an externally tagged enum of `variants`, as the derive writes one, but inline:
+/// the shape serde reads under `#[serde(flatten)]` when `flattened`.
+fn external_enum_schema(
+    generator: &mut SchemaGenerator,
+    variants: &'static [derive_support::VariantSpec],
+    flattened: bool,
+) -> JsonSchema {
+    derive_support::enum_schema(
+        generator,
+        &derive_support::EnumSpec {
+            tagging: derive_support::Tagging::External,
+            variants,
+            denies: false,
+            flattened,
+        },
+    )
+}
+
+/// The keys serde takes out of its parent's map for an externally tagged enum of the variants
+/// `names` under `#[serde(flatten)]`: the first variant name it finds.
+fn external_enum_keys(names: &'static [&'static str]) -> derive_support::FlattenedKeys {
+    derive_support::FlattenedKeys {
+        keys: names,
+        first_only: true,
+        reads_unnamed: false,
+        ..derive_support::FlattenedKeys::NONE
+    }
+}
+
+/// [`ToJsonSchema`] for a two-variant enum serde reads externally tagged, a newtype variant
+/// for each type parameter: `{"Ok": T}` or `{"Err": E}`.
+macro_rules! either_schema {
+    ($($(#[$attr:meta])* $type:ident<$first:ident, $second:ident>: $first_name:literal, $second_name:literal);* $(;)?) => {
+        $(
+            $(#[$attr])*
+            impl<$first: ToJsonSchema, $second: ToJsonSchema> ToJsonSchema for $type<$first, $second> {
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    external_enum_schema(
+                        generator,
+                        const {
+                            &[
+                                newtype_variant::<$first>($first_name),
+                                newtype_variant::<$second>($second_name),
+                            ]
+                        },
+                        false,
+                    )
+                }
+
+                fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+                    external_enum_schema(
+                        generator,
+                        const {
+                            &[
+                                newtype_variant::<$first>($first_name),
+                                newtype_variant::<$second>($second_name),
+                            ]
+                        },
+                        true,
+                    )
+                }
+
+                fn json_schema_flattened_keys(
+                    _visiting: &mut derive_support::KeyWalk,
+                ) -> derive_support::FlattenedKeys {
+                    external_enum_keys(&[$first_name, $second_name])
+                }
+            }
+        )*
+    };
+}
+
+either_schema!(
+    Result<T, E>: "Ok", "Err";
+    #[cfg(feature = "either")]
+    Either<L, R>: "Left", "Right";
+);
+
+#[cfg(feature = "either")]
+use either::Either;
+
+/// The variants of `Bound<T>`.
+const fn bound_variants<T: ToJsonSchema>() -> [derive_support::VariantSpec; 3] {
+    [
+        derive_support::VariantSpec {
+            name: "Unbounded",
+            aliases: &[],
+            doc: &[],
+            shape: derive_support::VariantShape::Unit,
+            untagged: false,
+            other: false,
+        },
+        newtype_variant::<T>("Included"),
+        newtype_variant::<T>("Excluded"),
+    ]
+}
+
+/// serde reads a `Bound` externally tagged: `"Unbounded"`, `{"Included": T}` or
+/// `{"Excluded": T}`.
+impl<T: ToJsonSchema> ToJsonSchema for std::ops::Bound<T> {
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        external_enum_schema(generator, const { &bound_variants::<T>() }, false)
+    }
+
+    fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+        external_enum_schema(generator, const { &bound_variants::<T>() }, true)
+    }
+
+    fn json_schema_flattened_keys(
+        _visiting: &mut derive_support::KeyWalk,
+    ) -> derive_support::FlattenedKeys {
+        external_enum_keys(&["Unbounded", "Included", "Excluded"])
+    }
+}
+
+/// An object of exactly the keys `fields`, each required, with no other key: how serde reads the
+/// std types it writes as a struct of a fixed set of fields (`Duration`, `SystemTime`, the
+/// ranges), each rejecting any other key.
+fn closed_object(fields: Vec<(&str, JsonSchema)>) -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::Object.into()),
+        required: Some(fields.iter().map(|(name, _)| (*name).to_string()).collect()),
+        properties: fields
+            .into_iter()
+            .map(|(name, schema)| (name.to_string(), Schema::from(schema)))
+            .collect(),
+        additional_properties: Some(Schema::Bool(false)),
+        ..Default::default()
+    }
+}
+
+/// [`ToJsonSchema`] for the ranges: serde writes and reads each as a struct of its bounds
+/// (`{"start": .., "end": ..}`), rejecting any other key. serde also reads the bounds as an
+/// array, which this leaves out as for `Duration`.
+macro_rules! range_schema {
+    ($($range:ident: [$($field:literal),+]),* $(,)?) => {
+        $(
+            impl<T: ToJsonSchema> ToJsonSchema for std::ops::$range<T> {
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    closed_object(vec![$(($field, T::json_schema_with(generator))),+])
+                }
+            }
+        )*
+    };
+}
+
+range_schema!(
+    Range: ["start", "end"],
+    RangeInclusive: ["start", "end"],
+    RangeFrom: ["start"],
+    RangeTo: ["end"],
+);
+
+/// A `SystemTime` as serde writes and reads it: its offset from the Unix epoch,
+/// `{"secs_since_epoch": u64, "nanos_since_epoch": u32}`, both required and no other key.
+/// serde rejects a time past what the platform's clock holds, which the schema does not say.
+impl ToJsonSchema for std::time::SystemTime {
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        closed_object(vec![
+            ("secs_since_epoch", u64::json_schema_with(generator)),
+            ("nanos_since_epoch", u32::json_schema_with(generator)),
+        ])
+    }
+}
+
+/// The platform's variant of an `OsString`: serde writes it as `{"Unix": [bytes]}` on Unix and
+/// `{"Windows": [UTF-16 code units]}` on Windows, and reads only that one.
+#[cfg(any(unix, windows))]
+fn os_string_schema(generator: &mut SchemaGenerator) -> JsonSchema {
+    #[cfg(unix)]
+    let variants: &'static [derive_support::VariantSpec] =
+        const { &[newtype_variant::<Vec<u8>>("Unix")] };
+    #[cfg(windows)]
+    let variants: &'static [derive_support::VariantSpec] =
+        const { &[newtype_variant::<Vec<u16>>("Windows")] };
+    external_enum_schema(generator, variants, false)
+}
+
+/// [`ToJsonSchema`] for the OS strings serde reads and writes (Unix and Windows only).
+macro_rules! os_string {
+    ($($type:ty),* $(,)?) => {
+        $(
+            #[cfg(any(unix, windows))]
+            impl ToJsonSchema for $type {
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    os_string_schema(generator)
+                }
+            }
+        )*
+    };
+}
+
+os_string!(std::ffi::OsString, std::ffi::OsStr);
+
+/// A C string as serde writes it (an array of its bytes) or reads it: a string or an array of
+/// bytes, neither holding a NUL.
+fn c_string_schema() -> JsonSchema {
+    let byte: JsonSchema = integer_schema_with_bounds(1, u8::MAX);
+    JsonSchema {
+        type_: Some(TypeSet::from(JsonType::Array).with(JsonType::String)),
+        items: Some(byte.into()),
+        pattern: Some("^[^\\u0000]*$".to_string()),
+        ..Default::default()
+    }
+}
+
+/// [`ToJsonSchema`] for the C strings serde reads and writes.
+macro_rules! c_string {
+    ($($type:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchema for $type {
+                fn json_schema() -> ReverseCodeGenResult {
+                    Ok(c_string_schema())
+                }
+            }
+        )*
+    };
+}
+
+c_string!(std::ffi::CString, std::ffi::CStr);
+
+/// [`ToJsonSchema`] for `Saturating` integers: serde reads any integer up to 64 bits and clamps
+/// it to the type's range.
+macro_rules! saturating_schema {
+    ($($type:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchema for std::num::Saturating<$type> {
+                fn json_schema() -> ReverseCodeGenResult {
+                    Ok(integer_schema_with_bounds(i64::MIN, u64::MAX))
+                }
+            }
+        )*
+    };
+}
+
+saturating_schema!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize);
+
+/// serde reads a 128-bit `Saturating` as the integer itself: `serde_json` reads no wider number
+/// to clamp.
+macro_rules! wide_saturating_schema {
+    ($($type:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchema for std::num::Saturating<$type> {
+                fn json_schema() -> ReverseCodeGenResult {
+                    <$type>::json_schema()
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    <$type>::json_schema_with(generator)
+                }
+            }
+        )*
+    };
+}
+
+wide_saturating_schema!(i128, u128);
+
 /// Minimal hand-written struct implementing [`ToJsonSchema`] (used to validate trait shape).
 #[derive(Debug, Clone)]
 pub struct HandWrittenExample;
@@ -6657,6 +7031,263 @@ impl<Tz: chrono::TimeZone> ToJsonSchema for chrono::DateTime<Tz> {
 impl ToJsonSchema for chrono::NaiveDate {
     fn json_schema() -> ReverseCodeGenResult {
         Ok(formatted_string("date"))
+    }
+}
+
+// `chrono`'s other types. A naive date and time, and a time of day, have no exact format:
+// `date-time` and `time` need an offset, and `chrono`'s parsers take more than RFC 3339 writes.
+#[cfg(feature = "chrono")]
+string_schema!(chrono::NaiveDateTime, chrono::NaiveTime);
+
+/// A pattern matching a name `chrono` parses, ignoring ASCII case: the first three letters of
+/// each name in `names`, then optionally the rest.
+#[cfg(feature = "chrono")]
+fn case_insensitive_names(names: &[&str]) -> String {
+    let letters = |text: &str| -> String {
+        let mut pattern: String = String::new();
+        for letter in text.chars() {
+            pattern.push('[');
+            pattern.push(letter.to_ascii_uppercase());
+            pattern.push(letter.to_ascii_lowercase());
+            pattern.push(']');
+        }
+        pattern
+    };
+    let branches: Vec<String> = names
+        .iter()
+        .map(|name: &&str| {
+            let (short, rest) = name.split_at(3);
+            if rest.is_empty() {
+                letters(short)
+            } else {
+                format!("{}(?:{})?", letters(short), letters(rest))
+            }
+        })
+        .collect();
+    format!("^(?:{})$", branches.join("|"))
+}
+
+/// A string `chrono` reads as one of `names`: its first three letters or the whole name, in any
+/// ASCII case (`"Mon"`, `"monday"`). It writes the name (`Weekday` short, `Month` whole).
+#[cfg(feature = "chrono")]
+fn case_insensitive_name_schema(names: &[&str]) -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::String.into()),
+        pattern: Some(case_insensitive_names(names)),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl ToJsonSchema for chrono::Weekday {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(case_insensitive_name_schema(&[
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ]))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl ToJsonSchema for chrono::Month {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(case_insensitive_name_schema(&[
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ]))
+    }
+}
+
+/// The whole seconds of a `TimeDelta`: `chrono` holds `±i64::MAX` milliseconds, so from
+/// `-9223372036854776` (with at least 193 ms) to `9223372036854775` (with at most 807 ms).
+#[cfg(feature = "chrono")]
+fn time_delta_seconds(_generator: &mut SchemaGenerator) -> JsonSchema {
+    integer_schema_with_bounds(-9_223_372_036_854_776_i64, 9_223_372_036_854_775_i64)
+}
+
+/// The nanoseconds of a `TimeDelta`, under a second.
+#[cfg(feature = "chrono")]
+fn time_delta_nanos(_generator: &mut SchemaGenerator) -> JsonSchema {
+    integer_schema_with_bounds(0, 999_999_999)
+}
+
+/// A `TimeDelta` as `chrono` writes and reads it: `[seconds, nanoseconds]`. The schema does not
+/// say that the extreme seconds take only part of a second's nanoseconds.
+#[cfg(feature = "chrono")]
+impl ToJsonSchema for chrono::TimeDelta {
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        derive_support::tuple_schema(generator, &[time_delta_seconds, time_delta_nanos], 2)
+    }
+}
+
+// `jiff` reads every type from a string its own parser takes (ISO 8601 / RFC 9557 and Temporal
+// forms, such as `2024-06-01T12:00:00Z` or `P1D`), wider than any JSON Schema format.
+#[cfg(feature = "jiff")]
+string_schema!(
+    jiff::Timestamp,
+    jiff::ZonedDateTime,
+    jiff::Span,
+    jiff::SignedDuration,
+    jiff::civil::Date,
+    jiff::civil::Time,
+    jiff::civil::DateTime,
+    jiff::civil::ISOWeekDate,
+);
+
+// `Url::parse` follows the WHATWG URL standard, which takes strings RFC 3986's `uri` format
+// does not (`https://example.com/a b`), so the schema is a plain string.
+#[cfg(feature = "url")]
+string_schema!(url::Url);
+
+#[cfg(feature = "smol_str")]
+string_schema!(smol_str::SmolStr);
+
+/// A decimal as `rust_decimal` and `bigdecimal` write it (a string) and read it with their default
+/// features: a number or a string. The schema does not check the string's digits or the range.
+#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
+fn decimal_schema() -> JsonSchema {
+    JsonSchema {
+        type_: Some(TypeSet::from(JsonType::Number).with(JsonType::String)),
+        ..Default::default()
+    }
+}
+
+/// Under `serde_json`'s `arbitrary_precision`, a number reaches `rust_decimal` as an integer only
+/// when it fits in an `i64` or `u64`; any other number comes as a map, which `Decimal` rejects
+/// unless its own `serde-arbitrary-precision` feature is on.
+#[cfg(feature = "rust_decimal")]
+impl ToJsonSchema for rust_decimal::Decimal {
+    #[cfg(not(feature = "arbitrary-precision"))]
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(decimal_schema())
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(JsonSchema {
+            type_: Some(TypeSet::from(JsonType::Integer).with(JsonType::String)),
+            ..integer_schema_with_bounds(i64::MIN, u64::MAX)
+        })
+    }
+}
+
+#[cfg(feature = "bigdecimal")]
+impl ToJsonSchema for bigdecimal::BigDecimal {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(decimal_schema())
+    }
+}
+
+/// A version as `semver` reads it: the Semantic Versioning 2.0.0 grammar (semver.org's
+/// suggested pattern). The schema does not say that each number fits in a `u64`.
+impl ToJsonSchema for semver::Version {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(JsonSchema {
+            type_: Some(JsonType::String.into()),
+            pattern: Some(
+                r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+                    .to_string(),
+            ),
+            ..Default::default()
+        })
+    }
+}
+
+// A version requirement (`>=1.2, <2`) has a grammar of its own that no pattern copies exactly.
+string_schema!(semver::VersionReq, semver::Comparator);
+
+/// A byte buffer as `bytes` writes it (an array of bytes) or reads it: an array of bytes, or a
+/// string, whose UTF-8 bytes it takes.
+#[cfg(feature = "bytes")]
+fn byte_buffer_schema() -> JsonSchema {
+    JsonSchema {
+        type_: Some(TypeSet::from(JsonType::Array).with(JsonType::String)),
+        items: Some(integer_schema_with_bounds(u8::MIN, u8::MAX).into()),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "bytes")]
+impl ToJsonSchema for bytes::Bytes {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(byte_buffer_schema())
+    }
+}
+
+#[cfg(feature = "bytes")]
+impl ToJsonSchema for bytes::BytesMut {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(byte_buffer_schema())
+    }
+}
+
+/// serde reads a `SmallVec` from any array of its items.
+#[cfg(feature = "smallvec")]
+impl<A: smallvec::Array> ToJsonSchema for smallvec::SmallVec<A>
+where
+    A::Item: ToJsonSchema,
+{
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        array_schema::<A::Item>(generator)
+    }
+}
+
+/// serde reads an `ArrayVec` from an array of at most `CAP` items.
+#[cfg(feature = "arrayvec")]
+impl<T: ToJsonSchema, const CAP: usize> ToJsonSchema for arrayvec::ArrayVec<T, CAP> {
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        JsonSchema {
+            max_items: Some(u64::try_from(CAP).unwrap_or(u64::MAX)),
+            ..array_schema::<T>(generator)
+        }
+    }
+}
+
+/// serde reads an `ArrayString` from a string of at most `CAP` UTF-8 bytes. `maxLength` counts
+/// characters, each one byte or more, so the schema rejects only strings serde rejects, but
+/// takes some of more than `CAP` bytes.
+#[cfg(feature = "arrayvec")]
+impl<const CAP: usize> ToJsonSchema for arrayvec::ArrayString<CAP> {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(JsonSchema {
+            max_length: Some(u64::try_from(CAP).unwrap_or(u64::MAX)),
+            ..type_schema(JsonType::String)
+        })
+    }
+}
+
+/// Any JSON value: serde reads a `RawValue` as the text of whatever value is there.
+#[cfg(feature = "raw_value")]
+impl ToJsonSchema for serde_json::value::RawValue {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(JsonSchema::default())
     }
 }
 

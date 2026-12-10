@@ -3696,6 +3696,17 @@ writes, so a derive holding any of them compiles.
 | `IpAddr` | a string matching `format` `ipv4` or `ipv6` |
 | `Box`, `Rc`, `Arc`, `Cow`, `Cell`, `RefCell`, `Mutex`, `RwLock`, `Wrapping`, `Reverse` | what they hold, flattened and absent alike |
 | `Duration` | `{"secs": u64, "nanos": u32}`, both required, no other key |
+| `&T`, `&mut T` | what they point to |
+| `rc::Weak`, `sync::Weak` | what `Option<T>` reads (serde reads `null` or a value as a dropped `Weak`), absent alike |
+| `AtomicBool`, `AtomicI*`, `AtomicU*` | what they hold, on targets with the atomic |
+| `PhantomData` | `null`, as a unit struct |
+| `Result<T, E>` | `{"Ok": T}` or `{"Err": E}`, as an externally tagged enum, flattened alike |
+| `Bound<T>` | `"Unbounded"`, `{"Included": T}` or `{"Excluded": T}` |
+| `Range`, `RangeInclusive` | `{"start": T, "end": T}`; `RangeFrom` `{"start"}`, `RangeTo` `{"end"}`; required, no other key |
+| `SystemTime` | `{"secs_since_epoch": u64, "nanos_since_epoch": u32}`, both required, no other key |
+| `OsString`, `OsStr` | `{"Unix": [u8]}` on Unix, `{"Windows": [u16]}` on Windows: the one variant the build reads |
+| `CString`, `CStr` | a string or an array of bytes, without NUL |
+| `Saturating<T>` | any integer from `i64::MIN` to `u64::MAX` (serde clamps it); `Saturating<i128>`, `Saturating<u128>` the inner type |
 
 Decisions:
 
@@ -3708,8 +3719,68 @@ Decisions:
 - **`Duration`** is the object serde writes. serde also reads `[secs, nanos]`, left out as for every struct
   (see *Buffered struct variants*). The schema accepts a `secs` near `u64::MAX` whose `nanos` carry past it,
   which serde rejects as an overflow.
-- **`Saturating`, `SystemTime`, `PhantomData`, ranges, `Bound`, `OsString` and references** have no impl:
-  serde clamps the first, the second overflows per platform, and the others' JSON is rarely meant as data.
+- **Ranges, `SystemTime`** are closed objects, as `Duration`, and leave out the array serde also reads.
+  `SystemTime` accepts offsets past the platform's range, which serde rejects as an overflow.
+- **`OsString`** follows the build target: a schema made on Unix rejects the `Windows` variant serde on
+  Unix rejects too.
+- **`Saturating`** of a 64-bit or narrower integer reads every integer `serde_json` holds and clamps it, so
+  its schema is the `i64`-to-`u64` range, not the inner type's.
+- **`Weak`** reads like `Option<T>`, so a `Weak` field may be absent.
+
+### Third-party types
+
+Each optional feature (off by default, no dependency in the default build) adds `ToJsonSchema` for a crate's
+types. The names follow schemars' without the version suffix: `schemars/rust_decimal1` is `rust_decimal`,
+`chrono04` is `chrono`, `url2` is `url`, and so on, with no change to the derive. Each schema matches what the
+crate's serde impl reads and writes with its default features.
+
+| Feature | Type | Schema |
+|---|---|---|
+| `chrono` | `DateTime<Tz>`, `NaiveDate` | `format` `date-time`, `date` |
+| `chrono` | `NaiveDateTime`, `NaiveTime` | any string |
+| `chrono` | `Weekday`, `Month` | a pattern of the names chrono parses: the first three letters or the whole name, any ASCII case |
+| `chrono` | `TimeDelta` | `[seconds, nanoseconds]`: seconds in chrono's range, nanoseconds `0..=999_999_999` |
+| `jiff` | `Timestamp`, `ZonedDateTime`, `Span`, `SignedDuration`, `civil::{Date, Time, DateTime, ISOWeekDate}` | any string |
+| `url` | `Url` | any string |
+| `rust_decimal`, `bigdecimal` | `Decimal`, `BigDecimal` | a number or a string |
+| (none) | `semver::Version` | semver.org's pattern |
+| (none) | `semver::VersionReq`, `Comparator` | any string |
+| `bytes` | `Bytes`, `BytesMut` | an array of bytes or a string |
+| `smallvec` | `SmallVec<A>` | an array of `A::Item` |
+| `arrayvec` | `ArrayVec<T, CAP>`, `ArrayString<CAP>` | an array of `T` with `maxItems: CAP`; a string with `maxLength: CAP` |
+| `either` | `Either<L, R>` | `{"Left": L}` or `{"Right": R}` |
+| `smol_str` | `SmolStr` | any string |
+| `raw_value` | `serde_json::value::RawValue` | any value |
+| `uuid`, `indexmap` | `Uuid`, `IndexMap`, `IndexSet` | as before |
+
+Decisions:
+
+- **`format` only where exact.** `Url::parse` follows WHATWG, which takes strings RFC 3986's `uri` rejects
+  (`https://example.com/a b`), so `Url` is any string. chrono's naive types and jiff's parsers take more than
+  any format names, so they are strings too.
+- **Decimals** are a number or a string with no pattern: both crates read integers, floats and strings
+  (with their own digit and exponent grammar), and write a string. Their `serde-str`, `serde-float` and
+  string-only features change that form; the schema follows the default. Under `arbitrary-precision`,
+  `serde_json` hands `rust_decimal` any number beyond `i64`/`u64` integers as a map it rejects (unless its
+  `serde-arbitrary-precision` feature is on), so there `Decimal` is an integer in that range or a string.
+  Three gaps follow. The schema allows `-0` there, which `Decimal` rejects. A `rust_decimal` with its own
+  `serde-arbitrary-precision` feature (turned on by the user) also takes `12.5`, which the schema rejects.
+  The branch keys on this crate's `arbitrary-precision` feature, not `serde_json`'s, so another crate that
+  enables `serde_json/arbitrary_precision` leaves the schema number-or-string while `serde_json` hands
+  `Decimal` maps.
+- **`jiff`** targets jiff 1.x, while schemars' `jiff02` targets jiff 0.2, so a project on jiff 0.2 cannot
+  move from schemars unchanged.
+- **`raw_value`** keeps schemars' feature name rather than the repo's kebab-case (`arbitrary-precision`,
+  `linear-regex`), so that moving from schemars changes no feature line; it is also the name of
+  `serde_json`'s own feature, which it turns on.
+- **`semver`** is already a dependency, so its impls need no feature. The pattern is semver.org's, which the
+  strict parser follows; it does not say that each number fits in a `u64`.
+- **`TimeDelta`** at chrono's extreme seconds takes only part of a second's nanoseconds; the schema does not
+  say so.
+- **`ArrayString<CAP>`** limits UTF-8 bytes; `maxLength` counts characters, so the schema rejects only what
+  serde rejects but takes some strings over `CAP` bytes. `ArrayString<3>` with "ééé" (6 bytes) is
+  accepted by the schema and rejected by serde; a test pins it.
+- **The CLI** does no reverse codegen, so it has none of these features.
 - **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
   type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map
   is `additionalProperties: V`. The integers read a JSON integer in their range (no `+`, no leading zero, no
