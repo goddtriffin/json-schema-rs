@@ -8290,6 +8290,36 @@ fn cli_validate_schema_with_a_bom_alone_is_not_json() {
     assert_eq!(expected, actual);
 }
 
+/// `null` is refused like `5`: it does not turn the keyword off.
+#[test]
+fn cli_validate_schema_with_a_keyword_set_to_null_is_refused() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"type": null, "enum": null, "required": null, "$ref": null}"#,
+        ),
+        ("five.json", r#"{"enum": 5}"#),
+        ("a.json", "1"),
+    ]);
+    let actual: [(i32, String, String); 2] = [
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]),
+        cli_validate_args(&path, &["-s", "five.json", "-p", "a.json"]),
+    ];
+    let expected: [(i32, String, String); 2] = [
+        (
+            2,
+            String::new(),
+            "error: s.json: invalid JSON Schema: invalid type: null, expected a type name or an array of type names at line 1 column 13\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+        ),
+        (
+            2,
+            String::new(),
+            "error: five.json: invalid JSON Schema: invalid type: integer `5`, expected a sequence at line 1 column 10\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+        ),
+    ];
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_payload_with_two_boms_is_not_json() {
     let (_dir, path): (tempfile::TempDir, PathBuf) =
