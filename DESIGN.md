@@ -269,7 +269,10 @@ Draft 4's boolean `exclusiveMinimum` / `exclusiveMaximum` is rewritten at parse 
 bound the model holds ([Numbers](#numbers)); identifiers are not normalised (see [$id](#id)). Lenient
 parsing goes straight from text to the model and re-parses through a `Value` only when needed (the text
 can contain an `exclusiveM...` key, a count checked lexically, or a draft-4 metaschema URI), so a document
-of one draft pays only a scan of its text. Strict parsing always goes through a `Value`, because the
+of one draft pays only a scan of its text. The `exclusiveM...` scan runs even when the direct parse
+succeeds: a subschema the model keeps as a raw value (`not`, `dependencies`, `patternProperties`,
+`additionalItems`, and `if` and the later keywords under the `ExclusiveBounds` setting) holds a boolean
+bound without failing that parse. Strict parsing always goes through a `Value`, because the
 dialect must be known before unknown keys are rejected.
 
 ### $id
