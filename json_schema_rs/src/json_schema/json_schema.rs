@@ -922,7 +922,7 @@ fn parse_value_in_dialect(
         Vec::new()
     };
     if settings.metaschema_check == MetaschemaCheck::Validate
-        && let Err(failures) = check_metaschema(&value, resolved)
+        && let Err(failures) = check_metaschema(&value, resolved, settings)
     {
         // The metaschema covers every keyword value, so the count check's findings repeat its
         // own; unknown keys are not its concern. The model is not built: its errors would repeat
@@ -957,20 +957,26 @@ fn parse_value_in_dialect(
     }
 }
 
-/// Validates `value` against the metaschema of the draft `resolved` parses it in. A document whose
-/// `$schema` was not recognised (parsed in a fallback draft), or parsed under a draft with no
-/// embedded metaschema (0 to 3), is not checked: its own metaschema is not the one at hand.
-fn check_metaschema(value: &Value, resolved: &ResolvedDialect) -> ValidationResult {
+/// Validates `value` against the metaschema of the draft `resolved` parses it in, and each
+/// embedded resource of another draft against its own draft's (see
+/// [`crate::meta::validate_resources`]). A root whose `$schema` was not recognised (parsed in a
+/// fallback draft), or parsed under a draft with no embedded metaschema (0 to 3), is not
+/// checked: its own metaschema is not the one at hand.
+fn check_metaschema(
+    value: &Value,
+    resolved: &ResolvedDialect,
+    settings: &JsonSchemaSettings,
+) -> ValidationResult {
     let spec_version: SpecVersion = resolved.dialect.spec_version;
     let fallback: bool = resolved
         .warnings
         .iter()
         .any(|warning| matches!(warning, DialectWarning::UnknownSchemaUri { .. }));
-    if fallback || !crate::meta::has_metaschema(spec_version) {
+    let check_root: bool = !fallback && crate::meta::has_metaschema(spec_version);
+    if !check_root {
         log::debug!("not checked against a metaschema: parsed as {spec_version:?} without its own");
-        return Ok(());
     }
-    crate::meta::metaschema(spec_version).validate(value)
+    crate::meta::validate_resources(value, resolved.dialect, check_root, settings)
 }
 
 /// The count keywords: their value is a non-negative integer.
@@ -1253,7 +1259,7 @@ fn may_name_draft4_metaschema(bytes: &[u8]) -> bool {
 /// dialect), with `settings`' overrides applied; `None` for any other object, and always
 /// `None` when `settings` forces a draft. The resource is the one [`embedded_spec_version`]
 /// says.
-fn embedded_dialect(
+pub(crate) fn embedded_dialect(
     map: &serde_json::Map<String, Value>,
     parent: Dialect,
     settings: &JsonSchemaSettings,
@@ -5825,6 +5831,154 @@ mod metaschema_check_tests {
             r#"{"$schema":"http://json-schema.org/draft-04/schema#","minLength":2.0}"#,
             &validating(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    // --- Embedded resources of another draft ---
+
+    #[test]
+    fn validate_checks_an_embedded_draft4_resource_under_defs_against_draft4() {
+        let expected: Result<(), Vec<String>> = Ok(());
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/d.json","minimum":5,"exclusiveMinimum":true}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_an_embedded_draft7_resource_under_properties_against_draft7() {
+        let expected: Result<(), Vec<String>> = Ok(());
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"properties":{"p":{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://e.com/p.json","items":[{"type":"string"}]}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_an_embedded_2020_12_resource_in_a_draft4_root_against_2020_12() {
+        let expected: Result<(), Vec<String>> = Ok(());
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"d":{"$schema":"https://json-schema.org/draft/2020-12/schema","id":"https://e.com/d.json","exclusiveMinimum":5}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_reports_an_embedded_resources_failure_at_its_place_in_the_document() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            r#"does not conform to its metaschema: /required: array has duplicate items (value: "a")"#
+                .to_string(),
+            "does not conform to its metaschema: /$defs/d/required: array has 0 item(s), minimum is 1"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"required":["a","a"],"$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/d.json","required":[]}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_nested_resources_each_against_its_own_draft() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "does not conform to its metaschema: /definitions/a/$defs/b/required: array has 0 item(s), minimum is 1"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"a":{"$schema":"https://json-schema.org/draft/2020-12/schema","id":"https://e.com/a.json","exclusiveMinimum":5,"$defs":{"b":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/b.json","minimum":1,"exclusiveMinimum":true,"required":[]}}}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_an_embedded_resource_of_an_unrecognised_root() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "does not conform to its metaschema: /$defs/d/required: array has 0 item(s), minimum is 1"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"$schema":"https://example.com/custom","required":["a","a"],"$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/d.json","required":[]}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_skips_an_embedded_draft3_resource_but_not_its_enclosing_document() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            r#"does not conform to its metaschema: /required: array has duplicate items (value: "a")"#
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"required":["a","a"],"$defs":{"d":{"$schema":"http://json-schema.org/draft-03/schema#","$id":"https://e.com/d.json","required":true}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_schema_beside_a_draft4_id_in_2020_12_against_2020_12() {
+        // 2020-12 reads `$id`, so a draft-4 `id` opens no resource in it.
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "does not conform to its metaschema: /$defs/d/exclusiveMinimum: expected number, got boolean"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = parse(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","id":"https://e.com/d.json","minimum":5,"exclusiveMinimum":true}}}"#,
+            &validating(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_schema_without_an_id_against_the_enclosing_draft() {
+        let expected: bool = true;
+        let actual: bool = parse(
+            r#"{"$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","minimum":5,"exclusiveMinimum":true}}}"#,
+            &validating(),
+        )
+        .is_err();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_schema_beside_a_fragment_only_id_against_the_enclosing_draft() {
+        let expected: bool = true;
+        let actual: bool = parse(
+            r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"#x","minimum":5,"exclusiveMinimum":true}}}"##,
+            &validating(),
+        )
+        .is_err();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_an_id_ignored_beside_a_draft7_ref_against_the_enclosing_draft() {
+        let expected: bool = true;
+        let actual: bool = parse(
+            r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"n":{},"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/d.json","$ref":"#/definitions/n","minimum":5,"exclusiveMinimum":true}}}"##,
+            &validating(),
+        )
+        .is_err();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn validate_checks_an_embedded_resource_against_the_forced_draft() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .metaschema_check(MetaschemaCheck::Validate)
+            .forced_spec_version(SpecVersion::Draft202012)
+            .build();
+        let expected: bool = true;
+        let actual: bool = parse(
+            r#"{"$defs":{"d":{"$schema":"http://json-schema.org/draft-04/schema#","$id":"https://e.com/d.json","minimum":5,"exclusiveMinimum":true}}}"#,
+            &settings,
+        )
+        .is_err();
         assert_eq!(expected, actual);
     }
 }

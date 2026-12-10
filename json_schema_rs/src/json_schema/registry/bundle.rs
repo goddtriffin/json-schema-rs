@@ -50,6 +50,10 @@ impl Registry<'_> {
     /// - A draft 4, 6 or 7 document whose root has `$ref` ignores the `$id` beside it, so the
     ///   `$ref` moves into `allOf` (`{"$id": ..., "allOf": [{"$ref": ...}], "definitions":
     ///   ...}`). The schema means the same; error locations gain `/allOf/0`.
+    /// - A 2019-09 or later document whose root has `$ref`, embedded in a draft 4, 6 or 7 root
+    ///   (which ignores every sibling of a `$ref`, the embedded `$id` and `$schema` included),
+    ///   has its `$ref` appended to `allOf`, its siblings kept: the same verdicts and
+    ///   annotations, since `$ref` applies in place beside its siblings in that document's draft.
     /// - A boolean document becomes an object: `true` as `{"$id": ...}`, `false` as
     ///   `{"$id": ..., "not": {}}`.
     ///
@@ -241,6 +245,8 @@ fn embedded(
             unreachable!("an object stays an object");
         };
         object = wrapped;
+    } else if root_dialect.ref_siblings == RefSiblings::Ignored {
+        sibling_ref_into_all_of(&mut object);
     }
     // The id keyword of each draft: both name the embedded resource.
     let mut keys: Vec<&str> = vec![dialect.id_keyword(), root_dialect.id_keyword()];
@@ -315,6 +321,26 @@ fn ref_into_all_of(value: Value, id: Option<&str>, dialect: Dialect) -> Value {
         out.insert("definitions".to_string(), definitions);
     }
     Value::Object(out)
+}
+
+/// Moves the root `$ref` of a 2019-09 or later document embedded in a draft 4–7 root into a
+/// subschema of its own, appended to `allOf` (so the indexes of an `allOf` already there stay),
+/// its siblings kept. The draft 4–7 root ignores every sibling of a `$ref`, the `$id` and
+/// `$schema` that make it a resource of its own draft included; in 2019-09 and later `$ref` is
+/// an in-place applicator beside its siblings, like an `allOf` entry, so verdicts and
+/// annotations stay the same. An object without `$ref` is left as is.
+fn sibling_ref_into_all_of(object: &mut Map<String, Value>) {
+    let Some(reference) = object.remove("$ref") else {
+        return;
+    };
+    let entry: Value = Value::Object(Map::from_iter([("$ref".to_string(), reference)]));
+    match object.get_mut("allOf") {
+        Some(Value::Array(entries)) => entries.push(entry),
+        Some(_) => unreachable!("the model holds `allOf` as an array"),
+        None => {
+            object.insert("allOf".to_string(), Value::Array(vec![entry]));
+        }
+    }
 }
 
 /// `target` written relative to `base` (both absolute, without fragment): the shortest
@@ -965,6 +991,93 @@ mod tests {
     }
 
     #[test]
+    fn newer_document_with_root_ref_in_a_draft7_root_moves_the_ref_into_all_of() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {"p": {"$ref": "ext.json"}}
+        });
+        let ext: Value = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": "#/$defs/a",
+            "maxItems": 1,
+            "$defs": {"a": {"type": "array"}}
+        });
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {"p": {"$ref": "ext.json"}},
+            "definitions": {
+                "ext.json": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "ext.json",
+                    "allOf": [{"$ref": "#/$defs/a"}],
+                    "maxItems": 1,
+                    "$defs": {"a": {"type": "array"}}
+                }
+            }
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/ext.json", ext)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn newer_document_with_root_ref_and_all_of_in_a_draft4_root_appends_the_ref() {
+        let root: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "items": {"$ref": "ext.json"}
+        });
+        let ext: Value = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$ref": "#/$defs/a",
+            "allOf": [{"minimum": 0}],
+            "$defs": {"a": {"type": "integer"}}
+        });
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "items": {"$ref": "ext.json"},
+            "definitions": {
+                "ext.json": {
+                    "$schema": "https://json-schema.org/draft/2019-09/schema",
+                    "$id": "ext.json",
+                    "id": "ext.json",
+                    "allOf": [{"minimum": 0}, {"$ref": "#/$defs/a"}],
+                    "$defs": {"a": {"type": "integer"}}
+                }
+            }
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/ext.json", ext)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn newer_document_with_root_ref_in_a_2019_09_root_keeps_the_ref() {
+        let root: Value = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "properties": {"p": {"$ref": "ext.json"}}
+        });
+        let ext: Value = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": "#/$defs/a",
+            "maxItems": 1,
+            "$defs": {"a": {"type": "array"}}
+        });
+        let expected: Value = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "properties": {"p": {"$ref": "ext.json"}},
+            "$defs": {
+                "ext.json": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "ext.json",
+                    "$ref": "#/$defs/a",
+                    "maxItems": 1,
+                    "$defs": {"a": {"type": "array"}}
+                }
+            }
+        });
+        let actual: Value = bundle(&root, &[("https://example.com/schemas/ext.json", ext)]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn draft4_document_in_a_newer_root_keeps_draft4_shapes() {
         let root: Value = json!({"$ref": "old.json"});
         let old: Value = json!({
@@ -1091,6 +1204,65 @@ mod tests {
         let instances: [Value; 2] = [json!(0), json!(1)];
         let (expected, actual): (Verdicts, Verdicts) =
             verdicts(&root, &documents, ROOT_URI, &instances);
+        assert_eq!(expected, actual);
+    }
+
+    /// The verdicts on `{"p": ...}` instances of a root of `root_schema` whose `p` references a
+    /// document of `document_schema` with a root `$ref` beside `maxItems` and
+    /// `unevaluatedItems`, unbundled and from its bundle alone.
+    fn newer_document_with_root_ref_verdicts(
+        root_schema: &str,
+        document_schema: &str,
+    ) -> (Verdicts, Verdicts) {
+        let root: Value = json!({
+            "$schema": root_schema,
+            "properties": {"p": {"$ref": "ext.json"}}
+        });
+        let documents: [(&str, Value); 1] = [(
+            "https://example.com/schemas/ext.json",
+            json!({
+                "$schema": document_schema,
+                "$ref": "#/$defs/a",
+                "maxItems": 2,
+                "unevaluatedItems": false,
+                "$defs": {"a": {"type": "array", "items": {"type": "integer"}}}
+            }),
+        )];
+        let instances: [Value; 5] = [
+            json!({"p": [1]}),
+            json!({"p": [1, 2, 3]}),
+            json!({"p": ["x"]}),
+            json!({"p": "x"}),
+            json!({}),
+        ];
+        verdicts(&root, &documents, ROOT_URI, &instances)
+    }
+
+    #[test]
+    fn draft7_bundle_of_a_2020_12_document_with_root_ref_validates_the_same() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            newer_document_with_root_ref_verdicts(DRAFT7, DRAFT2020);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft6_bundle_of_a_2019_09_document_with_root_ref_validates_the_same() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            newer_document_with_root_ref_verdicts(DRAFT6, DRAFT2019);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_bundle_of_a_2020_12_document_with_root_ref_validates_the_same() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            newer_document_with_root_ref_verdicts(DRAFT4, DRAFT2020);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft2019_bundle_of_a_2020_12_document_with_root_ref_validates_the_same() {
+        let (expected, actual): (Verdicts, Verdicts) =
+            newer_document_with_root_ref_verdicts(DRAFT2019, DRAFT2020);
         assert_eq!(expected, actual);
     }
 

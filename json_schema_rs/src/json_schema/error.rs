@@ -47,8 +47,8 @@ pub enum JsonSchemaParseError {
         uri: String,
     },
     /// [`MetaschemaCheck::Validate`](super::settings::MetaschemaCheck::Validate) is set and the
-    /// document does not conform to its draft's metaschema: one error per failure, its instance
-    /// location pointing into the document.
+    /// document, or an embedded resource of another draft, does not conform to its draft's
+    /// metaschema: one error per failure, its instance location pointing into the document.
     Metaschema(Box<ValidationError>),
     /// A document given as a [`serde_json::Value`] nests arrays and objects deeper than
     /// [`SCHEMA_NESTING_LIMIT`](super::SCHEMA_NESTING_LIMIT), the guard that keeps parsing from
