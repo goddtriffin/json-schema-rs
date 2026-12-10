@@ -956,9 +956,29 @@ mod tests {
     /// to repeat" for every one).
     #[test]
     fn compile_rejects_quantified_word_boundary() {
-        let patterns: [&str; 14] = [
-            r"a\b+", r"\B{2}", r"\b*", r"\b?", r"\B+", r"\B*?", r"\b+?", r"\b{1,}", r"\b{1,2}",
-            r"\B{0}", r"(a\b*)", r"x|\b?", r"\-\b+", r"]\B{2}",
+        let patterns: [&str; 22] = [
+            r"a\b+",
+            r"\B{2}",
+            r"\b*",
+            r"\b?",
+            r"\B+",
+            r"\B*?",
+            r"\b+?",
+            r"\b{1,}",
+            r"\b{1,2}",
+            r"\B{0}",
+            r"(a\b*)",
+            r"x|\b?",
+            r"\-\b+",
+            r"]\B{2}",
+            r"\\\b+",
+            r"\c\b+",
+            r"[\]\b]+\b+",
+            r"\b{2,3}?",
+            r"\b??",
+            r"é\b+",
+            r"😀\B*",
+            r"\uD83D\uDE00\b+",
         ];
         let actual: Vec<(String, bool)> = compiles(&patterns);
         let expected: Vec<(String, bool)> = all(&patterns, false);
@@ -977,8 +997,19 @@ mod tests {
     /// quantifier (Annex B `ExtendedPatternCharacter`) are all valid ECMA-262 without `u`.
     #[test]
     fn compile_accepts_unquantified_word_boundary() {
-        let patterns: [&str; 8] = [
-            r"\b", r"\bx+", r"\Ba?", r"[\b]+", r"\\b+", r"(?:\b)+", r"\b{", r"\b{,2}",
+        let patterns: [&str; 12] = [
+            r"\b",
+            r"\bx+",
+            r"\Ba?",
+            r"[\b]+",
+            r"\\b+",
+            r"(?:\b)+",
+            r"\b{",
+            r"\b{,2}",
+            r"\cb+",
+            r"[\]\b]",
+            r"\b{a}",
+            r"(?i:\b)+",
         ];
         let actual: Vec<(String, bool)> = compiles(&patterns);
         let expected: Vec<(String, bool)> = all(&patterns, true);
