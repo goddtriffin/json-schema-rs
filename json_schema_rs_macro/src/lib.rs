@@ -325,7 +325,8 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
 /// It reads a JSON object (a map, expecting `struct Name`) with serde's derive semantics and
 /// error messages for the serde attributes codegen emits:
 ///
-/// - container: `deny_unknown_fields`, `rename_all`;
+/// - container: `deny_unknown_fields`, `rename_all`, and `rename` (it names the type in
+///   `expecting`, as in serde);
 /// - field: `rename`, bare `default`, `deserialize_with`, `skip_serializing_if` (ignored), and
 ///   `flatten` for the map of additional properties (at most one field, with no `rename` or
 ///   `default`, not beside `deny_unknown_fields`; its `deserialize_with` reads each value).
@@ -336,8 +337,9 @@ pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
 /// which the enum's schema rejects. Unknown strings get serde's `unknown variant` message. Its
 /// serde attributes:
 ///
-/// - container: `rename_all`, and `deny_unknown_fields` (ignored: no variant has fields, and
-///   `extra_attrs` may put it on every generated type);
+/// - container: `rename_all`, `rename` (it names the type in `expecting`), and
+///   `deny_unknown_fields` (ignored: no variant has fields, and `extra_attrs` may put it on every
+///   generated type);
 /// - variant: `rename`.
 ///
 /// Any other serde attribute, a generic type, an enum with a payload variant, a tuple or unit

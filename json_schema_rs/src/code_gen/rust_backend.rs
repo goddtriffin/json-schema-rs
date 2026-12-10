@@ -564,7 +564,8 @@ fn users_and_shared(
 /// Applies `settings.patches` to the allocated `names` (one per item, in `homes`): renames each
 /// patched item and returns each item's patch. Every problem is collected: a patch whose key
 /// names no item, a new name that is not a Rust identifier or that another item it `clash`es
-/// with has, and an extra derive or attribute (of the settings or a patch) that is malformed.
+/// with has, and an extra derive or attribute (of the settings or a patch) that is malformed or
+/// gives a serde container argument generating refuses.
 fn apply_patches<'s>(
     settings: &'s CodeGenSettings,
     homes: &[Home],
@@ -576,16 +577,6 @@ fn apply_patches<'s>(
         for derive in derives {
             if !is_rust_path(derive) {
                 problems.push(format!("derive `{derive}` is not a Rust path"));
-            }
-        }
-    };
-    let check_attrs = |attrs: &[String], problems: &mut Vec<String>| {
-        for attr in attrs {
-            let attr: &str = attr.trim();
-            if attr.is_empty() || attr.starts_with('#') {
-                problems.push(format!(
-                    "attribute `{attr}` is not the text inside `#[...]`"
-                ));
             }
         }
     };
@@ -665,6 +656,26 @@ fn apply_patches<'s>(
     } else {
         problems.dedup();
         Err(CodeGenError::Customization(problems))
+    }
+}
+
+/// Adds to `problems` each extra attribute (of the settings or a patch) that is not the text
+/// inside `#[...]`, and each serde container argument one gives that generating refuses (see
+/// [`refused_serde_args`]).
+fn check_attrs(attrs: &[String], problems: &mut Vec<String>) {
+    for attr in attrs {
+        let attr: &str = attr.trim();
+        if attr.is_empty() || attr.starts_with('#') {
+            problems.push(format!(
+                "attribute `{attr}` is not the text inside `#[...]`"
+            ));
+            continue;
+        }
+        for (arg, reason) in refused_serde_args(attr) {
+            problems.push(format!(
+                "attribute `{attr}`: serde `{arg}` is not supported: {reason}"
+            ));
+        }
     }
 }
 
@@ -2529,25 +2540,11 @@ fn kept_extra_attr(attr: &str, serde_attrs: SerdeAttrs) -> Option<String> {
     if serde_attrs == SerdeAttrs::All {
         return Some(attr.to_string());
     }
-    let call_args = |name: &str| -> Option<&str> {
-        attr.strip_prefix(name)
-            .map(str::trim_start)
-            .and_then(|rest: &str| rest.strip_prefix('('))
-            .and_then(|rest: &str| rest.strip_suffix(')'))
-    };
-    let split = |args: &str| -> Vec<String> {
-        split_top_level_commas(args)
-            .into_iter()
-            .map(str::trim)
-            .filter(|arg: &&str| !arg.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    if let Some(args) = call_args("serde") {
+    if let Some(args) = call_args(attr, "serde") {
         if serde_attrs == SerdeAttrs::Omitted {
             return None;
         }
-        let args: Vec<String> = split(args);
+        let args: Vec<String> = split_args(args);
         if !args.iter().any(|arg: &String| arg == "deny_unknown_fields") {
             return Some(attr.to_string());
         }
@@ -2560,8 +2557,8 @@ fn kept_extra_attr(attr: &str, serde_attrs: SerdeAttrs) -> Option<String> {
         }
         return Some(format!("serde({})", kept.join(", ")));
     }
-    if let Some(args) = call_args("cfg_attr") {
-        let mut args: std::vec::IntoIter<String> = split(args).into_iter();
+    if let Some(args) = call_args(attr, "cfg_attr") {
+        let mut args: std::vec::IntoIter<String> = split_args(args).into_iter();
         let Some(predicate) = args.next() else {
             return Some(attr.to_string());
         };
@@ -2579,6 +2576,59 @@ fn kept_extra_attr(attr: &str, serde_attrs: SerdeAttrs) -> Option<String> {
         return Some(format!("cfg_attr({predicate}, {})", kept.join(", ")));
     }
     Some(attr.to_string())
+}
+
+/// The serde container arguments of the extra attribute `attr` (inside a `cfg_attr` too) that
+/// generated types refuse, each with the reason. Why: DESIGN.md, *Customization*.
+fn refused_serde_args(attr: &str) -> Vec<(String, &'static str)> {
+    if let Some(args) = call_args(attr, "cfg_attr") {
+        return split_args(args)
+            .iter()
+            .skip(1)
+            .flat_map(|inner: &String| refused_serde_args(inner))
+            .collect();
+    }
+    let Some(args) = call_args(attr, "serde") else {
+        return Vec::new();
+    };
+    split_args(args)
+        .into_iter()
+        .filter_map(|arg: String| {
+            let name: &str = arg
+                .split(|c: char| c == '=' || c == '(' || c.is_whitespace())
+                .next()
+                .unwrap_or_default();
+            let reason: &'static str = match name {
+                "deny_unknown_fields" | "rename" => return None,
+                "rename_all" | "rename_all_fields" => {
+                    "each generated field and variant reads the key or value its schema names, which another rule would change"
+                }
+                "default" => "it would let a key the schema requires be absent",
+                _ => {
+                    "generated types take only the serde container arguments `deny_unknown_fields` and `rename`"
+                }
+            };
+            Some((name.to_string(), reason))
+        })
+        .collect()
+}
+
+/// The arguments of the attribute `attr` when it is the call `name(...)`.
+fn call_args<'a>(attr: &'a str, name: &str) -> Option<&'a str> {
+    attr.strip_prefix(name)
+        .map(str::trim_start)
+        .and_then(|rest: &str| rest.strip_prefix('('))
+        .and_then(|rest: &str| rest.strip_suffix(')'))
+}
+
+/// The comma-separated arguments `args`, each trimmed, empty ones left out.
+fn split_args(args: &str) -> Vec<String> {
+    split_top_level_commas(args)
+        .into_iter()
+        .map(str::trim)
+        .filter(|arg: &&str| !arg.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// `text` split at each comma outside brackets and string literals (`"..."` with its escapes,
@@ -18635,7 +18685,7 @@ pub struct Root {
                 "Veg",
                 TypePatch {
                     attrs: vec![
-                        "serde(deny_unknown_fields, rename_all = \"lowercase\")".to_string(),
+                        "serde(deny_unknown_fields, rename = \"Vegetable\")".to_string(),
                         "serde (deny_unknown_fields)".to_string(),
                     ],
                     ..TypePatch::default()
@@ -18658,7 +18708,7 @@ pub enum Kind {
 json_schema_rs::string_enum!(Kind);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename = "Vegetable")]
 pub struct Veg {
     pub name: String,
     #[serde(flatten)]
@@ -19057,6 +19107,207 @@ pub struct Root {
         });
         let expected: &str = r"the settings cannot be applied: derive `schemars::` is not a Rust path; derive `Json Schema` is not a Rust path; attribute `` is not the text inside `#[...]`; attribute `#[non_exhaustive]` is not the text inside `#[...]`; derive `Hash<T>` is not a Rust path; attribute `` is not the text inside `#[...]`";
         let actual: String = customized(&settings).unwrap_err().to_string();
+        assert_eq!(expected, actual);
+    }
+
+    /// A closed and an open struct with `snake_case` keys, a string enum, a value enum and a union,
+    /// generated with `attrs` as `extra_attrs`: the message of the error, or the output.
+    fn every_shape_with_attrs(attrs: &[&str]) -> Result<String, String> {
+        let json = r#"{"type":"object","properties":{
+            "first_name":{"type":"string"},
+            "closed":{"type":"object","properties":{"last_name":{"type":"string"}},"additionalProperties":false},
+            "kind":{"enum":["a","b"]},
+            "mixed":{"enum":["a",1]},
+            "choice":{"oneOf":[{"type":"string"},{"type":"integer"}]}
+        }}"#;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings =
+            customized_settings(|b| b.extra_attrs(attrs.iter().copied()));
+        generate_rust(&[schema], &settings)
+            .map(|output: super::GenerateRustOutput| {
+                String::from_utf8(output.per_schema[0].clone()).unwrap()
+            })
+            .map_err(|e: CodeGenError| e.to_string())
+    }
+
+    /// `rename_all = "camelCase"` on structs whose keys are `snake_case` would read `first_name`
+    /// into the catch-all map instead of its field, so generating refuses it.
+    #[test]
+    fn rename_all_extra_attr_that_would_misread_snake_case_keys_is_an_error() {
+        let expected: Result<String, String> = Err(r#"the settings cannot be applied: attribute `serde(rename_all = "camelCase")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change"#.to_string());
+        let actual: Result<String, String> =
+            every_shape_with_attrs(&[r#"serde(rename_all = "camelCase")"#]);
+        assert_eq!(expected, actual);
+    }
+
+    /// A string enum alone: its own `rename_all` would be given twice.
+    #[test]
+    fn rename_all_extra_attr_on_a_string_enum_is_an_error() {
+        let schema: Schema = serde_json::from_str(r#"{"title":"Kind","enum":["a","b"]}"#).unwrap();
+        let settings: CodeGenSettings =
+            customized_settings(|b| b.extra_attrs([r#"serde(rename_all = "lowercase")"#]));
+        let expected: &str = r#"the settings cannot be applied: attribute `serde(rename_all = "lowercase")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change"#;
+        let actual: String = generate_rust(&[schema], &settings).unwrap_err().to_string();
+        assert_eq!(expected, actual);
+    }
+
+    /// Every refused serde container argument, each alone in `extra_attrs`.
+    #[test]
+    fn refused_serde_container_args_are_errors_naming_each() {
+        let attrs: [&str; 8] = [
+            r#"serde(rename_all(serialize = "camelCase", deserialize = "camelCase"))"#,
+            r#"serde(rename_all_fields = "camelCase")"#,
+            "serde(default)",
+            r#"serde(default = "Root::new")"#,
+            r#"serde(tag = "type")"#,
+            "serde(untagged)",
+            "serde(transparent)",
+            r#"serde(bound = "")"#,
+        ];
+        let rename: &str = "each generated field and variant reads the key or value its schema names, which another rule would change";
+        let default: &str = "it would let a key the schema requires be absent";
+        let other: &str = "generated types take only the serde container arguments `deny_unknown_fields` and `rename`";
+        let expected: Vec<Result<String, String>> = attrs
+            .iter()
+            .zip([
+                ("rename_all", rename),
+                ("rename_all_fields", rename),
+                ("default", default),
+                ("default", default),
+                ("tag", other),
+                ("untagged", other),
+                ("transparent", other),
+                ("bound", other),
+            ])
+            .map(|(attr, (arg, reason)): (&&str, (&str, &str))| {
+                Err(format!(
+                    "the settings cannot be applied: attribute `{attr}`: serde `{arg}` is not supported: {reason}"
+                ))
+            })
+            .collect();
+        let actual: Vec<Result<String, String>> = attrs
+            .iter()
+            .map(|attr: &&str| every_shape_with_attrs(&[attr]))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Each refused argument beside an accepted one is named, inside a `cfg_attr` too.
+    #[test]
+    fn refused_serde_container_args_beside_accepted_ones_and_in_cfg_attr_are_errors() {
+        let expected: Result<String, String> = Err(r#"the settings cannot be applied: attribute `serde(deny_unknown_fields, default, rename = "R", rename_all = "camelCase")`: serde `default` is not supported: it would let a key the schema requires be absent; attribute `serde(deny_unknown_fields, default, rename = "R", rename_all = "camelCase")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change; attribute `cfg_attr(test, non_exhaustive, serde(default))`: serde `default` is not supported: it would let a key the schema requires be absent"#.to_string());
+        let actual: Result<String, String> = every_shape_with_attrs(&[
+            r#"serde(deny_unknown_fields, default, rename = "R", rename_all = "camelCase")"#,
+            "cfg_attr(test, non_exhaustive, serde(default))",
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    /// A patch's attributes are checked as `extra_attrs` are.
+    #[test]
+    fn refused_serde_container_arg_in_a_patch_is_an_error() {
+        let settings: CodeGenSettings = customized_settings(|b| {
+            b.patch(
+                "Veg",
+                TypePatch {
+                    attrs: vec!["serde(default)".to_string()],
+                    ..TypePatch::default()
+                },
+            )
+        });
+        let expected: &str = "the settings cannot be applied: attribute `serde(default)`: serde `default` is not supported: it would let a key the schema requires be absent";
+        let actual: String = customized(&settings).unwrap_err().to_string();
+        assert_eq!(expected, actual);
+    }
+
+    /// `rename` is kept on every item with a serde derive (and left off the value enum, which
+    /// has none); `deny_unknown_fields` follows its own rule.
+    #[test]
+    fn rename_extra_attr_is_kept_on_every_serde_item() {
+        let expected: Result<String, String> = Ok(r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename = "R")]
+#[serde(untagged)]
+#[json_schema(one_of)]
+pub enum ChoiceOneOf {
+    String(String),
+    Integer(i64),
+}
+
+json_schema_rs::deserialize_untagged!(ChoiceOneOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename = "R")]
+#[serde(deny_unknown_fields)]
+pub struct Closed {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename = "R")]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    A,
+    B,
+}
+
+json_schema_rs::string_enum!(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+pub enum Mixed {
+    #[json_schema(value = "a")]
+    A,
+    #[json_schema(value = 1)]
+    N1,
+}
+
+impl Serialize for Mixed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::A => serde_json::json!("a"),
+            Self::N1 => serde_json::json!(1),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mixed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
+            return Ok(Self::A);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
+            return Ok(Self::N1);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "\"a\", 1")))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename = "R")]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ChoiceOneOf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<Mixed>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#.to_string());
+        let actual: Result<String, String> = every_shape_with_attrs(&[r#"serde(rename = "R")"#]);
         assert_eq!(expected, actual);
     }
 
