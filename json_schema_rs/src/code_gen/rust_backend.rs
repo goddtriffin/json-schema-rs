@@ -2399,6 +2399,7 @@ fn item_derive(
     default: bool,
     deserialize: bool,
     manual_eq: bool,
+    serde_attrs: SerdeAttrs,
 ) -> (String, bool) {
     let schema_default: bool = plan.defaults.contains_key(&id);
     let mut traits: Vec<&str> = vec!["Debug", "Clone"];
@@ -2422,6 +2423,7 @@ fn item_derive(
         &traits,
         schema_default,
         manual_eq,
+        serde_attrs,
     )
 }
 
@@ -2446,13 +2448,15 @@ fn manual_eq_impl(name: &str, deprecated: bool) -> String {
 /// the `Eq` derive was left out. With `manual_eq` (the item names a `#[deprecated]` item, see
 /// [`names_deprecated_item`]) the `Eq` derive is left out and the caller writes [`manual_eq_impl`]
 /// instead: the derive asserts each field's type is `Eq` and so names the deprecated type in code
-/// no attribute reaches, which rustc reports as the consumer's use.
+/// no attribute reaches, which rustc reports as the consumer's use. `serde_attrs` says which
+/// `serde(...)` of the extra attributes the item keeps (see [`SerdeAttrs`]).
 fn derive_block(
     plan: &Plan,
     patch: Option<&TypePatch>,
     base: &[&str],
     schema_default: bool,
     manual_eq: bool,
+    serde_attrs: SerdeAttrs,
 ) -> (String, bool) {
     let last =
         |path: &str| -> String { path.rsplit("::").next().unwrap_or(path).trim().to_string() };
@@ -2493,9 +2497,142 @@ fn derive_block(
     }
     let patch_attrs: &[String] = patch.map_or(&[], |p: &TypePatch| &p.attrs);
     for attr in plan.extra_attrs.iter().chain(patch_attrs) {
-        let _ = writeln!(out, "#[{}]", attr.trim());
+        if let Some(attr) = kept_extra_attr(attr.trim(), serde_attrs) {
+            let _ = writeln!(out, "#[{attr}]");
+        }
     }
     (out, dropped_eq)
+}
+
+/// Which `serde(...)` extra attributes (from the settings or a patch) an item keeps. Why:
+/// DESIGN.md, *Customization*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SerdeAttrs {
+    /// All of them: a string enum, a union, a newtype, and a struct with neither
+    /// `deny_unknown_fields` of its own nor a `#[serde(flatten)]` field (an open object under
+    /// `UnknownProperties::Drop`), where the user's `deny_unknown_fields` is honoured.
+    All,
+    /// All but their `deny_unknown_fields` argument: a struct that is already
+    /// `deny_unknown_fields` (serde rejects the argument twice) or has a `#[serde(flatten)]` field
+    /// (serde does not allow the two together).
+    NoDenyUnknown,
+    /// None: a value enum, which has no serde derive to read them.
+    Omitted,
+}
+
+/// The extra attribute `attr` as an item with `serde_attrs` gets it: `None` when nothing of it
+/// is left. A `serde(...)` loses its `deny_unknown_fields` argument under
+/// [`SerdeAttrs::NoDenyUnknown`] (and goes when that was its only one) and goes whole under
+/// [`SerdeAttrs::Omitted`]; a `cfg_attr(predicate, ...)` applies the same to each attribute it
+/// holds, and goes when none is left. Any other attribute is unchanged.
+fn kept_extra_attr(attr: &str, serde_attrs: SerdeAttrs) -> Option<String> {
+    if serde_attrs == SerdeAttrs::All {
+        return Some(attr.to_string());
+    }
+    let call_args = |name: &str| -> Option<&str> {
+        attr.strip_prefix(name)
+            .map(str::trim_start)
+            .and_then(|rest: &str| rest.strip_prefix('('))
+            .and_then(|rest: &str| rest.strip_suffix(')'))
+    };
+    let split = |args: &str| -> Vec<String> {
+        split_top_level_commas(args)
+            .into_iter()
+            .map(str::trim)
+            .filter(|arg: &&str| !arg.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if let Some(args) = call_args("serde") {
+        if serde_attrs == SerdeAttrs::Omitted {
+            return None;
+        }
+        let args: Vec<String> = split(args);
+        if !args.iter().any(|arg: &String| arg == "deny_unknown_fields") {
+            return Some(attr.to_string());
+        }
+        let kept: Vec<String> = args
+            .into_iter()
+            .filter(|arg: &String| arg != "deny_unknown_fields")
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        return Some(format!("serde({})", kept.join(", ")));
+    }
+    if let Some(args) = call_args("cfg_attr") {
+        let mut args: std::vec::IntoIter<String> = split(args).into_iter();
+        let Some(predicate) = args.next() else {
+            return Some(attr.to_string());
+        };
+        let inner: Vec<String> = args.collect();
+        let kept: Vec<String> = inner
+            .iter()
+            .filter_map(|inner: &String| kept_extra_attr(inner, serde_attrs))
+            .collect();
+        if kept == inner {
+            return Some(attr.to_string());
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        return Some(format!("cfg_attr({predicate}, {})", kept.join(", ")));
+    }
+    Some(attr.to_string())
+}
+
+/// `text` split at each comma outside brackets and string literals (`"..."` with its escapes,
+/// raw `r#"..."#`).
+fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let bytes: &[u8] = text.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start: usize = 0;
+    let mut depth: usize = 0;
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&text[start..index]);
+                start = index + 1;
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            b'r' if index == 0 || !is_ident_byte(bytes[index - 1]) => {
+                let hashes: usize = bytes[index + 1..]
+                    .iter()
+                    .take_while(|b: &&u8| **b == b'#')
+                    .count();
+                if bytes.get(index + 1 + hashes) == Some(&b'"') {
+                    let close: Vec<u8> = std::iter::once(b'"')
+                        .chain(std::iter::repeat_n(b'#', hashes))
+                        .collect();
+                    let body: usize = index + 2 + hashes;
+                    index = bytes[body..]
+                        .windows(close.len())
+                        .position(|window: &[u8]| window == close.as_slice())
+                        .map_or(bytes.len(), |at: usize| body + at + close.len() - 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Whether `byte` can continue an identifier (so an `r` after it is not a raw string's).
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// Unit variants, one per distinct JSON value: equality, hashing and order are exact and cheap.
@@ -2553,7 +2690,14 @@ fn render_struct(
         .chain(object.additional)
         .chain(object.rest)
         .any(|ty: TypeId| names_deprecated_item(graph, plan, ty, None));
-    let (derive, dropped_eq): (String, bool) = item_derive(plan, id, default, true, manual_eq);
+    let serde_attrs: SerdeAttrs =
+        if object.deny_unknown || object.additional.is_some() || object.rest.is_some() {
+            SerdeAttrs::NoDenyUnknown
+        } else {
+            SerdeAttrs::All
+        };
+    let (derive, dropped_eq): (String, bool) =
+        item_derive(plan, id, default, true, manual_eq, serde_attrs);
     out.push_str(&derive);
     out.push_str(&description_attr(stated.as_ref()));
     if let Some(ref title) = a.title {
@@ -2701,7 +2845,7 @@ fn render_newtype(
             "json_schema_rs_macro::ToJsonSchema",
         ],
     };
-    out.push_str(&derive_block(plan, patch, base, schema_default, false).0);
+    out.push_str(&derive_block(plan, patch, base, schema_default, false, SerdeAttrs::All).0);
     out.push_str("#[serde(transparent)]\n");
     let mut schema_args: Vec<String> = Vec::new();
     if let Some(ref title) = a.title {
@@ -2903,8 +3047,14 @@ fn render_value_newtype(
         "Deserialize",
         "json_schema_rs_macro::ToJsonSchema",
     ]);
-    let (mut out, dropped_eq): (String, bool) =
-        derive_block(plan, patch, &traits, false, names_deprecated);
+    let (mut out, dropped_eq): (String, bool) = derive_block(
+        plan,
+        patch,
+        &traits,
+        false,
+        names_deprecated,
+        SerdeAttrs::All,
+    );
     out.push_str("#[serde(transparent)]\n");
     let field_attrs: String = if integers {
         format!(
@@ -2966,7 +3116,17 @@ fn render_enum(
     let variants: Vec<String> = lint_clean_variant_names(name, unique_idents(&bases));
     let (mut out, stated): (String, Option<String>) = item_docs(&e.annotations);
     if e.is_string_enum() {
-        out.push_str(&derive_block(plan, patch, STRING_ENUM_DERIVE, schema_default, false).0);
+        out.push_str(
+            &derive_block(
+                plan,
+                patch,
+                STRING_ENUM_DERIVE,
+                schema_default,
+                false,
+                SerdeAttrs::All,
+            )
+            .0,
+        );
         out.push_str(&description_attr(stated.as_ref()));
         let members: Vec<(&str, &str)> = e
             .values
@@ -2995,7 +3155,17 @@ fn render_enum(
     // Values of other JSON types: serde goes through `serde_json::Value` and compares by JSON
     // Schema equality (`1` equals `1.0`).
     imports.deserialize = true;
-    out.push_str(&derive_block(plan, patch, VALUE_ENUM_DERIVE, schema_default, false).0);
+    out.push_str(
+        &derive_block(
+            plan,
+            patch,
+            VALUE_ENUM_DERIVE,
+            schema_default,
+            false,
+            SerdeAttrs::Omitted,
+        )
+        .0,
+    );
     out.push_str(&description_attr(stated.as_ref()));
     let _ = writeln!(out, "{} enum {name} {{", plan.vis);
     for (value, variant) in e.values.iter().zip(&variants) {
@@ -3106,7 +3276,8 @@ fn render_union(
         .variants
         .iter()
         .any(|variant: &type_graph::Variant| names_deprecated_item(graph, plan, variant.ty, None));
-    let (derive, dropped_eq): (String, bool) = item_derive(plan, id, false, false, manual_eq);
+    let (derive, dropped_eq): (String, bool) =
+        item_derive(plan, id, false, false, manual_eq, SerdeAttrs::All);
     out.push_str(&derive);
     out.push_str(&description_attr(stated.as_ref()));
     out.push_str("#[serde(untagged)]\n");
@@ -3775,7 +3946,8 @@ mod tests {
     use super::CodeGenError;
     use super::{CodeGenBackend, CodeGenInput, RustBackend, generate_rust};
     use super::{
-        group_digits, lint_clean_variant_names, number_literal, unique_idents, value_variant_base,
+        SerdeAttrs, group_digits, kept_extra_attr, lint_clean_variant_names, number_literal,
+        unique_idents, value_variant_base,
     };
     use crate::code_gen::settings::{
         CodeGenSettings, DedupeMode, FormatTypes, MapType, ModelNameSource, TypePatch,
@@ -18162,6 +18334,439 @@ pub struct Root {
 }
 
 "#;
+        assert_eq!(expected, actual);
+    }
+
+    /// Every kind of item with `deny_unknown_fields` (and `non_exhaustive`) in `extra_attrs`,
+    /// under `unknown_properties` (`None` follows the schema).
+    fn deny_unknown_everywhere(unknown_properties: Option<UnknownProperties>) -> String {
+        let json = r##"{"type":"object","properties":{"shut":{"$ref":"#/$defs/Shut"},"kind":{"enum":["a","b"]},"mixed":{"enum":["a",1]},"choice":{"anyOf":[{"type":"string"},{"type":"integer"}]}},"$defs":{"Shut":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}}"##;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings = customized_settings(|b| {
+            let b = b.extra_attrs(["serde(deny_unknown_fields)", "non_exhaustive"]);
+            match unknown_properties {
+                Some(mode) => b.unknown_properties(mode),
+                None => b,
+            }
+        });
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// A struct's schema decides its unknown keys, so `deny_unknown_fields` from `extra_attrs` is
+    /// left off the closed struct (which has it) and the open one (whose map keeps them), and off
+    /// the value enum (no serde derive reads it); the string enum and the union keep it.
+    #[test]
+    fn deny_unknown_fields_extra_attr_is_left_off_structs_and_value_enums() {
+        let actual: String = deny_unknown_everywhere(None);
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(untagged)]
+pub enum ChoiceAnyOf {
+    String(String),
+    Integer(i64),
+}
+
+json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    A,
+    B,
+}
+
+json_schema_rs::string_enum!(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub enum Mixed {
+    #[json_schema(value = "a")]
+    A,
+    #[json_schema(value = 1)]
+    N1,
+}
+
+impl Serialize for Mixed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::A => serde_json::json!("a"),
+            Self::N1 => serde_json::json!(1),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mixed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
+            return Ok(Self::A);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
+            return Ok(Self::N1);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "\"a\", 1")))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+#[serde(deny_unknown_fields)]
+pub struct Shut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ChoiceAnyOf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<Mixed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shut: Option<Shut>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `UnknownProperties::Drop`: the open struct has no map, so it keeps the user's
+    /// `deny_unknown_fields`; the closed one already has its own.
+    #[test]
+    fn deny_unknown_fields_extra_attr_stays_on_open_structs_that_drop_unknown_keys() {
+        let actual: String = deny_unknown_everywhere(Some(UnknownProperties::Drop));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(untagged)]
+pub enum ChoiceAnyOf {
+    String(String),
+    Integer(i64),
+}
+
+json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    A,
+    B,
+}
+
+json_schema_rs::string_enum!(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub enum Mixed {
+    #[json_schema(value = "a")]
+    A,
+    #[json_schema(value = 1)]
+    N1,
+}
+
+impl Serialize for Mixed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::A => serde_json::json!("a"),
+            Self::N1 => serde_json::json!(1),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mixed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
+            return Ok(Self::A);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
+            return Ok(Self::N1);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "\"a\", 1")))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+#[serde(deny_unknown_fields)]
+pub struct Shut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ChoiceAnyOf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<Mixed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shut: Option<Shut>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// `UnknownProperties::Capture`: the closed struct keeps its unknown keys in a map too, so it
+    /// gets no `deny_unknown_fields` either.
+    #[test]
+    fn deny_unknown_fields_extra_attr_is_left_off_structs_that_capture_unknown_keys() {
+        let actual: String = deny_unknown_everywhere(Some(UnknownProperties::Capture));
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(untagged)]
+pub enum ChoiceAnyOf {
+    String(String),
+    Integer(i64),
+}
+
+json_schema_rs::deserialize_untagged!(ChoiceAnyOf { String(String), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    A,
+    B,
+}
+
+json_schema_rs::string_enum!(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub enum Mixed {
+    #[json_schema(value = "a")]
+    A,
+    #[json_schema(value = 1)]
+    N1,
+}
+
+impl Serialize for Mixed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value = match self {
+            Self::A => serde_json::json!("a"),
+            Self::N1 => serde_json::json!(1),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mixed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if json_schema_rs::json_equal(&value, &serde_json::json!("a")) {
+            return Ok(Self::A);
+        }
+        if json_schema_rs::json_equal(&value, &serde_json::json!(1)) {
+            return Ok(Self::N1);
+        }
+        Err(serde::de::Error::custom(format!("value {value} not in enum (allowed: {})", "\"a\", 1")))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub struct Shut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[non_exhaustive]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ChoiceAnyOf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<Mixed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shut: Option<Shut>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// A patch's `serde(...)` loses only its `deny_unknown_fields` argument; one that has no other
+    /// argument goes.
+    #[test]
+    fn deny_unknown_fields_patch_attr_keeps_its_other_arguments() {
+        let settings: CodeGenSettings = customized_settings(|b| {
+            b.patch(
+                "Veg",
+                TypePatch {
+                    attrs: vec![
+                        "serde(deny_unknown_fields, rename_all = \"lowercase\")".to_string(),
+                        "serde (deny_unknown_fields)".to_string(),
+                    ],
+                    ..TypePatch::default()
+                },
+            )
+        });
+        let actual: String = customized(&settings).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    A,
+    B,
+}
+
+json_schema_rs::string_enum!(Kind);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub struct Veg {
+    pub name: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    pub veg: Veg,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn kept_extra_attr_removes_only_deny_unknown_fields() {
+        let inputs: [&str; 17] = [
+            "serde(deny_unknown_fields)",
+            "serde (  deny_unknown_fields , )",
+            "serde(deny_unknown_fields, rename_all = \"camelCase\")",
+            "serde(rename_all = \"camelCase\",deny_unknown_fields)",
+            "serde(bound(serialize = \"T: A, B\"), deny_unknown_fields)",
+            "serde(expecting = \"a \\\" , deny_unknown_fields\", deny_unknown_fields)",
+            "serde(expecting = r#\"a\" , deny_unknown_fields\"#, deny_unknown_fields)",
+            "serde(expecting = \"x\")",
+            "serde(expecting = r#\"deny_unknown_fields\"#)",
+            "serde_with(deny_unknown_fields)",
+            "doc = \"serde(deny_unknown_fields)\"",
+            "non_exhaustive",
+            "cfg_attr(feature = \"strict\", serde(deny_unknown_fields))",
+            "cfg_attr(test, serde(deny_unknown_fields, rename_all = \"lowercase\"), non_exhaustive)",
+            "cfg_attr(test, serde(deny_unknown_fields), non_exhaustive)",
+            "cfg_attr(all(test, unix), cfg_attr(test, serde(deny_unknown_fields)))",
+            "cfg_attr(test, serde(rename_all = \"lowercase\"))",
+        ];
+        let expected: Vec<Option<String>> = vec![
+            None,
+            None,
+            Some("serde(rename_all = \"camelCase\")".to_string()),
+            Some("serde(rename_all = \"camelCase\")".to_string()),
+            Some("serde(bound(serialize = \"T: A, B\"))".to_string()),
+            Some("serde(expecting = \"a \\\" , deny_unknown_fields\")".to_string()),
+            Some("serde(expecting = r#\"a\" , deny_unknown_fields\"#)".to_string()),
+            Some("serde(expecting = \"x\")".to_string()),
+            Some("serde(expecting = r#\"deny_unknown_fields\"#)".to_string()),
+            Some("serde_with(deny_unknown_fields)".to_string()),
+            Some("doc = \"serde(deny_unknown_fields)\"".to_string()),
+            Some("non_exhaustive".to_string()),
+            None,
+            Some("cfg_attr(test, serde(rename_all = \"lowercase\"), non_exhaustive)".to_string()),
+            Some("cfg_attr(test, non_exhaustive)".to_string()),
+            None,
+            Some("cfg_attr(test, serde(rename_all = \"lowercase\"))".to_string()),
+        ];
+        let actual: Vec<Option<String>> = inputs
+            .iter()
+            .map(|attr: &&str| kept_extra_attr(attr, SerdeAttrs::NoDenyUnknown))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A value enum keeps no `serde(...)`, inside a `cfg_attr` too; every other attribute stays.
+    #[test]
+    fn kept_extra_attr_omits_every_serde_attribute() {
+        let inputs: [&str; 6] = [
+            "serde(deny_unknown_fields, rename_all = \"x\")",
+            "serde(rename_all = \"x\")",
+            "cfg_attr(test, serde(rename_all = \"x\"))",
+            "cfg_attr(test, serde(rename_all = \"x\"), non_exhaustive)",
+            "non_exhaustive",
+            "serde_with(deny_unknown_fields)",
+        ];
+        let expected: Vec<Option<String>> = vec![
+            None,
+            None,
+            None,
+            Some("cfg_attr(test, non_exhaustive)".to_string()),
+            Some("non_exhaustive".to_string()),
+            Some("serde_with(deny_unknown_fields)".to_string()),
+        ];
+        let actual: Vec<Option<String>> = inputs
+            .iter()
+            .map(|attr: &&str| kept_extra_attr(attr, SerdeAttrs::Omitted))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Every attribute stays as given where serde reads all of them.
+    #[test]
+    fn kept_extra_attr_keeps_everything_for_all() {
+        let inputs: [&str; 3] = [
+            "serde(deny_unknown_fields)",
+            "cfg_attr(test, serde(deny_unknown_fields))",
+            "non_exhaustive",
+        ];
+        let expected: Vec<Option<String>> = inputs
+            .iter()
+            .map(|attr: &&str| Some((*attr).to_string()))
+            .collect();
+        let actual: Vec<Option<String>> = inputs
+            .iter()
+            .map(|attr: &&str| kept_extra_attr(attr, SerdeAttrs::All))
+            .collect();
         assert_eq!(expected, actual);
     }
 
