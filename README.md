@@ -70,6 +70,7 @@ Every feature is off by default.
 | `uuid` | lib, macro, CLI | Codegen types `format: "uuid"` as `uuid::Uuid`. |
 | `chrono` | lib, macro, CLI | Codegen types `format: "date-time"` and `"date"` as `chrono` types; `ToJsonSchema` covers them. |
 | `indexmap` | lib, macro, CLI | Codegen can type `uniqueItems` arrays as `indexmap::IndexSet`. |
+| `arrayvec`, `bigdecimal`, `bytes`, `either`, `jiff`, `raw_value`, `rust_decimal`, `smallvec`, `smol_str`, `url` | lib, macro | `ToJsonSchema` for the crate's types (`raw_value`: `serde_json::value::RawValue`), as schemars' `*1`/`*04` features do: `schemars/rust_decimal1` becomes `rust_decimal`. |
 | `arbitrary-precision` | lib, macro, CLI | Exact numbers beyond 64 bits. Turns on `serde_json/arbitrary_precision`, which changes number handling for every crate in your dependency graph, so it is off by default ([why](DESIGN.md#arbitrary-precision)). |
 | `http` | lib, CLI | Retrieves `http:` and `https:` documents a `$ref` names (`HttpRetriever`). |
 | `linear-regex` | lib, CLI | `RegexEngine::Linear`: linear-time `pattern` matching for untrusted schemas. |

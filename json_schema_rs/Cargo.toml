@@ -46,13 +46,33 @@ indexmap = ["dep:indexmap"]
 # exact decimal. Off by default: Cargo feature unification turns `serde_json`'s feature on for
 # every crate in the build (see DESIGN.md, *Numbers*).
 arbitrary-precision = ["serde_json/arbitrary_precision", "dep:num-bigint"]
+# `ToJsonSchema` for third-party types, each as its crate's serde impl reads and writes it (DESIGN.md,
+# *Third-party types*). Each is off by default and adds only its own crate. `semver::Version` and
+# `VersionReq` need no feature: the crate already depends on `semver`.
+arrayvec = ["dep:arrayvec"]
+bigdecimal = ["dep:bigdecimal"]
+bytes = ["dep:bytes"]
+either = ["dep:either"]
+jiff = ["dep:jiff"]
+# `serde_json::value::RawValue`: turns on `serde_json/raw_value`, which adds the type and changes
+# nothing else.
+raw_value = ["serde_json/raw_value"]
+rust_decimal = ["dep:rust_decimal"]
+smallvec = ["dep:smallvec"]
+smol_str = ["dep:smol_str"]
+url = ["dep:url"]
 
 [dependencies]
+arrayvec = { workspace = true, optional = true }
+bigdecimal = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
+either = { workspace = true, optional = true }
 # RFC 3986 / 3987 URI parsing, reference resolution and normalisation for `$id` / `$ref`.
 fluent-uri.workspace = true
 heck.workspace = true
 indexmap = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 log.workspace = true
 # SIMD substring search for the draft-4 parse prefilter (already in the tree via serde_json).
 memchr.workspace = true
@@ -63,12 +83,16 @@ num-bigint = { workspace = true, optional = true }
 regex = { workspace = true, optional = true, features = ["std", "unicode-bool", "unicode-gencat", "unicode-script", "perf-dfa"] }
 regress.workspace = true
 reqwest = { workspace = true, optional = true, features = ["blocking"] }
+rust_decimal = { workspace = true, optional = true }
 # Crate versions and version requirements of `x-rust-type` (codegen).
 semver.workspace = true
 serde.workspace = true
 # `float_roundtrip`: parse every float to the nearest `f64` (the default parser can be one ULP off),
 # so numbers written by this crate read back exactly.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+smallvec = { workspace = true, optional = true }
+smol_str = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]

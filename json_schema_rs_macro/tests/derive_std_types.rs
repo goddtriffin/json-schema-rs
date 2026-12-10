@@ -572,3 +572,261 @@ fn wide_integer_in_buffered_enum_reads_nothing() {
         &[false, false],
     );
 }
+
+#[test]
+fn reference_has_the_schema_of_what_it_points_to() {
+    let (_, _, expected) = schemas::<u8>(TargetDialect::Draft202012);
+    let (_, _, actual) = schemas::<&u8>(TargetDialect::Draft202012);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn mutable_reference_output_validates() {
+    let mut value: u8 = 7;
+    assert_output_validates(&&mut value);
+}
+
+#[test]
+fn weak_reads_what_option_reads() {
+    assert_agrees::<std::rc::Weak<u8>>(
+        &[json!(null), json!(5), json!(256), json!("x")],
+        &[true, true, false, false],
+    );
+}
+
+/// serde reads an absent `Weak` field as a dropped one.
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct WeakField {
+    parent: std::sync::Weak<u8>,
+}
+
+#[test]
+fn weak_field_may_be_absent() {
+    assert_agrees::<WeakField>(
+        &[json!({}), json!({"parent": 1}), json!({"parent": "x"})],
+        &[true, true, false],
+    );
+}
+
+#[test]
+fn atomic_integer_reads_its_range() {
+    assert_agrees::<std::sync::atomic::AtomicU8>(
+        &[json!(0), json!(255), json!(256), json!(-1)],
+        &[true, true, false, false],
+    );
+}
+
+#[test]
+fn atomic_bool_reads_a_boolean() {
+    assert_agrees::<std::sync::atomic::AtomicBool>(&[json!(true), json!(1)], &[true, false]);
+}
+
+#[test]
+fn atomic_output_validates() {
+    assert_output_validates(&std::sync::atomic::AtomicI64::new(i64::MIN));
+}
+
+#[test]
+fn phantom_data_reads_null() {
+    assert_agrees::<std::marker::PhantomData<u8>>(
+        &[json!(null), json!(0), json!({}), json!([])],
+        &[true, false, false, false],
+    );
+}
+
+#[test]
+fn result_reads_an_externally_tagged_variant() {
+    assert_agrees::<Result<u8, String>>(
+        &[
+            json!({"Ok": 1}),
+            json!({"Err": "e"}),
+            json!({"Ok": "x"}),
+            json!({"Ok": 1, "Err": "e"}),
+            json!("Ok"),
+            json!({}),
+        ],
+        &[true, true, false, false, false, false],
+    );
+}
+
+#[test]
+fn result_output_validates() {
+    let value: Result<u8, String> = Err("failed".to_string());
+    assert_output_validates(&value);
+}
+
+/// serde reads a flattened `Result` from its parent's own keys.
+#[derive(Deserialize, Serialize, ToJsonSchema)]
+struct FlattenedResult {
+    name: String,
+    #[serde(flatten)]
+    outcome: Result<u8, String>,
+}
+
+#[test]
+fn flattened_result_reads_its_variant_from_the_parent() {
+    assert_agrees::<FlattenedResult>(
+        &[
+            json!({"name": "a", "Ok": 1}),
+            json!({"name": "a", "Err": "e"}),
+            json!({"name": "a"}),
+            json!({"name": "a", "Ok": "x"}),
+        ],
+        &[true, true, false, false],
+    );
+}
+
+#[test]
+fn bound_reads_an_externally_tagged_variant() {
+    assert_agrees::<std::ops::Bound<u8>>(
+        &[
+            json!("Unbounded"),
+            json!({"Included": 1}),
+            json!({"Excluded": 2}),
+            json!({"Included": "x"}),
+            json!("Included"),
+        ],
+        &[true, true, true, false, false],
+    );
+}
+
+#[test]
+fn bound_output_validates() {
+    assert_output_validates(&std::ops::Bound::Excluded(3_u8));
+}
+
+#[test]
+fn range_reads_start_and_end() {
+    assert_agrees::<std::ops::Range<u8>>(
+        &[
+            json!({"start": 1, "end": 2}),
+            json!({"start": 1}),
+            json!({"start": 1, "end": 2, "step": 1}),
+            json!({"start": -1, "end": 2}),
+        ],
+        &[true, false, false, false],
+    );
+}
+
+#[test]
+fn range_inclusive_output_validates() {
+    assert_output_validates(&(1_u8..=4));
+}
+
+#[test]
+fn range_from_reads_start() {
+    assert_agrees::<std::ops::RangeFrom<u8>>(
+        &[
+            json!({"start": 1}),
+            json!({"start": 1, "end": 2}),
+            json!({}),
+        ],
+        &[true, false, false],
+    );
+}
+
+#[test]
+fn range_to_reads_end() {
+    assert_agrees::<std::ops::RangeTo<u8>>(
+        &[json!({"end": 1}), json!({"start": 1, "end": 2}), json!({})],
+        &[true, false, false],
+    );
+}
+
+#[test]
+fn system_time_reads_its_offset_from_the_epoch() {
+    assert_agrees::<std::time::SystemTime>(
+        &[
+            json!({"secs_since_epoch": 1, "nanos_since_epoch": 0}),
+            json!({"secs_since_epoch": 1}),
+            json!({"secs_since_epoch": 1, "nanos_since_epoch": 0, "extra": 1}),
+        ],
+        &[true, false, false],
+    );
+}
+
+#[test]
+fn system_time_output_validates() {
+    assert_output_validates(&std::time::SystemTime::now());
+}
+
+#[cfg(unix)]
+#[test]
+fn os_string_reads_the_unix_variant() {
+    assert_agrees::<std::ffi::OsString>(
+        &[
+            json!({"Unix": [104, 105]}),
+            json!({"Windows": [104]}),
+            json!({"Unix": [256]}),
+            json!("hi"),
+        ],
+        &[true, false, false, false],
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn os_string_reads_the_windows_variant() {
+    assert_agrees::<std::ffi::OsString>(
+        &[
+            json!({"Windows": [104, 256]}),
+            json!({"Unix": [104]}),
+            json!("hi"),
+        ],
+        &[true, false, false],
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn os_string_output_validates() {
+    assert_output_validates(&std::ffi::OsString::from("hi"));
+}
+
+#[test]
+fn c_string_reads_bytes_without_nul() {
+    assert_agrees::<std::ffi::CString>(
+        &[
+            json!("hi"),
+            json!([104, 105]),
+            json!([104, 0]),
+            json!("a\u{0}b"),
+            json!([256]),
+            json!(5),
+        ],
+        &[true, true, false, false, false, false],
+    );
+}
+
+#[test]
+fn c_string_output_validates() {
+    assert_output_validates(&std::ffi::CString::new("hi").expect("no NUL"));
+}
+
+#[test]
+fn saturating_reads_any_integer() {
+    assert_agrees::<std::num::Saturating<u8>>(
+        &[
+            json!(300),
+            json!(-5),
+            json!(u64::MAX),
+            json!(1.5),
+            json!("1"),
+        ],
+        &[true, true, true, false, false],
+    );
+}
+
+#[test]
+fn wide_saturating_reads_its_range() {
+    assert_agrees::<std::num::Saturating<i128>>(
+        &[json!(-1), json!(u64::MAX), json!(1.5)],
+        &[true, true, false],
+    );
+}
+
+#[test]
+fn saturating_output_validates() {
+    assert_output_validates(&std::num::Saturating(u8::MAX));
+}

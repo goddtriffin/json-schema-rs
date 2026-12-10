@@ -27,6 +27,17 @@ chrono = ["json-schema-rs/chrono"]
 indexmap = ["json-schema-rs/indexmap"]
 # Codegen inside the macro reads schema numbers exactly beyond 64 bits.
 arbitrary-precision = ["json-schema-rs/arbitrary-precision"]
+# `ToJsonSchema` for third-party types (the library's features of the same names).
+arrayvec = ["json-schema-rs/arrayvec"]
+bigdecimal = ["json-schema-rs/bigdecimal"]
+bytes = ["json-schema-rs/bytes"]
+either = ["json-schema-rs/either"]
+jiff = ["json-schema-rs/jiff"]
+raw_value = ["json-schema-rs/raw_value"]
+rust_decimal = ["json-schema-rs/rust_decimal"]
+smallvec = ["json-schema-rs/smallvec"]
+smol_str = ["json-schema-rs/smol_str"]
+url = ["json-schema-rs/url"]
 
 [lints]
 workspace = true
@@ -40,6 +51,17 @@ syn = { workspace = true, features = ["full", "visit"] }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Third-party fields (the features of the same names) with their serde impls, so the tests
+# round-trip their values.
+arrayvec = { workspace = true, features = ["serde"] }
+bigdecimal = { workspace = true, features = ["serde"] }
+bytes = { workspace = true, features = ["serde"] }
+either = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
+semver = { workspace = true, features = ["serde"] }
+smallvec = { workspace = true, features = ["serde"] }
+smol_str = { workspace = true, features = ["serde"] }
+url = { workspace = true, features = ["serde"] }
 # Generated `chrono` fields (the `chrono` feature).
 chrono.workspace = true
 # Generated `IndexSet` fields derive serde.
@@ -48,7 +70,8 @@ indexmap = { workspace = true, features = ["serde"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 # The `convert` test converts decimal strings to `rust_decimal::Decimal`.
 rust_decimal.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+# `rc`: the tests read `Rc`, `Arc` and their `Weak`s.
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 uuid.workspace = true
