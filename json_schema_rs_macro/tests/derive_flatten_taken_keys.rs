@@ -163,19 +163,33 @@ fn document<T: ToJsonSchema>() -> Value {
 }
 
 /// The 2020-12 schema of [`Tagged`]: a variant per tag, each requiring its tag and content.
+/// A flattened tag: the variant's name, or a map from it to a null or empty object.
+fn tag(name: &str) -> Value {
+    json!({"anyOf": [
+        {"type": "string", "const": name},
+        {
+            "type": "object",
+            "properties": {name: {"type": ["null", "object"], "maxProperties": 0}},
+            "additionalProperties": false,
+            "minProperties": 1,
+            "maxProperties": 1,
+        },
+    ]})
+}
+
 fn tagged() -> Value {
     json!({"oneOf": [
         {
             "type": "object",
             "properties": {
-                "t": {"type": "string", "const": "A"},
+                "t": tag("A"),
                 "c": {"type": "integer", "minimum": 0, "maximum": 255},
             },
             "required": ["t", "c"],
         },
         {
             "type": "object",
-            "properties": {"t": {"type": "string", "const": "B"}, "c": {"type": "string"}},
+            "properties": {"t": tag("B"), "c": {"type": "string"}},
             "required": ["t", "c"],
         },
     ]})
