@@ -2436,6 +2436,13 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   is a string. `serde-saphyr` follows YAML 1.1 for the rest and has no setting that reads `012` as the
   core schema's decimal integer 12 (it gives the float 12.0, which draft 4's `integer` rejects), so the
   CLI reads every scalar with its source span and re-resolves each number from its written text.
+  An explicit tag is the author's choice and wins over the core schema: `!!int` reads the scalar as an
+  integer in any spelling `serde-saphyr` accepts (`0b11` is 3, `0xff`, `1_000`), `!!float` makes a float
+  (`1` is 1.0), `!!str` stays a string, and a quoted scalar under `!!int` / `!!float` is read from its
+  content (`!!int "12"` is 12). `!!bool` follows `serde-saphyr`'s strict booleans, so `!!bool yes` is an
+  error. `serde-saphyr` does not report tags to a visitor, so the CLI reads them from the source in
+  front of the scalar (the `!!` and verbatim `!<tag:yaml.org,2002:...>` forms, anchors allowed between).
+  `!!int 012` stays `serde-saphyr`'s `invalid u64` error.
 - **HTTP options** (`--connect-timeout`, `--timeout`, `-k/--insecure`, `--cacert`, all needing
   `--allow-remote-refs`) live in the CLI only: it builds a `reqwest` blocking client and hands it to
   `HttpRetriever::with_client`. Rejected: a library options struct restating reqwest's builder, and TLS
