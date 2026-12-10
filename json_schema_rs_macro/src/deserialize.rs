@@ -41,20 +41,50 @@ fn push_error(errors: &mut Option<Error>, error: Error) {
     }
 }
 
-/// Whether the container says `deny_unknown_fields`, and its `rename_all` rule; every other
-/// serde attribute is an error.
-fn container_args(input: &DeriveInput, errors: &mut Option<Error>) -> (bool, Option<RenameRule>) {
-    let mut deny: bool = false;
-    let mut rule: Option<RenameRule> = None;
+/// What a container's serde attributes say.
+#[derive(Default)]
+struct ContainerSpec {
+    /// `deny_unknown_fields`.
+    deny: bool,
+    /// The `rename_all` rule.
+    rule: Option<RenameRule>,
+    /// The name `rename` gives the type when deserializing (serde's `expecting` message names
+    /// it).
+    rename: Option<String>,
+}
+
+/// The container's spec from its serde attributes: `deny_unknown_fields`, `rename_all` and
+/// `rename` (`rename = "..."` or `rename(serialize = "...", deserialize = "...")`); every other
+/// one is an error.
+fn container_spec(input: &DeriveInput, errors: &mut Option<Error>) -> ContainerSpec {
+    let mut spec: ContainerSpec = ContainerSpec::default();
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("serde")) {
         let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("deny_unknown_fields") {
-                deny = true;
+                spec.deny = true;
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
                 let lit: LitStr = meta.value()?.parse()?;
-                rule = Some(rename_rule_from_lit(&lit)?);
+                spec.rule = Some(rename_rule_from_lit(&lit)?);
                 Ok(())
+            } else if meta.path.is_ident("rename") {
+                if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|inner| {
+                        let lit: LitStr = inner.value()?.parse()?;
+                        if inner.path.is_ident("deserialize") {
+                            spec.rename = Some(lit.value());
+                            Ok(())
+                        } else if inner.path.is_ident("serialize") {
+                            Ok(())
+                        } else {
+                            Err(inner.error("expected `serialize` or `deserialize`"))
+                        }
+                    })
+                } else {
+                    let lit: LitStr = meta.value()?.parse()?;
+                    spec.rename = Some(lit.value());
+                    Ok(())
+                }
             } else {
                 Err(meta.error("unsupported serde container attribute"))
             }
@@ -63,7 +93,7 @@ fn container_args(input: &DeriveInput, errors: &mut Option<Error>) -> (bool, Opt
             push_error(errors, error);
         }
     }
-    (deny, rule)
+    spec
 }
 
 /// The field's spec from its serde attributes; an unsupported one is an error.
@@ -139,13 +169,13 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
         );
         return Err(errors.expect("an error"));
     };
-    let (deny, rule): (bool, Option<RenameRule>) = container_args(input, &mut errors);
+    let container: ContainerSpec = container_spec(input, &mut errors);
     let mut specs: Vec<FieldSpec> = named
         .named
         .iter()
         .map(|field| field_spec(field, &mut errors))
         .collect();
-    if let Some(rule) = rule {
+    if let Some(rule) = container.rule {
         for spec in specs
             .iter_mut()
             .filter(|spec| !spec.renamed && !spec.flatten)
@@ -186,7 +216,7 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
         }
     }
     if let Some(spec) = flatten
-        && deny
+        && container.deny
     {
         push_error(
             &mut errors,
@@ -200,7 +230,18 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
         return Err(errors);
     }
     let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
-    Ok(render(&krate, name, deny, &fields, flatten))
+    let expecting: String = format!(
+        "struct {}",
+        container.rename.unwrap_or_else(|| name.to_string())
+    );
+    Ok(render(
+        &krate,
+        name,
+        &expecting,
+        container.deny,
+        &fields,
+        flatten,
+    ))
 }
 
 /// The expansion for an enum of unit variants, each read from its serde name (`rename`, else its
@@ -216,23 +257,8 @@ fn expand_string_enum(
     mut errors: Option<Error>,
 ) -> SynResult<TokenStream2> {
     let name: &Ident = &input.ident;
-    let mut rule: Option<RenameRule> = None;
-    for attr in input.attrs.iter().filter(|a| a.path().is_ident("serde")) {
-        let parsed: SynResult<()> = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("deny_unknown_fields") {
-                Ok(())
-            } else if meta.path.is_ident("rename_all") {
-                let lit: LitStr = meta.value()?.parse()?;
-                rule = Some(rename_rule_from_lit(&lit)?);
-                Ok(())
-            } else {
-                Err(meta.error("unsupported serde container attribute"))
-            }
-        });
-        if let Err(error) = parsed {
-            push_error(&mut errors, error);
-        }
-    }
+    let container: ContainerSpec = container_spec(input, &mut errors);
+    let rule: Option<RenameRule> = container.rule;
     let mut variants: Vec<(&Ident, String)> = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
         if !matches!(variant.fields, Fields::Unit) {
@@ -278,7 +304,11 @@ fn expand_string_enum(
         return Err(errors);
     }
     let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
-    Ok(render_string_enum(&krate, name, &variants))
+    let expecting: String = format!(
+        "enum {}",
+        container.rename.unwrap_or_else(|| name.to_string())
+    );
+    Ok(render_string_enum(&krate, name, &expecting, &variants))
 }
 
 /// The impl for the checked enum `name`, whose `variants` are each a unit variant and its serde
@@ -286,10 +316,10 @@ fn expand_string_enum(
 fn render_string_enum(
     krate: &syn::Path,
     name: &Ident,
+    expecting: &str,
     variants: &[(&Ident, String)],
 ) -> TokenStream2 {
     let private: TokenStream2 = quote! { #krate::generated_serde::__private };
-    let expecting: String = format!("enum {name}");
     let names: Vec<&str> = variants.iter().map(|(_, n)| n.as_str()).collect();
     let idents: Vec<&Ident> = variants.iter().map(|(ident, _)| *ident).collect();
     quote! {
@@ -495,12 +525,12 @@ fn replace_self(tokens: TokenStream2, name: &Ident) -> TokenStream2 {
 fn render(
     krate: &syn::Path,
     name: &Ident,
+    expecting: &str,
     deny: bool,
     fields: &[&FieldSpec],
     flatten: Option<&FieldSpec>,
 ) -> TokenStream2 {
     let private: TokenStream2 = quote! { #krate::generated_serde::__private };
-    let expecting: String = format!("struct {name}");
     let mut wrappers: Vec<TokenStream2> = Vec::new();
     let tokens: Vec<FieldTokens> = fields
         .iter()
@@ -758,8 +788,32 @@ mod tests {
             ),
         ];
         let actual: Vec<(String, usize, usize)> = derive_errors(
-            r#"#[serde(rename = "CamelCaseName")] struct S { #[serde(alias = "x")] a: u8, #[serde(default = "d")] b: u8 }"#,
+            r#"#[serde(expecting = "CamelCaseN")] struct S { #[serde(alias = "x")] a: u8, #[serde(default = "d")] b: u8 }"#,
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn container_rename_expands_in_both_forms() {
+        let expected: Vec<Vec<(String, usize, usize)>> = vec![Vec::new(); 4];
+        let actual: Vec<Vec<(String, usize, usize)>> = [
+            r#"#[serde(rename = "Other")] struct S { a: u8 }"#,
+            r#"#[serde(rename(serialize = "Out", deserialize = "In"))] struct S { a: u8 }"#,
+            r#"#[serde(rename = "Other")] enum E { A }"#,
+            r#"#[serde(deny_unknown_fields, rename(deserialize = "In"))] enum E { A }"#,
+        ]
+        .iter()
+        .map(|source: &&str| derive_errors(source))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn container_rename_list_with_another_key_is_an_error_at_it() {
+        let expected: Vec<(String, usize, usize)> =
+            vec![("expected `serialize` or `deserialize`".to_string(), 1, 15)];
+        let actual: Vec<(String, usize, usize)> =
+            derive_errors(r#"#[serde(rename(both = "x"))] struct S { a: u8 }"#);
         assert_eq!(expected, actual);
     }
 

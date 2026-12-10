@@ -2539,6 +2539,18 @@ to output without them.
   user asked. A value enum has no serde derive to read any `serde(...)`, so it gets none of them. Only that
   argument goes; the rest of the `serde(...)` stays, and a `cfg_attr` gets the same rule for each attribute it
   holds. String enums and unions keep it, where serde accepts it and it changes nothing.
+- **Of serde's container arguments, generating takes only `deny_unknown_fields` and `rename`.** The schema
+  decides how a generated type reads JSON, so an argument that changes that is refused, with the attribute and
+  the reason, rather than producing a type that reads keys into the wrong place. `rename_all` (and
+  `rename_all_fields`) is refused: each field and variant already reads the key or value its schema names,
+  through codegen's own `rename_all` or per-member `rename`. A second rule would either repeat codegen's (serde
+  rejects it) or move snake_case keys away from their fields into the catch-all map, silently. Folding it in
+  instead would make it do nothing. `default` is refused: it lets a key the schema `required`s be absent, and a
+  struct whose keys are all optional already reads an absent key as `None`. The others (`tag`, `untagged`,
+  `transparent`, `from`, `into`, `bound`, ...) change the shape codegen writes or are arguments the generated
+  `Deserialize` does not read. `rename` is kept: it changes only the type's name in serde's messages (and
+  formats that write type names), never a key, so the generated `Deserialize` accepts it as serde's does.
+  The check runs on the attribute text, inside a `cfg_attr` too, for every item, value enums included.
 - **A conversion matches a subschema equal to its schema, annotations ignored.** typify compares whole schemas,
   so a described property never matches there. Every other keyword must match, since the user's type might not
   hold a constraint the conversion's schema lacks. A subschema whose `type` adds `"null"` to the schema's type

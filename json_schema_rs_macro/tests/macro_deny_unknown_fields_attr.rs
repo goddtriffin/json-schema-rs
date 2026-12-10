@@ -48,7 +48,7 @@ mod patched {
         },"required":["shut","loose"]}"#,
         patch = {
             Shut = { attrs = [serde(deny_unknown_fields)] },
-            Loose = { attrs = [serde(deny_unknown_fields, rename_all = "lowercase")] },
+            Loose = { attrs = [serde(deny_unknown_fields, rename = "Slack")] },
             Pack = { attrs = [serde(deny_unknown_fields), serde(deny_unknown_fields)] }
         }
     );
@@ -92,7 +92,7 @@ mod configured {
 mod valued {
     json_schema_rs_macro::json_schema_to_rust!(
         r#"{"title":"Mixed","enum":["a",1]}"#,
-        patch = { Mixed = { attrs = [serde(deny_unknown_fields, rename_all = "lowercase")] } }
+        patch = { Mixed = { attrs = [serde(deny_unknown_fields, rename = "Blend")] } }
     );
 }
 
