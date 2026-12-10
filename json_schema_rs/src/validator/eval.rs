@@ -210,14 +210,29 @@ impl UnionChoices {
         self.0.is_empty()
     }
 
-    /// Sorts the entries by key for [`UnionChoices::get`], keeping each key's last entry: an
-    /// outer evaluation ends after an inner one at the same value.
+    /// Sorts the entries by key for [`UnionChoices::get`], keeping one entry per key whose
+    /// entries all agree. A union that chose different branches at the same value was evaluated
+    /// again inside itself, through an in-place loop the loop guard cut: which branch it takes
+    /// depends on how deep it sits, which the key cannot tell, so it keeps none and its generated
+    /// type takes the buffered path (see `generated`, *In-place loops*).
     fn finish(&mut self) {
-        // Stable, so equal keys stay in recording order and the last is kept.
-        self.0.sort_by_key(|(key, _)| *key);
-        self.0.reverse();
-        self.0.dedup_by_key(|(key, _)| *key);
-        self.0.reverse();
+        self.0.sort_unstable();
+        let mut kept: usize = 0;
+        let mut at: usize = 0;
+        while at < self.0.len() {
+            let (key, branch): ((usize, usize), u32) = self.0[at];
+            let mut agree: bool = true;
+            at += 1;
+            while at < self.0.len() && self.0[at].0 == key {
+                agree &= self.0[at].1 == branch;
+                at += 1;
+            }
+            if agree {
+                self.0[kept] = (key, branch);
+                kept += 1;
+            }
+        }
+        self.0.truncate(kept);
     }
 
     /// The branch recorded for `key`.
@@ -3105,8 +3120,8 @@ impl CompiledSchema {
         })
     }
 
-    /// Records that `union` chose `branch` for `instance`, when choices are recorded. The last
-    /// evaluation wins: an outer one ends after any inner one at the same value.
+    /// Records that `union` chose `branch` for `instance`, when choices are recorded (see
+    /// [`UnionChoices::finish`] for a union evaluated at the same value more than once).
     /// Only objects and arrays: a generated union reads a recorded choice for no other value
     /// (see `ValueRef`).
     #[inline]

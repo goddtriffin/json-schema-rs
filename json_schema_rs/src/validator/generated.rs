@@ -32,10 +32,21 @@
 //! (`deserialize_newtype_struct` with a private name, which any other deserializer passes
 //! through) and reads the recorded variant directly, without evaluating any variant again. A
 //! value with no recorded choice, or any other deserializer, takes the buffered path.
+//!
+//! # In-place loops
+//!
+//! A union whose variant leads back to the union itself at the same value (`{"anyOf": [{"anyOf":
+//! [{"type": "string"}, {"$ref": "#"}]}, {"type": "integer"}]}`) would read that value forever:
+//! the variant's schema accepts it, through the validator's in-place loop guard. The reading has
+//! the same guard: a union that starts reading a value it is already reading fails that read, so
+//! the union outside it goes on to its next variant. The unions being read are a thread-local
+//! stack; [`ValueRef`] gives each union its value's address, and a buffered union's variants read
+//! its buffer through a [`ValueRef`] too, standing for the value it was given. A union reads the
+//! same value only inside the unions reading it, so the check walks back only over those.
 
 use super::compiled::{CompiledEntries, Keyword, LocatedEntries, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
-use super::value_ref::{UNION_TOKEN, ValueRef, take_union_value};
+use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_union_value};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
 use crate::error_list::ErrorList;
 use crate::json_schema::{
@@ -57,6 +68,61 @@ thread_local! {
     /// The union choices of the instance [`TypeValidators::deserialize`] is reading (see the
     /// module docs, *Union choices*).
     static CHOICES: RefCell<UnionChoices> = RefCell::new(UnionChoices::default());
+
+    /// The unions the current thread is reading, innermost last (see the module docs, *In-place
+    /// loops*).
+    static READING: RefCell<Vec<Reading>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A union being read (see the module docs, *In-place loops*).
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    /// The union: its validators' address and its type's name.
+    union: (usize, &'static str),
+    /// The value it reads: the address of the first instance of it on the stack.
+    value: usize,
+    /// The address its variants read: the value given, or the union's buffered copy of it.
+    read: usize,
+}
+
+impl Reading {
+    /// Where a union starting to read the value at `address` stands: the value it reads (the
+    /// innermost union's when they read the same one), and whether it is already reading it.
+    fn start(union: (usize, &'static str), address: usize) -> (usize, bool) {
+        READING.with(|cell: &RefCell<Vec<Reading>>| {
+            let reading = cell.borrow();
+            // Only the innermost union's value can be read again: any other value read inside
+            // it lies within that value.
+            let value: usize = match reading.last() {
+                Some(innermost) if innermost.read == address || innermost.value == address => {
+                    innermost.value
+                }
+                _ => address,
+            };
+            let again: bool = reading
+                .iter()
+                .rev()
+                .take_while(|outer: &&Reading| outer.value == value)
+                .any(|outer: &Reading| outer.union == union);
+            (value, again)
+        })
+    }
+
+    /// Runs `read` with this union on the stack, taking it off after, also when `read` panics.
+    fn enter<R>(self, read: impl FnOnce() -> R) -> R {
+        /// Takes the union off the stack when dropped.
+        struct Leave;
+
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow_mut().pop());
+            }
+        }
+
+        READING.with(|cell: &RefCell<Vec<Reading>>| cell.borrow_mut().push(self));
+        let _leave: Leave = Leave;
+        read()
+    }
 }
 
 /// Runs `read` with `choices` as the thread's union choices, restoring the previous ones after,
@@ -224,22 +290,49 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        if let (Some(address), Some(union)) = (take_union_value(), self.union)
-            && let Some(position) = self
-                .validators
-                .recorded_variant(address, union, self.variants)
-        {
-            return T::read_variant(position, deserializer);
+        let union: (usize, &'static str) = (std::ptr::from_ref(self.validators).addr(), self.name);
+        let given: Option<UnionValue> = take_union_value();
+        let mut same: Option<usize> = None;
+        if let Some(given) = given {
+            let (value, again): (usize, bool) = Reading::start(union, given.address);
+            if again {
+                return Err(D::Error::custom(format!(
+                    "the {} union reads its own value again: an in-place loop",
+                    self.name
+                )));
+            }
+            same = Some(value);
+            if given.container
+                && let Some(index) = self.union
+                && let Some(position) =
+                    self.validators
+                        .recorded_variant(given.address, index, self.variants)
+            {
+                let reading: Reading = Reading {
+                    union,
+                    value,
+                    read: given.address,
+                };
+                return reading.enter(|| T::read_variant(position, deserializer));
+            }
         }
         let value: Value = Value::deserialize(deserializer)?;
-        self.validators
-            .read_union(
-                self.kind,
-                self.union,
-                self.variants,
-                &value,
-                |position, value| T::read_variant(position, value),
-            )
+        let read: usize = std::ptr::from_ref(&value).addr();
+        let reading: Reading = Reading {
+            union,
+            value: same.unwrap_or(read),
+            read,
+        };
+        reading
+            .enter(|| {
+                self.validators.read_union(
+                    self.kind,
+                    self.union,
+                    self.variants,
+                    &value,
+                    |position, value| T::read_variant(position, ValueRef(value)),
+                )
+            })
             .map_err(|error: Option<TypeValidationError>| match error {
                 Some(error) => D::Error::custom(error),
                 None => D::Error::custom(format!(
@@ -708,6 +801,10 @@ impl<'a> TypeValidators<'a> {
     /// `address` names, for the union of type `union`: `None` when nothing was recorded, or the
     /// branch is not exactly one variant's.
     fn recorded_variant(&self, address: usize, union: usize, variants: &[usize]) -> Option<usize> {
+        // Outside `TypeValidators::deserialize`, as in a buffered union's variants.
+        if CHOICES.with(|cell: &RefCell<UnionChoices>| cell.borrow().is_empty()) {
+            return None;
+        }
         let (schema, types) = self.compiled().ok()?;
         let mut unions = types[union].iter().flat_map(|node: &NodeId| {
             schema
@@ -2140,6 +2237,38 @@ mod tests {
         let expected: Option<usize> = Some(1);
         let actual: Option<usize> = with_choices(choices, || {
             REF_SHAPE_VALIDATORS.recorded_variant(
+                std::ptr::from_ref(&instance) as usize,
+                0,
+                &[1, 2],
+            )
+        });
+        assert_eq!(expected, actual);
+    }
+
+    /// A union whose first branch is a union with a `$ref` back to it, in place: (type 0), its
+    /// branches (1, 2). Validating `{"a": 1}` meets the outer union again inside its first branch.
+    static IN_PLACE_LOOP_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+        None,
+        &[EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r##"{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#"}]},{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]}"##,
+            kind: EmbeddedDocumentKind::Parsed(None),
+        }],
+        &[
+            &["json-schema:///#"],
+            &["json-schema:///#/anyOf/0"],
+            &["json-schema:///#/anyOf/1"],
+        ],
+    );
+
+    #[test]
+    fn union_that_chose_differently_inside_an_in_place_loop_records_no_choice() {
+        let instance: Value = json!({"a": 1});
+        let (schema, types) = IN_PLACE_LOOP_VALIDATORS.compiled().expect("compiles");
+        let (_, choices) = schema.validate_recording_at(&types[0], &instance);
+        let expected: Option<usize> = None;
+        let actual: Option<usize> = with_choices(choices, || {
+            IN_PLACE_LOOP_VALIDATORS.recorded_variant(
                 std::ptr::from_ref(&instance) as usize,
                 0,
                 &[1, 2],

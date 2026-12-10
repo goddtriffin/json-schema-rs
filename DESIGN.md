@@ -2807,6 +2807,15 @@ from it.
   evaluates every variant (stopping at a second match) unless read trusted. With no fit, the error holds the
   union's own validation errors. `type`-array unions (and every union with the setting off) use
   `deserialize_untagged!` instead: their variants hold different JSON types, so first match is exact.
+- **An in-place loop fails the read, as it fails the branch.** A variant can lead back to its own union at the same
+  value (`{"anyOf": [{"anyOf": [{"type": "string"}, {"$ref": "#"}]}, {"type": "integer"}]}`), and its target
+  accepts the value through the validator's [loop guard](#recursion-and-in-place-loops), so reading it would
+  recurse forever. A union that starts reading a value it is already reading fails, and the union outside it
+  tries its next variant: `1` reads as the `integer` variant. The unions being read are a thread-local stack;
+  a union's value is its address (through `ValueRef`, which a buffered union's variants read its buffer with too,
+  the buffer standing for the value it was given), and only the unions reading the same value are checked.
+  Rejected: depth-counting re-entries to mirror the validator's path, which reads the same JSON as a deeper
+  nesting of the same variants.
 - **Plain `Deserialize` of structs and enums does not validate**, so it costs what a plain read costs; `TryFrom`
   is the validating constructor.
 - **Error messages.** A generated type's errors give a location only within the value: a newtype, or a union
@@ -2843,7 +2852,11 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 - **No dynamic scope.** With `$dynamicRef` / `$recursiveRef`, the same union at the same value can decide
   differently in different scopes, so nothing is recorded.
 - **Any recorded choice is true.** It is the union's own verdict at that value wherever it was evaluated (inside a
-  failing branch, `not`, `if`); the last evaluation wins, so an outer loop overwrites a cut-short inner verdict.
+  failing branch, `not`, `if`).
+- **A union that chose differently at the same value records nothing.** Only an
+  [in-place loop](#recursion-and-in-place-loops) evaluates a union again inside itself at the same value, and the
+  guard that cuts the loop makes the inner verdict depend on the depth, which the key cannot tell. Reading either
+  choice back can lead into the loop, so that union takes the buffered path.
 - **Branch to variant by node.** A branch's compiled node (or a `$ref`-only branch's target) must be in exactly
   one variant's entries; otherwise the union takes the buffered path.
 - **Only schemas with unions record**; others validate and move the instance.
