@@ -398,6 +398,24 @@ mod tests {
         "\\",
     ];
 
+    /// Each surrogate escape case on which the linear engine's verdict differs from Node.js's, or
+    /// that it refuses.
+    #[test]
+    fn linear_engine_matches_surrogate_escapes_like_node_with_u_flag() {
+        let expected: Vec<(&str, &str, Result<bool, String>)> = Vec::new();
+        let actual: Vec<(&str, &str, Result<bool, String>)> = ecma_regex::SURROGATE_ESCAPE_CASES
+            .iter()
+            .map(|&(pattern, text, verdict)| {
+                let found: Result<bool, String> =
+                    compile(pattern, DEFAULT_SIZE_LIMIT).map(|regex| regex.is_match(text));
+                (pattern, text, verdict, found)
+            })
+            .filter(|(_, _, verdict, found)| found.as_ref() != Ok(verdict))
+            .map(|(pattern, text, _, found)| (pattern, text, found))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn linear_engine_agrees_with_ecma_engine() {
         for pattern in [

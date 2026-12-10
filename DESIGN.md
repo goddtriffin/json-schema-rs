@@ -1537,6 +1537,15 @@ assertion is an error in both grammars (`^*`, `(?<=a)*`, `\b+`, `\B{2}`); `regre
 enumerates every short pattern that compiles only after the rewrite and checks it matches like the
 original without `u`.
 
+**Lone surrogates** (`ecma_regex.rs`). A Rust string holds no surrogate, so a lone surrogate escape
+(`\ud83d` with no low surrogate escape after it, `\u{d83d}`) matches nothing, but a quantifier with a
+minimum of 0 still matches it zero times: `^a\ud83d*$` matches `"a"`, as Node.js does with `u`.
+`regress` 0.12.0's backtracker fails the whole quantified term instead, so before `regress` sees a
+pattern each lone surrogate escape outside a class becomes the empty class `[]`, which matches nothing
+and repeats zero times. A surrogate pair written as two escapes (`\ud83d\ude00`) is one code point and
+stays; inside a class a surrogate is a member or a range endpoint, which `regress` handles, so classes
+stay as written. The linear engine translates lone surrogates to a class that matches nothing itself.
+
 **Long alternations** (`ecma_regex.rs`). `regress` builds `a|b|c|…` as a chain nested one level per
 alternative and walks it recursively, in time quadratic in its length: 60,000 alternatives (a 120 KB
 string) overflow an 8 MiB stack, and a `format: "regex"` instance is untrusted input. So before

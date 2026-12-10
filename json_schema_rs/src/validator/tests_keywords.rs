@@ -6310,6 +6310,44 @@ fn ecma_engine_matches_backreference() {
     assert_eq!(expected, actual);
 }
 
+/// An optional lone surrogate escape matches zero times; one that must match once cannot
+/// (issue #621).
+fn lone_surrogate_verdicts(builder: &CompiledSchemaBuilder) -> Vec<bool> {
+    [
+        (r#"{"pattern":"^a\\ud83d*$"}"#, "a"),
+        (r#"{"pattern":"^\\ud83d?$"}"#, ""),
+        (r#"{"pattern":"^a\\ud83d+$"}"#, "a"),
+        (r#"{"pattern":"^\\ud83d\\ude00?$"}"#, "\u{1F600}"),
+        (r#"{"patternProperties":{"^a\\ud83d*$":false}}"#, "a"),
+    ]
+    .iter()
+    .map(|(json, text)| {
+        let compiled: CompiledSchema = compile_with(json, builder).expect("compile");
+        let instance: Value = if json.contains("patternProperties") {
+            json!({ *text: 1 })
+        } else {
+            json!(text)
+        };
+        compiled.is_valid(&instance)
+    })
+    .collect()
+}
+
+#[test]
+fn ecma_engine_matches_optional_lone_surrogate_zero_times() {
+    let expected: Vec<bool> = vec![true, true, false, true, false];
+    let actual: Vec<bool> = lone_surrogate_verdicts(&CompiledSchema::builder());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+#[cfg(feature = "linear-regex")]
+fn linear_engine_matches_optional_lone_surrogate_zero_times() {
+    let expected: Vec<bool> = vec![true, true, false, true, false];
+    let actual: Vec<bool> = lone_surrogate_verdicts(&linear());
+    assert_eq!(expected, actual);
+}
+
 #[test]
 #[cfg(feature = "linear-regex")]
 fn linear_engine_matches_pattern() {

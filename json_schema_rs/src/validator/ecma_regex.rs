@@ -17,6 +17,12 @@
 //! unbalanced groups) and the other Annex B extensions (quantified lookaheads, ranges with a class
 //! escape, legacy octal escapes) remain errors, reported for the pattern as written.
 //!
+//! A lone surrogate escape outside a class (`\ud83d` with no low surrogate escape after it,
+//! `\u{d83d}`) matches nothing, as no Rust string holds a surrogate. `regress` 0.12.0's
+//! backtracker fails a whole quantified term on one, so `^a\ud83d*$` would miss `"a"`; every
+//! pattern has them replaced by the empty class `[]` before `regress` sees it (see
+//! [`without_lone_surrogates`]), which matches nothing and lets a quantifier match zero times.
+//!
 //! A quantified assertion is an error in both grammars. `regress` refuses `^*`, `$+`, `(?<=a)*`
 //! and, under `u`, `(?=a)*`, but accepts a quantified `\b` or `\B`, so [`compile`] refuses those.
 //!
@@ -136,6 +142,86 @@ fn rewrite(pattern: &str) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// The code point of the `\u` escape at the start of `rest` (`\uXXXX`, `\u{X…}`, or a
+/// `\uXXXX\uXXXX` surrogate pair, which the `u` flag reads as one code point) and the escape's
+/// length in bytes; `None` when `rest` does not start with a well-formed one.
+fn unicode_escape(rest: &str) -> Option<(u32, usize)> {
+    let hex4 = |at: usize| -> Option<u32> {
+        let digits: &str = rest.get(at..at + 4)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    };
+    let body: &str = rest.strip_prefix("\\u")?;
+    if let Some(braced) = body.strip_prefix('{') {
+        let close: usize = braced.find('}')?;
+        let digits: &str = &braced[..close];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value: u32 = u32::from_str_radix(digits, 16).ok()?;
+        return Some((value, 3 + close + 1));
+    }
+    let high: u32 = hex4(2)?;
+    if (0xD800..=0xDBFF).contains(&high)
+        && rest[6..].starts_with("\\u")
+        && let Some(low) = hex4(8).filter(|low| (0xDC00..=0xDFFF).contains(low))
+    {
+        return Some((0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00), 12));
+    }
+    Some((high, 6))
+}
+
+/// `pattern` with each lone surrogate escape outside a class (`\ud83d` with no low surrogate
+/// escape after it, `\ude00` on its own, `\u{d83d}`) replaced by the empty class `[]`.
+///
+/// A Rust string holds no surrogate, so the escape matches nothing, and `[]` matches nothing too.
+/// `regress` 0.12.0's backtracker fails a whole quantified term when its atom is a surrogate,
+/// even where the quantifier may match it zero times: `^a\ud83d*$` misses `"a"`. A quantified
+/// `[]` matches zero times as ECMA-262 says. Inside a class a surrogate is one member among
+/// others, which `regress` handles, and a range needs its endpoints, so classes are left as
+/// written. A surrogate pair stays as written: it is one code point.
+fn without_lone_surrogates(pattern: &str) -> Cow<'_, str> {
+    let bytes: &[u8] = pattern.as_bytes();
+    let mut out: String = String::new();
+    let mut copied: usize = 0;
+    let mut in_class: bool = false;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if !in_class && bytes.get(at + 1) == Some(&b'u') => {
+                match unicode_escape(&pattern[at..]) {
+                    Some((value, len)) => {
+                        if (0xD800..=0xDFFF).contains(&value) {
+                            out.push_str(&pattern[copied..at]);
+                            out.push_str("[]");
+                            copied = at + len;
+                        }
+                        at += len;
+                    }
+                    None => at += 2,
+                }
+            }
+            b'\\' => at += 2,
+            b'[' if !in_class => {
+                in_class = true;
+                at += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(pattern);
+    }
+    out.push_str(&pattern[copied..]);
+    Cow::Owned(out)
 }
 
 /// The most alternatives one disjunction holds when `regress` compiles it. `regress` nests at
@@ -386,10 +472,12 @@ fn bytecount_bars(pattern: &str) -> usize {
     pattern.bytes().filter(|&b| b == b'|').count()
 }
 
-/// `pattern` compiled by `regress` with the `u` flag, its long alternations regrouped (see
+/// `pattern` compiled by `regress` with the `u` flag, its lone surrogate escapes replaced (see
+/// [`without_lone_surrogates`]) and its long alternations regrouped (see
 /// [`regroup_alternatives`]).
 fn compile_u(pattern: &str) -> Result<regress::Regex, regress::Error> {
-    regress::Regex::with_flags(&regroup_alternatives(pattern), "u")
+    let pattern: Cow<'_, str> = without_lone_surrogates(pattern);
+    regress::Regex::with_flags(&regroup_alternatives(&pattern), "u")
 }
 
 /// `pattern` as the `u` grammar accepts it: as written, or rewritten (see the module docs) when
@@ -678,10 +766,78 @@ pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
     Ok(regex)
 }
 
+/// Patterns with surrogate escapes, a string, and whether the pattern finds a match in it, as
+/// Node.js answers with the `u` flag. A Rust string holds no surrogate, so a lone surrogate escape
+/// matches nothing, yet a quantifier with a minimum of 0 still matches it zero times.
+#[cfg(test)]
+pub(crate) const SURROGATE_ESCAPE_CASES: &[(&str, &str, bool)] = &[
+    // Quantified outside a class: zero repetitions match.
+    (r"^a\ud83d*$", "a", true),
+    (r"^\ud83d?$", "", true),
+    (r"^a\ud83d{0,3}$", "a", true),
+    (r"^a\ud83d{0}$", "a", true),
+    (r"^a\ud83d*?$", "a", true),
+    (r"^a\ud83d??$", "a", true),
+    (r"^a\ude00*$", "a", true),
+    (r"^a\ud83d*b$", "ab", true),
+    (r"^a\ud83d?\ud83d?$", "a", true),
+    (r"^a(?:\ud83d)*$", "a", true),
+    (r"^a(\ud83d)?$", "a", true),
+    (r"\ud83d*", "x", true),
+    (r"^\u{d83d}?$", "", true),
+    (r"^\u{D83D}*$", "", true),
+    (r"^\u{0000dfff}{0,2}$", "", true),
+    // A quantifier that needs one repetition cannot match.
+    (r"^a\ud83d+$", "a", false),
+    (r"^a\ud83d{1,}$", "a", false),
+    (r"^a\ud83d{1}$", "a", false),
+    (r"^\u{d83d}+$", "", false),
+    (r"\ud83d", "a", false),
+    (r"\ud83d", "", false),
+    (r"^a\ud83d*\ude00$", "a", false),
+    (r"^a\ud83d*\ude00$", "a\u{1F600}", false),
+    // A loop inside a loop (the PikeVM backend).
+    (r"^(?:(?:a\ud83d*)+)+$", "aa", true),
+    (r"^(?:(?:a\ud83d+)+)+$", "aa", false),
+    // Alternation.
+    (r"^(?:a|\ud83d)$", "a", true),
+    (r"^(?:\ud83d|)a$", "a", true),
+    (r"^(?:\ud83d|b)$", "a", false),
+    // Classes, ranges with surrogate endpoints included.
+    (r"^a[\ud83d]*$", "a", true),
+    (r"^[\ud83d]?$", "", true),
+    (r"^[\ud83d]$", "a", false),
+    (r"^[\u{d83d}]?$", "", true),
+    (r"^[^\ud83d]$", "\u{1F600}", true),
+    (r"^[\ud800-\udbff]$", "\u{1F600}", false),
+    (r"^[\ud800-\udfff]$", "\u{E000}", false),
+    (r"^[\ud83d-\ude00]$", "\u{1F600}", false),
+    (r"^[a-\ud83d]$", "\u{436}", true),
+    (r"^[a-\ud83d]$", "\u{E000}", false),
+    (r"^[\udfff-\uffff]$", "\u{E000}", true),
+    (r"^[\udfff-\uffff]$", "\u{D7FF}", false),
+    // Surrogate pairs written as two escapes are one code point; braced escapes do not pair.
+    (r"^\ud83d\ude00$", "\u{1F600}", true),
+    (r"^\ud83d\ude00*$", "", true),
+    (r"^\ud83d\ude00*$", "\u{1F600}\u{1F600}", true),
+    (r"^[\ud83d\ude00]$", "\u{1F600}", true),
+    (r"^[\ud83d\ude00]*$", "\u{1F600}\u{1F600}", true),
+    (r"^\u{1F600}$", "\u{1F600}", true),
+    (r"^\u{d83d}\u{de00}$", "\u{1F600}", false),
+    (r"^\ud83d\u{de00}$", "\u{1F600}", false),
+    (r"^(?:\ud83d)\ude00$", "\u{1F600}", false),
+    // An escaped backslash before `u` is no escape.
+    (r"^\\ud83d*$", "\\ud83", true),
+    (r"^\\\ud83d*$", "\\", true),
+    // A pattern that compiles only after the identity escape rewrite.
+    (r"^\-\ud83d*$", "-", true),
+];
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PIKEVM_MEMORY_LIMIT, PatternShape, compile, has_nested_loops, regroup_alternatives, rewrite,
+        PIKEVM_MEMORY_LIMIT, PatternShape, SURROGATE_ESCAPE_CASES, compile, has_nested_loops,
+        regroup_alternatives, rewrite, without_lone_surrogates,
     };
     use std::borrow::Cow;
     use std::ops::Range;
@@ -933,6 +1089,65 @@ mod tests {
     fn compile_rejects_quantifier_with_nothing_to_repeat() {
         let actual: bool = compile("{1}]").is_err();
         let expected: bool = true;
+        assert_eq!(expected, actual);
+    }
+
+    /// Each surrogate escape case whose verdict differs from Node.js's, with the verdict found.
+    #[test]
+    fn surrogate_escapes_match_like_node_with_u_flag() {
+        let expected: Vec<(&str, &str, Result<bool, String>)> = Vec::new();
+        let actual: Vec<(&str, &str, Result<bool, String>)> = SURROGATE_ESCAPE_CASES
+            .iter()
+            .map(|&(pattern, text, verdict)| (pattern, text, verdict, finds(pattern, text)))
+            .filter(|(_, _, verdict, found)| found.as_ref() != Ok(verdict))
+            .map(|(pattern, text, _, found)| (pattern, text, found))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn without_lone_surrogates_replaces_lone_escapes_outside_classes() {
+        let expected: Vec<&str> = vec![
+            r"^a[]*$",
+            r"[]?",
+            r"[][]",
+            r"a[]{0,2}b",
+            r"[]+[]",
+            r"([]|a)",
+        ];
+        let actual: Vec<Cow<'_, str>> = [
+            r"^a\ud83d*$",
+            r"\u{D83D}?",
+            r"\u{d83d}\u{de00}",
+            r"a\ude00{0,2}b",
+            r"\ud83d+\u{0dfff}",
+            r"(\udbff|a)",
+        ]
+        .iter()
+        .map(|pattern| without_lone_surrogates(pattern))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn without_lone_surrogates_keeps_pairs_classes_and_other_escapes() {
+        let patterns: [&str; 10] = [
+            r"\ud83d\ude00",
+            r"\ud83d\ude00*",
+            r"[\ud83d]*",
+            r"[\ud800-\udbff]",
+            r"[a-\u{d83d}]",
+            r"\u{1F600}",
+            r"\u0041",
+            r"\\ud83d",
+            r"\u{}\u12\u{d83d",
+            r"[\]\ud83d]",
+        ];
+        let expected: Vec<bool> = vec![true; patterns.len()];
+        let actual: Vec<bool> = patterns
+            .iter()
+            .map(|pattern| matches!(without_lone_surrogates(pattern), Cow::Borrowed(_)))
+            .collect();
         assert_eq!(expected, actual);
     }
 
