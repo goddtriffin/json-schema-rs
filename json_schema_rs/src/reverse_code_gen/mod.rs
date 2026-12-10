@@ -1133,10 +1133,11 @@ impl SchemaGenerator {
     /// - a [`ReverseCodeGenError::InvalidMetaSchemaUri`] for a `$schema` URI that is not
     ///   absolute.
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
+        let spec: Option<SpecVersion> = self.settings.target().spec_version();
+        self.read_draft_04_ids_in_place(&mut body, spec);
         self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
-        let spec: Option<SpecVersion> = self.settings.target().spec_version();
         self.document
             .settle_definitions(&mut body, &self.hand_written_ids, spec);
         for (resource_body, scope) in self
@@ -1343,6 +1344,37 @@ impl SchemaGenerator {
             .filter_map(|resource| resource.built.as_mut())
         {
             scope.rewrite_refs(resource_body, target, &resolve);
+        }
+    }
+
+    /// Spells the draft-04 `id` of every schema the document holds as the model's `$id` on a
+    /// draft-04 `target`: the root `body`, each resource's body, and every definition. A
+    /// hand-written schema there (a root body, a `schema_with` or hand-written
+    /// [`ToJsonSchema::json_schema_with`] result) is read in the target's draft, as
+    /// [`SchemaGenerator::inline_subschema`] reads a standalone without `$schema` (see
+    /// [`read_draft_04_ids_as_model_ids`]), so `schema()` and `to_value()` read its `id` alike.
+    /// What `inline_subschema` already read holds no `id` it would rename.
+    fn read_draft_04_ids_in_place(&mut self, body: &mut JsonSchema, target: Option<SpecVersion>) {
+        if target != Some(SpecVersion::Draft04) {
+            return;
+        }
+        read_draft_04_ids_as_model_ids(body, target);
+        let built = self
+            .resources
+            .iter_mut()
+            .filter_map(|resource| resource.built.as_mut());
+        let mut scopes: Vec<&mut Scope> = vec![&mut self.document];
+        for (resource_body, scope) in built {
+            read_draft_04_ids_as_model_ids(resource_body, target);
+            scopes.push(scope);
+        }
+        for definition in scopes
+            .into_iter()
+            .flat_map(|scope: &mut Scope| scope.definitions.iter_mut())
+        {
+            if let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
+                read_draft_04_ids_as_model_ids(schema, target);
+            }
         }
     }
 
@@ -4813,7 +4845,9 @@ fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>) {
 }
 
 /// Spells the draft-04 identifier `id` of `schema`, a standalone schema without `$schema`
-/// inlined on a draft-04 `target`, with the model's `$id`, at any depth: the standalone is read
+/// inlined on a draft-04 `target` (or a hand-written schema the document holds, see
+/// [`SchemaGenerator::read_draft_04_ids_in_place`]), with the model's `$id`, at any depth: the
+/// standalone is read
 /// in the target's draft, where `id` names a resource or an anchor and `$id` names nothing. So
 /// every walk that reads the model's `$id` (resources the inlining embeds whole, anchors, refs)
 /// reads that `id`. A schema with a `$id` beside its `id` is left as written, and so is
@@ -21173,6 +21207,72 @@ mod tests {
     fn an_id_beside_a_ref_in_a_2020_12_standalone_is_kept_on_draft_04() {
         let expected: serde_json::Value = id_beside_ref_kept_from_2020_12(DRAFT_04_URI, "id");
         let actual: serde_json::Value = inlined_2020_12_id_beside_ref(TargetDialect::Draft04);
+        assert_eq!(expected, actual);
+    }
+
+    /// A hand-written schema whose property `s`, a string, is a resource by its draft-04 `id`,
+    /// and whose property `u` refs that resource by URI.
+    fn draft_04_id_resource_and_ref() -> JsonSchema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "s": {"id": "https://example.com/r4.json", "type": "string"},
+                "u": {"$ref": "https://example.com/r4.json"}
+            }
+        }))
+        .expect("a schema")
+    }
+
+    /// Instances of [`draft_04_id_resource_and_ref`]: valid, then invalid through the ref.
+    fn draft_04_id_resource_instances() -> [serde_json::Value; 2] {
+        [serde_json::json!({"u": "x"}), serde_json::json!({"u": 5})]
+    }
+
+    #[test]
+    fn a_draft_04_id_in_a_root_body_is_a_resource_on_draft_04() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+        let generated: GeneratedSchema = SchemaGenerator::new(settings_for(TargetDialect::Draft04))
+            .into_root_schema(draft_04_id_resource_and_ref())
+            .expect("generated");
+        let actual: Vec<Vec<bool>> =
+            model_and_document_verdicts(&generated, &draft_04_id_resource_instances());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_id_in_a_hand_written_definition_is_a_resource_on_draft_04() {
+        let expected: Vec<Vec<bool>> = vec![vec![true, false]; 2];
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft04));
+        let h: JsonSchema =
+            generator.named_subschema("x::H", "H", |_| draft_04_id_resource_and_ref());
+        let generated: GeneratedSchema = generator.into_root_schema(h).expect("generated");
+        let actual: Vec<Vec<bool>> =
+            model_and_document_verdicts(&generated, &draft_04_id_resource_instances());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_id_in_a_root_body_is_the_model_id_on_draft_04() {
+        let expected: Option<serde_json::Value> =
+            Some(serde_json::json!("https://example.com/r4.json"));
+        let generated: GeneratedSchema = SchemaGenerator::new(settings_for(TargetDialect::Draft04))
+            .into_root_schema(draft_04_id_resource_and_ref())
+            .expect("generated");
+        let actual: Option<serde_json::Value> = model_value(&generated)
+            .pointer("/properties/s/$id")
+            .cloned();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_04_id_in_a_root_body_stays_an_extension_on_draft_07() {
+        let expected: Vec<Vec<bool>> = vec![vec![false, false]; 2];
+        let generated: GeneratedSchema = SchemaGenerator::new(settings_for(TargetDialect::Draft07))
+            .into_root_schema(draft_04_id_resource_and_ref())
+            .expect("generated");
+        let actual: Vec<Vec<bool>> =
+            model_and_document_verdicts(&generated, &draft_04_id_resource_instances());
         assert_eq!(expected, actual);
     }
 
