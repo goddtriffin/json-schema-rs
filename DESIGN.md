@@ -2948,17 +2948,19 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
 
 #### Embedded runtime
 
-- **One static per input registry.** Each buffer holds one `static TYPE_VALIDATORS` per input registry its types
-  use (numbered when a shared buffer needs several): the documents as JSON text with their URIs and one entry
-  (URI list) per type. Entry URIs under the root resource are written as fragments alone (`#/$defs/Item`), so the
-  root's URI does not repeat per type, unless fragments would compile to a different validator. Nothing runs until
-  first use; then the documents are parsed once and every entry compiles into one shared `CompiledSchema`.
+- **One static per input registry.** Each buffer holds one `static TYPE_VALIDATORS` per input registry its types use
+  (numbered when a shared buffer needs several): the documents as JSON text with their URIs and one entry (URI list)
+  per type. Entry URIs under the root resource are written as fragments alone (`#/$defs/Item`), so the root's URI
+  does not repeat per type: entries resolve in the root document, where `#…` names the same schema as the full URI
+  (a plain-name fragment resolves in the root resource either way). Nothing runs until first use; then the documents
+  are parsed once and every entry compiles into one shared `CompiledSchema`.
 - **Errors match validating that subschema as a root**, so a root type gives exactly `CompiledSchema::validate`'s
   errors. Entries evaluate from the same root frame as `validate`, keeping the evaluator's hot path unchanged (a
   frame variant giving entries absolute locations slowed the deepest fixtures).
-- **Schema problems surface at generation time.** Codegen builds the same `TypeValidators` from the same text
-  before emitting it, so a schema the validator cannot compile is `CodeGenError::SelfValidation` and the
-  generated code never meets one; at run time a schema problem is an error, never a panic.
+- **Schema problems surface at generation time.** Codegen compiles each static's entries with a `TypeValidators`
+  over the documents as read, once, before embedding them, so a schema the validator cannot compile is
+  `CodeGenError::SelfValidation` and the generated code never meets one; at run time a schema problem is an error,
+  never a panic.
 - **Why the documents are embedded.** Generated code runs where the schema files are not (a service that vendored
   the module), and a type's validation can depend on any part of its documents: `$ref`s, `$id` / `$anchor`
   targets, `$dynamicRef` scopes, keywords the Rust type does not show.
@@ -2966,20 +2968,28 @@ evaluating nothing; recomputing would evaluate the chosen subtree again at every
   machine and from every directory. Documents read from files are embedded under their path relative to the
   deepest directory holding every `file:` document of the generation (`/home/ada/api/schemas/pet.json` becomes
   `file:///pet.json`), and every entry URI moves with it; relative references still resolve since all move by the
-  same prefix. `https:` and `$id` URIs are the schema's own and stay. A schema that names an absolute `file:` URI
-  itself cannot be rebased (the reference would stop resolving), so its documents keep their URIs.
+  same prefix. `https:` and `$id` URIs are the schema's own and stay. A registry where some `$id` or `$ref`, as
+  written, would resolve elsewhere after the move (an absolute `file:` URI or path, a `..` past the common
+  directory) keeps its URIs as read; the registry checks every one against the moved URIs (`Registry::moves_with`).
 - **Pruning.** Each static embeds only what its types' validation reads (`code_gen/embedded_prune.rs`): at every
   position a compiled node came from, every keyword some draft may assert stays; annotations, unknown keywords and
-  unreached `$defs` go; on the path from a document's root only `$schema`, `$id`, `id` and `$vocabulary` stay (they
-  decide scopes and dialects). Members are removed, never renumbered (an array element off the path becomes `{}`),
-  so every JSON Pointer, and every error location, is unchanged. A type that needs one field of a large schema
-  embeds that field's schema, not the document.
-- **Pruning is proven, not trusted.** The pruner only has to be right often. Codegen compiles the pruned
-  documents exactly as the static will and compares them with the documents as read
-  (`CompiledSchema::same_validation`); equal compiled forms validate every instance identically, errors included.
-  If they differ it embeds the rebased documents unpruned (also checked), and failing that the documents as read.
-  A known fallback: a draft-7 path crossing an object with both `$ref` and `$id` (draft 7 ignores that `$id`;
-  keeping it without the `$ref` would make it count).
+  unreached `$defs` go; on the path from a document's root only `$schema` and `$vocabulary` stay (they decide
+  dialects), and `$id` / `id` where the registry found it opening a resource or naming a custom metaschema (it
+  decides scopes). Members are removed, never renumbered (an array element off the path becomes `{}`), so every JSON
+  Pointer, and every error location, is unchanged. A type that needs one field of a large schema embeds that field's
+  schema, not the document.
+- **Pruning keeps validation, by construction.** Each entry compiles once, from the documents as read; that compile
+  reports the positions its nodes came from, and the pruner keeps everything a node there can read. What it drops
+  changes no compiled node: annotations and unknown keywords assert nothing, an unreached `$defs` entry compiles to
+  nothing, and an `$id` off the compiled positions opens no resource the registry did not find (the draft-7 case: an
+  `$id` beside a `$ref` is ignored, so it goes with the `$ref` rather than start counting). A dropped `$ref` cannot
+  hide a document either: the static reaches every embedded document by its URI, so the `$id`s in it stay known (an
+  entry may name one). Rebasing and fragment entries keep every resolution by the checks above. Equivalence is
+  tested, not re-proven per generation: the suite-wide tests (`code_gen/embedding_check_tests.rs`) embed every
+  target of every JSON-Schema-Test-Suite schema and benchmark fixture, together and alone (up to 16 per input), and
+  require the same compiled form (`CompiledSchema::same_validation`) and the same result on every instance, errors
+  included. Codegen does not compile the pruned text again: that compile would be about a fifth of generation on the
+  largest fixture.
 
 Competitors: Corvus generates types backed by its evaluator and chooses union branches by evaluation, stopping at
 the second `oneOf` match (the model followed here); wol-soft checks `oneOf` exclusivity at run time in generated

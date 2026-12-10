@@ -6,6 +6,8 @@
 
 mod doc_text;
 mod embedded_prune;
+#[cfg(test)]
+mod embedding_check_tests;
 mod error;
 mod input;
 #[cfg(test)]

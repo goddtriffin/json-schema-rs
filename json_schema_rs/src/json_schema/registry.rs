@@ -2889,6 +2889,63 @@ impl<'a> Registry<'a> {
         Some(self.resources[document.scope.0].strict_uri())
     }
 
+    /// Where an identifier opens a resource: the retrieval URI of each document (as
+    /// [`Registry::embeddable_documents`] gives it) with the JSON Pointer segments of every
+    /// schema whose `$id` (or draft 4's `id`) names a resource. An id the draft ignores (beside a
+    /// `$ref` in drafts 4 to 7), a fragment-only id and an id keyword the draft does not define
+    /// open none. The root of a document that is also a custom metaschema counts too: its id
+    /// names the metaschema.
+    pub(crate) fn resource_roots(&self) -> Vec<(&str, &[String])> {
+        let metaschemas = self.metaschemas.iter().map(|(uri, strict, _)| {
+            let uri: &str = strict.as_deref().unwrap_or(uri.as_str());
+            (uri, [].as_slice())
+        });
+        self.resources
+            .iter()
+            .filter(|resource| resource.id.is_some())
+            .filter_map(|resource| {
+                let document: &Document<'a> = &self.documents[resource.document];
+                document.kind?;
+                let uri: &str = self.resources[document.scope.0].strict_uri();
+                Some((uri, resource.pointer.as_slice()))
+            })
+            .chain(metaschemas)
+            .collect()
+    }
+
+    /// Whether the registry stays the same with every document moved to `map(uri)` (`uri` its
+    /// retrieval URI, a strict URI): every `$id` and `$ref`, as written, resolves against its
+    /// moved resource to the moved URI of what it named before, and no `$schema` names a moved
+    /// document. A reference written as an absolute URI, an absolute path or with `..` past the
+    /// moved part of a path names the same URI wherever its document moves, so it fails when the
+    /// document it names moves. `map` must leave the fragment of a URI as it is.
+    pub(crate) fn moves_with(&self, map: impl Fn(&str) -> String) -> bool {
+        let strict = |uri: &Uri| -> String {
+            strict_spelling(uri).map_or_else(|| uri.as_str().to_string(), String::from)
+        };
+        let resources_move: bool = self.resources.iter().all(|resource| {
+            let Ok(moved) = parse_uri(&map(resource.strict_uri())) else {
+                return false;
+            };
+            let names_moved = |reference: &str, before: &str| -> bool {
+                resolve_uri(&moved, reference).is_ok_and(|after| strict(&after) == map(before))
+            };
+            resource.child_ids.iter().all(|(id, child)| {
+                let before: &str = self.resources[child.0].strict_uri();
+                resolve_uri(&moved, id)
+                    .is_ok_and(|after| strict(&without_fragment(&after)) == map(before))
+            }) && resource.refs.keys().all(|reference| {
+                resolve_uri(&resource.uri, reference)
+                    .is_ok_and(|before| names_moved(reference, &strict(&before)))
+            })
+        });
+        resources_move
+            && self.metaschemas.iter().all(|(uri, strict_uri, _)| {
+                let uri: &str = strict_uri.as_deref().unwrap_or(uri.as_str());
+                map(uri) == uri
+            })
+    }
+
     /// Whether the target `resolved` has `"$recursiveAnchor": true` where its own resource's
     /// dialect defines the keyword (2019-09 only): elsewhere it is an unknown keyword, and a
     /// `$recursiveRef` to the target is static (2019-09 core §8.2.4.2).

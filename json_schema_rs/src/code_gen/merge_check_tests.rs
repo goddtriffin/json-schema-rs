@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The repository root.
-fn repository_root() -> PathBuf {
+pub(super) fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 /// Every `.json` file under `dir`, sorted by path (iteratively).
-fn json_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn json_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -47,13 +47,13 @@ fn json_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_json(path: &Path) -> Value {
+pub(super) fn read_json(path: &Path) -> Value {
     let text: String = std::fs::read_to_string(path).expect("readable test file");
     serde_json::from_str(&text).expect("test file is JSON")
 }
 
 /// `values` and every value nested in them, each once.
-fn with_nested(values: &[Value]) -> Vec<Value> {
+pub(super) fn with_nested(values: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut stack: Vec<&Value> = values.iter().rev().collect();
@@ -235,7 +235,7 @@ mod suite_compatibility;
 
 /// The drafts the suite is run in: name, the release number its `compatibility` uses, and the
 /// spec version.
-const SUITE_DRAFTS: [(&str, u32, SpecVersion); 5] = [
+pub(super) const SUITE_DRAFTS: [(&str, u32, SpecVersion); 5] = [
     ("draft4", 4, SpecVersion::Draft04),
     ("draft6", 6, SpecVersion::Draft06),
     ("draft7", 7, SpecVersion::Draft07),
@@ -244,10 +244,10 @@ const SUITE_DRAFTS: [(&str, u32, SpecVersion); 5] = [
 ];
 
 /// Suite files: each one's path (relative to `validation/tests/`) and its cases.
-type SuiteFiles = Vec<(String, Vec<Value>)>;
+pub(super) type SuiteFiles = Vec<(String, Vec<Value>)>;
 
 /// The official test suite's files (`validation/tests/`, without the unaccepted `proposals/`).
-fn suite() -> SuiteFiles {
+pub(super) fn suite() -> SuiteFiles {
     let tests: PathBuf = repository_root()
         .join("research")
         .join("json-schema-test-suite")
@@ -279,7 +279,7 @@ fn suite() -> SuiteFiles {
 /// One draft's share of the suite: per file, the cases that apply to `release`, and every
 /// case's `externalSchemas` together as one retriever. A case whose external schemas disagree
 /// with an earlier case's under the same URI is left out, so one retriever serves them all.
-fn suite_draft_cases(
+pub(super) fn suite_draft_cases(
     suite: &[(String, Vec<Value>)],
     release: u32,
 ) -> (SuiteFiles, BTreeMap<String, Value>) {
@@ -311,7 +311,7 @@ fn suite_draft_cases(
 
 /// The settings a suite case is parsed with: the draft's, with `format` asserted or annotated
 /// when the case is tagged so.
-fn case_settings(case: &Value, settings: &JsonSchemaSettings) -> JsonSchemaSettings {
+pub(super) fn case_settings(case: &Value, settings: &JsonSchemaSettings) -> JsonSchemaSettings {
     let tags: Vec<&str> = case["tags"]
         .as_array()
         .into_iter()

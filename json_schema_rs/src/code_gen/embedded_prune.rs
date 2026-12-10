@@ -3,13 +3,13 @@
 //!
 //! The compiler reports every position its nodes were built from (each subschema, `$ref` target
 //! and entry). The pruned document keeps, at each such position, every keyword that can decide
-//! validity, and on the path from the root to it only what scopes and dialects depend on
-//! (`$schema`, `$id`, `id`, `$vocabulary`). It drops annotations (`title`, `description`,
-//! `examples`, ...), unknown keywords and the `$defs` no compiled schema reaches. Removing an
-//! object member never moves another position, so every JSON Pointer (and with it every error
-//! location) stays the same; an array element is replaced by `{}`, never removed. The caller
-//! proves the result by compiling it and comparing the compiled form with the unpruned one
-//! (`CompiledSchema::same_validation`), and embeds the unpruned documents when they differ.
+//! validity, and on the path from the root to it only what scopes and dialects depend on:
+//! `$schema`, `$vocabulary`, and `$id` / `id` where the registry found it opening a resource. It
+//! drops annotations (`title`, `description`, `examples`, ...), unknown keywords and the `$defs`
+//! no compiled schema reaches. Removing an object member never moves another position, so every
+//! JSON Pointer (and with it every error location) stays the same; an array element is replaced
+//! by `{}`, never removed. The pruned documents compile to the same validator as the documents
+//! read, by construction; the suite-wide tests in `embedding_check_tests` check it.
 
 use crate::json_schema::{Dialect, SpecVersion};
 use serde_json::{Map, Value};
@@ -47,8 +47,15 @@ const NEVER_ASSERTED: [&str; 11] = [
     "definitions",
 ];
 
-/// What scopes and dialects depend on: kept on every object on the path to a compiled position.
-const IDENTITY: [&str; 4] = ["$schema", "$id", "id", "$vocabulary"];
+/// What dialects depend on: kept on every object on the path to a compiled position.
+const DIALECT: [&str; 2] = ["$schema", "$vocabulary"];
+
+/// What scopes depend on: kept on an object on the path to a compiled position only where it
+/// opens a resource. Elsewhere the draft ignores it (beside a `$ref` in drafts 4 to 7, which the
+/// path does not keep), does not define it, or reads it as an anchor no compiled `$ref` names;
+/// kept there without its `$ref`, an ignored `$id` would open a resource and move every URI
+/// under it.
+const IDS: [&str; 2] = ["$id", "id"];
 
 /// How a value on the path to a compiled position is pruned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,11 +78,14 @@ fn may_assert(dialects: &[Dialect], key: &str) -> bool {
 struct Trie<'k> {
     /// Whether a compiled node was built from this position.
     kept: bool,
+    /// Whether an id opens a resource at this position.
+    resource: bool,
     children: HashMap<&'k str, Trie<'k>>,
 }
 
 impl<'k> Trie<'k> {
-    fn new(kept: &[&'k [String]]) -> Trie<'k> {
+    /// The tree of `kept`, each of `resources` on it marked.
+    fn new(kept: &[&'k [String]], resources: &[&[String]]) -> Trie<'k> {
         let mut root: Trie<'k> = Trie::default();
         for pointer in kept {
             let mut node: &mut Trie<'k> = &mut root;
@@ -84,16 +94,26 @@ impl<'k> Trie<'k> {
             }
             node.kept = true;
         }
+        for pointer in resources {
+            let mut node: Option<&mut Trie<'k>> = Some(&mut root);
+            for segment in *pointer {
+                node = node.and_then(|n| n.children.get_mut(segment.as_str()));
+            }
+            if let Some(node) = node {
+                node.resource = true;
+            }
+        }
         root
     }
 }
 
 /// Prunes `document` to the compiled positions `kept` (JSON Pointer segments from its root), in
-/// one walk of the document guided by the positions' tree.
-pub(crate) fn prune(document: &mut Value, kept: &[&[String]]) {
+/// one walk of the document guided by the positions' tree. `resources`: the positions where an
+/// id opens a resource ([`Registry::resource_roots`](crate::json_schema::Registry)).
+pub(crate) fn prune(document: &mut Value, kept: &[&[String]], resources: &[&[String]]) {
     let dialects: Vec<Dialect> = DRAFTS.into_iter().map(Dialect::for_spec_version).collect();
     let may_assert = |key: &str| -> bool { may_assert(&dialects, key) };
-    let trie: Trie<'_> = Trie::new(kept);
+    let trie: Trie<'_> = Trie::new(kept, resources);
     let mut stack: Vec<(&mut Value, &Trie<'_>, Mode)> = vec![(document, &trie, Mode::Prune)];
     while let Some((value, node, mode)) = stack.pop() {
         match value {
@@ -103,7 +123,9 @@ pub(crate) fn prune(document: &mut Value, kept: &[&[String]]) {
                         || if node.kept {
                             may_assert(key)
                         } else {
-                            mode == Mode::Keep || IDENTITY.contains(&key.as_str())
+                            mode == Mode::Keep
+                                || DIALECT.contains(&key.as_str())
+                                || (node.resource && IDS.contains(&key.as_str()))
                         }
                 });
                 for (key, child) in map.iter_mut() {
@@ -138,14 +160,28 @@ mod tests {
     use super::prune;
     use serde_json::{Value, json};
 
-    fn pruned(mut document: Value, kept: &[&[&str]]) -> Value {
-        let kept: Vec<Vec<String>> = kept
+    fn pointers(pointers: &[&[&str]]) -> Vec<Vec<String>> {
+        pointers
             .iter()
             .map(|p| p.iter().map(|s| (*s).to_string()).collect())
-            .collect();
+            .collect()
+    }
+
+    fn pruned_with_resources(
+        mut document: Value,
+        kept: &[&[&str]],
+        resources: &[&[&str]],
+    ) -> Value {
+        let kept: Vec<Vec<String>> = pointers(kept);
         let kept: Vec<&[String]> = kept.iter().map(Vec::as_slice).collect();
-        prune(&mut document, &kept);
+        let resources: Vec<Vec<String>> = pointers(resources);
+        let resources: Vec<&[String]> = resources.iter().map(Vec::as_slice).collect();
+        prune(&mut document, &kept, &resources);
         document
+    }
+
+    fn pruned(document: Value, kept: &[&[&str]]) -> Value {
+        pruned_with_resources(document, kept, &[])
     }
 
     #[test]
@@ -174,7 +210,7 @@ mod tests {
 
     #[test]
     fn uncompiled_root_keeps_only_identity_on_the_path_to_a_used_def() {
-        let actual: Value = pruned(
+        let actual: Value = pruned_with_resources(
             json!({
                 "$id": "https://example.com/s.json",
                 "type": "object",
@@ -185,11 +221,79 @@ mod tests {
                 }
             }),
             &[&["$defs", "Pet"]],
+            &[&[]],
         );
         let expected: Value = json!({
             "$id": "https://example.com/s.json",
             "$defs": {"Pet": {"type": "object", "minProperties": 1}}
         });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_keeps_the_ids_that_open_resources() {
+        let actual: Value = pruned_with_resources(
+            json!({
+                "$id": "https://example.com/root.json",
+                "$defs": {
+                    "A": {
+                        "$id": "a.json",
+                        "type": "object",
+                        "$defs": {"B": {"$id": "#b", "id": "x", "$defs": {"C": {"type": "string"}}}}
+                    }
+                }
+            }),
+            &[&["$defs", "A", "$defs", "B", "$defs", "C"]],
+            &[&[], &["$defs", "A"], &["$defs", "Other"]],
+        );
+        let expected: Value = json!({
+            "$id": "https://example.com/root.json",
+            "$defs": {
+                "A": {
+                    "$id": "a.json",
+                    "$defs": {"B": {"$defs": {"C": {"type": "string"}}}}
+                }
+            }
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_drops_an_id_its_ref_makes_the_draft_ignore() {
+        // Draft 7 ignores `A`'s `$id` beside its `$ref`; the path does not keep the `$ref`, so
+        // keeping the `$id` would open a resource and move `C`'s URI.
+        let actual: Value = pruned_with_resources(
+            json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/root.json",
+                "definitions": {
+                    "A": {
+                        "$id": "https://example.com/a.json",
+                        "$ref": "#/definitions/B",
+                        "definitions": {"C": {"type": "string", "title": "C"}}
+                    },
+                    "B": {}
+                }
+            }),
+            &[&["definitions", "A", "definitions", "C"]],
+            &[&[]],
+        );
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://example.com/root.json",
+            "definitions": {"A": {"definitions": {"C": {"type": "string"}}}}
+        });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn compiled_position_keeps_its_ids_and_ref() {
+        let actual: Value = pruned(
+            json!({"definitions": {"A": {"$id": "a.json", "$ref": "#/definitions/B", "title": "A"}}}),
+            &[&["definitions", "A"]],
+        );
+        let expected: Value =
+            json!({"definitions": {"A": {"$id": "a.json", "$ref": "#/definitions/B"}}});
         assert_eq!(expected, actual);
     }
 

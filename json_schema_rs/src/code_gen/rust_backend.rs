@@ -8599,7 +8599,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     &[
         json_schema_rs::EmbeddedDocument {
             uri: "json-schema:///",
-            json: r#"{"properties":{"address":{"properties":{"street":{"minLength":1,"type":"string"}},"type":"object"},"id":{"type":"string"}}}"#,
+            json: r#"{"properties":{"address":{"properties":{"street":{"minLength":1,"type":"string"}},"type":"object"}}}"#,
             kind: json_schema_rs::EmbeddedDocumentKind::Parsed(None),
         },
     ],
