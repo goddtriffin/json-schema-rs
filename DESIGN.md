@@ -4091,6 +4091,13 @@ object into serde's `Content` at every nesting level, and does not compose with 
 `arbitrary_precision` (the `arbitrary-precision` feature, [Numbers](#numbers)). One macro table generates
 the field list, so the keys held and the keys parsed cannot drift apart.
 
+**`null` is a wrong type, not an absent key.** A field reads its present key as the keyword's type, not
+as serde's `Option`, which reads `null` as `None`: `"enum": null` is a parse error like `"enum": 5`,
+instead of a schema that drops the constraint and accepts everything. Only an absent key leaves a field
+`None`. `null` stays a value where a keyword takes data: `const`, `default` and the members of `enum` and
+`examples`. A keyword the model does not hold is read raw by the validator, which reports `null` there as
+it reports any other wrong type.
+
 **`Schema = Bool | Object`** at every subschema position and for a whole document, so `true` and `false`
 need no special case anywhere. Boolean schemas are accepted in every draft, draft 4 included, which
 defines them only for `additionalProperties`: a boolean there is an invalid draft-4 schema with undefined

@@ -1,6 +1,6 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
-use super::depth::{DataValue, Entries, Level, List, Optional, check_nesting, drop_iteratively};
+use super::depth::{DataValue, Entries, Level, List, check_nesting, drop_iteratively};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -354,14 +354,12 @@ impl<'a> From<&'a JsonSchema> for SchemaRef<'a> {
 struct MultipleOf;
 
 impl<'de> DeserializeSeed<'de> for MultipleOf {
-    type Value = Option<serde_json::Number>;
+    type Value = serde_json::Number;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        let Some(n) = Option::<serde_json::Number>::deserialize(deserializer)? else {
-            return Ok(None);
-        };
+        let n: serde_json::Number = serde_json::Number::deserialize(deserializer)?;
         if number::is_positive(&n) {
-            Ok(Some(n))
+            Ok(n)
         } else {
             Err(de::Error::custom(format!(
                 "multipleOf must be strictly greater than 0, got {n}"
@@ -378,14 +376,11 @@ impl<'de> DeserializeSeed<'de> for MultipleOf {
 struct NonNegativeInteger;
 
 impl<'de> DeserializeSeed<'de> for NonNegativeInteger {
-    type Value = Option<u64>;
+    type Value = u64;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        let Some(n) = Option::<serde_json::Number>::deserialize(deserializer)? else {
-            return Ok(None);
-        };
+        let n: serde_json::Number = serde_json::Number::deserialize(deserializer)?;
         number::non_negative_integer(&n)
-            .map(Some)
             .ok_or_else(|| de::Error::custom(format!("expected a non-negative integer, got {n}")))
     }
 }
@@ -421,8 +416,7 @@ pub struct JsonSchema {
     /// Reusable subschemas (legacy drafts). Stored and round-tripped.
     pub definitions: Option<BTreeMap<String, Schema>>,
 
-    /// The `properties` keyword: the schema of each named property. Empty when absent; `null`
-    /// reads as empty.
+    /// The `properties` keyword: the schema of each named property. Empty when absent.
     pub properties: BTreeMap<String, Schema>,
 
     /// The `additionalProperties` keyword: the schema for the values of properties that neither
@@ -619,13 +613,13 @@ impl<'de> Deserialize<'de> for JsonSchema {
 }
 
 /// Reads a `$defs`, `definitions` or `properties` object, one nesting level.
-const SCHEMA_MAP: Optional<Entries<PhantomData<Schema>>> = Optional(Entries(PhantomData));
+const SCHEMA_MAP: Entries<PhantomData<Schema>> = Entries(PhantomData);
 
 /// Reads an `allOf`, `anyOf` or `oneOf` array, one nesting level.
-const SCHEMA_LIST: Optional<List<PhantomData<Schema>>> = Optional(List(PhantomData));
+const SCHEMA_LIST: List<PhantomData<Schema>> = List(PhantomData);
 
 /// Reads an `enum` or `examples` array, one nesting level, its values with [`DataValue`].
-const DATA_LIST: Optional<List<DataValue>> = Optional(List(DataValue));
+const DATA_LIST: List<DataValue> = List(DataValue);
 
 /// Reads a schema object key by key into [`JsonSchema`]. Every array and object below it is
 /// read through a seed that opens one nesting [`Level`] (DESIGN.md, *Nesting limit*).
@@ -647,14 +641,22 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
         let mut schema: JsonSchema = JsonSchema::default();
         // Which fields have been read, by their index in `set!` below.
         let mut seen: [bool; 33] = [false; 33];
-        /// Stores `$read` in `$field`, rejecting a key read before (as a derived `Deserialize`
-        /// does, even when the first value was `null`).
+        /// Stores `$read` in `$field` (`Some($read)` unless `$field` is a plain value), rejecting
+        /// a key read before, as a derived `Deserialize` does. `$read` reads the present key as
+        /// the keyword's type, so `null` is refused like any other wrong type: only an absent key
+        /// leaves a field `None`.
         macro_rules! set {
-            ($index:literal, $field:expr, $key:literal, $read:expr) => {{
+            ($index:literal, plain $field:expr, $key:literal, $read:expr) => {{
                 if std::mem::replace(&mut seen[$index], true) {
                     return Err(de::Error::duplicate_field($key));
                 }
                 $field = $read;
+            }};
+            ($index:literal, $field:expr, $key:literal, $read:expr) => {{
+                if std::mem::replace(&mut seen[$index], true) {
+                    return Err(de::Error::duplicate_field($key));
+                }
+                $field = Some($read);
             }};
         }
         while let Some(field) = map.next_key::<Field>()? {
@@ -674,9 +676,9 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                 }
                 Field::Properties => set!(
                     6,
-                    schema.properties,
+                    plain schema.properties,
                     "properties",
-                    map.next_value_seed(SCHEMA_MAP)?.unwrap_or_default()
+                    map.next_value_seed(SCHEMA_MAP)?
                 ),
                 Field::AdditionalProperties => set!(
                     7,
@@ -688,7 +690,7 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                     8,
                     schema.required,
                     "required",
-                    map.next_value_seed(Optional(List(PhantomData::<String>)))?
+                    map.next_value_seed(List(PhantomData::<String>))?
                 ),
                 Field::Title => set!(9, schema.title, "title", map.next_value()?),
                 Field::Description => {
@@ -705,20 +707,15 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                     13,
                     schema.const_value,
                     "const",
-                    map.next_value_seed(DataValue).map(Some)?
+                    map.next_value_seed(DataValue)?
                 ),
-                Field::Items => {
-                    let (items, array): (Option<Schema>, Option<Value>) =
-                        match map.next_value::<Option<ItemsValue>>()? {
-                            Some(ItemsValue::Schema(items)) => (Some(items), None),
-                            Some(ItemsValue::Array(array)) => (None, Some(array)),
-                            None => (None, None),
-                        };
-                    set!(14, schema.items, "items", items);
-                    if let Some(array) = array {
+                Field::Items => match map.next_value::<ItemsValue>()? {
+                    ItemsValue::Schema(items) => set!(14, schema.items, "items", items),
+                    ItemsValue::Array(array) => {
+                        set!(14, plain schema.items, "items", None);
                         schema.extensions.insert("items".to_string(), array);
                     }
-                }
+                },
                 Field::UniqueItems => {
                     set!(15, schema.unique_items, "uniqueItems", map.next_value()?);
                 }
@@ -773,7 +770,7 @@ impl<'de> Visitor<'de> for JsonSchemaVisitor {
                         27,
                         schema.default_value,
                         "default",
-                        map.next_value_seed(DataValue).map(Some)?
+                        map.next_value_seed(DataValue)?
                     );
                 }
                 Field::Deprecated => {
@@ -3105,8 +3102,8 @@ mod tests {
     #[test]
     fn duplicate_field_after_null_is_an_error() {
         let expected: String =
-            "invalid JSON Schema: duplicate field `title` at line 1 column 21".to_string();
-        let actual: String = Schema::try_from(r#"{"title":null,"title":"b"}"#)
+            "invalid JSON Schema: duplicate field `const` at line 1 column 21".to_string();
+        let actual: String = Schema::try_from(r#"{"const":null,"const":"b"}"#)
             .expect_err("duplicate")
             .to_string();
         assert_eq!(expected, actual);
@@ -3341,13 +3338,161 @@ mod tests {
     }
 
     #[test]
-    fn additional_properties_null_is_absent() {
-        let expected: Option<Schema> = None;
-        let actual: Option<Schema> = Schema::try_from(r#"{"additionalProperties":null}"#)
-            .expect("parse")
-            .into_object()
-            .expect("schema object")
-            .additional_properties;
+    fn additional_properties_null_is_refused() {
+        let expected: String = "invalid JSON Schema: invalid type: null, expected a schema (an \
+                                object or a boolean) at line 1 column 28"
+            .to_string();
+        let actual: String = Schema::try_from(r#"{"additionalProperties":null}"#)
+            .expect_err("null additionalProperties")
+            .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    /// Every keyword the model holds except `const` and `default` (whose value may be any JSON,
+    /// `null` included), with a value of the wrong type other than `null`.
+    const WRONG_TYPED_KEYWORDS: [(&str, &str); 31] = [
+        ("$schema", "5"),
+        ("$id", "5"),
+        ("$ref", "5"),
+        ("type", "5"),
+        ("$defs", "5"),
+        ("definitions", "5"),
+        ("properties", "[]"),
+        ("additionalProperties", "5"),
+        ("required", r#""a""#),
+        ("title", "5"),
+        ("description", "5"),
+        ("$comment", "5"),
+        ("enum", "5"),
+        ("items", "7"),
+        ("uniqueItems", r#""yes""#),
+        ("minItems", r#""x""#),
+        ("maxItems", r#""x""#),
+        ("minimum", r#""x""#),
+        ("maximum", r#""x""#),
+        ("exclusiveMinimum", r#""x""#),
+        ("exclusiveMaximum", r#""x""#),
+        ("multipleOf", r#""x""#),
+        ("minLength", r#""x""#),
+        ("maxLength", r#""x""#),
+        ("pattern", "5"),
+        ("format", "5"),
+        ("deprecated", "5"),
+        ("examples", "5"),
+        ("allOf", "5"),
+        ("anyOf", "5"),
+        ("oneOf", "5"),
+    ];
+
+    /// What a type-mismatch error says the keyword expects: the text after `, expected `, without
+    /// the position a text parse appends.
+    fn expected_shape(error: &str) -> String {
+        let (_, expected) = error.split_once(", expected ").expect("a type mismatch");
+        expected
+            .split_once(" at line ")
+            .map_or(expected, |(shape, _)| shape)
+            .to_string()
+    }
+
+    /// Each document of the [`WRONG_TYPED_KEYWORDS`] tests: the keyword set to `value` at the
+    /// root (no `$schema`), and in a `properties` subschema of a document of each draft.
+    fn documents_with(keyword: &str, value: &str) -> Vec<String> {
+        let mut documents: Vec<String> = vec![format!(r#"{{"{keyword}":{value}}}"#)];
+        for dialect in [
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/draft-06/schema#",
+            "http://json-schema.org/draft-07/schema#",
+            "https://json-schema.org/draft/2019-09/schema",
+            "https://json-schema.org/draft/2020-12/schema",
+        ] {
+            documents.push(format!(
+                r#"{{"$schema":"{dialect}","properties":{{"a":{{"{keyword}":{value}}}}}}}"#
+            ));
+        }
+        documents
+    }
+
+    /// The error of each way to parse `document`: from text leniently and strictly, and from a
+    /// `serde_json::Value`.
+    fn parse_errors(document: &str) -> Vec<String> {
+        let strict: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .disallow_unknown_fields(true)
+            .build();
+        let value: serde_json::Value = serde_json::from_str(document).expect("JSON");
+        [
+            Schema::new_from_str(document, &JsonSchemaSettings::default()),
+            Schema::new_from_str(document, &strict),
+            Schema::new_from_serde_value(&value, &JsonSchemaSettings::default()),
+        ]
+        .into_iter()
+        .map(|parsed| parsed.expect_err(document).to_string())
+        .collect()
+    }
+
+    #[test]
+    fn a_keyword_set_to_null_is_refused_like_any_other_wrong_type() {
+        for (keyword, wrong) in WRONG_TYPED_KEYWORDS {
+            for (null_document, wrong_document) in documents_with(keyword, "null")
+                .into_iter()
+                .zip(documents_with(keyword, wrong))
+            {
+                let expected: Vec<String> = parse_errors(&wrong_document)
+                    .iter()
+                    .map(|error| expected_shape(error))
+                    .collect();
+                let null_errors: Vec<String> = parse_errors(&null_document);
+                let actual: Vec<String> = null_errors
+                    .iter()
+                    .map(|error| expected_shape(error))
+                    .collect();
+                assert_eq!(expected, actual, "{null_document}");
+                assert!(
+                    null_errors
+                        .iter()
+                        .all(|error| error.contains("invalid type: null, expected ")),
+                    "{null_document}: {null_errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_keyword_set_to_null_is_refused_when_read_as_a_json_schema() {
+        let expected: String =
+            "invalid type: null, expected a sequence at line 1 column 12".to_string();
+        let actual: String = serde_json::from_str::<JsonSchema>(r#"{"enum":null}"#)
+            .expect_err("null enum")
+            .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft_4_boolean_bound_set_to_null_is_refused() {
+        let document: &str = r#"{"$schema":"http://json-schema.org/draft-04/schema#","minimum":1,"exclusiveMinimum":null}"#;
+        let expected: Vec<String> = vec!["a JSON number".to_string(); 3];
+        let actual: Vec<String> = parse_errors(document)
+            .iter()
+            .map(|error| expected_shape(error))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn null_is_kept_where_a_keyword_takes_data() {
+        let expected: JsonSchema = JsonSchema {
+            const_value: Some(serde_json::Value::Null),
+            default_value: Some(serde_json::Value::Null),
+            enum_values: Some(vec![serde_json::Value::Null]),
+            examples: Some(vec![serde_json::Value::Null]),
+            extensions: BTreeMap::from([("x-note".to_string(), serde_json::Value::Null)]),
+            ..Default::default()
+        };
+        let actual: JsonSchema = Schema::try_from(
+            r#"{"const":null,"default":null,"enum":[null],"examples":[null],"x-note":null}"#,
+        )
+        .expect("parse")
+        .into_object()
+        .expect("schema object");
         assert_eq!(expected, actual);
     }
 
@@ -3488,8 +3633,11 @@ mod tests {
     }
 
     #[test]
-    fn null_properties_parse_as_no_properties() {
-        let expected: Result<Schema, String> = parse_message(r#"{"type":"object"}"#);
+    fn null_properties_are_refused() {
+        let expected: Result<Schema, String> = Err(
+            "invalid JSON Schema: invalid type: null, expected a map at line 1 column 34"
+                .to_string(),
+        );
         let actual: Result<Schema, String> =
             parse_message(r#"{"type":"object","properties":null}"#);
         assert_eq!(expected, actual);

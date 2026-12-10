@@ -281,6 +281,43 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A keyword the validator reads raw (one the model does not hold, or any keyword of a
+    /// subschema under one, such as `not`) set to `null` gets the verdict of the same keyword
+    /// set to another value of the wrong type: a compile error.
+    #[test]
+    fn a_raw_keyword_set_to_null_is_refused_like_any_other_wrong_type() {
+        let cases: [(&str, &str); 14] = [
+            (r#"{"minProperties":VALUE}"#, r#""x""#),
+            (r#"{"propertyNames":VALUE}"#, "5"),
+            (r#"{"patternProperties":VALUE}"#, "5"),
+            (r#"{"dependentRequired":VALUE}"#, "5"),
+            (r#"{"not":VALUE}"#, "5"),
+            (r#"{"$dynamicRef":VALUE}"#, "5"),
+            (r#"{"unevaluatedProperties":VALUE}"#, "5"),
+            (r#"{"prefixItems":VALUE}"#, "5"),
+            (r#"{"contains":VALUE}"#, "5"),
+            (r#"{"not":{"enum":VALUE}}"#, "5"),
+            (r#"{"not":{"required":VALUE}}"#, r#""a""#),
+            (r#"{"not":{"type":VALUE}}"#, "5"),
+            (r#"{"not":{"$ref":VALUE}}"#, "5"),
+            (r#"{"not":{"minLength":VALUE}}"#, r#""x""#),
+        ];
+        for (template, wrong) in cases {
+            let verdict = |value: &str| -> Result<(), ValidateError> {
+                let schema: Schema =
+                    serde_json::from_str(&template.replace("VALUE", value)).expect("parse");
+                validate(&schema, &json!(1))
+            };
+            let expected: Result<(), ValidateError> = verdict(wrong);
+            let actual: Result<(), ValidateError> = verdict("null");
+            assert!(
+                matches!(expected, Err(ValidateError::Schema(_))),
+                "{template}: {expected:?}"
+            );
+            assert_eq!(expected, actual, "{template}");
+        }
+    }
+
     #[test]
     fn display_validate_error_instance_is_one_error_per_line() {
         let error: ValidateError = ValidateError::Instance(vec![
