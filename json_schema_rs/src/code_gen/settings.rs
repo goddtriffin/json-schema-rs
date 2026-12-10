@@ -147,7 +147,8 @@ pub struct TypePatch {
     /// [`CodeGenSettings::extra_derives`], as paths (`Hash`, `schemars::JsonSchema`).
     pub derives: Vec<String>,
     /// Attributes the type gets on top of [`CodeGenSettings::extra_attrs`], each the text
-    /// inside `#[...]` (`serde(deny_unknown_fields)`).
+    /// inside `#[...]` (`serde(deny_unknown_fields)`), with the same exception for
+    /// `deny_unknown_fields`.
     pub attrs: Vec<String>,
 }
 
@@ -349,7 +350,11 @@ pub struct CodeGenSettings {
     /// repeated. A plain type alias (`pub type`) takes none.
     pub extra_derives: Vec<String>,
     /// Attributes every generated struct, enum and union gets, each the text inside `#[...]`
-    /// (`non_exhaustive`); default none. A plain type alias takes none.
+    /// (`non_exhaustive`); default none. A plain type alias takes none. A struct's schema
+    /// decides its unknown keys, so `serde(deny_unknown_fields)` is left off structs: a closed
+    /// object (`additionalProperties: false`) already denies them, and an open one keeps them,
+    /// as its schema allows. It is also left off enums of non-string values, which have no
+    /// fields; any other argument of the same `serde(...)` stays.
     pub extra_attrs: Vec<String>,
     /// Changes to single generated types, keyed by the name the type would otherwise get: a new
     /// name, and derives and attributes for that type only (see [`TypePatch`]). Generating fails

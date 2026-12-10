@@ -2513,6 +2513,15 @@ to output without them.
   derived or by hand, and a second would conflict. A derive the type cannot satisfy (`Hash` over a
   `serde_json::Value` field) is the user's to fix, as with typify. A plain `pub type` alias takes nothing: an
   alias cannot carry derives or attributes.
+- **`serde(deny_unknown_fields)` is left off structs and value enums.** The settings docs use it as their
+  example, so it must leave every type compiling. A struct's schema already decides its unknown keys: a closed
+  object is `deny_unknown_fields` (serde rejects the argument twice), and an open one keeps them in its
+  `#[serde(flatten)]` map (no serde derive allows the two together). Honouring the attribute on an open
+  object would reject instances its schema and its self-validation accept, and its derived schema would say
+  `additionalProperties: false`, so codegen drops the argument there too, in every `UnknownProperties` mode:
+  under `Drop` the struct ignores unknown keys, as its schema allows. A value enum has no fields and no serde
+  derive to read the attribute. Only that argument goes; the rest of the `serde(...)` stays. String enums and
+  unions keep it, where serde accepts it and it changes nothing.
 - **A conversion matches a subschema equal to its schema, annotations ignored.** typify compares whole schemas,
   so a described property never matches there. Every other keyword must match, since the user's type might not
   hold a constraint the conversion's schema lacks. A subschema whose `type` adds `"null"` to the schema's type
