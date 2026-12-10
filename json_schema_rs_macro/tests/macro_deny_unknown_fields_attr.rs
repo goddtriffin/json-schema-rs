@@ -1,11 +1,12 @@
 //! Integration test: `#[serde(deny_unknown_fields)]` given through `extra_attrs` (the CLI's
 //! `--cgs-attr`) or a patch leaves every generated type compiling and reading what its schema
-//! allows. Codegen decides unknown keys on a struct from its schema: a closed object already
-//! denies them, and an open one keeps them in its `#[serde(flatten)]` field, so the attribute is
-//! left off every struct. Covered for a closed object, an open one, one with an
-//! `additionalProperties` schema, one with `patternProperties`, objects nested in each other, an
-//! object holding a flattened union, a string enum, a value enum, a union and a constrained
-//! newtype, plus a patch that gives the attribute beside another serde argument.
+//! allows. A closed object already denies unknown keys and an open one keeps them in its
+//! `#[serde(flatten)]` field, so the attribute is left off both; an open object under
+//! `UnknownProperties::Drop` has no such field and keeps it. Covered for a closed object, an open
+//! one, one with an `additionalProperties` schema, one with `patternProperties`, objects nested
+//! in each other, an object holding a flattened union, a string enum, a value enum, a union and a
+//! constrained newtype; under `Drop` and `Capture`; inside a `cfg_attr`; plus patches that give
+//! the attribute beside another serde argument, on a value enum too.
 
 use json_schema_rs::{
     GeneratedSchema, ReverseCodeGenSettings, Schema, SchemaGenerator, ToJsonSchema,
@@ -50,6 +51,48 @@ mod patched {
             Loose = { attrs = [serde(deny_unknown_fields, rename_all = "lowercase")] },
             Pack = { attrs = [serde(deny_unknown_fields), serde(deny_unknown_fields)] }
         }
+    );
+}
+
+/// `UnknownProperties::Drop`: the open object has no map, so it honours the user's
+/// `deny_unknown_fields`; the closed one has its own.
+mod dropped {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"title":"Loose","type":"object","properties":{
+            "b":{"type":"string"},
+            "shut":{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false}
+        }}"#,
+        unknown_properties = Drop,
+        extra_attrs = [serde(deny_unknown_fields)]
+    );
+}
+
+/// `UnknownProperties::Capture`: the closed object keeps its unknown keys in a map too.
+mod captured {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"title":"Held","type":"object","properties":{
+            "shut":{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false}
+        }}"#,
+        unknown_properties = Capture,
+        extra_attrs = [serde(deny_unknown_fields)]
+    );
+}
+
+/// `deny_unknown_fields` inside an always-on `cfg_attr`, on a closed and an open object.
+mod configured {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"title":"Gate","type":"object","properties":{
+            "shut":{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false}
+        }}"#,
+        extra_attrs = [cfg_attr(all(), serde(deny_unknown_fields))]
+    );
+}
+
+/// A value enum, which has no serde derive, given a `serde(...)` with another argument.
+mod valued {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"title":"Mixed","enum":["a",1]}"#,
+        patch = { Mixed = { attrs = [serde(deny_unknown_fields, rename_all = "lowercase")] } }
     );
 }
 
@@ -183,6 +226,60 @@ fn patched_types_follow_their_schema() {
             &json!({"shut": {"a": "s"}, "loose": {"b": "t", "extra": 1}, "more": 2}),
         ),
         read::<patched::schema_0::Pack>(&json!({"shut": {"a": "s", "extra": 1}, "loose": {}})),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// The open object under `Drop` rejects an unknown key, as `deny_unknown_fields` asks.
+#[test]
+fn drop_open_object_honours_deny_unknown_fields() {
+    let expected: Vec<Result<Value, String>> = vec![
+        Ok(json!({"b": "x"})),
+        Err("unknown field `zzz`, expected `b` or `shut`".to_string()),
+        Err("unknown field `zzz`, expected `a`".to_string()),
+    ];
+    let actual: Vec<Result<Value, String>> = vec![
+        read::<dropped::schema_0::Loose>(&json!({"b": "x"})),
+        read::<dropped::schema_0::Loose>(&json!({"b": "x", "zzz": 1})),
+        read::<dropped::schema_0::Shut>(&json!({"a": "s", "zzz": 1})),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// Under `Capture` both objects keep their unknown keys.
+#[test]
+fn capture_objects_keep_unknown_keys() {
+    let expected: Vec<Result<Value, String>> = vec![
+        Ok(json!({"a": "s", "zzz": 1})),
+        Ok(json!({"shut": {"a": "s"}, "zzz": 1})),
+    ];
+    let actual: Vec<Result<Value, String>> = vec![
+        read::<captured::schema_0::Shut>(&json!({"a": "s", "zzz": 1})),
+        read::<captured::schema_0::Held>(&json!({"shut": {"a": "s"}, "zzz": 1})),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// The `cfg_attr` loses its `deny_unknown_fields` on both objects, which follow their schema.
+#[test]
+fn cfg_attr_objects_follow_their_schema() {
+    let expected: Vec<Result<Value, String>> = vec![
+        Err("unknown field `zzz`, expected `a`".to_string()),
+        Ok(json!({"shut": {"a": "s"}, "zzz": 1})),
+    ];
+    let actual: Vec<Result<Value, String>> = vec![
+        read::<configured::schema_0::Shut>(&json!({"a": "s", "zzz": 1})),
+        read::<configured::schema_0::Gate>(&json!({"shut": {"a": "s"}, "zzz": 1})),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn value_enum_with_a_serde_patch_reads_its_values() {
+    let expected: Vec<Result<Value, String>> = vec![Ok(json!("a")), Ok(json!(1))];
+    let actual: Vec<Result<Value, String>> = vec![
+        read::<valued::schema_0::Mixed>(&json!("a")),
+        read::<valued::schema_0::Mixed>(&json!(1)),
     ];
     assert_eq!(expected, actual);
 }
