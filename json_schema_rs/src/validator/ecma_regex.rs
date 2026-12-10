@@ -32,9 +32,8 @@
 //! non-capturing groups of at most that many (see [`regroup_alternatives`]).
 //!
 //! `regress` also lowers a named backreference to several groups of one name into such a chain,
-//! one level per group; one to more than [`MAX_ALTERNATIVES`] groups is written out as an
-//! alternation of numbered backreferences first, which is regrouped in turn (see
-//! [`expand_shared_name_backreferences`]).
+//! one level per group; one to two or more groups is written out as the concatenation of numbered
+//! backreferences first, which is flat (see [`expand_shared_name_backreferences`]).
 //!
 //! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
 //! backtracker (see [`EcmaRegex`]).
@@ -244,15 +243,19 @@ fn class_end(bytes: &[u8], mut at: usize) -> usize {
     bytes.len()
 }
 
-/// `pattern` with each named backreference to more than [`MAX_ALTERNATIVES`] groups of one name
-/// (`\k<n>` after `(?<n>a)|(?<n>b)|…`) written as the non-capturing alternation of the numbered
-/// backreferences to those groups, in group order: `(?:\1|\2|…)`.
+/// `pattern` with each named backreference to two or more groups of one name (`\k<n>` after
+/// `(?<n>a)|(?<n>b)|…`) written as the non-capturing group of the numbered backreferences to
+/// those groups, in group order: `(?:\1\2…)`.
 ///
-/// `regress` lowers such a backreference to exactly that alternation, but as a chain nested one
-/// level per group, which it walks recursively: 5,000 groups overflow a 2 MiB thread stack.
-/// Written out, the alternation is regrouped like any other (see [`regroup_alternatives`]), so
-/// it matches the same. A name written with a `\u` escape is left to `regress`, which decodes
-/// it, as is a pattern with no such backreference.
+/// Under ECMA-262 at most one of the groups of a name takes part in a match, and a backreference
+/// to a group that did not takes part matches the empty string. So the concatenation of the
+/// numbered backreferences matches exactly what `\k<n>` does: the participating group's capture,
+/// and nothing for the others. (An alternation of them would not: an unset group's alternative
+/// matches empty and wins.) `regress` lowers the backreference to a chain nested one level per
+/// group, which it walks recursively: 5,000 groups overflow a 2 MiB thread stack. The
+/// concatenation is flat. The group keeps a following quantifier or digit with the whole. A name
+/// written with a `\u` escape is left to `regress`, which decodes it, as is a pattern with no such
+/// backreference.
 fn expand_shared_name_backreferences(pattern: &str) -> Cow<'_, str> {
     if !pattern.contains("\\k<") {
         return Cow::Borrowed(pattern);
@@ -300,15 +303,12 @@ fn expand_shared_name_backreferences(pattern: &str) -> Cow<'_, str> {
                             .get(&pattern[at + 3..at + 3 + len])
                             .map(|groups| (at + 3 + len + 1, groups))
                     })
-                    .filter(|(_, groups)| groups.len() > MAX_ALTERNATIVES);
+                    .filter(|(_, groups)| groups.len() > 1);
                 match shared {
                     Some((end, groups)) => {
                         out.push_str(&pattern[copied..at]);
                         out.push_str("(?:");
-                        for (index, group) in groups.iter().enumerate() {
-                            if index > 0 {
-                                out.push('|');
-                            }
+                        for group in groups {
                             write!(out, "\\{group}").expect("writing to a String");
                         }
                         out.push(')');
@@ -1270,9 +1270,9 @@ mod tests {
     }
 
     #[test]
-    fn expand_shared_name_backreferences_writes_out_more_than_eight_groups() {
+    fn expand_shared_name_backreferences_concatenates_the_groups() {
         let expected: String = format!(
-            "(x){}(?:\\2|\\3|\\4|\\5|\\6|\\7|\\8|\\9|\\10)+[\\k<n>]\\\\k<n>",
+            "(x){}(?:\\2\\3\\4\\5\\6\\7\\8\\9\\10)+[\\k<n>]\\\\k<n>",
             shared_name_groups(9)
         );
         let pattern: String = format!("(x){}\\k<n>+[\\k<n>]\\\\k<n>", shared_name_groups(9));
@@ -1283,7 +1283,7 @@ mod tests {
     #[test]
     fn expand_shared_name_backreferences_counts_groups_like_regress() {
         let expected: String = format!(
-            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}(?:\\3|\\4|\\5|\\6|\\7|\\8|\\9|\\10|\\11)",
+            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}(?:\\3\\4\\5\\6\\7\\8\\9\\10\\11)",
             shared_name_groups(9)
         );
         let pattern: String = format!(
@@ -1297,11 +1297,11 @@ mod tests {
     #[test]
     fn expand_shared_name_backreferences_keeps_other_backreferences() {
         let patterns: [String; 5] = [
-            format!("{}\\k<n>", shared_name_groups(8)),
             format!("{}\\k<m>", shared_name_groups(9)),
             format!("{}\\k<n", shared_name_groups(9)),
             format!("{}(?<\\u006E>z)\\k<n>", shared_name_groups(9)),
             shared_name_groups(9),
+            format!("{}\\k<n>", "(?<n>a)"),
         ];
         let expected: Vec<bool> = vec![true; patterns.len()];
         let actual: Vec<bool> = patterns
@@ -1311,32 +1311,33 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// A backreference written out matches exactly as `regress`'s own lowering of it does.
+    /// A backreference to groups of one name matches as ECMA-262 says (checked against Node): the
+    /// participating group's capture, and nothing for the groups that did not take part.
     #[test]
-    fn expanded_shared_name_backreferences_match_like_regress() {
-        let texts: [&str; 9] = ["", "a", "aa", "ab", "ii", "i", "ia", "zz", "bab"];
-        let patterns: Vec<String> = vec![
-            format!("^{}\\k<n>$", shared_name_groups(9)),
-            format!("{}\\k<n>", shared_name_groups(12)),
-            format!("^(?:{}|z)\\k<n>*$", shared_name_groups(9)),
-            format!("^(?:{}\\k<n>)+$", shared_name_groups(10)),
-            format!("^(?<=\\k<n>{})a$", shared_name_groups(9)),
+    fn shared_name_backreferences_match_like_ecma_262() {
+        let cases: [(&str, &str, bool); 13] = [
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "aa", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "bb", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "a", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "b", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>$", "ab", false),
+            (r"^(?:(a)|(b))+\1\2$", "abb", true),
+            (r"^(?:(a)|(b))+\1\2$", "ab", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "a", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "baa", false),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>*$", "bbb", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>5$", "aa5", true),
+            (r"^(?:(?<n>a)|(?<n>b))\k<n>5$", "a5", false),
+            (r"^(?:(?<n>a)|(?<n>b)|z)\k<n>$", "z", true),
         ];
-        let mut mismatches: Vec<(String, &str)> = Vec::new();
-        for pattern in &patterns {
-            let ours: EcmaRegex = compile(pattern).expect("compiles");
-            let theirs: regress::Regex =
-                regress::Regex::with_flags(pattern, "u").expect("regress compiles");
-            for text in texts {
-                let groups = |regex: &regress::Regex| -> Option<Vec<Option<Range<usize>>>> {
-                    regex.find(text).map(|m| m.groups().collect())
-                };
-                if groups(ours.regex()) != groups(&theirs) {
-                    mismatches.push((pattern.clone(), text));
-                }
+        let mut mismatches: Vec<(&str, &str, bool)> = Vec::new();
+        for (pattern, text, expected) in cases {
+            let regex: EcmaRegex = compile(pattern).expect("compiles");
+            if regex.regex().find(text).is_some() != expected {
+                mismatches.push((pattern, text, expected));
             }
         }
-        let expected: Vec<(String, &str)> = Vec::new();
+        let expected: Vec<(&str, &str, bool)> = Vec::new();
         assert_eq!(expected, mismatches);
     }
 

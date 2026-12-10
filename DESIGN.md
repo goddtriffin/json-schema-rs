@@ -1561,10 +1561,13 @@ factor of 8 in an alternation's length): a pattern nested within a few levels of
 holds a long alternation, a guard against a crash (AGENTS.md).
 
 `regress` lowers a named backreference to several groups of one name (`(?<n>a)|(?<n>b)|…` then
-`\k<n>`) into the same kind of chain, one level per group; 20,000 groups overflow a 2 MiB stack. One
-to more than 8 groups is written out first as the alternation of numbered backreferences it stands for,
-in group order (`(?:\1|\2|…)`), which is then regrouped like any other; `regress` matches the two the
-same. A group name written with a `\u` escape is left to `regress`, which decodes it.
+`\k<n>`) into a chain nested one level per group; 2,500 groups overflow a 256 KiB stack. Two or more
+groups of a name are written out first as the concatenation of the numbered backreferences they stand
+for, in group order, in a non-capturing group (`(?:\1\2…)`). That is exact under ECMA-262: at most one
+group of a name takes part in a match, and a backreference to a group that did not takes part matches
+empty, so the concatenation matches the participating group's capture and nothing else. (An
+alternation would not: an unset group's alternative matches empty and wins.) It is flat, so it needs
+no regrouping. A group name written with a `\u` escape is left to `regress`, which decodes it.
 
 - **Why not refuse long alternations:** a length or count limit rejects valid patterns, an artificial
   limit; regrouping keeps every pattern `regress` could compile, bar the nesting case above.
