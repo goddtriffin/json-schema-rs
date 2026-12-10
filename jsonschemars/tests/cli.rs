@@ -6539,6 +6539,51 @@ fn cli_validate_reads_yaml_schema_and_payload() {
     assert_eq!(expected, actual);
 }
 
+/// YAML is read by the YAML 1.2 core schema: `NO` and `yes` are strings, not YAML 1.1 booleans.
+#[test]
+fn cli_validate_yaml_payload_reads_yes_and_no_as_strings() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"properties": {"country": {"enum": ["NO", "SE"]}, "answer": {"type": "string"}}}"#,
+        ),
+        ("a.yaml", "country: NO\nanswer: yes\n"),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.yaml"]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_yaml_schema_reads_on_and_off_as_strings() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.yaml",
+            "type: object\nproperties:\n  mode:\n    enum: [on, off]\n",
+        ),
+        ("a.json", r#"{"mode": "on"}"#),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.yaml", "-p", "a.json"]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    assert_eq!(expected, actual);
+}
+
+/// A decimal with a leading zero is the integer it spells, so draft 4's lexical `integer`
+/// accepts it.
+#[test]
+fn cli_validate_yaml_payload_reads_leading_zero_decimal_as_integer() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"zip": {"type": "integer"}}}"#,
+        ),
+        ("a.yml", "zip: 012\n"),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.yml"]);
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_reports_invalid_yaml_payload() {
     let (_dir, path): (tempfile::TempDir, PathBuf) =

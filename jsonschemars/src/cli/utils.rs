@@ -1,4 +1,5 @@
 use super::stderr::write_stderr_line;
+use super::yaml;
 use json_schema_rs::sanitizers::unique_module_names;
 use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ pub(crate) fn read_schema_from_path(
         let bytes: Vec<u8> =
             fs::read(path).map_err(|e| format!("failed to open schema file: {e}"))?;
         let value: serde_json::Value =
-            serde_saphyr::from_slice(&bytes).map_err(|e| format!("invalid YAML schema: {e}"))?;
+            yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML schema: {e}"))?;
         Schema::new_from_serde_value(&value, schema_settings).map_err(|e| e.to_string())?
     } else {
         let f = File::open(path).map_err(|e| format!("failed to open schema file: {e}"))?;
@@ -113,7 +114,7 @@ pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::
 pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, String> {
     let bytes: Vec<u8> = fs::read(path).map_err(|e| format!("failed to open payload file: {e}"))?;
     if is_yaml(path) {
-        serde_saphyr::from_slice(&bytes).map_err(|e| format!("invalid YAML payload: {e}"))
+        yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML payload: {e}"))
     } else {
         serde_json::from_slice(skip_bom(&bytes)).map_err(|e| format!("invalid JSON payload: {e}"))
     }

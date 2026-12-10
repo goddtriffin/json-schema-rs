@@ -2429,7 +2429,13 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   `/$ref` prefix on evaluation paths, which is honest: evaluation does go through that `$ref`.
 - **YAML:** `.yaml` / `.yml` schema, resource and payload files are parsed with `serde-saphyr` into a
   `Value`. Stdin stays JSON (no extension to go by), and retrieved documents stay JSON, since retrieval is the
-  library's `FileRetriever`, which takes no YAML dependency.
+  library's `FileRetriever`, which takes no YAML dependency. Plain scalars resolve by the
+  [YAML 1.2 core schema](https://yaml.org/spec/1.2.2/#103-core-schema), the one JSON-compatible YAML is
+  written against: only `true` / `false` (any of their three cases) are booleans, so `NO` and `on` are
+  strings, `<<` is an ordinary key, and a number spelling outside the schema (`1_000`, `0b11`, `-0x10`)
+  is a string. `serde-saphyr` follows YAML 1.1 for the rest and has no setting that reads `012` as the
+  core schema's decimal integer 12 (it gives the float 12.0, which draft 4's `integer` rejects), so the
+  CLI reads every scalar with its source span and re-resolves each number from its written text.
 - **HTTP options** (`--connect-timeout`, `--timeout`, `-k/--insecure`, `--cacert`, all needing
   `--allow-remote-refs`) live in the CLI only: it builds a `reqwest` blocking client and hands it to
   `HttpRetriever::with_client`. Rejected: a library options struct restating reqwest's builder, and TLS
