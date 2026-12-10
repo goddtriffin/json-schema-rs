@@ -1052,6 +1052,10 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     // The adjacently tagged content keys earlier `Option` parts may leave in the map (see
     // `rejected_takes`).
     let mut may_leave: BTreeSet<String> = BTreeSet::new();
+    // The same content keys, each with the check that rejects it when the tag before it is one
+    // serde rejects (see `left_content_check`), while no later reader takes it: a closure that
+    // allows the key by name adds the check.
+    let mut left: BTreeMap<String, Schema> = BTreeMap::new();
     let each_takes: Vec<FlattenedKeys> = taken_by_each(generator, spec.flattens);
     for (flatten, taken_keys) in spec.flattens.iter().zip(&each_takes) {
         let (mut inner, name): (JsonSchema, Option<String>) = flattened_read(generator, flatten);
@@ -1091,12 +1095,15 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             parts.push(flattened_part(inner, optional));
             for key in always_taken(taken_keys, optional) {
                 may_leave.remove(&key);
+                left.remove(&key);
                 unseen.insert(key);
             }
             if let Some(content) = taken_keys.content.as_ref().filter(|_| optional)
                 && (!taken.contains(content.key) || may_leave.contains(content.key))
             {
                 may_leave.insert(content.key.to_string());
+                left.entry(content.key.to_string())
+                    .or_insert_with(|| left_content_check(content));
             }
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
@@ -1107,12 +1114,18 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         if optional {
             let judged: Vec<&str> = judged_leftovers(spec, &each_takes[index + 1..], keys, &taken);
             presence.extend(leftover_check(&inner, taken_keys, &judged, &taken));
+            left.retain(|key: &String, _| !inner.properties.contains_key(key));
             unnamed = merge_optional(&mut properties, inner, unnamed);
             taken.extend(keys.iter().map(|key: &&str| (*key).to_string()));
             continue;
         }
         maps.extend(MapReader::of(&taken, &inner));
+        if !maps.is_empty() {
+            // A map reads every key left in the buffer.
+            left.clear();
+        }
         moved_checks.extend(inner_checks);
+        let closures_before: usize = closures.len();
         // serde gives an `Option` field `None` when its keys are missing or its type rejects
         // them: none is required, and its checks and closures reject nothing.
         if !optional {
@@ -1123,6 +1136,12 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
             if taken_keys.closed && inner.additional_properties == Some(Schema::Bool(false)) {
                 closures.push(closure_check(taken.iter().chain(inner.properties.keys())));
             }
+        }
+        left.retain(|key: &String, _| !inner.properties.contains_key(key));
+        if closures.len() > closures_before {
+            // The closed reader sees the content an earlier `Option` leaves after a tag it
+            // rejects, though its closure allows the key by name.
+            closures.extend(left.values().cloned());
         }
         merge_properties(&mut properties, inner.properties, &unseen, |key: &str| {
             taken.contains(key) || taken_keys.lenient && !taken_keys.strict.contains(key)
@@ -1146,6 +1165,10 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     }
     if spec.denies && !spec.flattens.is_empty() {
         unnamed = deny_unknown(exact_denial, &allowed, &mut closures);
+        if !exact_denial {
+            // The closure allows by name the content an `Option` leaves after a tag it rejects.
+            closures.extend(left.into_values());
+        }
     }
     checks.extend(closures);
     if never {
@@ -1157,8 +1180,8 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
 
 /// The tags serde reads before the adjacently tagged `content`: a string naming a variant (any
 /// string for a `#[serde(other)]` variant), or a one-key object of such a key holding `null` or
-/// an empty object (serde reads the tag as a unit variant). The names schema is built once and
-/// serves both forms; an `enum` of strings needs no `type`.
+/// an empty object (serde reads the tag as a unit variant from a buffered copy, see
+/// [`map_form_tag`]). An `enum` of strings needs no `type`.
 fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
     let names: JsonSchema = if content.any_tag {
         JsonSchema {
@@ -1177,31 +1200,56 @@ fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
             )
         }
     };
-    let names: Schema = Schema::from(names);
+    let keys: Option<&[&str]> = (!content.any_tag).then_some(content.tags);
+    JsonSchema {
+        any_of: Some(vec![
+            Schema::from(names),
+            Schema::from(map_form_tag(keys, &[], true)),
+        ]),
+        ..JsonSchema::default()
+    }
+}
+
+/// A tag in map form, as serde's `deserialize_enum` reads it: a one-key object whose key is one
+/// of `keys` (any key but `excluded` when `None`) and whose value is a unit, `null` or, read from
+/// an owned buffered copy (`buffered`), also an empty object. Written with `properties` and
+/// `additionalProperties`, as draft 4 has no `propertyNames`.
+fn map_form_tag(keys: Option<&[&str]>, excluded: &[&str], buffered: bool) -> JsonSchema {
     let mut unit: JsonSchema = JsonSchema {
-        type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
+        type_: Some(JsonType::Null.into()),
         ..JsonSchema::default()
     };
-    unit.extensions
-        .insert("maxProperties".to_string(), serde_json::Value::from(0));
-    let mut one_key: JsonSchema = JsonSchema {
-        type_: Some(JsonType::Object.into()),
-        additional_properties: Some(Schema::from(unit)),
-        ..JsonSchema::default()
+    if buffered {
+        unit.type_ = Some(TypeSet::from(JsonType::Null).with(JsonType::Object));
+        unit.extensions
+            .insert("maxProperties".to_string(), serde_json::Value::from(0));
+    }
+    let unit: Schema = Schema::from(unit);
+    let mut one_key: JsonSchema = match keys {
+        Some(keys) => JsonSchema {
+            properties: keys
+                .iter()
+                .map(|key: &&str| ((*key).to_string(), unit.clone()))
+                .collect(),
+            additional_properties: Some(Schema::Bool(false)),
+            ..JsonSchema::default()
+        },
+        None => JsonSchema {
+            properties: excluded
+                .iter()
+                .map(|key: &&str| ((*key).to_string(), Schema::Bool(false)))
+                .collect(),
+            additional_properties: Some(unit),
+            ..JsonSchema::default()
+        },
     };
+    one_key.type_ = Some(JsonType::Object.into());
     for count in ["minProperties", "maxProperties"] {
         one_key
             .extensions
             .insert(count.to_string(), serde_json::Value::from(1));
     }
-    one_key.extensions.insert(
-        "propertyNames".to_string(),
-        crate::json_schema::to_value_unchecked(&names).unwrap_or(serde_json::Value::Bool(true)),
-    );
-    JsonSchema {
-        any_of: Some(vec![names, Schema::from(one_key)]),
-        ..JsonSchema::default()
-    }
+    one_key
 }
 
 /// Replaces the `true` of each `Option` part of `parts` (see [`flattened_part`]) by its
@@ -1225,6 +1273,37 @@ fn evaluate_rejected_takes(
             branches.extend(takes);
         }
     }
+}
+
+/// The check that a flattened `Option` of the adjacently tagged enum `content` left no content:
+/// the tag is absent or one serde reads, or the content is absent. serde takes the content
+/// unless the tag comes first and it rejects that tag; a schema cannot see key order, so the
+/// content after a rejected tag counts as left whatever the order.
+fn left_content_check(content: &AdjacentContent) -> Schema {
+    let tag_read: JsonSchema = JsonSchema {
+        properties: BTreeMap::from([(
+            content.tag.to_string(),
+            Schema::from(adjacent_tag_schema(content)),
+        )]),
+        ..JsonSchema::default()
+    };
+    let no_content: JsonSchema = JsonSchema {
+        required: Some(vec![content.key.to_string()]),
+        ..JsonSchema::default()
+    };
+    let mut no_content_schema: JsonSchema = JsonSchema::default();
+    no_content_schema.extensions.insert(
+        "not".to_string(),
+        crate::json_schema::to_value_unchecked(&no_content)
+            .unwrap_or(serde_json::Value::Bool(true)),
+    );
+    Schema::from(JsonSchema {
+        any_of: Some(vec![
+            Schema::from(tag_read),
+            Schema::from(no_content_schema),
+        ]),
+        ..JsonSchema::default()
+    })
 }
 
 /// What serde takes out of the map when it reads a flattened `Option` of a type with the keys
@@ -3585,6 +3664,36 @@ fn tag_schema(variant: &VariantSpec, other_names: &[serde_json::Value]) -> JsonS
     }
 }
 
+/// The adjacent tag of `variant`: serde reads it with `deserialize_enum`, so it is the variant's
+/// name ([`tag_schema`]) or a one-key object of that name holding a unit ([`map_form_tag`]), an
+/// empty object too when serde reads from an owned buffered copy (`buffered`, under
+/// `#[serde(flatten)]` or inside an internally tagged enum).
+fn adjacent_variant_tag_schema(
+    variant: &VariantSpec,
+    other_names: &[serde_json::Value],
+    buffered: bool,
+) -> JsonSchema {
+    let map_form: JsonSchema = if variant.other {
+        let excluded: Vec<&str> = other_names
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        map_form_tag(None, &excluded, buffered)
+    } else {
+        let names: Vec<&str> = std::iter::once(variant.name)
+            .chain(variant.aliases.iter().copied())
+            .collect();
+        map_form_tag(Some(&names), &[], buffered)
+    };
+    JsonSchema {
+        any_of: Some(vec![
+            Schema::from(tag_schema(variant, other_names)),
+            Schema::from(map_form),
+        ]),
+        ..JsonSchema::default()
+    }
+}
+
 /// [`tag_schema`] for an internal tag. serde reads the tag of a flattened enum from a buffered
 /// copy, where an unsigned integer is a variant's index, so an index past the named variants also
 /// reaches the `#[serde(other)]` variant.
@@ -3779,9 +3888,10 @@ fn adjacent_branch(
     other_names: &[serde_json::Value],
 ) -> JsonSchema {
     let mut properties: BTreeMap<String, Schema> = BTreeMap::new();
+    let buffered: bool = generator.reader() == Reader::Buffered;
     properties.insert(
         tag.to_string(),
-        Schema::from(tag_schema(variant, other_names)),
+        Schema::from(adjacent_variant_tag_schema(variant, other_names, buffered)),
     );
     let mut required: Vec<String> = vec![tag.to_string()];
     let payload: JsonSchema = payload_schema(generator, variant.shape);

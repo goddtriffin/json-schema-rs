@@ -1,10 +1,18 @@
-//! Integration test: an adjacently tagged variant requires its content key exactly when serde
-//! rejects its absence. `serde_derive` reads an absent content as a unit for a unit variant, and
-//! for a newtype variant (without `deserialize_with` on the variant) as the field's type through
-//! its missing-field deserializer, which only a type that reads an absent value (an `Option`, a
-//! `Box` of one, `ToJsonSchema::READS_ABSENT`) accepts. A tuple or struct variant always needs
-//! its content. The agreement tests run the same instances through `serde_json` and through the
-//! derived schema, on every target.
+//! Integration test: the derived schema of an adjacently tagged enum reads what serde reads.
+//!
+//! - The content key: a variant requires it exactly when serde rejects its absence.
+//!   `serde_derive` reads an absent content as a unit for a unit variant, and for a newtype
+//!   variant (without `deserialize_with` on the variant) as the field's type through its
+//!   missing-field deserializer, which only a type that reads an absent value (an `Option`, a
+//!   `Box` of one, `ToJsonSchema::READS_ABSENT`) accepts. A tuple or struct variant always needs
+//!   its content.
+//! - The tag: serde reads it with `deserialize_enum`, so a one-key object naming the variant and
+//!   holding a unit (`null`; also `{}` from a buffered copy) is a tag too.
+//! - The content a flattened `Option` of the enum leaves after a tag serde rejects reaches the
+//!   closed readers after it.
+//!
+//! The agreement tests run the same instances through `serde_json` and through the derived
+//! schema, on every target.
 
 use json_schema_rs::{
     GeneratedSchema, Nullable, ReverseCodeGenResult, ReverseCodeGenSettings, Schema,
@@ -346,5 +354,210 @@ fn internally_tagged_option_reads_the_tagged_object() {
             json!({"t": "A", "x": "y"}),
         ],
         &[true, true, false],
+    );
+}
+
+// --- The tag in map form ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "z")]
+#[expect(dead_code)]
+enum AdjacentWithUnit {
+    A,
+    #[serde(alias = "Bee")]
+    B(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "z")]
+#[expect(dead_code)]
+enum AdjacentWithOther {
+    A,
+    B(u8),
+    #[serde(other)]
+    O,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensAdjacentWithUnit {
+    #[serde(flatten)]
+    a: AdjacentWithUnit,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensAdjacentWithOther {
+    #[serde(flatten)]
+    a: AdjacentWithOther,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntaggedAdjacent {
+    X(AdjacentWithUnit),
+}
+
+/// Map-form tags, and the strings and malformed objects around them.
+fn map_tags() -> [Value; 14] {
+    [
+        json!({"t": "B", "z": 1}),
+        json!({"t": {"B": null}, "z": 1}),
+        json!({"z": 1, "t": {"B": null}}),
+        json!({"t": {"Bee": null}, "z": 1}),
+        json!({"t": {"B": {}}, "z": 1}),
+        json!({"t": {"A": null}}),
+        json!({"t": {"A": {}}}),
+        json!({"t": {"C": null}}),
+        json!({"t": {"B": null, "A": null}, "z": 1}),
+        json!({"t": {}}),
+        json!({"t": {"B": 1}, "z": 1}),
+        json!({"t": {"B": []}, "z": 1}),
+        json!({"t": {"A": {"x": 1}}}),
+        json!({"t": 1, "z": 1}),
+    ]
+}
+
+#[test]
+fn a_tag_is_also_a_one_key_object_naming_the_variant_and_holding_null() {
+    let expected: [bool; 14] = [
+        true, true, true, true, false, true, false, false, false, false, false, false, false, false,
+    ];
+    assert_agrees::<AdjacentWithUnit>(&map_tags(), &expected);
+    assert_agrees::<UntaggedAdjacent>(&map_tags(), &expected);
+}
+
+#[test]
+fn a_flattened_tag_also_holds_an_empty_object() {
+    assert_agrees::<FlattensAdjacentWithUnit>(
+        &map_tags(),
+        &[
+            true, true, true, true, true, true, true, false, false, false, false, false, false,
+            false,
+        ],
+    );
+}
+
+#[test]
+fn an_other_variant_reads_any_other_key_of_a_map_form_tag() {
+    let expected: [bool; 14] = [
+        true, true, true, false, false, true, false, true, false, false, false, false, false, false,
+    ];
+    assert_agrees::<AdjacentWithOther>(&map_tags(), &expected);
+    assert_agrees::<FlattensAdjacentWithOther>(
+        &map_tags(),
+        &[
+            true, true, true, false, true, true, true, true, false, false, false, false, false,
+            false,
+        ],
+    );
+}
+
+// --- The content a flattened `Option` leaves after a rejected tag ---
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "t", content = "z")]
+#[expect(dead_code)]
+enum Adjacent {
+    A(u8),
+    B(String),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntaggedStruct {
+    A { a: u8 },
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesBesideOptionalAdjacentAndUntagged {
+    #[serde(flatten)]
+    a: Option<Adjacent>,
+    #[serde(flatten)]
+    u: Option<UntaggedStruct>,
+}
+
+/// Instances whose tag, when there, comes before the content: the order the schema assumes.
+fn left_contents() -> [Value; 7] {
+    [
+        json!({"t": "C", "z": 1}),
+        json!({"t": {"C": null}, "z": 1}),
+        json!({"t": "A", "z": 1}),
+        json!({"t": {"A": null}, "z": 1}),
+        json!({"t": "C"}),
+        json!({"z": 1}),
+        json!({}),
+    ]
+}
+
+// Read in this order, the enum rejects the tag and leaves the content, which the parent rejects.
+#[test]
+fn a_deny_unknown_fields_parent_rejects_the_content_left_after_a_rejected_tag() {
+    assert_agrees::<DeniesBesideOptionalAdjacentAndUntagged>(
+        &left_contents(),
+        &[false, false, true, true, true, true, true],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+enum ExternalOne {
+    A(u8),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesFlatteningOptionalExternal {
+    #[serde(flatten)]
+    e: Option<ExternalOne>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct OptionalAdjacentThenClosedReader {
+    #[serde(flatten)]
+    a: Option<Adjacent>,
+    #[serde(flatten)]
+    w: DeniesFlatteningOptionalExternal,
+}
+
+// Read in this order, the enum leaves the content to the closed reader after it, which rejects it.
+#[test]
+fn a_closed_reader_after_an_optional_adjacent_rejects_the_content_left_after_a_rejected_tag() {
+    assert_agrees::<OptionalAdjacentThenClosedReader>(
+        &left_contents(),
+        &[false, false, true, true, true, true, true],
+    );
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct Content {
+    z: Option<u8>,
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code)]
+struct DeniesWithALaterReaderOfTheContent {
+    #[serde(flatten)]
+    a: Option<Adjacent>,
+    #[serde(flatten)]
+    u: Option<UntaggedStruct>,
+    #[serde(flatten)]
+    c: Content,
+}
+
+// A later field reads the content the enum leaves, so the parent sees no unknown key.
+#[test]
+fn a_later_reader_of_the_content_takes_what_a_rejected_tag_leaves() {
+    assert_agrees::<DeniesWithALaterReaderOfTheContent>(
+        &left_contents(),
+        &[true, true, true, true, true, true, true],
     );
 }

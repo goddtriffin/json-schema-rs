@@ -3736,7 +3736,11 @@ body (`json_schema_flattened`), then:
    or untagged enum, an untagged variant) that is not `deny_unknown_fields` leaves keys it does not read to
    later fields, and its schema does not close over them either, so the parent judges them. A closed reader
    keeps its closure (see below), and so does an externally tagged enum read as a newtype payload (serde_json
-   reads it from a one-key object).
+   reads it from a one-key object). A closure that names the content an earlier `Option` part may leave (a
+   `deny_unknown_fields` parent's own, without `unevaluatedProperties`, or a closed reader's after the part)
+   gains `{"anyOf": [{"properties": {"t": <tags>}}, {"not": {"required": ["c"]}}]}`: the content after a tag
+   serde rejects is an unknown key there, unless a later field reads it. Like the rest, it assumes the tag
+   comes first (`{"c": 1, "t": "X"}` reads but is rejected).
 
 A `deny_unknown_fields` closure carries across these (see [`deny_unknown_fields` across
 flatten](#what-a-flattened-part-sees)).
@@ -3881,7 +3885,9 @@ Serde's representations, variants in declaration order.
   content through its missing-field deserializer: a newtype variant's content is optional when its field's
   type reads an absent value (`ToJsonSchema::READS_ABSENT`: `Option`, `Nullable`, a `Box` or transparent
   wrapper of one) and the variant has no `deserialize_with`. A tuple or struct variant always needs it, as
-  does `()`. A tagged object
+  does `()`. serde reads the adjacent tag with `deserialize_enum`, so the tag is also a one-key object naming
+  the variant (any other key for a `#[serde(other)]` variant) and holding `null`, or `{}` too when serde reads
+  from an owned buffered copy (`#[serde(flatten)]`, an internally tagged payload). A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
