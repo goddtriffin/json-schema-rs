@@ -2441,7 +2441,9 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   (`1` is 1.0), `!!str` stays a string, and a quoted scalar under `!!int` / `!!float` is read from its
   content (`!!int "12"` is 12). `!!bool` follows `serde-saphyr`'s strict booleans, so `!!bool yes` is an
   error. `serde-saphyr` does not report tags to a visitor, so the CLI reads them from the source in
-  front of the scalar (the `!!` and verbatim `!<tag:yaml.org,2002:...>` forms, anchors allowed between).
+  front of the scalar (the `!!` and verbatim `!<tag:yaml.org,2002:...>` forms, anchors allowed between),
+  on the scalar's own line. A tag on the line before its scalar (`a: !!float` then `1` on the next
+  line) is ignored, so the value reads by the core rules and is 1; a tag word in a comment never tags.
   `!!int 012` stays `serde-saphyr`'s `invalid u64` error.
 - **HTTP options** (`--connect-timeout`, `--timeout`, `-k/--insecure`, `--cacert`, all needing
   `--allow-remote-refs`) live in the CLI only: it builds a `reqwest` blocking client and hands it to

@@ -182,29 +182,33 @@ fn as_tagged(tag: Tag, value: Value) -> Value {
 }
 
 /// The explicit tag in front of the scalar starting at `offset`, if it is `!!int` or `!!float`
-/// (or their verbatim `!<tag:yaml.org,2002:int>` form). Anchors may sit between the tag and the
-/// scalar. `serde-saphyr` does not report tags to a visitor, so they are read from the source.
+/// (or their verbatim `!<tag:yaml.org,2002:int>` form). An anchor may sit between the tag and the
+/// scalar. The tag must be on the scalar's own line: a comment runs to the end of its line, so it
+/// can never come between a same-line tag and the scalar, and a tag on an earlier line is ignored.
+/// `serde-saphyr` does not report tags to a visitor, so they are read from the source, scanning
+/// back over bytes (ASCII whitespace never occurs inside a multi-byte UTF-8 sequence), at a cost
+/// of the length of the tokens read.
 fn explicit_tag(source: &[u8], offset: Option<u64>) -> Tag {
     let Some(start) = offset.and_then(|offset: u64| usize::try_from(offset).ok()) else {
         return Tag::None;
     };
-    let Some(before) = source
-        .get(..start)
-        .and_then(|b: &[u8]| std::str::from_utf8(b).ok())
-    else {
+    let Some(mut rest) = source.get(..start) else {
         return Tag::None;
     };
-    let mut rest: &str = before;
     // At most a tag and an anchor precede a scalar.
     for _ in 0..2 {
-        rest = rest.trim_end_matches([' ', '\t', '\r', '\n']);
-        let token: &str = rest.rsplit([' ', '\t', '\r', '\n']).next().unwrap_or("");
+        while let [head @ .., b' ' | b'\t'] = rest {
+            rest = head;
+        }
+        let token_start: usize = rest
+            .iter()
+            .rposition(|b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .map_or(0, |index: usize| index + 1);
+        let token: &[u8] = &rest[token_start..];
         match token {
-            "!!int" | "!<tag:yaml.org,2002:int>" => return Tag::Int,
-            "!!float" | "!<tag:yaml.org,2002:float>" => return Tag::Float,
-            _ if token.starts_with('&') => {
-                rest = &rest[..rest.len() - token.len()];
-            }
+            b"!!int" | b"!<tag:yaml.org,2002:int>" => return Tag::Int,
+            b"!!float" | b"!<tag:yaml.org,2002:float>" => return Tag::Float,
+            [b'&', ..] => rest = &rest[..token_start],
             _ => return Tag::None,
         }
     }
@@ -443,6 +447,24 @@ mod tests {
             "!!int '-3'",
         ]);
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tags_on_other_lines_or_in_comments_are_ignored() {
+        let cases: [(&str, Value); 8] = [
+            ("a: # !!float\n  2\n", json!({"a": 2})),
+            ("[1, # !!float\n 2]\n", json!([1, 2])),
+            ("# !!int\n012\n", json!("012")),
+            ("a: !!float # c\n  1\n", json!({"a": 1})),
+            ("a: !!float\n  1\n", json!({"a": 1})),
+            ("a: !!float 1\n", json!({"a": 1.0})),
+            ("é: !!int 1\n", json!({"é": 1})),
+            ("\"ü\": !!float 1\n", json!({"ü": 1.0})),
+        ];
+        for (yaml, expected) in cases {
+            let actual: Result<Value, String> = from_slice(yaml.as_bytes());
+            assert_eq!(Ok(expected), actual, "{yaml:?}");
+        }
     }
 
     #[test]
