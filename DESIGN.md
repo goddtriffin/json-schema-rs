@@ -1560,6 +1560,12 @@ which `regress` refuses without reading on. The added groups count towards the l
 factor of 8 in an alternation's length): a pattern nested within a few levels of it is refused when it
 holds a long alternation, a guard against a crash (AGENTS.md).
 
+`regress` lowers a named backreference to several groups of one name (`(?<n>a)|(?<n>b)|…` then
+`\k<n>`) into the same kind of chain, one level per group; 20,000 groups overflow a 2 MiB stack. One
+to more than 8 groups is written out first as the alternation of numbered backreferences it stands for,
+in group order (`(?:\1|\2|…)`), which is then regrouped like any other; `regress` matches the two the
+same. A group name written with a `\u` escape is left to `regress`, which decodes it.
+
 - **Why not refuse long alternations:** a length or count limit rejects valid patterns, an artificial
   limit; regrouping keeps every pattern `regress` could compile, bar the nesting case above.
 - **Why not a separate grammar check for `format: "regex"`:** its verdict must be `regress`'s, and

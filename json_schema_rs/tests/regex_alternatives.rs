@@ -196,3 +196,29 @@ fn format_regex_check_time_grows_linearly_with_nested_long_alternations() {
         "16x the depth took {ratios:.1?}x as long (closed, unclosed)"
     );
 }
+
+/// `^(?:(?<n>a)|(?<n>a)|…)\k<n>$` with `groups` groups named `n`.
+fn shared_name_backreference(groups: usize) -> String {
+    format!("^(?:{})\\k<n>$", vec!["(?<n>a)"; groups].join("|"))
+}
+
+#[test]
+fn format_regex_accepts_backreference_to_20k_groups_of_one_name_on_two_mib_thread() {
+    let actual: bool = on_small_stack(|| is_valid_regex_format(&shared_name_backreference(20_000)));
+    let expected: bool = true;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn pattern_with_backreference_to_20k_groups_of_one_name_compiles_and_matches_on_two_mib_thread() {
+    let actual: (bool, bool) = on_small_stack(|| {
+        let compiled: CompiledSchema =
+            compile(&json!({"pattern": shared_name_backreference(20_000)})).expect("compile");
+        (
+            compiled.is_valid(&json!("aa")),
+            compiled.is_valid(&json!("b")),
+        )
+    });
+    let expected: (bool, bool) = (true, false);
+    assert_eq!(expected, actual);
+}

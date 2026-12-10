@@ -31,10 +31,16 @@
 //! alternation of more than [`MAX_ALTERNATIVES`] alternatives is regrouped into a balanced tree of
 //! non-capturing groups of at most that many (see [`regroup_alternatives`]).
 //!
+//! `regress` also lowers a named backreference to several groups of one name into such a chain,
+//! one level per group; one to more than [`MAX_ALTERNATIVES`] groups is written out as an
+//! alternation of numbered backreferences first, which is regrouped in turn (see
+//! [`expand_shared_name_backreferences`]).
+//!
 //! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
 //! backtracker (see [`EcmaRegex`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::LazyLock;
 
@@ -214,6 +220,106 @@ fn without_lone_surrogates(pattern: &str) -> Cow<'_, str> {
                 in_class = false;
                 at += 1;
             }
+            _ => at += 1,
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(pattern);
+    }
+    out.push_str(&pattern[copied..]);
+    Cow::Owned(out)
+}
+
+/// The end of the class that starts at `at` (a `[`): the index after its `]`, or the pattern's
+/// end when it is unclosed.
+fn class_end(bytes: &[u8], mut at: usize) -> usize {
+    at += 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b']' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// `pattern` with each named backreference to more than [`MAX_ALTERNATIVES`] groups of one name
+/// (`\k<n>` after `(?<n>a)|(?<n>b)|…`) written as the non-capturing alternation of the numbered
+/// backreferences to those groups, in group order: `(?:\1|\2|…)`.
+///
+/// `regress` lowers such a backreference to exactly that alternation, but as a chain nested one
+/// level per group, which it walks recursively: 5,000 groups overflow a 2 MiB thread stack.
+/// Written out, the alternation is regrouped like any other (see [`regroup_alternatives`]), so
+/// it matches the same. A name written with a `\u` escape is left to `regress`, which decodes
+/// it, as is a pattern with no such backreference.
+fn expand_shared_name_backreferences(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("\\k<") {
+        return Cow::Borrowed(pattern);
+    }
+    let bytes: &[u8] = pattern.as_bytes();
+    // The number of each capturing group, by name, counted as `regress` counts them.
+    let mut numbers: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut groups: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'[' => at = class_end(bytes, at),
+            b'(' => {
+                match &bytes[at + 1..] {
+                    [b'?', b'<', b'=' | b'!', ..] => {}
+                    [b'?', b'<', name @ ..] => {
+                        groups += 1;
+                        if let Some(len) = name.iter().position(|&b| b == b'>') {
+                            let name: &str = &pattern[at + 3..at + 3 + len];
+                            if name.contains('\\') {
+                                return Cow::Borrowed(pattern);
+                            }
+                            numbers.entry(name).or_default().push(groups);
+                        }
+                    }
+                    [b'?', ..] => {}
+                    _ => groups += 1,
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    let mut out: String = String::new();
+    let mut copied: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if pattern[at..].starts_with("\\k<") => {
+                let shared: Option<(usize, &Vec<usize>)> = pattern[at + 3..]
+                    .find('>')
+                    .and_then(|len| {
+                        numbers
+                            .get(&pattern[at + 3..at + 3 + len])
+                            .map(|groups| (at + 3 + len + 1, groups))
+                    })
+                    .filter(|(_, groups)| groups.len() > MAX_ALTERNATIVES);
+                match shared {
+                    Some((end, groups)) => {
+                        out.push_str(&pattern[copied..at]);
+                        out.push_str("(?:");
+                        for (index, group) in groups.iter().enumerate() {
+                            if index > 0 {
+                                out.push('|');
+                            }
+                            write!(out, "\\{group}").expect("writing to a String");
+                        }
+                        out.push(')');
+                        copied = end;
+                        at = end;
+                    }
+                    None => at += 2,
+                }
+            }
+            b'\\' => at += 2,
+            b'[' => at = class_end(bytes, at),
             _ => at += 1,
         }
     }
@@ -473,10 +579,12 @@ fn bytecount_bars(pattern: &str) -> usize {
 }
 
 /// `pattern` compiled by `regress` with the `u` flag, its lone surrogate escapes replaced (see
-/// [`without_lone_surrogates`]) and its long alternations regrouped (see
+/// [`without_lone_surrogates`]), its backreferences to many groups of one name written out (see
+/// [`expand_shared_name_backreferences`]) and its long alternations regrouped (see
 /// [`regroup_alternatives`]).
 fn compile_u(pattern: &str) -> Result<regress::Regex, regress::Error> {
     let pattern: Cow<'_, str> = without_lone_surrogates(pattern);
+    let pattern: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
     regress::Regex::with_flags(&regroup_alternatives(&pattern), "u")
 }
 
@@ -836,8 +944,9 @@ pub(crate) const SURROGATE_ESCAPE_CASES: &[(&str, &str, bool)] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        PIKEVM_MEMORY_LIMIT, PatternShape, SURROGATE_ESCAPE_CASES, compile, has_nested_loops,
-        regroup_alternatives, rewrite, without_lone_surrogates,
+        EcmaRegex, PIKEVM_MEMORY_LIMIT, PatternShape, SURROGATE_ESCAPE_CASES, compile,
+        expand_shared_name_backreferences, has_nested_loops, regroup_alternatives, rewrite,
+        without_lone_surrogates,
     };
     use std::borrow::Cow;
     use std::ops::Range;
@@ -1149,6 +1258,86 @@ mod tests {
             .map(|pattern| matches!(without_lone_surrogates(pattern), Cow::Borrowed(_)))
             .collect();
         assert_eq!(expected, actual);
+    }
+
+    /// `count` alternatives `(?<n>…)`, one per letter from `a`, in a non-capturing group.
+    fn shared_name_groups(count: usize) -> String {
+        let alternatives: Vec<String> = (b'a'..)
+            .take(count)
+            .map(|letter| format!("(?<n>{})", char::from(letter)))
+            .collect();
+        format!("(?:{})", alternatives.join("|"))
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_writes_out_more_than_eight_groups() {
+        let expected: String = format!(
+            "(x){}(?:\\2|\\3|\\4|\\5|\\6|\\7|\\8|\\9|\\10)+[\\k<n>]\\\\k<n>",
+            shared_name_groups(9)
+        );
+        let pattern: String = format!("(x){}\\k<n>+[\\k<n>]\\\\k<n>", shared_name_groups(9));
+        let actual: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_counts_groups_like_regress() {
+        let expected: String = format!(
+            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}(?:\\3|\\4|\\5|\\6|\\7|\\8|\\9|\\10|\\11)",
+            shared_name_groups(9)
+        );
+        let pattern: String = format!(
+            "(?:a)(?=b)(?<=c)(?<!d)(?i:e)[(]\\)((f)){}\\k<n>",
+            shared_name_groups(9)
+        );
+        let actual: Cow<'_, str> = expand_shared_name_backreferences(&pattern);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn expand_shared_name_backreferences_keeps_other_backreferences() {
+        let patterns: [String; 5] = [
+            format!("{}\\k<n>", shared_name_groups(8)),
+            format!("{}\\k<m>", shared_name_groups(9)),
+            format!("{}\\k<n", shared_name_groups(9)),
+            format!("{}(?<\\u006E>z)\\k<n>", shared_name_groups(9)),
+            shared_name_groups(9),
+        ];
+        let expected: Vec<bool> = vec![true; patterns.len()];
+        let actual: Vec<bool> = patterns
+            .iter()
+            .map(|pattern| matches!(expand_shared_name_backreferences(pattern), Cow::Borrowed(_)))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A backreference written out matches exactly as `regress`'s own lowering of it does.
+    #[test]
+    fn expanded_shared_name_backreferences_match_like_regress() {
+        let texts: [&str; 9] = ["", "a", "aa", "ab", "ii", "i", "ia", "zz", "bab"];
+        let patterns: Vec<String> = vec![
+            format!("^{}\\k<n>$", shared_name_groups(9)),
+            format!("{}\\k<n>", shared_name_groups(12)),
+            format!("^(?:{}|z)\\k<n>*$", shared_name_groups(9)),
+            format!("^(?:{}\\k<n>)+$", shared_name_groups(10)),
+            format!("^(?<=\\k<n>{})a$", shared_name_groups(9)),
+        ];
+        let mut mismatches: Vec<(String, &str)> = Vec::new();
+        for pattern in &patterns {
+            let ours: EcmaRegex = compile(pattern).expect("compiles");
+            let theirs: regress::Regex =
+                regress::Regex::with_flags(pattern, "u").expect("regress compiles");
+            for text in texts {
+                let groups = |regex: &regress::Regex| -> Option<Vec<Option<Range<usize>>>> {
+                    regex.find(text).map(|m| m.groups().collect())
+                };
+                if groups(ours.regex()) != groups(&theirs) {
+                    mismatches.push((pattern.clone(), text));
+                }
+            }
+        }
+        let expected: Vec<(String, &str)> = Vec::new();
+        assert_eq!(expected, mismatches);
     }
 
     /// Whether each of `patterns` compiles.
