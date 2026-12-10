@@ -27882,7 +27882,7 @@ mod tests {
                 "type": "object"
             }}},
             "properties": {
-                "a": {"type": "integer"},
+                "a": {"type": "number", "multipleOf": 1},
                 "s": {"$ref": "#/components/schemas/Inlined"}
             },
             "type": "object"

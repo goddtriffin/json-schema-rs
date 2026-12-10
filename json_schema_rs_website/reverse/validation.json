@@ -112,7 +112,8 @@
           "age": {
             "maximum": 130,
             "minimum": 13,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
           },
           "deposit": {
             "exclusiveMinimum": true,

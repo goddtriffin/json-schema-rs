@@ -445,7 +445,7 @@ fn openapi_30_writes_a_boxed_option_as_an_optional_nullable() {
     let expected: Value = json!({
         "type": "object",
         "properties": {
-            "a": { "type": "integer", "nullable": true, "minimum": 0, "maximum": 255 }
+            "a": { "type": "number", "multipleOf": 1, "nullable": true, "minimum": 0, "maximum": 255 }
         }
     });
     let actual: Value = generated::<BoxedOption>(TargetDialect::OpenApi30).to_value();

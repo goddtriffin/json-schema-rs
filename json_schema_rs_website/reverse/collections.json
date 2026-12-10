@@ -113,7 +113,8 @@
             "additionalProperties": {
               "maximum": 4294967295,
               "minimum": 0,
-              "type": "integer"
+              "multipleOf": 1,
+              "type": "number"
             },
             "description": "Product code to quantity.",
             "type": "object"

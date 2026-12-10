@@ -79,13 +79,15 @@
             "description": "Requests served at once; the server picks when absent.",
             "maximum": 4294967295,
             "minimum": 0,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
           },
           "port": {
             "description": "The TCP port.",
             "maximum": 65535,
             "minimum": 0,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
           },
           "verbose": {
             "description": "Log every request.",

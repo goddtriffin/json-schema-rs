@@ -144,7 +144,7 @@ fn a_deny_unknown_fields_struct_rejects_an_unknown_key() {
 fn a_struct_on_openapi_30_has_no_additional_properties() {
     let expected: Value = json!({
         "type": "object",
-        "properties": {"a": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "properties": {"a": {"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255}},
         "required": ["a"]
     });
     let actual: Value = openapi_30::<Open>();
@@ -155,7 +155,7 @@ fn a_struct_on_openapi_30_has_no_additional_properties() {
 fn a_deny_unknown_fields_struct_on_openapi_30_has_additional_properties_false() {
     let expected: Value = json!({
         "type": "object",
-        "properties": {"b": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "properties": {"b": {"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255}},
         "additionalProperties": false,
         "required": ["b"]
     });

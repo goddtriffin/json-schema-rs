@@ -987,9 +987,7 @@ impl<'a> Converter<'a> {
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
         }
         if dialect.integer_semantics == IntegerSemantics::Numeric
-            && self
-                .target_table
-                .is_some_and(|table: Dialect| table.integer_semantics == IntegerSemantics::Lexical)
+            && target.integer_semantics() == IntegerSemantics::Lexical
         {
             self.convert_integer(map, at, &mut reported);
         }
@@ -1074,8 +1072,8 @@ impl<'a> Converter<'a> {
         }
     }
 
-    /// Draft 4's `integer` is lexical: a number written with a fraction or exponent (`1.0`) is
-    /// none, where the source's takes any number with a zero fraction. So the type is written
+    /// Draft 4's and `OpenAPI` 3.0's `integer` is lexical: a number written with a fraction or
+    /// exponent (`1.0`) is none, where the source's takes any number with a zero fraction. So the type is written
     /// `number` (dropped when `number` is a type too), and a `multipleOf` keeps it to whole
     /// numbers: `1`, or the least common multiple of `1` and the one already there (which only
     /// applies to numbers, like `integer`); a whole one with no exact least common multiple stays. One that has none (not a positive number) gets
@@ -2032,13 +2030,13 @@ mod tests {
     fn several_types_become_an_any_of_of_single_types_in_openapi_30() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
             "anyOf": [
-                {"type": "integer", "minimum": 1, "nullable": true},
+                {"type": "number", "minimum": 1, "nullable": true},
                 {"type": "string", "minimum": 1, "nullable": true}
             ]
         }));
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::OpenApi30,
-            json!({"type": ["integer", "string", "null"], "minimum": 1}),
+            json!({"type": ["number", "string", "null"], "minimum": 1}),
         );
         assert_eq!(expected, actual);
     }
@@ -2046,11 +2044,11 @@ mod tests {
     #[test]
     fn several_types_without_null_are_not_nullable_in_openapi_30() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
-            "anyOf": [{"type": "integer"}, {"type": "string"}]
+            "anyOf": [{"type": "number"}, {"type": "string"}]
         }));
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::OpenApi30,
-            json!({"type": ["integer", "string"]}),
+            json!({"type": ["number", "string"]}),
         );
         assert_eq!(expected, actual);
     }
@@ -5191,6 +5189,192 @@ mod tests {
             .iter()
             .map(|body: &Value| verdicts(TargetDialect::Draft04, body, &instances))
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_is_a_whole_number_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": "number", "multipleOf": 1}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::OpenApi30, json!({"type": "integer"}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_stays_integer_in_openapi_31() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"type": "integer"}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::OpenApi31, json!({"type": "integer"}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_integer_is_a_nullable_whole_number_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": "number", "multipleOf": 1, "nullable": true}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::OpenApi30,
+            json!({"type": ["integer", "null"]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The `multipleOf` applies only to numbers, so the string branch keeps it harmlessly.
+    #[test]
+    fn integer_among_types_is_a_whole_number_branch_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "anyOf": [
+                {"type": "string", "multipleOf": 1, "nullable": true},
+                {"type": "number", "multipleOf": 1, "nullable": true}
+            ]
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::OpenApi30,
+            json!({"type": ["string", "integer", "null"]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_beside_number_is_dropped_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"type": "number", "minimum": 1}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::OpenApi30,
+            json!({"type": ["integer", "number"], "minimum": 1}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_merges_its_multiple_of_in_openapi_30() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"type": "number", "multipleOf": 3})),
+            Ok(json!({"type": "number", "multipleOf": 1})),
+            Ok(json!({"type": "number", "multipleOf": 1e300})),
+            Ok(json!({"type": "number", "multipleOf": 1e-300, "allOf": [{"multipleOf": 1}]})),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> =
+            [json!(3), json!(0.5), json!(1e300), json!(1e-300)]
+                .map(|multiple: Value| {
+                    converted(
+                        TargetDialect::OpenApi30,
+                        json!({"type": "integer", "multipleOf": multiple}),
+                    )
+                })
+                .to_vec();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_with_no_place_for_whole_numbers_is_unrepresentable_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable(TargetDialect::OpenApi30, "type", "")]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::OpenApi30,
+            json!({"type": "integer", "multipleOf": "x", "allOf": {}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_in_subschemas_is_a_whole_number_in_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "properties": {"n": {"type": "number", "multipleOf": 1, "minimum": 0}},
+            "items": {"type": "number", "multipleOf": 1},
+            "not": {"type": "number", "multipleOf": 1}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::OpenApi30,
+            json!({
+                "properties": {"n": {"type": "integer", "minimum": 0}},
+                "items": {"type": "integer"},
+                "not": {"type": "integer"}
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The model's verdicts beside the `OpenAPI` 3.0 document's. The validator has no `OpenAPI`
+    /// 3.0 dialect, so the document is read as draft 4, whose rules its Schema Object follows
+    /// for these keywords (lexical `integer`; `nullable` is left out of the bodies).
+    fn openapi_30_verdicts(body: &Value, instances: &[Value]) -> Verdicts {
+        let generated: super::super::GeneratedSchema = generated(TargetDialect::OpenApi30, body)?;
+        let model: Value = serde_json::to_value(generated.schema()).expect("json");
+        let mut document: Value = generated.to_value();
+        if let Value::Object(map) = &mut document {
+            map.insert(
+                "$schema".to_string(),
+                json!(SpecVersion::Draft04.schema_uri()),
+            );
+        }
+        let verdicts: [Vec<bool>; 2] = [&model, &document].map(|schema: &Value| {
+            let schema: crate::json_schema::Schema =
+                crate::json_schema::Schema::try_from(schema.to_string().as_str())
+                    .expect("a schema");
+            instances
+                .iter()
+                .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+                .collect()
+        });
+        Ok((verdicts, crate::meta::is_valid(&document)))
+    }
+
+    /// The rows of the issue: the model (2020-12) and the `OpenAPI` 3.0 document agree on every
+    /// instance, `1.0` included.
+    #[test]
+    fn integer_keeps_its_verdicts_in_openapi_30() {
+        let instances: [Value; 7] = [
+            json!(1),
+            json!(1.0),
+            json!(1.5),
+            json!("a"),
+            json!(null),
+            json!(1e2),
+            json!(-0.0),
+        ];
+        let bodies: [Value; 5] = [
+            json!({"type": "integer"}),
+            json!({"type": ["integer", "string"]}),
+            json!({"not": {"type": "integer"}}),
+            json!({"type": "integer", "multipleOf": 0.5}),
+            json!({"type": ["integer", "number"]}),
+        ];
+        let expected: Vec<Verdicts> = [
+            vec![true, true, false, false, false, true, true],
+            vec![true, true, false, true, false, true, true],
+            vec![false, false, true, true, true, false, false],
+            vec![true, true, false, false, false, true, true],
+            vec![true, true, true, false, false, true, true],
+        ]
+        .map(|verdicts: Vec<bool>| Ok(([verdicts.clone(), verdicts], true)))
+        .to_vec();
+        let actual: Vec<Verdicts> = bodies
+            .iter()
+            .map(|body: &Value| openapi_30_verdicts(body, &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn integer_property_keeps_its_verdicts_in_openapi_30() {
+        let body: Value =
+            json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0}}});
+        let instances: [Value; 4] = [
+            json!({"n": 2}),
+            json!({"n": 2.0}),
+            json!({"n": 2.5}),
+            json!({"n": -1.0}),
+        ];
+        let expected: Verdicts = Ok((
+            [
+                vec![true, true, false, false],
+                vec![true, true, false, false],
+            ],
+            true,
+        ));
+        let actual: Verdicts = openapi_30_verdicts(&body, &instances);
         assert_eq!(expected, actual);
     }
 

@@ -928,8 +928,8 @@ fn the_tag_of_a_flattened_other_variant_is_an_any_of_in_openapi_30() {
             "outer": { "type": "string", "enum": ["V"] },
             "kind": {
                 "anyOf": [
-                    { "type": "integer", "minimum": 0, "maximum": u64::MAX },
-                    { "type": "string", "minimum": 0, "maximum": u64::MAX }
+                    { "type": "number", "multipleOf": 1, "minimum": 0, "maximum": u64::MAX },
+                    { "type": "string", "multipleOf": 1, "minimum": 0, "maximum": u64::MAX }
                 ]
             }
         },

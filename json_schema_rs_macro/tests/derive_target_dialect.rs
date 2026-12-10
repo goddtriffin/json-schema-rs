@@ -267,7 +267,7 @@ fn order_in_openapi_30() {
         "title": "Order",
         "type": "object",
         "properties": {
-            "quantity": {"type": "integer", "minimum": 0, "maximum": 255, "exclusiveMinimum": true},
+            "quantity": {"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255, "exclusiveMinimum": true},
             "nicknames": {"type": "array", "items": {"type": "string", "nullable": true}},
             "buyer": {"$ref": "#/components/schemas/Address"},
             "backup": {"deprecated": true, "allOf": [{"$ref": "#/components/schemas/Address"}]}

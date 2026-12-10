@@ -1,7 +1,7 @@
 //! Settings for [`SchemaGenerator`](super::SchemaGenerator): which dialect the schema is written
 //! in and how the document is laid out.
 
-use crate::json_schema::SpecVersion;
+use crate::json_schema::{Dialect, IntegerSemantics, SpecVersion};
 use std::fmt;
 
 /// The JSON Schema dialect a generated schema is written in.
@@ -39,6 +39,16 @@ impl TargetDialect {
             TargetDialect::Draft202012 | TargetDialect::OpenApi31 => Some(SpecVersion::Draft202012),
             TargetDialect::OpenApi30 => None,
         }
+    }
+
+    /// How the target reads `integer`. `OpenAPI` 3.0's Schema Object follows JSON Schema Wright
+    /// draft 00, whose integer is "a JSON number without a fraction or exponent part", as in
+    /// draft 4.
+    pub(super) fn integer_semantics(self) -> IntegerSemantics {
+        self.spec_version()
+            .map_or(IntegerSemantics::Lexical, |version: SpecVersion| {
+                Dialect::for_spec_version(version).integer_semantics
+            })
     }
 
     /// The `$schema` URI a document in this dialect carries; none for `OpenAPI` documents, whose

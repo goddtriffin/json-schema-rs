@@ -430,8 +430,8 @@ fn a_flattened_struct_variant_on_openapi_30_is_its_object_only() {
     let expected: Value = json!({
         "type": "object",
         "properties": {
-            "x": {"type": "integer", "minimum": 0, "maximum": 255},
-            "y": {"type": "integer", "minimum": 0, "maximum": 255}
+            "x": {"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255},
+            "y": {"type": "number", "multipleOf": 1, "minimum": 0, "maximum": 255}
         },
         "required": ["x"]
     });

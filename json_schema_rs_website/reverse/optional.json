@@ -81,7 +81,8 @@
             "description": "Required, never null.",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
           },
           "name": {
             "description": "Optional: absent means \"leave it\".",
@@ -97,7 +98,8 @@
             "description": "Optional: absent means the default, which the schema states.",
             "maximum": 255,
             "minimum": 0,
-            "type": "integer"
+            "multipleOf": 1,
+            "type": "number"
           }
         },
         "required": [
