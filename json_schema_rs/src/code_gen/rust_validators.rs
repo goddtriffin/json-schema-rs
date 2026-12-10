@@ -608,13 +608,17 @@ pub(crate) struct UnionVariant {
 /// The `Deserialize` of an `anyOf` / `oneOf` union: one `json_schema_rs::deserialize_union!`,
 /// whose runtime reads the variant validation recorded for the value, else buffers the value and
 /// takes the first variant whose branch it satisfies (for `oneOf`, the one) and that
-/// deserializes. Each arm reads the variant of the branches at its positions.
+/// deserializes. Each arm reads the variant of the branches at its positions. A union on an
+/// in-place loop (`in_place_loop`, see
+/// [`in_place_loops`](super::type_graph::passes::in_place_loops)) gets a trailing
+/// `in_place_loop`, so its runtime fails a read of a value it is already reading.
 pub(crate) fn render_union_deserialize(
     rt: &str,
     name: &str,
     kind: UnionKind,
     entries: &UnionEntries,
     variants: &[UnionVariant],
+    in_place_loop: bool,
 ) -> String {
     let mode: &str = match kind {
         UnionKind::OneOf => "OneOf",
@@ -660,11 +664,15 @@ pub(crate) fn render_union_deserialize(
         };
         let _ = writeln!(out, "    {arm} => {read},");
     }
-    out.push_str(
+    out.push_str(if in_place_loop {
+        "}, in_place_loop);
+
+"
+    } else {
         "});
 
-",
-    );
+"
+    });
     out
 }
 

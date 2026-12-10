@@ -9,9 +9,11 @@
 //! 3. [`name_container_cycles`]: a name for one node of each cycle that has no named node (an
 //!    array of itself), so its Rust type does not contain itself.
 //! 4. [`break_cycles`]: a `Box` on each back-edge that would make a type contain itself by value.
-//! 5. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
+//! 5. [`in_place_loops`]: marks the unions that reach themselves through their variants, whose
+//!    reading guards against reading the same value again.
+//! 6. [`box_large_values`]: a `Box` on each field or union variant holding a large struct or
 //!    union by value.
-//! 6. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
+//! 7. [`reachable`]: which nodes each schema uses, for placement in shared or per-schema output.
 //!
 //! Every pass is iterative (explicit stacks and work lists).
 
@@ -502,6 +504,107 @@ pub(crate) fn break_cycles(graph: &mut TypeGraph) {
             }
         }
     }
+}
+
+/// The unions a union's variants are, through `Option` and `Box`: what reading the union reads
+/// at the same value (a struct's fields and an array's items are other values).
+fn in_place_successors(graph: &TypeGraph, id: TypeId) -> Vec<TypeId> {
+    let TypeNode::Union(union) = graph.node(id) else {
+        return Vec::new();
+    };
+    union
+        .variants
+        .iter()
+        .map(|variant| graph.peel(variant.ty))
+        .filter(|target: &TypeId| matches!(graph.node(*target), TypeNode::Union(_)))
+        .collect()
+}
+
+/// Marks the unions on an in-place loop ([`TypeGraph::in_place_loops`]): the members of each
+/// strongly connected component with a cycle, over the edges from each union to the unions its
+/// variants are (through `Option` and `Box`, see [`in_place_successors`]). Only those edges read
+/// the same value, so only a union in such a component can be read again inside itself at the
+/// same value. Any union reached in place between two members of a component is itself a member.
+/// Tarjan's algorithm with an explicit stack; runs after [`break_cycles`].
+pub(crate) fn in_place_loops(graph: &mut TypeGraph) {
+    /// Tarjan's state: per node, its discovery order (once discovered), the lowest order it
+    /// reaches, and whether it is on the component stack.
+    struct Tarjan {
+        order: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<TypeId>,
+        discovered: usize,
+        /// Frames: (node, its successors, next one to examine).
+        frames: Vec<(TypeId, Vec<TypeId>, usize)>,
+    }
+
+    impl Tarjan {
+        fn visit(&mut self, graph: &TypeGraph, node: TypeId) {
+            self.order[node.index()] = Some(self.discovered);
+            self.low[node.index()] = self.discovered;
+            self.discovered += 1;
+            self.stack.push(node);
+            self.on_stack[node.index()] = true;
+            self.frames
+                .push((node, in_place_successors(graph, node), 0));
+        }
+    }
+
+    let count: usize = graph.nodes.len();
+    let mut tarjan: Tarjan = Tarjan {
+        order: vec![None; count],
+        low: vec![0; count],
+        on_stack: vec![false; count],
+        stack: Vec::new(),
+        discovered: 0,
+        frames: Vec::new(),
+    };
+    let mut marked: BTreeSet<TypeId> = BTreeSet::new();
+    for start in 0..count {
+        let start: TypeId = TypeId(u32::try_from(start).expect("fewer than 2^32 nodes"));
+        if tarjan.order[start.index()].is_some() || !matches!(graph.node(start), TypeNode::Union(_))
+        {
+            continue;
+        }
+        tarjan.visit(graph, start);
+        while let Some((node, successors, next)) = tarjan.frames.last_mut() {
+            let node: TypeId = *node;
+            if let Some(&target) = successors.get(*next) {
+                *next += 1;
+                match tarjan.order[target.index()] {
+                    None => tarjan.visit(graph, target),
+                    Some(target_order) if tarjan.on_stack[target.index()] => {
+                        tarjan.low[node.index()] = tarjan.low[node.index()].min(target_order);
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            let self_loop: bool = successors.contains(&node);
+            tarjan.frames.pop();
+            let node_low: usize = tarjan.low[node.index()];
+            if let Some((parent, _, _)) = tarjan.frames.last() {
+                tarjan.low[parent.index()] = tarjan.low[parent.index()].min(node_low);
+            }
+            if Some(node_low) != tarjan.order[node.index()] {
+                continue;
+            }
+            // `node` roots a component: it and everything above it on the stack.
+            let mut component: Vec<TypeId> = Vec::new();
+            while let Some(member) = tarjan.stack.pop() {
+                tarjan.on_stack[member.index()] = false;
+                component.push(member);
+                if member == node {
+                    break;
+                }
+            }
+            if component.len() > 1 || self_loop {
+                marked.extend(component);
+            }
+        }
+    }
+    graph.in_place_loops = marked;
 }
 
 /// The estimated size in bytes above which a struct or union held by value in a field or

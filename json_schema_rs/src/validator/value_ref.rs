@@ -1,6 +1,7 @@
 //! A deserializer over a borrowed [`Value`] that tells a generated union which value it is
 //! reading, so the union can look up the branch the validation that just accepted the instance
-//! chose for it (see [`generated`](super::generated), *Union choices*).
+//! chose for it (see [`generated`](super::generated), *Union choices*), and notice when it reads
+//! the same value again inside itself (*In-place loops* there).
 //!
 //! `serde_json`'s own `&Value` deserializer hands children out as plain `&Value`s, and a moved
 //! (`from_value`) instance has no stable addresses at all. [`ValueRef`] wraps every value it
@@ -18,15 +19,34 @@ use std::cell::Cell;
 pub(crate) const UNION_TOKEN: &str = "$json_schema_rs::private::Union";
 
 thread_local! {
-    /// The address of the value [`ValueRef`] is handing to a union, until the union takes it.
-    static UNION_VALUE: Cell<usize> = const { Cell::new(0) };
+    /// The value [`ValueRef`] is handing to a union, until the union takes it.
+    static UNION_VALUE: Cell<Option<UnionValue>> = const { Cell::new(None) };
 }
 
-/// The address of the value the union being deserialized reads, when [`ValueRef`] gave it; taken,
-/// so a later union never sees it.
+/// The value a union reads, as [`ValueRef`] gave it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnionValue {
+    /// Its address.
+    pub(crate) address: usize,
+    /// Whether it is an object or an array: only those have recorded choices, since a union of
+    /// scalars is decided by the value's JSON type, and its variant order (integers before
+    /// numbers) is not its branch order.
+    pub(crate) container: bool,
+}
+
+/// The address of the value the union being deserialized reads, when [`ValueRef`] gave it and
+/// it is an object or an array; taken, so a later union never sees it.
 pub(crate) fn take_union_value() -> Option<usize> {
-    let address: usize = UNION_VALUE.with(|cell: &Cell<usize>| cell.replace(0));
-    (address != 0).then_some(address)
+    take_any_union_value()
+        .filter(|value: &UnionValue| value.container)
+        .map(|value: UnionValue| value.address)
+}
+
+/// The value the union being deserialized reads, of any JSON type, when [`ValueRef`] gave it;
+/// taken, so a later union never sees it. A union on an in-place loop needs scalars' addresses
+/// too (see [`generated`](super::generated), *In-place loops*).
+pub(crate) fn take_any_union_value() -> Option<UnionValue> {
+    UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.replace(None))
 }
 
 /// A deserializer over a borrowed [`Value`] that keeps every value's address (see the module
@@ -60,10 +80,12 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        // Only objects and arrays: a union of scalars is decided by the value's JSON type, and
-        // its variant order (integers before numbers) is not its branch order.
-        if name == UNION_TOKEN && matches!(self.0, Value::Object(_) | Value::Array(_)) {
-            UNION_VALUE.with(|cell: &Cell<usize>| cell.set(std::ptr::from_ref(self.0) as usize));
+        if name == UNION_TOKEN {
+            let value: UnionValue = UnionValue {
+                address: std::ptr::from_ref(self.0).addr(),
+                container: matches!(self.0, Value::Object(_) | Value::Array(_)),
+            };
+            UNION_VALUE.with(|cell: &Cell<Option<UnionValue>>| cell.set(Some(value)));
         }
         visitor.visit_newtype_struct(self)
     }

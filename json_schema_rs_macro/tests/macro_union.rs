@@ -1,6 +1,7 @@
 //! Integration test: `json_schema_to_rust!` with unions: an `anyOf` of `$ref` branches and a
-//! string, a `const`-discriminated `oneOf`, a nullable `anyOf`, a type array, and a `oneOf`
-//! whose branch is a nullable `anyOf`. Instances deserialize from the bare JSON value.
+//! string, a `const`-discriminated `oneOf`, a nullable `anyOf`, a type array, a `oneOf` whose
+//! branch is a nullable `anyOf`, and an `anyOf` whose branch is a union with a `$ref` back to it.
+//! Instances deserialize from the bare JSON value.
 
 use json_schema_rs_macro::json_schema_to_rust;
 
@@ -8,7 +9,8 @@ json_schema_to_rust!(
     r##"{"$defs":{"Cat":{"type":"object","properties":{"meow":{"type":"boolean"}},"required":["meow"],"additionalProperties":false},"Dog":{"type":"object","properties":{"bark":{"type":"integer"}},"required":["bark"],"additionalProperties":false}},"type":"object","properties":{"pets":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"},{"type":"string"}]}}},"required":["pets"]}"##,
     r#"{"type":"object","properties":{"shapes":{"type":"array","items":{"oneOf":[{"title":"Circle","type":"object","properties":{"kind":{"const":"circle"},"radius":{"type":"number"}},"required":["kind","radius"]},{"title":"Square","type":"object","properties":{"kind":{"const":"square"},"side":{"type":"number"}},"required":["kind","side"]}]}}},"required":["shapes"]}"#,
     r#"{"type":"object","properties":{"label":{"anyOf":[{"type":"string"},{"type":"null"}]},"amount":{"type":["integer","number"]}},"required":["label","amount"]}"#,
-    r#"{"type":"object","properties":{"p":{"oneOf":[{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]},{"type":"string"}]}},"required":["p"]}"#
+    r#"{"type":"object","properties":{"p":{"oneOf":[{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]},{"type":"string"}]}},"required":["p"]}"#,
+    r##"{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#"}]},{"type":"integer"}]}"##
 );
 
 #[test]
@@ -115,6 +117,32 @@ fn nullable_oneof_branch_reads_null_objects_and_strings() {
         parse(r#"{"p":"s"}"#),
         parse(r#"{"p":1}"#),
     ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_in_union_with_in_place_ref_reads_each_branch_once() {
+    use schema_4::{RootAnyOf, RootVariant0AnyOf};
+    let parse = |json: &str| -> (Option<RootAnyOf>, Option<RootAnyOf>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<RootAnyOf>(json).ok(),
+            RootAnyOf::try_from(value).ok(),
+        )
+    };
+    let string = || -> Option<RootAnyOf> {
+        Some(RootAnyOf::Variant0(RootVariant0AnyOf::String(
+            "s".to_string(),
+        )))
+    };
+    let expected: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+        (string(), string()),
+        (Some(RootAnyOf::Integer(1)), Some(RootAnyOf::Integer(1))),
+        (None, None),
+        (None, None),
+    ];
+    let actual: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] =
+        [parse("\"s\""), parse("1"), parse("true"), parse("{}")];
     assert_eq!(expected, actual);
 }
 

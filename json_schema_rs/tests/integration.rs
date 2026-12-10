@@ -1509,6 +1509,9 @@ const SCENARIOS: &[&str] = &[
     "nullable_union_branch",
     "nullable_union_branch_definitions",
     "nullable_union_branch_root",
+    "union_in_union_in_place_ref",
+    "union_in_union_in_place_ref_definitions",
+    "union_in_union_in_place_ref_root",
     "string_branches_one_variant",
     "type_array_integer_number",
     "nullable_absent_vs_null",
@@ -2065,6 +2068,132 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         parse("null"),
         parse("[1]"),
         parse("[2]"),
+    ];
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "union_in_union_in_place_ref" => (
+                r##"{"$id":"https://example.com/root.json","type":"object","properties":{"a":{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#/properties/a"}]},{"type":"integer"}]},"b":{"anyOf":[{"oneOf":[{"type":"string"},{"$ref":"#/properties/b"}]},{"type":"integer"}]},"c":{"oneOf":[{"anyOf":[{"type":"string"},{"$ref":"#/properties/c"}]},{"type":"integer"}]},"d":{"anyOf":[{"$ref":"#/properties/d"},{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}]},"e":{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#/properties/e"}]},{"type":"array","items":{"$ref":"#/properties/e"}}]},"f":{"$ref":"#/$defs/u"},"g":{"$ref":"m.json"}},"$defs":{"u":{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#/$defs/u"}]},{"type":"object","properties":{"y":{"type":"boolean"}},"required":["y"]}]},"m":{"$id":"m.json","anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#"}]},{"type":"boolean"}]}}}"##,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::Root;
+    let read = |root: Root| -> String {
+        [
+            format!("{:?}", root.a),
+            format!("{:?}", root.b),
+            format!("{:?}", root.c),
+            format!("{:?}", root.d),
+            format!("{:?}", root.e),
+            format!("{:?}", root.f),
+            format!("{:?}", root.g),
+        ]
+        .into_iter()
+        .filter(|field| field != "None")
+        .collect::<Vec<String>>()
+        .join(",")
+    };
+    let parse = |json: &str| -> (Option<String>, Option<String>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<Root>(json).ok().map(read),
+            Root::try_from(value).ok().map(read),
+        )
+    };
+    let both = |read: Option<&str>| -> (Option<String>, Option<String>) {
+        (read.map(str::to_string), read.map(str::to_string))
+    };
+    let expected: Vec<(Option<String>, Option<String>)> = vec![
+        both(Some(r#"Some(Variant0(String("s")))"#)),
+        both(Some("Some(Integer(1))")),
+        both(None),
+        both(Some("Some(Integer(1))")),
+        both(None),
+        both(Some(r#"Some(Variant0(String("s")))"#)),
+        both(None),
+        both(Some("Some(Variant1(DX { x: 1, additional: {} }))")),
+        both(None),
+        both(Some(r#"Some(Array([Variant0(String("a")), Array([Variant0(String("b"))])]))"#)),
+        both(None),
+        both(Some("Some(Variant1(UY { y: true, additional: {} }))")),
+        both(Some(r#"Some(Variant0(String("s")))"#)),
+        both(None),
+        both(Some("Some(Boolean(true))")),
+        both(None),
+    ];
+    let actual: Vec<(Option<String>, Option<String>)> = vec![
+        parse(r#"{"a":"s"}"#),
+        parse(r#"{"a":1}"#),
+        parse(r#"{"a":true}"#),
+        parse(r#"{"b":1}"#),
+        parse(r#"{"b":"s"}"#),
+        parse(r#"{"c":"s"}"#),
+        parse(r#"{"c":1}"#),
+        parse(r#"{"d":{"x":1}}"#),
+        parse(r#"{"d":{}}"#),
+        parse(r#"{"e":["a",["b"]]}"#),
+        parse(r#"{"e":[1]}"#),
+        parse(r#"{"f":{"y":true}}"#),
+        parse(r#"{"f":"s"}"#),
+        parse(r#"{"f":1}"#),
+        parse(r#"{"g":true}"#),
+        parse(r#"{"g":1}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "union_in_union_in_place_ref_definitions" => (
+                r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"u":{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#/definitions/u"}]},{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]}},"type":"array","items":{"$ref":"#/definitions/u"}}"##,
+                default_code_gen.clone(),
+                r##"fn main() {
+    use compile_test::Root;
+    let parse = |json: &str| -> (Option<String>, Option<String>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<Root>(json).ok().map(|root| format!("{root:?}")),
+            Root::try_from(value).ok().map(|root| format!("{root:?}")),
+        )
+    };
+    let read = r#"Root([Variant0(String("s")), Variant1(UA { a: 1, additional: {} })])"#;
+    let expected: [(Option<String>, Option<String>); 3] = [
+        (Some(read.to_string()), Some(read.to_string())),
+        (None, None),
+        (None, None),
+    ];
+    let actual: [(Option<String>, Option<String>); 3] = [
+        parse(r#"["s",{"a":1}]"#),
+        parse(r#"[{"a":"x"}]"#),
+        parse("[1]"),
+    ];
+    assert_eq!(expected, actual);
+}
+"##,
+            ),
+            "union_in_union_in_place_ref_root" => (
+                r##"{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#"}]},{"type":"integer"}]}"##,
+                default_code_gen.clone(),
+                r#"fn main() {
+    use compile_test::{RootAnyOf, RootVariant0AnyOf};
+    let parse = |json: &str| -> (Option<RootAnyOf>, Option<RootAnyOf>) {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_str::<RootAnyOf>(json).ok(),
+            RootAnyOf::try_from(value).ok(),
+        )
+    };
+    let string: RootAnyOf = RootAnyOf::Variant0(RootVariant0AnyOf::String("s".to_string()));
+    let expected: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+        (Some(string.clone()), Some(string)),
+        (Some(RootAnyOf::Integer(1)), Some(RootAnyOf::Integer(1))),
+        (None, None),
+        (None, None),
+    ];
+    let actual: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+        parse("\"s\""),
+        parse("1"),
+        parse("true"),
+        parse("{}"),
     ];
     assert_eq!(expected, actual);
 }
