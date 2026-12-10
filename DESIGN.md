@@ -3268,8 +3268,12 @@ as a separate document.
   (array `items` to `prefixItems`, its `additionalItems` to `items`), at any depth, nested and kept-whole
   resources included, outside an embedded resource with its own `$schema`; refs to what moved follow it
   (`#/items/0` becomes `#/prefixItems/0`). It runs the walk of `read_in_own_draft`, but renames only, so a
-  standalone whose `items` is no array is untouched (a cheap scan skips the walk then). A schema with `prefixItems` beside an array `items` is
-  left as written. Rejected: the whole `read_in_own_draft` conversion (it drops keywords the target's model
+  standalone whose `items` is no array is untouched (a cheap scan skips the walk then). The same walk drops a
+  `prefixItems` beside an array `items` first: the array shows the schema is written in the target's draft, where
+  no draft below 2020-12 defines `prefixItems`, so the standalone ignores it, while the model would read it as a
+  tuple and the converter would write the array as an invalid array `additionalItems`; a ref into it lifts what
+  it names into `$defs`, as for any dropped keyword. A `prefixItems` alone is held as written, like any other
+  2020-12 keyword of such a standalone. Rejected: the whole `read_in_own_draft` conversion (it drops keywords the target's model
   may hold, as for identifiers above).
 - **One rule for where `$schema` switches dialect.** Every reader (the parser, the converter's upgrade walk,
   the anchor and dynamic-anchor walks, identifier detection) calls `opens_embedded_resource`: a `$schema`

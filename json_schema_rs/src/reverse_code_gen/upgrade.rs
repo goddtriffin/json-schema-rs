@@ -37,7 +37,9 @@
 //! target does. The array form of `items` is the exception:
 //! 2020-12 gives `items` one schema, so [`read_array_items_in_target_draft`] rewrites only that
 //! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
-//! follow. The converter writes them back as array `items` / `additionalItems`.
+//! follow. The converter writes them back as array `items` / `additionalItems`. A `prefixItems`
+//! beside an array `items` is no keyword of the draft that `items` is written in, so the same walk
+//! drops it first.
 //!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read here:
 //! it follows the rules of embedded resources. Only the keyword that names it is the enclosing
@@ -220,9 +222,13 @@ pub(super) fn read_in_own_draft(
 /// `prefixItems` and its `additionalItems` becomes `items`, and every ref to what moved follows
 /// it. 2020-12 gives `items` one schema, so
 /// the model would read the array as no schema at all, while the document the converter writes
-/// from `prefixItems` reads it as the target does. A schema that holds `prefixItems` beside it
-/// is left as written. On targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1),
-/// `schema` is left as it is.
+/// from `prefixItems` reads it as the target does. A `prefixItems` beside the array is dropped
+/// first: the array shows the schema is written in the target's draft, where no draft below
+/// 2020-12 defines `prefixItems`, while the model would read it as a tuple and the converter
+/// would write the array as an invalid array `additionalItems` (a ref into it lifts what it
+/// names into `$defs`, as for any dropped keyword). A `prefixItems` alone is held as written. On
+/// targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1), `schema` is left as it
+/// is.
 ///
 /// Returns an [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert
 /// into the model.
@@ -789,7 +795,8 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
 }
 
 /// Rewrites the schema object `object` as `rewrite` says, read as `dialect`: wholly into
-/// `model` (see [`convert_object`]), or only its array `items` when it holds no `prefixItems`.
+/// `model` (see [`convert_object`]), or only its array `items`, after dropping a `prefixItems`
+/// beside it (a keyword of no draft that form is written in).
 fn rewrite_object(
     object: &mut Map<String, Value>,
     dialect: Dialect,
@@ -800,9 +807,18 @@ fn rewrite_object(
         Rewrite::OwnDraft => convert_object(object, dialect, model),
         Rewrite::ArrayItems => {
             let mut changes: Changes = Changes::default();
-            if !object.contains_key("prefixItems") {
-                array_items_to_prefix_items(object, &mut changes);
+            // An array `items` is the target's own form, and no draft below 2020-12 defines
+            // `prefixItems`: it is an unknown keyword there, and the model would read it as a
+            // tuple, so it goes before the array `items` takes its name.
+            let beside_array_items: bool = object.get("items").is_some_and(Value::is_array);
+            if let Some(value) = beside_array_items
+                .then(|| object.remove("prefixItems"))
+                .flatten()
+            {
+                changes.renamed.insert("prefixItems".to_string(), None);
+                changes.dropped.push(("prefixItems".to_string(), value));
             }
+            array_items_to_prefix_items(object, &mut changes);
             changes
         }
     }
@@ -1173,6 +1189,98 @@ mod tests {
             .into_iter()
             .map(|[model, document]: [Vec<bool>; 2]| [own.clone(), model, document])
             .collect()
+    }
+
+    /// The targets below 2020-12, whose drafts define no `prefixItems`.
+    const TARGETS_BELOW_2020_12: [TargetDialect; 4] = [
+        TargetDialect::Draft04,
+        TargetDialect::Draft06,
+        TargetDialect::Draft07,
+        TargetDialect::Draft201909,
+    ];
+
+    /// For each target below 2020-12, whether each instance is valid against `standalone` read
+    /// in that target's draft (as `inline_subschema` reads a standalone without `$schema`), then
+    /// whether each `{"s": instance}` is valid against the model and against the document.
+    fn verdicts_beside_target_reading(
+        standalone: &Value,
+        instances: &[Value],
+    ) -> Vec<[Vec<bool>; 3]> {
+        TARGETS_BELOW_2020_12
+            .iter()
+            .map(|target: &TargetDialect| {
+                let mut read: Value = standalone.clone();
+                if let (Value::Object(object), Some(uri)) = (&mut read, target.schema_uri()) {
+                    object.insert("$schema".to_string(), json!(uri));
+                }
+                let read: Schema = Schema::try_from(read.to_string().as_str()).expect("a schema");
+                let own: Vec<bool> = instances
+                    .iter()
+                    .map(|instance: &Value| crate::validate(&read, instance).is_ok())
+                    .collect();
+                let generated: GeneratedSchema = generated(*target, standalone).expect("generated");
+                let model: Value = serde_json::to_value(generated.schema()).expect("json");
+                let document: Value = generated.to_value();
+                let [model, document]: [Vec<bool>; 2] =
+                    [&model, &document].map(|schema: &Value| {
+                        let schema: Schema =
+                            Schema::try_from(schema.to_string().as_str()).expect("a schema");
+                        instances
+                            .iter()
+                            .map(|instance: &Value| {
+                                crate::validate(&schema, &json!({"s": instance})).is_ok()
+                            })
+                            .collect()
+                    });
+                [own, model, document]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_beside_an_array_items_is_ignored_below_2020_12() {
+        let expected: Vec<[Vec<bool>; 3]> =
+            vec![[vec![true, false], vec![true, false], vec![true, false]]; 4];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading(
+            &json!({"prefixItems": [{"type": "integer"}], "items": [{"type": "string"}]}),
+            &[json!(["x"]), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_beside_an_array_items_is_dropped_from_the_draft_07_document() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "$schema": DRAFT_07,
+            "type": "object",
+            "properties": {"s": {"items": [{"type": "string"}]}}
+        }));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &json!({"prefixItems": [{"type": "integer"}], "items": [{"type": "string"}]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_into_a_prefix_items_beside_an_array_items_keeps_its_schema_below_2020_12() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true, false],
+                vec![true, false, true, false],
+                vec![true, false, true, false]
+            ];
+            4
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading(
+            &json!({
+                "prefixItems": [{"type": "string"}],
+                "items": [{"type": "integer"}],
+                "properties": {"x": {"$ref": "#/prefixItems/0"}}
+            }),
+            &[json!({"x": "a"}), json!({"x": 1}), json!([1]), json!(["a"])],
+        );
+        assert_eq!(expected, actual);
     }
 
     /// A draft-7 tuple: one integer, then nothing else.
