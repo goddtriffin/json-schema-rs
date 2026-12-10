@@ -1096,6 +1096,11 @@ impl<'a> TypeValidators<'a> {
         for (uri, value) in loaded {
             builder = builder.document(uri, value);
         }
+        // Every embedded document is one the generating registry reached; reaching each by its
+        // URI makes its `$id`s known even when the `$ref` that reached it was pruned away.
+        for document in self.documents.iter().skip(1) {
+            builder = builder.entry(document.uri);
+        }
         for uri in self.types.iter().flat_map(|uris| uris.iter()) {
             builder = builder.entry(*uri);
         }

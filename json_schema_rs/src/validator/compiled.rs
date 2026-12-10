@@ -1349,6 +1349,7 @@ impl CompiledSchema {
     /// formats, custom keywords, and target URIs equal after `map_uri` maps each of `self`'s.
     /// Two compilations of one schema whose documents differ only in what no compiled node
     /// reads (and in URIs `map_uri` accounts for) compare equal.
+    #[cfg(test)]
     pub(crate) fn same_validation(
         &self,
         other: &CompiledSchema,

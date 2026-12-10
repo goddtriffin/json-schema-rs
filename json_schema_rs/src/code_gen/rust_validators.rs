@@ -12,9 +12,9 @@
 //! What a static embeds does not depend on the machine: a document read from a file is
 //! identified by its path relative to the deepest directory holding every file document
 //! (`file:///schemas/pet.json`), never by its absolute path. Each static's documents are pruned
-//! to what its entries' validation reads ([`embedded_prune`](super::embedded_prune)); codegen
-//! compiles the pruned documents and embeds them only when they compile to the same validator
-//! as the documents it read, else the unpruned ones.
+//! to what its entries' validation reads ([`embedded_prune`](super::embedded_prune)), which
+//! compiles to the same validator as the documents read by construction; the suite-wide tests in
+//! `embedding_check_tests` check it.
 //!
 //! [`CodeGenSettings::self_validating`]: super::CodeGenSettings::self_validating
 
@@ -55,13 +55,18 @@ pub(crate) struct EmbeddedSet {
     /// fragment: entries resolve like a `$ref` written in the root, so an entry under either is
     /// embedded as its fragment alone (`#/$defs/a`).
     root_bases: Vec<String>,
+    /// Per document URI as read, where an id opens a resource (JSON Pointer segments): the
+    /// pruned document keeps those ids on the path to a compiled schema.
+    resources: HashMap<String, Vec<Vec<String>>>,
 }
 
 /// Maps the `file:` URIs of documents (and of the schemas in them) to their path relative to the
 /// deepest directory holding every `file:` document of the generation: with
 /// `file:///home/ada/api/schemas/` as that directory, `file:///home/ada/api/schemas/pet.json`
 /// becomes `file:///pet.json` on every machine. Relative references between the documents
-/// resolve exactly as before, since every one moves by the same prefix.
+/// resolve exactly as before, since every one moves by the same prefix. A registry with an id or
+/// reference that would resolve differently after the move (an absolute `file:` URI or path, a
+/// `..` past the common directory) keeps its URIs as read ([`Registry::moves_with`]).
 #[derive(Debug, Default)]
 struct FileRebase {
     /// The common directory, ending in `/`; `None` without `file:` documents.
@@ -165,11 +170,27 @@ pub(crate) fn embedded_sets(
                     }
                 }
             }
+            let rebase: Arc<FileRebase> = if registry.moves_with(|uri| rebase.apply(uri)) {
+                Arc::clone(&rebase)
+            } else {
+                log::debug!(
+                    "json-schema-rs: an id or reference resolves differently under machine-independent URIs; embedding the URIs as read"
+                );
+                Arc::new(FileRebase::default())
+            };
+            let mut resources: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+            for (uri, pointer) in registry.resource_roots() {
+                resources
+                    .entry(uri.to_string())
+                    .or_default()
+                    .push(pointer.to_vec());
+            }
             Ok(EmbeddedSet {
                 settings,
                 documents,
-                rebase: Arc::clone(&rebase),
+                rebase,
                 root_bases,
+                resources,
             })
         })
         .collect()
@@ -446,64 +467,58 @@ impl BufferValidators {
 
 /// What one static embeds: its documents and its entries' URIs. Compiles `entries` against
 /// `set` exactly as the generated static will (an error is a schema the validator cannot use),
-/// then makes the URIs machine-independent and prunes the documents to what the compiled schemas
-/// sit in. The first candidate that compiles to the same validator as the documents read is
-/// embedded: rebased and pruned, else rebased, else as read; the first two each with the entries
-/// under the root resource written as their fragment alone, else in full.
+/// then makes the URIs machine-independent, prunes the documents to the positions the compiled
+/// schemas were built from, and writes each entry under the root resource as its fragment
+/// alone. Each step keeps the validator the same by construction (see DESIGN.md, *Pruning
+/// keeps validation*); the suite-wide tests in `embedding_check_tests` check it.
 fn embedding(
     set: &EmbeddedSet,
     entries: &[Vec<String>],
 ) -> CodeGenResult<(Vec<OwnedDocument>, Vec<Vec<String>>)> {
-    let ((reference, reference_entries), located) =
-        compile(set.settings, &set.documents, entries, |v| {
-            v.compile_located()
-        })
-        .map_err(CodeGenError::SelfValidation)?;
+    let (_, located) = compile(set.settings, &set.documents, entries, |v| {
+        v.compile_located()
+    })
+    .map_err(CodeGenError::SelfValidation)?;
     let rebase = |uri: &str| -> String { set.rebase.apply(uri) };
-    let rebased_entries: Vec<Vec<String>> = entries
-        .iter()
-        .map(|uris| uris.iter().map(|uri| rebase(uri)).collect())
-        .collect();
-    let rebased: Vec<OwnedDocument> = set
-        .documents
-        .iter()
-        .map(|document| OwnedDocument {
-            uri: rebase(&document.uri),
-            ..document.clone()
-        })
-        .collect();
     let mut kept: HashMap<&str, Vec<&[String]>> = HashMap::new();
     for (uri, pointer) in &located {
         kept.entry(uri.as_str()).or_default().push(pointer);
     }
     let none: Vec<&[String]> = Vec::new();
-    let pruned: Option<Vec<OwnedDocument>> = set
+    let documents: Vec<OwnedDocument> = set
         .documents
         .iter()
-        .zip(&rebased)
-        .map(|(read, rebased)| {
-            let mut value: Value = serde_json::from_str(&rebased.json).ok()?;
-            prune(&mut value, kept.get(read.uri.as_str()).unwrap_or(&none));
-            Some(OwnedDocument {
-                json: serde_json::to_string(&value).ok()?,
-                ..rebased.clone()
+        .map(|read| {
+            let uri: String = rebase(&read.uri);
+            let mut value: Value = serde_json::from_str(&read.json).map_err(|e| {
+                CodeGenError::Io(std::io::Error::other(format!(
+                    "could not read back the schema document {uri}: {e}"
+                )))
+            })?;
+            let resources: Vec<&[String]> = set
+                .resources
+                .get(read.uri.as_str())
+                .map_or_else(Vec::new, |roots| roots.iter().map(Vec::as_slice).collect());
+            prune(
+                &mut value,
+                kept.get(read.uri.as_str()).unwrap_or(&none),
+                &resources,
+            );
+            let json: String = serde_json::to_string(&value).map_err(|e| {
+                CodeGenError::Io(std::io::Error::other(format!(
+                    "could not serialize the schema document {uri}: {e}"
+                )))
+            })?;
+            Ok(OwnedDocument {
+                uri,
+                json,
+                kind: read.kind,
             })
         })
-        .collect();
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
-    )]
-    let same = |documents: &[OwnedDocument], entries: &[Vec<String>]| -> bool {
-        compile(set.settings, documents, entries, |v| v.compile()).is_ok_and(
-            |(compiled, compiled_entries)| {
-                compiled_entries == reference_entries
-                    && reference.same_validation(&compiled, |uri| rebase(uri))
-            },
-        )
-    };
+        .collect::<CodeGenResult<Vec<OwnedDocument>>>()?;
     let root_bases: Vec<String> = set.root_bases.iter().map(|base| rebase(base)).collect();
     let short = |uri: &String| -> String {
+        let uri: String = rebase(uri);
         root_bases
             .iter()
             .find_map(|base| {
@@ -512,32 +527,50 @@ fn embedding(
             })
             .map_or_else(|| uri.clone(), str::to_string)
     };
-    let short_entries: Vec<Vec<String>> = rebased_entries
+    let entries: Vec<Vec<String>> = entries
         .iter()
         .map(|uris| uris.iter().map(short).collect())
         .collect();
-    let with_entries = |documents: Vec<OwnedDocument>| {
-        if same(&documents, &short_entries) {
-            return Some((documents, short_entries.clone()));
+    Ok((documents, entries))
+}
+
+/// The validator of `entries` over `set`'s documents as read, and over what [`embedding`]
+/// embeds for them. `None` when the documents as read do not compile; an error when the embedded
+/// documents do not compile, or compile to a validator [`CompiledSchema::same_validation`] tells
+/// apart (its URIs mapped as embedding moves them).
+#[cfg(test)]
+pub(super) fn embedded_validators(
+    set: &EmbeddedSet,
+    entries: &[Vec<String>],
+) -> Option<Result<(CompiledEntries, CompiledEntries), String>> {
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
+    )]
+    let read: CompiledEntries =
+        compile(set.settings, &set.documents, entries, |v| v.compile()).ok()?;
+    let checked = || -> Result<(CompiledEntries, CompiledEntries), String> {
+        let (documents, embedded_entries) = embedding(set, entries).map_err(|e| e.to_string())?;
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "the method path is bound to one `TypeValidators` lifetime; the closure is not"
+        )]
+        let embedded: CompiledEntries =
+            compile(set.settings, &documents, &embedded_entries, |v| v.compile())
+                .map_err(|e| format!("the embedded documents do not compile: {e}"))?;
+        if read.1 != embedded.1
+            || !read
+                .0
+                .same_validation(&embedded.0, |uri| set.rebase.apply(uri))
+        {
+            return Err(format!(
+                "the embedded documents compile to another validator: {:?}",
+                documents.iter().map(|d| &d.json).collect::<Vec<_>>()
+            ));
         }
-        log::debug!(
-            "json-schema-rs: the embedded entries resolve differently as fragments; embedding them in full"
-        );
-        same(&documents, &rebased_entries).then(|| (documents, rebased_entries.clone()))
+        Ok((read, embedded))
     };
-    if let Some(embedded) = pruned.and_then(with_entries) {
-        return Ok(embedded);
-    }
-    log::debug!(
-        "json-schema-rs: the pruned embedded documents validate differently; embedding them whole"
-    );
-    if let Some(embedded) = with_entries(rebased) {
-        return Ok(embedded);
-    }
-    log::debug!(
-        "json-schema-rs: the embedded documents validate differently under machine-independent URIs; embedding their URIs as read"
-    );
-    Ok((set.documents.clone(), entries.to_vec()))
+    Some(checked())
 }
 
 /// Per check (a schema `default` and the target of its type), whether the value satisfies the
@@ -733,12 +766,11 @@ fn dialect_settings_tokens(rt: &str, settings: Option<DialectSettings>) -> Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedSet, FileRebase, OwnedDocument, compile, embedded_sets, embedding};
+    use super::{EmbeddedSet, FileRebase, compile, embedded_sets, embedding};
     use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
-    use crate::validator::{CompiledEntries, EmbeddedDocumentKind};
+    use crate::validator::CompiledEntries;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     /// The embedded documents carry a custom metaschema, so the static validates with its
     /// vocabularies (here format assertion), as the library does.
@@ -835,24 +867,26 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The embedded set of the registry with `documents[0]` as its root at its URI and the rest
+    /// retrievable at theirs.
     fn set(documents: &[(&str, &str)]) -> EmbeddedSet {
-        EmbeddedSet {
-            settings: None,
-            documents: documents
-                .iter()
-                .map(|(uri, json)| OwnedDocument {
-                    uri: (*uri).to_string(),
-                    json: (*json).to_string(),
-                    kind: EmbeddedDocumentKind::Parsed(None),
-                })
-                .collect(),
-            rebase: Arc::new(FileRebase::new(documents.iter().map(|(uri, _)| *uri))),
-            root_bases: documents
-                .first()
-                .map(|(uri, _)| (*uri).to_string())
-                .into_iter()
-                .collect(),
-        }
+        let parse = |json: &str| -> Value { serde_json::from_str(json).expect("JSON") };
+        let (root_uri, root_json) = documents[0];
+        let schema: Schema =
+            Schema::new_from_serde_value(&parse(root_json), &JsonSchemaSettings::default())
+                .expect("parses");
+        let others: BTreeMap<String, Value> = documents[1..]
+            .iter()
+            .map(|(uri, json)| ((*uri).to_string(), parse(json)))
+            .collect();
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri(root_uri)
+            .retriever(others)
+            .build(&schema)
+            .expect("builds");
+        let mut sets: Vec<EmbeddedSet> =
+            embedded_sets(&[registry], &JsonSchemaSettings::default()).expect("embeds");
+        sets.remove(0)
     }
 
     /// The embedded (URI, JSON) pairs and entries of `set`.
@@ -872,9 +906,9 @@ mod tests {
     }
 
     #[test]
-    fn pruned_documents_that_validate_differently_are_embedded_whole() {
-        // Draft 7 ignores `$id` next to `$ref`; the path to `C` keeps `$id` but not `$ref`, which
-        // would make `A` a resource of its own and move `C`'s canonical URI.
+    fn an_id_beside_a_ref_the_draft_ignores_is_pruned_with_it() {
+        // Draft 7 ignores `A`'s `$id` beside its `$ref`; the path to `C` does not keep the `$ref`,
+        // so it drops the `$id` too: kept, it would make `A` a resource and move `C`'s URI.
         let json: &str = r##"{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.com/root.json","definitions":{"A":{"$id":"https://example.com/a.json","$ref":"#/definitions/B","definitions":{"C":{"type":"string","title":"C"}}},"B":{}}}"##;
         let actual = embedded(
             &set(&[("https://example.com/root.json", json)]),
@@ -883,7 +917,7 @@ mod tests {
         let expected = (
             vec![(
                 "https://example.com/root.json".to_string(),
-                json.to_string(),
+                r#"{"$id":"https://example.com/root.json","$schema":"http://json-schema.org/draft-07/schema#","definitions":{"A":{"definitions":{"C":{"type":"string"}}}}}"#.to_string(),
             )],
             vec![vec!["#/definitions/A/definitions/C".to_string()]],
         );
@@ -930,7 +964,79 @@ mod tests {
                 ("file:///abs/dir/a.json".to_string(), a.to_string()),
                 ("file:///abs/dir/b.json".to_string(), b.to_string()),
             ],
-            vec![vec!["file:///abs/dir/a.json#".to_string()]],
+            vec![vec!["#".to_string()]],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// The URIs of `set`'s embedded documents.
+    fn embedded_uris(documents: &[(&str, &str)]) -> Vec<String> {
+        let (documents, _) = embedded(&set(documents), &[&[]]);
+        documents.into_iter().map(|(uri, _)| uri).collect()
+    }
+
+    #[test]
+    fn documents_naming_an_absolute_path_keep_their_uris_as_read() {
+        let actual: Vec<String> = embedded_uris(&[
+            ("file:///abs/dir/a.json", r#"{"$ref":"/abs/dir/b.json"}"#),
+            ("file:///abs/dir/b.json", r#"{"type":"string"}"#),
+        ]);
+        let expected: Vec<String> = vec![
+            "file:///abs/dir/a.json".to_string(),
+            "file:///abs/dir/b.json".to_string(),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn documents_naming_a_path_past_the_common_directory_keep_their_uris_as_read() {
+        // `../../dir/b.json` climbs past `file:///abs/dir/`: from `file:///a.json` it would name
+        // `file:///dir/b.json`, not the rebased `file:///b.json`.
+        let actual: Vec<String> = embedded_uris(&[
+            (
+                "file:///abs/dir/a.json",
+                r#"{"$ref":"../../abs/dir/b.json"}"#,
+            ),
+            ("file:///abs/dir/b.json", r#"{"type":"string"}"#),
+        ]);
+        let expected: Vec<String> = vec![
+            "file:///abs/dir/a.json".to_string(),
+            "file:///abs/dir/b.json".to_string(),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_root_id_naming_an_absolute_file_uri_keeps_the_uris_as_read() {
+        let actual: Vec<String> = embedded_uris(&[(
+            "file:///abs/dir/a.json",
+            r#"{"$id":"file:///abs/dir/a.json","type":"string"}"#,
+        )]);
+        let expected: Vec<String> = vec!["file:///abs/dir/a.json".to_string()];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_nested_relative_id_moves_with_its_document() {
+        let a: &str = r#"{"$defs":{"n":{"$id":"sub/n.json","title":"N","$ref":"m.json"}},"$ref":"sub/n.json"}"#;
+        let m: &str = r#"{"type":"string"}"#;
+        let actual = embedded(
+            &set(&[
+                ("file:///abs/dir/a.json", a),
+                ("file:///abs/dir/sub/m.json", m),
+            ]),
+            &[&["file:///abs/dir/a.json#"]],
+        );
+        let expected = (
+            vec![
+                (
+                    "file:///a.json".to_string(),
+                    r#"{"$defs":{"n":{"$id":"sub/n.json","$ref":"m.json"}},"$ref":"sub/n.json"}"#
+                        .to_string(),
+                ),
+                ("file:///sub/m.json".to_string(), m.to_string()),
+            ],
+            vec![vec!["#".to_string()]],
         );
         assert_eq!(expected, actual);
     }
