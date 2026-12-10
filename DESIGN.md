@@ -3763,12 +3763,23 @@ Decisions:
   string-only features change that form; the schema follows the default. Under `arbitrary-precision`,
   `serde_json` hands `rust_decimal` any number beyond `i64`/`u64` integers as a map it rejects (unless its
   `serde-arbitrary-precision` feature is on), so there `Decimal` is an integer in that range or a string.
+  Three gaps follow. The schema allows `-0` there, which `Decimal` rejects. A `rust_decimal` with its own
+  `serde-arbitrary-precision` feature (turned on by the user) also takes `12.5`, which the schema rejects.
+  The branch keys on this crate's `arbitrary-precision` feature, not `serde_json`'s, so another crate that
+  enables `serde_json/arbitrary_precision` leaves the schema number-or-string while `serde_json` hands
+  `Decimal` maps.
+- **`jiff`** targets jiff 1.x, while schemars' `jiff02` targets jiff 0.2, so a project on jiff 0.2 cannot
+  move from schemars unchanged.
+- **`raw_value`** keeps schemars' feature name rather than the repo's kebab-case (`arbitrary-precision`,
+  `linear-regex`), so that moving from schemars changes no feature line; it is also the name of
+  `serde_json`'s own feature, which it turns on.
 - **`semver`** is already a dependency, so its impls need no feature. The pattern is semver.org's, which the
   strict parser follows; it does not say that each number fits in a `u64`.
 - **`TimeDelta`** at chrono's extreme seconds takes only part of a second's nanoseconds; the schema does not
   say so.
 - **`ArrayString<CAP>`** limits UTF-8 bytes; `maxLength` counts characters, so the schema rejects only what
-  serde rejects but takes some strings over `CAP` bytes.
+  serde rejects but takes some strings over `CAP` bytes. `ArrayString<3>` with "ééé" (6 bytes) is
+  accepted by the schema and rejected by serde; a test pins it.
 - **The CLI** does no reverse codegen, so it has none of these features.
 - **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
   type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map

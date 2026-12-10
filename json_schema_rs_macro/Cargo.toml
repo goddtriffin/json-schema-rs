@@ -69,7 +69,7 @@ indexmap = { workspace = true, features = ["serde"] }
 # Line and column of spans outside a compiler run, so unit tests can check where an error points.
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 # The `convert` test converts decimal strings to `rust_decimal::Decimal`.
-rust_decimal.workspace = true
+rust_decimal = { workspace = true, features = ["serde", "std"] }
 # `rc`: the tests read `Rc`, `Arc` and their `Weak`s.
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }

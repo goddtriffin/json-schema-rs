@@ -318,6 +318,20 @@ fn array_string_reads_at_most_its_capacity() {
     );
 }
 
+/// Known gap (DESIGN.md, *Third-party types*): `maxLength` counts characters, `ArrayString` limits
+/// UTF-8 bytes, so "ééé" (3 characters, 6 bytes) passes the schema and fails serde.
+#[cfg(feature = "arrayvec")]
+#[test]
+fn array_string_counts_bytes_where_the_schema_counts_characters() {
+    let instance = json!("ééé");
+    assert!(serde_json::from_str::<arrayvec::ArrayString<3>>(&instance.to_string()).is_err());
+    for target in EVERY_TARGET {
+        let (model, document, _) = schemas::<arrayvec::ArrayString<3>>(target);
+        assert_eq!(accepts(&model, std::slice::from_ref(&instance)), [true]);
+        assert_eq!(accepts(&document, std::slice::from_ref(&instance)), [true]);
+    }
+}
+
 #[cfg(feature = "either")]
 #[test]
 fn either_reads_an_externally_tagged_variant() {
