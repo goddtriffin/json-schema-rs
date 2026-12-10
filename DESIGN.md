@@ -2324,7 +2324,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   sorting and deduplicating the strings, and indexing one-value lists, which slowed compile on schemas with
   many small enums more than the lookups saved.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
-  bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer.
+  bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
+  integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not
+  `f64::fract`, which on the baseline x86-64 target calls `trunc` through the dynamic linker, and which the
+  compiler hoisted into every `type` check of a number, `u64` and `i64` ones included.
 
 ### Recursion and in-place loops
 

@@ -70,8 +70,30 @@ pub(crate) fn is_integer(n: &Number, semantics: IntegerSemantics) -> bool {
     match (Num::from(n), semantics) {
         (Num::Int(_), _) => true,
         (Num::Float(_), IntegerSemantics::Lexical) => false,
-        (Num::Float(f), IntegerSemantics::Numeric) => f.is_finite() && f.fract() == 0.0,
+        (Num::Float(f), IntegerSemantics::Numeric) => is_whole(f),
     }
+}
+
+/// Whether `f` is finite with a zero fractional part, without `f64::fract`: on the baseline
+/// x86-64 target that calls `trunc` through the dynamic linker, and the compiler computes it for
+/// every number a `type` check sees, before it knows the number is an `f64`. Below 2^52 in
+/// magnitude the cast to `i64` truncates exactly, so `f` is whole iff the round trip keeps it;
+/// every finite `f64` from 2^52 up is whole.
+#[inline]
+#[expect(
+    clippy::float_cmp,
+    reason = "whether the round trip is exact is the test"
+)]
+fn is_whole(f: f64) -> bool {
+    // 2^52: the least magnitude from which every `f64` is an integer.
+    const WHOLE_FROM: f64 = 4_503_599_627_370_496.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "below 2^52 the cast truncates exactly and the integer converts back exactly"
+    )]
+    let round_trip: f64 = (f as i64) as f64;
+    f.is_finite() && (f.abs() >= WHOLE_FROM || round_trip == f)
 }
 
 /// Magnitude below which a whole `f64` converts to `i128` with room to add or subtract one.
@@ -277,7 +299,7 @@ pub(super) fn hash_number<H: Hasher>(n: &Number, state: &mut H) {
 /// (see `exact.rs`).
 #[cfg(test)]
 mod tests {
-    use super::{cmp_num, is_integer, is_multiple_of, non_negative_integer};
+    use super::{cmp_num, is_integer, is_multiple_of, is_whole, non_negative_integer};
     use crate::json_schema::IntegerSemantics;
     use crate::number::{JsonEqKey, json_equal};
     use serde_json::{Number, Value};
@@ -290,6 +312,32 @@ mod tests {
 
     fn value(text: &str) -> Value {
         serde_json::from_str(text).expect("valid JSON")
+    }
+
+    #[test]
+    fn is_whole_matches_a_zero_fraction() {
+        let cases: [f64; 14] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.5,
+            0.5,
+            1e3,
+            4_503_599_627_370_495.5,
+            4_503_599_627_370_496.0,
+            -4_503_599_627_370_497.0,
+            9.3e18,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let expected: Vec<bool> = cases
+            .iter()
+            .map(|f| f.is_finite() && f.fract() == 0.0)
+            .collect();
+        let actual: Vec<bool> = cases.iter().map(|f| is_whole(*f)).collect();
+        assert_eq!(expected, actual);
     }
 
     #[test]
