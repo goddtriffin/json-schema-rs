@@ -401,6 +401,23 @@ fn flattened_integer_keyed_map_reads_no_entry() {
     );
 }
 
+/// serde reads the leftover entries of a flattened map from a copy of the input, which holds no
+/// 128-bit integer.
+#[derive(Deserialize, Serialize, ToJsonSchema)]
+struct FlattenedWideValues {
+    name: String,
+    #[serde(flatten)]
+    rest: BTreeMap<String, i128>,
+}
+
+#[test]
+fn flattened_map_of_i128_reads_no_entry() {
+    assert_agrees::<FlattenedWideValues>(
+        &[json!({"name": "a"}), json!({"name": "a", "x": 1})],
+        &[true, false],
+    );
+}
+
 /// A `u8` and a string.
 fn wrappers_read_what_they_hold_instances() -> (Vec<Value>, Vec<bool>) {
     (vec![json!(1), json!("a")], vec![true, false])

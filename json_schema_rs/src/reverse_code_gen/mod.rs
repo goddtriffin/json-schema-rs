@@ -5821,7 +5821,7 @@ macro_rules! wide_integer_schema {
             }
 
             fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                if generator.reader() == Reader::Buffered {
+                if matches!(generator.reader(), Reader::Buffered | Reader::FlatMap) {
                     return derive_support::never_schema();
                 }
                 with_number_format(
@@ -6199,6 +6199,7 @@ impl<T: ToJsonSchema, S> ToJsonSchema for indexmap::IndexSet<T, S> {
 
 /// The property names serde reads as a map's key type.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyNames {
     /// Every name.
     Any,

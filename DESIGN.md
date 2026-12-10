@@ -3579,7 +3579,7 @@ writes, so a derive holding any of them compiles.
 | Type | Schema |
 |---|---|
 | `isize`, `usize` | an integer in the type's range on the build target |
-| `i128`, `u128` | an integer in the type's range; under the buffered reader nothing, since serde's `Content` holds no 128-bit integer |
+| `i128`, `u128` | an integer in the type's range; under the buffered reader and in a flattened map nothing, since serde's `Content` holds no 128-bit integer |
 | `NonZero*` | the integer's schema without `0`: `minimum: 1` when unsigned, `not: {const: 0}` when signed |
 | `char` | a string of exactly one character (`minLength` = `maxLength` = 1) |
 | `(T0, ..., T15)` | an array of one item per element (`prefixItems`), as a tuple struct |
@@ -3619,6 +3619,10 @@ Decisions:
 - **Known divergences**: the strict reader also stands for an untagged enum's borrowed copy, which it cannot
   tell from the text, so there integer and `bool` keys and 128-bit integers are looser than serde. Without
   `arbitrary_precision` the 128-bit bounds round to `f64`.
+  In a flattened map, a 128-bit integer value reads nothing, as serde's borrowed copy has no
+  `deserialize_i128`: the schema matches nothing there, as under the buffered reader. An integer map key
+  written with a JSON escape (`{"1": true}` for `BTreeMap<u8, bool>`) is rejected by `serde_json`, which
+  reads the raw bytes, but the schema sees the name `"1"` and accepts it; no schema can tell the two apart.
 
 ### Flattened fields
 
