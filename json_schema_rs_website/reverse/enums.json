@@ -10,23 +10,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "None",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "None": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "None",
+                    "type": "string"
                   },
                   "value": {
                     "type": "null"
@@ -40,23 +25,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "OpenUrl",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "OpenUrl": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "OpenUrl",
+                    "type": "string"
                   },
                   "value": {
                     "type": "string"
@@ -71,23 +41,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "Move",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "Move": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "Move",
+                    "type": "string"
                   },
                   "value": {
                     "properties": {
@@ -256,23 +211,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "None",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "None": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "None",
+                    "type": "string"
                   },
                   "value": {
                     "type": "null"
@@ -286,23 +226,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "OpenUrl",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "OpenUrl": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "OpenUrl",
+                    "type": "string"
                   },
                   "value": {
                     "type": "string"
@@ -317,23 +242,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "Move",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "Move": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "Move",
+                    "type": "string"
                   },
                   "value": {
                     "properties": {
@@ -503,28 +413,10 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "enum": [
-                            "None"
-                          ],
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "None": {
-                              "enum": [
-                                null
-                              ],
-                              "nullable": true
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "enum": [
+                        "None"
+                      ],
+                      "type": "string"
                     },
                     "value": {
                       "enum": [
@@ -541,28 +433,10 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "enum": [
-                            "OpenUrl"
-                          ],
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "OpenUrl": {
-                              "enum": [
-                                null
-                              ],
-                              "nullable": true
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "enum": [
+                        "OpenUrl"
+                      ],
+                      "type": "string"
                     },
                     "value": {
                       "type": "string"
@@ -577,28 +451,10 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "enum": [
-                            "Move"
-                          ],
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "Move": {
-                              "enum": [
-                                null
-                              ],
-                              "nullable": true
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "enum": [
+                        "Move"
+                      ],
+                      "type": "string"
                     },
                     "value": {
                       "properties": {
@@ -774,23 +630,8 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "const": "None",
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "None": {
-                              "type": "null"
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "const": "None",
+                      "type": "string"
                     },
                     "value": {
                       "type": "null"
@@ -804,23 +645,8 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "const": "OpenUrl",
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "OpenUrl": {
-                              "type": "null"
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "const": "OpenUrl",
+                      "type": "string"
                     },
                     "value": {
                       "type": "string"
@@ -835,23 +661,8 @@
                 {
                   "properties": {
                     "type": {
-                      "anyOf": [
-                        {
-                          "const": "Move",
-                          "type": "string"
-                        },
-                        {
-                          "additionalProperties": false,
-                          "maxProperties": 1,
-                          "minProperties": 1,
-                          "properties": {
-                            "Move": {
-                              "type": "null"
-                            }
-                          },
-                          "type": "object"
-                        }
-                      ]
+                      "const": "Move",
+                      "type": "string"
                     },
                     "value": {
                       "properties": {
@@ -1021,25 +832,10 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "enum": [
-                          "None"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "None": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "enum": [
+                      "None"
+                    ],
+                    "type": "string"
                   },
                   "value": {
                     "type": "null"
@@ -1053,25 +849,10 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "enum": [
-                          "OpenUrl"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "OpenUrl": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "enum": [
+                      "OpenUrl"
+                    ],
+                    "type": "string"
                   },
                   "value": {
                     "type": "string"
@@ -1086,25 +867,10 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "enum": [
-                          "Move"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "Move": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "enum": [
+                      "Move"
+                    ],
+                    "type": "string"
                   },
                   "value": {
                     "properties": {
@@ -1282,23 +1048,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "None",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "None": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "None",
+                    "type": "string"
                   },
                   "value": {
                     "type": "null"
@@ -1312,23 +1063,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "OpenUrl",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "OpenUrl": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "OpenUrl",
+                    "type": "string"
                   },
                   "value": {
                     "type": "string"
@@ -1343,23 +1079,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "Move",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "Move": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "Move",
+                    "type": "string"
                   },
                   "value": {
                     "properties": {
@@ -1528,23 +1249,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "None",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "None": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "None",
+                    "type": "string"
                   },
                   "value": {
                     "type": "null"
@@ -1558,23 +1264,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "OpenUrl",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "OpenUrl": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "OpenUrl",
+                    "type": "string"
                   },
                   "value": {
                     "type": "string"
@@ -1589,23 +1280,8 @@
               {
                 "properties": {
                   "type": {
-                    "anyOf": [
-                      {
-                        "const": "Move",
-                        "type": "string"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "maxProperties": 1,
-                        "minProperties": 1,
-                        "properties": {
-                          "Move": {
-                            "type": "null"
-                          }
-                        },
-                        "type": "object"
-                      }
-                    ]
+                    "const": "Move",
+                    "type": "string"
                   },
                   "value": {
                     "properties": {

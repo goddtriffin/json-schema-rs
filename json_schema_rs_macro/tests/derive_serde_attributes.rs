@@ -103,20 +103,6 @@ enum Adjacent {
     D(i32, String),
 }
 
-/// A strict adjacent tag: the variant's name, or a one-key map from it to null.
-fn adjacent_tag(name: &str) -> serde_json::Value {
-    serde_json::json!({"anyOf": [
-        { "type": "string", "const": name },
-        {
-            "type": "object",
-            "properties": { name: { "type": "null" } },
-            "additionalProperties": false,
-            "minProperties": 1,
-            "maxProperties": 1
-        }
-    ]})
-}
-
 #[test]
 fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
@@ -124,13 +110,13 @@ fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
         "oneOf": [
             {
                 "type": "object",
-                "properties": { "t": adjacent_tag("A"), "c": { "type": "string" } },
+                "properties": { "t": { "type": "string", "const": "A" }, "c": { "type": "string" } },
                 "required": ["t", "c"]
             },
             {
                 "type": "object",
                 "properties": {
-                    "t": adjacent_tag("B"),
+                    "t": { "type": "string", "const": "B" },
                     "c": {
                         "type": "object",
                         "properties": { "x": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
@@ -141,13 +127,13 @@ fn adjacently_tagged_enum_puts_the_payload_under_the_content_key() {
             },
             {
                 "type": "object",
-                "properties": { "t": adjacent_tag("C"), "c": { "type": "null" } },
+                "properties": { "t": { "type": "string", "const": "C" }, "c": { "type": "null" } },
                 "required": ["t"]
             },
             {
                 "type": "object",
                 "properties": {
-                    "t": adjacent_tag("D"),
+                    "t": { "type": "string", "const": "D" },
                     "c": {
                         "type": "array",
                         "prefixItems": [

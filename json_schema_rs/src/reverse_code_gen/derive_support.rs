@@ -1178,10 +1178,10 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
     object_of(properties, required, parts, checks, unnamed.into_schema())
 }
 
-/// The tags serde reads before the adjacently tagged `content`: a string naming a variant (any
-/// string for a `#[serde(other)]` variant), or a one-key object of such a key holding `null` or
-/// an empty object (serde reads the tag as a unit variant from a buffered copy, see
-/// [`map_form_tag`]). An `enum` of strings needs no `type`.
+/// The tags serde reads before the adjacently tagged `content` of a flattened enum: a string
+/// naming a variant (any string for a `#[serde(other)]` variant), or a one-key object of such a
+/// key holding `null` or an empty object (serde reads the tag as a unit variant from a buffered
+/// copy, see [`map_form_tag`]). An `enum` of strings needs no `type`.
 fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
     let names: JsonSchema = if content.any_tag {
         JsonSchema {
@@ -1204,26 +1204,23 @@ fn adjacent_tag_schema(content: &AdjacentContent) -> JsonSchema {
     JsonSchema {
         any_of: Some(vec![
             Schema::from(names),
-            Schema::from(map_form_tag(keys, &[], true)),
+            Schema::from(map_form_tag(keys, &[])),
         ]),
         ..JsonSchema::default()
     }
 }
 
-/// A tag in map form, as serde's `deserialize_enum` reads it: a one-key object whose key is one
-/// of `keys` (any key but `excluded` when `None`) and whose value is a unit, `null` or, read from
-/// an owned buffered copy (`buffered`), also an empty object. Written with `properties` and
-/// `additionalProperties`, as draft 4 has no `propertyNames`.
-fn map_form_tag(keys: Option<&[&str]>, excluded: &[&str], buffered: bool) -> JsonSchema {
+/// A tag in map form, as serde's `deserialize_enum` reads it from an owned buffered copy: a
+/// one-key object whose key is one of `keys` (any key but `excluded` when `None`) and whose value
+/// is a unit, `null` or an empty object. Written with `properties` and `additionalProperties`, as
+/// draft 4 has no `propertyNames`.
+fn map_form_tag(keys: Option<&[&str]>, excluded: &[&str]) -> JsonSchema {
     let mut unit: JsonSchema = JsonSchema {
-        type_: Some(JsonType::Null.into()),
+        type_: Some(TypeSet::from(JsonType::Null).with(JsonType::Object)),
         ..JsonSchema::default()
     };
-    if buffered {
-        unit.type_ = Some(TypeSet::from(JsonType::Null).with(JsonType::Object));
-        unit.extensions
-            .insert("maxProperties".to_string(), serde_json::Value::from(0));
-    }
+    unit.extensions
+        .insert("maxProperties".to_string(), serde_json::Value::from(0));
     let unit: Schema = Schema::from(unit);
     let mut one_key: JsonSchema = match keys {
         Some(keys) => JsonSchema {
@@ -3664,26 +3661,30 @@ fn tag_schema(variant: &VariantSpec, other_names: &[serde_json::Value]) -> JsonS
     }
 }
 
-/// The adjacent tag of `variant`: serde reads it with `deserialize_enum`, so it is the variant's
-/// name ([`tag_schema`]) or a one-key object of that name holding a unit ([`map_form_tag`]), an
-/// empty object too when serde reads from an owned buffered copy (`buffered`, under
-/// `#[serde(flatten)]` or inside an internally tagged enum).
+/// The adjacent tag of `variant`: the variant's name ([`tag_schema`]). serde reads it with
+/// `deserialize_enum`, so read from an owned buffered copy (`buffered`, under `#[serde(flatten)]`
+/// or inside an internally tagged enum) it is also a one-key object of that name holding a unit
+/// ([`map_form_tag`]). Elsewhere the map form is left out, stricter than `serde_json`, as for an
+/// externally tagged unit variant (DESIGN.md).
 fn adjacent_variant_tag_schema(
     variant: &VariantSpec,
     other_names: &[serde_json::Value],
     buffered: bool,
 ) -> JsonSchema {
+    if !buffered {
+        return tag_schema(variant, other_names);
+    }
     let map_form: JsonSchema = if variant.other {
         let excluded: Vec<&str> = other_names
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        map_form_tag(None, &excluded, buffered)
+        map_form_tag(None, &excluded)
     } else {
         let names: Vec<&str> = std::iter::once(variant.name)
             .chain(variant.aliases.iter().copied())
             .collect();
-        map_form_tag(Some(&names), &[], buffered)
+        map_form_tag(Some(&names), &[])
     };
     JsonSchema {
         any_of: Some(vec![

@@ -7,7 +7,9 @@
 //!   `Box` of one, `ToJsonSchema::READS_ABSENT`) accepts. A tuple or struct variant always needs
 //!   its content.
 //! - The tag: serde reads it with `deserialize_enum`, so a one-key object naming the variant and
-//!   holding a unit (`null`; also `{}` from a buffered copy) is a tag too.
+//!   holding a unit is a tag too. The schema takes that map form only where serde reads the tag
+//!   from an owned buffered copy (flattened, inside an internally tagged enum), holding `null` or
+//!   `{}`; elsewhere it takes the string only, stricter than serde on purpose (DESIGN.md).
 //! - The content a flattened `Option` of the enum leaves after a tag serde rejects reaches the
 //!   closed readers after it.
 //!
@@ -49,22 +51,33 @@ fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(
     instances: &[Value],
     expected: &[bool],
 ) {
-    let serde: Vec<bool> = instances
+    assert_verdicts::<T>(instances, expected, expected);
+}
+
+/// Asserts that `serde_json` reads `T` from `instances` (as text) as `serde` says, and that the
+/// model (`schema()`) and the document (`to_value()`) of `T` accept the ones `schema` says on
+/// every target.
+fn assert_verdicts<T: ToJsonSchema + for<'de> Deserialize<'de>>(
+    instances: &[Value],
+    serde: &[bool],
+    schema: &[bool],
+) {
+    let read: Vec<bool> = instances
         .iter()
         .map(|instance: &Value| serde_json::from_str::<T>(&instance.to_string()).is_ok())
         .collect();
-    assert_eq!(expected, serde.as_slice(), "serde's verdicts");
+    assert_eq!(serde, read.as_slice(), "serde's verdicts");
     for target in EVERY_TARGET {
         let generated: GeneratedSchema = generated::<T>(target);
         let model: Schema = Schema::from(generated.schema().clone());
         let text: String = generated.to_value().to_string();
         let document: Schema = Schema::try_from(text.as_str()).expect("parse");
-        for (kind, schema) in [("model", &model), ("document", &document)] {
+        for (kind, candidate) in [("model", &model), ("document", &document)] {
             let actual: Vec<bool> = instances
                 .iter()
-                .map(|instance: &Value| json_schema_rs::validate(schema, instance).is_ok())
+                .map(|instance: &Value| json_schema_rs::validate(candidate, instance).is_ok())
                 .collect();
-            assert_eq!(serde, actual, "{target:?} {kind}: {text}");
+            assert_eq!(schema, actual.as_slice(), "{target:?} {kind}: {text}");
         }
     }
 }
@@ -399,6 +412,20 @@ enum UntaggedAdjacent {
     X(AdjacentWithUnit),
 }
 
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "k")]
+#[expect(dead_code)]
+enum InternalAdjacent {
+    X(AdjacentWithUnit),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(tag = "k")]
+#[expect(dead_code)]
+enum InternalAdjacentWithOther {
+    X(AdjacentWithOther),
+}
+
 /// Map-form tags, and the strings and malformed objects around them.
 fn map_tags() -> [Value; 14] {
     [
@@ -419,39 +446,51 @@ fn map_tags() -> [Value; 14] {
     ]
 }
 
+/// [`map_tags`], each with the internal tag `"k": "X"` added.
+fn internally_tagged_map_tags() -> [Value; 14] {
+    map_tags().map(|mut instance: Value| {
+        instance
+            .as_object_mut()
+            .expect("an object")
+            .insert("k".to_string(), json!("X"));
+        instance
+    })
+}
+
+/// Only the string tag: the first of [`map_tags`].
+const STRING_TAG_ONLY: [bool; 14] = [
+    true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+];
+
 #[test]
-fn a_tag_is_also_a_one_key_object_naming_the_variant_and_holding_null() {
-    let expected: [bool; 14] = [
+fn a_plain_tag_is_only_the_string_though_serde_also_reads_a_one_key_object_holding_null() {
+    let serde: [bool; 14] = [
         true, true, true, true, false, true, false, false, false, false, false, false, false, false,
     ];
-    assert_agrees::<AdjacentWithUnit>(&map_tags(), &expected);
-    assert_agrees::<UntaggedAdjacent>(&map_tags(), &expected);
+    assert_verdicts::<AdjacentWithUnit>(&map_tags(), &serde, &STRING_TAG_ONLY);
+    assert_verdicts::<UntaggedAdjacent>(&map_tags(), &serde, &STRING_TAG_ONLY);
 }
 
 #[test]
-fn a_flattened_tag_also_holds_an_empty_object() {
-    assert_agrees::<FlattensAdjacentWithUnit>(
-        &map_tags(),
-        &[
-            true, true, true, true, true, true, true, false, false, false, false, false, false,
-            false,
-        ],
-    );
-}
-
-#[test]
-fn an_other_variant_reads_any_other_key_of_a_map_form_tag() {
+fn a_buffered_tag_is_also_a_one_key_object_holding_null_or_an_empty_object() {
     let expected: [bool; 14] = [
+        true, true, true, true, true, true, true, false, false, false, false, false, false, false,
+    ];
+    assert_agrees::<FlattensAdjacentWithUnit>(&map_tags(), &expected);
+    assert_agrees::<InternalAdjacent>(&internally_tagged_map_tags(), &expected);
+}
+
+#[test]
+fn an_other_variant_reads_any_other_key_of_a_buffered_map_form_tag() {
+    let serde: [bool; 14] = [
         true, true, true, false, false, true, false, true, false, false, false, false, false, false,
     ];
-    assert_agrees::<AdjacentWithOther>(&map_tags(), &expected);
-    assert_agrees::<FlattensAdjacentWithOther>(
-        &map_tags(),
-        &[
-            true, true, true, false, true, true, true, true, false, false, false, false, false,
-            false,
-        ],
-    );
+    assert_verdicts::<AdjacentWithOther>(&map_tags(), &serde, &STRING_TAG_ONLY);
+    let buffered: [bool; 14] = [
+        true, true, true, false, true, true, true, true, false, false, false, false, false, false,
+    ];
+    assert_agrees::<FlattensAdjacentWithOther>(&map_tags(), &buffered);
+    assert_agrees::<InternalAdjacentWithOther>(&internally_tagged_map_tags(), &buffered);
 }
 
 // --- The content a flattened `Option` leaves after a rejected tag ---

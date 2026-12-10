@@ -3885,9 +3885,10 @@ Serde's representations, variants in declaration order.
   content through its missing-field deserializer: a newtype variant's content is optional when its field's
   type reads an absent value (`ToJsonSchema::READS_ABSENT`: `Option`, `Nullable`, a `Box` or transparent
   wrapper of one) and the variant has no `deserialize_with`. A tuple or struct variant always needs it, as
-  does `()`. serde reads the adjacent tag with `deserialize_enum`, so the tag is also a one-key object naming
-  the variant (any other key for a `#[serde(other)]` variant) and holding `null`, or `{}` too when serde reads
-  from an owned buffered copy (`#[serde(flatten)]`, an internally tagged payload). A tagged object
+  does `()`. serde reads the adjacent tag with `deserialize_enum`, so read from an owned buffered copy
+  (`#[serde(flatten)]`, an internally tagged payload) the tag is also a one-key object naming the variant (any
+  other key for a `#[serde(other)]` variant) and holding `null` or `{}`. Elsewhere it is the string only (see
+  *Adjacent tag as `{"Name": null}`* below). A tagged object
   accepts keys it does not name as serde does (see [additionalProperties](#additionalproperties)).
 - **Untagged** uses `anyOf` (branches may overlap); `#[json_schema(one_of)]` is for users who know they are
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
@@ -3904,6 +3905,10 @@ Serde's representations, variants in declaration order.
   union, and break the codegen round trip (`enum Color { Red, Green }` would come back as
   `Variant0(ColorString)` / `Variant1(ColorObject)`). Read from a buffered copy (a flattened field), the
   schema already allows `{"C": null}` (see *Buffered reads*).
+- **Adjacent tag as `{"Name": null}`.** serde_json also reads an adjacent tag `{"t": "A"}` as `{"t": {"A": null}}`,
+  but outside a buffered copy the schema accepts only the string, stricter than serde for the same reasons as
+  the unit variant above. Read from a buffered copy (flattened, an internally tagged payload), the tag also
+  takes the map form.
 - **Struct as an array of its fields.** serde also reads a derived struct (no flatten) from an array of its
   fields in order, and a struct variant from `{"Variant": [..]}`. The schema accepts only the object form,
   stricter than serde on purpose: an `anyOf` of object and array would double every struct schema, turn
