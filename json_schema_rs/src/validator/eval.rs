@@ -3140,10 +3140,12 @@ impl CompiledSchema {
 
     /// The one branch of `union` that `instance` can pass, when its discriminator decides it.
     fn pick<I: Instance>(union: &Union, instance: &I) -> Pick {
-        match (&union.discriminator, instance.view()) {
-            (Some(discriminator), InstanceRef::Object(object)) => discriminator.pick::<I>(object),
-            _ => Pick::Undecided,
-        }
+        union
+            .discriminator
+            .as_ref()
+            .map_or(Pick::Undecided, |discriminator| {
+                discriminator.pick(instance)
+            })
     }
 
     fn any_of<M: Mode, I: Instance>(
