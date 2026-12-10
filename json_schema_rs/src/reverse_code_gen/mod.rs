@@ -5775,6 +5775,143 @@ integer_schema!(i32, Some("int32"), "int32");
 integer_schema!(u32, Some("int64"), "uint32");
 integer_schema!(i64, Some("int64"), "int64");
 integer_schema!(u64, None, "uint64");
+// serde writes `isize` and `usize` as `i64` and `u64` and reads them back only in the
+// platform's range, so the bounds and the `OpenAPI` format follow the target's pointer width.
+integer_schema!(
+    isize,
+    Some(if isize::BITS <= 32 { "int32" } else { "int64" }),
+    "int"
+);
+integer_schema!(
+    usize,
+    if usize::BITS < 64 {
+        Some("int64")
+    } else {
+        None
+    },
+    "uint"
+);
+
+/// An integer schema bounded by a 128-bit type's range, its bounds given as decimal text.
+///
+/// `serde_json::Number` holds an integer past 64 bits only under `arbitrary_precision`; without
+/// it the bound is the nearest `f64`, which is how that build reads every instance too.
+fn wide_integer_schema(min: &str, max: &str) -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::Integer.into()),
+        minimum: min.parse::<serde_json::Number>().ok(),
+        maximum: max.parse::<serde_json::Number>().ok(),
+        ..Default::default()
+    }
+}
+
+/// [`ToJsonSchema`] for a 128-bit integer type: its range, and its `format` under
+/// [`ReverseCodeGenSettings::number_formats`] (`OpenAPI` has none that holds it).
+///
+/// serde's buffered copy (`Content`) holds no 128-bit integer, so read from one
+/// ([`Reader::Buffered`]) the type accepts nothing.
+macro_rules! wide_integer_schema {
+    ($type:ty, $schemars:literal) => {
+        impl ToJsonSchema for $type {
+            fn json_schema() -> ReverseCodeGenResult {
+                Ok(wide_integer_schema(
+                    &<$type>::MIN.to_string(),
+                    &<$type>::MAX.to_string(),
+                ))
+            }
+
+            fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                if matches!(generator.reader(), Reader::Buffered | Reader::FlatMap) {
+                    return derive_support::never_schema();
+                }
+                with_number_format(
+                    wide_integer_schema(&<$type>::MIN.to_string(), &<$type>::MAX.to_string()),
+                    generator,
+                    None,
+                    $schemars,
+                )
+            }
+        }
+    };
+}
+
+wide_integer_schema!(i128, "int128");
+wide_integer_schema!(u128, "uint128");
+
+/// `schema` (an integer type's) with `0` left out: serde reads a `NonZero` integer as the
+/// integer and rejects `0`. An unsigned type's `minimum` rises to `1`; a signed one gets
+/// `"not": {"const": 0}`.
+fn non_zero(mut schema: JsonSchema) -> JsonSchema {
+    let zero: serde_json::Number = serde_json::Number::from(0_u8);
+    if schema.minimum.as_ref() == Some(&zero) {
+        schema.minimum = Some(serde_json::Number::from(1_u8));
+    } else {
+        schema
+            .extensions
+            .insert("not".to_string(), serde_json::json!({ "const": 0 }));
+    }
+    schema
+}
+
+/// [`ToJsonSchema`] for a `NonZero` integer: its integer's schema without `0`.
+macro_rules! non_zero_schema {
+    ($($type:ty => $integer:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchema for $type {
+                fn json_schema() -> ReverseCodeGenResult {
+                    <$integer as ToJsonSchema>::json_schema().map(non_zero)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    let schema: JsonSchema =
+                        <$integer as ToJsonSchema>::json_schema_with(generator);
+                    if schema.type_.is_none() {
+                        // Read from a buffered copy, a 128-bit integer accepts nothing already.
+                        return schema;
+                    }
+                    non_zero(schema)
+                }
+            }
+        )*
+    };
+}
+
+non_zero_schema!(
+    std::num::NonZeroI8 => i8,
+    std::num::NonZeroI16 => i16,
+    std::num::NonZeroI32 => i32,
+    std::num::NonZeroI64 => i64,
+    std::num::NonZeroI128 => i128,
+    std::num::NonZeroIsize => isize,
+    std::num::NonZeroU8 => u8,
+    std::num::NonZeroU16 => u16,
+    std::num::NonZeroU32 => u32,
+    std::num::NonZeroU64 => u64,
+    std::num::NonZeroU128 => u128,
+    std::num::NonZeroUsize => usize,
+);
+
+/// One Unicode scalar value: serde reads a `char` from a string of exactly one character, and
+/// `minLength` and `maxLength` count characters (code points).
+impl ToJsonSchema for char {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(char_schema())
+    }
+
+    fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+        char_schema()
+    }
+}
+
+/// A string of exactly one character.
+fn char_schema() -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::String.into()),
+        min_length: Some(1),
+        max_length: Some(1),
+        ..Default::default()
+    }
+}
 
 /// A number schema bounded by the Rust type's finite range.
 fn number_schema_with_bounds(min: f64, max: f64) -> JsonSchema {
@@ -5923,27 +6060,109 @@ impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
     }
 }
 
-impl<T: ToJsonSchema> ToJsonSchema for Vec<T> {
+/// The schema of a sequence of `T`: an array whose every item is a `T`.
+fn array_schema<T: ToJsonSchema + ?Sized>(generator: &mut SchemaGenerator) -> JsonSchema {
+    JsonSchema {
+        type_: Some(JsonType::Array.into()),
+        items: Some(T::json_schema_with(generator).into()),
+        ..Default::default()
+    }
+}
+
+/// [`ToJsonSchema`] for sequences serde reads from any array of their items.
+macro_rules! sequence_schema {
+    ($($sequence:ty),* $(,)?) => {
+        $(
+            impl<T: ToJsonSchema> ToJsonSchema for $sequence {
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    array_schema::<T>(generator)
+                }
+            }
+        )*
+    };
+}
+
+sequence_schema!(
+    Vec<T>,
+    [T],
+    VecDeque<T>,
+    std::collections::LinkedList<T>,
+    std::collections::BinaryHeap<T>,
+);
+
+/// An array of exactly `N` items, each a `T`: serde reads `[T; N]` as a tuple of `N` elements.
+/// `[T; 0]` is the empty array.
+impl<T: ToJsonSchema, const N: usize> ToJsonSchema for [T; N] {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        JsonSchema {
-            type_: Some(JsonType::Array.into()),
-            items: Some(T::json_schema_with(generator).into()),
-            ..Default::default()
-        }
+        let len: u64 = u64::try_from(N).unwrap_or(u64::MAX);
+        let mut schema: JsonSchema = if N == 0 {
+            type_schema(JsonType::Array)
+        } else {
+            array_schema::<T>(generator)
+        };
+        schema.min_items = Some(len);
+        schema.max_items = Some(len);
+        schema
     }
 }
+
+/// [`ToJsonSchema`] for tuples: an array of exactly one item per element, each matching its
+/// element's schema (`prefixItems`), as for a tuple struct.
+macro_rules! tuple_schema {
+    ($(($($element:ident),+)),* $(,)?) => {
+        $(
+            impl<$($element: ToJsonSchema),+> ToJsonSchema for ($($element,)+) {
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    derive_support::tuple_schema(
+                        generator,
+                        &[$(<$element as ToJsonSchema>::json_schema_with),+],
+                    )
+                }
+            }
+        )*
+    };
+}
+
+tuple_schema!(
+    (T0),
+    (T0, T1),
+    (T0, T1, T2),
+    (T0, T1, T2, T3),
+    (T0, T1, T2, T3, T4),
+    (T0, T1, T2, T3, T4, T5),
+    (T0, T1, T2, T3, T4, T5, T6),
+    (T0, T1, T2, T3, T4, T5, T6, T7),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13),
+    (
+        T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14
+    ),
+    (
+        T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15
+    ),
+);
 
 /// The schema of a set of `T`: an array of `T` with `uniqueItems`.
 fn set_schema<T: ToJsonSchema>(generator: &mut SchemaGenerator) -> JsonSchema {
     JsonSchema {
-        type_: Some(JsonType::Array.into()),
-        items: Some(T::json_schema_with(generator).into()),
         unique_items: Some(true),
-        ..Default::default()
+        ..array_schema::<T>(generator)
     }
 }
 
@@ -5978,47 +6197,277 @@ impl<T: ToJsonSchema, S> ToJsonSchema for indexmap::IndexSet<T, S> {
     }
 }
 
-/// The schema of a map from strings to `V`: an object whose every value is a `V`.
-fn map_schema<V: ToJsonSchema>(generator: &mut SchemaGenerator) -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::Object.into()),
-        additional_properties: Some(V::json_schema_with(generator).into()),
-        ..Default::default()
+/// The property names serde reads as a map's key type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyNames {
+    /// Every name.
+    Any,
+    /// The names matching this regular expression (anchored, `^...$`).
+    Matching(String),
+    /// No name: such a map reads only `{}`.
+    Empty,
+}
+
+/// A type serde reads as the key of a map (`BTreeMap<K, V>`, `HashMap<K, V>`), from a JSON
+/// object's property name.
+///
+/// Implemented for the string types, which read any name, and for the types `serde_json`
+/// reads from a name's text: the integers (`"7"`, `"-1"`), `bool` (`"true"`) and `char`.
+pub trait ToJsonSchemaKey {
+    /// The property names serde reads as `Self` where `generator` is generating.
+    fn key_names(generator: &SchemaGenerator) -> KeyNames;
+}
+
+/// The string types read any property name.
+macro_rules! string_key {
+    ($($key:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchemaKey for $key {
+                fn key_names(_generator: &SchemaGenerator) -> KeyNames {
+                    KeyNames::Any
+                }
+            }
+        )*
+    };
+}
+
+string_key!(
+    String,
+    Box<str>,
+    std::borrow::Cow<'_, str>,
+    std::rc::Rc<str>,
+    std::sync::Arc<str>,
+);
+
+/// Whether serde reads map keys from a copy of the input (a buffered map, or the leftover entries
+/// of a `#[serde(flatten)]` map) rather than from the text: there a key is a string `Content`,
+/// which serde's integer and `bool` readers reject, so such a key type reads no name at all
+/// (`serde-rs/serde#1183`).
+fn keys_from_copy(generator: &SchemaGenerator) -> bool {
+    matches!(generator.reader(), Reader::Buffered | Reader::FlatMap)
+}
+
+impl ToJsonSchemaKey for bool {
+    fn key_names(generator: &SchemaGenerator) -> KeyNames {
+        if keys_from_copy(generator) {
+            return KeyNames::Empty;
+        }
+        KeyNames::Matching("^(?:true|false)$".to_string())
     }
 }
 
-impl<V: ToJsonSchema> ToJsonSchema for BTreeMap<String, V> {
+/// `serde_json` reads a `char` key from a name of exactly one character.
+impl ToJsonSchemaKey for char {
+    fn key_names(_generator: &SchemaGenerator) -> KeyNames {
+        KeyNames::Matching(r"^[\s\S]$".to_string())
+    }
+}
+
+/// Alternatives of a regular expression that matches exactly the decimal numerals from `1` to
+/// `max` (`max >= 1`), with no leading zero.
+///
+/// Numerals shorter than `max`'s are any digits after a non-zero one; one as long is a prefix
+/// of `max`, a smaller digit, then any digits; and `max` itself.
+fn decimal_up_to(max: u128) -> Vec<String> {
+    let digits: Vec<u8> = max
+        .to_string()
+        .bytes()
+        .map(|digit: u8| digit - b'0')
+        .collect();
+    let len: usize = digits.len();
+    let any_digits = |count: usize| -> String {
+        match count {
+            0 => String::new(),
+            1 => "[0-9]".to_string(),
+            _ => format!("[0-9]{{{count}}}"),
+        }
+    };
+    let mut alternatives: Vec<String> = Vec::new();
+    match len {
+        0 | 1 => {}
+        2 => alternatives.push("[1-9]".to_string()),
+        _ => alternatives.push(format!("[1-9][0-9]{{0,{}}}", len - 2)),
+    }
+    for (position, &digit) in digits.iter().enumerate() {
+        let low: u8 = u8::from(position == 0);
+        if digit <= low {
+            continue;
+        }
+        let high: u8 = digit - 1;
+        let class: String = if low == high {
+            low.to_string()
+        } else {
+            format!("[{low}-{high}]")
+        };
+        let prefix: String = digits[..position]
+            .iter()
+            .map(|digit: &u8| char::from(b'0' + digit))
+            .collect();
+        alternatives.push(format!("{prefix}{class}{}", any_digits(len - position - 1)));
+    }
+    alternatives.push(max.to_string());
+    alternatives
+}
+
+/// The names of an integer key type from `-negative` (`None`: unsigned) to `positive`,
+/// as `serde_json` reads an integer key: a JSON integer (no sign but `-`, no leading zero, no
+/// fraction or exponent) in the type's range. `minus_zero` allows `-0`, which the 128-bit
+/// readers take as `0` and the others reject as a float.
+fn integer_key_names(negative: Option<u128>, positive: u128, minus_zero: bool) -> KeyNames {
+    let mut alternatives: Vec<String> = vec!["0".to_string()];
+    alternatives.extend(decimal_up_to(positive));
+    if let Some(negative) = negative {
+        alternatives.push(format!("-(?:{})", decimal_up_to(negative).join("|")));
+    }
+    if minus_zero {
+        alternatives.push("-0".to_string());
+    }
+    KeyNames::Matching(format!("^(?:{})$", alternatives.join("|")))
+}
+
+/// [`ToJsonSchemaKey`] for the integer types.
+macro_rules! integer_key {
+    ($($type:ty => $minus_zero:literal),* $(,)?) => {
+        $(
+            impl ToJsonSchemaKey for $type {
+                fn key_names(generator: &SchemaGenerator) -> KeyNames {
+                    if keys_from_copy(generator) {
+                        return KeyNames::Empty;
+                    }
+                    // Every integer type's range fits `i128::MIN..=u128::MAX`.
+                    let min: u128 = i128::try_from(<$type>::MIN).map_or(0, i128::unsigned_abs);
+                    let negative: Option<u128> = (min != 0).then_some(min);
+                    let positive: u128 = u128::try_from(<$type>::MAX).unwrap_or(u128::MAX);
+                    integer_key_names(negative, positive, $minus_zero)
+                }
+            }
+        )*
+    };
+}
+
+integer_key!(
+    i8 => false,
+    i16 => false,
+    i32 => false,
+    i64 => false,
+    i128 => true,
+    isize => false,
+    u8 => false,
+    u16 => false,
+    u32 => false,
+    u64 => false,
+    u128 => false,
+    usize => false,
+);
+
+/// The schema of a map from `K` to `V`: an object whose property names are the ones serde reads
+/// as a `K`, each with a `V`. A restricted name set is a `patternProperties` entry with
+/// `additionalProperties: false`, which every draft has (`propertyNames` is new in draft 6).
+fn map_schema<K: ToJsonSchemaKey, V: ToJsonSchema>(generator: &mut SchemaGenerator) -> JsonSchema {
+    let names: KeyNames = K::key_names(generator);
+    let mut schema: JsonSchema = type_schema(JsonType::Object);
+    match names {
+        KeyNames::Any => {
+            schema.additional_properties = Some(V::json_schema_with(generator).into());
+        }
+        KeyNames::Matching(pattern) => {
+            let value: Schema = V::json_schema_with(generator).into();
+            schema.extensions.insert(
+                "patternProperties".to_string(),
+                serde_json::Value::Object(serde_json::Map::from_iter([(
+                    pattern,
+                    crate::json_schema::to_value_unchecked(&value)
+                        .unwrap_or(serde_json::Value::Bool(true)),
+                )])),
+            );
+            schema.additional_properties = Some(Schema::Bool(false));
+        }
+        // `{"not": {}}` rather than `false`: under `#[serde(flatten)]`, `false` says the part
+        // takes no leftover key, while this map rejects every one.
+        KeyNames::Empty => {
+            schema.additional_properties = Some(derive_support::never_schema().into());
+        }
+    }
+    schema
+}
+
+impl<K: ToJsonSchemaKey, V: ToJsonSchema> ToJsonSchema for BTreeMap<K, V> {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<V>(generator)
+        map_schema::<K, V>(generator)
     }
 }
 
-impl<V: ToJsonSchema, S> ToJsonSchema for std::collections::HashMap<String, V, S> {
+impl<K: ToJsonSchemaKey, V: ToJsonSchema, S> ToJsonSchema for std::collections::HashMap<K, V, S> {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<V>(generator)
+        map_schema::<K, V>(generator)
     }
 }
 
 #[cfg(feature = "indexmap")]
-impl<V: ToJsonSchema, S> ToJsonSchema for indexmap::IndexMap<String, V, S> {
+impl<K: ToJsonSchemaKey, V: ToJsonSchema, S> ToJsonSchema for indexmap::IndexMap<K, V, S> {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<V>(generator)
+        map_schema::<K, V>(generator)
     }
 }
 
-impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
+/// [`ToJsonSchema`] for std's wrappers, which serde reads as the type they hold (`Rc` and `Arc`
+/// under serde's `rc` feature): its schema, the same under `#[serde(flatten)]`, and absent
+/// when it may be absent.
+macro_rules! wrapper_schema {
+    ($(impl<$param:ident $(: ?$sized:ident)?> for $wrapper:ty),* $(,)?) => {
+        $(
+            impl<$param: ToJsonSchema $(+ ?$sized)?> ToJsonSchema for $wrapper {
+                const READS_ABSENT: bool = $param::READS_ABSENT;
+
+                fn json_schema() -> ReverseCodeGenResult {
+                    root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+                }
+
+                fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+                    $param::json_schema_with(generator)
+                }
+
+                fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
+                    $param::json_schema_flattened(generator)
+                }
+
+                fn json_schema_flattened_keys(
+                    visiting: &mut derive_support::KeyWalk,
+                ) -> derive_support::FlattenedKeys {
+                    $param::json_schema_flattened_keys(visiting)
+                }
+            }
+        )*
+    };
+}
+
+wrapper_schema!(
+    impl<T: ?Sized> for Box<T>,
+    impl<T: ?Sized> for std::rc::Rc<T>,
+    impl<T: ?Sized> for std::sync::Arc<T>,
+    impl<T> for std::cell::Cell<T>,
+    impl<T> for std::cell::RefCell<T>,
+    impl<T> for std::sync::Mutex<T>,
+    impl<T> for std::sync::RwLock<T>,
+    impl<T> for std::num::Wrapping<T>,
+    impl<T> for std::cmp::Reverse<T>,
+);
+
+/// serde reads a `Cow<T>` as `T`'s owned form, which has `T`'s schema.
+impl<T: ToJsonSchema + ToOwned + ?Sized> ToJsonSchema for std::borrow::Cow<'_, T> {
     const READS_ABSENT: bool = T::READS_ABSENT;
 
     fn json_schema() -> ReverseCodeGenResult {
@@ -6037,6 +6486,56 @@ impl<T: ToJsonSchema> ToJsonSchema for Box<T> {
         visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
         T::json_schema_flattened_keys(visiting)
+    }
+}
+
+/// [`ToJsonSchema`] for types serde reads from any string.
+macro_rules! string_schema {
+    ($($type:ty),* $(,)?) => {
+        $(
+            impl ToJsonSchema for $type {
+                fn json_schema() -> ReverseCodeGenResult {
+                    Ok(type_schema(JsonType::String))
+                }
+
+                fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
+                    type_schema(JsonType::String)
+                }
+            }
+        )*
+    };
+}
+
+// A socket address is a string Rust's parser reads (`127.0.0.1:80`, `[::1]:80`); JSON Schema
+// has no format for one, and a pattern copying the parser would only approximate it.
+string_schema!(
+    str,
+    std::path::Path,
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    std::net::SocketAddrV4,
+    std::net::SocketAddrV6,
+);
+
+/// A `Duration` as serde writes and reads it: `{"secs": u64, "nanos": u32}`, both required and
+/// no other key. serde also reads the two as an array, which this leaves out as it does for
+/// every struct (DESIGN.md, *Buffered struct variants*).
+impl ToJsonSchema for std::time::Duration {
+    fn json_schema() -> ReverseCodeGenResult {
+        root_schema_for::<Self>().map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
+        JsonSchema {
+            type_: Some(JsonType::Object.into()),
+            properties: BTreeMap::from([
+                ("nanos".to_string(), u32::json_schema_with(generator).into()),
+                ("secs".to_string(), u64::json_schema_with(generator).into()),
+            ]),
+            required: Some(vec!["secs".to_string(), "nanos".to_string()]),
+            additional_properties: Some(Schema::Bool(false)),
+            ..Default::default()
+        }
     }
 }
 
@@ -6137,6 +6636,20 @@ impl ToJsonSchema for std::net::Ipv4Addr {
 impl ToJsonSchema for std::net::Ipv6Addr {
     fn json_schema() -> ReverseCodeGenResult {
         Ok(formatted_string("ipv6"))
+    }
+}
+
+/// serde reads an `IpAddr` from a string either address parser takes.
+impl ToJsonSchema for std::net::IpAddr {
+    fn json_schema() -> ReverseCodeGenResult {
+        Ok(JsonSchema {
+            type_: Some(JsonType::String.into()),
+            any_of: Some(vec![
+                Schema::from(formatted_string("ipv4")),
+                Schema::from(formatted_string("ipv6")),
+            ]),
+            ..Default::default()
+        })
     }
 }
 
@@ -32346,6 +32859,103 @@ mod tests {
             [written.clone(), written],
         ];
         let actual: Vec<[serde_json::Value; 2]> = kept_whole_tuple_in_model_and_document();
+        assert_eq!(expected, actual);
+    }
+
+    /// The decimal numerals from 0 to 99 999 that `pattern` matches.
+    fn matched_numerals(pattern: &str) -> Vec<u32> {
+        let regex: regress::Regex = regress::Regex::new(pattern).expect("pattern");
+        (0..100_000)
+            .filter(|number: &u32| regex.find(&number.to_string()).is_some())
+            .collect()
+    }
+
+    /// The pattern of a key `K` names.
+    fn key_pattern<K: super::ToJsonSchemaKey>() -> String {
+        let generator: SchemaGenerator = SchemaGenerator::new(ReverseCodeGenSettings::default());
+        match K::key_names(&generator) {
+            super::KeyNames::Matching(pattern) => pattern,
+            other => panic!("expected a pattern, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decimal_up_to_lists_each_digit_bound() {
+        let expected: Vec<String> = [
+            "[1-9][0-9]{0,1}",
+            "1[0-9]{2}",
+            "2[0-4][0-9]",
+            "25[0-4]",
+            "255",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let actual: Vec<String> = super::decimal_up_to(255);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn u16_key_pattern_matches_exactly_its_range() {
+        let expected: Vec<u32> = (0..=u32::from(u16::MAX)).collect();
+        let actual: Vec<u32> = matched_numerals(&key_pattern::<u16>());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn u8_key_pattern_matches_exactly_its_range() {
+        let expected: Vec<u32> = (0..=u32::from(u8::MAX)).collect();
+        let actual: Vec<u32> = matched_numerals(&key_pattern::<u8>());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn key_pattern_bound_with_zero_digits_matches_exactly_its_range() {
+        let pattern: String = format!("^(?:0|{})$", super::decimal_up_to(30_000).join("|"));
+        let expected: Vec<u32> = (0..=30_000).collect();
+        let actual: Vec<u32> = matched_numerals(&pattern);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn i8_key_pattern_matches_exactly_its_range() {
+        let regex: regress::Regex = regress::Regex::new(&key_pattern::<i8>()).expect("pattern");
+        let expected: Vec<i32> = (-128..=127).collect();
+        let actual: Vec<i32> = (-1000..1000)
+            .filter(|number: &i32| regex.find(&number.to_string()).is_some())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn i128_key_pattern_matches_its_bounds_and_minus_zero() {
+        let regex: regress::Regex = regress::Regex::new(&key_pattern::<i128>()).expect("pattern");
+        let expected: Vec<bool> = vec![true, true, true, false, false, false];
+        let actual: Vec<bool> = [
+            i128::MIN.to_string(),
+            i128::MAX.to_string(),
+            "-0".to_string(),
+            "170141183460469231731687303715884105728".to_string(),
+            "-170141183460469231731687303715884105729".to_string(),
+            "00".to_string(),
+        ]
+        .iter()
+        .map(|name: &String| regex.find(name).is_some())
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn u128_key_pattern_matches_its_maximum_only() {
+        let regex: regress::Regex = regress::Regex::new(&key_pattern::<u128>()).expect("pattern");
+        let expected: Vec<bool> = vec![true, false, false];
+        let actual: Vec<bool> = [
+            u128::MAX.to_string(),
+            "340282366920938463463374607431768211456".to_string(),
+            "-1".to_string(),
+        ]
+        .iter()
+        .map(|name: &String| regex.find(name).is_some())
+        .collect();
         assert_eq!(expected, actual);
     }
 }

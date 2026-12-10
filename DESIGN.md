@@ -3571,6 +3571,59 @@ errors at the attribute.
   An internally tagged tuple variant is still an error by its declared field count, as in serde.
 - `#[json_schema(with = "Type")]` and `schema_with = "path"` mirror schemars' attributes of the same names.
 
+### Std types
+
+Every std type serde reads has a `ToJsonSchema` impl whose schema matches what `serde_json` reads and
+writes, so a derive holding any of them compiles.
+
+| Type | Schema |
+|---|---|
+| `isize`, `usize` | an integer in the type's range on the build target |
+| `i128`, `u128` | an integer in the type's range; under the buffered reader and in a flattened map nothing, since serde's `Content` holds no 128-bit integer |
+| `NonZero*` | the integer's schema without `0`: `minimum: 1` when unsigned, `not: {const: 0}` when signed |
+| `char` | a string of exactly one character (`minLength` = `maxLength` = 1) |
+| `(T0, ..., T15)` | an array of one item per element (`prefixItems`), as a tuple struct |
+| `[T; N]` | an array of `T` with `minItems` = `maxItems` = `N`; `[T; 0]` is `maxItems: 0` alone |
+| `[T]`, `VecDeque`, `LinkedList`, `BinaryHeap` | an array of `T`, as `Vec<T>` |
+| `str`, `Path`, `PathBuf`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6` | any string |
+| `IpAddr` | a string matching `format` `ipv4` or `ipv6` |
+| `Box`, `Rc`, `Arc`, `Cow`, `Cell`, `RefCell`, `Mutex`, `RwLock`, `Wrapping`, `Reverse` | what they hold, flattened and absent alike |
+| `Duration` | `{"secs": u64, "nanos": u32}`, both required, no other key |
+
+Decisions:
+
+- **Arrays** use `items` with equal `minItems` and `maxItems` rather than one `prefixItems` entry per index: the
+  same set of instances, a schema that does not grow with `N`, and one every draft and OpenAPI 3.0 reads.
+- **Tuples** reuse the tuple-struct schema, so on OpenAPI 3.0, which has no positional arrays, they are
+  unrepresentable like tuple structs.
+- **Socket addresses** are any string: JSON Schema has no format for one, and a pattern copying Rust's parser
+  would only approximate it.
+- **`Duration`** is the object serde writes. serde also reads `[secs, nanos]`, left out as for every struct
+  (see *Buffered struct variants*). The schema accepts a `secs` near `u64::MAX` whose `nanos` carry past it,
+  which serde rejects as an overflow.
+- **`Saturating`, `SystemTime`, `PhantomData`, ranges, `Bound`, `OsString` and references** have no impl:
+  serde clamps the first, the second overflows per platform, and the others' JSON is rarely meant as data.
+- **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
+  type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map
+  is `additionalProperties: V`. The integers read a JSON integer in their range (no `+`, no leading zero, no
+  fraction or exponent; `-0` only for `i128`, whose reader takes it as `0`), `bool` reads `true` and `false`,
+  and `char` one character. Those maps are `patternProperties: {pattern: V}` with
+  `additionalProperties: false`, rather than `propertyNames`, which draft 4 lacks; OpenAPI 3.0 has neither,
+  so they are unrepresentable there. The integer pattern lists each digit bound (`u8`:
+  `^(?:0|[1-9][0-9]{0,1}|1[0-9]{2}|2[0-4][0-9]|25[0-4]|255)$`).
+- **Keys read from a copy**: under the buffered reader and in a flattened map, serde hands each key over as
+  a string `Content`, which its integer and `bool` readers reject (`serde-rs/serde#1183`), so such a map
+  reads only `{}`: `additionalProperties: {"not": {}}`. `{"not": {}}` rather than `false`, since in a
+  flattened part `false` means the part takes no leftover key, not that it rejects them. A `char` key reads
+  from a copy as from the text.
+- **Known divergences**: the strict reader also stands for an untagged enum's borrowed copy, which it cannot
+  tell from the text, so there integer and `bool` keys and 128-bit integers are looser than serde. Without
+  `arbitrary_precision` the 128-bit bounds round to `f64`.
+  In a flattened map, a 128-bit integer value reads nothing, as serde's borrowed copy has no
+  `deserialize_i128`: the schema matches nothing there, as under the buffered reader. An integer map key
+  written with a JSON escape (`{"1": true}` for `BTreeMap<u8, bool>`) is rejected by `serde_json`, which
+  reads the raw bytes, but the schema sees the name `"1"` and accepts it; no schema can tell the two apart.
+
 ### Flattened fields
 
 A `#[serde(flatten)]` field's keys come from the parent object. The derive asks the field type for its inline
