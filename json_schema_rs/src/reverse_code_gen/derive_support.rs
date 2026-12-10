@@ -3171,9 +3171,14 @@ pub enum VariantShape {
     /// adjacently tagged its content is still required (serde reads an absent content as the
     /// field's type, which a type other than `Option` rejects).
     SkippedNewtype,
-    /// A tuple variant: an array of exactly the schemas of the fields serde reads, which may
-    /// be one or none.
-    Tuple(&'static [SchemaFn]),
+    /// A tuple variant: an array of the schemas of the fields serde reads, which may be one or
+    /// none, of at least `required` elements (see [`tuple_schema`]).
+    Tuple {
+        /// The schema of each field serde reads, in order.
+        items: &'static [SchemaFn],
+        /// One past the last field serde reads that has no `#[serde(default)]`.
+        required: usize,
+    },
     /// Named fields.
     Struct(ObjectSpec),
 }
@@ -3373,7 +3378,7 @@ fn string_values(mut values: Vec<serde_json::Value>) -> JsonSchema {
 
 /// The schema of a variant's fields on their own (an untagged variant, an external or
 /// adjacent payload): `null` for a unit variant (or a newtype whose field serde skips), the
-/// field's schema for a newtype, an array of exactly the fields' schemas for a tuple, an object
+/// field's schema for a newtype, an array of the fields' schemas for a tuple, an object
 /// for named fields.
 fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonSchema {
     match shape {
@@ -3382,19 +3387,25 @@ fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonS
             ..JsonSchema::default()
         },
         VariantShape::Newtype { schema, .. } => schema(generator),
-        VariantShape::Tuple(items) => tuple_schema(generator, items),
+        VariantShape::Tuple { items, required } => tuple_schema(generator, items, required),
         VariantShape::Struct(object) => object_schema(generator, &object),
     }
 }
 
-/// An array of exactly `items.len()` values, each matching the schema at its position.
-pub fn tuple_schema(generator: &mut SchemaGenerator, items: &[SchemaFn]) -> JsonSchema {
+/// An array of at least `required` and at most `items.len()` values, each matching the schema at
+/// its position. serde reads a tuple's elements in order and, once the array runs out, fills in
+/// each remaining field from its `#[serde(default)]` or rejects the array, so `required` is one
+/// past the last field without a default.
+pub fn tuple_schema(
+    generator: &mut SchemaGenerator,
+    items: &[SchemaFn],
+    required: usize,
+) -> JsonSchema {
     let items: Vec<JsonSchema> = items
         .iter()
         .map(|item: &SchemaFn| item(generator))
         .collect();
-    let len: usize = items.len();
-    sequence_schema(items, len)
+    sequence_schema(items, required)
 }
 
 /// An object with exactly the one key `key`, whose value matches `value`.
@@ -3604,10 +3615,12 @@ fn internal_branch(
     let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
     let mut object: JsonSchema = match variant.shape {
         // serde ignores every key but the tag, `deny_unknown_fields` or not.
-        VariantShape::Unit | VariantShape::SkippedNewtype | VariantShape::Tuple(_) => JsonSchema {
-            type_: Some(JsonType::Object.into()),
-            ..JsonSchema::default()
-        },
+        VariantShape::Unit | VariantShape::SkippedNewtype | VariantShape::Tuple { .. } => {
+            JsonSchema {
+                type_: Some(JsonType::Object.into()),
+                ..JsonSchema::default()
+            }
+        }
         VariantShape::Struct(object) => {
             let mut object: JsonSchema = object_schema(generator, &object);
             // serde takes the tag out before it reads the fields, flattened ones included.
