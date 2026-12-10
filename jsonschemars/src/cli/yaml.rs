@@ -454,7 +454,7 @@ mod tests {
         let cases: [(&str, Value); 8] = [
             ("a: # !!float\n  2\n", json!({"a": 2})),
             ("[1, # !!float\n 2]\n", json!([1, 2])),
-            ("# !!int\n012\n", json!("012")),
+            ("# !!int\n012\n", json!(12)),
             ("a: !!float # c\n  1\n", json!({"a": 1})),
             ("a: !!float\n  1\n", json!({"a": 1})),
             ("a: !!float 1\n", json!({"a": 1.0})),
