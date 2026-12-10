@@ -667,6 +667,11 @@ documents the validator uses.
 - **Draft 4–7 root with `$ref`.** It ignores the `$id` beside it, so the `$ref` moves into `allOf`: same
   verdict, error locations gain `/allOf/0`. A boolean document becomes `{"$id": …}` or `{"$id": …, "not":
   {}}`.
+- **2019-09+ document with root `$ref` in a draft 4–7 root.** The root's draft reads the embedded object
+  first and ignores every sibling of its `$ref`, the `$id` and `$schema` that make it a resource included, so
+  the `$ref` is appended to `allOf` and the siblings stay. In the document's own draft `$ref` applies in place
+  like an `allOf` entry, so verdicts and annotations (`unevaluated*`) are unchanged; appending keeps the
+  indexes of an existing `allOf`. Rejected: failing `bundle`, since the rewrite is exact.
 - **Not embedded:** the standard metaschemas (built into the library), and a custom metaschema named only by
   `$schema`, since `$schema` is not a reference the bundle may rewrite and a reader needs it as a resource.
 
