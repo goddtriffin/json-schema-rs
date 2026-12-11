@@ -1177,9 +1177,10 @@ impl SchemaGenerator {
         } else {
             ModelAliases::None
         };
+        let lone_root: bool = self.check_lone_root_resource(&mut errors);
+        let existing: ExistingDefinitions = existing_definitions(&settings, &path, &body);
         let (mut schema, mut definitions): (JsonSchema, BTreeMap<String, Schema>) =
-            if self.resources.is_empty() {
-                let existing: ExistingDefinitions = existing_definitions(&settings, &path, &body);
+            if self.resources.is_empty() || lone_root {
                 std::mem::take(&mut self.document).finish(
                     body,
                     model_path,
@@ -1189,7 +1190,6 @@ impl SchemaGenerator {
                     &mut errors,
                 )
             } else {
-                let existing: ExistingDefinitions = existing_definitions(&settings, &path, &body);
                 self.into_root_schema_with_resources(
                     body,
                     model_path,
@@ -1401,11 +1401,7 @@ impl SchemaGenerator {
             built[root] = Some((body.clone(), self.document.clone()));
         }
 
-        let depth: usize = resource_uri::placeholder_depth(
-            self.resources.iter().map(|resource| resource.id.as_str()),
-            self.resources.len() * 5,
-        );
-        let bases: Placed = resource_uri::placeholder_bases(depth);
+        let bases: Placed = self.placeholder_bases();
         let root_uri: Option<Placed> = match self.root_resource {
             Some(root) => resource_uri::place(&bases, &self.resources[root].id).ok(),
             None => Some(bases.clone()),
@@ -1419,17 +1415,17 @@ impl SchemaGenerator {
             spec,
         );
 
-        let mut targets: Vec<BTreeSet<usize>> = built
+        // The root resource's targets are the document's.
+        let document_targets: BTreeSet<usize> = resource_refs(&mut body, &mut document, spec);
+        let targets: Vec<BTreeSet<usize>> = built
             .iter_mut()
-            .map(|entry| match entry {
+            .enumerate()
+            .map(|(index, entry)| match entry {
+                _ if Some(index) == self.root_resource => document_targets.clone(),
                 Some((body, scope)) => resource_refs(body, scope, spec),
                 None => BTreeSet::new(),
             })
             .collect();
-        let document_targets: BTreeSet<usize> = resource_refs(&mut body, &mut document, spec);
-        if let Some(root) = self.root_resource {
-            targets[root].clone_from(&document_targets);
-        }
 
         let (nodes, references): (Vec<Node>, BTreeMap<(usize, usize), NodeRef>) =
             self.layout(&targets, &document_targets, root_uri);
@@ -1486,6 +1482,27 @@ impl SchemaGenerator {
         };
         document.rewrite_refs(&mut body, spec, &resolve);
         document.finish(body, path, aliases, existing, spec, errors)
+    }
+
+    /// Whether the root is the document's only resource, whose `$id` this then checks. Such a
+    /// root refers to no other resource, so the document needs no copy, merge, layout or
+    /// rewrite of resources ([`SchemaGenerator::into_root_schema_with_resources`]).
+    fn check_lone_root_resource(&self, errors: &mut Vec<ReverseCodeGenError>) -> bool {
+        let lone: bool = self.resources.len() == 1 && self.root_resource.is_some();
+        if lone {
+            errors.extend(self.resource_errors(&[], &self.placeholder_bases()));
+        }
+        lone
+    }
+
+    /// The placeholder document bases the resources' URIs are resolved under, deep enough for
+    /// every `..` of their `$id`s.
+    fn placeholder_bases(&self) -> Placed {
+        let depth: usize = resource_uri::placeholder_depth(
+            self.resources.iter().map(|resource| resource.id.as_str()),
+            self.resources.len() * 5,
+        );
+        resource_uri::placeholder_bases(depth)
     }
 
     /// Merges each resource into an earlier one (the document root first) whose `$id` resolves

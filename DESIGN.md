@@ -4228,6 +4228,14 @@ time. That is why schema generation trails schemars and codegen trails schemafy,
 small fixtures (`json_schema_rs_benchmark/results.md` has the numbers). Schema compile has no such pass. A pass
 is added only when a spec rule needs it.
 
+A pass also skips the work its input cannot need. A document whose only embedded resource is its root (a root
+type with an `$id`) checks that `$id` and goes straight to finishing: no ref leaves the root, so there is nothing
+to copy, merge, lay out or rewrite. With other resources, the root's targets are the document's, so its refs are
+collected once. The ref-tail conversion maps each distinct fragment once per resource, since a document repeats
+refs to the same definition, and indexes ref pointers only once it enters an unknown keyword, which is the only
+step that reads them. The conversion keeps one JSON copy of the document: the converter rewrites JSON, and the
+2020-12 model is returned beside it.
+
 ## Architecture
 
 ### Crates

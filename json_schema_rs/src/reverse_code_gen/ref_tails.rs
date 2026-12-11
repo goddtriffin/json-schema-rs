@@ -150,6 +150,14 @@ struct Walk<'d> {
     /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
     /// of those inside the ones entered.
     refs: RefPointers,
+    /// The refs found before any unknown keyword is entered (`None` from then on), added to
+    /// `refs` only once one is: until then nothing reads `refs`, and most documents have no
+    /// unknown keyword.
+    unadded: Option<Vec<&'d str>>,
+    /// Each fragment-only ref's mapping, by the resource it is read in and its fragment: a
+    /// document repeats refs to the same definition, and the mapping reads only the
+    /// unchanged document.
+    mapped: HashMap<(usize, &'d str), Option<String>>,
 }
 
 /// A reference to write: `(piece, location, keyword, new reference)`.
@@ -203,6 +211,8 @@ pub(super) fn convert_ref_tails(
             rewrites: Vec::new(),
             deferred: Vec::new(),
             refs: RefPointers::new(),
+            unadded: Some(Vec::new()),
+            mapped: HashMap::new(),
         };
         document.collect(None, root, &mut walk);
         for (index, (_, schema)) in definitions.iter().enumerate() {
@@ -247,6 +257,9 @@ impl<'d> Document<'d> {
             return;
         }
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
+        for reference in walk.unadded.take().into_iter().flatten() {
+            walk.refs.add(reference);
+        }
         for keyword in &deferred {
             walk.refs.add_keyword(
                 self.model_tokens(keyword.piece, &keyword.holder),
@@ -393,12 +406,19 @@ impl<'d> Document<'d> {
             let Some(Value::String(reference)) = map.get(keyword) else {
                 continue;
             };
-            walk.refs.add(reference);
+            match &mut walk.unadded {
+                Some(unadded) => unadded.push(reference),
+                None => walk.refs.add(reference),
+            }
             match reference.split_once('#') {
                 Some(("", fragment)) => {
                     let base: &Resource<'d> = &walk.resources[resource];
-                    if let Some(mapped) = self.map_fragment(base.base, base.source, fragment) {
-                        walk.rewrites.push((index, here(), keyword, mapped));
+                    let mapped: &Option<String> = walk
+                        .mapped
+                        .entry((resource, fragment))
+                        .or_insert_with(|| self.map_fragment(base.base, base.source, fragment));
+                    if let Some(mapped) = mapped {
+                        walk.rewrites.push((index, here(), keyword, mapped.clone()));
                     }
                 }
                 Some((uri, fragment)) if may_move(fragment) => {
