@@ -2427,6 +2427,7 @@ fn check_model(
 ///
 /// Every problem found, or the error resolving its `$schema` (under
 /// [`UnknownSchemaUri::Reject`](super::UnknownSchemaUri::Reject)).
+#[cfg(feature = "codegen")]
 pub(crate) fn check_unparsed_model(schema: &Schema) -> JsonSchemaParseResult<()> {
     let Some(root) = schema.as_object() else {
         return Ok(());
@@ -2452,10 +2453,15 @@ pub(crate) fn check_unparsed_model(schema: &Schema) -> JsonSchemaParseResult<()>
 /// Whether a typed schema object below `root` (or `root`) keeps a keyword of some draft raw in
 /// its extensions or holds a boolean schema in a typed field other than
 /// `additionalProperties`: what [`check_model`] looks at. Iterative.
+#[cfg(feature = "codegen")]
 fn holds_unchecked_values(root: &JsonSchema) -> bool {
     let mut stack: Vec<&JsonSchema> = vec![root];
     while let Some(schema) = stack.pop() {
-        if schema.extensions.keys().any(|key| Dialect::is_standard_keyword(key)) {
+        if schema
+            .extensions
+            .keys()
+            .any(|key| Dialect::is_standard_keyword(key))
+        {
             return true;
         }
         let maps = [
@@ -2680,11 +2686,16 @@ fn check_typed_booleans(
     errors: &mut Vec<JsonSchemaParseError>,
 ) {
     let is_bool = |schema: &Schema| matches!(schema, Schema::Bool(_));
-    let in_map = |map: Option<&BTreeMap<String, Schema>>| map.is_some_and(|m| m.values().any(is_bool));
+    let in_map =
+        |map: Option<&BTreeMap<String, Schema>>| map.is_some_and(|m| m.values().any(is_bool));
     let in_list = |list: Option<&Vec<Schema>>| list.is_some_and(|l| l.iter().any(is_bool));
     for (index, keyword, found) in [
         (DEFS, "$defs", in_map(schema.defs.as_ref())),
-        (DEFINITIONS, "definitions", in_map(schema.definitions.as_ref())),
+        (
+            DEFINITIONS,
+            "definitions",
+            in_map(schema.definitions.as_ref()),
+        ),
         (PROPERTIES, "properties", in_map(Some(&schema.properties))),
         (ITEMS, "items", schema.items.as_ref().is_some_and(is_bool)),
         (ALL_OF, "allOf", in_list(schema.all_of.as_ref())),
