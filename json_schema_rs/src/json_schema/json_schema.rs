@@ -944,8 +944,8 @@ fn read_schema_object<'de, A: MapAccess<'de>>(
             | Field::Items
             | Field::AllOf
             | Field::AnyOf
-            | Field::OneOf => read_subschema_field(map, field, &mut schema, &mut seen)?,
-            field => read_data_field(map, field, &mut schema, &mut seen)?,
+            | Field::OneOf => read_subschema_field(map, &field, &mut schema, &mut seen)?,
+            field => read_data_field(map, &field, &mut schema, &mut seen)?,
         }
     }
     Ok(schema)
@@ -982,7 +982,7 @@ fn store<T>(
 #[inline(never)]
 fn read_subschema_field<'de, A: MapAccess<'de>>(
     map: &mut A,
-    field: Field,
+    field: &Field,
     schema: &mut JsonSchema,
     seen: &mut [bool; 33],
 ) -> Result<(), A::Error> {
@@ -1067,9 +1067,13 @@ fn read_subschema_field<'de, A: MapAccess<'de>>(
 /// Reads the value of a field of [`JsonSchema`] that holds no subschema. Out of line, so its
 /// temporaries stay off the frame [`read_schema_object`] recurses through.
 #[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per field of the keyword table, each a few lines"
+)]
 fn read_data_field<'de, A: MapAccess<'de>>(
     map: &mut A,
-    field: Field,
+    field: &Field,
     schema: &mut JsonSchema,
     seen: &mut [bool; 33],
 ) -> Result<(), A::Error> {
@@ -1979,6 +1983,10 @@ fn contains_count_key(text: &str) -> bool {
 ///
 /// An embedded schema resource with its own `$schema` is read in its own draft (see
 /// [`embedded_dialect`]). Iterative.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one explicit-stack walk over typed and raw nodes; splitting it scatters the frame"
+)]
 fn check_model(
     root: &mut Schema,
     dialect: Dialect,

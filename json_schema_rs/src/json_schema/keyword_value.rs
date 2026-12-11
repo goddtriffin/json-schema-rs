@@ -64,10 +64,10 @@ impl ValueShape {
             (ValueShape::Count, Value::Number(n)) => number::non_negative_integer(n).is_some(),
             (ValueShape::Types, v) => TypeSet::deserialize(v).is_ok(),
             (ValueShape::Strings, v) => strings(v),
-            (ValueShape::Schema, v) => schema(v),
-            (ValueShape::Schemas, Value::Array(items)) => items.iter().all(schema),
-            (ValueShape::SchemaOrSchemas, Value::Array(items)) => items.iter().all(schema),
-            (ValueShape::SchemaOrSchemas, v) => schema(v),
+            (ValueShape::Schemas | ValueShape::SchemaOrSchemas, Value::Array(items)) => {
+                items.iter().all(schema)
+            }
+            (ValueShape::Schema | ValueShape::SchemaOrSchemas, v) => schema(v),
             (ValueShape::SchemaMap, Value::Object(map)) => map.values().all(schema),
             (ValueShape::BooleanMap, Value::Object(map)) => map.values().all(Value::is_boolean),
             (ValueShape::StringsMap, Value::Object(map)) => map.values().all(strings),
