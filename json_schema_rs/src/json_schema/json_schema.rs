@@ -6340,4 +6340,60 @@ mod openapi_input_tests {
         let actual: bool = validate(&schema, &json!(5)).is_ok();
         assert_eq!(expected, actual);
     }
+
+    /// Whether `instance` is valid against component `Pet` of an `openapi` document whose `Pet`
+    /// refers to components with keys that need `~1` and `~0` escapes.
+    fn escaped_pet_accepts(openapi_version: &str, instance: &Value) -> bool {
+        let document: String = json!({
+            "openapi": openapi_version,
+            "components": {"schemas": {
+                "a/b": {"type": "string"},
+                "c~d": {"type": "integer"},
+                "Pet": {"type": "object", "properties": {
+                    "slash": {"$ref": "#/components/schemas/a~1b"},
+                    "tilde": {"$ref": "#/components/schemas/c~0d"},
+                }},
+            }},
+        })
+        .to_string();
+        let schema: Schema = Schema::new_from_str(&document, &openapi(Some("Pet"))).expect("parse");
+        validate(&schema, instance).is_ok()
+    }
+
+    #[test]
+    fn escaped_component_refs_resolve_under_30() {
+        let expected: (bool, bool, bool) = (true, false, false);
+        let actual: (bool, bool, bool) = (
+            escaped_pet_accepts("3.0.3", &json!({"slash": "s", "tilde": 1})),
+            escaped_pet_accepts("3.0.3", &json!({"slash": 1})),
+            escaped_pet_accepts("3.0.3", &json!({"tilde": "t"})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn escaped_component_refs_resolve_under_31() {
+        let expected: (bool, bool, bool) = (true, false, false);
+        let actual: (bool, bool, bool) = (
+            escaped_pet_accepts("3.1.0", &json!({"slash": "s", "tilde": 1})),
+            escaped_pet_accepts("3.1.0", &json!({"slash": 1})),
+            escaped_pet_accepts("3.1.0", &json!({"tilde": "t"})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_into_components_parameters_is_a_parse_error() {
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::UnsupportedReference {
+                reference: "#/components/parameters/P/schema".to_string(),
+            })
+            .to_string(),
+        ];
+        let actual: Vec<String> = errors_of(
+            r##"{"openapi":"3.0.3","components":{"parameters":{"P":{"name":"p","in":"query","schema":{"type":"string"}}},"schemas":{"Pet":{"properties":{"p":{"$ref":"#/components/parameters/P/schema"}}}}}}"##,
+            &openapi(None),
+        );
+        assert_eq!(expected, actual);
+    }
 }

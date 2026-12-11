@@ -296,6 +296,14 @@ validation and codegen then see only JSON Schema.
   kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
   a `$ref`-shaped value is untouched. Rewriting before parsing (instead of keeping `components` in place)
   is what lets refs carry the component's key as the type name.
+- **Component names.** A component keeps its key as its type name, also beside the root: a component `Root`
+  stays `Root` and the empty root of a document without `openapi_schema` takes `Root0`
+  ([Name allocation](#name-allocation)). Keys that sanitize to one name (`pet-name`, `pet_name`) clash and are
+  numbered like any other clash (`PetName0`, `PetName1`), in key order (`-` sorts before `_`), so the result is
+  the same on every run.
+- **Only `components/schemas` is kept.** The rest of `components` is dropped, so a `$ref` into it
+  (`#/components/parameters/P/schema`, `#/components/responses/R`) is an `OpenApiError::UnsupportedReference`
+  naming the ref, not an unresolved ref.
 - **Validation against a named component.** `openapi_schema` (`--jss-openapi-schema`) makes the root
   `{"allOf": [{"$ref": "#/<container>/<name>"}]}`, so codegen emits the component as the root type and
   the validator checks it. Without it the root is empty: it accepts any value and codegen emits
@@ -2833,6 +2841,10 @@ on traversal order.
   `RootInner1`, .... A patch keyed by the root's name renames the alias, and its derives and attributes land on
   the inner type, since a plain alias takes none. The rejected alternative, the struct keeping the name and the alias taking
   a new one (`NullableRoot`), would make `root_name` name a type that rejects `null`.
+- **A `$defs` key keeps its name over the default `Root`.** When a root without a title or `root_name` and a
+  `$defs` key would both be `Root` (`{"$defs": {"Root": {...}}}`, or an OpenAPI component `Root` with no
+  `openapi_schema`), the key keeps `Root` and the root takes the first free `Root0`, `Root1`, ...: the key is a
+  name the author wrote, `Root` only a default.
 - **A proposal with no letters or digits** (a title `"!!"`) is skipped rather than sanitized to nothing.
 - **Clashes are resolved by context first.** Two items clash when they want the same name and would be visible in
   one module (the same module, or a shared item and a module that uses `shared`). A clashing item takes its

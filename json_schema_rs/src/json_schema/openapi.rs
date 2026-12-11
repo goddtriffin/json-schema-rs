@@ -21,6 +21,9 @@ const OPENAPI_DIALECT_PREFIX: &str = "https://spec.openapis.org/oas/";
 /// The fragment of a reference to the `components/schemas` object.
 const COMPONENTS_SCHEMAS: &str = "#/components/schemas";
 
+/// The fragment of a reference into the `components` object.
+const COMPONENTS: &str = "#/components";
+
 /// The Schema Object an `OpenAPI` version uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaObject {
@@ -98,7 +101,7 @@ pub(crate) fn to_json_schema(
         Some(_) => return Err(OpenApiError::InvalidComponents),
     };
     let container: &'static str = schema_object.container();
-    rewrite_schemas(&mut schemas, schema_object);
+    rewrite_schemas(&mut schemas, schema_object)?;
     let mut root: Map<String, Value> = Map::new();
     root.insert("$schema".to_string(), Value::String(schema_uri));
     if let Some(name) = &settings.openapi_schema {
@@ -130,8 +133,13 @@ pub(crate) fn to_json_schema(
 
 /// Rewrites every schema object below `schemas` (walked through the subschema positions of
 /// `schema_object`'s draft, with an explicit stack): each `#/components/schemas` reference to the
-/// container the components move to and, under `OpenAPI` 3.0, each `nullable`.
-fn rewrite_schemas(schemas: &mut Map<String, Value>, schema_object: SchemaObject) {
+/// container the components move to and, under `OpenAPI` 3.0, each `nullable`. A reference into
+/// any other part of `components` (`#/components/parameters/P/schema`) is an
+/// [`OpenApiError::UnsupportedReference`]: only `components/schemas` is kept.
+fn rewrite_schemas(
+    schemas: &mut Map<String, Value>,
+    schema_object: SchemaObject,
+) -> Result<(), OpenApiError> {
     let dialect: Dialect = Dialect::for_spec_version(schema_object.spec_version());
     let container: &'static str = schema_object.container();
     let mut stack: Vec<&mut Value> = schemas.values_mut().collect();
@@ -142,11 +150,18 @@ fn rewrite_schemas(schemas: &mut Map<String, Value>, schema_object: SchemaObject
         if schema_object == SchemaObject::Draft04 {
             apply_nullable(map);
         }
-        if let Some(Value::String(reference)) = map.get_mut("$ref")
-            && let Some(rest) = reference.strip_prefix(COMPONENTS_SCHEMAS)
-            && (rest.is_empty() || rest.starts_with('/'))
-        {
-            *reference = format!("#/{container}{rest}");
+        if let Some(Value::String(reference)) = map.get_mut("$ref") {
+            if let Some(rest) = reference.strip_prefix(COMPONENTS_SCHEMAS)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                *reference = format!("#/{container}{rest}");
+            } else if let Some(rest) = reference.strip_prefix(COMPONENTS)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                return Err(OpenApiError::UnsupportedReference {
+                    reference: reference.clone(),
+                });
+            }
         }
         for (key, child) in map.iter_mut() {
             let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
@@ -167,6 +182,7 @@ fn rewrite_schemas(schemas: &mut Map<String, Value>, schema_object: SchemaObject
             }
         }
     }
+    Ok(())
 }
 
 /// Reads `OpenAPI` 3.0's boolean `nullable` into `schema`'s `type`: `true` adds `"null"` to an
@@ -333,13 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn reference_sharing_only_a_prefix_is_unchanged() {
-        let expected: Value = json!({"$ref": "#/components/schemasX/Owner"});
-        let actual: Value = convert(json!({
-            "openapi": "3.0.3",
-            "components": {"schemas": {"Pet": {"$ref": "#/components/schemasX/Owner"}}},
-        }))["definitions"]["Pet"]
-            .clone();
+    fn reference_sharing_only_the_schemas_prefix_is_an_unsupported_component() {
+        // `schemasX` is another `components` entry, not `schemas`, so it is not moved.
+        let expected: OpenApiError = OpenApiError::UnsupportedReference {
+            reference: "#/components/schemasX/Owner".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            json!({
+                "openapi": "3.0.3",
+                "components": {"schemas": {"Pet": {"$ref": "#/components/schemasX/Owner"}}},
+            }),
+            &openapi(),
+        );
         assert_eq!(expected, actual);
     }
 
@@ -596,6 +617,100 @@ mod tests {
             .expect("convert")
             .1
             .input_format;
+        assert_eq!(expected, actual);
+    }
+    #[test]
+    fn reference_into_components_parameters_is_an_error() {
+        let expected: OpenApiError = OpenApiError::UnsupportedReference {
+            reference: "#/components/parameters/P/schema".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            json!({
+                "openapi": "3.0.3",
+                "components": {
+                    "parameters": {"P": {"name": "p", "in": "query", "schema": {"type": "string"}}},
+                    "schemas": {"Pet": {"properties": {
+                        "p": {"$ref": "#/components/parameters/P/schema"},
+                    }}},
+                },
+            }),
+            &openapi(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_into_components_responses_is_an_error_under_31() {
+        let expected: OpenApiError = OpenApiError::UnsupportedReference {
+            reference: "#/components/responses/R".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"schemas": {"Pet": {"items": {"$ref": "#/components/responses/R"}}}},
+            }),
+            &openapi(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_to_components_itself_is_an_error() {
+        let expected: OpenApiError = OpenApiError::UnsupportedReference {
+            reference: "#/components".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            json!({
+                "openapi": "3.0.3",
+                "components": {"schemas": {"Pet": {"not": {"$ref": "#/components"}}}},
+            }),
+            &openapi(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_sharing_only_the_components_prefix_is_unchanged() {
+        let expected: Value = json!({"$ref": "#/componentsX/a"});
+        let actual: Value = convert(json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {"Pet": {"not": {"$ref": "#/componentsX/a"}}}},
+        }))["definitions"]["Pet"]["not"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unsupported_reference_error_names_the_reference() {
+        let expected: &str = "unsupported \"$ref\" \"#/components/parameters/P/schema\": only refs into #/components/schemas are supported";
+        let actual: String = OpenApiError::UnsupportedReference {
+            reference: "#/components/parameters/P/schema".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn escaped_component_references_keep_their_escapes() {
+        let expected: Value = json!({
+            "slash": {"$ref": "#/definitions/a~1b"},
+            "tilde": {"$ref": "#/definitions/c~0d"},
+            "both": {"$ref": "#/definitions/~0~1"},
+        });
+        let actual: Value = convert(json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {
+                "a/b": {"type": "string"},
+                "c~d": {"type": "integer"},
+                "~/": {"type": "boolean"},
+                "Pet": {"properties": {
+                    "slash": {"$ref": "#/components/schemas/a~1b"},
+                    "tilde": {"$ref": "#/components/schemas/c~0d"},
+                    "both": {"$ref": "#/components/schemas/~0~1"},
+                }},
+            }},
+        }))["definitions"]["Pet"]["properties"]
+            .clone();
         assert_eq!(expected, actual);
     }
 }

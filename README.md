@@ -210,7 +210,8 @@ jsonschemars generate rust -o src/generated petstore.yaml --jss-input-format ope
 jsonschemars validate -s petstore.yaml -p pet.json --jss-input-format openapi --jss-openapi-schema Pet
 ```
 
-The macro takes `input_format = OpenApi` and `openapi_schema = "Pet"`. OpenAPI 3.0 `nullable: true`
+The macro takes `input_format = OpenApi` and `openapi_schema = "Pet"`; it reads JSON only, so convert a
+YAML document such as `petstore.yaml` to JSON first (the CLI reads both). OpenAPI 3.0 `nullable: true`
 adds `null` to the schema's `type`, and 3.0 schemas follow draft 4 otherwise. Schemas in paths, request
 bodies and responses are not read yet.
 

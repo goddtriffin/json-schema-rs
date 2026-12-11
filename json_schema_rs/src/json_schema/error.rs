@@ -86,6 +86,12 @@ pub enum OpenApiError {
         /// The name asked for.
         name: String,
     },
+    /// A `$ref` into a part of `components` other than `components/schemas`
+    /// (`#/components/parameters/P/schema`): only `components/schemas` is read.
+    UnsupportedReference {
+        /// The `$ref` value.
+        reference: String,
+    },
     /// [`openapi_schema`](crate::JsonSchemaSettings::openapi_schema) is set while the input is
     /// read as JSON Schema.
     SchemaWithoutOpenApi {
@@ -114,6 +120,10 @@ impl fmt::Display for OpenApiError {
             OpenApiError::UnknownSchema { name } => {
                 write!(f, "no schema \"{name}\" in \"components/schemas\"")
             }
+            OpenApiError::UnsupportedReference { reference } => write!(
+                f,
+                "unsupported \"$ref\" \"{reference}\": only refs into #/components/schemas are supported"
+            ),
             OpenApiError::SchemaWithoutOpenApi { name } => write!(
                 f,
                 "an OpenAPI schema (\"{name}\") is named, but the input is read as JSON Schema"

@@ -82,6 +82,10 @@
 //! );
 //! ```
 //!
+//! `input_format = OpenApi` reads an `OpenAPI` 3.x document (`openapi_schema` names the root
+//! component). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
+//! JSON first.
+//!
 //! A setting left out keeps the builder's default. An unknown setting, an unknown or ill-typed
 //! value, a repeated setting, and `unique_items = IndexSet` or `map_type = IndexMap` without this
 //! crate's `indexmap` feature are compile errors at their span.
