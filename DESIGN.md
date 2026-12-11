@@ -3494,7 +3494,17 @@ as a separate document.
   retargets the `$ref` of a 2020-12 standalone whose `$id` scopes its own `$defs`); keeping the `$id` and
   resolving the wrapped `$ref` against the outer base (the 2020-12 model cannot express it, and the outer
   base is unknown while inlining). On OpenAPI 3.0 an input without `$schema` keeps it, so the conversion
-  still reports it.
+  still reports it. Hand-written schemas the document holds read the same way: on a draft 4-7 target
+  `into_root_schema` drops an `$id` (draft-04 `id`) beside a `$ref` at any depth of the root body, each
+  resource body and every definition (where `schema_with` and hand-written `json_schema_with` results land),
+  so the `$ref` resolves against the base around it in `schema()` and `to_value()` alike; kept, the
+  converter's `allOf` wrap would resolve it against the `$id` and leave it dangling. It skips the definitions
+  `inline_subschema` hoisted (read already, and a 2020-12 standalone's `$id` there is kept on purpose) and keeps
+  the identifier the generator declares itself: the top of a resource body, of the root resource and of an
+  anchor's definition (`resource_subschema` with a fragment-only `id`), and that of a schema naming its own
+  `$schema` (an embedded resource the converter wraps, so its ref resolves against it alike). 2019-09 and later
+  are unchanged.
+  Rejected: tracking which nodes are hand-written (every builder would need it, for the same answer).
 - **A standalone's own `$schema` decides how its keywords read.** `inline_subschema` drops a non-resource
   standalone's `$schema`, so its keywords would be re-read as 2020-12 (a draft-07 array `items`, a 2019-09
   `$dynamicAnchor` becoming live). So when that `$schema` names a known draft, `upgrade::read_in_own_draft`

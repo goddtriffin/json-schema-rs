@@ -1044,3 +1044,112 @@ fn a_derived_schema_returned_by_a_hand_written_impl_keeps_its_id_on_draft_07() {
         written_in::<HoldsHandWrittenWrappedAddress>(TargetDialect::Draft07);
     assert_eq!(expected, actual);
 }
+
+/// The schema of `Address` with the `$id` `id` beside its `$ref`, as a hand-written schema
+/// returns it.
+fn address_with_id(generator: &mut SchemaGenerator, id: &str) -> json_schema_rs::JsonSchema {
+    let mut schema: json_schema_rs::JsonSchema = Address::json_schema_with(generator);
+    schema.id = Some(id.to_string());
+    schema
+}
+
+fn address_with_schema_with_id(generator: &mut SchemaGenerator) -> json_schema_rs::JsonSchema {
+    address_with_id(generator, "https://example.com/a.json")
+}
+
+/// A type whose hand-written `json_schema_with` returns `Address`'s `$ref` with an `$id` beside
+/// it.
+struct HandWrittenAddressWithId;
+
+impl ToJsonSchema for HandWrittenAddressWithId {
+    fn json_schema() -> ReverseCodeGenResult {
+        SchemaGenerator::default()
+            .into_root_schema_for::<Self>()
+            .map(GeneratedSchema::into_schema)
+    }
+
+    fn json_schema_with(generator: &mut SchemaGenerator) -> json_schema_rs::JsonSchema {
+        address_with_id(generator, "https://example.com/b.json")
+    }
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsIdsBesideRefs {
+    #[json_schema(schema_with = "address_with_schema_with_id")]
+    a: Address,
+    b: HandWrittenAddressWithId,
+}
+
+/// The draft 4-7 targets, where the siblings of `$ref` are ignored.
+const DRAFT_4_TO_7: [TargetDialect; 3] = [
+    TargetDialect::Draft04,
+    TargetDialect::Draft06,
+    TargetDialect::Draft07,
+];
+
+/// The verdicts of the model and of the target document of `HoldsIdsBesideRefs` on a valid,
+/// then an invalid, instance, on every draft 4-7 target.
+fn ids_beside_refs_verdicts() -> Vec<bool> {
+    let instances: [Value; 2] = [
+        json!({"a": {"city": "x"}, "b": {"city": "y"}}),
+        json!({"a": {"city": 5}, "b": {"city": "y"}}),
+    ];
+    DRAFT_4_TO_7
+        .into_iter()
+        .flat_map(|dialect: TargetDialect| {
+            instances.iter().flat_map(move |instance: &Value| {
+                [
+                    model_accepts::<HoldsIdsBesideRefs>(dialect, instance),
+                    target_accepts::<HoldsIdsBesideRefs>(dialect, instance),
+                ]
+            })
+        })
+        .collect()
+}
+
+/// A `schema_with` or hand-written `json_schema_with` result is read in the target's draft:
+/// on draft 4-7 an `$id` beside its `$ref` means nothing and is dropped, so the `$ref` resolves
+/// against the document.
+#[test]
+fn ids_beside_refs_from_schema_with_and_json_schema_with_are_dropped_on_draft_07() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            "a": {"$ref": "#/definitions/Address"},
+            "b": {"$ref": "#/definitions/Address"}
+        },
+        "required": ["a", "b"],
+        "definitions": {"Address": address_schema()}
+    }));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> =
+        written_in::<HoldsIdsBesideRefs>(TargetDialect::Draft07);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn the_model_and_the_document_agree_through_ids_beside_refs_from_schema_with_on_draft_4_to_7() {
+    let expected: Vec<bool> = [true, true, false, false].repeat(3);
+    let actual: Vec<bool> = ids_beside_refs_verdicts();
+    assert_eq!(expected, actual);
+}
+
+/// On 2019-09 and later the siblings of `$ref` are read, so the `$id` is kept, and the `$ref`
+/// resolves against it, as written.
+#[test]
+fn ids_beside_refs_from_schema_with_and_json_schema_with_are_kept_on_2020_12() {
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "a": {"$id": "https://example.com/a.json", "$ref": "#/$defs/Address"},
+            "b": {"$id": "https://example.com/b.json", "$ref": "#/$defs/Address"}
+        },
+        "required": ["a", "b"],
+        "$defs": {"Address": address_schema()}
+    }));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> =
+        written_in::<HoldsIdsBesideRefs>(TargetDialect::Draft202012);
+    assert_eq!(expected, actual);
+}

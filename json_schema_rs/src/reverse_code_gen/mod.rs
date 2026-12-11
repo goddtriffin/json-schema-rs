@@ -529,6 +529,9 @@ pub struct SchemaGenerator {
     /// of a field ([`written_in_place`]), and the finished document keeps one copy of each
     /// ([`repeated_resources`]).
     hand_written_ids: repeated_resources::HandWrittenIds,
+    /// The named types [`SchemaGenerator::resource_subschema`] declares with a fragment-only or
+    /// empty `$id` (an anchor), whose definition's own `$id` the generator keeps.
+    anchor_types: BTreeSet<String>,
     /// How serde reads the value being built.
     reader: Reader,
 }
@@ -992,6 +995,7 @@ impl SchemaGenerator {
             return ref_schema(resource_ref(index));
         }
         if !resource_uri::starts_resource(id) {
+            self.anchor_types.insert(schema_id.to_string());
             return self.named_subschema_inlined(schema_id, name, false, build);
         }
 
@@ -1135,6 +1139,7 @@ impl SchemaGenerator {
     pub fn into_root_schema(mut self, mut body: JsonSchema) -> GeneratedSchemaResult {
         let spec: Option<SpecVersion> = self.settings.target().spec_version();
         self.read_draft_04_ids_in_place(&mut body, spec);
+        self.drop_hand_written_ids_beside_refs(&mut body, spec);
         self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
@@ -1374,6 +1379,50 @@ impl SchemaGenerator {
         {
             if let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
                 read_draft_04_ids_as_model_ids(schema, target);
+            }
+        }
+    }
+
+    /// Drops every `$id` (draft-04 `id`) beside a `$ref` in the hand-written schemas the document
+    /// holds on a draft 4 to 7 `target`, where the siblings of `$ref` are ignored: the root `body`,
+    /// each resource's body, and every definition but those [`SchemaGenerator::inline_subschema`]
+    /// hoisted, which it already read so (see [`drop_ids_beside_refs`]). A hand-written schema (a
+    /// root body, a `schema_with` or hand-written [`ToJsonSchema::json_schema_with`] result) is
+    /// read in the target's draft, so the `$ref` resolves against the base around it in
+    /// `schema()` and `to_value()` alike. The identifier the generator declares itself at the top
+    /// of a resource, of the root resource and of an anchor's definition is kept.
+    fn drop_hand_written_ids_beside_refs(
+        &mut self,
+        body: &mut JsonSchema,
+        target: Option<SpecVersion>,
+    ) {
+        if !matches!(
+            target,
+            Some(SpecVersion::Draft04 | SpecVersion::Draft06 | SpecVersion::Draft07)
+        ) {
+            return;
+        }
+        drop_ids_beside_refs_keeping_top(body, target, self.document.resource.is_some());
+        let built = self
+            .resources
+            .iter_mut()
+            .filter_map(|resource| resource.built.as_mut());
+        let mut scopes: Vec<&mut Scope> = vec![&mut self.document];
+        for (resource_body, scope) in built {
+            drop_ids_beside_refs_keeping_top(resource_body, target, true);
+            scopes.push(scope);
+        }
+        for definition in scopes
+            .into_iter()
+            .flat_map(|scope: &mut Scope| scope.definitions.iter_mut())
+        {
+            let keep_top: bool = match &definition.identity {
+                DefinitionIdentity::Hoisted(_) => continue,
+                DefinitionIdentity::Type(schema_id) => self.anchor_types.contains(schema_id),
+                DefinitionIdentity::Twin(_) => false,
+            };
+            if let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
+                drop_ids_beside_refs_keeping_top(schema, target, keep_top);
             }
         }
     }
@@ -1825,7 +1874,7 @@ impl SchemaGenerator {
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
         read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
-        drop_ids_beside_refs(&mut schema, self.settings.target().spec_version());
+        drop_ids_beside_refs(&mut schema, self.settings.target().spec_version(), false);
         let written_in_2019_09: bool = schema
             .schema
             .as_deref()
@@ -4800,6 +4849,25 @@ impl Reading {
     }
 }
 
+/// [`drop_ids_beside_refs`], keeping the identifier at the top of `schema` when `keep_top`.
+fn drop_ids_beside_refs_keeping_top(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    keep_top: bool,
+) {
+    if !keep_top {
+        drop_ids_beside_refs(schema, target, true);
+        return;
+    }
+    let id: Option<String> = schema.id.take();
+    let draft_04_id: Option<serde_json::Value> = schema.extensions.remove("id");
+    drop_ids_beside_refs(schema, target, true);
+    schema.id = id;
+    if let Some(draft_04_id) = draft_04_id {
+        schema.extensions.insert("id".to_string(), draft_04_id);
+    }
+}
+
 /// Removes every `$id`, and every draft-04 `id`, that sits beside a `$ref` in `schema` at any
 /// depth where the identifier is read in a dialect that ignores the siblings of `$ref`, so those
 /// ids mean nothing. The identifier is read in the dialect of the schema around it: the draft
@@ -4809,7 +4877,12 @@ impl Reading {
 /// dialect around it reads it. Raw (extension) subschemas are found by [`anchors::Tables`]: the
 /// 2020-12 table the model is written in, then the target's (`dependencies`, the array form of
 /// `items`), or an embedded `$schema`'s own table alone.
-fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+///
+/// In a `hand_written` schema the document holds (see
+/// [`SchemaGenerator::drop_hand_written_ids_beside_refs`]), a schema that names its own `$schema`
+/// keeps its identifier: the converter reads it as an embedded resource and wraps its `$ref`, so
+/// the ref resolves against it alike in the model and the document.
+fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>, hand_written: bool) {
     let around: Reading = Reading {
         dialect: target.map(Dialect::for_spec_version),
         tables: anchors::Tables::for_model(target),
@@ -4822,6 +4895,7 @@ fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>) {
         match node {
             RefNode::Typed(current) => {
                 if current.ref_.is_some()
+                    && !(hand_written && current.schema.is_some())
                     && let Some(id_keyword) = parent.dropped_id_keyword()
                 {
                     current.id = None;
@@ -4847,6 +4921,7 @@ fn drop_ids_beside_refs(schema: &mut JsonSchema, target: Option<SpecVersion>) {
                     continue;
                 };
                 if object.contains_key("$ref")
+                    && !(hand_written && object.contains_key("$schema"))
                     && let Some(id_keyword) = parent.dropped_id_keyword()
                 {
                     object.remove("$id");
@@ -22139,6 +22214,348 @@ mod tests {
     fn no_ref_dangles_with_ids_beside_refs_on_draft_07() {
         let expected: Vec<String> = Vec::new();
         let actual: Vec<String> = dangling_refs_with_ids_beside_refs(TargetDialect::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    // --- ids beside refs in hand-written schemas on draft 4-7 targets ---
+
+    /// The identifier keyword of `target`'s draft: draft-04's `id`, else `$id`.
+    fn id_keyword(target: TargetDialect) -> &'static str {
+        if target == TargetDialect::Draft04 {
+            "id"
+        } else {
+            "$id"
+        }
+    }
+
+    /// A hand-written object whose property `h`, with the identifier `id`, refs its definition
+    /// `B` (a string) through the draft 4-7 definitions path.
+    fn hand_written_id_beside_ref(target: TargetDialect, id: &str) -> JsonSchema {
+        let mut h: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        h.insert(id_keyword(target).to_string(), serde_json::json!(id));
+        h.insert("$ref".to_string(), serde_json::json!("#/definitions/B"));
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": h}
+        }))
+        .expect("a schema")
+    }
+
+    /// [`hand_written_id_beside_ref`] inside a hand-written resource `https://example.com/r.json`
+    /// with its own definitions, so the ref resolves against the resource, not the document.
+    fn hand_written_id_beside_ref_in_a_resource(target: TargetDialect, id: &str) -> JsonSchema {
+        let mut resource: serde_json::Value =
+            serde_json::to_value(hand_written_id_beside_ref(target, id)).expect("json");
+        resource[id_keyword(target)] = serde_json::json!("https://example.com/r.json");
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {"r": resource}
+        }))
+        .expect("a schema")
+    }
+
+    /// A ref to the named type `x::B` (a string) with the identifier `id` beside it, as a
+    /// `schema_with` or hand-written [`ToJsonSchema::json_schema_with`] returns it.
+    fn id_beside_a_generated_ref(generator: &mut SchemaGenerator, id: &str) -> JsonSchema {
+        let mut schema: JsonSchema = generator.named_subschema("x::B", "B", |_| JsonSchema {
+            type_: Some(JsonType::String.into()),
+            ..JsonSchema::default()
+        });
+        schema.id = Some(id.to_string());
+        schema
+    }
+
+    /// Valid, then invalid, instances of every document [`hand_written_ids_beside_refs`] makes.
+    fn hand_written_id_beside_ref_instances() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"h": "x", "r": {"h": "x"}, "g": "x", "d": {"g": "x"}, "t": "x"}),
+            serde_json::json!({"h": 5}),
+        ]
+    }
+
+    /// The documents generated on `target`, with `inline_subschemas` off and on, from
+    /// hand-written schemas holding each identifier beside a ref: the root body, a definition
+    /// ([`SchemaGenerator::named_subschema`]) whose top is the id beside a ref, and a ref to a
+    /// named type that is a `schema_with` result (without `inline_subschemas`, where it is a
+    /// `$ref`), with each kind of identifier (absolute, relative, fragment-only and both), and
+    /// inside a hand-written resource.
+    fn hand_written_ids_beside_refs(target: TargetDialect) -> Vec<GeneratedSchema> {
+        let ids: [&str; 4] = ["https://example.com/x.json", "x.json", "#a", "x.json#a"];
+        let mut generated: Vec<GeneratedSchema> = Vec::new();
+        for inline_subschemas in [false, true] {
+            let settings: ReverseCodeGenSettings = ReverseCodeGenSettings {
+                inline_subschemas,
+                ..settings_for(target)
+            };
+            for id in ids {
+                let mut generator: SchemaGenerator = SchemaGenerator::new(settings.clone());
+                let mut body: JsonSchema = hand_written_id_beside_ref(target, id);
+                let resource: JsonSchema = hand_written_id_beside_ref_in_a_resource(target, id);
+                body.properties.extend(resource.properties);
+                if inline_subschemas {
+                    // A named type written in place is no `$ref`.
+                    generated.push(generator.into_root_schema(body).expect("generated"));
+                    continue;
+                }
+                let g: JsonSchema = id_beside_a_generated_ref(&mut generator, id);
+                body.properties.insert("g".to_string(), Schema::from(g));
+                let d: JsonSchema = generator.named_subschema("x::D", "D", |generator| {
+                    let mut d: JsonSchema = JsonSchema {
+                        type_: Some(JsonType::Object.into()),
+                        ..JsonSchema::default()
+                    };
+                    let g: JsonSchema = id_beside_a_generated_ref(generator, id);
+                    d.properties.insert("g".to_string(), Schema::from(g));
+                    d
+                });
+                body.properties.insert("d".to_string(), Schema::from(d));
+                let top: JsonSchema = generator.named_subschema("x::T", "T", |generator| {
+                    id_beside_a_generated_ref(generator, id)
+                });
+                body.properties.insert("t".to_string(), Schema::from(top));
+                generated.push(generator.into_root_schema(body).expect("generated"));
+            }
+        }
+        generated
+    }
+
+    /// The fragment refs that dangle in the model or the document of each of
+    /// [`hand_written_ids_beside_refs`] on `target`.
+    fn dangling_refs_with_hand_written_ids_beside_refs(target: TargetDialect) -> Vec<String> {
+        hand_written_ids_beside_refs(target)
+            .iter()
+            .flat_map(|generated: &GeneratedSchema| {
+                let mut dangling: Vec<String> = dangling_refs(&model_value(generated));
+                dangling.extend(dangling_refs(&generated.to_value()));
+                dangling
+            })
+            .collect()
+    }
+
+    /// The verdicts of [`model_and_document_verdicts`] on
+    /// [`hand_written_id_beside_ref_instances`] for each of [`hand_written_ids_beside_refs`] on
+    /// `target`.
+    fn hand_written_id_beside_ref_verdicts(target: TargetDialect) -> Vec<Vec<Vec<bool>>> {
+        hand_written_ids_beside_refs(target)
+            .iter()
+            .map(|generated: &GeneratedSchema| {
+                model_and_document_verdicts(generated, &hand_written_id_beside_ref_instances())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_ref_dangles_with_hand_written_ids_beside_refs_on_draft_04() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> =
+            dangling_refs_with_hand_written_ids_beside_refs(TargetDialect::Draft04);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_ref_dangles_with_hand_written_ids_beside_refs_on_draft_06() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> =
+            dangling_refs_with_hand_written_ids_beside_refs(TargetDialect::Draft06);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn no_ref_dangles_with_hand_written_ids_beside_refs_on_draft_07() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> =
+            dangling_refs_with_hand_written_ids_beside_refs(TargetDialect::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_model_and_the_document_agree_with_hand_written_ids_beside_refs_on_draft_04() {
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; 8];
+        let actual: Vec<Vec<Vec<bool>>> =
+            hand_written_id_beside_ref_verdicts(TargetDialect::Draft04);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_model_and_the_document_agree_with_hand_written_ids_beside_refs_on_draft_06() {
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; 8];
+        let actual: Vec<Vec<Vec<bool>>> =
+            hand_written_id_beside_ref_verdicts(TargetDialect::Draft06);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_model_and_the_document_agree_with_hand_written_ids_beside_refs_on_draft_07() {
+        let expected: Vec<Vec<Vec<bool>>> = vec![vec![vec![true, false]; 2]; 8];
+        let actual: Vec<Vec<Vec<bool>>> =
+            hand_written_id_beside_ref_verdicts(TargetDialect::Draft07);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_root_body_is_dropped_on_draft_04() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_04_URI,
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": {"$ref": "#/definitions/B"}}
+        });
+        let actual: serde_json::Value = SchemaGenerator::new(settings_for(TargetDialect::Draft04))
+            .into_root_schema(hand_written_id_beside_ref(
+                TargetDialect::Draft04,
+                "https://example.com/h.json",
+            ))
+            .expect("generated")
+            .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_root_body_is_dropped_on_draft_06() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_06_URI,
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": {"$ref": "#/definitions/B"}}
+        });
+        let actual: serde_json::Value = SchemaGenerator::new(settings_for(TargetDialect::Draft06))
+            .into_root_schema(hand_written_id_beside_ref(
+                TargetDialect::Draft06,
+                "https://example.com/h.json",
+            ))
+            .expect("generated")
+            .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_root_body_is_dropped_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_07_URI,
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": {"$ref": "#/definitions/B"}}
+        });
+        let actual: serde_json::Value = SchemaGenerator::new(settings_for(TargetDialect::Draft07))
+            .into_root_schema(hand_written_id_beside_ref(
+                TargetDialect::Draft07,
+                "https://example.com/h.json",
+            ))
+            .expect("generated")
+            .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_root_body_is_kept_on_2019_09() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": {"$id": "https://example.com/h.json", "$ref": "#/definitions/B"}}
+        });
+        let actual: serde_json::Value =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft201909))
+                .into_root_schema(hand_written_id_beside_ref(
+                    TargetDialect::Draft201909,
+                    "https://example.com/h.json",
+                ))
+                .expect("generated")
+                .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_in_a_root_body_is_kept_on_2020_12() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "definitions": {"B": {"type": "string"}},
+            "properties": {"h": {"$id": "https://example.com/h.json", "$ref": "#/definitions/B"}}
+        });
+        let actual: serde_json::Value =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft202012))
+                .into_root_schema(hand_written_id_beside_ref(
+                    TargetDialect::Draft202012,
+                    "https://example.com/h.json",
+                ))
+                .expect("generated")
+                .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_id_beside_a_ref_at_the_top_of_a_hand_written_definition_is_dropped_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_07_URI,
+            "definitions": {"B": {"type": "string"}, "T": {"$ref": "#/definitions/B"}},
+            "properties": {"t": {"$ref": "#/definitions/T"}}
+        });
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft07));
+        let t: JsonSchema = generator.named_subschema("x::T", "T", |generator| {
+            id_beside_a_generated_ref(generator, "https://example.com/t.json")
+        });
+        let actual: serde_json::Value = generator
+            .into_root_schema(JsonSchema {
+                properties: [("t".to_string(), Schema::from(t))].into_iter().collect(),
+                ..JsonSchema::default()
+            })
+            .expect("generated")
+            .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_resource_subschemas_own_id_beside_its_ref_is_kept_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_07_URI,
+            "definitions": {"R": {
+                "$id": "https://example.com/r.json",
+                "allOf": [{"$ref": "#/definitions/B"}],
+                "definitions": {"B": {"type": "string"}}
+            }},
+            "properties": {"r": {"$ref": "#/definitions/R"}}
+        });
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft07));
+        let r: JsonSchema =
+            generator.resource_subschema("x::R", "R", "https://example.com/r.json", |generator| {
+                id_beside_a_generated_ref(generator, "https://example.com/r.json")
+            });
+        let actual: serde_json::Value = generator
+            .into_root_schema(JsonSchema {
+                properties: [("r".to_string(), Schema::from(r))].into_iter().collect(),
+                ..JsonSchema::default()
+            })
+            .expect("generated")
+            .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchors_own_id_beside_its_ref_is_kept_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": DRAFT_07_URI,
+            "definitions": {
+                "A": {"$id": "#a", "allOf": [{"$ref": "#/definitions/B"}]},
+                "B": {"type": "string"}
+            },
+            "properties": {"a": {"$ref": "#/definitions/A"}}
+        });
+        let mut generator: SchemaGenerator =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft07));
+        let a: JsonSchema = generator.resource_subschema("x::A", "A", "#a", |generator| {
+            id_beside_a_generated_ref(generator, "#a")
+        });
+        let actual: serde_json::Value = generator
+            .into_root_schema(JsonSchema {
+                properties: [("a".to_string(), Schema::from(a))].into_iter().collect(),
+                ..JsonSchema::default()
+            })
+            .expect("generated")
+            .to_value();
         assert_eq!(expected, actual);
     }
 
