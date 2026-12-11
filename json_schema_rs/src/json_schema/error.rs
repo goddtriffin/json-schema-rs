@@ -110,6 +110,13 @@ pub enum OpenApiError {
     /// [`NullableRef::AllowsNull`](crate::NullableRef::AllowsNull) while the input is read as
     /// JSON Schema.
     NullableRefWithoutOpenApi,
+    /// [`openapi_nullable_ref`](crate::JsonSchemaSettings::openapi_nullable_ref) is
+    /// [`NullableRef::AllowsNull`](crate::NullableRef::AllowsNull) for an `OpenAPI` 3.1 or 3.2
+    /// document, which has no `nullable` keyword.
+    NullableRefOutsideOpenApi30 {
+        /// The document's `openapi` version.
+        version: String,
+    },
 }
 
 impl fmt::Display for OpenApiError {
@@ -147,6 +154,10 @@ impl fmt::Display for OpenApiError {
             OpenApiError::NullableRefWithoutOpenApi => write!(
                 f,
                 "nullable beside $ref is allowed, but the input is read as JSON Schema"
+            ),
+            OpenApiError::NullableRefOutsideOpenApi30 { version } => write!(
+                f,
+                "nullable beside $ref is allowed, but OpenAPI {version} has no nullable keyword (only OpenAPI 3.0 does)"
             ),
         }
     }

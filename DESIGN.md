@@ -308,7 +308,7 @@ validation and codegen then see only JSON Schema.
   CLI flag or macro argument, and other entry points leave it unset, so there such a ref stays as written.
   Each ref resolves against the base its nested id gives, as the registry would resolve it. A ref to
   another file is kept. A URI that is not absolute is an `OpenApiError::InvalidDocumentUri`.
-- **`discriminator.mapping`.** Each value that names a component (`Cat`) becomes the `$ref` to it under the
+- **`discriminator.mapping` and `defaultMapping`.** Each value (and OAS 3.2's `defaultMapping`) that names a component (`Cat`) becomes the `$ref` to it under the
   container, and one that refers to a component (`#/components/schemas/Cat`, or through the own file) moves
   like a `$ref`. A component name wins over reading the value as a relative URI (OAS 3.0.3 §4.7.25 allows
   both forms). Any other value is kept, with no error: `discriminator` is an annotation and is never
@@ -325,8 +325,11 @@ validation and codegen then see only JSON Schema.
   `openapi_nullable_ref = AllowsNull` (`--jss-openapi-nullable-ref allows-null`, macro
   `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
   many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
-  wrapped. 3.1+ has no `nullable`, so the setting changes nothing there; setting it under JSON Schema input
-  is `OpenApiError::NullableRefWithoutOpenApi`.
+  wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
+  has `nullable: true`, or it is itself such a nullable ref or a ref to one), so codegen gives `Option<T>`,
+  never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
+  `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
+  `OpenApiError::NullableRefWithoutOpenApi`.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
   (exit 2) rather than a confusing parse error.

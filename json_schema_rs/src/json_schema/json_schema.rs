@@ -6535,6 +6535,22 @@ mod openapi_input_tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn nullable_ref_under_openapi_31_is_an_error() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_nullable_ref(NullableRef::AllowsNull)
+            .build();
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::NullableRefOutsideOpenApi30 {
+                version: "3.1.0".to_string(),
+            })
+            .to_string(),
+        ];
+        let actual: Vec<String> = errors_of(r#"{"openapi":"3.1.0"}"#, &settings);
+        assert_eq!(expected, actual);
+    }
+
     /// Whether `instance` is valid against `Pet`, whose `owner` is `nullable` beside a `$ref`.
     fn nullable_owner_accepts(nullable_ref: NullableRef, instance: &Value) -> bool {
         let document: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object"},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}}}}}}"##;

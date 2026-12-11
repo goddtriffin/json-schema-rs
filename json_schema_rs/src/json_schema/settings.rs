@@ -157,8 +157,10 @@ pub struct JsonSchemaSettings {
     /// `allOf` of one `$ref`) allows `null`. [`NullableRef::Ignored`] (default) follows the
     /// specification. Parsing fails with
     /// [`OpenApiError::NullableRefWithoutOpenApi`](super::error::OpenApiError::NullableRefWithoutOpenApi)
-    /// when it is [`NullableRef::AllowsNull`] under [`InputFormat::JsonSchema`]. `OpenAPI` 3.1
-    /// and 3.2 have no `nullable`, so it changes nothing there.
+    /// when it is [`NullableRef::AllowsNull`] under [`InputFormat::JsonSchema`], and with
+    /// [`OpenApiError::NullableRefOutsideOpenApi30`](super::error::OpenApiError::NullableRefOutsideOpenApi30)
+    /// for an `OpenAPI` 3.1 or 3.2 document, which has no `nullable`. A `$ref` to a component
+    /// that already allows `null` is left as written.
     pub openapi_nullable_ref: NullableRef,
 }
 

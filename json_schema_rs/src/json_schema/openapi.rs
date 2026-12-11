@@ -6,7 +6,7 @@ use super::error::OpenApiError;
 use super::registry::{Uri, parse_uri, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef};
 use super::spec_version::SpecVersion;
-use crate::json_pointer::push_uri_fragment;
+use crate::json_pointer::{decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -139,6 +139,16 @@ pub(crate) fn to_json_schema(
         return Err(OpenApiError::MissingVersion);
     };
     let schema_object: SchemaObject = SchemaObject::of(&document)?;
+    if schema_object != SchemaObject::Draft04
+        && settings.openapi_nullable_ref != NullableRef::Ignored
+    {
+        let version: String = document
+            .get("openapi")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Err(OpenApiError::NullableRefOutsideOpenApi30 { version });
+    }
     let own_dialect: Option<&str> = match schema_object {
         SchemaObject::Draft04 => None,
         SchemaObject::Draft202012 => document
@@ -175,12 +185,16 @@ pub(crate) fn to_json_schema(
         Some(_) => return Err(OpenApiError::InvalidComponents),
     };
     let container: &'static str = schema_object.container();
-    let rewrite: Rewrite = Rewrite {
+    let mut rewrite: Rewrite = Rewrite {
         schema_object,
         names: schemas.keys().cloned().collect(),
         document_uri,
         nullable_ref: settings.openapi_nullable_ref,
+        null_components: BTreeSet::new(),
     };
+    if rewrite.nullable_ref == NullableRef::AllowsNull {
+        rewrite.null_components = rewrite.null_components(&schemas);
+    }
     rewrite.schemas(&mut schemas)?;
     let mut root: Map<String, Value> = Map::new();
     root.insert("$schema".to_string(), Value::String(schema_uri));
@@ -233,6 +247,9 @@ struct Rewrite {
     /// The URI the document was read from, if known.
     document_uri: Option<Uri>,
     nullable_ref: NullableRef,
+    /// Under [`NullableRef::AllowsNull`], the components that already allow `null`
+    /// ([`Rewrite::null_components`]), so a nullable `$ref` to one is not wrapped again.
+    null_components: BTreeSet<String>,
 }
 
 impl Rewrite {
@@ -255,7 +272,10 @@ impl Rewrite {
                 continue;
             };
             if self.schema_object == SchemaObject::Draft04 {
-                apply_nullable(map, self.nullable_ref);
+                let wrap_reference: bool = self.nullable_ref == NullableRef::AllowsNull
+                    && is_reference_schema(map)
+                    && !self.references_null_component(map, base.map(|index| &bases[index]));
+                apply_nullable(map, wrap_reference);
             }
             // Draft 4 ignores an `id` beside `$ref`, as it ignores every sibling.
             let ignores_id: bool =
@@ -292,6 +312,12 @@ impl Rewrite {
                         self.rewrite_mapping(target, base_uri);
                     }
                 }
+            }
+            // OAS 3.2 §4.24.1: `defaultMapping` names a schema the way a `mapping` value does.
+            if let Some(Value::Object(discriminator)) = map.get_mut("discriminator")
+                && let Some(Value::String(target)) = discriminator.get_mut("defaultMapping")
+            {
+                self.rewrite_mapping(target, base_uri);
             }
             for (key, child) in map.iter_mut() {
                 let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
@@ -338,6 +364,82 @@ impl Rewrite {
         }
     }
 
+    /// The components (`OpenAPI` 3.0, as written) whose schema already allows `null`: a `type`
+    /// that includes `"null"`, `nullable: true` beside a `type`, `nullable: true` beside a
+    /// reference ([`is_reference_schema`], which [`NullableRef::AllowsNull`] wraps), or a reference
+    /// to such a component. Found by repeating a pass over the components until none is added,
+    /// so a chain of references needs no recursion; each pass adds one or stops.
+    fn null_components(&self, schemas: &Map<String, Value>) -> BTreeSet<String> {
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let before: usize = found.len();
+            for (name, schema) in schemas {
+                let Value::Object(map) = schema else {
+                    continue;
+                };
+                if found.contains(name) {
+                    continue;
+                }
+                let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
+                let allows_null: bool = type_includes_null(map)
+                    || (nullable && (map.contains_key("type") || is_reference_schema(map)))
+                    || (is_reference_schema(map)
+                        && self.references(map, self.document_uri.as_ref(), &found));
+                if allows_null {
+                    found.insert(name.clone());
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
+    /// Whether the reference schema `map` ([`is_reference_schema`]) points at a component in
+    /// [`Rewrite::null_components`]. `base` is the base URI of `map`'s parent.
+    fn references_null_component(&self, map: &Map<String, Value>, base: Option<&Uri>) -> bool {
+        self.references(map, base, &self.null_components)
+    }
+
+    /// Whether the reference schema `map`, below base URI `base`, points at a component named
+    /// in `names`. Its own `id` (draft 4 ignores one beside `$ref`) is resolved first.
+    fn references(
+        &self,
+        map: &Map<String, Value>,
+        base: Option<&Uri>,
+        names: &BTreeSet<String>,
+    ) -> bool {
+        let reference: Option<&str> = match map.get("$ref") {
+            Some(Value::String(reference)) => Some(reference),
+            Some(_) => None,
+            None => match map.get("allOf") {
+                Some(Value::Array(entries)) => match entries.as_slice() {
+                    [Value::Object(entry)] => entry.get("$ref").and_then(Value::as_str),
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        let Some(reference) = reference else {
+            return false;
+        };
+        let own_base: Option<Uri> = match (base, map.get("id"), map.contains_key("$ref")) {
+            (Some(base), Some(Value::String(id)), false) => resolve_uri(base, id).ok(),
+            _ => None,
+        };
+        let local: String = self.local_reference(reference, own_base.as_ref().or(base));
+        let Some(token) = local
+            .strip_prefix(COMPONENTS_SCHEMAS)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|token| !token.contains('/'))
+        else {
+            return false;
+        };
+        fragment_to_pointer(token)
+            .and_then(|token| decode_token(&token).ok())
+            .is_some_and(|name| names.contains(&name))
+    }
+
     /// Rewrites a `discriminator.mapping` value: a component's name (`Cat`, which wins over
     /// reading it as a relative reference) becomes the `$ref` to the component, and a reference to
     /// one (`#/components/schemas/Cat`, or through the document's own URI) moves to the container.
@@ -360,10 +462,11 @@ impl Rewrite {
 /// Reads `OpenAPI` 3.0's boolean `nullable` into `schema`'s `type`: `true` adds `"null"` to an
 /// explicit `type` (`OpenAPI` 3.0.3 §4.7.24.1: without `type` it has no effect). `enum` is left as
 /// written, so a nullable enum allows `null` only when it lists it. A `nullable` that is not a
-/// boolean is left as an unknown keyword. Under [`NullableRef::AllowsNull`], `nullable: true`
-/// beside a `$ref` (whose siblings 3.0 ignores) or beside an `allOf` holding only one `$ref`
-/// wraps the schema as `{"anyOf": [<schema>, {"type": "null"}]}` instead.
-fn apply_nullable(schema: &mut Map<String, Value>, nullable_ref: NullableRef) {
+/// boolean is left as an unknown keyword. With `wrap_reference` (under
+/// [`NullableRef::AllowsNull`], for a reference to a component that does not already allow
+/// `null`), `nullable: true` beside a `$ref` (whose siblings 3.0 ignores) or beside an `allOf`
+/// holding only one `$ref` wraps the schema as `{"anyOf": [<schema>, {"type": "null"}]}` instead.
+fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
     let Some(&Value::Bool(nullable)) = schema.get("nullable") else {
         return;
     };
@@ -371,7 +474,7 @@ fn apply_nullable(schema: &mut Map<String, Value>, nullable_ref: NullableRef) {
     if !nullable {
         return;
     }
-    if nullable_ref == NullableRef::AllowsNull && is_reference_schema(schema) {
+    if wrap_reference && is_reference_schema(schema) {
         let inner: Map<String, Value> = std::mem::take(schema);
         let mut null: Map<String, Value> = Map::new();
         null.insert("type".to_string(), Value::String("null".to_string()));
@@ -393,6 +496,15 @@ fn apply_nullable(schema: &mut Map<String, Value>, nullable_ref: NullableRef) {
             names.push(Value::String("null".to_string()));
         }
         _ => {}
+    }
+}
+
+/// Whether `schema`'s `type` is or lists `"null"`.
+fn type_includes_null(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        Some(Value::String(name)) => name == "null",
+        Some(Value::Array(names)) => names.iter().any(|name| name == "null"),
+        _ => false,
     }
 }
 
@@ -1223,20 +1335,186 @@ mod tests {
     }
 
     #[test]
-    fn nullable_reference_setting_has_no_effect_under_31() {
-        let expected: Value = json!({"$ref": "#/$defs/Cat", "nullable": true});
-        let actual: Value = to_json_schema(
-            json!({
-                "openapi": "3.1.0",
-                "components": {"schemas": {
-                    "Cat": {"type": "object"},
-                    "Pet": {"$ref": "#/components/schemas/Cat", "nullable": true},
-                }},
-            }),
+    fn nullable_reference_setting_is_an_error_under_31_and_32() {
+        let expected: Vec<String> = vec!["3.1.0".to_string(), "3.2.0".to_string()];
+        let actual: Vec<String> = ["3.1.0", "3.2.0"]
+            .into_iter()
+            .map(
+                |version| match convert_error(json!({"openapi": version}), &allows_null()) {
+                    OpenApiError::NullableRefOutsideOpenApi30 { version } => version,
+                    other => panic!("{other:?}"),
+                },
+            )
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `components/schemas` of an `OpenAPI` 3.0.3 document holding `schemas`, converted
+    /// with [`allows_null`].
+    fn definitions_allowing_null(schemas: &Value) -> Value {
+        to_json_schema(
+            json!({"openapi": "3.0.3", "components": {"schemas": schemas}}),
             &allows_null(),
         )
         .expect("convert")
-        .document["$defs"]["Pet"]
+        .document["definitions"]
+            .clone()
+    }
+
+    #[test]
+    fn nullable_reference_to_a_nullable_component_is_not_wrapped() {
+        let expected: Value = json!({"$ref": "#/definitions/NullOwner"});
+        let actual: Value = definitions_allowing_null(&json!({
+            "NullOwner": {"type": "object", "nullable": true},
+            "Pet": {"$ref": "#/components/schemas/NullOwner", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_all_of_reference_to_a_nullable_component_is_not_wrapped() {
+        let expected: Value = json!({"allOf": [{"$ref": "#/definitions/NullOwner"}]});
+        let actual: Value = definitions_allowing_null(&json!({
+            "NullOwner": {"type": "object", "nullable": true},
+            "Pet": {"allOf": [{"$ref": "#/components/schemas/NullOwner"}], "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_through_a_chain_of_nullable_components_is_not_wrapped() {
+        // `Alias` allows null through its own wrapped reference; `Link` through `Alias`.
+        let expected: Value = json!({
+            "Alias": {"anyOf": [{"$ref": "#/definitions/Owner"}, {"type": "null"}]},
+            "Link": {"$ref": "#/definitions/Alias"},
+            "Pet": {"$ref": "#/definitions/Link"},
+        });
+        let mut actual: Value = definitions_allowing_null(&json!({
+            "Owner": {"type": "object"},
+            "Alias": {"$ref": "#/components/schemas/Owner", "nullable": true},
+            "Link": {"$ref": "#/components/schemas/Alias"},
+            "Pet": {"$ref": "#/components/schemas/Link", "nullable": true},
+        }));
+        actual.as_object_mut().expect("definitions").remove("Owner");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_type_null_component_is_not_wrapped() {
+        let expected: Value = json!({"$ref": "#/definitions/Nothing"});
+        let actual: Value = definitions_allowing_null(&json!({
+            "Nothing": {"type": "null"},
+            "Pet": {"$ref": "#/components/schemas/Nothing", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_own_file_reference_to_a_nullable_component_is_not_wrapped() {
+        let expected: Value = json!({"$ref": "#/definitions/NullOwner"});
+        let settings: JsonSchemaSettings = JsonSchemaSettings {
+            openapi_nullable_ref: NullableRef::AllowsNull,
+            ..petstore()
+        };
+        let actual: Value = to_json_schema(
+            json!({"openapi": "3.0.3", "components": {"schemas": {
+                "NullOwner": {"type": "object", "nullable": true},
+                "Pet": {"$ref": "petstore.yaml#/components/schemas/NullOwner", "nullable": true},
+            }}}),
+            &settings,
+        )
+        .expect("convert")
+        .document["definitions"]["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_an_escaped_nullable_component_is_not_wrapped() {
+        let expected: Value = json!({"$ref": "#/definitions/a~1b%20c"});
+        let actual: Value = definitions_allowing_null(&json!({
+            "a/b c": {"type": "object", "nullable": true},
+            "Pet": {"$ref": "#/components/schemas/a~1b%20c", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_component_with_nullable_false_is_wrapped() {
+        let expected: Value = json!({"anyOf": [{"$ref": "#/definitions/Owner"}, {"type": "null"}]});
+        let actual: Value = definitions_allowing_null(&json!({
+            "Owner": {"type": "object", "nullable": false},
+            "Pet": {"$ref": "#/components/schemas/Owner", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn discriminator_default_mapping_follows_the_components() {
+        let expected: Vec<Value> = vec![
+            json!("#/$defs/Cat"),
+            json!("#/$defs/Cat"),
+            json!("#/$defs/Cat"),
+            json!("Dog"),
+        ];
+        let actual: Vec<Value> = [
+            "Cat",
+            "#/components/schemas/Cat",
+            "petstore.yaml#/components/schemas/Cat",
+            "Dog",
+        ]
+        .into_iter()
+        .map(|default| {
+            to_json_schema(
+                json!({
+                    "openapi": "3.2.0",
+                    "components": {"schemas": {
+                        "Cat": {"type": "object"},
+                        "Pet": {"discriminator": {"propertyName": "kind", "defaultMapping": default}},
+                    }},
+                }),
+                &petstore(),
+            )
+            .expect("convert")
+            .document["$defs"]["Pet"]["discriminator"]["defaultMapping"]
+                .clone()
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn same_file_name_in_another_directory_is_unchanged() {
+        let expected: Vec<Value> = vec![
+            json!({"$ref": "other/petstore.yaml#/components/schemas/Cat"}),
+            json!({"$ref": "../v2/petstore.yaml#/components/schemas/Cat"}),
+            json!({"$ref": "file:///petstore.yaml#/components/schemas/Cat"}),
+        ];
+        let actual: Vec<Value> = [
+            "other/petstore.yaml#/components/schemas/Cat",
+            "../v2/petstore.yaml#/components/schemas/Cat",
+            "file:///petstore.yaml#/components/schemas/Cat",
+        ]
+        .into_iter()
+        .map(|reference| {
+            pet_30(&json!({"items": {"$ref": reference}}), &petstore())["items"].clone()
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn percent_encoded_own_file_reference_moves_to_definitions() {
+        let expected: Value = json!({"$ref": "#/definitions/Cat"});
+        let actual: Value = pet_30(
+            &json!({"items": {"$ref": "pet%73tore.yaml#/components/schemas/Cat"}}),
+            &petstore(),
+        )["items"]
             .clone();
         assert_eq!(expected, actual);
     }

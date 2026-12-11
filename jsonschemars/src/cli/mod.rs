@@ -123,7 +123,7 @@ fn jss_args() -> [Arg; 14] {
             .value_name("RULE")
             .value_parser(["ignored", "allows-null"])
             .requires("jss-input-format")
-            .help("JSON Schema Settings: with --jss-input-format openapi, OpenAPI 3.0's nullable: true beside a $ref (or an allOf of one $ref) is ignored as the specification says (ignored), or allows null (allows-null) (default: ignored)"),
+            .help("JSON Schema Settings: with --jss-input-format openapi, OpenAPI 3.0's nullable: true beside a $ref (or an allOf of one $ref) is ignored as the specification says (ignored), or allows null (allows-null; an error for OpenAPI 3.1 and 3.2, which have no nullable) (default: ignored)"),
     ]
 }
 
