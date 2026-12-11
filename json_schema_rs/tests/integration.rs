@@ -1546,6 +1546,7 @@ const SCENARIOS: &[&str] = &[
     "rust_type_extension",
     "builders",
     "std_impls",
+    "recursive_newtype_defaults",
     "crate_visibility",
     "crate_path",
     "openapi_components",
@@ -1994,8 +1995,8 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         both(Some("Some(String(None))")),
         both(Some("Some(String(None))")),
         both(Some("Some(Integer(Some(3)))")),
-        both(Some("Some(Unnamed(None))")),
-        both(Some("Some(Unnamed(Some(Unnamed { c: true, additional: {} })))")),
+        both(Some("Some(M(None))")),
+        both(Some("Some(M(Some(M { c: true, additional: {} })))")),
         both(None),
     ];
     let actual: Vec<(Option<String>, Option<String>)> = vec![
@@ -2032,7 +2033,7 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         )
     };
     let expected: [(Option<Option<POneOf>>, Option<Option<POneOf>>); 3] = [
-        (Some(Some(POneOf::Unnamed(None))), Some(Some(POneOf::Unnamed(None)))),
+        (Some(Some(POneOf::N(None))), Some(Some(POneOf::N(None)))),
         (
             Some(Some(POneOf::String("s".to_string()))),
             Some(Some(POneOf::String("s".to_string()))),
@@ -2953,6 +2954,29 @@ fn main() {
         serde_json::to_value(Basket::default()).unwrap(),
         serde_json::to_value(Name::default()).unwrap(),
         serde_json::to_value(Bad::default()).unwrap(),
+    );
+    assert_eq!(expected, actual);
+}
+"#,
+            ),
+            "recursive_newtype_defaults" => (
+                // With schema defaults, a recursive array or map newtype's `Default` is its
+                // schema `default`.
+                r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/a"},"m":{"$ref":"#/$defs/m"}},"$defs":{"a":{"type":"array","items":{"$ref":"#/$defs/a"},"default":[[],[[]]]},"m":{"type":"object","additionalProperties":{"$ref":"#/$defs/m"},"default":{"x":{"y":{}}}}}}"##,
+                CodeGenSettings::builder().schema_defaults(true).build(),
+                r#"fn main() {
+    use compile_test::{A, M};
+    let expected: (serde_json::Value, serde_json::Value, bool, bool) = (
+        serde_json::json!([[], [[]]]),
+        serde_json::json!({"x": {"y": {}}}),
+        true,
+        true,
+    );
+    let actual: (serde_json::Value, serde_json::Value, bool, bool) = (
+        serde_json::to_value(A::default()).unwrap(),
+        serde_json::to_value(M::default()).unwrap(),
+        A::default().validate().is_ok(),
+        M::default().validate().is_ok(),
     );
     assert_eq!(expected, actual);
 }

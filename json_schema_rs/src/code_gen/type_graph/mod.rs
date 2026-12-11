@@ -267,10 +267,16 @@ pub(crate) enum TypeNode {
         items: TypeId,
         unique: bool,
         constraints: ArrayConstraints,
+        /// The schema's `default` (only with
+        /// [`CodeGenSettings::schema_defaults`](crate::CodeGenSettings::schema_defaults)): the
+        /// default of the array's own type when it is a recursive newtype.
+        default: Option<Value>,
     },
     /// An object with no named properties: string keys to `values`.
     Map {
         values: TypeId,
+        /// As [`TypeNode::Array`]'s `default`.
+        default: Option<Value>,
     },
     /// `null` or the inner type.
     Option(TypeId),
@@ -315,7 +321,7 @@ impl TypeNode {
             | TypeNode::Enum(_) => Vec::new(),
             TypeNode::External { parameters, .. } => parameters.clone(),
             TypeNode::Array { items, .. } => vec![*items],
-            TypeNode::Map { values } => vec![*values],
+            TypeNode::Map { values, .. } => vec![*values],
             TypeNode::Option(inner) | TypeNode::Box(inner) => vec![*inner],
             TypeNode::Object(o) => o
                 .fields
@@ -341,7 +347,7 @@ impl TypeNode {
             | TypeNode::Enum(_) => Vec::new(),
             TypeNode::External { parameters, .. } => parameters.iter_mut().collect(),
             TypeNode::Array { items, .. } => vec![items],
-            TypeNode::Map { values } => vec![values],
+            TypeNode::Map { values, .. } => vec![values],
             TypeNode::Option(inner) | TypeNode::Box(inner) => vec![inner],
             TypeNode::Object(o) => o
                 .fields

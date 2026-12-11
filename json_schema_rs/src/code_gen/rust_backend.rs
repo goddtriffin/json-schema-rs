@@ -132,6 +132,7 @@ pub(crate) fn prepare_graph(
         _ => Vec::new(),
     };
     let merged: Vec<TypeId> = passes::dedup(&mut graph, &local, &validation_keys);
+    passes::name_option_inners(&mut graph);
     passes::name_container_cycles(&mut graph);
     passes::break_cycles(&mut graph);
     passes::in_place_loops(&mut graph);
@@ -1242,7 +1243,7 @@ fn render_type(
                 stack.push(Part::Text(">"));
                 stack.push(Part::Node(*items));
             }
-            TypeNode::Map { values } => {
+            TypeNode::Map { values, .. } => {
                 let (name, path) = plan.map;
                 imports.uses.insert(path);
                 out.push_str(name);
@@ -2160,7 +2161,7 @@ fn reads_integers(graph: &TypeGraph, plan: &Plan, id: TypeId) -> bool {
         id = match graph.node(id) {
             TypeNode::Integer(_, IntegerSemantics::Numeric) => return true,
             TypeNode::Array { items, .. } => *items,
-            TypeNode::Map { values } => *values,
+            TypeNode::Map { values, .. } => *values,
             TypeNode::Option(inner) | TypeNode::Box(inner) => *inner,
             _ => return false,
         };
@@ -3657,6 +3658,7 @@ fn render_buffer(
                 entry.as_ref(),
                 &mut imports,
             ));
+            push_schema_default(&mut body, plan, id, name);
             continue;
         }
         let item: String = match graph.node(id) {
@@ -7502,7 +7504,56 @@ pub struct Root {
         let actual: String = generate_rust(&[schema], &settings)
             .err()
             .map_or_else(String::new, |e: CodeGenError| e.to_string());
-        let expected: &str = "schema at index 0: the enum / const value 18446744073709551617 has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64";
+        let expected: &str = "schema at index 0: the enum / const value 18446744073709551617 at json-schema:///#/properties/big/enum/1/0 has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64";
+        assert_eq!(expected, actual);
+    }
+
+    /// The inexact-number error names where the number sits: through a `$ref`, in an `allOf`
+    /// branch, inside a `const` object, and under an `$id`.
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn inexact_enum_number_error_names_its_location() {
+        let cases: [(&str, &str); 4] = [
+            (
+                r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/b"}},"$defs":{"b":{"const":{"x":[0,18446744073709551617]}}}}"##,
+                "json-schema:///#/$defs/b/const/x/1",
+            ),
+            (
+                r#"{"allOf":[{"type":"integer"},{"enum":[18446744073709551617]}]}"#,
+                "json-schema:///#/allOf/1/enum/0",
+            ),
+            (
+                r#"{"$id":"https://example.com/s.json","enum":[1.00000000000000000001]}"#,
+                "https://example.com/s.json#/enum/0",
+            ),
+            (
+                r##"{"definitions":{"a~b":{"enum":[18446744073709551617]}},"$ref":"#/definitions/a~0b","$schema":"http://json-schema.org/draft-07/schema#"}"##,
+                "json-schema:///#/definitions/a~0b/enum/0",
+            ),
+        ];
+        let settings: CodeGenSettings = default_settings();
+        let actual: Vec<String> = cases
+            .iter()
+            .map(|(json, _)| {
+                let schema: Schema = serde_json::from_str(json).unwrap();
+                generate_rust(&[schema], &settings)
+                    .err()
+                    .map_or_else(String::new, |e: CodeGenError| e.to_string())
+            })
+            .collect();
+        let expected: Vec<String> = cases
+            .iter()
+            .map(|(json, location)| {
+                let number: &str = if json.contains("1.00000000000000000001") {
+                    "1.00000000000000000001"
+                } else {
+                    "18446744073709551617"
+                };
+                format!(
+                    "schema at index 0: the enum / const value {number} at {location} has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64"
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
@@ -11959,6 +12010,62 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
         assert_eq!(expected, actual);
     }
 
+    /// A nullable definition (`anyOf` / `oneOf` of a schema and `null`) names its inner type
+    /// after its key, as `"type": ["object", "null"]` does: an object, an enum, and a `$ref`
+    /// branch, which keeps its target's name.
+    #[test]
+    fn nullable_definition_inner_type_takes_its_key() {
+        let json = r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/n"},"q":{"$ref":"#/$defs/e"},"z":{"$ref":"#/$defs/y"}},"$defs":{"n":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"null"}]},"e":{"oneOf":[{"enum":["x","y"]},{"type":"null"}]},"y":{"anyOf":[{"$ref":"#/$defs/zobj"},{"type":"null"}]},"zobj":{"type":"object","properties":{"b":{"type":"boolean"}}}}}"##;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let settings: CodeGenSettings = default_settings();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
+        let actual: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct N {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum E {
+    X,
+    Y,
+}
+
+json_schema_rs::string_enum!(E);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Zobj {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<bool>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub p: json_schema_rs::Nullable<N>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub q: json_schema_rs::Nullable<E>,
+    #[serde(default, skip_serializing_if = "json_schema_rs::Nullable::is_absent")]
+    pub z: json_schema_rs::Nullable<Zobj>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn nullable_definitions_ref_branch_validates_at_the_branch() {
         let schema: Schema = serde_json::from_str(r##"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"n":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]}},"type":"object","properties":{"p":{"oneOf":[{"$ref":"#/definitions/n"},{"type":"string"}]}}}"##).unwrap();
@@ -11979,24 +12086,24 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
-pub struct Unnamed {
+pub struct N {
     pub a: String,
     #[serde(flatten)]
     pub additional: BTreeMap<String, serde_json::Value>,
 }
 
-json_schema_rs::self_validating!(Unnamed, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating!(N, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
 pub enum POneOf {
-    Unnamed(Option<Unnamed>),
+    N(Option<N>),
     String(String),
 }
 
 json_schema_rs::deserialize_union!(POneOf, TYPE_VALIDATORS, OneOf, Some(1), [2, 3], |value| {
-    0 => <Option<Unnamed> as Deserialize>::deserialize(value).map(Self::Unnamed),
+    0 => <Option<N> as Deserialize>::deserialize(value).map(Self::N),
     _ => <String as Deserialize>::deserialize(value).map(Self::String),
 });
 
@@ -21535,6 +21642,72 @@ pub type Root = String;
             .build();
         let output: super::GenerateRustOutput = generate_rust(&[schema], &settings).unwrap();
         String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// A recursive array or map newtype's own `default` becomes its `impl Default`; one that
+    /// does not fit the type (`[1]` for `B(Vec<B>)`) gets none.
+    #[test]
+    fn schema_defaults_recursive_array_and_map_newtypes() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"$defs":{"a":{"type":"array","items":{"$ref":"#/$defs/a"},"default":[[]]},"m":{"type":"object","additionalProperties":{"$ref":"#/$defs/m"},"default":{"x":{}}},"b":{"type":"array","items":{"$ref":"#/$defs/b"},"default":[1]}},"type":"object","properties":{"a":{"$ref":"#/$defs/a"},"m":{"$ref":"#/$defs/m"},"b":{"$ref":"#/$defs/b"}}}"##,
+            false,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct A(pub Vec<A>);
+
+json_schema_rs::schema_default!(A, "[[]]");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct B(pub Vec<B>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct M(pub BTreeMap<String, M>);
+
+json_schema_rs::schema_default!(M, "{\"x\":{}}");
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Root {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<A>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<B>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub m: Option<M>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    /// The root itself a recursive array newtype keeps its `default` too.
+    #[test]
+    fn schema_defaults_recursive_root_array_newtype() {
+        let actual: String = generate_with_schema_defaults(
+            r##"{"title":"Tree","type":"array","items":{"$ref":"#"},"default":[[]]}"##,
+            false,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(transparent)]
+pub struct Tree(pub Vec<Tree>);
+
+json_schema_rs::schema_default!(Tree, "[[]]");
+
+"#;
+        assert_eq!(expected, actual);
     }
 
     /// A struct's own `default` becomes its `impl Default`, in place of the empty-object derive.
