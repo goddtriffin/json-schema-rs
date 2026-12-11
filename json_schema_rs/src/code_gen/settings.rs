@@ -136,6 +136,27 @@ pub enum FormatTypes {
     FollowDialect,
 }
 
+/// What codegen does with an `OpenAPI` `discriminator` beside a `oneOf` / `anyOf` of `$ref`s
+/// (`{"oneOf": [{"$ref": "#/$defs/Cat"}, ...], "discriminator": {"propertyName": "petType"}}`).
+///
+/// JSON Schema ignores `discriminator` (an unknown keyword), so the default leaves it out.
+/// [`Tagged`](Discriminators::Tagged) reads it as a hint for the union's `Deserialize` when
+/// [`CodeGenSettings::self_validating`] is off: the tag property picks the variant, where the
+/// untagged reader takes the first variant whose shape fits. A self-validating union is read
+/// by its validator, which already picks the one branch the schema accepts, so it is
+/// unchanged. Validation never reads `discriminator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Discriminators {
+    /// `discriminator` is ignored (default).
+    #[default]
+    Ignored,
+    /// A union whose `discriminator` names a tag every variant's struct declares as a required
+    /// string field reads that property and deserializes the variant its value maps to
+    /// (`mapping`, else the branch's `$defs` / `definitions` key; OAS 3.2's `defaultMapping` for
+    /// a missing or unmapped value). Any other union keeps the untagged reader.
+    Tagged,
+}
+
 /// Changes to one generated type, keyed by its generated name in
 /// [`CodeGenSettings::patches`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -344,6 +365,9 @@ pub struct CodeGenSettings {
     /// formats (default [`FormatTypes::Typed`], a deliberate divergence from 2019-09 and
     /// 2020-12; see [`FormatTypes`]).
     pub format_types: FormatTypes,
+    /// Whether an `OpenAPI` `discriminator` picks a union's variant when it deserializes
+    /// (default [`Discriminators::Ignored`]; see [`Discriminators`]).
+    pub discriminators: Discriminators,
     /// Derive macros every generated struct, enum and union gets on top of its own, as paths
     /// (`schemars::JsonSchema`); default none. A derive the type already has (matched by its
     /// last path segment, so `serde::Deserialize` matches the generated `Deserialize`) is not
@@ -450,6 +474,7 @@ impl Default for CodeGenSettings {
             string_enum_impls: true,
             schema_defaults: false,
             format_types: FormatTypes::Typed,
+            discriminators: Discriminators::Ignored,
             extra_derives: Vec::new(),
             extra_attrs: Vec::new(),
             patches: BTreeMap::new(),
@@ -482,6 +507,7 @@ pub struct CodeGenSettingsBuilder {
     string_enum_impls: Option<bool>,
     schema_defaults: Option<bool>,
     format_types: Option<FormatTypes>,
+    discriminators: Option<Discriminators>,
     extra_derives: Vec<String>,
     extra_attrs: Vec<String>,
     patches: BTreeMap<String, TypePatch>,
@@ -584,6 +610,14 @@ impl CodeGenSettingsBuilder {
     #[must_use]
     pub fn format_types(mut self, value: FormatTypes) -> Self {
         self.format_types = Some(value);
+        self
+    }
+
+    /// Choose whether an `OpenAPI` `discriminator` picks a union's variant (see
+    /// [`Discriminators`]).
+    #[must_use]
+    pub fn discriminators(mut self, value: Discriminators) -> Self {
+        self.discriminators = Some(value);
         self
     }
 
@@ -714,6 +748,7 @@ impl CodeGenSettingsBuilder {
             string_enum_impls: self.string_enum_impls.unwrap_or(true),
             schema_defaults: self.schema_defaults.unwrap_or_default(),
             format_types: self.format_types.unwrap_or_default(),
+            discriminators: self.discriminators.unwrap_or_default(),
             extra_derives: self.extra_derives,
             extra_attrs: self.extra_attrs,
             patches: self.patches,

@@ -58,9 +58,9 @@ pub use builder::{BuilderError, BuilderField, BuilderFieldError, BuilderProblem}
 #[cfg(feature = "codegen")]
 pub use code_gen::{
     CodeGenBackend, CodeGenError, CodeGenInput, CodeGenResult, CodeGenSettings,
-    CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, FormatTypes, GenerateRustOutput,
-    MapType, ModelNameSource, RustBackend, TypeConversion, TypePatch, UniqueItemsType,
-    UnknownCrates, UnknownProperties, Visibility, generate_rust,
+    CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, Discriminators, FormatTypes,
+    GenerateRustOutput, MapType, ModelNameSource, RustBackend, TypeConversion, TypePatch,
+    UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, generate_rust,
 };
 pub use error_list::ErrorList;
 pub use generated_impls::ParseEnumError;

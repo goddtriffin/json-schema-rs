@@ -223,6 +223,10 @@ accepted. OpenAPI 3.0 ignores `nullable: true` beside a `$ref`; `openapi_nullabl
 responses become types under `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
 included`), named from the `operationId` (`CreatePetRequest`, `GetPetResponse200`) or else the path and
 method (`PetsPetIdGetResponse200`). Parse errors point at `/components/schemas/...` and `/paths/...`.
+With self-validating types off, `discriminators = Tagged` (`--cgs-discriminators tagged`) makes a
+`oneOf`/`anyOf` of component `$ref`s with a `discriminator` deserialize by its tag (`mapping`, the
+component names and `defaultMapping`) instead of taking the first variant that fits; validation is
+unchanged. A component's `$schema` naming the OAS 3.1+ dialect reads as 2020-12.
 
 ### Generate a schema from Rust types
 

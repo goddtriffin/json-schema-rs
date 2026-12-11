@@ -312,7 +312,14 @@ validation and codegen then see only JSON Schema.
   container, and one that refers to a component (`#/components/schemas/Cat`, or through the own file) moves
   like a `$ref`. A component name wins over reading the value as a relative URI (OAS 3.0.3 §4.7.25 allows
   both forms). Any other value is kept, with no error: `discriminator` is an annotation and is never
-  resolved. Codegen does not use the discriminator yet (a tagged enum from `mapping` is a follow-up).
+  resolved. Codegen reads it only under `discriminators = Tagged` (see *Discriminator tags* in
+  [Codegen: unions](#anyof)).
+- **The OAS dialect in a component.** In 3.1+ a schema's `$schema` naming the OAS dialect
+  (`https://spec.openapis.org/oas/3.1/dialect/base`, any version) is rewritten to the 2020-12 URI, which
+  it extends only with annotations. Without this, a component that declares it (with an `$id`) is read
+  through a failed metaschema load. Only `.../oas/<version>/dialect/...` URIs count, here and in the
+  document's `jsonSchemaDialect`; any other `$schema` (including the vocabulary meta-schema
+  `.../oas/3.1/meta/base`) is kept.
 - **Strict parsing.** Under `disallow_unknown_fields`, the OAS annotation fields are not unknown in an
   OpenAPI input: in 3.0 `nullable` (a non-boolean one stays in the document), `discriminator`, `readOnly`,
   `writeOnly`, `xml`, `externalDocs`, `example` and `deprecated` (the 3.0.3 fields draft 4 lacks); in 3.1
@@ -964,6 +971,22 @@ self-validating types (the default) the union deserializes by validation instead
 the value satisfies its branch, and `oneOf` needs exactly one (see
 [Self-validating types](#self-validating-types)). With the setting off, overlapping branches go to the first
 that fits and `oneOf` exclusivity is not checked.
+
+**Discriminator tags (opt-in).** `CodeGenSettings::discriminators = Tagged` (`--cgs-discriminators
+tagged`, macro `discriminators = Tagged`; default `Ignored`) reads an OpenAPI `discriminator` as a
+codegen hint when self-validating types are off: the union's `Deserialize` reads the tag property and
+reads the variant it names (`deserialize_tagged!`), instead of the first variant that fits. Validation
+never reads `discriminator` (an annotation), and self-validating unions already pick the one branch the
+spec accepts, so the setting changes nothing there. The tags come from `mapping` (a value that names a
+branch's `$ref`, textually or by resolving to the same schema), else each branch's implicit name (the last
+segment of a `#/$defs/X`, `#/definitions/X` or `#/components/schemas/X` ref); `defaultMapping` reads any
+other tag. It is read from any input, since the model does not know the input was OpenAPI. The union
+stays untagged (the current output) when any branch is not a `$ref`, is not an object requiring the
+tag property as a string (or string enum), when `propertyName` is not a string, a mapping value names no
+branch, two branches share a tag, or `defaultMapping` names no branch. `Serialize` stays
+`#[serde(untagged)]`: each branch struct already writes its tag field, so `#[serde(tag)]` would write it
+twice (and remove it before the struct reads it). An unknown tag (without `defaultMapping`) is serde's
+`unknown variant` error; a missing one is `missing field`.
 
 **Rejected: serde's internal tagging (`#[serde(tag = "...")]`),** even for discriminated unions. Its
 derive buffers through serde's private `Content`, which breaks typed numbers under `arbitrary_precision`

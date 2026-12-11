@@ -3444,6 +3444,49 @@ pub struct Root {
     assert_eq!(expected, actual);
 }
 
+/// An `OpenAPI` 3.1 `Pet`: a `oneOf` of `Cat` and `Dog` tagged by `petType`.
+const PETS_DISCRIMINATED: &str = r##"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"oneOf":[{"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}],"discriminator":{"propertyName":"petType","mapping":{"dog":"#/components/schemas/Dog"}}},"Cat":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"}}},"Dog":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"bark":{"type":"boolean"}}}}}}"##;
+
+/// The line of `PETS_DISCRIMINATED`'s generated code that implements `Pet`'s `Deserialize`.
+fn cli_pet_reader(discriminators: &str) -> (bool, String) {
+    let (success, generated): (bool, String) = cli_generate_single(
+        PETS_DISCRIMINATED,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--cgs-discriminators",
+            discriminators,
+        ],
+    );
+    let line: String = generated
+        .lines()
+        .find(|line| line.contains("::deserialize_"))
+        .unwrap_or_default()
+        .to_string();
+    (success, line)
+}
+
+#[test]
+fn cli_generate_rust_discriminators_tagged_reads_the_tag() {
+    let expected: (bool, String) = (
+        true,
+        r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "Cat" => Cat(Cat), "dog" => Dog(Dog) });"#
+            .to_string(),
+    );
+    let actual: (bool, String) = cli_pet_reader("tagged");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_discriminators_ignored_stays_untagged() {
+    let expected: (bool, String) = (
+        true,
+        "json_schema_rs::deserialize_untagged!(Pet { Cat(Cat), Dog(Dog) });".to_string(),
+    );
+    let actual: (bool, String) = cli_pet_reader("ignored");
+    assert_eq!(expected, actual);
+}
+
 #[cfg(feature = "uuid")]
 #[test]
 fn cli_generate_rust_format_types_follow_dialect_types_asserted_uuid() {

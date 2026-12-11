@@ -1,7 +1,8 @@
-//! The `deserialize_union!` and `constrained_newtype!` macros expanded outside this crate, as
-//! generated code expands them. They live here because clippy's `allow_attributes` (forbidden in
-//! this crate) fires on an in-crate expansion's `#[allow(deprecated)]` but skips external macros;
-//! that `#[allow]` is covered by the generated-code gate's `deprecated_types` scenario.
+//! The `deserialize_union!`, `deserialize_tagged!` and `constrained_newtype!` macros expanded
+//! outside this crate, as generated code expands them. They live here because clippy's
+//! `allow_attributes` (forbidden in this crate) fires on an in-crate expansion's
+//! `#[allow(deprecated)]` but skips external macros; that `#[allow]` is covered by the
+//! generated-code gate's `deprecated_types` scenario.
 
 use json_schema_rs::{
     EmbeddedDocument, EmbeddedDocumentKind, Schema, TypeValidationError, TypeValidators,
@@ -112,5 +113,115 @@ fn plain_deserialize_checks_each_newtype() {
         Err(TypeValidationError::Invalid(name_errors).to_string());
     let actual: Result<Named, String> = serde_json::from_value::<Named>(json!({"name": "ab"}))
         .map_err(|error: serde_json::Error| error.to_string());
+    assert_eq!(expected, actual);
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Cat {
+    #[serde(rename = "petType")]
+    pet_type: String,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Dog {
+    #[serde(rename = "petType")]
+    pet_type: String,
+    bark: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+enum Pet {
+    Cat(Cat),
+    Dog(Dog),
+}
+
+json_schema_rs::deserialize_tagged!(Pet, "petType", { "cat" => Cat(Cat), "dog" | "hound" => Dog(Dog) });
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+enum DefaultPet {
+    Cat(Cat),
+    Dog(Dog),
+}
+
+json_schema_rs::deserialize_tagged!(DefaultPet, "petType", { "dog" => Dog(Dog) }, default = Cat(Cat));
+
+/// The error message of reading `json` as a [`Pet`].
+fn tagged_error(json: &str) -> String {
+    serde_json::from_str::<Pet>(json).unwrap_err().to_string()
+}
+
+#[test]
+fn tagged_reads_the_variant_its_tag_names() {
+    let expected: Pet = Pet::Dog(Dog {
+        pet_type: "hound".to_string(),
+        bark: Some(true),
+    });
+    let actual: Pet = serde_json::from_str(r#"{"petType":"hound","bark":true}"#).unwrap();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_rejects_an_array_as_not_an_object() {
+    let expected: &str = "invalid type: sequence, expected an object";
+    let actual: String = tagged_error("[1]");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_rejects_each_non_object_value_as_not_an_object() {
+    let expected: Vec<&str> = vec![
+        "invalid type: null, expected an object",
+        "invalid type: boolean `true`, expected an object",
+        "invalid type: integer `7`, expected an object",
+        "invalid type: integer `-7`, expected an object",
+        "invalid type: floating point `1.5`, expected an object",
+        "invalid type: string \"cat\", expected an object",
+    ];
+    let actual: Vec<String> = ["null", "true", "7", "-7", "1.5", r#""cat""#]
+        .into_iter()
+        .map(tagged_error)
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_with_a_default_rejects_a_non_object() {
+    let expected: &str = "invalid type: sequence, expected an object";
+    let actual: String = serde_json::from_str::<DefaultPet>("[1]")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_unknown_tag_names_the_tag_property() {
+    let expected: &str =
+        "unknown variant `cow` of the tag `petType`, expected one of `cat`, `dog`, `hound`";
+    let actual: String = tagged_error(r#"{"petType":"cow"}"#);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_missing_tag_is_a_missing_field() {
+    let expected: &str = "missing field `petType`";
+    let actual: String = tagged_error("{}");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_non_string_tag_names_the_tag_property() {
+    let expected: &str = "invalid type: the tag `petType` is not a string";
+    let actual: String = tagged_error(r#"{"petType":1}"#);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn tagged_default_reads_an_unknown_tag() {
+    let expected: DefaultPet = DefaultPet::Cat(Cat {
+        pet_type: "cow".to_string(),
+    });
+    let actual: DefaultPet = serde_json::from_str(r#"{"petType":"cow"}"#).unwrap();
     assert_eq!(expected, actual);
 }

@@ -2,11 +2,11 @@
 
 use crate::derive::one_of;
 use json_schema_rs::{
-    CodeGenSettings, ContentMode, CrateSpec, DedupeMode, ExclusiveBounds, FormatMode, FormatTypes,
-    InputFormat, IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource,
-    NullableRef, OperationSchemas, RefSiblings, SpecVersion, TypeConversion, TypePatch,
-    UniqueItemsType, UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri,
-    Visibility,
+    CodeGenSettings, ContentMode, CrateSpec, DedupeMode, Discriminators, ExclusiveBounds,
+    FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
+    MetaschemaCheck, ModelNameSource, NullableRef, OperationSchemas, RefSiblings, SpecVersion,
+    TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats, UnknownProperties,
+    UnknownSchemaUri, Visibility,
 };
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
@@ -202,7 +202,7 @@ fn json_text(tree: TokenTree) -> String {
 }
 
 /// Every setting name, in the order the error for an unknown name lists them.
-const SETTING_NAMES: [&str; 38] = [
+const SETTING_NAMES: [&str; 39] = [
     "model_name_source",
     "dedupe_mode",
     "unknown_properties",
@@ -215,6 +215,7 @@ const SETTING_NAMES: [&str; 38] = [
     "string_enum_impls",
     "schema_defaults",
     "format_types",
+    "discriminators",
     "extra_derives",
     "extra_attrs",
     "patch",
@@ -271,6 +272,11 @@ const UNKNOWN_PROPERTIES: &[(&str, UnknownProperties)] = &[
 const FORMAT_TYPES: &[(&str, FormatTypes)] = &[
     ("Typed", FormatTypes::Typed),
     ("FollowDialect", FormatTypes::FollowDialect),
+];
+
+const DISCRIMINATORS: &[(&str, Discriminators)] = &[
+    ("Ignored", Discriminators::Ignored),
+    ("Tagged", Discriminators::Tagged),
 ];
 
 const SPEC_VERSIONS: &[(&str, SpecVersion)] = &[
@@ -362,6 +368,7 @@ struct Overrides {
     string_enum_impls: Option<bool>,
     schema_defaults: Option<bool>,
     format_types: Option<FormatTypes>,
+    discriminators: Option<Discriminators>,
     extra_derives: Option<Vec<String>>,
     extra_attrs: Option<Vec<String>>,
     patches: Option<BTreeMap<String, TypePatch>>,
@@ -430,6 +437,9 @@ impl Overrides {
                     .schema_defaults
                     .unwrap_or(code_gen_default.schema_defaults),
                 format_types: self.format_types.unwrap_or(code_gen_default.format_types),
+                discriminators: self
+                    .discriminators
+                    .unwrap_or(code_gen_default.discriminators),
                 extra_derives: self.extra_derives.unwrap_or(code_gen_default.extra_derives),
                 extra_attrs: self.extra_attrs.unwrap_or(code_gen_default.extra_attrs),
                 patches: self.patches.unwrap_or(code_gen_default.patches),
@@ -841,6 +851,10 @@ fn apply(overrides: &mut Overrides, setting: &str, arg: &SettingArg) -> SynResul
             &mut overrides.format_types,
             variant(setting, value, FORMAT_TYPES),
         ),
+        "discriminators" => set(
+            &mut overrides.discriminators,
+            variant(setting, value, DISCRIMINATORS),
+        ),
         "extra_derives" => set(&mut overrides.extra_derives, derives(setting, value)),
         "extra_attrs" => set(&mut overrides.extra_attrs, attrs(setting, value)),
         "patch" => set(&mut overrides.patches, patches(value)),
@@ -971,11 +985,11 @@ pub(crate) fn resolve(args: &[SettingArg]) -> SynResult<MacroSettings> {
 mod tests {
     use super::{MacroSettings, SettingArg, resolve};
     use json_schema_rs::{
-        CodeGenSettings, ContentMode, CrateSpec, CrateVersion, DedupeMode, ExclusiveBounds,
-        FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
-        MetaschemaCheck, ModelNameSource, NullableRef, OperationSchemas, RefSiblings, SpecVersion,
-        TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
-        UnknownProperties, UnknownSchemaUri, Visibility,
+        CodeGenSettings, ContentMode, CrateSpec, CrateVersion, DedupeMode, Discriminators,
+        ExclusiveBounds, FormatMode, FormatTypes, InputFormat, IntegerSemantics,
+        JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource, NullableRef,
+        OperationSchemas, RefSiblings, SpecVersion, TypeConversion, TypePatch, UniqueItemsType,
+        UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri, Visibility,
     };
     use proc_macro2::TokenStream;
     use std::collections::BTreeMap;
@@ -1034,6 +1048,7 @@ mod tests {
                 .string_enum_impls(false)
                 .schema_defaults(true)
                 .format_types(FormatTypes::FollowDialect)
+                .discriminators(Discriminators::Tagged)
                 .extra_derives(["schemars::JsonSchema", "::core::hash::Hash"])
                 .extra_attrs(["non_exhaustive", "serde (rename_all = \"camelCase\")"])
                 .patch(
@@ -1073,7 +1088,7 @@ mod tests {
              unknown_properties = Drop, unique_items = BTreeSet, map_type = HashMap, \
              flatten_single_entry_combinators = true, self_validating = false, \
              constrained_newtypes = false, builders = true, string_enum_impls = false, schema_defaults = true, format_types = FollowDialect, \
-             extra_derives = [schemars::JsonSchema, ::core::hash::Hash], \
+             discriminators = Tagged, extra_derives = [schemars::JsonSchema, ::core::hash::Hash], \
              extra_attrs = [non_exhaustive, serde(rename_all = \"camelCase\")], \
              patch = { Veg = { rename = \"Vegetable\", derives = [Hash], attrs = [must_use] }, Fruit = {} }, \
              root_name = \"Config\", visibility = Crate, crate_path = \"crate::facade::jsr\", \
@@ -1105,6 +1120,7 @@ mod tests {
                 .string_enum_impls(true)
                 .schema_defaults(false)
                 .format_types(FormatTypes::Typed)
+                .discriminators(Discriminators::Ignored)
                 .visibility(Visibility::Public)
                 .build(),
             json_schema: JsonSchemaSettings::builder()
@@ -1126,7 +1142,7 @@ mod tests {
             "model_name_source = TitleFirst, dedupe_mode = Functional, \
              unknown_properties = Capture, unique_items = HashSet, map_type = BTreeMap, \
              flatten_single_entry_combinators = false, self_validating = true, \
-             constrained_newtypes = true, builders = false, string_enum_impls = true, schema_defaults = false, format_types = Typed, visibility = Public, disallow_unknown_fields = false, \
+             constrained_newtypes = true, builders = false, string_enum_impls = true, schema_defaults = false, format_types = Typed, discriminators = Ignored, visibility = Public, disallow_unknown_fields = false, \
              forced_spec_version = Draft201909, default_spec_version = Draft06, \
              format_mode = Annotation, content_mode = Assertion, unknown_formats = Ignore, integer_semantics = Numeric, \
              exclusive_bounds = Numeric, ref_siblings = Ignored, \
@@ -1180,7 +1196,7 @@ mod tests {
         let expected: Vec<Located> = vec![(
             "unknown setting `dedupe`; expected `model_name_source`, `dedupe_mode`, \
              `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
-             `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
+             `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `extra_derives`, \
              `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
              `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                 .to_string(),
@@ -1322,7 +1338,7 @@ mod tests {
             (
                 "unknown setting `colour`; expected `model_name_source`, `dedupe_mode`, \
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
-                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
+                 `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `extra_derives`, \
                  `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),

@@ -23,6 +23,7 @@ use super::{
 use crate::code_gen::settings::DedupeMode;
 use crate::json_schema::JsonType;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 
 /// Puts integer variants before number variants in every union, keeping the rest in order.
 pub(crate) fn order_variants(graph: &mut TypeGraph) {
@@ -155,11 +156,22 @@ fn local_signature(node: &TypeNode, mode: DedupeMode) -> String {
         }
         TypeNode::Union(u) => {
             let titles: Vec<&Option<String>> = u.variants.iter().map(|v| &v.title).collect();
-            format!(
+            let mut signature: String = format!(
                 "union|{:?}|{titles:?}|{}",
                 u.kind,
                 annotations(&u.annotations)
-            )
+            );
+            // Only a tagged union (`Discriminators::Tagged`) has a tag; others keep their
+            // signature.
+            if let Some(tag) = &u.tag {
+                let values: Vec<(&Vec<String>, bool)> = u
+                    .variants
+                    .iter()
+                    .map(|v| (&v.tag_values, v.tag_default))
+                    .collect();
+                let _ = write!(signature, "|tag|{tag:?}|{values:?}");
+            }
+            signature
         }
         TypeNode::Pending
         | TypeNode::Any

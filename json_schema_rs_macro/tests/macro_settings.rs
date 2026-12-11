@@ -921,6 +921,27 @@ mod openapi_operation_schemas_included {
     );
 }
 
+mod discriminators_tagged {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"oneOf":[{"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}],"discriminator":{"propertyName":"petType"}},"Cat":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"name":{"type":"string"}}},"Dog":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"bark":{"type":"boolean"}}}}}}"##,
+        input_format = OpenApi,
+        self_validating = false,
+        discriminators = Tagged
+    );
+}
+
+#[test]
+fn discriminators_tagged_reads_the_variant_the_tag_names() {
+    use discriminators_tagged::schema_0::Pet;
+    let expected: (bool, bool) = (true, true);
+    let dog: Pet = serde_json::from_value(serde_json::json!({"petType": "Dog"})).expect("dog");
+    let actual: (bool, bool) = (
+        matches!(dog, Pet::Dog(_)),
+        serde_json::from_value::<Pet>(serde_json::json!({"petType": "Lion"})).is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn openapi_operation_schemas_included_generates_the_request_body() {
     use openapi_operation_schemas_included::schema_0::CreatePetRequest;

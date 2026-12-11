@@ -205,6 +205,13 @@ pub(crate) struct Variant {
     /// into one enum), each branch's validation target, in branch order; empty for a variant of
     /// one branch, which validates at its type's target.
     pub(crate) branches: Vec<Option<ValidationTarget>>,
+    /// The `discriminator` values that select this variant (under
+    /// [`Discriminators::Tagged`](crate::Discriminators::Tagged), when the union has a
+    /// [`UnionNode::tag`]), in order; empty otherwise.
+    pub(crate) tag_values: Vec<String>,
+    /// Whether this variant is the `discriminator`'s `defaultMapping`: it is read when the tag
+    /// is missing or maps to no variant.
+    pub(crate) tag_default: bool,
 }
 
 /// `oneOf` / `anyOf` (or a multi-type `type` array): exactly one / at least one alternative.
@@ -213,6 +220,10 @@ pub(crate) struct UnionNode {
     pub(crate) kind: UnionKind,
     /// Alternatives in schema order (integers before numbers).
     pub(crate) variants: Vec<Variant>,
+    /// The `discriminator`'s `propertyName` (under
+    /// [`Discriminators::Tagged`](crate::Discriminators::Tagged), when every branch is a `$ref`
+    /// with a tag value): the property whose value picks the variant.
+    pub(crate) tag: Option<String>,
     pub(crate) annotations: Annotations,
 }
 

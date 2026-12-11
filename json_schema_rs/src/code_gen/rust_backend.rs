@@ -3347,9 +3347,46 @@ fn variant_base(graph: &TypeGraph, plan: &Plan, union: &UnionNode, index: usize)
     kind.map_or_else(|| format!("Variant{index}"), str::to_string)
 }
 
+/// The `deserialize_tagged!` call of a union `discriminator_tag` tags: one arm per variant, its tag
+/// values `|`-joined, and the `defaultMapping` variant (if any) as `default`.
+fn render_tagged_deserialize(
+    runtime: &str,
+    name: &str,
+    tag: &str,
+    union: &UnionNode,
+    variants: &[rust_validators::UnionVariant],
+) -> String {
+    let arms: Vec<String> = union
+        .variants
+        .iter()
+        .zip(variants)
+        .map(|(variant, v)| {
+            let values: Vec<String> = variant
+                .tag_values
+                .iter()
+                .map(|value| format!("{value:?}"))
+                .collect();
+            format!("{} => {}({})", values.join(" | "), v.name, v.ty)
+        })
+        .collect();
+    let default: String = union
+        .variants
+        .iter()
+        .zip(variants)
+        .find(|(variant, _)| variant.tag_default)
+        .map_or_else(String::new, |(_, v)| {
+            format!(", default = {}({})", v.name, v.ty)
+        });
+    format!(
+        "{runtime}::deserialize_tagged!({name}, {tag:?}, {{ {} }}{default});\n\n",
+        arms.join(", ")
+    )
+}
+
 /// Renders a union: an untagged enum deriving only `Serialize`. With `validated` (a
 /// self-validating `anyOf` / `oneOf`) its `Deserialize` chooses the variant by validation;
-/// otherwise `json_schema_rs::deserialize_untagged!` takes the first variant that deserializes.
+/// otherwise `json_schema_rs::deserialize_tagged!` reads a discriminator's tag, else
+/// `json_schema_rs::deserialize_untagged!` takes the first variant that deserializes.
 #[expect(clippy::too_many_arguments)]
 fn render_union(
     graph: &TypeGraph,
@@ -3415,6 +3452,14 @@ fn render_union(
             &variants,
             graph.in_place_loops.contains(&id),
         ));
+    } else if let Some(tag) = discriminator_tag(graph, union) {
+        out.push_str(&render_tagged_deserialize(
+            &plan.runtime,
+            name,
+            tag,
+            union,
+            &variants,
+        ));
     } else {
         // serde's untagged derive buffers the input through its `Content`, which breaks numbers
         // under `serde_json/arbitrary_precision`; the macro buffers a `serde_json::Value`.
@@ -3445,6 +3490,46 @@ fn render_union(
         );
     }
     out
+}
+
+/// The tag property of a union its `discriminator` tags
+/// ([`Discriminators::Tagged`](crate::Discriminators::Tagged)), when every variant is a struct
+/// that declares the tag as a required string field whose type reads each of the variant's tag
+/// values (so the variant's own `Serialize` writes it, and reading the variant with the tag
+/// left in place works): a plain `String`, or a string enum that lists every tag value. `None`
+/// keeps the untagged reader.
+fn discriminator_tag<'u>(graph: &TypeGraph, union: &'u UnionNode) -> Option<&'u str> {
+    let tag: &str = union.tag.as_deref()?;
+    let declares_tag = |variant: &type_graph::Variant| -> bool {
+        let TypeNode::Object(object) = graph.node(graph.peel(variant.ty)) else {
+            return false;
+        };
+        object.fields.iter().any(|field| {
+            field.json_key == tag
+                && field.required
+                // A newtype checks constraints the tag values may not meet.
+                && graph.newtypes[field.ty.index()].is_none()
+                && match graph.node(field.ty) {
+                    // A typed format (`uuid`, `date-time`, ...) reads no arbitrary tag.
+                    TypeNode::String { format, .. } => *format == StringFormat::Plain,
+                    TypeNode::Enum(values) => {
+                        values.is_string_enum()
+                            && variant.tag_values.iter().all(|tag_value| {
+                                values
+                                    .values
+                                    .iter()
+                                    .any(|value| value.as_str() == Some(tag_value.as_str()))
+                            })
+                    }
+                    _ => false,
+                }
+        })
+    };
+    union
+        .variants
+        .iter()
+        .all(|variant| !variant.tag_values.is_empty() && declares_tag(variant))
+        .then_some(tag)
 }
 
 /// The items of `home` in output order: a depth-first walk from the buffer's starting points,
@@ -5435,6 +5520,354 @@ pub struct Root {
         let output: super::GenerateRustOutput =
             generate_rust(&[schema], &default_settings()).unwrap();
         String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// The generated code for `OpenAPI` document `json` with `settings`.
+    fn generate_openapi(json: &str, settings: &CodeGenSettings) -> String {
+        let parse: crate::json_schema::JsonSchemaSettings =
+            crate::json_schema::JsonSchemaSettings::builder()
+                .input_format(crate::json_schema::InputFormat::OpenApi)
+                .build();
+        let schema: Schema = Schema::new_from_str(json, &parse).unwrap();
+        let output: super::GenerateRustOutput = generate_rust(&[schema], settings).unwrap();
+        String::from_utf8(output.per_schema[0].clone()).unwrap()
+    }
+
+    /// Codegen settings with `discriminators` and without self-validation.
+    fn discriminator_settings(discriminators: crate::Discriminators) -> CodeGenSettings {
+        CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .discriminators(discriminators)
+            .build()
+    }
+
+    /// An `OpenAPI` 3.1 document whose `Pet` is a `oneOf` of `Cat` and `Dog` with
+    /// `discriminator` `discriminator`; `Cat` and `Dog` declare `petType` as `pet_type`.
+    fn pets(discriminator: &str, pet_type: &str) -> String {
+        format!(
+            r##"{{"openapi":"3.1.0","components":{{"schemas":{{"Pet":{{"oneOf":[{{"$ref":"#/components/schemas/Cat"}},{{"$ref":"#/components/schemas/Dog"}}],"discriminator":{discriminator}}},"Cat":{{"type":"object","required":["petType"],"properties":{{"petType":{pet_type},"name":{{"type":"string"}}}}}},"Dog":{{"type":"object","required":["petType"],"properties":{{"petType":{pet_type},"bark":{{"type":"boolean"}}}}}}}}}}}}"##
+        )
+    }
+
+    /// The line of the generated code for `json` that implements `Pet`'s `Deserialize`, under
+    /// [`Discriminators::Tagged`](crate::Discriminators::Tagged).
+    fn tagged_pet_reader(json: &str) -> String {
+        generate_openapi(json, &discriminator_settings(crate::Discriminators::Tagged))
+            .lines()
+            .find(|line| line.contains("::deserialize_") && line.contains("!(Pet"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The untagged `Deserialize` of `Pet` from [`pets`].
+    const UNTAGGED_PET: &str = "json_schema_rs::deserialize_untagged!(Pet { Cat(Cat), Dog(Dog) });";
+
+    #[test]
+    fn tagged_discriminator_reads_the_variant_its_tag_maps_to() {
+        let actual: String = generate_openapi(
+            &pets(
+                r##"{"propertyName":"petType","mapping":{"dog":"#/components/schemas/Dog","hound":"Dog"},"defaultMapping":"Cat"}"##,
+                r#"{"type":"string"}"#,
+            ),
+            &discriminator_settings(crate::Discriminators::Tagged),
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Cat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "petType")]
+    pub pet_type: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
+pub struct Dog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bark: Option<bool>,
+    #[serde(rename = "petType")]
+    pub pet_type: String,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
+#[serde(untagged)]
+#[json_schema(one_of)]
+pub enum Pet {
+    Cat(Cat),
+    Dog(Dog),
+}
+
+json_schema_rs::deserialize_tagged!(Pet, "petType", { "Cat" => Cat(Cat), "dog" | "hound" => Dog(Dog) }, default = Cat(Cat));
+
+pub type Root = serde_json::Value;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_without_mapping_uses_component_names() {
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
+        let actual: String = tagged_pet_reader(&pets(
+            r#"{"propertyName":"petType"}"#,
+            r#"{"type":"string"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_reads_a_string_enum_tag() {
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "cat" => Cat(Cat), "dog" => Dog(Dog) });"#;
+        let actual: String = tagged_pet_reader(&pets(
+            r##"{"propertyName":"petType","mapping":{"cat":"#/components/schemas/Cat","dog":"#/components/schemas/Dog"}}"##,
+            r#"{"type":"string","enum":["cat","dog"]}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_reads_an_any_of() {
+        let json: String =
+            pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#).replace("oneOf", "anyOf");
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
+        let actual: String = tagged_pet_reader(&json);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_reads_a_json_schema_input() {
+        let json: &str = r##"{"$defs":{"Cat":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string"}}},"Dog":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string"},"bark":{"type":"boolean"}}}},"oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],"discriminator":{"propertyName":"kind"}}"##;
+        let schema: Schema = serde_json::from_str(json).unwrap();
+        let output: super::GenerateRustOutput = generate_rust(
+            &[schema],
+            &discriminator_settings(crate::Discriminators::Tagged),
+        )
+        .unwrap();
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(RootOneOf, "kind", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
+        let actual: String = String::from_utf8(output.per_schema[0].clone())
+            .unwrap()
+            .lines()
+            .find(|line| line.contains("::deserialize_"))
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ignored_discriminator_generates_what_no_discriminator_does() {
+        let settings: CodeGenSettings = discriminator_settings(crate::Discriminators::Ignored);
+        let expected: String = generate_openapi(
+            &pets("{}", r#"{"type":"string"}"#).replace(r#","discriminator":{}"#, ""),
+            &settings,
+        );
+        let actual: String = generate_openapi(
+            &pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#),
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn discriminators_are_ignored_by_default() {
+        let expected: crate::Discriminators = crate::Discriminators::Ignored;
+        let actual: crate::Discriminators = CodeGenSettings::builder().build().discriminators;
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_leaves_a_self_validating_union_to_its_validator() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .discriminators(crate::Discriminators::Tagged)
+            .build();
+        let expected: &str = "json_schema_rs::deserialize_union!(Pet, TYPE_VALIDATORS, OneOf, Some(2), [0, 1], |value| {";
+        let actual: String = generate_openapi(
+            &pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#),
+            &settings,
+        )
+        .lines()
+        .find(|line| line.contains("!(Pet"))
+        .unwrap_or_default()
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_with_an_inline_branch_stays_untagged() {
+        let json: String = pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#).replace(
+            r##"{"$ref":"#/components/schemas/Dog"}"##,
+            r#"{"title":"Dog","type":"object","required":["petType"],"properties":{"petType":{"type":"string"}}}"#,
+        );
+        let expected: bool = true;
+        let actual: bool = tagged_pet_reader(&json).contains("deserialize_untagged!(Pet");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_a_branch_without_the_tag_stays_untagged() {
+        let json: String = pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#).replacen(
+            r#""required":["petType"],"properties":{"petType":{"type":"string"},"#,
+            r#""properties":{"#,
+            1,
+        );
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&json);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_an_optional_tag_stays_untagged() {
+        let json: String = pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#)
+            .replace(r#""required":["petType"],"#, "");
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&json);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_a_non_string_tag_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets(
+            r#"{"propertyName":"petType"}"#,
+            r#"{"type":"integer"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_without_a_string_property_name_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String =
+            tagged_pet_reader(&pets(r#"{"propertyName":7}"#, r#"{"type":"string"}"#));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_mapping_to_another_schema_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets(
+            r##"{"propertyName":"petType","mapping":{"cow":"#/components/schemas/Pet"}}"##,
+            r#"{"type":"string"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_with_a_value_for_two_branches_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets(
+            r##"{"propertyName":"petType","mapping":{"Dog":"#/components/schemas/Cat"}}"##,
+            r#"{"type":"string"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_defaulting_to_another_schema_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets(
+            r#"{"propertyName":"petType","defaultMapping":"Pet"}"#,
+            r#"{"type":"string"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    /// [`pets`] with `Cat.petType` `cat` and `Dog.petType` `dog`.
+    fn pets_per_branch(discriminator: &str, cat: &str, dog: &str) -> String {
+        pets(discriminator, "CAT_TAG")
+            .replacen("CAT_TAG", cat, 1)
+            .replacen("CAT_TAG", dog, 1)
+    }
+
+    #[test]
+    fn tagged_discriminator_on_an_enum_tag_without_the_implicit_names_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets_per_branch(
+            r#"{"propertyName":"petType"}"#,
+            r#"{"const":"cat"}"#,
+            r#"{"enum":["dog"]}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_an_enum_tag_without_the_mapped_value_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets_per_branch(
+            r##"{"propertyName":"petType","mapping":{"kitty":"#/components/schemas/Cat"}}"##,
+            r#"{"const":"cat"}"#,
+            r#"{"enum":["dog"]}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_enum_tags_listing_every_mapped_value_reads_the_tag() {
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "cat" | "kitty" => Cat(Cat), "dog" => Dog(Dog) });"#;
+        let actual: String = tagged_pet_reader(&pets_per_branch(
+            r##"{"propertyName":"petType","mapping":{"cat":"Cat","kitty":"#/components/schemas/Cat","dog":"Dog"}}"##,
+            r#"{"enum":["cat","kitty"]}"#,
+            r#"{"const":"dog"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_const_tags_equal_to_the_implicit_names_reads_the_tag() {
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Pet, "petType", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
+        let actual: String = tagged_pet_reader(&pets_per_branch(
+            r#"{"propertyName":"petType"}"#,
+            r#"{"const":"Cat"}"#,
+            r#"{"enum":["Dog"]}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_a_typed_format_tag_stays_untagged() {
+        let expected: &str = UNTAGGED_PET;
+        let actual: String = tagged_pet_reader(&pets(
+            r#"{"propertyName":"petType"}"#,
+            r#"{"type":"string","format":"ipv4"}"#,
+        ));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_a_constrained_newtype_tag_stays_untagged() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(true)
+            .discriminators(crate::Discriminators::Tagged)
+            .build();
+        let expected: bool = true;
+        let actual: bool = generate_openapi(
+            &pets(
+                r#"{"propertyName":"petType"}"#,
+                r#"{"type":"string","pattern":"^[a-z]+$"}"#,
+            ),
+            &settings,
+        )
+        .contains("deserialize_untagged!(Pet");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn tagged_discriminator_on_a_non_object_branch_stays_untagged() {
+        let json: String = pets(r#"{"propertyName":"petType"}"#, r#"{"type":"string"}"#).replace(
+            r#""Dog":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"bark":{"type":"boolean"}}}"#,
+            r#""Dog":{"type":"array","items":{"type":"string"}}"#,
+        );
+        let expected: bool = true;
+        let actual: bool = tagged_pet_reader(&json).contains("deserialize_untagged!(Pet");
+        assert_eq!(expected, actual);
     }
 
     #[test]

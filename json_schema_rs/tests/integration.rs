@@ -1549,6 +1549,7 @@ const SCENARIOS: &[&str] = &[
     "crate_visibility",
     "crate_path",
     "openapi_components",
+    "openapi_discriminator_tagged",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -3711,6 +3712,42 @@ fn main() {
         compile_test::Pet::try_from(serde_json::json!({"id": 0})).is_ok(),
         compile_test::Pet::try_from(serde_json::json!({"id": 1, "tag": 5})).is_ok(),
         compile_test::Pet::try_from(serde_json::json!({"id": 1.0})).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "openapi_discriminator_tagged" => {
+            // `Discriminators::Tagged` without self-validation: the tag picks the variant, where
+            // the untagged reader would read every object as a `Cat` (all its fields are
+            // optional), and `defaultMapping` reads an unmapped tag.
+            let settings: json_schema_rs::JsonSchemaSettings =
+                json_schema_rs::JsonSchemaSettings::builder()
+                    .input_format(json_schema_rs::InputFormat::OpenApi)
+                    .build();
+            let schema: Schema = Schema::new_from_str(
+                r##"{"openapi":"3.2.0","info":{"title":"Pets","version":"1.0.0"},"components":{"schemas":{"Pet":{"oneOf":[{"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}],"discriminator":{"propertyName":"petType","mapping":{"cat":"#/components/schemas/Cat","dog":"#/components/schemas/Dog"},"defaultMapping":"#/components/schemas/Cat"}},"Cat":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"name":{"type":"string"}}},"Dog":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"bark":{"type":"boolean"}}}}}}"##,
+                &settings,
+            )
+            .expect("parse");
+            let code_gen: CodeGenSettings = CodeGenSettings::builder()
+                .self_validating(false)
+                .discriminators(json_schema_rs::Discriminators::Tagged)
+                .build();
+            let output = generate_rust(&[schema], &code_gen).expect("generate");
+            let main_rs = r#"fn main() {
+    let dog: serde_json::Value = serde_json::json!({"petType": "dog", "bark": true});
+    let read: compile_test::Pet = serde_json::from_value(dog.clone()).unwrap();
+    let lion: compile_test::Pet =
+        serde_json::from_value(serde_json::json!({"petType": "lion", "name": "Leo"})).unwrap();
+    let expected: (bool, serde_json::Value, bool, bool) = (true, dog, true, true);
+    let actual: (bool, serde_json::Value, bool, bool) = (
+        matches!(read, compile_test::Pet::Dog(_)),
+        serde_json::to_value(&read).unwrap(),
+        matches!(lion, compile_test::Pet::Cat(_)),
+        serde_json::from_value::<compile_test::Pet>(serde_json::json!({"petType": "dog", "bark": 1}))
+            .is_err(),
     );
     assert_eq!(expected, actual);
 }
