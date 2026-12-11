@@ -225,7 +225,8 @@ responses, response headers, callbacks and (3.1+) webhooks become types under
 `operationId` (`CreatePetRequest`, `GetPetResponse200`, `GetPetResponse200HeaderXRateLimit`) or else the
 path or webhook name and method (`PetsPetIdGetResponse200`, `NewPetPostRequest`). Reference Objects
 (`"requestBody": {"$ref": "#/components/requestBodies/NewPet"}`) give the same types as the inline form;
-a ref that names nothing or loops is an error. Parse errors point at `/components/schemas/...` and `/paths/...`.
+a ref that names nothing or loops is an error. Parse errors point at `/components/schemas/...`,
+`/components/<kind>/...`, `/paths/...` and `/webhooks/...`.
 With self-validating types off, `discriminators = Tagged` (`--cgs-discriminators tagged`) makes a
 `oneOf`/`anyOf` of component `$ref`s with a `discriminator` deserialize by its tag (`mapping`, the
 component names and `defaultMapping`) instead of taking the first variant that fits; validation is

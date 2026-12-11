@@ -369,12 +369,14 @@ fn hoist_operation_schemas(
         Some(Value::Object(webhooks)) => webhooks,
         Some(_) => return Err(OpenApiError::InvalidWebhooks),
     };
-    let mut taken: BTreeSet<String> = schemas
-        .keys()
-        .flat_map(|name| [name.clone(), pascal_case(name)])
-        .collect();
+    let mut names: Names = Names::new(
+        schemas
+            .keys()
+            .flat_map(|name| [name.clone(), pascal_case(name)])
+            .collect(),
+    );
     for found in operation_schemas(paths, webhooks, references)? {
-        let name: String = unique_name(&found.words, &mut taken);
+        let name: String = names.unique(&found.words);
         locations.origins.insert(name.clone(), found.origin);
         schemas.insert(name, found.schema);
     }
@@ -422,6 +424,11 @@ struct PathItem {
 /// type. A Reference Object (a path item, parameter, request body, response, header, callback or
 /// media type that is a `$ref`) reads as the object it names ([`References`]); a schema that is
 /// only a `$ref` (which already has a type) is skipped.
+///
+/// Each callback is read at most once, by where it is written in the document: a callback inside
+/// a path item, callback or operation that is reached again through another reference adds
+/// nothing the second time. So a document whose callbacks lead to the same component from two
+/// places is read in time polynomial in its size, not exponential in its depth.
 fn operation_schemas(
     paths: Map<String, Value>,
     webhooks: Map<String, Value>,
@@ -430,6 +437,7 @@ fn operation_schemas(
     let mut found: Vec<OperationSchema> = Vec::new();
     // Read last first: webhooks go under the paths, each callback's items above its path item's.
     let mut stack: Vec<PathItem> = Vec::new();
+    let mut read_callbacks: BTreeSet<Vec<String>> = BTreeSet::new();
     for (container, items) in [("webhooks", webhooks), ("paths", paths)] {
         let mut read: Vec<PathItem> = Vec::new();
         for (key, item) in sorted(items) {
@@ -439,17 +447,20 @@ fn operation_schemas(
         stack.extend(read.into_iter().rev());
     }
     while let Some(item) = stack.pop() {
-        let callbacks: Vec<PathItem> = path_item_schemas(item, references, &mut found)?;
+        let callbacks: Vec<PathItem> =
+            path_item_schemas(item, references, &mut read_callbacks, &mut found)?;
         stack.extend(callbacks.into_iter().rev());
     }
     Ok(found)
 }
 
 /// Adds the inline schemas of `item`'s operations to `found` ([`operation_schemas`]) and returns
-/// the path items of their callbacks.
+/// the path items of their callbacks not yet in `read_callbacks` (the pointer segments of each
+/// callback read so far, which it adds to).
 fn path_item_schemas(
     item: PathItem,
     references: &References<'_>,
+    read_callbacks: &mut BTreeSet<Vec<String>>,
     found: &mut Vec<OperationSchema>,
 ) -> Result<Vec<PathItem>, OpenApiError> {
     let PathItem {
@@ -530,6 +541,9 @@ fn path_item_schemas(
                     &["callbacks".to_string(), callback.clone()],
                 ]
                 .concat();
+                if !read_callbacks.insert(at.clone()) {
+                    continue;
+                }
                 let mut chain: Vec<String> = ancestors.clone();
                 let Some((expressions, at)) = references.callback(value, at, &mut chain)? else {
                     continue;
@@ -899,19 +913,41 @@ fn pascal_case(words: &str) -> String {
     name
 }
 
-/// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
-/// `<name>3`, ... not in `taken` (component keys, their `PascalCase` forms and the names given so
-/// far), which it is added to. A component keeps its own name.
-fn unique_name(words: &str, taken: &mut BTreeSet<String>) -> String {
-    let base: String = pascal_case(words);
-    let mut name: String = base.clone();
-    let mut number: usize = 2;
-    while taken.contains(&name) {
-        name = format!("{base}{number}");
-        number += 1;
+/// The definition names given so far ([`Names::unique`]).
+struct Names {
+    /// Component keys, their `PascalCase` forms and the names given so far.
+    taken: BTreeSet<String>,
+    /// Per [`pascal_case`] base name, the number to try next. `taken` only grows, so every number
+    /// below it is taken and the search resumes there: each name is probed once per base.
+    next: BTreeMap<String, usize>,
+}
+
+impl Names {
+    fn new(taken: BTreeSet<String>) -> Self {
+        Self {
+            taken,
+            next: BTreeMap::new(),
+        }
     }
-    taken.insert(name.clone());
-    name
+
+    /// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
+    /// `<name>3`, ... not taken, which it is added to. A component keeps its own name.
+    fn unique(&mut self, words: &str) -> String {
+        let base: String = pascal_case(words);
+        let mut name: String = base.clone();
+        if self.taken.contains(&name) {
+            let number: &mut usize = self.next.entry(base.clone()).or_insert(2);
+            loop {
+                name = format!("{base}{number}");
+                *number += 1;
+                if !self.taken.contains(&name) {
+                    break;
+                }
+            }
+        }
+        self.taken.insert(name.clone());
+        name
+    }
 }
 
 /// The `$ref` to component `name` once it is under `container`: `#/definitions/a~1b`.
@@ -1226,7 +1262,7 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema, unique_name,
+        Converted, Names, OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
@@ -2451,10 +2487,29 @@ mod tests {
             "$schema": "http://json-schema.org/draft-04/schema#",
             "definitions": {"Pet": {"type": "object"}},
         });
-        let actual: Value = convert(pets_30(&json!({"/pets": {"post": {
-            "operationId": "createPet",
-            "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
-        }}})));
+        let actual: Vec<Value> = vec![
+            convert(pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+            }}}))),
+            convert(pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [{"$ref": "#/components/parameters/X"}],
+            }}}))),
+            convert(json!({
+                "openapi": "3.1.0",
+                "components": {"schemas": {"Pet": {"type": "object"}}},
+                "webhooks": 5,
+            })),
+        ];
+        let expected: Vec<Value> = vec![
+            expected.clone(),
+            expected,
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$defs": {"Pet": {"type": "object"}},
+            }),
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -2637,8 +2692,8 @@ mod tests {
             .map(str::to_string)
             .collect(),
         );
-        let mut taken: BTreeSet<String> = BTreeSet::from(["CreatePetRequest".to_string()]);
-        let names: Vec<String> = [
+        let mut names: Names = Names::new(BTreeSet::from(["CreatePetRequest".to_string()]));
+        let given: Vec<String> = [
             "createPet Request",
             "createPet Request",
             "/pet get",
@@ -2647,9 +2702,9 @@ mod tests {
             "getPet Response 200",
         ]
         .into_iter()
-        .map(|words| unique_name(words, &mut taken))
+        .map(|words| names.unique(words))
         .collect();
-        let actual: (Vec<String>, BTreeSet<String>) = (names, taken);
+        let actual: (Vec<String>, BTreeSet<String>) = (given, names.taken);
         assert_eq!(expected, actual);
     }
 
@@ -3508,6 +3563,115 @@ mod tests {
                 }}}),
             ),
             &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A 3.1 document whose `/start` names `P0` of `depth + 1` component path items: each `Pi`
+    /// posts a request body, and its callbacks `a` and `b` both name `P(i+1)`.
+    fn fan_out_31(depth: usize, operation_id: bool) -> Value {
+        let mut items: Map<String, Value> = Map::new();
+        for level in 0..=depth {
+            let mut operation: Value = json!({
+                "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+            });
+            if operation_id {
+                operation["operationId"] = json!("leaf");
+            }
+            if level < depth {
+                let next: Value =
+                    json!({"{$url}": {"$ref": format!("#/components/pathItems/P{}", level + 1)}});
+                operation["callbacks"] = json!({"a": next.clone(), "b": next});
+            }
+            items.insert(format!("P{level}"), json!({"post": operation}));
+        }
+        json!({
+            "openapi": "3.1.0",
+            "components": {"pathItems": items},
+            "paths": {"/start": {"$ref": "#/components/pathItems/P0"}},
+        })
+    }
+
+    #[test]
+    fn callbacks_fanning_out_to_one_path_item_read_each_callback_once() {
+        // `P0` is read once and each deeper item twice (through `a` and `b` of the first read of
+        // the item above); the second read's callbacks were already read and add nothing.
+        let depth: usize = 30;
+        let expected: Value = (1..=2 * depth + 1)
+            .map(|number| {
+                let name: String = if number == 1 {
+                    "LeafRequest".to_string()
+                } else {
+                    format!("LeafRequest{number}")
+                };
+                (name, json!({"type": "object"}))
+            })
+            .collect::<Map<String, Value>>()
+            .into();
+        let actual: Value = operation_definitions(fan_out_31(depth, true), "$defs");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callbacks_fanning_out_without_operation_ids_read_each_callback_once() {
+        let expected: usize = 2 * 30 + 1;
+        let actual: usize = operation_definitions(fan_out_31(30, false), "$defs")
+            .as_object()
+            .map_or(0, Map::len);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_callback_named_by_two_operations_is_read_for_each() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "AOnEventUrlPostRequest": {"type": "object"},
+            "BOnEventUrlPostRequest": {"type": "object"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30_with(
+                &json!({"callbacks": {"OnEvent": {"{$url}": {"post": {
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                }}}}}),
+                &json!({
+                    "/a": {"post": {
+                        "operationId": "a",
+                        "callbacks": {"onEvent": {"$ref": "#/components/callbacks/OnEvent"}},
+                    }},
+                    "/b": {"post": {
+                        "operationId": "b",
+                        "callbacks": {"onEvent": {"$ref": "#/components/callbacks/OnEvent"}},
+                    }},
+                }),
+            ),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_of_a_path_item_named_twice_is_read_once() {
+        // `/a` and `/b` both read `Shared`; its callback, written once, is read only under `/a`.
+        let expected: Value = json!({
+            "APostRequest": {"type": "string"},
+            "APostNotifyUrlPostRequest": {"type": "object"},
+            "BPostRequest": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"pathItems": {"Shared": {"post": {
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    "callbacks": {"notify": {"{$url}": {"post": {
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                    }}}},
+                }}}},
+                "paths": {
+                    "/a": {"$ref": "#/components/pathItems/Shared"},
+                    "/b": {"$ref": "#/components/pathItems/Shared"},
+                },
+            }),
+            "$defs",
         );
         assert_eq!(expected, actual);
     }

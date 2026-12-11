@@ -416,7 +416,11 @@ validation and codegen then see only JSON Schema.
   undefined). A ref into another document is skipped (only the root document is read as OpenAPI).
   A ref that names nothing is `OpenApiError::UnresolvedReference`, and one that leads back to itself is
   `OpenApiError::ReferenceCycle`; both happen only under `Included`. A callback or path item reached
-  again through its own chain of callbacks adds nothing, so recursive callbacks end.
+  again through its own chain of callbacks adds nothing, so recursive callbacks end. Each callback is
+  read at most once, by where it is written: when the item or operation holding it is read again
+  through another `$ref`, the callback adds nothing the second time. Callbacks that fan out to the same
+  path item (`a` and `b` both naming `P1`, whose callbacks name `P2`, ...) are then read in time
+  polynomial in the document's size, not exponential in its depth.
 
   A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
   `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is
