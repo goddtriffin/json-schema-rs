@@ -206,6 +206,10 @@ keywords.
 - **One walk after the read.** Parsing walks the model once with an explicit stack, carrying each
   resource's dialect (an embedded resource of another draft switches it, see below) and checks every
   key against the table, then normalises draft-4 boolean bounds ([Draft-4 normalisation](#draft-4-normalisation)).
+  Typed fields are right by construction, so the walk only has work where `extensions` holds a keyword
+  of some draft; the read notes whether one did, and a document without one skips the walk.
+  Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
+  entry, then kept whole as written, so the usual case costs no extra copy.
 - **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
   known: only core keywords and `format` are checked there, and the compiler checks the rest once the
   metaschema's `$vocabulary` is known ([Compiled form](#compiled-form)).

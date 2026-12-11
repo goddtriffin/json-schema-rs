@@ -1,6 +1,6 @@
 //! The JSON Schema model ([`Schema`], [`JsonSchema`]) and its parsing in each document's dialect.
 
-use super::depth::{DataValue, Level, List, check_nesting, drop_iteratively};
+use super::depth::{DataValue, Level, check_nesting, drop_iteratively};
 use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
@@ -15,7 +15,7 @@ use super::settings::{
     OperationSchemas, resolve_dialect_for_uri,
 };
 use super::spec_version::SpecVersion;
-use super::type_set::TypeSet;
+use super::type_set::{JsonType, TypeSet};
 use crate::json_pointer::JsonPointer;
 use crate::number;
 use crate::validator::ValidationResult;
@@ -24,6 +24,7 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, V
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -613,13 +614,6 @@ fn as_multiple_of(value: Value) -> Result<serde_json::Number, Value> {
     }
 }
 
-fn as_types(value: Value) -> Result<TypeSet, Value> {
-    match TypeSet::deserialize(&value) {
-        Ok(types) => Ok(types),
-        Err(_) => Err(value),
-    }
-}
-
 fn as_array(value: Value) -> Result<Vec<Value>, Value> {
     match value {
         Value::Array(items) => Ok(items),
@@ -627,16 +621,110 @@ fn as_array(value: Value) -> Result<Vec<Value>, Value> {
     }
 }
 
-fn as_strings(value: Value) -> Result<Vec<String>, Value> {
-    match value {
-        Value::Array(items) if items.iter().all(Value::is_string) => Ok(items
-            .into_iter()
-            .filter_map(|item| match item {
-                Value::String(s) => Some(s),
-                _ => None,
-            })
-            .collect()),
-        other => Err(other),
+/// Reads `type`: a type name, or an array of them, read without a copy; any other value as
+/// written. `in_array` reads one element of the array, which is never itself an array of names.
+#[derive(Clone, Copy)]
+struct TypesOrRaw {
+    in_array: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for TypesOrRaw {
+    type Value = OrRaw<TypeSet>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TypesOrRaw {
+    type Value = OrRaw<TypeSet>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(match v.parse::<JsonType>() {
+            Ok(name) => OrRaw::Field(TypeSet::from(name)),
+            Err(_) => OrRaw::Raw(Value::String(v.to_string())),
+        })
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(OrRaw::Raw(Value::Bool(v)))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        DataValue.visit_i64(v).map(OrRaw::Raw)
+    }
+
+    fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+        DataValue.visit_i128(v).map(OrRaw::Raw)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        DataValue.visit_u64(v).map(OrRaw::Raw)
+    }
+
+    fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+        DataValue.visit_u128(v).map(OrRaw::Raw)
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        DataValue.visit_f64(v).map(OrRaw::Raw)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(OrRaw::Raw(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.in_array {
+            return DataValue.visit_seq(seq).map(OrRaw::Raw);
+        }
+        let _level: Level = Level::enter()?;
+        let mut set: TypeSet = TypeSet::empty();
+        // The names read so far, in order, for an array that turns out not to be one of names:
+        // the first few inline, so the usual one or two cost no allocation.
+        let mut first: [JsonType; 8] = [JsonType::Null; 8];
+        let mut count: usize = 0;
+        let mut more: Vec<JsonType> = Vec::new();
+        let element = TypesOrRaw { in_array: true };
+        // Type names until the first element that is not one; then the whole array as written.
+        while let Some(item) = seq.next_element_seed(element)? {
+            match item {
+                OrRaw::Field(one) => {
+                    let name: JsonType = JsonType::ALL
+                        .into_iter()
+                        .find(|name| one.contains(*name))
+                        .ok_or_else(|| de::Error::custom("a type name reads as one type"))?;
+                    set.insert(name);
+                    match first.get_mut(count) {
+                        Some(slot) => *slot = name,
+                        None => more.push(name),
+                    }
+                    count += 1;
+                }
+                OrRaw::Raw(other) => {
+                    let mut raw: Vec<Value> = first
+                        .into_iter()
+                        .take(count)
+                        .chain(more)
+                        .map(|name| Value::String(name.as_str().to_string()))
+                        .collect();
+                    raw.push(other);
+                    while let Some(item) = seq.next_element_seed(DataValue)? {
+                        raw.push(item);
+                    }
+                    return Ok(OrRaw::Raw(Value::Array(raw)));
+                }
+            }
+        }
+        Ok(OrRaw::Field(set))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        DataValue.visit_map(map).map(OrRaw::Raw)
     }
 }
 
@@ -705,6 +793,55 @@ fn number_or_first_key<'de, A: MapAccess<'de>>(
             .map_err(de::Error::custom);
     }
     Ok(Err(first))
+}
+
+/// Reads `required`: an array of strings read straight into strings, else any value as written.
+struct StringsOrRaw;
+
+impl<'de> DeserializeSeed<'de> for StringsOrRaw {
+    type Value = OrRaw<Vec<String>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StringsOrRaw {
+    type Value = OrRaw<Vec<String>>;
+
+    keep_scalars_raw!();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(OrRaw::Raw(Value::Bool(v)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let _level: Level = Level::enter()?;
+        let mut names: Vec<String> = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+        // Strings until the first element that is not one; then the whole array as written.
+        while let Some(item) = seq.next_element_seed(DataValue)? {
+            match item {
+                Value::String(name) => names.push(name),
+                other => {
+                    let mut raw: Vec<Value> = names.into_iter().map(Value::String).collect();
+                    raw.push(other);
+                    while let Some(item) = seq.next_element_seed(DataValue)? {
+                        raw.push(item);
+                    }
+                    return Ok(OrRaw::Raw(Value::Array(raw)));
+                }
+            }
+        }
+        Ok(OrRaw::Field(names))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        DataValue.visit_map(map).map(OrRaw::Raw)
+    }
 }
 
 /// Reads a schema position (`additionalProperties`, `items`, each entry of `properties`): a
@@ -809,7 +946,9 @@ impl<'de> Visitor<'de> for SchemaMapOrRaw {
         #[cfg(not(feature = "arbitrary-precision"))]
         let mut next: Option<String> = None;
         let _level: Level = Level::enter()?;
-        let mut entries: BTreeMap<String, OrRaw<Schema>> = BTreeMap::new();
+        // Schemas until the first entry that is not one; then the whole map as written.
+        let mut typed: BTreeMap<String, Schema> = BTreeMap::new();
+        let mut raw: Option<serde_json::Map<String, Value>> = None;
         loop {
             let key: String = match next.take() {
                 Some(key) => key,
@@ -818,28 +957,27 @@ impl<'de> Visitor<'de> for SchemaMapOrRaw {
                     None => break,
                 },
             };
-            let entry: OrRaw<Schema> = map.next_value_seed(SchemaOrRaw)?;
-            entries.insert(key, entry);
+            match (map.next_value_seed(SchemaOrRaw)?, &mut raw) {
+                (OrRaw::Field(schema), None) => {
+                    typed.insert(key, schema);
+                }
+                (entry, Some(raw)) => {
+                    raw.insert(key, entry_to_raw(entry)?);
+                }
+                (OrRaw::Raw(value), None) => {
+                    let mut written: serde_json::Map<String, Value> = std::mem::take(&mut typed)
+                        .into_iter()
+                        .map(|(key, schema)| entry_to_raw(OrRaw::Field(schema)).map(|v| (key, v)))
+                        .collect::<Result<_, A::Error>>()?;
+                    written.insert(key, value);
+                    raw = Some(written);
+                }
+            }
         }
-        if entries
-            .values()
-            .all(|entry| matches!(entry, OrRaw::Field(_)))
-        {
-            return Ok(OrRaw::Field(
-                entries
-                    .into_iter()
-                    .filter_map(|(key, entry)| match entry {
-                        OrRaw::Field(schema) => Some((key, schema)),
-                        OrRaw::Raw(_) => None,
-                    })
-                    .collect(),
-            ));
-        }
-        let raw: serde_json::Map<String, Value> = entries
-            .into_iter()
-            .map(|(key, entry)| entry_to_raw(entry).map(|value| (key, value)))
-            .collect::<Result<_, A::Error>>()?;
-        Ok(OrRaw::Raw(Value::Object(raw)))
+        Ok(match raw {
+            None => OrRaw::Field(typed),
+            Some(raw) => OrRaw::Raw(Value::Object(raw)),
+        })
     }
 }
 
@@ -869,24 +1007,27 @@ impl<'de> Visitor<'de> for SchemaListOrRaw {
         Ok(OrRaw::Raw(Value::Bool(v)))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        let entries: Vec<OrRaw<Schema>> = List(SchemaOrRaw).visit_seq(seq)?;
-        if entries.iter().all(|entry| matches!(entry, OrRaw::Field(_))) {
-            return Ok(OrRaw::Field(
-                entries
-                    .into_iter()
-                    .filter_map(|entry| match entry {
-                        OrRaw::Field(schema) => Some(schema),
-                        OrRaw::Raw(_) => None,
-                    })
-                    .collect(),
-            ));
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let _level: Level = Level::enter()?;
+        let mut typed: Vec<Schema> = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+        // Schemas until the first element that is not one; then the whole array as written.
+        while let Some(entry) = seq.next_element_seed(SchemaOrRaw)? {
+            match entry {
+                OrRaw::Field(schema) => typed.push(schema),
+                OrRaw::Raw(value) => {
+                    let mut raw: Vec<Value> = typed
+                        .into_iter()
+                        .map(|schema| entry_to_raw(OrRaw::Field(schema)))
+                        .collect::<Result<_, A::Error>>()?;
+                    raw.push(value);
+                    while let Some(item) = seq.next_element_seed(DataValue)? {
+                        raw.push(item);
+                    }
+                    return Ok(OrRaw::Raw(Value::Array(raw)));
+                }
+            }
         }
-        let raw: Vec<Value> = entries
-            .into_iter()
-            .map(entry_to_raw)
-            .collect::<Result<_, A::Error>>()?;
-        Ok(OrRaw::Raw(Value::Array(raw)))
+        Ok(OrRaw::Field(typed))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
@@ -933,6 +1074,9 @@ fn read_schema_object<'de, A: MapAccess<'de>>(
         match field {
             Field::Extension(key) => {
                 let value: Value = map.next_value_seed(DataValue)?;
+                if Dialect::is_standard_keyword(&key) {
+                    KEYWORD_KEPT_RAW.set(true);
+                }
                 if schema.extensions.insert(key.clone(), value).is_some() {
                     return Err(de::Error::custom(format!("duplicate field `{key}`")));
                 }
@@ -971,9 +1115,18 @@ fn store<T>(
     match read {
         OrRaw::Field(value) => *field = Some(value),
         OrRaw::Raw(value) => {
+            KEYWORD_KEPT_RAW.set(true);
             extensions.insert(key.to_string(), value);
         }
     }
+}
+
+thread_local! {
+    /// Whether a schema object deserialized on this thread since it was last cleared keeps a
+    /// keyword of some draft in its extensions: the only entries [`check_model`] checks,
+    /// normalises or descends into. Cleared before a parse reads its text, so a model without
+    /// one skips the walk.
+    static KEYWORD_KEPT_RAW: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Reads the value of a field of [`JsonSchema`] that holds subschemas (the array form of
@@ -1010,6 +1163,7 @@ fn read_subschema_field<'de, A: MapAccess<'de>>(
             match map.next_value_seed(SchemaMapOrRaw)? {
                 OrRaw::Field(value) => schema.properties = value,
                 OrRaw::Raw(value) => {
+                    KEYWORD_KEPT_RAW.set(true);
                     schema.extensions.insert("properties".to_string(), value);
                 }
             }
@@ -1108,7 +1262,7 @@ fn read_data_field<'de, A: MapAccess<'de>>(
         Field::Type => {
             mark_read(&mut seen[3], "type")?;
             store(
-                or_raw(map.next_value_seed(DataValue)?, as_types),
+                map.next_value_seed(TypesOrRaw { in_array: false })?,
                 &mut schema.type_,
                 &mut schema.extensions,
                 "type",
@@ -1117,7 +1271,7 @@ fn read_data_field<'de, A: MapAccess<'de>>(
         Field::Required => {
             mark_read(&mut seen[8], "required")?;
             store(
-                or_raw(map.next_value_seed(DataValue)?, as_strings),
+                map.next_value_seed(StringsOrRaw)?,
                 &mut schema.required,
                 &mut schema.extensions,
                 "required",
@@ -1353,10 +1507,16 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         && settings.openapi_nullable_ref == NullableRef::Ignored
         && settings.openapi_operation_schemas == OperationSchemas::Ignored
     {
+        KEYWORD_KEPT_RAW.set(false);
         let schema: Schema = raw.parse()?;
+        let keyword_kept_raw: bool = KEYWORD_KEPT_RAW.get();
         let schema_uri: Option<&str> = schema.as_object().and_then(|s| s.schema.as_deref());
         let resolved: ResolvedDialect = resolve_dialect_for_uri(schema_uri, settings)?;
         if !needs_value_pass(raw, resolved.dialect, settings) {
+            if !keyword_kept_raw {
+                // Every keyword was read into its typed field: nothing for `check_model`.
+                return Ok(finish_parse(schema, &resolved, settings));
+            }
             return finish_checked(schema, &resolved, settings);
         }
     }
@@ -2028,7 +2188,6 @@ fn check_model(
                 if frame.dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
                     normalize_typed_bounds(schema);
                 }
-                check_entries(schema.extensions.iter(), frame, &steps, at, &mut errors);
                 let JsonSchema {
                     defs,
                     definitions,
@@ -2088,7 +2247,14 @@ fn check_model(
                         }
                     }
                 }
-                push_raw_subschemas(extensions.iter_mut(), frame, at, &mut steps, &mut stack);
+                check_entries(
+                    extensions.iter_mut(),
+                    frame,
+                    at,
+                    &mut steps,
+                    &mut stack,
+                    &mut errors,
+                );
             }
             NodeRef::Raw(value) => {
                 let Value::Object(map) = value else {
@@ -2103,8 +2269,14 @@ fn check_model(
                 if frame.dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
                     normalize_raw_bounds(map);
                 }
-                check_entries(map.iter(), frame, &steps, at, &mut errors);
-                push_raw_subschemas(map.iter_mut(), frame, at, &mut steps, &mut stack);
+                check_entries(
+                    map.iter_mut(),
+                    frame,
+                    at,
+                    &mut steps,
+                    &mut stack,
+                    &mut errors,
+                );
             }
         }
     }
@@ -2230,44 +2402,36 @@ fn push_step<'a>(
 }
 
 /// Reports each of `entries` (a schema object's keys and values) whose value does not have the
-/// shape `frame` gives its keyword.
-fn check_entries<'v>(
-    entries: impl Iterator<Item = (&'v String, &'v Value)>,
-    frame: Frame,
-    steps: &[PathStep<'_>],
-    at: Option<usize>,
-    errors: &mut Vec<JsonSchemaParseError>,
-) {
-    for (key, value) in entries {
-        if let Some(shape) =
-            keyword_value::checked_shape(key, frame.dialect, frame.vocabularies_known)
-            && !shape.fits(value)
-            // An array `items` where the draft takes one schema (2020-12) is left to the
-            // validator, which refuses it when it compiles: reverse code generation reads a
-            // standalone schema without `$schema` before it knows the draft it writes.
-            && !(key == "items" && value.is_array())
-        {
-            errors.push(JsonSchemaParseError::InvalidKeywordValue {
-                keyword: key.clone(),
-                path: path_to(steps, at),
-                value: value.clone(),
-                expected: shape.expected(),
-            });
-        }
-    }
-}
-
-/// Queues the raw subschemas under `entries` (a schema object's keys and values), by `frame`'s
+/// shape `frame` gives its keyword, and queues the raw subschemas under them, by `frame`'s
 /// keyword table.
-fn push_raw_subschemas<'a>(
+fn check_entries<'a>(
     entries: impl Iterator<Item = (&'a String, &'a mut Value)>,
     frame: Frame,
     at: Option<usize>,
     steps: &mut Vec<PathStep<'a>>,
     stack: &mut Vec<ModelNode<'a>>,
+    errors: &mut Vec<JsonSchemaParseError>,
 ) {
     for (key, child) in entries {
-        let Some(position) = frame.dialect.keyword(key).and_then(|k| k.subschemas) else {
+        let Some(keyword) = frame.dialect.keyword(key) else {
+            continue;
+        };
+        if let Some(shape) =
+            keyword_value::checked_shape(keyword, frame.dialect, frame.vocabularies_known)
+            && !shape.fits(child)
+            // An array `items` where the draft takes one schema (2020-12) is left to the
+            // validator, which refuses it when it compiles: reverse code generation reads a
+            // standalone schema without `$schema` before it knows the draft it writes.
+            && !(key == "items" && child.is_array())
+        {
+            errors.push(JsonSchemaParseError::InvalidKeywordValue {
+                keyword: key.clone(),
+                path: path_to(steps, at),
+                value: child.clone(),
+                expected: shape.expected(),
+            });
+        }
+        let Some(position) = keyword.subschemas else {
             continue;
         };
         let keyword_at: usize = push_step(steps, at, PathSegment::Key(key));
@@ -6009,6 +6173,25 @@ mod tests {
         ]);
         let actual: Result<(), Vec<String>> = error_messages(
             r#"{"properties":{"a":{"not":{"minLength":"x"}}}}"#,
+            &JsonSchemaSettings::default(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_wrong_container_entry_keeps_the_whole_value_as_written() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "invalid \"type\" value [\"string\",\"null\",\"string\",5,\"x\"] at root: expected a type name or an array of type names"
+                .to_string(),
+            "invalid \"allOf\" value [{},true,5,{\"type\":\"x\"}] at /items: expected an array of schemas"
+                .to_string(),
+            "invalid \"required\" value [\"a\",\"b\",5,\"c\"] at /items: expected an array of strings"
+                .to_string(),
+            "invalid \"type\" value \"x\" at /items/allOf/3: expected a type name or an array of type names"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = error_messages(
+            r#"{"type":["string","null","string",5,"x"],"items":{"allOf":[{},true,5,{"type":"x"}],"required":["a","b",5,"c"]}}"#,
             &JsonSchemaSettings::default(),
         );
         assert_eq!(expected, actual);

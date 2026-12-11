@@ -2,7 +2,7 @@
 //! and the validator check keyword values by this one table, at every position (DESIGN.md,
 //! *Keyword values*).
 
-use super::dialect::{Dialect, ExclusiveBounds, SubschemaPosition, VocabularyKind};
+use super::dialect::{Dialect, ExclusiveBounds, Keyword, SubschemaPosition, VocabularyKind};
 use super::type_set::TypeSet;
 use crate::number;
 use serde::Deserialize;
@@ -103,16 +103,15 @@ impl ValueShape {
     }
 }
 
-/// The shape of `name`'s value in `dialect` and the vocabulary that defines it (`None` for
-/// `format`, which two vocabularies share and which is read whichever is in force), or `None`
-/// when `dialect` does not define `name` as a keyword.
-pub(crate) fn keyword_value(
-    name: &str,
+/// The shape of the value of `keyword` (one of `dialect`'s) and the vocabulary that defines it
+/// (`None` for `format`, which two vocabularies share and which is read whichever is in force),
+/// or `None` when it takes any value.
+fn keyword_value(
+    keyword: &Keyword,
     dialect: Dialect,
 ) -> Option<(ValueShape, Option<VocabularyKind>)> {
     use ValueShape as S;
     use VocabularyKind as V;
-    let keyword = dialect.keyword(name)?;
     let core = |shape: ValueShape| Some((shape, Some(V::Core)));
     let applicator = |shape: ValueShape| Some((shape, Some(V::Applicator)));
     let validation = |shape: ValueShape| Some((shape, Some(V::Validation)));
@@ -179,17 +178,17 @@ pub(crate) fn vocabulary_read(dialect: Dialect, vocabulary: VocabularyKind) -> b
                 .any(|v| VocabularyKind::from_uri(v.uri) == Some(VocabularyKind::Unevaluated)))
 }
 
-/// The shape `name`'s value must have in `dialect`, or `None` when nothing checks it: `dialect`
-/// does not define the keyword, or the vocabulary that defines it is not in force. With
+/// The shape the value of `keyword` (one of `dialect`'s) must have, or `None` when nothing checks
+/// it: `dialect` gives it no shape, or the vocabulary that defines it is not in force. With
 /// `vocabularies_known` false (a document whose metaschema is not known yet), only the core
 /// vocabulary and `format` are checked; the validator checks the rest once the registry has
 /// read the metaschema's `$vocabulary`.
 pub(crate) fn checked_shape(
-    name: &str,
+    keyword: &Keyword,
     dialect: Dialect,
     vocabularies_known: bool,
 ) -> Option<ValueShape> {
-    let (shape, vocabulary) = keyword_value(name, dialect)?;
+    let (shape, vocabulary) = keyword_value(keyword, dialect)?;
     match vocabulary {
         None | Some(VocabularyKind::Core) => Some(shape),
         Some(_) if !vocabularies_known => None,
