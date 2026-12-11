@@ -12357,7 +12357,9 @@ mod tests {
     /// included) decides which keywords hold subschemas, which declare identifiers and anchors
     /// (`id` or `$id`, fragment ids, `$anchor`, `$dynamicAnchor`) and which identifiers it
     /// ignores (an `$id` beside `$ref` before 2019-09). A ref to a document it cannot retrieve
-    /// is reported too. Any other registry error panics, so it cannot pass as no dangling ref.
+    /// is reported too. A ref target whose keyword values do not fit its draft
+    /// (`RegistryError::Parse`) is no dangling ref: the documents these tests write keep such
+    /// values as written. Any other registry error panics, so it cannot pass as no dangling ref.
     pub(super) fn dangling_refs(document: &serde_json::Value) -> Vec<String> {
         let schema: Schema = Schema::try_from(document).expect("schema");
         let Err(errors) = crate::json_schema::registry::Registry::new(&schema) else {
@@ -12366,6 +12368,13 @@ mod tests {
         errors
             .into_vec()
             .into_iter()
+            .filter(|error: &crate::json_schema::registry::RegistryError| {
+                !matches!(
+                    error,
+                    crate::json_schema::registry::RegistryError::Parse { reason, .. }
+                        if reason.starts_with("invalid \"")
+                )
+            })
             .map(
                 |error: crate::json_schema::registry::RegistryError| match error {
                     crate::json_schema::registry::RegistryError::UnresolvableRef {

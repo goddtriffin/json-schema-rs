@@ -5,6 +5,7 @@ pub mod dialect;
 pub mod error;
 #[expect(clippy::module_inception)]
 pub mod json_schema;
+mod keyword_value;
 mod model_traits;
 mod openapi;
 pub(crate) use model_traits::to_value_unchecked;
@@ -24,6 +25,7 @@ pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResu
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
 pub use json_schema::{JsonSchema, Schema, SchemaRef};
+pub(crate) use keyword_value::ValueShape;
 #[cfg(feature = "codegen")]
 pub(crate) use registry::RegistryDocumentKind;
 #[cfg(feature = "async")]

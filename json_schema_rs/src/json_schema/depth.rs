@@ -78,37 +78,6 @@ impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for List<S> {
     }
 }
 
-/// Reads an object, each value with `S`, as one nesting level. A repeated key keeps its last
-/// value, as serde's `BTreeMap` does.
-#[derive(Clone, Copy)]
-pub(super) struct Entries<S>(pub(super) S);
-
-impl<'de, S: DeserializeSeed<'de> + Copy> DeserializeSeed<'de> for Entries<S> {
-    type Value = BTreeMap<String, S::Value>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for Entries<S> {
-    type Value = BTreeMap<String, S::Value>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let _level: Level = Level::enter()?;
-        let mut entries: BTreeMap<String, S::Value> = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value: S::Value = map.next_value_seed(self.0)?;
-            entries.insert(key, value);
-        }
-        Ok(entries)
-    }
-}
-
 /// Reads a JSON value in a data position (`const`, `enum`, `default`, `examples`, an unknown
 /// keyword, an array `items`) exactly as `Value`'s own `Deserialize` does, but with one nesting
 /// level per array and object, so a deep value fails with an error instead of overflowing the

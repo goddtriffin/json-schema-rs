@@ -20607,7 +20607,7 @@ pub struct Root {
         let settings: CodeGenSettings =
             customized_settings(|b| b.convert(serde_json::json!({"type":5}), "X"));
         let actual: Result<String, String> = converted(r#"{"type":"string"}"#, &settings);
-        let expected: Result<String, String> = Err(r#"the settings cannot be applied: conversion schema {"type":5} does not parse: invalid JSON Schema: invalid type: integer `5`, expected a type name or an array of type names"#.to_string());
+        let expected: Result<String, String> = Err(r#"the settings cannot be applied: conversion schema {"type":5} does not parse: invalid "type" value 5 at root: expected a type name or an array of type names"#.to_string());
         assert_eq!(expected, actual);
     }
 

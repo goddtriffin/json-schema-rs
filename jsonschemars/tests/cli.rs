@@ -4723,13 +4723,13 @@ fn cli_validate_lists_every_registry_problem_as_schema_error() {
 #[test]
 fn cli_validate_lists_every_compile_problem_as_schema_error() {
     let (_, actual): (String, (i32, String)) = run_cli_validate(
-        r#"{"minProperties":"x","properties":{"a":{"maxContains":-1}}}"#,
+        r#"{"pattern":"(","properties":{"a":{"pattern":"["}}}"#,
         "{}",
         &[],
     );
     let expected: (i32, String) = (
         2,
-        "schema error: root: the value of \"minProperties\" must be a non-negative integer\nschema error: /properties/a: the value of \"maxContains\" must be a non-negative integer\nerror: the schema cannot be used: 2 problem(s)\n".to_string(),
+        "schema error: /pattern: invalid regular expression \"(\": Unbalanced parenthesis\nschema error: /properties/a/pattern: invalid regular expression \"[\": Unbalanced bracket\nerror: the schema cannot be used: 2 problem(s)\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -8516,12 +8516,12 @@ fn cli_validate_schema_with_a_keyword_set_to_null_is_refused() {
         (
             2,
             String::new(),
-            "error: s.json: invalid JSON Schema: invalid type: null, expected a type name or an array of type names at line 1 column 13\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+            "error: s.json: invalid \"$ref\" value null at root: expected a string\nerror: s.json: invalid \"enum\" value null at root: expected an array\nerror: s.json: invalid \"required\" value null at root: expected an array of strings\nerror: s.json: invalid \"type\" value null at root: expected a type name or an array of type names\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
         ),
         (
             2,
             String::new(),
-            "error: five.json: invalid JSON Schema: invalid type: integer `5`, expected a sequence at line 1 column 10\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+            "error: five.json: invalid \"enum\" value 5 at root: expected an array\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
         ),
     ];
     assert_eq!(expected, actual);
@@ -8540,7 +8540,7 @@ fn cli_validate_schema_with_a_raw_annotation_of_the_wrong_type_is_refused() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "schema error: root: the value of \"$anchor\" must be a string\nschema error: root: the value of \"readOnly\" must be a boolean\nschema error: /not: the value of \"description\" must be a string\nerror: the schema cannot be used: 3 problem(s)\n".to_string(),
+        "error: s.json: invalid \"$anchor\" value 5 at root: expected a string\nerror: s.json: invalid \"readOnly\" value null at root: expected a boolean\nerror: s.json: invalid \"description\" value null at /not: expected a string\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
     );
     assert_eq!(expected, actual);
 }

@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn invalid_schema_skips_case_with_exact_message() {
         let expected: CaseOutcome = CaseOutcome::Skipped(
-            "unsupported schema: invalid JSON Schema: expected a non-negative integer, got -1"
+            "unsupported schema: invalid \"minLength\" value -1 at root: expected a non-negative integer"
                 .to_string(),
         );
         let actual: CaseOutcome = run_flag(&json!({
@@ -679,9 +679,9 @@ mod tests {
     }
 
     #[test]
-    fn compile_error_skips_case() {
+    fn invalid_raw_keyword_skips_case() {
         let expected: CaseOutcome = CaseOutcome::Skipped(
-            "unsupported schema: /not: the value of \"minContains\" must be a non-negative integer"
+            "unsupported schema: invalid \"minContains\" value \"x\" at /not: expected a non-negative integer"
                 .to_string(),
         );
         let actual: CaseOutcome = run_flag(&json!({

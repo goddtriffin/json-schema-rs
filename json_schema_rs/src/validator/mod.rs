@@ -365,7 +365,6 @@ mod tests {
         const BOOLEAN: &str = "a boolean";
         const SCHEMAS: &str = "an object whose values are schemas";
         // (keyword, drafts defining it, a wrong value besides `null`, the shape it needs).
-        // Under `not` every keyword is read raw, the ones the model holds at the root too.
         let cases: [(&str, &[&str], &str, &'static str); 17] = [
             ("id", &[DRAFT4], "5", STRING),
             ("$id", &[DRAFT6, DRAFT7, DRAFT2019, DRAFT2020], "5", STRING),
@@ -423,21 +422,12 @@ mod tests {
         for (keyword, drafts, wrong, shape) in cases {
             for draft in drafts {
                 for value in ["null", wrong] {
-                    let held_by_model: bool = !matches!(
-                        keyword,
-                        "id" | "$anchor"
-                            | "$dynamicAnchor"
-                            | "$recursiveAnchor"
-                            | "$vocabulary"
-                            | "readOnly"
-                            | "writeOnly"
-                            | "contentSchema"
-                    );
                     let actual: [Option<Result<(), ValidateError>>; 2] =
                         root_and_under_not(draft, &format!(r#""{keyword}":{value}"#));
-                    // The model refuses a keyword it holds when it parses.
+                    // Read straight through serde, the model keeps the value as written; a
+                    // second `$schema` at the root is a repeated key, which serde refuses.
                     let at_root: Option<Result<(), ValidateError>> =
-                        (!held_by_model).then(|| Err(invalid_keyword("", keyword, shape)));
+                        (keyword != "$schema").then(|| Err(invalid_keyword("", keyword, shape)));
                     let expected: [Option<Result<(), ValidateError>>; 2] = [
                         at_root,
                         Some(Err(invalid_keyword("/anyOf/0/not", keyword, shape))),
@@ -507,17 +497,17 @@ mod tests {
         }
     }
 
-    /// A keyword the model holds is refused by the model at the root whatever the draft, but
-    /// under `not` it is read raw, and a draft that does not define it takes any value.
+    /// A keyword the model holds takes any value in a draft that does not define it, at the
+    /// root as under `not` (issue 712).
     #[test]
-    fn a_model_keyword_unknown_to_the_draft_takes_any_value_under_not() {
+    fn a_model_keyword_unknown_to_the_draft_takes_any_value() {
         let cases: [(&str, &str); 3] = [
             (DRAFT4, r#""$id":null,"$comment":5,"examples":5"#),
             (DRAFT6, r#""$comment":5,"$defs":null"#),
             (DRAFT7, r#""$defs":5,"deprecated":5"#),
         ];
         for (draft, keywords) in cases {
-            let expected: [Option<Result<(), ValidateError>>; 2] = [None, Some(Ok(()))];
+            let expected: [Option<Result<(), ValidateError>>; 2] = [Some(Ok(())), Some(Ok(()))];
             let actual: [Option<Result<(), ValidateError>>; 2] =
                 root_and_under_not(draft, keywords);
             assert_eq!(expected, actual, "{draft} {keywords}");
