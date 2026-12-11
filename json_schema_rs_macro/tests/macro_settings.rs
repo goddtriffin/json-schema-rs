@@ -1085,11 +1085,13 @@ fn input_format_openapi_31_accepts_a_value_above_exclusive_minimum() {
 
 /// Whether the `nullable` root `Pet` of `openapi_30_nullable_pet` accepts each of: `null`; a
 /// `nullable` required property `null`; that property missing; `null` for an `enum` without
-/// `null`; `null` for every other `nullable` property; a value its `enum` does not list.
+/// `null`; `null` for every other `nullable` property; a value its `enum` does not list; and
+/// `null` for `loose`, whose component `Loose` is `nullable` without `type`, where `nullable`
+/// adds nothing: no `type` restricts `Loose`, so it accepts `null` anyway.
 #[test]
 fn openapi_30_nullable_root_properties_and_components_accept_null() {
-    let expected: Vec<bool> = vec![true, true, false, false, true, false];
-    let instances: [serde_json::Value; 6] = [
+    let expected: Vec<bool> = vec![true, true, false, false, true, false, true];
+    let instances: [serde_json::Value; 7] = [
         serde_json::json!(null),
         serde_json::json!({"name": null, "kind": "cat"}),
         serde_json::json!({"kind": "cat"}),
@@ -1099,6 +1101,7 @@ fn openapi_30_nullable_root_properties_and_components_accept_null() {
             "note": null, "owner": null, "nick": null
         }),
         serde_json::json!({"name": "Rex", "kind": "dog", "color": "blue"}),
+        serde_json::json!({"name": "Rex", "kind": "dog", "loose": null}),
     ];
     let actual: Vec<bool> = instances
         .into_iter()

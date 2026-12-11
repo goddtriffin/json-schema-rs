@@ -173,6 +173,19 @@ pub enum ReverseCodeGenError {
         /// The hand-written type ([`std::any::type_name`]).
         type_name: String,
     },
+    /// A hand-written schema on a draft 4 to 7 target holds a `$id` (draft-04 `id`) beside a
+    /// `$ref` that names another resource than the one around it. Those drafts ignore every
+    /// sibling of `$ref` (draft-07 core §8.3), so the generator drops it, and a `$ref` elsewhere
+    /// names the resource it would declare, which then does not exist. A fragment-only `$id`
+    /// (`#a`) names no other resource and is kept.
+    RefToIgnoredId {
+        /// The dialect being written.
+        dialect: TargetDialect,
+        /// The dropped identifier, as written.
+        id: String,
+        /// The `$ref` that names it, as written.
+        reference: String,
+    },
 }
 
 impl fmt::Display for ReverseCodeGenError {
@@ -266,6 +279,16 @@ impl fmt::Display for ReverseCodeGenError {
                  implement `json_schema_with` for it, and build `json_schema` from that with \
                  `SchemaGenerator::into_root_schema_for`"
             ),
+            ReverseCodeGenError::RefToIgnoredId {
+                dialect,
+                id,
+                reference,
+            } => write!(
+                f,
+                "`$ref` {reference:?} names the $id {id:?}, which sits beside a `$ref`, where \
+                 {dialect} ignores it; move the $id off the schema with the `$ref` (wrap the \
+                 `$ref` in an `allOf`)"
+            ),
         }
     }
 }
@@ -352,6 +375,21 @@ mod tests {
             .to_string();
         let actual: String = ReverseCodeGenError::RecursiveJsonSchema {
             type_name: "a::My<a::Node>".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_to_ignored_id_display_names_the_ref_the_id_and_a_next_step() {
+        let expected: String = "`$ref` \"h.json\" names the $id \"h.json\", which sits beside a \
+                                `$ref`, where draft-07 ignores it; move the $id off the schema \
+                                with the `$ref` (wrap the `$ref` in an `allOf`)"
+            .to_string();
+        let actual: String = ReverseCodeGenError::RefToIgnoredId {
+            dialect: TargetDialect::Draft07,
+            id: "h.json".to_string(),
+            reference: "h.json".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);
