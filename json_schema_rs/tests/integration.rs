@@ -5060,7 +5060,7 @@ fn hand_written_to_json_schema_accepts_string_references_as_definition_names() {
     assert!(keys.contains(&"Str"), "{keys:?}");
 }
 
-/// The README's *OpenAPI input* example, as written (its `main` body).
+/// The README's `OpenAPI` input example, as written (its `main` body).
 fn readme_openapi_example() -> Result<(), Box<dyn std::error::Error>> {
     use json_schema_rs::{InputFormat, JsonSchemaSettings};
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
