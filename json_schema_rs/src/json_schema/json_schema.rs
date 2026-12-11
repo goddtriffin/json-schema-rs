@@ -5,9 +5,12 @@ use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
 };
-use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult};
+use super::error::{
+    JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError,
+};
+use super::openapi;
 use super::settings::{
-    DialectSettings, JsonSchemaSettings, MetaschemaCheck, resolve_dialect_for_uri,
+    DialectSettings, InputFormat, JsonSchemaSettings, MetaschemaCheck, resolve_dialect_for_uri,
 };
 use super::spec_version::SpecVersion;
 use super::type_set::TypeSet;
@@ -849,8 +852,12 @@ impl RawSchema<'_> {
 /// strict parsing, the metaschema check, and those cases go through a [`Value`] so the dialect
 /// is known before the model is built.
 fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaParseResult<Schema> {
-    // Strict keys and the metaschema check read the document as a `Value`.
-    if !settings.disallow_unknown_fields && settings.metaschema_check == MetaschemaCheck::Skip {
+    // Strict keys, the metaschema check and OpenAPI input read the document as a `Value`.
+    if !settings.disallow_unknown_fields
+        && settings.metaschema_check == MetaschemaCheck::Skip
+        && settings.input_format == InputFormat::JsonSchema
+        && settings.openapi_schema.is_none()
+    {
         match raw.parse::<Schema>() {
             Ok(schema) => {
                 let schema_uri: Option<&str> = schema.as_object().and_then(|s| s.schema.as_deref());
@@ -887,8 +894,23 @@ fn parse_value(
     value: Cow<'_, Value>,
     settings: &JsonSchemaSettings,
 ) -> JsonSchemaParseResult<Schema> {
-    let resolved: ResolvedDialect = resolve_dialect_for_value(&value, settings)?;
-    parse_value_in_dialect(value, &resolved, settings)
+    match (settings.input_format, &settings.openapi_schema) {
+        (InputFormat::JsonSchema, None) => {
+            let resolved: ResolvedDialect = resolve_dialect_for_value(&value, settings)?;
+            parse_value_in_dialect(value, &resolved, settings)
+        }
+        (InputFormat::JsonSchema, Some(name)) => Err(JsonSchemaParseError::OpenApi(
+            OpenApiError::SchemaWithoutOpenApi { name: name.clone() },
+        )
+        .into()),
+        (InputFormat::OpenApi, _) => {
+            let (document, settings): (Value, JsonSchemaSettings) =
+                openapi::to_json_schema(value.into_owned(), settings)
+                    .map_err(JsonSchemaParseError::OpenApi)?;
+            let resolved: ResolvedDialect = resolve_dialect_for_value(&document, &settings)?;
+            parse_value_in_dialect(Cow::Owned(document), &resolved, &settings)
+        }
+    }
 }
 
 /// Resolves the dialect of a document held as a [`Value`] from its `$schema` and `settings`.
@@ -6213,6 +6235,165 @@ mod byte_order_mark_tests {
         let expected: bool = true;
         let actual: bool =
             Schema::new_from_slice(b"\xEF\xBBtrue", &JsonSchemaSettings::default()).is_err();
+        assert_eq!(expected, actual);
+    }
+}
+
+#[cfg(test)]
+mod openapi_input_tests {
+    use super::Schema;
+    use crate::json_schema::{
+        InputFormat, IntegerSemantics, JsonSchemaParseError, JsonSchemaSettings, OpenApiError,
+    };
+    use crate::validator::validate;
+    use serde_json::{Value, json};
+
+    const PETSTORE_30: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"tag":{"type":"string","nullable":true},"owner":{"$ref":"#/components/schemas/Owner"}}},"Owner":{"type":"object","properties":{"name":{"type":"string"}}}}}}"##;
+
+    fn openapi(name: Option<&str>) -> JsonSchemaSettings {
+        let builder = JsonSchemaSettings::builder().input_format(InputFormat::OpenApi);
+        match name {
+            Some(name) => builder.openapi_schema(name).build(),
+            None => builder.build(),
+        }
+    }
+
+    /// Every parse error's message for `json` under `settings` (none when it parses).
+    fn errors_of(json: &str, settings: &JsonSchemaSettings) -> Vec<String> {
+        Schema::new_from_str(json, settings)
+            .err()
+            .map_or_default(|errors| errors.into_iter().map(|e| e.to_string()).collect())
+    }
+
+    /// Whether `instance` is valid against the `Pet` component of [`PETSTORE_30`].
+    fn pet_accepts(instance: &Value) -> bool {
+        let schema: Schema =
+            Schema::new_from_str(PETSTORE_30, &openapi(Some("Pet"))).expect("parse");
+        validate(&schema, instance).is_ok()
+    }
+
+    #[test]
+    fn openapi_schema_under_json_schema_input_is_an_error() {
+        let settings: JsonSchemaSettings =
+            JsonSchemaSettings::builder().openapi_schema("Pet").build();
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::SchemaWithoutOpenApi {
+                name: "Pet".to_string(),
+            })
+            .to_string(),
+        ];
+        let actual: Vec<String> = errors_of(r#"{"type":"string"}"#, &settings);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_input_rejects_a_json_schema_document() {
+        let expected: Vec<String> =
+            vec![JsonSchemaParseError::OpenApi(OpenApiError::MissingVersion).to_string()];
+        let actual: Vec<String> = errors_of(r#"{"type":"string"}"#, &openapi(None));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_30_document_sets_numeric_integer_semantics() {
+        let schema: Schema = Schema::new_from_str(PETSTORE_30, &openapi(None)).expect("parse");
+        let expected: Option<IntegerSemantics> = Some(IntegerSemantics::Numeric);
+        let actual: Option<IntegerSemantics> = schema
+            .as_object()
+            .and_then(|object| object.dialect_settings)
+            .and_then(|settings| settings.integer_semantics);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_accepts_a_null_nullable_property() {
+        let expected: bool = true;
+        let actual: bool = pet_accepts(&json!({"id": 1, "tag": null}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_rejects_another_type_for_a_nullable_property() {
+        let expected: bool = false;
+        let actual: bool = pet_accepts(&json!({"id": 1, "tag": 5}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_reads_a_zero_fraction_as_an_integer() {
+        let expected: bool = true;
+        let actual: bool = pet_accepts(&json!({"id": 1.0}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_ref_reaches_the_sibling_component() {
+        let expected: bool = false;
+        let actual: bool = pet_accepts(&json!({"id": 1, "owner": {"name": 5}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn root_without_openapi_schema_accepts_any_value() {
+        let schema: Schema = Schema::new_from_str(PETSTORE_30, &openapi(None)).expect("parse");
+        let expected: bool = true;
+        let actual: bool = validate(&schema, &json!(5)).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `instance` is valid against component `Pet` of an `openapi` document whose `Pet`
+    /// refers to components with keys that need `~1` and `~0` escapes.
+    fn escaped_pet_accepts(openapi_version: &str, instance: &Value) -> bool {
+        let document: String = json!({
+            "openapi": openapi_version,
+            "components": {"schemas": {
+                "a/b": {"type": "string"},
+                "c~d": {"type": "integer"},
+                "Pet": {"type": "object", "properties": {
+                    "slash": {"$ref": "#/components/schemas/a~1b"},
+                    "tilde": {"$ref": "#/components/schemas/c~0d"},
+                }},
+            }},
+        })
+        .to_string();
+        let schema: Schema = Schema::new_from_str(&document, &openapi(Some("Pet"))).expect("parse");
+        validate(&schema, instance).is_ok()
+    }
+
+    #[test]
+    fn escaped_component_refs_resolve_under_30() {
+        let expected: (bool, bool, bool) = (true, false, false);
+        let actual: (bool, bool, bool) = (
+            escaped_pet_accepts("3.0.3", &json!({"slash": "s", "tilde": 1})),
+            escaped_pet_accepts("3.0.3", &json!({"slash": 1})),
+            escaped_pet_accepts("3.0.3", &json!({"tilde": "t"})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn escaped_component_refs_resolve_under_31() {
+        let expected: (bool, bool, bool) = (true, false, false);
+        let actual: (bool, bool, bool) = (
+            escaped_pet_accepts("3.1.0", &json!({"slash": "s", "tilde": 1})),
+            escaped_pet_accepts("3.1.0", &json!({"slash": 1})),
+            escaped_pet_accepts("3.1.0", &json!({"tilde": "t"})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_into_components_parameters_is_a_parse_error() {
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::UnsupportedReference {
+                reference: "#/components/parameters/P/schema".to_string(),
+            })
+            .to_string(),
+        ];
+        let actual: Vec<String> = errors_of(
+            r##"{"openapi":"3.0.3","components":{"parameters":{"P":{"name":"p","in":"query","schema":{"type":"string"}}},"schemas":{"Pet":{"properties":{"p":{"$ref":"#/components/parameters/P/schema"}}}}}}"##,
+            &openapi(None),
+        );
         assert_eq!(expected, actual);
     }
 }

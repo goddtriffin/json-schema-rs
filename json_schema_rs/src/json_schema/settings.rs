@@ -35,6 +35,19 @@ pub enum MetaschemaCheck {
     Validate,
 }
 
+/// What kind of document a schema input is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputFormat {
+    /// A JSON Schema document.
+    #[default]
+    JsonSchema,
+    /// An `OpenAPI` 3.x document (an object with an `openapi` version string). Its
+    /// `components/schemas` are read as the definitions of a JSON Schema document in the draft
+    /// the `OpenAPI` version uses: `OpenAPI` 3.0's Schema Object as draft 4, with `nullable`, and
+    /// `OpenAPI` 3.1 and 3.2 as Draft 2020-12 (DESIGN.md, *`OpenAPI` input*).
+    OpenApi,
+}
+
 /// Settings that affect how JSON Schema definitions are ingested (parsed).
 ///
 /// [`Default`] follows each document's `$schema` (Draft 2020-12 when absent) with no overrides.
@@ -100,6 +113,20 @@ pub struct JsonSchemaSettings {
 
     /// Whether a document is checked against its draft's metaschema.
     pub metaschema_check: MetaschemaCheck,
+
+    /// What kind of document the input is. [`InputFormat::JsonSchema`] (default) reads it as
+    /// JSON Schema; [`InputFormat::OpenApi`] reads an `OpenAPI` 3.x document's
+    /// `components/schemas`. Documents a `$ref` loads are always read as JSON Schema.
+    pub input_format: InputFormat,
+
+    /// Under [`InputFormat::OpenApi`], the name of the `components/schemas` entry the document's
+    /// root validates against (`Some("Pet")`). `None` (default): the root accepts any value, and
+    /// only the components are types. Parsing fails with
+    /// [`OpenApiError::UnknownSchema`](super::error::OpenApiError::UnknownSchema) when no entry
+    /// has the name, and with
+    /// [`OpenApiError::SchemaWithoutOpenApi`](super::error::OpenApiError::SchemaWithoutOpenApi)
+    /// under [`InputFormat::JsonSchema`].
+    pub openapi_schema: Option<String>,
 }
 
 /// Builder for [`JsonSchemaSettings`].
@@ -116,6 +143,8 @@ pub struct JsonSchemaSettingsBuilder {
     ref_siblings: Option<RefSiblings>,
     unknown_schema_uri: Option<UnknownSchemaUri>,
     metaschema_check: Option<MetaschemaCheck>,
+    input_format: Option<InputFormat>,
+    openapi_schema: Option<String>,
 }
 
 impl JsonSchemaSettingsBuilder {
@@ -211,6 +240,22 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
+    /// Read the input as JSON Schema or as an `OpenAPI` 3.x document (default:
+    /// [`InputFormat::JsonSchema`]; see [`JsonSchemaSettings::input_format`]).
+    #[must_use]
+    pub fn input_format(mut self, value: InputFormat) -> Self {
+        self.input_format = Some(value);
+        self
+    }
+
+    /// Validate an `OpenAPI` document's root against its `components/schemas` entry `name` (see
+    /// [`JsonSchemaSettings::openapi_schema`]).
+    #[must_use]
+    pub fn openapi_schema(mut self, name: impl Into<String>) -> Self {
+        self.openapi_schema = Some(name.into());
+        self
+    }
+
     /// Build the settings. Any option not set uses its per-option default.
     #[must_use]
     pub fn build(self) -> JsonSchemaSettings {
@@ -226,6 +271,8 @@ impl JsonSchemaSettingsBuilder {
             ref_siblings: self.ref_siblings,
             unknown_schema_uri: self.unknown_schema_uri.unwrap_or_default(),
             metaschema_check: self.metaschema_check.unwrap_or_default(),
+            input_format: self.input_format.unwrap_or_default(),
+            openapi_schema: self.openapi_schema,
         }
     }
 }
@@ -311,6 +358,8 @@ impl JsonSchemaSettings {
             ref_siblings: dialect.ref_siblings,
             unknown_schema_uri: UnknownSchemaUri::Fallback,
             metaschema_check: MetaschemaCheck::Skip,
+            input_format: InputFormat::JsonSchema,
+            openapi_schema: None,
         }
     }
 
@@ -386,7 +435,9 @@ pub(crate) fn resolve_dialect_for_uri(
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonSchemaSettings, MetaschemaCheck, UnknownSchemaUri, resolve_dialect};
+    use super::{
+        InputFormat, JsonSchemaSettings, MetaschemaCheck, UnknownSchemaUri, resolve_dialect,
+    };
     use crate::json_schema::SpecVersion;
     use crate::json_schema::dialect::{
         ContentMode, Dialect, DialectWarning, ExclusiveBounds, FormatMode, IntegerSemantics,
@@ -453,6 +504,8 @@ mod tests {
             ref_siblings: Some(RefSiblings::Ignored),
             unknown_schema_uri: UnknownSchemaUri::Reject,
             metaschema_check: MetaschemaCheck::Validate,
+            input_format: InputFormat::OpenApi,
+            openapi_schema: Some("Pet".to_string()),
         };
         let actual: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -466,6 +519,8 @@ mod tests {
             .ref_siblings(RefSiblings::Ignored)
             .unknown_schema_uri(UnknownSchemaUri::Reject)
             .metaschema_check(MetaschemaCheck::Validate)
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Pet")
             .build();
         assert_eq!(expected, actual);
     }

@@ -64,7 +64,7 @@
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
 //! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
 //! (`crates` for `external_crate`). A flag takes `true` / `false`, an enum its variant name and
-//! `root_name`, `crate_path` and `macro_crate_path` a string. The others take:
+//! `root_name`, `crate_path`, `macro_crate_path` and `openapi_schema` a string. The others take:
 //!
 //! - `extra_derives`: a list of derive paths, `[Hash, schemars::JsonSchema]`;
 //! - `extra_attrs`: a list of attributes, each the text inside `#[...]`, `[non_exhaustive]`;
@@ -81,6 +81,10 @@
 //!     forced_spec_version = Draft07,
 //! );
 //! ```
+//!
+//! `input_format = OpenApi` reads an `OpenAPI` 3.x document (`openapi_schema` names the root
+//! component). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
+//! JSON first.
 //!
 //! A setting left out keeps the builder's default. An unknown setting, an unknown or ill-typed
 //! value, a repeated setting, and `unique_items = IndexSet` or `map_type = IndexMap` without this

@@ -5,7 +5,9 @@ use super::CliFailure;
 use super::retrieval::CliRetriever;
 use super::stderr::write_stderr_line;
 use super::utils::{display_schema_path, print_dialect_warnings, read_schema_from_path};
-use json_schema_rs::{JsonSchemaSettings, Registry, RegistryBuilder, Schema, file_uri};
+use json_schema_rs::{
+    InputFormat, JsonSchemaSettings, Registry, RegistryBuilder, Schema, file_uri,
+};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -65,12 +67,16 @@ pub(crate) fn read_documents(
             .map_err(|e| report(path, &e))
             .ok()
     });
+    // Resources are JSON Schema, like the documents a `$ref` loads, whatever the schema is read as.
+    let mut resource_settings: JsonSchemaSettings = settings.clone();
+    resource_settings.input_format = InputFormat::JsonSchema;
+    resource_settings.openapi_schema = None;
     let mut resources: Vec<Document> = Vec::with_capacity(resource_paths.len());
     for path in resource_paths {
         let document: Result<Document, String> = if path.as_os_str() == "-" {
             Err("a resource must be a file; stdin (\"-\") is not accepted".to_string())
         } else {
-            read_document(path, settings)
+            read_document(path, &resource_settings)
         };
         match document {
             Ok(document) => resources.push(document),
