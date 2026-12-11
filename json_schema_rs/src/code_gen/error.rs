@@ -52,7 +52,12 @@ pub enum CodeGenError {
     /// exactly: an integer beyond `i64` / `u64` that is not an exact `f64`, a decimal with more
     /// precision than an `f64`, or one beyond its range. Only `arbitrary-precision` keeps such a
     /// number as written; without it, it is already the nearest `f64` when the schema is read.
-    InexactNumber { number: String },
+    /// `location` is the URI of the number in its schema (`json-schema:///#/properties/p/enum/1`),
+    /// when it has one.
+    InexactNumber {
+        number: String,
+        location: Option<String>,
+    },
 }
 
 impl fmt::Display for CodeGenError {
@@ -73,10 +78,16 @@ impl fmt::Display for CodeGenError {
             CodeGenError::Customization(problems) => {
                 write!(f, "the settings cannot be applied: {}", problems.join("; "))
             }
-            CodeGenError::InexactNumber { number } => write!(
-                f,
-                "the enum / const value {number} has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64"
-            ),
+            CodeGenError::InexactNumber { number, location } => {
+                write!(f, "the enum / const value {number}")?;
+                if let Some(location) = location {
+                    write!(f, " at {location}")?;
+                }
+                write!(
+                    f,
+                    " has no exact Rust literal: generated code holds a number as an i64, a u64 or a finite f64"
+                )
+            }
             CodeGenError::SelfValidation(e) => {
                 write!(
                     f,

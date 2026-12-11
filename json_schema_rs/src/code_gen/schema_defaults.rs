@@ -54,7 +54,8 @@ pub(crate) fn schema_defaults(
         .collect()
 }
 
-/// The annotations of item `id`: a named item's own, or its newtype's.
+/// The annotations of item `id`: a named item's own, or its newtype's. (A recursive newtype's
+/// array or map node holds its `default` itself.)
 fn annotations(graph: &TypeGraph, id: TypeId) -> Option<&Annotations> {
     match graph.node(id) {
         TypeNode::Object(o) => Some(&o.annotations),
@@ -71,10 +72,11 @@ fn annotations(graph: &TypeGraph, id: TypeId) -> Option<&Annotations> {
 /// default"), so the other defaults still make one.
 fn candidate(graph: &TypeGraph, id: TypeId) -> Option<Value> {
     let usable = |ty: TypeId, value: &Value| !value.is_null() || fits(graph, ty, value, 0);
-    if let Some(value) = annotations(graph, id)
-        .and_then(|a| a.default.as_ref())
-        .filter(|value| usable(id, value))
-    {
+    let own: Option<&Value> = match graph.node(id) {
+        TypeNode::Array { default, .. } | TypeNode::Map { default, .. } => default.as_ref(),
+        _ => annotations(graph, id).and_then(|a| a.default.as_ref()),
+    };
+    if let Some(value) = own.filter(|value| usable(id, value)) {
         return Some(value.clone());
     }
     let TypeNode::Object(object) = graph.node(id) else {
@@ -122,7 +124,7 @@ fn fits(graph: &TypeGraph, id: TypeId, value: &Value, depth: usize) -> bool {
         TypeNode::Array { items, .. } => value
             .as_array()
             .is_some_and(|values| values.iter().all(|v| deeper(*items, v))),
-        TypeNode::Map { values } => value
+        TypeNode::Map { values, .. } => value
             .as_object()
             .is_some_and(|map| map.values().all(|v| deeper(*values, v))),
         TypeNode::Option(inner) => value.is_null() || deeper(*inner, value),

@@ -760,6 +760,44 @@ impl<'r> Builder<'_, 'r> {
         Ok(id)
     }
 
+    /// Where `flat` writes the `enum` / `const` number whose text is `number`, as a URI with the
+    /// JSON Pointer to the number itself (`json-schema:///#/properties/p/enum/1`): the first
+    /// conjunct that holds it. `None` when only a conjunct without a location ([`BUILT`]) does.
+    fn number_location(&self, flat: &Flat<'r>, number: &str) -> Option<String> {
+        for c in &flat.conjuncts {
+            let s: &'r JsonSchema = c.schema;
+            let keywords = [
+                (
+                    "enum",
+                    s.enum_values.as_ref().map(|v| Value::Array(v.clone())),
+                ),
+                (
+                    "const",
+                    const_in(s, self.registry.dialect(c.scope)).cloned(),
+                ),
+            ];
+            for (keyword, value) in keywords {
+                let Some(value) = value else { continue };
+                let Some(path) = number_path(&value, number) else {
+                    continue;
+                };
+                let Ok(pointer) = JsonPointer::try_from(c.pointer.as_str()) else {
+                    continue;
+                };
+                let segments: Vec<String> = pointer
+                    .segments()
+                    .map(str::to_string)
+                    .chain(std::iter::once(keyword.to_string()))
+                    .chain(path)
+                    .collect();
+                if let Some(uri) = self.registry.location_uri(c.scope, &segments) {
+                    return Some(uri);
+                }
+            }
+        }
+        None
+    }
+
     /// The schema locations an instance of `flat`'s node must satisfy (see
     /// [`ValidationTarget`]). A conjunct reached directly through `$ref`, `allOf` (or a one-entry
     /// `anyOf` / `oneOf` flattened into the conjunction) from an earlier conjunct is left out:
@@ -1400,7 +1438,10 @@ impl<'r> Builder<'_, 'r> {
             if nullable {
                 return Ok(TypeNode::Null);
             }
-            return value_enum(values, annotations);
+            return value_enum(values, annotations).map_err(|number: String| {
+                let location: Option<String> = self.number_location(flat, &number);
+                CodeGenError::InexactNumber { number, location }
+            });
         }
         let types: TypeSet = facts.types;
         if types.is_empty() {
@@ -1450,35 +1491,45 @@ impl<'r> Builder<'_, 'r> {
                 format: self.string_format(flat, &facts),
                 constraints: facts.string_constraints.clone(),
             },
-            JsonType::Array => {
-                let items: TypeId = if facts.items.is_empty() {
-                    self.any()
-                } else {
-                    let conjuncts: Vec<Conjunct<'r>> = facts.items.clone();
-                    let pointer: String = conjuncts[0].pointer.clone();
-                    self.request(
-                        Request {
-                            conjuncts,
-                            mask: all_types(),
-                        },
-                        &Context {
-                            schema_index: self.schema_index,
-                            origin: pointer,
-                            key_name: context.key_name.as_deref().map(singular),
-                            parent: context.parent.clone(),
-                            is_root: false,
-                        },
-                    )?
-                };
-                TypeNode::Array {
-                    items,
-                    unique: facts.unique_items,
-                    constraints: facts.array_constraints.clone(),
-                }
-            }
+            JsonType::Array => self.build_array(&facts, context, &annotations)?,
             JsonType::Object => self.build_object(flat, &facts, context, annotations)?,
         };
         Ok(node)
+    }
+
+    /// The array node of `facts`: its items' node (any value when nothing constrains them),
+    /// `uniqueItems`, its other constraints, and its `default`.
+    fn build_array(
+        &mut self,
+        facts: &Facts<'r>,
+        context: &Context,
+        annotations: &Annotations,
+    ) -> CodeGenResult<TypeNode> {
+        let items: TypeId = if facts.items.is_empty() {
+            self.any()
+        } else {
+            let conjuncts: Vec<Conjunct<'r>> = facts.items.clone();
+            let pointer: String = conjuncts[0].pointer.clone();
+            self.request(
+                Request {
+                    conjuncts,
+                    mask: all_types(),
+                },
+                &Context {
+                    schema_index: self.schema_index,
+                    origin: pointer,
+                    key_name: context.key_name.as_deref().map(singular),
+                    parent: context.parent.clone(),
+                    is_root: false,
+                },
+            )?
+        };
+        Ok(TypeNode::Array {
+            items,
+            unique: facts.unique_items,
+            constraints: facts.array_constraints.clone(),
+            default: annotations.default.clone(),
+        })
     }
 
     /// The node of a conjunction holding a union: the union held whole beside the object's
@@ -1746,7 +1797,10 @@ impl<'r> Builder<'_, 'r> {
                 Some(values) => values,
                 None => self.any(),
             };
-            return Ok(TypeNode::Map { values });
+            return Ok(TypeNode::Map {
+                values,
+                default: annotations.default,
+            });
         }
         Ok(TypeNode::Object(ObjectNode {
             fields,
@@ -3078,16 +3132,14 @@ fn dedup_values(values: Vec<Value>) -> Vec<Value> {
 ///
 /// # Errors
 ///
-/// [`CodeGenError::InexactNumber`] for the first number that has none.
-fn value_enum(values: Vec<Value>, annotations: Annotations) -> CodeGenResult<TypeNode> {
+/// The text of the first number that has none.
+fn value_enum(values: Vec<Value>, annotations: Annotations) -> Result<TypeNode, String> {
     let mut stack: Vec<&Value> = values.iter().collect();
     while let Some(value) = stack.pop() {
         match value {
             Value::Number(n) => {
                 if crate::code_gen::rust_backend::number_literal(n).is_none() {
-                    return Err(CodeGenError::InexactNumber {
-                        number: n.to_string(),
-                    });
+                    return Err(n.to_string());
                 }
             }
             Value::Array(items) => stack.extend(items),
@@ -3099,6 +3151,24 @@ fn value_enum(values: Vec<Value>, annotations: Annotations) -> CodeGenResult<Typ
         values: sort_values(values),
         annotations,
     }))
+}
+
+/// The JSON Pointer segments, within `value`, of the first number whose text is `number`.
+fn number_path(value: &Value, number: &str) -> Option<Vec<String>> {
+    match value {
+        Value::Number(n) => (n.to_string() == number).then(Vec::new),
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+            let mut path: Vec<String> = number_path(item, number)?;
+            path.insert(0, i.to_string());
+            Some(path)
+        }),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            let mut path: Vec<String> = number_path(item, number)?;
+            path.insert(0, key.clone());
+            Some(path)
+        }),
+        Value::Null | Value::Bool(_) | Value::String(_) => None,
+    }
 }
 
 /// Enum values in their fixed order: strings alphabetically when all are strings, otherwise by

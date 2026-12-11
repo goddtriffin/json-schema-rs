@@ -1388,7 +1388,8 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
     With `arbitrary-precision` a number keeps its text, and one that no `i64`, `u64` or finite `f64` holds
     exactly (`2^64 + 1`, `0.10000000000000000001`, `1e400`) fails generation with
     `CodeGenError::InexactNumber` rather than change value: generated code compares through the user's
-    `serde_json`, which may not have the feature.
+    `serde_json`, which may not have the feature. The error names the number's location as a URI with a
+    JSON Pointer to it (`json-schema:///#/properties/p/enum/1`).
   - `null` among other values makes the enum `Option<Enum>`; no values is an enum with no variants.
   - Variant names avoid clippy's `enum_variant_names` (see [Lint-clean output](#lint-clean-output)).
   - A union whose branches are string enums becomes one string enum (see [anyOf](#anyof)).
@@ -2182,7 +2183,9 @@ deserialize → serialize round trip writes back exactly the keys the instance h
 - The default is exposed as a `<field>_or_default()` accessor (for a scalar default that fits the type)
   and as `#[json_schema(default = ...)]` for a string, number or boolean default, which schema
   generation reads back. A `null`, array or object default has neither: there is no attribute literal
-  for it. `schema_defaults` adds an `impl Default` built from the defaults.
+  for it. `schema_defaults` adds an `impl Default` built from the defaults, to every struct, enum,
+  union and newtype whose schema (or, for a struct, a property) has one, recursive array and map
+  newtypes (`struct A(pub Vec<A>)`) included.
 - **Rejected: materializing the default** (`#[serde(default = "fn")]`): every defaulted option would be
   written back out, so `{"tabWidth": 4}` would come back as a different instance, and a required field's
   absence (an invalid instance) would be accepted. typify, go-jsonschema, jsonschema2pojo, NJsonSchema,
@@ -2865,21 +2868,26 @@ Run in this order, each for a reason the next one needs:
 2. **`order_variants`.** Integers come before numbers in every union, since serde tries untagged variants in
    order.
 3. **`dedup`** (see *Deduplication*).
-4. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
+4. **`name_option_inners`.** A nullable definition (`{"anyOf": [X, {"type": "null"}]}`) is an `Option` node
+   holding the definition's key and title; the node for `X` comes from `X`'s own location, which proposes no
+   name. When it has none of its own, it takes the `Option`'s proposals, so it is named after the key as
+   `"type": ["object", "null"]` is, not `Unnamed`. A node that proposes a name keeps it, so a `$ref` branch
+   keeps its target's name.
+5. **`name_container_cycles`.** A cycle with no struct, enum or union (an array or map of itself,
    `{"items": {"$ref": "#"}}`) has no Rust type, since `type A = Vec<A>` is not valid Rust. One node of each such
    cycle becomes a recursive newtype, `pub struct A(pub Vec<A>);` (`#[serde(transparent)]`, so the JSON is
    unchanged; with an entry, it validates itself like a root newtype). A depth-first walk over unnamed nodes names
    the node at each back-edge, below any `Option` / `Box` (a nullable definition is `Option<A>` with
    `A(Vec<Option<A>>)`), and gives it those wrappers' name proposals. Every cycle holds a back-edge, and each
    node is visited once. Every later step stops at named nodes, so this keeps them finite.
-5. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
+6. **`break_cycles`.** Boxes each back-edge of by-value containment only (struct fields and union variants,
    through `Option`); `Vec`, maps and `Box` already give indirection. It starts from each root, then its
    definitions, so the same edges are boxed on every run.
-6. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
+7. **`in_place_loops`.** Marks the unions on an in-place loop: the members of each strongly connected component
    with a cycle, over the edges from a union to the unions its variants are (through `Option` and `Box`; a
    struct's fields and an array's items are other values). Only these unions guard their reads against an
    in-place loop (see *Self-validating types*).
-7. **`box_large_values`** (see *Large values are boxed*).
+8. **`box_large_values`** (see *Large values are boxed*).
 
 **Deduplication.** Structurally identical named types merge, within a schema and across schemas, unless
 `DedupeMode::Disabled`. The pass refines a partition (start with classes by own content, split by children's

@@ -18,7 +18,8 @@
 //! Every pass is iterative (explicit stacks and work lists).
 
 use super::{
-    Annotations, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget, scalar_json_type,
+    Annotations, NameProposal, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget,
+    scalar_json_type,
 };
 use crate::code_gen::settings::DedupeMode;
 use crate::json_schema::JsonType;
@@ -357,6 +358,32 @@ fn branch_target(graph: &TypeGraph, mut id: TypeId) -> Option<ValidationTarget> 
             TypeNode::Option(inner) | TypeNode::Box(inner) => id = *inner,
             _ => return None,
         }
+    }
+}
+
+/// Gives the node inside each `Option` (a nullable `anyOf` / `oneOf`: `[X, {"type": "null"}]`)
+/// the `Option`'s name proposals when it has none of its own. The definition key and title of a
+/// nullable definition sit on the `Option` node, since the union's schema is the definition; the
+/// branch `X` is requested from its own location, which proposes no name, so without this the
+/// type it names would be `Unnamed`. A node that proposes a name keeps only its own, so a `$ref`
+/// branch keeps its target's name.
+pub(crate) fn name_option_inners(graph: &mut TypeGraph) {
+    let usable = |proposals: &[NameProposal]| {
+        proposals
+            .iter()
+            .any(|p| p.text.chars().any(char::is_alphanumeric))
+    };
+    let unnamed: Vec<bool> = graph.proposals.iter().map(|p| !usable(p)).collect();
+    for i in 0..graph.nodes.len() {
+        let TypeNode::Option(inner) = graph.nodes[i] else {
+            continue;
+        };
+        let target: TypeId = graph.peel(inner);
+        if target.index() == i || !unnamed[target.index()] {
+            continue;
+        }
+        let proposals: Vec<NameProposal> = graph.proposals[i].clone();
+        graph.proposals[target.index()].extend(proposals);
     }
 }
 
