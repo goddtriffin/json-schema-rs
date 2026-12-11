@@ -357,34 +357,38 @@ struct OperationSchema {
     schema: Value,
 }
 
-/// The inline schemas of every operation in `paths` (a Paths Object), in document order: each
-/// path's `parameters`, then each operation's ([`METHODS`], then OAS 3.2's
-/// `additionalOperations`) parameters, request body and responses. Its words start with the
-/// operation's `operationId`, or the path and method when it has none: a request body's are
-/// `<operation> Request`, a response's `<operation> Response <status>`, an operation
-/// parameter's `<operation> <in> <name>`, and a path parameter's `<path> <in> <name>`. When a
-/// request body or response has a schema under more than one media type, each one's words end
-/// with its media type. A Reference Object (a request body, response or parameter that is a
-/// `$ref`) and a schema that is only a `$ref` (which already has a type) are skipped.
+/// The inline schemas of every operation in `paths` (a Paths Object). Object keys are read in
+/// sorted order (paths, `additionalOperations` methods, response statuses and media types), so
+/// the names are the same whether or not `serde_json`'s `preserve_order` feature is on; arrays
+/// (`parameters`) in their own order. Per path: its `parameters`, then each operation's
+/// ([`METHODS`], then OAS 3.2's `additionalOperations`) parameters, request body and responses.
+/// Its words start with the operation's `operationId`, or the path and method when it has none: a
+/// request body's are `<operation> Request`, a response's `<operation> Response <status>`, an
+/// operation parameter's `<operation> <in> <name>`, and a path parameter's `<path> <in> <name>`.
+/// A path parameter that every operation of its path overrides (a parameter with the same `name`
+/// and `in`, OAS 3.0.3 §4.7.10) is skipped. When a request body or response has a schema under
+/// more than one media type, each one's words end with its media type. A Reference Object (a
+/// path item, request body, response or parameter that is a `$ref`) and a schema that is only a
+/// `$ref` (which already has a type) are skipped.
 fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
     let mut found: Vec<OperationSchema> = Vec::new();
-    for (path, item) in paths {
+    for (path, item) in sorted(paths) {
         let Value::Object(mut item) = item else {
             continue;
         };
         let at_path: Vec<String> = vec!["paths".to_string(), path.clone()];
-        if let Some(Value::Array(parameters)) = item.remove("parameters") {
-            parameter_schemas(&path, parameters, &at_path, &mut found);
-        }
-        let mut operations: Vec<(String, Value, Vec<String>)> = Vec::new();
+        let mut operations: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
         for method in METHODS {
-            if let Some(operation) = item.remove(method) {
+            if let Some(Value::Object(operation)) = item.remove(method) {
                 let origin: Vec<String> = [at_path.as_slice(), &[method.to_string()]].concat();
                 operations.push((method.to_string(), operation, origin));
             }
         }
         if let Some(Value::Object(additional)) = item.remove("additionalOperations") {
-            for (method, operation) in additional {
+            for (method, operation) in sorted(additional) {
+                let Value::Object(operation) = operation else {
+                    continue;
+                };
                 let origin: Vec<String> = [
                     at_path.as_slice(),
                     &["additionalOperations".to_string(), method.clone()],
@@ -393,10 +397,24 @@ fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
                 operations.push((method, operation, origin));
             }
         }
-        for (method, operation, origin) in operations {
-            let Value::Object(mut operation) = operation else {
-                continue;
-            };
+        if let Some(Value::Array(parameters)) = item.remove("parameters") {
+            let overridden: Vec<BTreeSet<(String, String)>> = operations
+                .iter()
+                .map(|(_, operation, _)| parameter_keys(operation.get("parameters")))
+                .collect();
+            let parameters: Vec<Value> = parameters
+                .into_iter()
+                .map(|parameter| {
+                    let used: bool = parameter_key(&parameter).is_none_or(|key| {
+                        overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
+                    });
+                    // A skipped parameter keeps its index, so the others' origins stay right.
+                    if used { parameter } else { Value::Null }
+                })
+                .collect();
+            parameter_schemas(&path, parameters, &at_path, &mut found);
+        }
+        for (method, mut operation, origin) in operations {
             let name: String = match operation.get("operationId") {
                 Some(Value::String(id)) if !id.is_empty() => id.clone(),
                 _ => format!("{path} {method}"),
@@ -409,7 +427,7 @@ fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
                 content_schemas(&format!("{name} Request"), body, &at, &mut found);
             }
             if let Some(Value::Object(responses)) = operation.remove("responses") {
-                for (status, response) in responses {
+                for (status, response) in sorted(responses) {
                     let at: Vec<String> = [
                         origin.as_slice(),
                         &["responses".to_string(), status.clone()],
@@ -426,6 +444,29 @@ fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
         }
     }
     found
+}
+
+/// `map`'s entries in sorted key order, whatever order `map` keeps them in.
+fn sorted(map: Map<String, Value>) -> BTreeMap<String, Value> {
+    map.into_iter().collect()
+}
+
+/// The `(name, in)` pair that identifies a Parameter Object, if it has both.
+fn parameter_key(parameter: &Value) -> Option<(String, String)> {
+    match (parameter.get("name"), parameter.get("in")) {
+        (Some(Value::String(name)), Some(Value::String(location))) => {
+            Some((name.clone(), location.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The `(name, in)` pairs of an operation's `parameters`.
+fn parameter_keys(parameters: Option<&Value>) -> BTreeSet<(String, String)> {
+    match parameters {
+        Some(Value::Array(parameters)) => parameters.iter().filter_map(parameter_key).collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// The schema of each Parameter Object in `parameters` (its `schema`, or the one in its
@@ -478,7 +519,7 @@ fn content_schemas(
     let Some(Value::Object(content)) = holder.remove("content") else {
         return;
     };
-    let with_schema: Vec<(String, Value)> = content
+    let with_schema: Vec<(String, Value)> = sorted(content)
         .into_iter()
         .filter_map(|(media_type, media)| match media {
             Value::Object(mut media) => media.remove("schema").map(|schema| (media_type, schema)),
@@ -561,13 +602,20 @@ fn pascal_case(words: &str) -> String {
 
 /// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
 /// `<name>3`, ... not in `taken` (component keys, their `PascalCase` forms and the names given so
-/// far), which it is added to. A component keeps its own name.
+/// far), which it is added to. After a name ending in a digit the number follows a `_`
+/// (`GetPetResponse200_2`), so it does not run into the status code. A component keeps its own
+/// name.
 fn unique_name(words: &str, taken: &mut BTreeSet<String>) -> String {
     let base: String = pascal_case(words);
+    let separator: &str = if base.ends_with(|c: char| c.is_ascii_digit()) {
+        "_"
+    } else {
+        ""
+    };
     let mut name: String = base.clone();
     let mut number: usize = 2;
     while taken.contains(&name) {
-        name = format!("{base}{number}");
+        name = format!("{base}{separator}{number}");
         number += 1;
     }
     taken.insert(name.clone());
@@ -884,7 +932,7 @@ mod tests {
     use crate::json_schema::settings::{
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use std::collections::BTreeSet;
 
     fn openapi() -> JsonSchemaSettings {
@@ -2132,11 +2180,17 @@ mod tests {
                 "CreatePetRequest2".to_string(),
                 "CreatePetRequest3".to_string(),
                 "PetGet".to_string(),
+                "GetPetResponse200".to_string(),
+                "GetPetResponse200_2".to_string(),
+                "GetPetResponse200_3".to_string(),
             ],
             [
                 "CreatePetRequest",
                 "CreatePetRequest2",
                 "CreatePetRequest3",
+                "GetPetResponse200",
+                "GetPetResponse200_2",
+                "GetPetResponse200_3",
                 "PetGet",
             ]
             .into_iter()
@@ -2144,10 +2198,17 @@ mod tests {
             .collect(),
         );
         let mut taken: BTreeSet<String> = BTreeSet::from(["CreatePetRequest".to_string()]);
-        let names: Vec<String> = ["createPet Request", "createPet Request", "/pet get"]
-            .into_iter()
-            .map(|words| unique_name(words, &mut taken))
-            .collect();
+        let names: Vec<String> = [
+            "createPet Request",
+            "createPet Request",
+            "/pet get",
+            "getPet Response 200",
+            "getPet Response 200",
+            "getPet Response 200",
+        ]
+        .into_iter()
+        .map(|words| unique_name(words, &mut taken))
+        .collect();
         let actual: (Vec<String>, BTreeSet<String>) = (names, taken);
         assert_eq!(expected, actual);
     }
@@ -2194,6 +2255,143 @@ mod tests {
                 }}},
             }),
             "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_schemas_are_numbered_in_sorted_path_order() {
+        // `/b` is inserted first; the numbers follow the sorted keys, so they are the same with
+        // or without `serde_json/preserve_order`.
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "CreatePetRequest": {"type": "integer"},
+            "CreatePetRequest2": {"type": "string"},
+            "CreatePetResponse200": {"type": "boolean"},
+            "CreatePetResponse500": {"type": "null"},
+        });
+        let operation = |schema: Value| -> Value {
+            json!({"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+            }})
+        };
+        let mut paths: Map<String, Value> = Map::new();
+        paths.insert("/b".to_string(), operation(json!({"type": "string"})));
+        let mut responses: Map<String, Value> = Map::new();
+        responses.insert(
+            "500".to_string(),
+            json!({"content": {"application/json": {"schema": {"type": "null"}}}}),
+        );
+        responses.insert(
+            "200".to_string(),
+            json!({"content": {"application/json": {"schema": {"type": "boolean"}}}}),
+        );
+        let mut a: Value = operation(json!({"type": "integer"}));
+        a["post"]["responses"] = Value::Object(responses);
+        paths.insert("/a".to_string(), a);
+        let actual: Value = operation_definitions(pets_30(&Value::Object(paths)), "definitions");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_item_reference_adds_no_operation_schema() {
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"$ref": "#/components/pathItems/Pets"}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn number_after_a_digit_follows_an_underscore() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "GetPetResponse200": {"type": "string"},
+            "GetPetResponse200_2": {"type": "integer"},
+            "GetPetRequest": {"type": "boolean"},
+            "GetPetRequest2": {"type": "null"},
+        });
+        let get = |response: Value, body: Value| -> Value {
+            json!({"get": {
+                "operationId": "getPet",
+                "requestBody": {"content": {"application/json": {"schema": body}}},
+                "responses": {"200": {"content": {"application/json": {"schema": response}}}},
+            }})
+        };
+        let actual: Value = operation_definitions(
+            pets_30(&json!({
+                "/a": get(json!({"type": "string"}), json!({"type": "boolean"})),
+                "/b": get(json!({"type": "integer"}), json!({"type": "null"})),
+            })),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn overridden_path_parameter_adds_no_type_for_its_operations() {
+        // The path `petId` is overridden by every operation of `/pets/{petId}`, so only theirs
+        // remain; the query `petId` (another `in`) is not; `trace` is overridden by `get` only
+        // (`put`'s Reference Object overrides nothing known), so `put` still uses it.
+        let expected: (Value, Vec<String>) = (
+            json!({
+                "Pet": {"type": "object"},
+                "PetsPetIdHeaderTrace": {"type": "string"},
+                "PetsPetIdQueryPetId": {"type": "array"},
+                "GetPetPathPetId": {"type": "integer"},
+                "GetPetHeaderTrace": {"type": "boolean"},
+                "UpdatePetPathPetId": {"type": "number"},
+            }),
+            ["paths", "/pets/{petId}", "parameters", "1", "schema"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        let converted = to_json_schema(
+            pets_30(&json!({"/pets/{petId}": {
+                "parameters": [
+                    {"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}},
+                    {"name": "trace", "in": "header", "schema": {"type": "string"}},
+                    {"name": "petId", "in": "query", "schema": {"type": "array"}},
+                ],
+                "get": {
+                    "operationId": "getPet",
+                    "parameters": [
+                        {"name": "petId", "in": "path", "required": true, "schema": {"type": "integer"}},
+                        {"name": "trace", "in": "header", "schema": {"type": "boolean"}},
+                    ],
+                },
+                "put": {
+                    "operationId": "updatePet",
+                    "parameters": [
+                        {"name": "petId", "in": "path", "required": true, "schema": {"type": "number"}},
+                        {"$ref": "#/components/parameters/Trace"},
+                    ],
+                },
+            }})),
+            &included(),
+        )
+        .expect("convert");
+        let actual: (Value, Vec<String>) = (
+            converted.document["definitions"].clone(),
+            converted.locations.origins["PetsPetIdHeaderTrace"].clone(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_parameter_of_a_path_without_operations_is_kept() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "PetsPetIdPathPetId": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets/{petId}": {"parameters": [
+                {"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}},
+            ]}})),
+            "definitions",
         );
         assert_eq!(expected, actual);
     }

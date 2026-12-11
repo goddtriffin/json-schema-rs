@@ -377,9 +377,16 @@ validation and codegen then see only JSON Schema.
   | a body with several media types | `createPet Request application/json` | `CreatePetRequestApplicationJson` |
 
   The media type is added only when more than one media type of that body has a schema. A name already
-  taken (by a component key, its sanitized form, or an earlier operation schema) gets `2`, `3`, ...;
-  components always keep their own names. A schema that is only a `$ref` adds nothing (it already names a
-  type), nor does a Reference Object (a parameter, body or response that is a `$ref`). Response headers,
+  taken (by a component key, its sanitized form, or an earlier operation schema) gets `2`, `3`, ...
+  (`CreatePetRequest2`), after a `_` when the name ends in a digit (`GetPetResponse200_2`; codegen keeps
+  an `_` between two digits in a type name); components always keep their own names. "Earlier" is a
+  fixed order: paths, response statuses, media types and `additionalOperations` methods by sorted key
+  (not as written, so the numbers do not change with `serde_json/preserve_order`), `parameters` as
+  listed, and per path its parameters, then each operation in the method order above. A path-level
+  parameter that every operation of its path overrides (one with the same `name` and `in`) adds nothing;
+  one that some operation still uses keeps its type. A schema that is only a `$ref` adds nothing (it
+  already names a type), nor does a Reference Object (a path item, parameter, body or response that is a
+  `$ref`, such as `"/pets": {"$ref": "#/components/pathItems/Pets"}`). Response headers,
   callbacks and webhooks are not read. A `paths` that is not an object is `OpenApiError::InvalidPaths`;
   naming the setting under JSON Schema input is `OpenApiError::OperationSchemasWithoutOpenApi`.
   `openapi_schema` can name a hoisted schema (`CreatePetRequest`).

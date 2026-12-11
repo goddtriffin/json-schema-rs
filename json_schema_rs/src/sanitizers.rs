@@ -219,10 +219,29 @@ pub(crate) fn unique_idents(bases: &[String]) -> Vec<String> {
 }
 
 /// Sanitizes a struct (or enum) name to a Rust type identifier: [`to_pascal_case`], then `Self`
-/// (the only `PascalCase` keyword) becomes `Self_`.
+/// (the only `PascalCase` keyword) becomes `Self_`. An `_` between two ASCII digits is kept
+/// (`GetPetResponse200_2`, not `GetPetResponse2002`): rustc's `non_camel_case_types` allows it,
+/// and the digits on each side stay apart.
 #[must_use]
 pub fn sanitize_struct_name(s: &str) -> String {
-    let pascal = to_pascal_case(s);
+    let characters: Vec<char> = s.chars().collect();
+    let mut pieces: Vec<String> = vec![String::new()];
+    for (index, &character) in characters.iter().enumerate() {
+        let between_digits: bool = character == '_'
+            && index > 0
+            && characters[index - 1].is_ascii_digit()
+            && characters.get(index + 1).is_some_and(char::is_ascii_digit);
+        if between_digits {
+            pieces.push(String::new());
+        } else if let Some(piece) = pieces.last_mut() {
+            piece.push(character);
+        }
+    }
+    let mut pascal: String = to_pascal_case(&pieces[0]);
+    for piece in &pieces[1..] {
+        pascal.push('_');
+        pascal.push_str(&piece.to_pascal_case());
+    }
     let pascal = if pascal.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("N{pascal}")
     } else {
@@ -1012,6 +1031,22 @@ mod tests {
     fn sanitize_struct_name_leading_digit() {
         let expected = "N123";
         let actual = sanitize_struct_name("123");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn sanitize_struct_name_keeps_underscore_between_digits() {
+        let expected: Vec<&str> = vec!["GetPetResponse200_2", "N1_2", "V12", "Item2Name", "A1B2"];
+        let actual: Vec<String> = [
+            "GetPetResponse200_2",
+            "1_2",
+            "v1__2",
+            "item_2_name",
+            "a1_b2",
+        ]
+        .into_iter()
+        .map(sanitize_struct_name)
+        .collect();
         assert_eq!(expected, actual);
     }
 
