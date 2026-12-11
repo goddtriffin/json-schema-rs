@@ -63,18 +63,20 @@ pub enum NullableRef {
     AllowsNull,
 }
 
-/// Whether the schemas inside an `OpenAPI` document's operations (request bodies, responses and
-/// parameters under `paths`) become definitions of the converted document, and so types
-/// (DESIGN.md, *`OpenAPI` input*).
+/// Whether the schemas inside an `OpenAPI` document's operations (request bodies, responses,
+/// response headers and parameters under `paths`, their callbacks and 3.1+'s `webhooks`) become
+/// definitions of the converted document, and so types (DESIGN.md, *`OpenAPI` input*).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OperationSchemas {
     /// Only `components/schemas` is read; operations are ignored.
     #[default]
     Ignored,
-    /// Each inline schema of an operation's request body, responses and parameters also becomes
-    /// a definition, named after the operation's `operationId` (`CreatePetRequest`,
-    /// `GetPetResponse200`, `ListPetsQueryLimit`), or its path and method when it has none
-    /// (`PetsPostRequest`). A schema that is only a `$ref` is skipped: it already has a type.
+    /// Each inline schema of an operation's request body, responses, response headers and
+    /// parameters also becomes a definition, named after the operation's `operationId`
+    /// (`CreatePetRequest`, `GetPetResponse200`, `GetPetResponse200HeaderXRateLimit`,
+    /// `ListPetsQueryLimit`), or its path (a webhook's name) and method when it has none
+    /// (`PetsPostRequest`). A Reference Object (`{"$ref": "#/components/parameters/Limit"}`) reads
+    /// as the object it names. A schema that is only a `$ref` is skipped: it already has a type.
     Included,
 }
 
@@ -179,7 +181,8 @@ pub struct JsonSchemaSettings {
     pub openapi_nullable_ref: NullableRef,
 
     /// Under [`InputFormat::OpenApi`], whether the inline schemas of each operation's request
-    /// body, responses and parameters become definitions (and types) beside
+    /// body, responses, response headers and parameters (callbacks and webhooks included) become
+    /// definitions (and types) beside
     /// `components/schemas`. [`OperationSchemas::Ignored`] (default) reads `components/schemas`
     /// only. [`openapi_schema`](Self::openapi_schema) can name such a definition. Parsing fails
     /// with

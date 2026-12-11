@@ -129,7 +129,7 @@ fn jss_args() -> [Arg; 15] {
             .value_name("RULE")
             .value_parser(["ignored", "included"])
             .requires("jss-input-format")
-            .help("JSON Schema Settings: with --jss-input-format openapi, the inline schemas of each operation's request body, responses and parameters under paths are ignored, or also become types (included; named after the operationId, e.g. CreatePetRequest, GetPetResponse200) (default: ignored)"),
+            .help("JSON Schema Settings: with --jss-input-format openapi, the inline schemas of each operation's request body, responses, response headers and parameters under paths (callbacks included) and webhooks are ignored, or also become types (included; named after the operationId, e.g. CreatePetRequest, GetPetResponse200) (default: ignored)"),
     ]
 }
 

@@ -85,7 +85,7 @@
 //! `input_format = OpenApi` reads an `OpenAPI` 3.x document (`openapi_schema` names the root
 //! component; a path input is the document's own URI, `openapi_document_uri`, which is no
 //! setting). `openapi_operation_schemas = Included` also makes the inline schemas under `paths`
-//! types (`CreatePetRequest`, `GetPetResponse200`). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
+//! (callbacks included) and `webhooks` types (`CreatePetRequest`, `GetPetResponse200`). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
 //! JSON first.
 //!
 //! A setting left out keeps the builder's default. An unknown setting, an unknown or ill-typed

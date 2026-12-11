@@ -219,8 +219,8 @@ impl SchemaObject {
 /// `$defs` (3.1 and 3.2, Draft 2020-12), with each reference to them moved along: a
 /// `#/components/schemas/...` `$ref`, one that spells out the document's own URI
 /// ([`JsonSchemaSettings::openapi_document_uri`]), and each `discriminator.mapping` value naming
-/// a component. Under [`OperationSchemas::Included`], each inline schema of an operation joins
-/// them ([`operation_schemas`]). Under `OpenAPI` 3.0, `nullable: true` adds `"null"` to the `type` beside it
+/// a component. Under [`OperationSchemas::Included`], each inline schema of an operation (in
+/// `paths`, their callbacks and 3.1+'s `webhooks`) joins them ([`operation_schemas`]). Under `OpenAPI` 3.0, `nullable: true` adds `"null"` to the `type` beside it
 /// (and, under [`NullableRef::AllowsNull`], to a `$ref` or a lone `allOf` `$ref`), and
 /// `"type": "integer"` stays numeric (`1.0` is an integer) unless
 /// [`JsonSchemaSettings::integer_semantics`] says otherwise. The root validates against
@@ -269,15 +269,10 @@ pub(crate) fn to_json_schema(
             })
         })
         .transpose()?;
-    let mut schemas: Map<String, Value> = match document.remove("components") {
-        None => Map::new(),
-        Some(Value::Object(mut components)) => match components.remove("schemas") {
-            None => Map::new(),
-            Some(Value::Object(schemas)) => schemas,
-            Some(_) => return Err(OpenApiError::InvalidComponents),
-        },
-        Some(_) => return Err(OpenApiError::InvalidComponents),
-    };
+    // Reference Objects in `paths` resolve against the document as written.
+    let written: Option<Value> = (settings.openapi_operation_schemas == OperationSchemas::Included)
+        .then(|| Value::Object(document.clone()));
+    let mut schemas: Map<String, Value> = take_schemas(&mut document)?;
     let container: &'static str = schema_object.container();
     let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
@@ -290,8 +285,12 @@ pub(crate) fn to_json_schema(
     if rewrite.nullable_ref == NullableRef::AllowsNull {
         rewrite.null_components = rewrite.null_components(&schemas);
     }
-    if settings.openapi_operation_schemas == OperationSchemas::Included {
-        hoist_operation_schemas(document.remove("paths"), &mut schemas, &mut locations)?;
+    if let Some(written) = &written {
+        let references: References<'_> = References {
+            document: written,
+            rewrite: &rewrite,
+        };
+        hoist_operation_schemas(&mut document, &references, &mut schemas, &mut locations)?;
     }
     rewrite.schemas(&mut schemas)?;
     let mut root: Map<String, Value> = Map::new();
@@ -332,24 +331,52 @@ pub(crate) fn to_json_schema(
     })
 }
 
-/// Moves every inline schema under `paths` into `schemas` under a unique name, recording where
-/// each came from; components keep their names. A `paths` that is not an object is an error.
+/// `document`'s `components/schemas`, its `components` removed. A `components` or `schemas`
+/// that is not an object is an error.
+fn take_schemas(document: &mut Map<String, Value>) -> Result<Map<String, Value>, OpenApiError> {
+    match document.remove("components") {
+        None => Ok(Map::new()),
+        Some(Value::Object(mut components)) => match components.remove("schemas") {
+            None => Ok(Map::new()),
+            Some(Value::Object(schemas)) => Ok(schemas),
+            Some(_) => Err(OpenApiError::InvalidComponents),
+        },
+        Some(_) => Err(OpenApiError::InvalidComponents),
+    }
+}
+
+/// Moves every inline schema of an operation (under `document`'s `paths` and, `OpenAPI` 3.1 and
+/// 3.2, `webhooks`) into `schemas` under a unique name, recording where each came from;
+/// components keep their names. A `paths` or `webhooks` that is not an object is an error.
 fn hoist_operation_schemas(
-    paths: Option<Value>,
+    document: &mut Map<String, Value>,
+    references: &References<'_>,
     schemas: &mut Map<String, Value>,
     locations: &mut Locations,
 ) -> Result<(), OpenApiError> {
-    let paths: Map<String, Value> = match paths {
-        None => return Ok(()),
+    // OAS 3.1 §4.8.1 added `webhooks`; 3.0 has none.
+    let webhooks: Option<Value> = match references.rewrite.schema_object {
+        SchemaObject::Draft04 => None,
+        SchemaObject::Draft202012 => document.remove("webhooks"),
+    };
+    let paths: Map<String, Value> = match document.remove("paths") {
+        None => Map::new(),
         Some(Value::Object(paths)) => paths,
         Some(_) => return Err(OpenApiError::InvalidPaths),
     };
-    let mut taken: BTreeSet<String> = schemas
-        .keys()
-        .flat_map(|name| [name.clone(), pascal_case(name)])
-        .collect();
-    for found in operation_schemas(paths) {
-        let name: String = unique_name(&found.words, &mut taken);
+    let webhooks: Map<String, Value> = match webhooks {
+        None => Map::new(),
+        Some(Value::Object(webhooks)) => webhooks,
+        Some(_) => return Err(OpenApiError::InvalidWebhooks),
+    };
+    let mut names: Names = Names::new(
+        schemas
+            .keys()
+            .flat_map(|name| [name.clone(), pascal_case(name)])
+            .collect(),
+    );
+    for found in operation_schemas(paths, webhooks, references)? {
+        let name: String = names.unique(&found.words);
         locations.origins.insert(name.clone(), found.origin);
         schemas.insert(name, found.schema);
     }
@@ -366,93 +393,170 @@ struct OperationSchema {
     schema: Value,
 }
 
-/// The inline schemas of every operation in `paths` (a Paths Object). Object keys are read in
-/// sorted order (paths, `additionalOperations` methods, response statuses and media types), so
-/// the names are the same whether or not `serde_json`'s `preserve_order` feature is on; arrays
-/// (`parameters`) in their own order. Per path: its `parameters`, then each operation's
-/// ([`METHODS`], then OAS 3.2's `additionalOperations`) parameters, request body and responses.
-/// Its words start with the operation's `operationId`, or the path and method when it has none: a
-/// request body's are `<operation> Request`, a response's `<operation> Response <status>`, an
-/// operation parameter's `<operation> <in> <name>`, and a path parameter's `<path> <in> <name>`.
-/// A path parameter that every operation of its path overrides (a parameter with the same `name`
-/// and `in`, OAS 3.0.3 §4.7.10) is skipped. When a request body or response has a schema under
-/// more than one media type, each one's words end with its media type. A Reference Object (a
-/// path item, request body, response or parameter that is a `$ref`) and a schema that is only a
-/// `$ref` (which already has a type) are skipped.
-fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
+/// A Path Item Object to read ([`operation_schemas`]), its `$ref` followed.
+struct PathItem {
+    /// The words its operations' names start with when they have no `operationId`: the path,
+    /// the webhook's name, or a callback's `<operation> <callback> <expression>`.
+    words: String,
+    /// Each field, with the pointer segments of the Path Item Object it was read from: the item's
+    /// own fields, then those of the item its `$ref` names that it lacks.
+    fields: BTreeMap<String, (Value, Vec<String>)>,
+    /// The local references (path items and callbacks) followed to reach it, so a callback that
+    /// leads back to one of them adds nothing.
+    ancestors: Vec<String>,
+}
+
+/// The inline schemas of every operation in `paths` (a Paths Object) and then `webhooks` (OAS
+/// 3.1+), each callback's operations right after the path item that holds them. Object keys are
+/// read in sorted order (paths, webhooks, `additionalOperations` methods, response statuses,
+/// media types, headers, callbacks and their expressions), so the names are the same whether or
+/// not `serde_json`'s `preserve_order` feature is on; arrays (`parameters`) in their own order.
+/// Per path item: its `parameters`, then each operation's ([`METHODS`], then OAS 3.2's
+/// `additionalOperations`) parameters, request body, responses (each one's content, then its
+/// headers) and callbacks. Its words start with the operation's `operationId`, or else the path
+/// item's words ([`PathItem::words`]) and the method: a request body's are `<operation> Request`,
+/// a response's `<operation> Response <status>`, a response header's `<operation> Response
+/// <status> header <name>`, an operation parameter's `<operation> <in> <name>`, and a path
+/// parameter's `<path> <in> <name>`. A path parameter that every operation of its path overrides
+/// (a parameter with the same `name` and `in`, OAS 3.0.3 §4.7.10) is skipped, and so is a
+/// `Content-Type` response header (OAS 3.0.3 §4.7.17). When a request body, response, parameter
+/// or header has a schema under more than one media type, each one's words end with its media
+/// type. A Reference Object (a path item, parameter, request body, response, header, callback or
+/// media type that is a `$ref`) reads as the object it names ([`References`]); a schema that is
+/// only a `$ref` (which already has a type) is skipped.
+///
+/// Each callback is read at most once, by where it is written in the document: a callback inside
+/// a path item, callback or operation that is reached again through another reference adds
+/// nothing the second time. So a document whose callbacks lead to the same component from two
+/// places is read in time polynomial in its size, not exponential in its depth.
+fn operation_schemas(
+    paths: Map<String, Value>,
+    webhooks: Map<String, Value>,
+    references: &References<'_>,
+) -> Result<Vec<OperationSchema>, OpenApiError> {
     let mut found: Vec<OperationSchema> = Vec::new();
-    for (path, item) in sorted(paths) {
-        let Value::Object(mut item) = item else {
-            continue;
+    // Read last first: webhooks go under the paths, each callback's items above its path item's.
+    let mut stack: Vec<PathItem> = Vec::new();
+    let mut read_callbacks: BTreeSet<Vec<String>> = BTreeSet::new();
+    for (container, items) in [("webhooks", webhooks), ("paths", paths)] {
+        let mut read: Vec<PathItem> = Vec::new();
+        for (key, item) in sorted(items) {
+            let origin: Vec<String> = vec![container.to_string(), key.clone()];
+            read.push(references.path_item(key, item, origin, &[])?);
+        }
+        stack.extend(read.into_iter().rev());
+    }
+    while let Some(item) = stack.pop() {
+        let callbacks: Vec<PathItem> =
+            path_item_schemas(item, references, &mut read_callbacks, &mut found)?;
+        stack.extend(callbacks.into_iter().rev());
+    }
+    Ok(found)
+}
+
+/// Adds the inline schemas of `item`'s operations to `found` ([`operation_schemas`]) and returns
+/// the path items of their callbacks not yet in `read_callbacks` (the pointer segments of each
+/// callback read so far, which it adds to).
+fn path_item_schemas(
+    item: PathItem,
+    references: &References<'_>,
+    read_callbacks: &mut BTreeSet<Vec<String>>,
+    found: &mut Vec<OperationSchema>,
+) -> Result<Vec<PathItem>, OpenApiError> {
+    let PathItem {
+        words: path,
+        mut fields,
+        ancestors,
+    } = item;
+    let mut operations: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
+    for method in METHODS {
+        if let Some((Value::Object(operation), at)) = fields.remove(method) {
+            let origin: Vec<String> = [at.as_slice(), &[method.to_string()]].concat();
+            operations.push((method.to_string(), operation, origin));
+        }
+    }
+    if let Some((Value::Object(additional), at)) = fields.remove("additionalOperations") {
+        for (method, operation) in sorted(additional) {
+            let Value::Object(operation) = operation else {
+                continue;
+            };
+            let origin: Vec<String> = [
+                at.as_slice(),
+                &["additionalOperations".to_string(), method.clone()],
+            ]
+            .concat();
+            operations.push((method, operation, origin));
+        }
+    }
+    if let Some((Value::Array(parameters), at)) = fields.remove("parameters") {
+        let overridden: Vec<BTreeSet<(String, String)>> = operations
+            .iter()
+            .map(|(_, operation, _)| references.parameter_keys(operation.get("parameters")))
+            .collect();
+        let parameters: Vec<Value> = parameters
+            .into_iter()
+            .map(|parameter| {
+                let used: bool = references.parameter_key(&parameter).is_none_or(|key| {
+                    overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
+                });
+                // A skipped parameter keeps its index, so the others' origins stay right.
+                if used { parameter } else { Value::Null }
+            })
+            .collect();
+        parameter_schemas(&path, parameters, &at, references, found)?;
+    }
+    let mut callbacks: Vec<PathItem> = Vec::new();
+    for (method, mut operation, origin) in operations {
+        let name: String = match operation.get("operationId") {
+            Some(Value::String(id)) if !id.is_empty() => id.clone(),
+            _ => format!("{path} {method}"),
         };
-        let at_path: Vec<String> = vec!["paths".to_string(), path.clone()];
-        let mut operations: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
-        for method in METHODS {
-            if let Some(Value::Object(operation)) = item.remove(method) {
-                let origin: Vec<String> = [at_path.as_slice(), &[method.to_string()]].concat();
-                operations.push((method.to_string(), operation, origin));
+        if let Some(Value::Array(parameters)) = operation.remove("parameters") {
+            parameter_schemas(&name, parameters, &origin, references, found)?;
+        }
+        if let Some(body) = operation.remove("requestBody") {
+            let at: Vec<String> = [origin.as_slice(), &["requestBody".to_string()]].concat();
+            if let Some((Value::Object(mut body), at)) = references.resolve(body, at)? {
+                let words: String = format!("{name} Request");
+                content_schemas(&words, body.remove("content"), &at, references, found)?;
             }
         }
-        if let Some(Value::Object(additional)) = item.remove("additionalOperations") {
-            for (method, operation) in sorted(additional) {
-                let Value::Object(operation) = operation else {
-                    continue;
-                };
-                let origin: Vec<String> = [
-                    at_path.as_slice(),
-                    &["additionalOperations".to_string(), method.clone()],
+        if let Some(Value::Object(responses)) = operation.remove("responses") {
+            for (status, response) in sorted(responses) {
+                let at: Vec<String> = [
+                    origin.as_slice(),
+                    &["responses".to_string(), status.clone()],
                 ]
                 .concat();
-                operations.push((method, operation, origin));
+                if let Some((Value::Object(response), at)) = references.resolve(response, at)? {
+                    let words: String = format!("{name} Response {status}");
+                    response_schemas(&words, response, &at, references, found)?;
+                }
             }
         }
-        if let Some(Value::Array(parameters)) = item.remove("parameters") {
-            let overridden: Vec<BTreeSet<(String, String)>> = operations
-                .iter()
-                .map(|(_, operation, _)| parameter_keys(operation.get("parameters")))
-                .collect();
-            let parameters: Vec<Value> = parameters
-                .into_iter()
-                .map(|parameter| {
-                    let used: bool = parameter_key(&parameter).is_none_or(|key| {
-                        overridden.is_empty() || overridden.iter().any(|keys| !keys.contains(&key))
-                    });
-                    // A skipped parameter keeps its index, so the others' origins stay right.
-                    if used { parameter } else { Value::Null }
-                })
-                .collect();
-            parameter_schemas(&path, parameters, &at_path, &mut found);
-        }
-        for (method, mut operation, origin) in operations {
-            let name: String = match operation.get("operationId") {
-                Some(Value::String(id)) if !id.is_empty() => id.clone(),
-                _ => format!("{path} {method}"),
-            };
-            if let Some(Value::Array(parameters)) = operation.remove("parameters") {
-                parameter_schemas(&name, parameters, &origin, &mut found);
-            }
-            if let Some(body) = operation.remove("requestBody") {
-                let at: Vec<String> = [origin.as_slice(), &["requestBody".to_string()]].concat();
-                content_schemas(&format!("{name} Request"), body, &at, &mut found);
-            }
-            if let Some(Value::Object(responses)) = operation.remove("responses") {
-                for (status, response) in sorted(responses) {
-                    let at: Vec<String> = [
-                        origin.as_slice(),
-                        &["responses".to_string(), status.clone()],
-                    ]
-                    .concat();
-                    content_schemas(
-                        &format!("{name} Response {status}"),
-                        response,
-                        &at,
-                        &mut found,
-                    );
+        if let Some(Value::Object(operation_callbacks)) = operation.remove("callbacks") {
+            for (callback, value) in sorted(operation_callbacks) {
+                let at: Vec<String> = [
+                    origin.as_slice(),
+                    &["callbacks".to_string(), callback.clone()],
+                ]
+                .concat();
+                if !read_callbacks.insert(at.clone()) {
+                    continue;
+                }
+                let mut chain: Vec<String> = ancestors.clone();
+                let Some((expressions, at)) = references.callback(value, at, &mut chain)? else {
+                    continue;
+                };
+                for (expression, item) in sorted(expressions) {
+                    let words: String = format!("{name} {callback} {expression}");
+                    let origin: Vec<String> = [at.as_slice(), &[expression]].concat();
+                    callbacks.push(references.path_item(words, item, origin, &chain)?);
                 }
             }
         }
     }
-    found
+    Ok(callbacks)
 }
 
 /// `map`'s entries in sorted key order, whatever order `map` keeps them in.
@@ -470,25 +574,18 @@ fn parameter_key(parameter: &Value) -> Option<(String, String)> {
     }
 }
 
-/// The `(name, in)` pairs of an operation's `parameters`.
-fn parameter_keys(parameters: Option<&Value>) -> BTreeSet<(String, String)> {
-    match parameters {
-        Some(Value::Array(parameters)) => parameters.iter().filter_map(parameter_key).collect(),
-        _ => BTreeSet::new(),
-    }
-}
-
-/// The schema of each Parameter Object in `parameters` (its `schema`, or the one in its
-/// `content`), named `<owner> <in> <name>`. `origin` is the pointer of the object holding
-/// `parameters`.
+/// The schema of each Parameter Object in `parameters` ([`schema_or_content`]), named `<owner>
+/// <in> <name>`. `origin` is the pointer of the object holding `parameters`.
 fn parameter_schemas(
     owner: &str,
     parameters: Vec<Value>,
     origin: &[String],
+    references: &References<'_>,
     found: &mut Vec<OperationSchema>,
-) {
+) -> Result<(), OpenApiError> {
     for (index, parameter) in parameters.into_iter().enumerate() {
-        let Value::Object(mut parameter) = parameter else {
+        let at: Vec<String> = [origin, &["parameters".to_string(), index.to_string()]].concat();
+        let Some((Value::Object(parameter), at)) = references.resolve(parameter, at)? else {
             continue;
         };
         let (Some(Value::String(name)), Some(Value::String(location))) =
@@ -497,58 +594,92 @@ fn parameter_schemas(
             continue;
         };
         let words: String = format!("{owner} {location} {name}");
-        let at: Vec<String> = [origin, &["parameters".to_string(), index.to_string()]].concat();
-        if let Some(schema) = parameter.remove("schema") {
-            push_schema(
-                words,
-                [at.as_slice(), &["schema".to_string()]].concat(),
-                schema,
-                found,
-            );
-        } else if let Some(content) = parameter.remove("content") {
-            let mut holder: Map<String, Value> = Map::new();
-            holder.insert("content".to_string(), content);
-            content_schemas(&words, Value::Object(holder), &at, found);
-        }
+        schema_or_content(words, parameter, &at, references, found)?;
     }
+    Ok(())
 }
 
-/// The schema of each media type in `holder`'s `content` (a Request Body, Response or
-/// Parameter Object), named `words`, followed by the media type when more than one has a
-/// schema. `origin` is `holder`'s pointer.
+/// The schemas of a Response Object at `origin`: its `content`'s, then each header's (named
+/// `<words> header <name>`, [`schema_or_content`]) but `Content-Type`'s, which OAS 3.0.3
+/// §4.7.17 says is ignored.
+fn response_schemas(
+    words: &str,
+    mut response: Map<String, Value>,
+    origin: &[String],
+    references: &References<'_>,
+    found: &mut Vec<OperationSchema>,
+) -> Result<(), OpenApiError> {
+    content_schemas(words, response.remove("content"), origin, references, found)?;
+    let Some(Value::Object(headers)) = response.remove("headers") else {
+        return Ok(());
+    };
+    for (header, value) in sorted(headers) {
+        if header.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let at: Vec<String> = [origin, &["headers".to_string(), header.clone()]].concat();
+        if let Some((Value::Object(object), at)) = references.resolve(value, at)? {
+            let words: String = format!("{words} header {header}");
+            schema_or_content(words, object, &at, references, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// The schema of a Parameter or Header Object at `origin`: its `schema`, or the one in its
+/// `content` ([`content_schemas`]).
+fn schema_or_content(
+    words: String,
+    mut object: Map<String, Value>,
+    origin: &[String],
+    references: &References<'_>,
+    found: &mut Vec<OperationSchema>,
+) -> Result<(), OpenApiError> {
+    if let Some(schema) = object.remove("schema") {
+        push_schema(
+            words,
+            [origin, &["schema".to_string()]].concat(),
+            schema,
+            found,
+        );
+        return Ok(());
+    }
+    content_schemas(&words, object.remove("content"), origin, references, found)
+}
+
+/// The schema of each media type in `content` (of the Request Body, Response, Parameter or
+/// Header Object at `origin`), named `words`, followed by the media type when more than one has
+/// a schema. A media type may be a Reference Object (OAS 3.2's `components/mediaTypes`).
 fn content_schemas(
     words: &str,
-    holder: Value,
+    content: Option<Value>,
     origin: &[String],
+    references: &References<'_>,
     found: &mut Vec<OperationSchema>,
-) {
-    let Value::Object(mut holder) = holder else {
-        return;
+) -> Result<(), OpenApiError> {
+    let Some(Value::Object(content)) = content else {
+        return Ok(());
     };
-    let Some(Value::Object(content)) = holder.remove("content") else {
-        return;
-    };
-    let with_schema: Vec<(String, Value)> = sorted(content)
-        .into_iter()
-        .filter_map(|(media_type, media)| match media {
-            Value::Object(mut media) => media.remove("schema").map(|schema| (media_type, schema)),
-            _ => None,
-        })
-        .collect();
+    let mut with_schema: Vec<(String, Value, Vec<String>)> = Vec::new();
+    for (media_type, media) in sorted(content) {
+        let at: Vec<String> = [origin, &["content".to_string(), media_type.clone()]].concat();
+        if let Some((Value::Object(mut media), at)) = references.resolve(media, at)?
+            && let Some(schema) = media.remove("schema")
+        {
+            let at: Vec<String> = [at.as_slice(), &["schema".to_string()]].concat();
+            with_schema.push((media_type, schema, at));
+        }
+    }
     let several: bool = with_schema.len() > 1;
-    for (media_type, schema) in with_schema {
+    for (media_type, schema, at) in with_schema {
         let words: String = if several {
             format!("{words} {media_type}")
         } else {
             words.to_string()
         };
-        let at: Vec<String> = [
-            origin,
-            &["content".to_string(), media_type, "schema".to_string()],
-        ]
-        .concat();
         push_schema(words, at, schema, found);
     }
+    Ok(())
 }
 
 /// Adds `schema` to `found` unless it is only a `$ref`.
@@ -569,6 +700,179 @@ fn push_schema(
         origin,
         schema,
     });
+}
+
+/// A value and the segments of its pointer in the `OpenAPI` document.
+type Located<T> = (T, Vec<String>);
+
+/// Follows the Reference Objects of an `OpenAPI` document (a parameter, request body, response,
+/// header, path item, callback or media type that is a `{"$ref": ...}`), so one reads as the
+/// object it names. A `$ref` naming the document itself (a fragment, or a URI that resolves to
+/// [`JsonSchemaSettings::openapi_document_uri`]) is a JSON Pointer into the document as written;
+/// one naming another document is skipped.
+struct References<'a> {
+    /// The `OpenAPI` document as written.
+    document: &'a Value,
+    rewrite: &'a Rewrite,
+}
+
+impl References<'_> {
+    /// What `reference` (a `$ref` value) names: `None` for another document, else its local form
+    /// (`#/components/parameters/Limit`) and the value and pointer segments it names. A pointer
+    /// that names nothing in the document is an [`OpenApiError::UnresolvedReference`].
+    fn target(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(String, Value, Vec<String>)>, OpenApiError> {
+        let local: String = self
+            .rewrite
+            .local_reference(reference, self.rewrite.document_uri.as_ref());
+        let Some(fragment) = local.strip_prefix('#') else {
+            return Ok(None);
+        };
+        let unresolved = || OpenApiError::UnresolvedReference {
+            reference: reference.to_string(),
+        };
+        let pointer = fragment_to_pointer(fragment).ok_or_else(unresolved)?;
+        let segments: Vec<String> = if pointer.is_empty() {
+            Vec::new()
+        } else {
+            pointer
+                .strip_prefix('/')
+                .ok_or_else(unresolved)?
+                .split('/')
+                .map(|token| decode_token(token).map_err(|_| unresolved()))
+                .collect::<Result<Vec<String>, OpenApiError>>()?
+        };
+        let mut node: &Value = self.document;
+        for segment in &segments {
+            node = match node {
+                Value::Object(map) => map.get(segment),
+                Value::Array(items) => segment.parse::<usize>().ok().and_then(|i| items.get(i)),
+                _ => None,
+            }
+            .ok_or_else(unresolved)?;
+        }
+        Ok(Some((local, node.clone(), segments)))
+    }
+
+    /// `value` (at `origin`) with its Reference Objects followed, and the pointer segments of what
+    /// it ends at; `None` when one names another document. A chain that leads back to a reference
+    /// it already followed is an [`OpenApiError::ReferenceCycle`].
+    fn resolve(
+        &self,
+        value: Value,
+        origin: Vec<String>,
+    ) -> Result<Option<Located<Value>>, OpenApiError> {
+        let (mut value, mut origin): (Value, Vec<String>) = (value, origin);
+        let mut followed: BTreeSet<String> = BTreeSet::new();
+        while let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+            let reference: String = reference.to_string();
+            let Some((local, target, at)) = self.target(&reference)? else {
+                return Ok(None);
+            };
+            if !followed.insert(local) {
+                return Err(OpenApiError::ReferenceCycle { reference });
+            }
+            (value, origin) = (target, at);
+        }
+        Ok(Some((value, origin)))
+    }
+
+    /// The Callback Object `value` (at `origin`) with its Reference Objects followed, each added
+    /// to `ancestors`; `None` when one names another document or is already in `ancestors` (a
+    /// callback reached again through its own operations), or it is not an object.
+    fn callback(
+        &self,
+        value: Value,
+        origin: Vec<String>,
+        ancestors: &mut Vec<String>,
+    ) -> Result<Option<Located<Map<String, Value>>>, OpenApiError> {
+        let (mut value, mut origin): (Value, Vec<String>) = (value, origin);
+        let mut followed: BTreeSet<String> = BTreeSet::new();
+        while let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+            let reference: String = reference.to_string();
+            let Some((local, target, at)) = self.target(&reference)? else {
+                return Ok(None);
+            };
+            if !followed.insert(local.clone()) {
+                return Err(OpenApiError::ReferenceCycle { reference });
+            }
+            if ancestors.contains(&local) {
+                return Ok(None);
+            }
+            ancestors.push(local);
+            (value, origin) = (target, at);
+        }
+        match value {
+            Value::Object(map) => Ok(Some((map, origin))),
+            _ => Ok(None),
+        }
+    }
+
+    /// The Path Item Object `item` (at `origin`) as a [`PathItem`] named `words`: its fields,
+    /// then (OAS leaves a field in both undefined; the item's own is read) those of the item its
+    /// `$ref` names. A `$ref` to another document, or to an item in `ancestors`, adds nothing.
+    fn path_item(
+        &self,
+        words: String,
+        item: Value,
+        origin: Vec<String>,
+        ancestors: &[String],
+    ) -> Result<PathItem, OpenApiError> {
+        let mut fields: BTreeMap<String, (Value, Vec<String>)> = BTreeMap::new();
+        let mut ancestors: Vec<String> = ancestors.to_vec();
+        let mut followed: BTreeSet<String> = BTreeSet::new();
+        let (mut item, mut origin): (Value, Vec<String>) = (item, origin);
+        while let Value::Object(map) = item {
+            let reference: Option<String> =
+                map.get("$ref").and_then(Value::as_str).map(str::to_string);
+            for (key, value) in map {
+                if key != "$ref" {
+                    fields.entry(key).or_insert_with(|| (value, origin.clone()));
+                }
+            }
+            let Some(reference) = reference else {
+                break;
+            };
+            let Some((local, target, at)) = self.target(&reference)? else {
+                break;
+            };
+            if !followed.insert(local.clone()) {
+                return Err(OpenApiError::ReferenceCycle { reference });
+            }
+            if ancestors.contains(&local) {
+                break;
+            }
+            ancestors.push(local);
+            (item, origin) = (target, at);
+        }
+        Ok(PathItem {
+            words,
+            fields,
+            ancestors,
+        })
+    }
+
+    /// The `(name, in)` pair of a Parameter Object or a Reference Object to one
+    /// ([`parameter_key`]).
+    fn parameter_key(&self, parameter: &Value) -> Option<(String, String)> {
+        match self.resolve(parameter.clone(), Vec::new()) {
+            Ok(Some((parameter, _))) => parameter_key(&parameter),
+            _ => None,
+        }
+    }
+
+    /// The `(name, in)` pairs of an operation's `parameters`.
+    fn parameter_keys(&self, parameters: Option<&Value>) -> BTreeSet<(String, String)> {
+        match parameters {
+            Some(Value::Array(parameters)) => parameters
+                .iter()
+                .filter_map(|parameter| self.parameter_key(parameter))
+                .collect(),
+            _ => BTreeSet::new(),
+        }
+    }
 }
 
 /// `words` in `PascalCase`: split at every character that is not an ASCII letter or digit, before
@@ -609,19 +913,41 @@ fn pascal_case(words: &str) -> String {
     name
 }
 
-/// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
-/// `<name>3`, ... not in `taken` (component keys, their `PascalCase` forms and the names given so
-/// far), which it is added to. A component keeps its own name.
-fn unique_name(words: &str, taken: &mut BTreeSet<String>) -> String {
-    let base: String = pascal_case(words);
-    let mut name: String = base.clone();
-    let mut number: usize = 2;
-    while taken.contains(&name) {
-        name = format!("{base}{number}");
-        number += 1;
+/// The definition names given so far ([`Names::unique`]).
+struct Names {
+    /// Component keys, their `PascalCase` forms and the names given so far.
+    taken: BTreeSet<String>,
+    /// Per [`pascal_case`] base name, the number to try next. `taken` only grows, so every number
+    /// below it is taken and the search resumes there: each name is probed once per base.
+    next: BTreeMap<String, usize>,
+}
+
+impl Names {
+    fn new(taken: BTreeSet<String>) -> Self {
+        Self {
+            taken,
+            next: BTreeMap::new(),
+        }
     }
-    taken.insert(name.clone());
-    name
+
+    /// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
+    /// `<name>3`, ... not taken, which it is added to. A component keeps its own name.
+    fn unique(&mut self, words: &str) -> String {
+        let base: String = pascal_case(words);
+        let mut name: String = base.clone();
+        if self.taken.contains(&name) {
+            let number: &mut usize = self.next.entry(base.clone()).or_insert(2);
+            loop {
+                name = format!("{base}{number}");
+                *number += 1;
+                if !self.taken.contains(&name) {
+                    break;
+                }
+            }
+        }
+        self.taken.insert(name.clone());
+        name
+    }
 }
 
 /// The `$ref` to component `name` once it is under `container`: `#/definitions/a~1b`.
@@ -935,7 +1261,9 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema, unique_name};
+    use super::{
+        Converted, Names, OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema,
+    };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
@@ -943,7 +1271,7 @@ mod tests {
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
     use serde_json::{Map, Value, json};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn openapi() -> JsonSchemaSettings {
         JsonSchemaSettings::builder()
@@ -2111,16 +2439,77 @@ mod tests {
         })
     }
 
+    /// [`pets_30`] with `components` (an object of component maps) beside its schemas.
+    fn pets_30_with(components: &Value, paths: &Value) -> Value {
+        let mut document: Value = pets_30(paths);
+        for (key, value) in components.as_object().into_iter().flatten() {
+            document["components"][key] = value.clone();
+        }
+        document
+    }
+
+    /// A `components` with the query parameter `Limit`.
+    fn limit_parameter() -> Value {
+        json!({"parameters": {"Limit": {"name": "limit", "in": "query", "schema": {"type": "integer"}}}})
+    }
+
+    /// The definitions (or `$defs`) of `document` converted under `settings`, and the pointer
+    /// each one's origin restores to.
+    fn definitions_and_origins(
+        document: Value,
+        container: &str,
+        settings: &JsonSchemaSettings,
+    ) -> (Value, BTreeMap<String, String>) {
+        let converted: Converted = to_json_schema(document, settings).expect("convert");
+        let origins: BTreeMap<String, String> = converted
+            .locations
+            .origins
+            .iter()
+            .map(|(name, origin)| {
+                let pointer: JsonPointer =
+                    JsonPointer::from_segments(origin.iter().map(String::as_str));
+                (name.clone(), pointer.as_str().to_string())
+            })
+            .collect();
+        (converted.document[container].clone(), origins)
+    }
+
+    /// The definition `name` of `document` converted under [`included`], and its origin.
+    fn definition_and_origin(document: Value, container: &str, name: &str) -> (Value, String) {
+        let (definitions, origins) = definitions_and_origins(document, container, &included());
+        let origin: String = origins.get(name).cloned().unwrap_or_default();
+        (definitions[name].clone(), origin)
+    }
+
     #[test]
     fn operation_schemas_are_ignored_by_default() {
         let expected: Value = json!({
             "$schema": "http://json-schema.org/draft-04/schema#",
             "definitions": {"Pet": {"type": "object"}},
         });
-        let actual: Value = convert(pets_30(&json!({"/pets": {"post": {
-            "operationId": "createPet",
-            "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
-        }}})));
+        let actual: Vec<Value> = vec![
+            convert(pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+            }}}))),
+            convert(pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [{"$ref": "#/components/parameters/X"}],
+            }}}))),
+            convert(json!({
+                "openapi": "3.1.0",
+                "components": {"schemas": {"Pet": {"type": "object"}}},
+                "webhooks": 5,
+            })),
+        ];
+        let expected: Vec<Value> = vec![
+            expected.clone(),
+            expected,
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$defs": {"Pet": {"type": "object"}},
+            }),
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -2216,18 +2605,15 @@ mod tests {
     }
 
     #[test]
-    fn references_and_reference_objects_add_no_operation_schema() {
-        // A schema that is only a `$ref` already has a type; a Reference Object (a request
-        // body, response or parameter that is a `$ref`) is not read.
+    fn schema_reference_adds_no_operation_schema() {
+        // A schema that is only a `$ref` already has a type.
         let expected: Value = json!({"Pet": {"type": "object"}});
         let actual: Value = operation_definitions(
             pets_30(&json!({"/pets": {"post": {
                 "operationId": "createPet",
-                "parameters": [{"$ref": "#/components/parameters/Limit"}],
                 "requestBody": {"content": {"application/json": {
                     "schema": {"$ref": "#/components/schemas/Pet"},
                 }}},
-                "responses": {"200": {"$ref": "#/components/responses/Ok"}},
             }}})),
             "definitions",
         );
@@ -2306,8 +2692,8 @@ mod tests {
             .map(str::to_string)
             .collect(),
         );
-        let mut taken: BTreeSet<String> = BTreeSet::from(["CreatePetRequest".to_string()]);
-        let names: Vec<String> = [
+        let mut names: Names = Names::new(BTreeSet::from(["CreatePetRequest".to_string()]));
+        let given: Vec<String> = [
             "createPet Request",
             "createPet Request",
             "/pet get",
@@ -2316,9 +2702,9 @@ mod tests {
             "getPet Response 200",
         ]
         .into_iter()
-        .map(|words| unique_name(words, &mut taken))
+        .map(|words| names.unique(words))
         .collect();
-        let actual: (Vec<String>, BTreeSet<String>) = (names, taken);
+        let actual: (Vec<String>, BTreeSet<String>) = (given, names.taken);
         assert_eq!(expected, actual);
     }
 
@@ -2404,16 +2790,6 @@ mod tests {
     }
 
     #[test]
-    fn path_item_reference_adds_no_operation_schema() {
-        let expected: Value = json!({"Pet": {"type": "object"}});
-        let actual: Value = operation_definitions(
-            pets_30(&json!({"/pets": {"$ref": "#/components/pathItems/Pets"}})),
-            "definitions",
-        );
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn number_after_a_digit_follows_it_directly() {
         let expected: Value = json!({
             "Pet": {"type": "object"},
@@ -2443,7 +2819,7 @@ mod tests {
     fn overridden_path_parameter_adds_no_type_for_its_operations() {
         // The path `petId` is overridden by every operation of `/pets/{petId}`, so only theirs
         // remain; the query `petId` (another `in`) is not; `trace` is overridden by `get` only
-        // (`put`'s Reference Object overrides nothing known), so `put` still uses it.
+        // (`put`'s Reference Object names the query `limit`), so `put` still uses it.
         let expected: (Value, Vec<String>) = (
             json!({
                 "Pet": {"type": "object"},
@@ -2452,6 +2828,7 @@ mod tests {
                 "GetPetPathPetId": {"type": "integer"},
                 "GetPetHeaderTrace": {"type": "boolean"},
                 "UpdatePetPathPetId": {"type": "number"},
+                "UpdatePetQueryLimit": {"type": "integer"},
             }),
             ["paths", "/pets/{petId}", "parameters", "1", "schema"]
                 .into_iter()
@@ -2459,7 +2836,7 @@ mod tests {
                 .collect(),
         );
         let converted = to_json_schema(
-            pets_30(&json!({"/pets/{petId}": {
+            pets_30_with(&limit_parameter(), &json!({"/pets/{petId}": {
                 "parameters": [
                     {"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}},
                     {"name": "trace", "in": "header", "schema": {"type": "string"}},
@@ -2476,7 +2853,7 @@ mod tests {
                     "operationId": "updatePet",
                     "parameters": [
                         {"name": "petId", "in": "path", "required": true, "schema": {"type": "number"}},
-                        {"$ref": "#/components/parameters/Trace"},
+                        {"$ref": "#/components/parameters/Limit"},
                     ],
                 },
             }})),
@@ -2614,6 +2991,766 @@ mod tests {
                 .to_string()
         })
         .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parameter_reference_reads_the_component_parameter() {
+        let expected: (Value, String) = (
+            json!({"type": "integer"}),
+            "/components/parameters/Limit/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &limit_parameter(),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "#/components/parameters/Limit"}],
+                }}}),
+            ),
+            "definitions",
+            "ListPetsQueryLimit",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn request_body_reference_reads_the_component_request_body() {
+        let expected: (Value, String) = (
+            json!({"type": "object"}),
+            "/components/requestBodies/NewPet/content/application~1json/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &json!({"requestBodies": {"NewPet": {"content": {"application/json": {
+                    "schema": {"type": "object"},
+                }}}}}),
+                &json!({"/pets": {"post": {
+                    "operationId": "createPet",
+                    "requestBody": {"$ref": "#/components/requestBodies/NewPet"},
+                }}}),
+            ),
+            "definitions",
+            "CreatePetRequest",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn response_reference_reads_the_component_response() {
+        let expected: (Value, String) = (
+            json!({"type": "string"}),
+            "/components/responses/Error/content/application~1json/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &json!({"responses": {"Error": {"description": "error", "content": {
+                    "application/json": {"schema": {"type": "string"}},
+                }}}}),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "responses": {"default": {"$ref": "#/components/responses/Error"}},
+                }}}),
+            ),
+            "definitions",
+            "ListPetsResponseDefault",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn response_headers_become_definitions_after_the_content() {
+        let expected: (Value, String) = (
+            json!({
+                "Pet": {"type": "object"},
+                "ListPetsResponse200": {"type": "array"},
+                "ListPetsResponse200HeaderXRateLimit": {"type": "integer"},
+                "ListPetsResponse200HeaderXTrace": {"type": "string"},
+            }),
+            "/paths/~1pets/get/responses/200/headers/X-Trace/content/text~1plain/schema"
+                .to_string(),
+        );
+        let (definitions, origins) = definitions_and_origins(
+            pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "responses": {"200": {
+                    "description": "ok",
+                    "headers": {
+                        "X-Trace": {"content": {"text/plain": {"schema": {"type": "string"}}}},
+                        "X-Rate-Limit": {"schema": {"type": "integer"}},
+                    },
+                    "content": {"application/json": {"schema": {"type": "array"}}},
+                }},
+            }}})),
+            "definitions",
+            &included(),
+        );
+        let actual: (Value, String) = (
+            definitions,
+            origins["ListPetsResponse200HeaderXTrace"].clone(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn content_type_response_header_adds_no_operation_schema() {
+        // OAS 3.0.3 §4.7.17: a `Content-Type` header (in any case) is ignored.
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "responses": {"200": {
+                    "description": "ok",
+                    "headers": {"content-type": {"schema": {"type": "string"}}},
+                }},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn header_reference_reads_the_component_header() {
+        let expected: (Value, String) = (
+            json!({"type": "integer"}),
+            "/components/headers/RateLimit/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &json!({"headers": {"RateLimit": {"schema": {"type": "integer"}}}}),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {
+                        "description": "ok",
+                        "headers": {"X-Rate-Limit": {"$ref": "#/components/headers/RateLimit"}},
+                    }},
+                }}}),
+            ),
+            "definitions",
+            "ListPetsResponse200HeaderXRateLimit",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_item_reference_reads_the_component_path_item_and_its_own_fields() {
+        let expected: (Value, BTreeMap<String, String>) = (
+            json!({"ListPetsResponse200": {"type": "array"}, "PetsHeaderTrace": {"type": "string"}}),
+            [
+                (
+                    "ListPetsResponse200",
+                    "/components/pathItems/Pets/get/responses/200/content/application~1json/schema",
+                ),
+                ("PetsHeaderTrace", "/paths/~1pets/parameters/0/schema"),
+            ]
+            .into_iter()
+            .map(|(name, origin)| (name.to_string(), origin.to_string()))
+            .collect(),
+        );
+        let actual: (Value, BTreeMap<String, String>) = definitions_and_origins(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"pathItems": {"Pets": {"get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {"description": "ok", "content": {
+                        "application/json": {"schema": {"type": "array"}},
+                    }}},
+                }}}},
+                "paths": {"/pets": {
+                    "$ref": "#/components/pathItems/Pets",
+                    "parameters": [{"name": "trace", "in": "header", "schema": {"type": "string"}}],
+                }},
+            }),
+            "$defs",
+            &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_item_field_beside_a_reference_is_read_instead_of_the_referenced_one() {
+        // OAS leaves a field in both undefined; the path item's own is read.
+        let expected: Value = json!({"LocalListResponse200": {"type": "string"}});
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"pathItems": {"Pets": {"get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {"description": "ok", "content": {
+                        "application/json": {"schema": {"type": "array"}},
+                    }}},
+                }}}},
+                "paths": {"/pets": {
+                    "$ref": "#/components/pathItems/Pets",
+                    "get": {
+                        "operationId": "localList",
+                        "responses": {"200": {"description": "ok", "content": {
+                            "application/json": {"schema": {"type": "string"}},
+                        }}},
+                    },
+                }},
+            }),
+            "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_item_reference_to_another_document_reads_only_its_own_fields() {
+        let expected: Value =
+            json!({"Pet": {"type": "object"}, "ListPetsResponse200": {"type": "string"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {
+                "$ref": "common.yaml#/paths/~1pets",
+                "get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {"description": "ok", "content": {
+                        "application/json": {"schema": {"type": "string"}},
+                    }}},
+                },
+            }})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn chained_references_are_followed_to_the_last() {
+        let expected: (Value, String) = (
+            json!({"type": "integer"}),
+            "/components/parameters/PageLimit/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &json!({"parameters": {
+                    "Limit": {"$ref": "#/components/parameters/PageLimit"},
+                    "PageLimit": {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+                }}),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "#/components/parameters/Limit"}],
+                }}}),
+            ),
+            "definitions",
+            "ListPetsQueryLimit",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_into_paths_reads_the_named_object() {
+        let expected: (Value, String) = (
+            json!({"type": "integer"}),
+            "/paths/~1pets/get/parameters/0/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30(&json!({"/pets": {
+                "get": {
+                    "operationId": "listPets",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}],
+                },
+                "post": {
+                    "operationId": "createPet",
+                    "parameters": [{"$ref": "#/paths/~1pets/get/parameters/0"}],
+                },
+            }})),
+            "definitions",
+            "CreatePetQueryLimit",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_naming_the_document_uri_reads_the_component() {
+        let expected: Value = json!({"type": "integer"});
+        let settings: JsonSchemaSettings = JsonSchemaSettings {
+            openapi_document_uri: Some("file:///api/petstore.json".to_string()),
+            ..included()
+        };
+        let (definitions, _) = definitions_and_origins(
+            pets_30_with(
+                &limit_parameter(),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "petstore.json#/components/parameters/Limit"}],
+                }}}),
+            ),
+            "definitions",
+            &settings,
+        );
+        let actual: Value = definitions["ListPetsQueryLimit"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_to_another_document_adds_no_operation_schema() {
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [{"$ref": "common.yaml#/components/parameters/Limit"}],
+                "responses": {"200": {"$ref": "common.yaml#/components/responses/Ok"}},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_naming_nothing_is_an_error() {
+        // A missing key, a fragment that is not a pointer, an index past the end, a bad `~`
+        // escape, a bad percent escape, and a step into a string.
+        let references: [&str; 6] = [
+            "#/components/parameters/Missing",
+            "#components",
+            "#/paths/~1pets/get/parameters/9",
+            "#/components/~2",
+            "#/components/%zz",
+            "#/openapi/x",
+        ];
+        let expected: Vec<OpenApiError> = references
+            .iter()
+            .map(|reference| OpenApiError::UnresolvedReference {
+                reference: (*reference).to_string(),
+            })
+            .collect();
+        let actual: Vec<OpenApiError> = references
+            .iter()
+            .map(|reference| {
+                convert_error(
+                    pets_30(&json!({"/pets": {"get": {
+                        "operationId": "listPets",
+                        "parameters": [{"$ref": reference}],
+                    }}})),
+                    &included(),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn reference_cycle_is_an_error() {
+        let expected: OpenApiError = OpenApiError::ReferenceCycle {
+            reference: "#/components/parameters/A".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            pets_30_with(
+                &json!({"parameters": {
+                    "A": {"$ref": "#/components/parameters/B"},
+                    "B": {"$ref": "#/components/parameters/A"},
+                }}),
+                &json!({"/pets": {"get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "#/components/parameters/A"}],
+                }}}),
+            ),
+            &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_item_reference_cycle_is_an_error() {
+        let expected: OpenApiError = OpenApiError::ReferenceCycle {
+            reference: "#/components/pathItems/P".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"pathItems": {
+                    "P": {"$ref": "#/components/pathItems/Q"},
+                    "Q": {"$ref": "#/components/pathItems/P"},
+                }},
+                "paths": {"/pets": {"$ref": "#/components/pathItems/P"}},
+            }),
+            &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_parameter_overridden_through_a_reference_adds_no_type() {
+        // `/a`'s path parameter is a Reference Object its operation overrides inline; `/b`'s is
+        // inline and its operation overrides it with a Reference Object.
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "GetAHeaderTrace": {"type": "integer"},
+            "GetBHeaderTrace": {"type": "boolean"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30_with(
+                &json!({"parameters": {
+                    "Trace": {"name": "trace", "in": "header", "schema": {"type": "boolean"}},
+                }}),
+                &json!({
+                    "/a": {
+                        "parameters": [{"$ref": "#/components/parameters/Trace"}],
+                        "get": {
+                            "operationId": "getA",
+                            "parameters": [{"name": "trace", "in": "header", "schema": {"type": "integer"}}],
+                        },
+                    },
+                    "/b": {
+                        "parameters": [{"name": "trace", "in": "header", "schema": {"type": "string"}}],
+                        "get": {
+                            "operationId": "getB",
+                            "parameters": [{"$ref": "#/components/parameters/Trace"}],
+                        },
+                    },
+                }),
+            ),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_operations_become_definitions() {
+        let expected: (Value, String) = (
+            json!({
+                "Pet": {"type": "object"},
+                "SubscribeOnEventRequestBodyCallbackUrlPostRequest": {"type": "object"},
+                "SubscribeOnEventRequestBodyCallbackUrlPostResponse200": {"type": "string"},
+                "EventUpdatedRequest": {"type": "integer"},
+            }),
+            "/paths/~1subscriptions/post/callbacks/onEvent/{$request.body#~1callbackUrl}/post/requestBody/content/application~1json/schema"
+                .to_string(),
+        );
+        let (definitions, origins) = definitions_and_origins(
+            pets_30(&json!({"/subscriptions": {"post": {
+                "operationId": "subscribe",
+                "callbacks": {"onEvent": {"{$request.body#/callbackUrl}": {
+                    "post": {
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                        "responses": {"200": {"description": "ok", "content": {
+                            "text/plain": {"schema": {"type": "string"}},
+                        }}},
+                    },
+                    "put": {
+                        "operationId": "eventUpdated",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "integer"}}}},
+                    },
+                }}},
+            }}})),
+            "definitions",
+            &included(),
+        );
+        let actual: (Value, String) = (
+            definitions,
+            origins["SubscribeOnEventRequestBodyCallbackUrlPostRequest"].clone(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_operations_are_read_right_after_their_path_item() {
+        // `/a`'s callback is read before `/b`, so its `notify` takes the first name.
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "NotifyRequest": {"type": "string"},
+            "NotifyRequest2": {"type": "integer"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({
+                "/a": {"post": {
+                    "operationId": "subscribe",
+                    "callbacks": {"onEvent": {"{$url}": {"post": {
+                        "operationId": "notify",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    }}}},
+                }},
+                "/b": {"post": {
+                    "operationId": "notify",
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "integer"}}}},
+                }},
+            })),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_reference_reads_the_component_callback() {
+        let expected: (Value, String) = (
+            json!({"type": "object"}),
+            "/components/callbacks/OnEvent/{$url}/post/requestBody/content/application~1json/schema"
+                .to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            pets_30_with(
+                &json!({"callbacks": {"OnEvent": {"{$url}": {"post": {
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                }}}}}),
+                &json!({"/subscriptions": {"post": {
+                    "operationId": "subscribe",
+                    "callbacks": {"onEvent": {"$ref": "#/components/callbacks/OnEvent"}},
+                }}}),
+            ),
+            "definitions",
+            "SubscribeOnEventUrlPostRequest",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_reference_to_another_document_adds_no_operation_schema() {
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/subscriptions": {"post": {
+                "operationId": "subscribe",
+                "callbacks": {"onEvent": {"$ref": "common.yaml#/components/callbacks/OnEvent"}},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_reached_again_through_its_own_operations_adds_nothing_more() {
+        let expected: Value = json!({"Pet": {"type": "object"}, "PingRequest": {"type": "string"}});
+        let actual: Value = operation_definitions(
+            pets_30_with(
+                &json!({"callbacks": {"Loop": {"{$url}": {"post": {
+                    "operationId": "ping",
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    "callbacks": {"again": {"$ref": "#/components/callbacks/Loop"}},
+                }}}}}),
+                &json!({"/subscriptions": {"post": {
+                    "operationId": "subscribe",
+                    "callbacks": {"loop": {"$ref": "#/components/callbacks/Loop"}},
+                }}}),
+            ),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_path_item_leading_back_to_its_path_reads_it_once_more() {
+        // The callback's path item names `/subscriptions`, read once more under the callback;
+        // there, the same callback leads back to an item already followed and adds nothing.
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "SubscribeRequest": {"type": "string"},
+            "SubscribeRequest2": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/subscriptions": {"post": {
+                "operationId": "subscribe",
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                "callbacks": {"back": {"{$url}": {"$ref": "#/paths/~1subscriptions"}}},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_reference_cycle_is_an_error() {
+        let expected: OpenApiError = OpenApiError::ReferenceCycle {
+            reference: "#/components/callbacks/A".to_string(),
+        };
+        let actual: OpenApiError = convert_error(
+            pets_30_with(
+                &json!({"callbacks": {
+                    "A": {"$ref": "#/components/callbacks/B"},
+                    "B": {"$ref": "#/components/callbacks/A"},
+                }}),
+                &json!({"/subscriptions": {"post": {
+                    "operationId": "subscribe",
+                    "callbacks": {"onEvent": {"$ref": "#/components/callbacks/A"}},
+                }}}),
+            ),
+            &included(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A 3.1 document whose `/start` names `P0` of `depth + 1` component path items: each `Pi`
+    /// posts a request body, and its callbacks `a` and `b` both name `P(i+1)`.
+    fn fan_out_31(depth: usize, operation_id: bool) -> Value {
+        let mut items: Map<String, Value> = Map::new();
+        for level in 0..=depth {
+            let mut operation: Value = json!({
+                "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+            });
+            if operation_id {
+                operation["operationId"] = json!("leaf");
+            }
+            if level < depth {
+                let next: Value =
+                    json!({"{$url}": {"$ref": format!("#/components/pathItems/P{}", level + 1)}});
+                operation["callbacks"] = json!({"a": next.clone(), "b": next});
+            }
+            items.insert(format!("P{level}"), json!({"post": operation}));
+        }
+        json!({
+            "openapi": "3.1.0",
+            "components": {"pathItems": items},
+            "paths": {"/start": {"$ref": "#/components/pathItems/P0"}},
+        })
+    }
+
+    #[test]
+    fn callbacks_fanning_out_to_one_path_item_read_each_callback_once() {
+        // `P0` is read once and each deeper item twice (through `a` and `b` of the first read of
+        // the item above); the second read's callbacks were already read and add nothing.
+        let depth: usize = 30;
+        let expected: Value = (1..=2 * depth + 1)
+            .map(|number| {
+                let name: String = if number == 1 {
+                    "LeafRequest".to_string()
+                } else {
+                    format!("LeafRequest{number}")
+                };
+                (name, json!({"type": "object"}))
+            })
+            .collect::<Map<String, Value>>()
+            .into();
+        let actual: Value = operation_definitions(fan_out_31(depth, true), "$defs");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callbacks_fanning_out_without_operation_ids_read_each_callback_once() {
+        let expected: usize = 2 * 30 + 1;
+        let actual: usize = operation_definitions(fan_out_31(30, false), "$defs")
+            .as_object()
+            .map_or(0, Map::len);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_callback_named_by_two_operations_is_read_for_each() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "AOnEventUrlPostRequest": {"type": "object"},
+            "BOnEventUrlPostRequest": {"type": "object"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30_with(
+                &json!({"callbacks": {"OnEvent": {"{$url}": {"post": {
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                }}}}}),
+                &json!({
+                    "/a": {"post": {
+                        "operationId": "a",
+                        "callbacks": {"onEvent": {"$ref": "#/components/callbacks/OnEvent"}},
+                    }},
+                    "/b": {"post": {
+                        "operationId": "b",
+                        "callbacks": {"onEvent": {"$ref": "#/components/callbacks/OnEvent"}},
+                    }},
+                }),
+            ),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn callback_of_a_path_item_named_twice_is_read_once() {
+        // `/a` and `/b` both read `Shared`; its callback, written once, is read only under `/a`.
+        let expected: Value = json!({
+            "APostRequest": {"type": "string"},
+            "APostNotifyUrlPostRequest": {"type": "object"},
+            "BPostRequest": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"pathItems": {"Shared": {"post": {
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    "callbacks": {"notify": {"{$url}": {"post": {
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                    }}}},
+                }}}},
+                "paths": {
+                    "/a": {"$ref": "#/components/pathItems/Shared"},
+                    "/b": {"$ref": "#/components/pathItems/Shared"},
+                },
+            }),
+            "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_31_webhooks_become_defs_after_the_paths() {
+        // A webhook's operation without an `operationId` is named after the webhook; webhooks are
+        // read after every path, so the path's `addPet` takes the first name.
+        let expected: (Value, String) = (
+            json!({
+                "NewPetPostRequest": {"type": "object"},
+                "AddPetRequest": {"type": "string"},
+                "AddPetRequest2": {"type": "integer"},
+            }),
+            "/webhooks/newPet/post/requestBody/content/application~1json/schema".to_string(),
+        );
+        let (definitions, origins) = definitions_and_origins(
+            json!({
+                "openapi": "3.1.0",
+                "webhooks": {
+                    "newPet": {"post": {
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                    }},
+                    "petAdded": {"post": {
+                        "operationId": "addPet",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "integer"}}}},
+                    }},
+                },
+                "paths": {"/pets": {"post": {
+                    "operationId": "addPet",
+                    "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                }}},
+            }),
+            "$defs",
+            &included(),
+        );
+        let actual: (Value, String) = (definitions, origins["NewPetPostRequest"].clone());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_30_webhooks_are_not_read() {
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let mut document: Value = pets_30(&json!({}));
+        document["webhooks"] = json!({"newPet": {"post": {
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+        }}});
+        let actual: Value = operation_definitions(document, "definitions");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn webhooks_that_are_not_an_object_are_an_error() {
+        let expected: OpenApiError = OpenApiError::InvalidWebhooks;
+        let actual: OpenApiError =
+            convert_error(json!({"openapi": "3.1.0", "webhooks": []}), &included());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_32_media_type_reference_reads_the_component_media_type() {
+        let expected: (Value, String) = (
+            json!({"type": "object"}),
+            "/components/mediaTypes/Json/schema".to_string(),
+        );
+        let actual: (Value, String) = definition_and_origin(
+            json!({
+                "openapi": "3.2.0",
+                "components": {"mediaTypes": {"Json": {"schema": {"type": "object"}}}},
+                "paths": {"/pets": {"post": {
+                    "operationId": "createPet",
+                    "requestBody": {"content": {
+                        "application/json": {"$ref": "#/components/mediaTypes/Json"},
+                    }},
+                }}},
+            }),
+            "$defs",
+            "CreatePetRequest",
+        );
         assert_eq!(expected, actual);
     }
 }

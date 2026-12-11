@@ -8827,6 +8827,38 @@ fn cli_generate_openapi_operation_schemas_included_emits_a_struct_per_body() {
     assert_eq!(expected, actual);
 }
 
+const PETSTORE_OPERATION_REFERENCES: &str = r##"{"openapi":"3.1.0","components":{"requestBodies":{"NewPet":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}},"paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"$ref":"#/components/requestBodies/NewPet"},"responses":{"201":{"description":"created","headers":{"X-Rate-Limit":{"schema":{"type":"object","properties":{"remaining":{"type":"integer"}},"required":["remaining"]}}}}},"callbacks":{"onAdded":{"{$url}":{"post":{"operationId":"petAdded","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}}}}}}}}}},"webhooks":{"newPet":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"]}}}}}}}}"##;
+
+#[test]
+fn cli_generate_openapi_operation_schemas_read_references_headers_callbacks_and_webhooks() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.json", PETSTORE_OPERATION_REFERENCES)]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) = cli_generate_from(
+        &path,
+        &["petstore.json"],
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-operation-schemas",
+            "included",
+        ],
+    );
+    let rust: String = files.get("petstore.rs").cloned().unwrap_or_default();
+    let expected: (bool, [bool; 4], String) = (true, [true; 4], String::new());
+    let actual: (bool, [bool; 4], String) = (
+        success,
+        [
+            "pub struct CreatePetRequest {",
+            "pub struct CreatePetResponse201HeaderXRateLimit {",
+            "pub struct PetAddedRequest {",
+            "pub struct NewPetPostRequest {",
+        ]
+        .map(|item| rust.contains(item)),
+        stderr,
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_openapi_operation_schemas_requires_input_format() {
     let (_path, actual): (String, (i32, String)) = run_cli_validate(
@@ -8854,6 +8886,52 @@ fn cli_validate_openapi_operation_schema_rejects_an_invalid_body() {
     );
     let expected: i32 = 1;
     assert_eq!(expected, actual.0);
+}
+
+/// A 3.0 YAML document with a nullable `tag`, for the README's commands.
+const README_PETSTORE_YAML: &str = "openapi: 3.0.3\ninfo: {title: Petstore, version: 1.0.0}\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      properties:\n        tag: {type: string, nullable: true}\n";
+
+#[test]
+fn cli_readme_openapi_commands_run_as_written() {
+    // The README's two commands (datamodel-code-generator's `--input-file-type openapi`).
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("petstore.yaml", README_PETSTORE_YAML),
+        ("pet.json", r#"{"tag":null}"#),
+    ]);
+    let run = |args: &[&str]| -> bool {
+        Command::new(jsonschemars_bin())
+            .current_dir(&path)
+            .args(args)
+            .output()
+            .expect("run jsonschemars")
+            .status
+            .success()
+    };
+    let expected: (bool, bool, bool) = (true, true, true);
+    let generated: bool = run(&[
+        "generate",
+        "rust",
+        "-o",
+        "src/generated",
+        "petstore.yaml",
+        "--jss-input-format",
+        "openapi",
+    ]);
+    let rust: String =
+        fs::read_to_string(path.join("src/generated/petstore.rs")).unwrap_or_default();
+    let validated: bool = run(&[
+        "validate",
+        "-s",
+        "petstore.yaml",
+        "-p",
+        "pet.json",
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-schema",
+        "Pet",
+    ]);
+    let actual: (bool, bool, bool) = (generated, rust.contains("pub struct Pet"), validated);
+    assert_eq!(expected, actual);
 }
 
 #[test]

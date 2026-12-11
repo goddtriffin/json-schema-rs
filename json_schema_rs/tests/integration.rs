@@ -5059,3 +5059,29 @@ fn hand_written_to_json_schema_accepts_string_references_as_definition_names() {
     assert!(keys.contains(&"Fmt1"), "{keys:?}");
     assert!(keys.contains(&"Str"), "{keys:?}");
 }
+
+/// The README's `OpenAPI` input example, as written (its `main` body).
+fn readme_openapi_example() -> Result<(), Box<dyn std::error::Error>> {
+    use json_schema_rs::{InputFormat, JsonSchemaSettings};
+    let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+        .input_format(InputFormat::OpenApi)
+        .openapi_schema("Pet")
+        .build();
+    let schema: Schema = Schema::new_from_str(
+        r#"{"openapi": "3.0.3", "components": {"schemas": {"Pet": {
+            "type": "object",
+            "properties": {"tag": {"type": "string", "nullable": true}}
+        }}}}"#,
+        &settings,
+    )
+    .map_err(|errors| format!("{errors:?}"))?;
+    assert!(json_schema_rs::validate(&schema, &serde_json::json!({"tag": null})).is_ok());
+    Ok(())
+}
+
+#[test]
+fn the_readme_openapi_example_runs_as_written() {
+    let expected: bool = true;
+    let actual: bool = readme_openapi_example().is_ok();
+    assert_eq!(expected, actual);
+}

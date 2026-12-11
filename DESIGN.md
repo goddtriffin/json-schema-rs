@@ -341,9 +341,10 @@ validation and codegen then see only JSON Schema.
 - **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
   registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
   (exit 2) rather than a confusing parse error.
-- **Only `components/schemas` is kept.** The rest of `components` is dropped, so a `$ref` into it
+- **Only `components/schemas` is kept.** The rest of `components` is dropped, so a schema `$ref` into it
   (`#/components/parameters/P/schema`, `#/components/responses/R`) is an `OpenApiError::UnsupportedReference`
-  naming the ref, not an unresolved ref.
+  naming the ref, not an unresolved ref. Reference Objects (a parameter, body, response, header, path
+  item, callback or 3.2 media type that is a `$ref`) are followed when operation schemas are read, below.
 - **Validation against a named component.** `openapi_schema` (`--jss-openapi-schema`) makes the root
   `{"allOf": [{"$ref": "#/<container>/<name>"}]}`, so codegen emits the component as the root type and
   the validator checks it. Without it the root is empty: it accepts any value and codegen emits
@@ -392,10 +393,38 @@ validation and codegen then see only JSON Schema.
   listed, and per path its parameters, then each operation in the method order above. A path-level
   parameter that every operation of its path overrides (one with the same `name` and `in`) adds nothing;
   one that some operation still uses keeps its type. A schema that is only a `$ref` adds nothing (it
-  already names a type), nor does a Reference Object (a path item, parameter, body or response that is a
-  `$ref`, such as `"/pets": {"$ref": "#/components/pathItems/Pets"}`). Response headers,
-  callbacks and webhooks are not read. A `paths` that is not an object is `OpenApiError::InvalidPaths`;
-  naming the setting under JSON Schema input is `OpenApiError::OperationSchemasWithoutOpenApi`.
+  already names a type).
+
+  Also read: each response's `headers` (after its `content`; `Content-Type` is skipped, as the spec says
+  it is ignored), each operation's `callbacks` (right after the path item that holds them) and, for 3.1+,
+  top-level `webhooks` (after all paths; 3.0 has none and ignores the field):
+
+  | Schema | Words | Type |
+  |---|---|---|
+  | header `X-Rate-Limit` of `getPet`'s `200` | `getPet Response 200 header X-Rate-Limit` | `GetPetResponse200HeaderXRateLimit` |
+  | callback `onEvent` `{$request.body#/callbackUrl}` POST body of `subscribe` (no `operationId`) | `subscribe onEvent {$request.body#/callbackUrl} post Request` | `SubscribeOnEventRequestBodyCallbackUrlPostRequest` |
+  | webhook `newPet` POST body (no `operationId`) | `newPet post Request` | `NewPetPostRequest` |
+
+  A callback operation with an `operationId` is named from it, like any operation.
+
+  Reference Objects are followed, so a `$ref` gives the same types as the inline form written at the
+  place of use (names come from where it is used, so a component used twice gives two types). They are
+  resolved against the document as written, before conversion: a parameter, request body, response,
+  header, callback, path item or 3.2 media type (`components/mediaTypes`) that is a `$ref`, chains of
+  them, and refs anywhere in the document (`#/paths/...`) or through the document's own URI. Beside a
+  path item `$ref`, the item's own fields win over the referenced item's (the spec leaves the result
+  undefined). A ref into another document is skipped (only the root document is read as OpenAPI).
+  A ref that names nothing is `OpenApiError::UnresolvedReference`, and one that leads back to itself is
+  `OpenApiError::ReferenceCycle`; both happen only under `Included`. A callback or path item reached
+  again through its own chain of callbacks adds nothing, so recursive callbacks end. Each callback is
+  read at most once, by where it is written: when the item or operation holding it is read again
+  through another `$ref`, the callback adds nothing the second time. Callbacks that fan out to the same
+  path item (`a` and `b` both naming `P1`, whose callbacks name `P2`, ...) are then read in time
+  polynomial in the document's size, not exponential in its depth.
+
+  A `paths` that is not an object is `OpenApiError::InvalidPaths`, a `webhooks` that is not an object
+  `OpenApiError::InvalidWebhooks`; naming the setting under JSON Schema input is
+  `OpenApiError::OperationSchemasWithoutOpenApi`.
   `openapi_schema` can name a hoisted schema (`CreatePetRequest`).
 - **Error locations.** Parse errors (unknown fields, invalid keyword values, depth, metaschema) point into
   the OpenAPI document: `/components/schemas/Pet/...` and, for operation schemas,

@@ -6620,6 +6620,34 @@ mod openapi_input_tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn operation_reference_errors_say_which_ref_or_field_is_wrong() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .build();
+        let expected: Vec<Vec<String>> = vec![
+            vec![
+                "\"$ref\" \"#/components/parameters/Limit\" names nothing in the OpenAPI document"
+                    .to_string(),
+            ],
+            vec![
+                "\"$ref\" \"#/components/parameters/A\" leads back to itself through other refs"
+                    .to_string(),
+            ],
+            vec!["\"webhooks\" must be an object".to_string()],
+        ];
+        let actual: Vec<Vec<String>> = [
+            r##"{"openapi":"3.0.3","paths":{"/pets":{"get":{"parameters":[{"$ref":"#/components/parameters/Limit"}]}}}}"##,
+            r##"{"openapi":"3.0.3","components":{"parameters":{"A":{"$ref":"#/components/parameters/B"},"B":{"$ref":"#/components/parameters/A"}}},"paths":{"/pets":{"get":{"parameters":[{"$ref":"#/components/parameters/A"}]}}}}"##,
+            r#"{"openapi":"3.1.0","webhooks":[]}"#,
+        ]
+        .into_iter()
+        .map(|json| errors_of(json, &settings))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// A 3.0 document with a `bogus` keyword in a component and in a request body schema.
     const BOGUS_30: &str = r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","properties":{"name":{"bogus":1}}}}},"paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"string","bogus":2}}}}}}}}"#;
 
