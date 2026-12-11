@@ -24,7 +24,7 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, V
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -286,7 +286,7 @@ impl<'de> Visitor<'de> for SchemaVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Schema, A::Error> {
-        read_schema_object(&mut map, None).map(|schema| Schema::Object(Box::new(schema)))
+        read_boxed_schema(&mut map, None).map(Schema::Object)
     }
 }
 
@@ -868,6 +868,7 @@ impl<'de> Visitor<'de> for SchemaOrRaw {
     }
 
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        mark(BOOLEAN_SCHEMA);
         Ok(OrRaw::Field(Schema::Bool(v)))
     }
 
@@ -888,8 +889,7 @@ impl<'de> Visitor<'de> for SchemaOrRaw {
         };
         #[cfg(not(feature = "arbitrary-precision"))]
         let first: Option<Field> = None;
-        read_schema_object(&mut map, first)
-            .map(|schema| OrRaw::Field(Schema::Object(Box::new(schema))))
+        read_boxed_schema(&mut map, first).map(|schema| OrRaw::Field(Schema::Object(schema)))
     }
 }
 
@@ -1075,7 +1075,7 @@ fn read_schema_object<'de, A: MapAccess<'de>>(
             Field::Extension(key) => {
                 let value: Value = map.next_value_seed(DataValue)?;
                 if Dialect::is_standard_keyword(&key) {
-                    KEYWORD_KEPT_RAW.set(true);
+                    mark(KEPT_RAW);
                 }
                 if schema.extensions.insert(key.clone(), value).is_some() {
                     return Err(de::Error::custom(format!("duplicate field `{key}`")));
@@ -1115,18 +1115,111 @@ fn store<T>(
     match read {
         OrRaw::Field(value) => *field = Some(value),
         OrRaw::Raw(value) => {
-            KEYWORD_KEPT_RAW.set(true);
+            mark(KEPT_RAW);
             extensions.insert(key.to_string(), value);
         }
     }
 }
 
+/// What the subtree of a schema object holds that [`check_model`] visits it for, one bit each:
+/// a keyword of some draft kept raw in [`JsonSchema::extensions`] (the only entries the walk
+/// checks, normalises or descends into)...
+const KEPT_RAW: u8 = 1;
+/// ... and a boolean schema in a typed field that draft 4 does not let take one (every field
+/// but `additionalProperties`).
+const BOOLEAN_SCHEMA: u8 = 2;
+
 thread_local! {
-    /// Whether a schema object deserialized on this thread since it was last cleared keeps a
-    /// keyword of some draft in its extensions: the only entries [`check_model`] checks,
-    /// normalises or descends into. Cleared before a parse reads its text, so a model without
-    /// one skips the walk.
-    static KEYWORD_KEPT_RAW: Cell<bool> = const { Cell::new(false) };
+    /// The [`KEPT_RAW`] and [`BOOLEAN_SCHEMA`] bits of the schema object being read on this
+    /// thread: of its subtree read so far.
+    static SUBTREE: Cell<u8> = const { Cell::new(0) };
+    /// While a parse reads its text ([`start_marking`]): each boxed schema object read whose
+    /// subtree has a bit, by address, with its bits. [`check_model`] visits only those below the
+    /// root.
+    static MARKED: RefCell<Option<Vec<(usize, u8)>>> = const { RefCell::new(None) };
+}
+
+/// Sets `bit` for the schema object being read.
+fn mark(bit: u8) {
+    SUBTREE.set(SUBTREE.get() | bit);
+}
+
+/// [`read_schema_object`], boxed, keeping its subtree's bits apart from its parent's so it is
+/// recorded in [`MARKED`] when it has any. Its parent's subtree gets them too.
+fn read_boxed_schema<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    first: Option<Field>,
+) -> Result<Box<JsonSchema>, A::Error> {
+    let outer: u8 = SUBTREE.replace(0);
+    let read: Result<Box<JsonSchema>, A::Error> = read_schema_object(map, first).map(Box::new);
+    let inner: u8 = SUBTREE.get();
+    SUBTREE.set(outer | inner);
+    if inner != 0
+        && let Ok(schema) = &read
+    {
+        let address: usize = std::ptr::from_ref::<JsonSchema>(schema).addr();
+        MARKED.with_borrow_mut(|marked| {
+            if let Some(marked) = marked {
+                marked.push((address, inner));
+            }
+        });
+    }
+    read
+}
+
+/// Starts recording [`MARKED`] for a read.
+fn start_marking() {
+    SUBTREE.set(0);
+    MARKED.set(Some(Vec::new()));
+}
+
+/// Stops recording [`MARKED`]: the bits of the whole document read and the marked objects.
+fn finish_marking() -> (u8, Vec<(usize, u8)>) {
+    (SUBTREE.replace(0), MARKED.take().unwrap_or_default())
+}
+
+/// The schema objects below the root [`check_model`] visits: the ones [`MARKED`] while the
+/// model was read whose bits are in `mask`. An address recorded for an object freed during the
+/// read (a container kept raw after its first entries were read typed) may be reused by
+/// another; the walk then visits that one too, which checks nothing it should not.
+struct Marks {
+    marked: Vec<(usize, u8)>,
+    mask: u8,
+}
+
+impl Marks {
+    /// The marks of a read: [`KEPT_RAW`] always, and [`BOOLEAN_SCHEMA`] when a schema object
+    /// may be read in draft 4 (`dialect` is, or `embeds_draft4`).
+    fn new(mut marked: Vec<(usize, u8)>, dialect: Dialect, embeds_draft4: bool) -> Marks {
+        marked.sort_unstable_by_key(|&(address, _)| address);
+        marked.dedup_by(|later, kept| {
+            let same: bool = later.0 == kept.0;
+            if same {
+                kept.1 |= later.1;
+            }
+            same
+        });
+        let mask: u8 = if dialect.boolean_schemas() && !embeds_draft4 {
+            KEPT_RAW
+        } else {
+            KEPT_RAW | BOOLEAN_SCHEMA
+        };
+        Marks { marked, mask }
+    }
+
+    /// Whether the document holds anything the walk is for: its `bits` (from
+    /// [`finish_marking`]) meet the mask.
+    fn any(&self, bits: u8) -> bool {
+        bits & self.mask != 0
+    }
+
+    /// Whether [`check_model`] visits `schema`.
+    fn visits(&self, schema: &JsonSchema) -> bool {
+        let address: usize = std::ptr::from_ref(schema).addr();
+        self.marked
+            .binary_search_by_key(&address, |&(address, _)| address)
+            .is_ok_and(|index| self.marked[index].1 & self.mask != 0)
+    }
 }
 
 /// Reads the value of a field of [`JsonSchema`] that holds subschemas (the array form of
@@ -1163,15 +1256,21 @@ fn read_subschema_field<'de, A: MapAccess<'de>>(
             match map.next_value_seed(SchemaMapOrRaw)? {
                 OrRaw::Field(value) => schema.properties = value,
                 OrRaw::Raw(value) => {
-                    KEYWORD_KEPT_RAW.set(true);
+                    mark(KEPT_RAW);
                     schema.extensions.insert("properties".to_string(), value);
                 }
             }
         }
         Field::AdditionalProperties => {
             mark_read(&mut seen[7], "additionalProperties")?;
+            // Every draft lets `additionalProperties` be a boolean.
+            let bits: u8 = SUBTREE.get();
+            let read: OrRaw<Schema> = map.next_value_seed(SchemaOrRaw)?;
+            if matches!(read, OrRaw::Field(Schema::Bool(_))) {
+                SUBTREE.set(bits);
+            }
             store(
-                map.next_value_seed(SchemaOrRaw)?,
+                read,
                 &mut schema.additional_properties,
                 &mut schema.extensions,
                 "additionalProperties",
@@ -1507,17 +1606,21 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         && settings.openapi_nullable_ref == NullableRef::Ignored
         && settings.openapi_operation_schemas == OperationSchemas::Ignored
     {
-        KEYWORD_KEPT_RAW.set(false);
-        let schema: Schema = raw.parse()?;
-        let keyword_kept_raw: bool = KEYWORD_KEPT_RAW.get();
+        start_marking();
+        let read: serde_json::Result<Schema> = raw.parse();
+        let (bits, marked): (u8, Vec<(usize, u8)>) = finish_marking();
+        let schema: Schema = read?;
         let schema_uri: Option<&str> = schema.as_object().and_then(|s| s.schema.as_deref());
         let resolved: ResolvedDialect = resolve_dialect_for_uri(schema_uri, settings)?;
         if !needs_value_pass(raw, resolved.dialect, settings) {
-            if !keyword_kept_raw {
-                // Every keyword was read into its typed field: nothing for `check_model`.
+            // Without a forced draft, a document that may embed a draft-4 resource took the
+            // `Value` pass: every resource here is read in `resolved`'s draft.
+            let marks: Marks = Marks::new(marked, resolved.dialect, false);
+            if !marks.any(bits) {
+                // Nothing for `check_model`: every keyword was read into its typed field.
                 return Ok(finish_parse(schema, &resolved, settings));
             }
-            return finish_checked(schema, &resolved, settings);
+            return finish_checked(schema, &resolved, settings, &marks);
         }
     }
     let value: Value = raw.parse()?;
@@ -1627,10 +1730,12 @@ fn parse_value_with_keywords(
     }
     // Built even when the walk found problems: the keyword values the model walk finds wrong
     // are more independent problems to report alongside them.
+    start_marking();
     let built: Result<Schema, serde_json::Error> = match value {
         Cow::Owned(value) => serde_json::from_value(value),
         Cow::Borrowed(value) => Schema::deserialize(value),
     };
+    let (bits, marked): (u8, Vec<(usize, u8)>) = finish_marking();
     let mut schema: Schema = match built {
         Ok(schema) => schema,
         Err(error) => {
@@ -1643,12 +1748,16 @@ fn parse_value_with_keywords(
             });
         }
     };
-    errors.extend(check_model(
-        &mut schema,
-        resolved.dialect,
-        vocabularies_known(resolved),
-        settings,
-    ));
+    let marks: Marks = Marks::new(marked, resolved.dialect, embeds_draft4);
+    if marks.any(bits) {
+        errors.extend(check_model(
+            &mut schema,
+            resolved.dialect,
+            vocabularies_known(resolved),
+            settings,
+            Some(&marks),
+        ));
+    }
     match JsonSchemaParseErrors::from_vec(errors) {
         None => Ok(finish_parse(schema, resolved, settings)),
         Some(found) => Err(found),
@@ -1671,12 +1780,14 @@ fn finish_checked(
     mut schema: Schema,
     resolved: &ResolvedDialect,
     settings: &JsonSchemaSettings,
+    marks: &Marks,
 ) -> JsonSchemaParseResult<Schema> {
     let errors: Vec<JsonSchemaParseError> = check_model(
         &mut schema,
         resolved.dialect,
         vocabularies_known(resolved),
         settings,
+        Some(marks),
     );
     match JsonSchemaParseErrors::from_vec(errors) {
         None => Ok(finish_parse(schema, resolved, settings)),
@@ -2141,8 +2252,13 @@ fn contains_count_key(text: &str) -> bool {
 /// in [`check_keywords`]) is removed; likewise for `exclusiveMaximum` / `maximum`. A numeric
 /// `exclusiveMinimum` is kept as the bound it states.
 ///
+/// Under draft 4, a boolean in a schema position other than `additionalProperties` /
+/// `additionalItems` is reported too: draft 4 has no boolean schemas.
+///
 /// An embedded schema resource with its own `$schema` is read in its own draft (see
-/// [`embedded_dialect`]). Iterative.
+/// [`embedded_dialect`]). With `marks`, only the typed schema objects they hold are visited
+/// below the root: the others keep no keyword raw and hold no boolean schema, so there is
+/// nothing to check in them. Iterative.
 #[expect(
     clippy::too_many_lines,
     reason = "one explicit-stack walk over typed and raw nodes; splitting it scatters the frame"
@@ -2152,6 +2268,7 @@ fn check_model(
     dialect: Dialect,
     vocabularies_known: bool,
     settings: &JsonSchemaSettings,
+    marks: Option<&Marks>,
 ) -> Vec<JsonSchemaParseError> {
     let mut errors: Vec<JsonSchemaParseError> = Vec::new();
     let Schema::Object(root) = root else {
@@ -2188,6 +2305,10 @@ fn check_model(
                 if frame.dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier {
                     normalize_typed_bounds(schema);
                 }
+                if !frame.dialect.boolean_schemas() {
+                    check_typed_booleans(schema, frame, at, &steps, &mut errors);
+                }
+                let visits = |child: &JsonSchema| marks.is_none_or(|marks| marks.visits(child));
                 let JsonSchema {
                     defs,
                     definitions,
@@ -2208,11 +2329,16 @@ fn check_model(
                     let Some(map) = map.filter(|_| frame.defines(index)) else {
                         continue;
                     };
-                    let keyword_at: usize = push_step(&mut steps, at, PathSegment::Key(keyword));
+                    let mut keyword_at: Option<usize> = None;
                     for (name, child) in map.iter_mut() {
-                        if let Schema::Object(child) = child {
+                        if let Schema::Object(child) = child
+                            && visits(child)
+                        {
+                            let parent: usize = *keyword_at.get_or_insert_with(|| {
+                                push_step(&mut steps, at, PathSegment::Key(keyword))
+                            });
                             let child_at: usize =
-                                push_step(&mut steps, Some(keyword_at), PathSegment::Key(name));
+                                push_step(&mut steps, Some(parent), PathSegment::Key(name));
                             stack.push(ModelNode::typed(child, child_at, frame));
                         }
                     }
@@ -2225,7 +2351,9 @@ fn check_model(
                     ),
                     (ITEMS, "items", items.as_mut()),
                 ] {
-                    if let Some(Schema::Object(child)) = child.filter(|_| frame.defines(index)) {
+                    if let Some(Schema::Object(child)) = child.filter(|_| frame.defines(index))
+                        && visits(child)
+                    {
                         let child_at: usize = push_step(&mut steps, at, PathSegment::Key(keyword));
                         stack.push(ModelNode::typed(child, child_at, frame));
                     }
@@ -2238,11 +2366,16 @@ fn check_model(
                     let Some(list) = list.filter(|_| frame.defines(index)) else {
                         continue;
                     };
-                    let keyword_at: usize = push_step(&mut steps, at, PathSegment::Key(keyword));
+                    let mut keyword_at: Option<usize> = None;
                     for (index, child) in list.iter_mut().enumerate() {
-                        if let Schema::Object(child) = child {
+                        if let Schema::Object(child) = child
+                            && visits(child)
+                        {
+                            let parent: usize = *keyword_at.get_or_insert_with(|| {
+                                push_step(&mut steps, at, PathSegment::Key(keyword))
+                            });
                             let child_at: usize =
-                                push_step(&mut steps, Some(keyword_at), PathSegment::Index(index));
+                                push_step(&mut steps, Some(parent), PathSegment::Index(index));
                             stack.push(ModelNode::typed(child, child_at, frame));
                         }
                     }
@@ -2281,6 +2414,77 @@ fn check_model(
         }
     }
     errors
+}
+
+/// Checks the keyword values of a model that was not parsed (read with serde's `Deserialize`,
+/// or built in code), in the dialect its `$schema` and its
+/// [`dialect_settings`](JsonSchema::dialect_settings) give: what parsing checks after its read
+/// ([`check_model`]), one [`JsonSchemaParseError::InvalidKeywordValue`] per problem. A model
+/// whose typed schema objects keep no keyword of any draft raw and hold no boolean schema
+/// (outside `additionalProperties`) has nothing to check and is not copied.
+///
+/// # Errors
+///
+/// Every problem found, or the error resolving its `$schema` (under
+/// [`UnknownSchemaUri::Reject`](super::UnknownSchemaUri::Reject)).
+pub(crate) fn check_unparsed_model(schema: &Schema) -> JsonSchemaParseResult<()> {
+    let Some(root) = schema.as_object() else {
+        return Ok(());
+    };
+    if !holds_unchecked_values(root) {
+        return Ok(());
+    }
+    let settings: JsonSchemaSettings =
+        JsonSchemaSettings::from_dialect_settings(root.dialect_settings.unwrap_or_default());
+    let resolved: ResolvedDialect = resolve_dialect_for_uri(root.schema.as_deref(), &settings)?;
+    // The walk normalises draft-4 bounds in place; the caller's model stays as it is.
+    let mut copy: Schema = schema.clone();
+    let errors: Vec<JsonSchemaParseError> = check_model(
+        &mut copy,
+        resolved.dialect,
+        vocabularies_known(&resolved),
+        &settings,
+        None,
+    );
+    JsonSchemaParseErrors::from_vec(errors).map_or(Ok(()), Err)
+}
+
+/// Whether a typed schema object below `root` (or `root`) keeps a keyword of some draft raw in
+/// its extensions or holds a boolean schema in a typed field other than
+/// `additionalProperties`: what [`check_model`] looks at. Iterative.
+fn holds_unchecked_values(root: &JsonSchema) -> bool {
+    let mut stack: Vec<&JsonSchema> = vec![root];
+    while let Some(schema) = stack.pop() {
+        if schema.extensions.keys().any(|key| Dialect::is_standard_keyword(key)) {
+            return true;
+        }
+        let maps = [
+            schema.defs.as_ref(),
+            schema.definitions.as_ref(),
+            Some(&schema.properties),
+        ];
+        let lists = [
+            schema.all_of.as_ref(),
+            schema.any_of.as_ref(),
+            schema.one_of.as_ref(),
+        ];
+        let children = maps
+            .into_iter()
+            .flatten()
+            .flat_map(BTreeMap::values)
+            .chain(lists.into_iter().flatten().flatten())
+            .chain(schema.items.as_ref());
+        for child in children {
+            match child {
+                Schema::Bool(_) => return true,
+                Schema::Object(child) => stack.push(child),
+            }
+        }
+        if let Some(Schema::Object(child)) = &schema.additional_properties {
+            stack.push(child);
+        }
+    }
+    false
 }
 
 /// The typed fields of [`JsonSchema`] that hold subschemas, by their bit in [`Frame`].
@@ -2416,9 +2620,10 @@ fn check_entries<'a>(
         let Some(keyword) = frame.dialect.keyword(key) else {
             continue;
         };
+        let boolean_schemas: bool = keyword_value::takes_boolean_schemas(key, frame.dialect);
         if let Some(shape) =
             keyword_value::checked_shape(keyword, frame.dialect, frame.vocabularies_known)
-            && !shape.fits(child)
+            && !shape.fits_in(child, boolean_schemas)
             // An array `items` where the draft takes one schema (2020-12) is left to the
             // validator, which refuses it when it compiles: reverse code generation reads a
             // standalone schema without `$schema` before it knows the draft it writes.
@@ -2428,7 +2633,7 @@ fn check_entries<'a>(
                 keyword: key.clone(),
                 path: path_to(steps, at),
                 value: child.clone(),
-                expected: shape.expected(),
+                expected: shape.expected_in(boolean_schemas),
             });
         }
         let Some(position) = keyword.subschemas else {
@@ -2465,13 +2670,74 @@ fn check_entries<'a>(
     }
 }
 
+/// Reports each typed field of `schema` (read in `frame`, a draft without boolean schemas) that
+/// holds a boolean schema where the draft takes only objects (see [`check_model`]).
+fn check_typed_booleans(
+    schema: &JsonSchema,
+    frame: Frame,
+    at: Option<usize>,
+    steps: &[PathStep<'_>],
+    errors: &mut Vec<JsonSchemaParseError>,
+) {
+    let is_bool = |schema: &Schema| matches!(schema, Schema::Bool(_));
+    let in_map = |map: Option<&BTreeMap<String, Schema>>| map.is_some_and(|m| m.values().any(is_bool));
+    let in_list = |list: Option<&Vec<Schema>>| list.is_some_and(|l| l.iter().any(is_bool));
+    for (index, keyword, found) in [
+        (DEFS, "$defs", in_map(schema.defs.as_ref())),
+        (DEFINITIONS, "definitions", in_map(schema.definitions.as_ref())),
+        (PROPERTIES, "properties", in_map(Some(&schema.properties))),
+        (ITEMS, "items", schema.items.as_ref().is_some_and(is_bool)),
+        (ALL_OF, "allOf", in_list(schema.all_of.as_ref())),
+        (ANY_OF, "anyOf", in_list(schema.any_of.as_ref())),
+        (ONE_OF, "oneOf", in_list(schema.one_of.as_ref())),
+    ] {
+        if !found || !frame.defines(index) {
+            continue;
+        }
+        let Some(defined) = frame.dialect.keyword(keyword) else {
+            continue;
+        };
+        let Some(shape) =
+            keyword_value::checked_shape(defined, frame.dialect, frame.vocabularies_known)
+        else {
+            continue;
+        };
+        let value: Value = match index {
+            DEFS => serde_json::to_value(&schema.defs),
+            DEFINITIONS => serde_json::to_value(&schema.definitions),
+            PROPERTIES => serde_json::to_value(&schema.properties),
+            ITEMS => serde_json::to_value(&schema.items),
+            ALL_OF => serde_json::to_value(&schema.all_of),
+            ANY_OF => serde_json::to_value(&schema.any_of),
+            _ => serde_json::to_value(&schema.one_of),
+        }
+        .unwrap_or(Value::Null);
+        errors.push(JsonSchemaParseError::InvalidKeywordValue {
+            keyword: keyword.to_string(),
+            path: path_to(steps, at),
+            value,
+            expected: shape.expected_in(false),
+        });
+    }
+}
+
 /// Draft 4's boolean bounds of a typed schema object, which the model keeps in its
-/// extensions, rewritten into its numeric fields (see [`check_model`]).
+/// extensions, rewritten into its numeric fields (see [`check_model`]). A bound that is not a
+/// number (kept raw in the extensions too) leaves its modifier as written, so the check names
+/// the bound.
 fn normalize_typed_bounds(schema: &mut JsonSchema) {
     for modifier in ["exclusiveMinimum", "exclusiveMaximum"] {
         let Some(&Value::Bool(exclusive)) = schema.extensions.get(modifier) else {
             continue;
         };
+        let bound_name: &str = if modifier == "exclusiveMinimum" {
+            "minimum"
+        } else {
+            "maximum"
+        };
+        if schema.extensions.contains_key(bound_name) {
+            continue;
+        }
         schema.extensions.remove(modifier);
         let (bound, field, bound_name) = if modifier == "exclusiveMinimum" {
             (
@@ -2495,7 +2761,8 @@ fn normalize_typed_bounds(schema: &mut JsonSchema) {
 }
 
 /// Draft 4's boolean bounds of a raw schema object rewritten into the numeric shape (see
-/// [`check_model`]).
+/// [`check_model`]). A bound that is not a number leaves its modifier as written, so the check
+/// names the bound.
 fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
     for (modifier, bound) in [
         ("exclusiveMinimum", "minimum"),
@@ -2504,11 +2771,18 @@ fn normalize_raw_bounds(map: &mut serde_json::Map<String, Value>) {
         let Some(&Value::Bool(exclusive)) = map.get(modifier) else {
             continue;
         };
-        map.remove(modifier);
-        if !map.contains_key(bound) {
-            log_lone_modifier(modifier, exclusive, bound);
-        } else if exclusive && let Some(value) = map.remove(bound) {
-            map.insert(modifier.to_string(), value);
+        match map.get(bound) {
+            None => {
+                map.remove(modifier);
+                log_lone_modifier(modifier, exclusive, bound);
+            }
+            Some(Value::Number(_)) => {
+                map.remove(modifier);
+                if exclusive && let Some(value) = map.remove(bound) {
+                    map.insert(modifier.to_string(), value);
+                }
+            }
+            Some(_) => {}
         }
     }
 }
@@ -6509,6 +6783,98 @@ mod tests {
             "{\"exclusiveMinimum\":1,\n\"minLength\":\"x\"}",
             &JsonSchemaSettings::default(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_draft4_exclusive_flag_beside_a_wrong_bound_names_the_bound() {
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Err(vec![
+                "invalid \"minimum\" value \"x\" at /not: expected a number".to_string(),
+            ]),
+            Err(vec![
+                "invalid \"maximum\" value \"x\" at root: expected a number".to_string(),
+            ]),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":{"minimum":"x","exclusiveMinimum":true}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","maximum":"x","exclusiveMaximum":false}"#,
+        ]
+        .iter()
+        .map(|json| error_messages(json, &JsonSchemaSettings::default()))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_refuses_boolean_schemas_outside_additional_properties() {
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Err(vec![
+                "invalid \"not\" value true at root: expected a schema (an object)".to_string(),
+            ]),
+            Err(vec![
+                "invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects)"
+                    .to_string(),
+            ]),
+            Err(vec![
+                "invalid \"allOf\" value [{},false] at /properties/a: expected an array of schemas (objects)"
+                    .to_string(),
+            ]),
+            Ok(()),
+            Ok(()),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":true}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":true}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":{"allOf":[{},false]}}}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","additionalProperties":false,"additionalItems":true}"#,
+            r#"{"$schema":"http://json-schema.org/draft-06/schema#","not":true,"properties":{"a":true}}"#,
+        ]
+        .iter()
+        .map(|json| error_messages(json, &JsonSchemaSettings::default()))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_wrong_value_deep_in_a_typed_tree_is_found() {
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "invalid \"minLength\" value \"x\" at /properties/b/items/allOf/1: expected a non-negative integer"
+                .to_string(),
+        ]);
+        let actual: Result<(), Vec<String>> = error_messages(
+            r#"{"properties":{"a":{"type":"string"},"b":{"items":{"allOf":[{"type":"string"},{"minLength":"x"}]}},"c":{}}}"#,
+            &JsonSchemaSettings::default(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_unknown_metaschema_leaves_definitions_and_format_unchecked() {
+        let expected: Vec<Result<(), Vec<String>>> = vec![
+            Ok(()),
+            Ok(()),
+            Err(vec![
+                "invalid \"definitions\" value 5 at root: expected an object whose values are schemas"
+                    .to_string(),
+            ]),
+            Err(vec![
+                "invalid \"format\" value 5 at root: expected a string".to_string(),
+            ]),
+            Err(vec![
+                "invalid \"format\" value 5 at root: expected a string".to_string(),
+            ]),
+        ];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            r#"{"$schema":"https://x/meta","definitions":5}"#,
+            r#"{"$schema":"https://x/meta","format":5}"#,
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":5}"#,
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","format":5}"#,
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","format":5}"#,
+        ]
+        .iter()
+        .map(|json| error_messages(json, &JsonSchemaSettings::default()))
+        .collect();
         assert_eq!(expected, actual);
     }
 

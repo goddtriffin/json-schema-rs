@@ -2,7 +2,9 @@
 //! and the validator check keyword values by this one table, at every position (DESIGN.md,
 //! *Keyword values*).
 
-use super::dialect::{Dialect, ExclusiveBounds, Keyword, SubschemaPosition, VocabularyKind};
+use super::dialect::{
+    Dialect, ExclusiveBounds, Keyword, SubschemaPosition, VocabularyKind, VocabularySet,
+};
 use super::type_set::TypeSet;
 use crate::number;
 use serde::Deserialize;
@@ -49,9 +51,15 @@ pub(crate) enum ValueShape {
 }
 
 impl ValueShape {
-    /// Whether `value` has this shape.
+    /// Whether `value` has this shape, where a schema may be a boolean.
     pub(crate) fn fits(self, value: &Value) -> bool {
-        let schema = |v: &Value| matches!(v, Value::Object(_) | Value::Bool(_));
+        self.fits_in(value, true)
+    }
+
+    /// Whether `value` has this shape, where a schema is an object and, when `boolean_schemas`,
+    /// also a boolean (see [`takes_boolean_schemas`]).
+    pub(crate) fn fits_in(self, value: &Value, boolean_schemas: bool) -> bool {
+        let schema = |v: &Value| v.is_object() || (boolean_schemas && v.is_boolean());
         let strings =
             |v: &Value| matches!(v, Value::Array(items) if items.iter().all(Value::is_string));
         match (self, value) {
@@ -78,58 +86,95 @@ impl ValueShape {
         }
     }
 
-    /// What the value must be, for an error message.
+    /// What the value must be, for an error message, where a schema may be a boolean.
     pub(crate) fn expected(self) -> &'static str {
-        match self {
-            ValueShape::Any => "any JSON value",
-            ValueShape::String => "a string",
-            ValueShape::Boolean | ValueShape::BooleanBound => "a boolean",
-            ValueShape::Number => "a number",
-            ValueShape::PositiveNumber => "a number strictly greater than 0",
-            ValueShape::Count => "a non-negative integer",
-            ValueShape::Types => "a type name or an array of type names",
-            ValueShape::Array => "an array",
-            ValueShape::Strings => "an array of strings",
-            ValueShape::Schema => "a schema (an object or a boolean)",
-            ValueShape::Schemas => "an array of schemas",
-            ValueShape::SchemaOrSchemas => {
+        self.expected_in(true)
+    }
+
+    /// What the value must be, for an error message, where a schema is an object and, when
+    /// `boolean_schemas`, also a boolean.
+    pub(crate) fn expected_in(self, boolean_schemas: bool) -> &'static str {
+        match (self, boolean_schemas) {
+            (ValueShape::Any, _) => "any JSON value",
+            (ValueShape::String, _) => "a string",
+            (ValueShape::Boolean | ValueShape::BooleanBound, _) => "a boolean",
+            (ValueShape::Number, _) => "a number",
+            (ValueShape::PositiveNumber, _) => "a number strictly greater than 0",
+            (ValueShape::Count, _) => "a non-negative integer",
+            (ValueShape::Types, _) => "a type name or an array of type names",
+            (ValueShape::Array, _) => "an array",
+            (ValueShape::Strings, _) => "an array of strings",
+            (ValueShape::Schema, true) => "a schema (an object or a boolean)",
+            (ValueShape::Schema, false) => "a schema (an object)",
+            (ValueShape::Schemas, true) => "an array of schemas",
+            (ValueShape::Schemas, false) => "an array of schemas (objects)",
+            (ValueShape::SchemaOrSchemas, true) => {
                 "a schema (an object or a boolean) or an array of schemas"
             }
-            ValueShape::SchemaMap => "an object whose values are schemas",
-            ValueShape::BooleanMap => "an object whose values are booleans",
-            ValueShape::StringsMap => "an object whose values are arrays of strings",
-            ValueShape::Dependencies => "an object whose values are schemas or arrays of strings",
+            (ValueShape::SchemaOrSchemas, false) => {
+                "a schema (an object) or an array of schemas (objects)"
+            }
+            (ValueShape::SchemaMap, true) => "an object whose values are schemas",
+            (ValueShape::SchemaMap, false) => "an object whose values are schemas (objects)",
+            (ValueShape::BooleanMap, _) => "an object whose values are booleans",
+            (ValueShape::StringsMap, _) => "an object whose values are arrays of strings",
+            (ValueShape::Dependencies, true) => {
+                "an object whose values are schemas or arrays of strings"
+            }
+            (ValueShape::Dependencies, false) => {
+                "an object whose values are schemas (objects) or arrays of strings"
+            }
         }
     }
 }
 
-/// The shape of the value of `keyword` (one of `dialect`'s) and the vocabulary that defines it
-/// (`None` for `format`, which two vocabularies share and which is read whichever is in force),
-/// or `None` when it takes any value.
-fn keyword_value(
-    keyword: &Keyword,
-    dialect: Dialect,
-) -> Option<(ValueShape, Option<VocabularyKind>)> {
+/// Whether a schema in the value of `keyword` (one of `dialect`'s) may be a boolean: from
+/// draft 6 everywhere; in draft 4 only as the whole value of `additionalProperties` or
+/// `additionalItems`, the two keywords its metaschema lets take a boolean.
+pub(crate) fn takes_boolean_schemas(keyword: &str, dialect: Dialect) -> bool {
+    dialect.boolean_schemas() || matches!(keyword, "additionalProperties" | "additionalItems")
+}
+
+/// What defines a keyword, which decides when its value is checked (see [`checked_shape`]).
+#[derive(Clone, Copy)]
+enum Owner {
+    /// The core vocabulary (every draft's identifiers and references).
+    Core,
+    /// A vocabulary other than core.
+    Vocabulary(VocabularyKind),
+    /// `format`: the format vocabularies (2019-09's `format`, 2020-12's `format-annotation` and
+    /// `format-assertion`).
+    Format,
+    /// The standard metaschema itself, outside every vocabulary: `definitions` and
+    /// `dependencies`, which the 2019-09 and 2020-12 metaschemas keep for compatibility.
+    /// Before 2019-09, the draft's metaschema.
+    Metaschema,
+}
+
+/// The shape of the value of `keyword` (one of `dialect`'s) and what defines the keyword, or
+/// `None` when it takes any value.
+fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Owner)> {
     use ValueShape as S;
     use VocabularyKind as V;
-    let core = |shape: ValueShape| Some((shape, Some(V::Core)));
-    let applicator = |shape: ValueShape| Some((shape, Some(V::Applicator)));
-    let validation = |shape: ValueShape| Some((shape, Some(V::Validation)));
-    let meta_data = |shape: ValueShape| Some((shape, Some(V::MetaData)));
-    let content = |shape: ValueShape| Some((shape, Some(V::Content)));
+    let core = |shape: ValueShape| Some((shape, Owner::Core));
+    let applicator = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::Applicator)));
+    let validation = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::Validation)));
+    let meta_data = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::MetaData)));
+    let content = |shape: ValueShape| Some((shape, Owner::Vocabulary(V::Content)));
     match keyword.name {
         "$schema" | "$id" | "id" | "$ref" | "$anchor" | "$dynamicAnchor" | "$dynamicRef"
         | "$recursiveRef" | "$comment" => core(S::String),
         "$recursiveAnchor" => core(S::Boolean),
         "$vocabulary" => core(S::BooleanMap),
-        "$defs" | "definitions" => core(S::SchemaMap),
+        "$defs" => core(S::SchemaMap),
+        "definitions" => Some((S::SchemaMap, Owner::Metaschema)),
         "properties" | "patternProperties" | "dependentSchemas" => applicator(S::SchemaMap),
         "allOf" | "anyOf" | "oneOf" | "prefixItems" => applicator(S::Schemas),
         "items" => applicator(match keyword.subschemas {
             Some(SubschemaPosition::SingleOrArray) => S::SchemaOrSchemas,
             _ => S::Schema,
         }),
-        "dependencies" => applicator(S::Dependencies),
+        "dependencies" => Some((S::Dependencies, Owner::Metaschema)),
         "additionalProperties"
         | "additionalItems"
         | "propertyNames"
@@ -138,7 +183,9 @@ fn keyword_value(
         | "if"
         | "then"
         | "else" => applicator(S::Schema),
-        "unevaluatedItems" | "unevaluatedProperties" => Some((S::Schema, Some(V::Unevaluated))),
+        "unevaluatedItems" | "unevaluatedProperties" => {
+            Some((S::Schema, Owner::Vocabulary(V::Unevaluated)))
+        }
         "type" => validation(S::Types),
         "enum" => validation(S::Array),
         "const" => validation(S::Any),
@@ -160,7 +207,7 @@ fn keyword_value(
         "examples" => meta_data(S::Array),
         "contentEncoding" | "contentMediaType" => content(S::String),
         "contentSchema" => content(S::Schema),
-        "format" => Some((S::String, None)),
+        "format" => Some((S::String, Owner::Format)),
         _ => None,
     }
 }
@@ -179,19 +226,27 @@ pub(crate) fn vocabulary_read(dialect: Dialect, vocabulary: VocabularyKind) -> b
 }
 
 /// The shape the value of `keyword` (one of `dialect`'s) must have, or `None` when nothing checks
-/// it: `dialect` gives it no shape, or the vocabulary that defines it is not in force. With
+/// it: `dialect` gives it no shape, or what defines it is not in force. With
 /// `vocabularies_known` false (a document whose metaschema is not known yet), only the core
-/// vocabulary and `format` are checked; the validator checks the rest once the registry has
-/// read the metaschema's `$vocabulary`.
+/// vocabulary is checked; the validator checks the rest once the registry has read the
+/// metaschema's `$vocabulary`. `format` is checked when a format vocabulary is in force;
+/// `definitions` and `dependencies` only under a standard metaschema (its vocabularies are
+/// [`VocabularySet::standard`]), the only place they are defined from 2019-09.
 pub(crate) fn checked_shape(
     keyword: &Keyword,
     dialect: Dialect,
     vocabularies_known: bool,
 ) -> Option<ValueShape> {
-    let (shape, vocabulary) = keyword_value(keyword, dialect)?;
-    match vocabulary {
-        None | Some(VocabularyKind::Core) => Some(shape),
-        Some(_) if !vocabularies_known => None,
-        Some(vocabulary) => vocabulary_read(dialect, vocabulary).then_some(shape),
-    }
+    let (shape, owner) = keyword_value(keyword, dialect)?;
+    let checked: bool = match owner {
+        Owner::Core => true,
+        _ if !vocabularies_known => false,
+        Owner::Vocabulary(vocabulary) => vocabulary_read(dialect, vocabulary),
+        Owner::Format => {
+            dialect.vocabulary_active(VocabularyKind::FormatAnnotation)
+                || dialect.vocabulary_active(VocabularyKind::FormatAssertion)
+        }
+        Owner::Metaschema => dialect.active_vocabularies == VocabularySet::standard(),
+    };
+    checked.then_some(shape)
 }

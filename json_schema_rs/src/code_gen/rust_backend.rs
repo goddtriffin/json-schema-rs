@@ -22,7 +22,9 @@ use super::type_graph::{
     UnionKind, UnionNode,
 };
 use super::variant_names::lint_clean_variant_names;
-use crate::json_schema::{IntegerSemantics, JsonSchemaSettings, Registry, Schema};
+use crate::json_schema::{
+    IntegerSemantics, JsonSchemaSettings, Registry, Schema, check_unparsed_model,
+};
 use crate::number;
 use crate::sanitizers::{
     RenameRule, enum_variant_name_from_value, is_rust_keyword, sanitize_field_name,
@@ -44,6 +46,14 @@ impl CodeGenBackend for RustBackend {
         settings: &CodeGenSettings,
     ) -> CodeGenResult<GenerateRustOutput> {
         let schemas: Vec<&Schema> = input.schemas().collect();
+        // A schema read with serde's `Deserialize` (or built in code) skipped the keyword-value
+        // check parsing does; a parsed one has nothing left for it.
+        for (index, schema) in schemas.iter().enumerate() {
+            check_unparsed_model(schema).map_err(|errors| CodeGenError::Batch {
+                index,
+                source: Box::new(CodeGenError::InvalidSchema(errors)),
+            })?;
+        }
         let retriever: CachingRetriever<'_> = input.caching_retriever();
         let registries: Vec<Registry<'_>> = schemas
             .iter()
@@ -140,7 +150,9 @@ pub(crate) fn prepare_graph(
 ///
 /// # Errors
 ///
-/// - [`CodeGenError::Batch`] with the schema's index when one schema fails: its registry cannot
+/// - [`CodeGenError::Batch`] with the schema's index when one schema fails: it was not parsed
+///   (read with serde's `Deserialize`, or built in code) and holds keyword values its draft does
+///   not allow ([`CodeGenError::InvalidSchema`]), its registry cannot
 ///   be built (a document that cannot be retrieved, a duplicate `$id`, ...), a `$ref` does not
 ///   resolve, (with self-validating types) the schema cannot be embedded, or (with
 ///   `arbitrary-precision`) an `enum` / `const` number has no exact Rust literal
@@ -4135,6 +4147,50 @@ mod tests {
     use crate::json_schema::{JsonSchema, JsonType, RegistryError, Schema};
     use crate::sanitizers::awkward_names;
     use serde_json::Value;
+
+    /// The message of each keyword-value error `generate_rust` gives for `json`, read with
+    /// serde's `Deserialize` (skipping the check parsing does).
+    fn unparsed_input_errors(json: &str, settings: &CodeGenSettings) -> Vec<String> {
+        let schema: Schema = serde_json::from_str(json).expect("serde read");
+        match generate_rust(&[schema], settings) {
+            Err(CodeGenError::Batch { index: 0, source }) => match *source {
+                CodeGenError::InvalidSchema(errors) => {
+                    errors.iter().map(ToString::to_string).collect()
+                }
+                other => vec![format!("unexpected: {other}")],
+            },
+            Err(other) => vec![format!("unexpected: {other}")],
+            Ok(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unparsed_schema_with_wrong_keyword_values_is_refused() {
+        let expected: Vec<Vec<String>> = vec![
+            vec![
+                "invalid \"type\" value \"strng\" at root: expected a type name or an array of type names"
+                    .to_string(),
+            ],
+            vec![
+                "invalid \"required\" value 5 at root: expected an array of strings".to_string(),
+                "invalid \"type\" value 5 at /properties/a: expected a type name or an array of type names"
+                    .to_string(),
+            ],
+            Vec::new(),
+        ];
+        let actual: Vec<Vec<String>> = vec![
+            unparsed_input_errors(r#"{"type":"strng"}"#, &CodeGenSettings::default()),
+            unparsed_input_errors(
+                r#"{"type":"object","properties":{"a":{"type":5}},"required":5}"#,
+                &default_settings(),
+            ),
+            unparsed_input_errors(
+                r#"{"type":"object","properties":{"a":{"type":"string"}}}"#,
+                &default_settings(),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
 
     /// The defaults with self-validation off: these goldens show the shape of the generated
     /// types; the self-validating output has its own tests (see *Self-validating types*).

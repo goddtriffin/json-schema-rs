@@ -207,16 +207,29 @@ keywords.
   resource's dialect (an embedded resource of another draft switches it, see below) and checks every
   key against the table, then normalises draft-4 boolean bounds ([Draft-4 normalisation](#draft-4-normalisation)).
   Typed fields are right by construction, so the walk only has work where `extensions` holds a keyword
-  of some draft; the read notes whether one did, and a document without one skips the walk.
+  of some draft, or (in draft 4) where a typed field holds a boolean schema. The read marks each schema
+  object whose subtree holds one, by address; a document with no mark skips the walk, and the walk
+  descends only into marked typed subschemas (raw ones are always walked). A stale address of an object
+  freed during the read can only add a visit, never skip one.
   Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
   entry, then kept whole as written, so the usual case costs no extra copy.
+- **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
+  there; `"not": true` or `"properties": {"a": true}` is an `InvalidKeywordValue` with its path. No
+  draft-4 case of the JSON Schema Test Suite uses one elsewhere.
+- **A draft-4 bound that is not a number** keeps its `exclusiveMinimum` / `exclusiveMaximum` flag as
+  written, so the error names `minimum` / `maximum`, the keyword actually wrong.
 - **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
-  known: only core keywords and `format` are checked there, and the compiler checks the rest once the
-  metaschema's `$vocabulary` is known ([Compiled form](#compiled-form)).
+  known: only core keywords (`$id`, `$ref`, `$defs`, ...) are checked there, and the compiler checks the
+  rest once the metaschema's `$vocabulary` is known ([Compiled form](#compiled-form)). `format` belongs to
+  the format vocabularies and `definitions` / `dependencies` to the standard metaschemas, not to core, so
+  an unknown `$schema` leaves them unchecked too.
 - **An array `items` is left to the compiler**, in 2020-12 too, where it is not a schema: reverse codegen
   reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse.
-- A model read straight through serde (`serde_json::from_str::<JsonSchema>`) or built in code skips the
-  walk; the compiler checks the same table when it compiles it.
+- **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
+  walk. Codegen runs it on each such input (in the draft its `$schema` and `dialect_settings` give) and
+  returns `CodeGenError::InvalidSchema` in the input's `Batch` error; a quick scan of the typed tree
+  skips the copy and the walk when nothing could be wrong. The compiler checks the same table when it
+  compiles it.
 
 #### Nesting limit
 
