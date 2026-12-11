@@ -8699,6 +8699,82 @@ fn cli_validate_openapi_input_rejects_a_json_schema_document() {
     assert_eq!(expected, actual);
 }
 
+const PETSTORE_OPERATIONS: &str = r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","properties":{"id":{"type":"integer"}}}}},"paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}}}}}}"#;
+
+#[test]
+fn cli_generate_openapi_operation_schemas_are_ignored_by_default() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.json", PETSTORE_OPERATIONS)]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) = cli_generate_from(
+        &path,
+        &["petstore.json"],
+        &["--jss-input-format", "openapi"],
+    );
+    let rust: String = files.get("petstore.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, bool, String) = (true, true, false, String::new());
+    let actual: (bool, bool, bool, String) = (
+        success,
+        rust.contains("pub struct Pet {"),
+        rust.contains("pub struct CreatePetRequest {"),
+        stderr,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_openapi_operation_schemas_included_emits_a_struct_per_body() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.json", PETSTORE_OPERATIONS)]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) = cli_generate_from(
+        &path,
+        &["petstore.json"],
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-operation-schemas",
+            "included",
+        ],
+    );
+    let rust: String = files.get("petstore.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, bool, String) = (true, true, true, String::new());
+    let actual: (bool, bool, bool, String) = (
+        success,
+        rust.contains("pub struct Pet {"),
+        rust.contains("pub struct CreatePetRequest {"),
+        stderr,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_operation_schemas_requires_input_format() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETSTORE_OPERATIONS,
+        "{}",
+        &["--jss-openapi-operation-schemas", "included"],
+    );
+    let expected: i32 = 2;
+    assert_eq!(expected, actual.0);
+}
+
+#[test]
+fn cli_validate_openapi_operation_schema_rejects_an_invalid_body() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETSTORE_OPERATIONS,
+        r#"{"name":5}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-operation-schemas",
+            "included",
+            "--jss-openapi-schema",
+            "CreatePetRequest",
+        ],
+    );
+    let expected: i32 = 1;
+    assert_eq!(expected, actual.0);
+}
+
 #[test]
 fn cli_validate_openapi_schema_requires_input_format() {
     let (_path, actual): (String, (i32, String)) =

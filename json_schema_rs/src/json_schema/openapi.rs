@@ -2,13 +2,13 @@
 //! document an `OpenAPI` document's `components/schemas` stand for (DESIGN.md, *`OpenAPI` input*).
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
-use super::error::OpenApiError;
+use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
 use super::registry::{Uri, parse_uri, resolve_uri};
-use super::settings::{InputFormat, JsonSchemaSettings, NullableRef};
+use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
-use crate::json_pointer::{decode_token, fragment_to_pointer, push_uri_fragment};
+use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `$schema` of a document converted from `OpenAPI` 3.0.
 const DRAFT_04_URI: &str = "http://json-schema.org/draft-04/schema#";
@@ -25,6 +25,12 @@ const COMPONENTS_SCHEMAS: &str = "#/components/schemas";
 
 /// The fragment of a reference into the `components` object.
 const COMPONENTS: &str = "#/components";
+
+/// The fields of a Path Item Object that hold an Operation Object (OAS 3.0.3 §4.7.9; OAS 3.2
+/// §4.10.1 adds `query`), in the order their schemas are read.
+const METHODS: [&str; 9] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace", "query",
+];
 
 /// The `OpenAPI` 3.0 Schema Object's fields that draft 4 does not define (OAS 3.0.3 §4.7.24,
 /// *Fixed Fields*).
@@ -77,6 +83,84 @@ pub(crate) struct Converted {
     pub(crate) settings: JsonSchemaSettings,
     /// The `OpenAPI` keywords strict parsing accepts in [`Converted::document`].
     pub(crate) keywords: OpenApiKeywords,
+    /// Where each definition of [`Converted::document`] was in the `OpenAPI` document.
+    pub(crate) locations: Locations,
+}
+
+/// Where each definition of a converted document was in the `OpenAPI` document
+/// (`/definitions/Pet` was `/components/schemas/Pet`), so a parse error names the location the
+/// user wrote.
+#[derive(Debug)]
+pub(crate) struct Locations {
+    /// The root keyword the definitions are under (`definitions` or `$defs`).
+    container: &'static str,
+    /// Each definition's key, and the segments of its pointer in the `OpenAPI` document.
+    origins: BTreeMap<String, Vec<String>>,
+}
+
+impl Locations {
+    /// Each component in `schemas` at `/components/schemas/<name>`.
+    fn of_components(container: &'static str, schemas: &Map<String, Value>) -> Self {
+        let origins: BTreeMap<String, Vec<String>> = schemas
+            .keys()
+            .map(|name| {
+                let origin: Vec<String> = vec![
+                    "components".to_string(),
+                    "schemas".to_string(),
+                    name.clone(),
+                ];
+                (name.clone(), origin)
+            })
+            .collect();
+        Self { container, origins }
+    }
+
+    /// `pointer` (into the converted document) as a pointer into the `OpenAPI` document: one
+    /// below a definition starts at the definition's origin instead, any other is unchanged.
+    pub(crate) fn restore(&self, pointer: &JsonPointer) -> JsonPointer {
+        let mut segments = pointer.segments();
+        if segments.next() != Some(self.container) {
+            return pointer.clone();
+        }
+        let Some(origin) = segments.next().and_then(|key| self.origins.get(key)) else {
+            return pointer.clone();
+        };
+        JsonPointer::from_segments(origin.iter().map(String::as_str).chain(segments))
+    }
+
+    /// `errors` with each location pointing into the `OpenAPI` document ([`Locations::restore`]).
+    pub(crate) fn restore_errors(&self, errors: JsonSchemaParseErrors) -> JsonSchemaParseErrors {
+        errors.map(|error| match error {
+            JsonSchemaParseError::UnknownField { key, path } => {
+                JsonSchemaParseError::UnknownField {
+                    key,
+                    path: self.restore(&path),
+                }
+            }
+            JsonSchemaParseError::InvalidKeywordValue {
+                keyword,
+                path,
+                value,
+                expected,
+            } => JsonSchemaParseError::InvalidKeywordValue {
+                keyword,
+                path: self.restore(&path),
+                value,
+                expected,
+            },
+            JsonSchemaParseError::DepthLimitExceeded { limit, path } => {
+                JsonSchemaParseError::DepthLimitExceeded {
+                    limit,
+                    path: self.restore(&path),
+                }
+            }
+            JsonSchemaParseError::Metaschema(mut failure) => {
+                failure.instance_location = self.restore(&failure.instance_location);
+                JsonSchemaParseError::Metaschema(failure)
+            }
+            other => other,
+        })
+    }
 }
 
 /// The Schema Object an `OpenAPI` version uses.
@@ -126,7 +210,8 @@ impl SchemaObject {
 /// `$defs` (3.1 and 3.2, Draft 2020-12), with each reference to them moved along: a
 /// `#/components/schemas/...` `$ref`, one that spells out the document's own URI
 /// ([`JsonSchemaSettings::openapi_document_uri`]), and each `discriminator.mapping` value naming
-/// a component. Under `OpenAPI` 3.0, `nullable: true` adds `"null"` to the `type` beside it
+/// a component. Under [`OperationSchemas::Included`], each inline schema of an operation joins
+/// them ([`operation_schemas`]). Under `OpenAPI` 3.0, `nullable: true` adds `"null"` to the `type` beside it
 /// (and, under [`NullableRef::AllowsNull`], to a `$ref` or a lone `allOf` `$ref`), and
 /// `"type": "integer"` stays numeric (`1.0` is an integer) unless
 /// [`JsonSchemaSettings::integer_semantics`] says otherwise. The root validates against
@@ -185,6 +270,7 @@ pub(crate) fn to_json_schema(
         Some(_) => return Err(OpenApiError::InvalidComponents),
     };
     let container: &'static str = schema_object.container();
+    let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
         names: schemas.keys().cloned().collect(),
@@ -194,6 +280,9 @@ pub(crate) fn to_json_schema(
     };
     if rewrite.nullable_ref == NullableRef::AllowsNull {
         rewrite.null_components = rewrite.null_components(&schemas);
+    }
+    if settings.openapi_operation_schemas == OperationSchemas::Included {
+        hoist_operation_schemas(document.remove("paths"), &mut schemas, &mut locations)?;
     }
     rewrite.schemas(&mut schemas)?;
     let mut root: Map<String, Value> = Map::new();
@@ -221,6 +310,7 @@ pub(crate) fn to_json_schema(
     settings.openapi_schema = None;
     settings.openapi_document_uri = None;
     settings.openapi_nullable_ref = NullableRef::default();
+    settings.openapi_operation_schemas = OperationSchemas::default();
     if schema_object == SchemaObject::Draft04 && settings.integer_semantics.is_none() {
         // Kept numeric while goddtriffin/json-schema-rs#670 decides OpenAPI 3.0's integers.
         settings.integer_semantics = Some(IntegerSemantics::Numeric);
@@ -229,7 +319,259 @@ pub(crate) fn to_json_schema(
         document: Value::Object(root),
         settings,
         keywords,
+        locations,
     })
+}
+
+/// Moves every inline schema under `paths` into `schemas` under a unique name, recording where
+/// each came from; components keep their names. A `paths` that is not an object is an error.
+fn hoist_operation_schemas(
+    paths: Option<Value>,
+    schemas: &mut Map<String, Value>,
+    locations: &mut Locations,
+) -> Result<(), OpenApiError> {
+    let paths: Map<String, Value> = match paths {
+        None => return Ok(()),
+        Some(Value::Object(paths)) => paths,
+        Some(_) => return Err(OpenApiError::InvalidPaths),
+    };
+    let mut taken: BTreeSet<String> = schemas
+        .keys()
+        .flat_map(|name| [name.clone(), pascal_case(name)])
+        .collect();
+    for found in operation_schemas(paths) {
+        let name: String = unique_name(&found.words, &mut taken);
+        locations.origins.insert(name.clone(), found.origin);
+        schemas.insert(name, found.schema);
+    }
+    Ok(())
+}
+
+/// An inline schema of an operation ([`operation_schemas`]).
+#[derive(Debug, PartialEq)]
+struct OperationSchema {
+    /// The words its definition's name is made of (`createPet Response 200`).
+    words: String,
+    /// The segments of its pointer in the `OpenAPI` document.
+    origin: Vec<String>,
+    schema: Value,
+}
+
+/// The inline schemas of every operation in `paths` (a Paths Object), in document order: each
+/// path's `parameters`, then each operation's ([`METHODS`], then OAS 3.2's
+/// `additionalOperations`) parameters, request body and responses. Its words start with the
+/// operation's `operationId`, or the path and method when it has none: a request body's are
+/// `<operation> Request`, a response's `<operation> Response <status>`, an operation
+/// parameter's `<operation> <in> <name>`, and a path parameter's `<path> <in> <name>`. When a
+/// request body or response has a schema under more than one media type, each one's words end
+/// with its media type. A Reference Object (a request body, response or parameter that is a
+/// `$ref`) and a schema that is only a `$ref` (which already has a type) are skipped.
+fn operation_schemas(paths: Map<String, Value>) -> Vec<OperationSchema> {
+    let mut found: Vec<OperationSchema> = Vec::new();
+    for (path, item) in paths {
+        let Value::Object(mut item) = item else {
+            continue;
+        };
+        let at_path: Vec<String> = vec!["paths".to_string(), path.clone()];
+        if let Some(Value::Array(parameters)) = item.remove("parameters") {
+            parameter_schemas(&path, parameters, &at_path, &mut found);
+        }
+        let mut operations: Vec<(String, Value, Vec<String>)> = Vec::new();
+        for method in METHODS {
+            if let Some(operation) = item.remove(method) {
+                let origin: Vec<String> = [at_path.as_slice(), &[method.to_string()]].concat();
+                operations.push((method.to_string(), operation, origin));
+            }
+        }
+        if let Some(Value::Object(additional)) = item.remove("additionalOperations") {
+            for (method, operation) in additional {
+                let origin: Vec<String> = [
+                    at_path.as_slice(),
+                    &["additionalOperations".to_string(), method.clone()],
+                ]
+                .concat();
+                operations.push((method, operation, origin));
+            }
+        }
+        for (method, operation, origin) in operations {
+            let Value::Object(mut operation) = operation else {
+                continue;
+            };
+            let name: String = match operation.get("operationId") {
+                Some(Value::String(id)) if !id.is_empty() => id.clone(),
+                _ => format!("{path} {method}"),
+            };
+            if let Some(Value::Array(parameters)) = operation.remove("parameters") {
+                parameter_schemas(&name, parameters, &origin, &mut found);
+            }
+            if let Some(body) = operation.remove("requestBody") {
+                let at: Vec<String> = [origin.as_slice(), &["requestBody".to_string()]].concat();
+                content_schemas(&format!("{name} Request"), body, &at, &mut found);
+            }
+            if let Some(Value::Object(responses)) = operation.remove("responses") {
+                for (status, response) in responses {
+                    let at: Vec<String> = [
+                        origin.as_slice(),
+                        &["responses".to_string(), status.clone()],
+                    ]
+                    .concat();
+                    content_schemas(
+                        &format!("{name} Response {status}"),
+                        response,
+                        &at,
+                        &mut found,
+                    );
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The schema of each Parameter Object in `parameters` (its `schema`, or the one in its
+/// `content`), named `<owner> <in> <name>`. `origin` is the pointer of the object holding
+/// `parameters`.
+fn parameter_schemas(
+    owner: &str,
+    parameters: Vec<Value>,
+    origin: &[String],
+    found: &mut Vec<OperationSchema>,
+) {
+    for (index, parameter) in parameters.into_iter().enumerate() {
+        let Value::Object(mut parameter) = parameter else {
+            continue;
+        };
+        let (Some(Value::String(name)), Some(Value::String(location))) =
+            (parameter.get("name"), parameter.get("in"))
+        else {
+            continue;
+        };
+        let words: String = format!("{owner} {location} {name}");
+        let at: Vec<String> = [origin, &["parameters".to_string(), index.to_string()]].concat();
+        if let Some(schema) = parameter.remove("schema") {
+            push_schema(
+                words,
+                [at.as_slice(), &["schema".to_string()]].concat(),
+                schema,
+                found,
+            );
+        } else if let Some(content) = parameter.remove("content") {
+            let mut holder: Map<String, Value> = Map::new();
+            holder.insert("content".to_string(), content);
+            content_schemas(&words, Value::Object(holder), &at, found);
+        }
+    }
+}
+
+/// The schema of each media type in `holder`'s `content` (a Request Body, Response or
+/// Parameter Object), named `words`, followed by the media type when more than one has a
+/// schema. `origin` is `holder`'s pointer.
+fn content_schemas(
+    words: &str,
+    holder: Value,
+    origin: &[String],
+    found: &mut Vec<OperationSchema>,
+) {
+    let Value::Object(mut holder) = holder else {
+        return;
+    };
+    let Some(Value::Object(content)) = holder.remove("content") else {
+        return;
+    };
+    let with_schema: Vec<(String, Value)> = content
+        .into_iter()
+        .filter_map(|(media_type, media)| match media {
+            Value::Object(mut media) => media.remove("schema").map(|schema| (media_type, schema)),
+            _ => None,
+        })
+        .collect();
+    let several: bool = with_schema.len() > 1;
+    for (media_type, schema) in with_schema {
+        let words: String = if several {
+            format!("{words} {media_type}")
+        } else {
+            words.to_string()
+        };
+        let at: Vec<String> = [
+            origin,
+            &["content".to_string(), media_type, "schema".to_string()],
+        ]
+        .concat();
+        push_schema(words, at, schema, found);
+    }
+}
+
+/// Adds `schema` to `found` unless it is only a `$ref`.
+fn push_schema(
+    words: String,
+    origin: Vec<String>,
+    schema: Value,
+    found: &mut Vec<OperationSchema>,
+) {
+    if let Value::Object(map) = &schema
+        && map.len() == 1
+        && map.contains_key("$ref")
+    {
+        return;
+    }
+    found.push(OperationSchema {
+        words,
+        origin,
+        schema,
+    });
+}
+
+/// `words` in `PascalCase`: split at every character that is not an ASCII letter or digit, before
+/// an upper-case letter whose previous letter (digits between them are skipped) is lower-case, and
+/// before the last upper-case
+/// letter of an acronym followed by a lower-case one (`XMLHttp` is `Xml Http`); each word then
+/// starts upper-case and the rest is lower-case (`/pets/{petId} get` is `PetsPetIdGet`, `4XX` is
+/// `4xx`). Codegen's type names split words the same way, without needing the codegen feature.
+fn pascal_case(words: &str) -> String {
+    let characters: Vec<char> = words.chars().collect();
+    let mut name: String = String::new();
+    let mut word_start: bool = true;
+    // The case of the word's previous letter, if any (`None` at a word's start).
+    let mut previous_lowercase: Option<bool> = None;
+    for (index, &character) in characters.iter().enumerate() {
+        if !character.is_ascii_alphanumeric() {
+            word_start = true;
+            previous_lowercase = None;
+            continue;
+        }
+        let next: Option<char> = characters.get(index + 1).copied();
+        if character.is_ascii_uppercase()
+            && let Some(lowercase) = previous_lowercase
+            && (lowercase || next.is_some_and(|c| c.is_ascii_lowercase()))
+        {
+            word_start = true;
+        }
+        if character.is_ascii_alphabetic() {
+            previous_lowercase = Some(character.is_ascii_lowercase());
+        }
+        if word_start {
+            name.push(character.to_ascii_uppercase());
+            word_start = false;
+        } else {
+            name.push(character.to_ascii_lowercase());
+        }
+    }
+    name
+}
+
+/// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
+/// `<name>3`, ... not in `taken` (component keys, their `PascalCase` forms and the names given so
+/// far), which it is added to. A component keeps its own name.
+fn unique_name(words: &str, taken: &mut BTreeSet<String>) -> String {
+    let base: String = pascal_case(words);
+    let mut name: String = base.clone();
+    let mut number: usize = 2;
+    while taken.contains(&name) {
+        name = format!("{base}{number}");
+        number += 1;
+    }
+    taken.insert(name.clone());
+    name
 }
 
 /// The `$ref` to component `name` once it is under `container`: `#/definitions/a~1b`.
@@ -365,7 +707,8 @@ impl Rewrite {
     }
 
     /// The components (`OpenAPI` 3.0, as written) whose schema already allows `null`: a `type`
-    /// that includes `"null"`, `nullable: true` beside a `type`, `nullable: true` beside a
+    /// that includes `"null"` or `nullable: true` beside a `type` (either with no `enum`, or one
+    /// that lists `null`), `nullable: true` beside a
     /// reference ([`is_reference_schema`], which [`NullableRef::AllowsNull`] wraps), or a reference
     /// to such a component. Found by repeating a pass over the components until none is added,
     /// so a chain of references needs no recursion; each pass adds one or stops.
@@ -381,8 +724,10 @@ impl Rewrite {
                     continue;
                 }
                 let nullable: bool = map.get("nullable") == Some(&Value::Bool(true));
-                let allows_null: bool = type_includes_null(map)
-                    || (nullable && (map.contains_key("type") || is_reference_schema(map)))
+                let allows_null: bool = ((type_includes_null(map)
+                    || (nullable && map.contains_key("type")))
+                    && enum_allows_null(map))
+                    || (nullable && is_reference_schema(map))
                     || (is_reference_schema(map)
                         && self.references(map, self.document_uri.as_ref(), &found));
                 if allows_null {
@@ -499,6 +844,14 @@ fn apply_nullable(schema: &mut Map<String, Value>, wrap_reference: bool) {
     }
 }
 
+/// Whether `schema`'s `enum`, if it has one, lists `null` (`nullable` leaves `enum` as written).
+fn enum_allows_null(schema: &Map<String, Value>) -> bool {
+    match schema.get("enum") {
+        Some(Value::Array(values)) => values.contains(&Value::Null),
+        _ => true,
+    }
+}
+
 /// Whether `schema`'s `type` is or lists `"null"`.
 fn type_includes_null(schema: &Map<String, Value>) -> bool {
     match schema.get("type") {
@@ -524,11 +877,15 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenApiKeywords, to_json_schema};
+    use super::{OpenApiKeywords, pascal_case, to_json_schema, unique_name};
+    use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
-    use crate::json_schema::settings::{InputFormat, JsonSchemaSettings, NullableRef};
+    use crate::json_schema::settings::{
+        InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
+    };
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
 
     fn openapi() -> JsonSchemaSettings {
         JsonSchemaSettings::builder()
@@ -1521,18 +1878,435 @@ mod tests {
 
     #[test]
     fn converted_settings_drop_the_openapi_settings() {
-        let expected: (Option<String>, NullableRef) = (None, NullableRef::Ignored);
+        let expected: (Option<String>, NullableRef, OperationSchemas) =
+            (None, NullableRef::Ignored, OperationSchemas::Ignored);
         let settings: JsonSchemaSettings = JsonSchemaSettings {
             openapi_nullable_ref: NullableRef::AllowsNull,
+            openapi_operation_schemas: OperationSchemas::Included,
             ..petstore()
         };
         let converted: JsonSchemaSettings = to_json_schema(json!({"openapi": "3.0.3"}), &settings)
             .expect("convert")
             .settings;
-        let actual: (Option<String>, NullableRef) = (
+        let actual: (Option<String>, NullableRef, OperationSchemas) = (
             converted.openapi_document_uri,
             converted.openapi_nullable_ref,
+            converted.openapi_operation_schemas,
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_nullable_enum_without_null_is_wrapped() {
+        // The enum rejects null whatever `nullable` says, so the component does not allow it.
+        let expected: Value = json!({"anyOf": [{"$ref": "#/definitions/Color"}, {"type": "null"}]});
+        let actual: Value = definitions_allowing_null(&json!({
+            "Color": {"type": "string", "nullable": true, "enum": ["red"]},
+            "Pet": {"$ref": "#/components/schemas/Color", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_nullable_enum_listing_null_is_not_wrapped() {
+        let expected: Value = json!({"$ref": "#/definitions/Color"});
+        let actual: Value = definitions_allowing_null(&json!({
+            "Color": {"type": "string", "nullable": true, "enum": ["red", null]},
+            "Pet": {"$ref": "#/components/schemas/Color", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_reference_to_a_type_null_enum_without_null_is_wrapped() {
+        let expected: Value = json!({"anyOf": [{"$ref": "#/definitions/Color"}, {"type": "null"}]});
+        let actual: Value = definitions_allowing_null(&json!({
+            "Color": {"type": ["string", "null"], "enum": ["red"]},
+            "Pet": {"$ref": "#/components/schemas/Color", "nullable": true},
+        }))["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    fn included() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .build()
+    }
+
+    /// The definitions (or `$defs`) of `document` converted under [`included`].
+    fn operation_definitions(document: Value, container: &str) -> Value {
+        to_json_schema(document, &included())
+            .expect("convert")
+            .document[container]
+            .clone()
+    }
+
+    /// A 3.0 document whose `paths` hold the `/pets` operations below.
+    fn pets_30(paths: &Value) -> Value {
+        json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {"Pet": {"type": "object"}}},
+            "paths": paths.clone(),
+        })
+    }
+
+    #[test]
+    fn operation_schemas_are_ignored_by_default() {
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "definitions": {"Pet": {"type": "object"}},
+        });
+        let actual: Value = convert(pets_30(&json!({"/pets": {"post": {
+            "operationId": "createPet",
+            "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+        }}})));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_schemas_are_named_after_the_operation_id() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "PetsPetIdPathPetId": {"type": "string"},
+            "GetPetQueryVerbose": {"type": "boolean"},
+            "GetPetResponse200": {
+                "type": "object",
+                "properties": {"pet": {"$ref": "#/definitions/Pet"}},
+            },
+            "GetPetResponseDefault": {"type": "object", "properties": {"code": {"type": "integer"}}},
+            "CreatePetRequest": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "CreatePetResponse201": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({
+                "/pets/{petId}": {
+                    "parameters": [
+                        {"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}},
+                    ],
+                    "get": {
+                        "operationId": "getPet",
+                        "parameters": [{"name": "verbose", "in": "query", "schema": {"type": "boolean"}}],
+                        "responses": {
+                            "200": {"description": "ok", "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "properties": {"pet": {"$ref": "#/components/schemas/Pet"}},
+                            }}}},
+                            "default": {"description": "error", "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "properties": {"code": {"type": "integer"}},
+                            }}}},
+                        },
+                    },
+                },
+                "/pets": {"post": {
+                    "operationId": "createPet",
+                    "requestBody": {"content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                    }}}},
+                    "responses": {"201": {"description": "created", "content": {
+                        "text/plain": {"schema": {"type": "string"}},
+                    }}},
+                }},
+            })),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_without_an_operation_id_is_named_after_its_path_and_method() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "PetsPetIdPutRequest": {"type": "string"},
+            "PetsPetIdPutResponse4xx": {"type": "integer"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets/{petId}": {"put": {
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                "responses": {"4XX": {"description": "bad", "content": {
+                    "application/json": {"schema": {"type": "integer"}},
+                }}},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn several_media_types_each_add_their_media_type() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "CreatePetRequestApplicationJson": {"type": "object"},
+            "CreatePetRequestApplicationXml": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {
+                    "application/json": {"schema": {"type": "object"}},
+                    "application/xml": {"schema": {"type": "string"}},
+                    "text/plain": {},
+                }},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn references_and_reference_objects_add_no_operation_schema() {
+        // A schema that is only a `$ref` already has a type; a Reference Object (a request
+        // body, response or parameter that is a `$ref`) is not read.
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "parameters": [{"$ref": "#/components/parameters/Limit"}],
+                "requestBody": {"content": {"application/json": {
+                    "schema": {"$ref": "#/components/schemas/Pet"},
+                }}},
+                "responses": {"200": {"$ref": "#/components/responses/Ok"}},
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parameter_content_schema_becomes_a_definition() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "ListPetsQueryFilter": {"type": "object"},
+        });
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [
+                    {"name": "filter", "in": "query", "content": {
+                        "application/json": {"schema": {"type": "object"}},
+                    }},
+                    {"in": "query", "schema": {"type": "string"}},
+                ],
+            }}})),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_schema_name_taken_by_a_component_is_numbered() {
+        let expected: Value = json!({
+            "CreatePetRequest": {"type": "object"},
+            "CreatePetRequest2": {"type": "string"},
+            "CreatePetRequest3": {"type": "integer"},
+        });
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.0.3",
+                "components": {"schemas": {"CreatePetRequest": {"type": "object"}}},
+                "paths": {
+                    "/a": {"post": {
+                        "operationId": "createPet",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    }},
+                    "/b": {"post": {
+                        "operationId": "createPet",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "integer"}}}},
+                    }},
+                },
+            }),
+            "definitions",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unique_name_avoids_taken_names_and_their_type_names() {
+        let expected: (Vec<String>, BTreeSet<String>) = (
+            vec![
+                "CreatePetRequest2".to_string(),
+                "CreatePetRequest3".to_string(),
+                "PetGet".to_string(),
+            ],
+            [
+                "CreatePetRequest",
+                "CreatePetRequest2",
+                "CreatePetRequest3",
+                "PetGet",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        );
+        let mut taken: BTreeSet<String> = BTreeSet::from(["CreatePetRequest".to_string()]);
+        let names: Vec<String> = ["createPet Request", "createPet Request", "/pet get"]
+            .into_iter()
+            .map(|words| unique_name(words, &mut taken))
+            .collect();
+        let actual: (Vec<String>, BTreeSet<String>) = (names, taken);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn pascal_case_splits_words() {
+        let expected: Vec<&str> = vec![
+            "CreatePetRequest",
+            "PetsPetIdGetResponse4xx",
+            "XmlHttpRequest",
+            "Pet2Name",
+            "ListPetsQueryLimit",
+            "",
+        ];
+        let actual: Vec<String> = [
+            "createPet Request",
+            "/pets/{petId} get Response 4XX",
+            "XMLHttpRequest",
+            "pet2Name",
+            "list_pets query limit",
+            "/",
+        ]
+        .into_iter()
+        .map(pascal_case)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_31_operation_schemas_become_defs() {
+        let expected: Value = json!({
+            "Pet": {"type": "object"},
+            "ListPetsResponse200": {"type": "array", "items": {"$ref": "#/$defs/Pet"}},
+        });
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.1.0",
+                "components": {"schemas": {"Pet": {"type": "object"}}},
+                "paths": {"/pets": {"get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {"description": "ok", "content": {"application/json": {
+                        "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Pet"}},
+                    }}}},
+                }}},
+            }),
+            "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_32_query_and_additional_operations_are_read() {
+        let expected: Value = json!({
+            "SearchPetsRequest": {"type": "object"},
+            "PetsCopyRequest": {"type": "string"},
+        });
+        let actual: Value = operation_definitions(
+            json!({
+                "openapi": "3.2.0",
+                "paths": {"/pets": {
+                    "query": {
+                        "operationId": "searchPets",
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
+                    },
+                    "additionalOperations": {"COPY": {
+                        "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+                    }},
+                }},
+            }),
+            "$defs",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_30_operation_schema_reads_nullable() {
+        let expected: Value = json!({"type": ["string", "null"]});
+        let actual: Value = operation_definitions(
+            pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {
+                    "schema": {"type": "string", "nullable": true},
+                }}},
+            }}})),
+            "definitions",
+        )["CreatePetRequest"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_schema_can_name_an_operation_schema() {
+        let expected: Value = json!([{"$ref": "#/definitions/CreatePetRequest"}]);
+        let settings: JsonSchemaSettings = JsonSchemaSettings {
+            openapi_schema: Some("CreatePetRequest".to_string()),
+            ..included()
+        };
+        let actual: Value = to_json_schema(
+            pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+            }}})),
+            &settings,
+        )
+        .expect("convert")
+        .document["allOf"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn paths_that_are_not_an_object_are_an_error() {
+        let expected: OpenApiError = OpenApiError::InvalidPaths;
+        let actual: OpenApiError = convert_error(pets_30(&json!([])), &included());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn paths_that_are_not_an_object_are_ignored_by_default() {
+        let expected: Value = json!({"Pet": {"type": "object"}});
+        let actual: Value = convert(pets_30(&json!([])))["definitions"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn locations_restore_definition_pointers() {
+        let expected: Vec<String> = vec![
+            "/components/schemas/Pet/properties/name".to_string(),
+            "/paths/~1pets/post/requestBody/content/application~1json/schema/type".to_string(),
+            "/definitions/Unknown".to_string(),
+            "/allOf/0".to_string(),
+            "/definitions".to_string(),
+            String::new(),
+        ];
+        let locations = to_json_schema(
+            pets_30(&json!({"/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}},
+            }}})),
+            &included(),
+        )
+        .expect("convert")
+        .locations;
+        let actual: Vec<String> = [
+            vec!["definitions", "Pet", "properties", "name"],
+            vec!["definitions", "CreatePetRequest", "type"],
+            vec!["definitions", "Unknown"],
+            vec!["allOf", "0"],
+            vec!["definitions"],
+            vec![],
+        ]
+        .into_iter()
+        .map(|segments| {
+            locations
+                .restore(&JsonPointer::from_segments(segments))
+                .as_str()
+                .to_string()
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 }

@@ -63,6 +63,21 @@ pub enum NullableRef {
     AllowsNull,
 }
 
+/// Whether the schemas inside an `OpenAPI` document's operations (request bodies, responses and
+/// parameters under `paths`) become definitions of the converted document, and so types
+/// (DESIGN.md, *`OpenAPI` input*).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OperationSchemas {
+    /// Only `components/schemas` is read; operations are ignored.
+    #[default]
+    Ignored,
+    /// Each inline schema of an operation's request body, responses and parameters also becomes
+    /// a definition, named after the operation's `operationId` (`CreatePetRequest`,
+    /// `GetPetResponse200`, `ListPetsQueryLimit`), or its path and method when it has none
+    /// (`PetsPostRequest`). A schema that is only a `$ref` is skipped: it already has a type.
+    Included,
+}
+
 /// Settings that affect how JSON Schema definitions are ingested (parsed).
 ///
 /// [`Default`] follows each document's `$schema` (Draft 2020-12 when absent) with no overrides.
@@ -162,6 +177,15 @@ pub struct JsonSchemaSettings {
     /// for an `OpenAPI` 3.1 or 3.2 document, which has no `nullable`. A `$ref` to a component
     /// that already allows `null` is left as written.
     pub openapi_nullable_ref: NullableRef,
+
+    /// Under [`InputFormat::OpenApi`], whether the inline schemas of each operation's request
+    /// body, responses and parameters become definitions (and types) beside
+    /// `components/schemas`. [`OperationSchemas::Ignored`] (default) reads `components/schemas`
+    /// only. [`openapi_schema`](Self::openapi_schema) can name such a definition. Parsing fails
+    /// with
+    /// [`OpenApiError::OperationSchemasWithoutOpenApi`](super::error::OpenApiError::OperationSchemasWithoutOpenApi)
+    /// when it is [`OperationSchemas::Included`] under [`InputFormat::JsonSchema`].
+    pub openapi_operation_schemas: OperationSchemas,
 }
 
 /// Builder for [`JsonSchemaSettings`].
@@ -182,6 +206,7 @@ pub struct JsonSchemaSettingsBuilder {
     openapi_schema: Option<String>,
     openapi_document_uri: Option<String>,
     openapi_nullable_ref: Option<NullableRef>,
+    openapi_operation_schemas: Option<OperationSchemas>,
 }
 
 impl JsonSchemaSettingsBuilder {
@@ -309,6 +334,15 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
+    /// Whether the inline schemas of an `OpenAPI` document's operations become definitions
+    /// (default: [`OperationSchemas::Ignored`]; see
+    /// [`JsonSchemaSettings::openapi_operation_schemas`]).
+    #[must_use]
+    pub fn openapi_operation_schemas(mut self, value: OperationSchemas) -> Self {
+        self.openapi_operation_schemas = Some(value);
+        self
+    }
+
     /// Build the settings. Any option not set uses its per-option default.
     #[must_use]
     pub fn build(self) -> JsonSchemaSettings {
@@ -328,6 +362,7 @@ impl JsonSchemaSettingsBuilder {
             openapi_schema: self.openapi_schema,
             openapi_document_uri: self.openapi_document_uri,
             openapi_nullable_ref: self.openapi_nullable_ref.unwrap_or_default(),
+            openapi_operation_schemas: self.openapi_operation_schemas.unwrap_or_default(),
         }
     }
 }
@@ -417,6 +452,7 @@ impl JsonSchemaSettings {
             openapi_schema: None,
             openapi_document_uri: None,
             openapi_nullable_ref: NullableRef::Ignored,
+            openapi_operation_schemas: OperationSchemas::Ignored,
         }
     }
 
@@ -493,8 +529,8 @@ pub(crate) fn resolve_dialect_for_uri(
 #[cfg(test)]
 mod tests {
     use super::{
-        InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef, UnknownSchemaUri,
-        resolve_dialect,
+        InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas,
+        UnknownSchemaUri, resolve_dialect,
     };
     use crate::json_schema::SpecVersion;
     use crate::json_schema::dialect::{
@@ -566,6 +602,7 @@ mod tests {
             openapi_schema: Some("Pet".to_string()),
             openapi_document_uri: Some("file:///api/petstore.yaml".to_string()),
             openapi_nullable_ref: NullableRef::AllowsNull,
+            openapi_operation_schemas: OperationSchemas::Included,
         };
         let actual: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -583,6 +620,7 @@ mod tests {
             .openapi_schema("Pet")
             .openapi_document_uri("file:///api/petstore.yaml")
             .openapi_nullable_ref(NullableRef::AllowsNull)
+            .openapi_operation_schemas(OperationSchemas::Included)
             .build();
         assert_eq!(expected, actual);
     }

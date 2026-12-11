@@ -4,8 +4,9 @@ use crate::derive::one_of;
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, ExclusiveBounds, FormatMode, FormatTypes,
     InputFormat, IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource,
-    NullableRef, RefSiblings, SpecVersion, TypeConversion, TypePatch, UniqueItemsType,
-    UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri, Visibility,
+    NullableRef, OperationSchemas, RefSiblings, SpecVersion, TypeConversion, TypePatch,
+    UniqueItemsType, UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri,
+    Visibility,
 };
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
@@ -201,7 +202,7 @@ fn json_text(tree: TokenTree) -> String {
 }
 
 /// Every setting name, in the order the error for an unknown name lists them.
-const SETTING_NAMES: [&str; 37] = [
+const SETTING_NAMES: [&str; 38] = [
     "model_name_source",
     "dedupe_mode",
     "unknown_properties",
@@ -239,6 +240,7 @@ const SETTING_NAMES: [&str; 37] = [
     "input_format",
     "openapi_schema",
     "openapi_nullable_ref",
+    "openapi_operation_schemas",
 ];
 
 const UNKNOWN_CRATES: &[(&str, UnknownCrates)] = &[
@@ -334,6 +336,11 @@ const NULLABLE_REFS: &[(&str, NullableRef)] = &[
     ("AllowsNull", NullableRef::AllowsNull),
 ];
 
+const OPERATION_SCHEMAS: &[(&str, OperationSchemas)] = &[
+    ("Ignored", OperationSchemas::Ignored),
+    ("Included", OperationSchemas::Included),
+];
+
 /// The variant names of `unique_items`, whether or not this build has `IndexSet`.
 const UNIQUE_ITEMS_NAMES: &[&str] = &["Vec", "HashSet", "BTreeSet", "IndexSet"];
 
@@ -380,6 +387,7 @@ struct Overrides {
     input_format: Option<InputFormat>,
     openapi_schema: Option<String>,
     openapi_nullable_ref: Option<NullableRef>,
+    openapi_operation_schemas: Option<OperationSchemas>,
 }
 
 /// The settings a macro call's arguments produce.
@@ -474,6 +482,9 @@ impl Overrides {
                 openapi_nullable_ref: self
                     .openapi_nullable_ref
                     .unwrap_or(json_schema_default.openapi_nullable_ref),
+                openapi_operation_schemas: self
+                    .openapi_operation_schemas
+                    .unwrap_or(json_schema_default.openapi_operation_schemas),
             },
         }
     }
@@ -908,6 +919,10 @@ fn apply_json_schema(overrides: &mut Overrides, setting: &str, arg: &SettingArg)
             &mut overrides.openapi_nullable_ref,
             variant(setting, value, NULLABLE_REFS),
         ),
+        "openapi_operation_schemas" => set(
+            &mut overrides.openapi_operation_schemas,
+            variant(setting, value, OPERATION_SCHEMAS),
+        ),
         _ => Err(unknown_setting(arg)),
     }
 }
@@ -958,9 +973,9 @@ mod tests {
     use json_schema_rs::{
         CodeGenSettings, ContentMode, CrateSpec, CrateVersion, DedupeMode, ExclusiveBounds,
         FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
-        MetaschemaCheck, ModelNameSource, NullableRef, RefSiblings, SpecVersion, TypeConversion,
-        TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats, UnknownProperties,
-        UnknownSchemaUri, Visibility,
+        MetaschemaCheck, ModelNameSource, NullableRef, OperationSchemas, RefSiblings, SpecVersion,
+        TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
+        UnknownProperties, UnknownSchemaUri, Visibility,
     };
     use proc_macro2::TokenStream;
     use std::collections::BTreeMap;
@@ -1050,6 +1065,7 @@ mod tests {
                 .input_format(InputFormat::OpenApi)
                 .openapi_schema("Pet")
                 .openapi_nullable_ref(NullableRef::AllowsNull)
+                .openapi_operation_schemas(OperationSchemas::Included)
                 .build(),
         };
         let actual: MacroSettings = resolve_source(
@@ -1066,7 +1082,8 @@ mod tests {
              format_mode = Assertion, content_mode = Annotation, unknown_formats = Reject, integer_semantics = Lexical, \
              exclusive_bounds = BooleanModifier, ref_siblings = Evaluated, \
              unknown_schema_uri = Reject, metaschema_check = Validate, input_format = OpenApi, \
-             openapi_schema = \"Pet\", openapi_nullable_ref = AllowsNull",
+             openapi_schema = \"Pet\", openapi_nullable_ref = AllowsNull, \
+             openapi_operation_schemas = Included",
         )
         .expect("resolve");
         assert_eq!(expected, actual);
@@ -1165,7 +1182,7 @@ mod tests {
              `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
              `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
              `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-             `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema` or `openapi_nullable_ref`"
+             `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                 .to_string(),
             1,
             0,
@@ -1307,7 +1324,7 @@ mod tests {
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
                  `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema` or `openapi_nullable_ref`"
+                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),
                 1,
                 0,

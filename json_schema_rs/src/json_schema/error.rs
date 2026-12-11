@@ -81,7 +81,8 @@ pub enum OpenApiError {
     /// `components` or `components/schemas` is not an object.
     InvalidComponents,
     /// [`openapi_schema`](crate::JsonSchemaSettings::openapi_schema) names no
-    /// `components/schemas` entry.
+    /// `components/schemas` entry (and, under
+    /// [`OperationSchemas::Included`](crate::OperationSchemas::Included), no operation schema).
     UnknownSchema {
         /// The name asked for.
         name: String,
@@ -117,6 +118,13 @@ pub enum OpenApiError {
         /// The document's `openapi` version.
         version: String,
     },
+    /// [`openapi_operation_schemas`](crate::JsonSchemaSettings::openapi_operation_schemas) is
+    /// [`OperationSchemas::Included`](crate::OperationSchemas::Included) while the input is read
+    /// as JSON Schema.
+    OperationSchemasWithoutOpenApi,
+    /// [`OperationSchemas::Included`](crate::OperationSchemas::Included) is set and `paths` is not
+    /// an object.
+    InvalidPaths,
 }
 
 impl fmt::Display for OpenApiError {
@@ -159,6 +167,11 @@ impl fmt::Display for OpenApiError {
                 f,
                 "nullable beside $ref is allowed, but OpenAPI {version} has no nullable keyword (only OpenAPI 3.0 does)"
             ),
+            OpenApiError::OperationSchemasWithoutOpenApi => write!(
+                f,
+                "OpenAPI operation schemas are included, but the input is read as JSON Schema"
+            ),
+            OpenApiError::InvalidPaths => write!(f, "\"paths\" must be an object"),
         }
     }
 }

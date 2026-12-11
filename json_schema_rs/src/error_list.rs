@@ -46,6 +46,13 @@ impl<E> ErrorList<E> {
     pub fn into_vec(self) -> Vec<E> {
         self.errors
     }
+
+    /// Each error passed through `f`, in the same order.
+    pub(crate) fn map<F>(self, f: impl FnMut(E) -> F) -> ErrorList<F> {
+        ErrorList {
+            errors: self.errors.into_iter().map(f).collect(),
+        }
+    }
 }
 
 impl<E> Deref for ErrorList<E> {

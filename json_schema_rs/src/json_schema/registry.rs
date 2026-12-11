@@ -1487,6 +1487,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         settings.openapi_schema = None;
         settings.openapi_document_uri = None;
         settings.openapi_nullable_ref = super::settings::NullableRef::Ignored;
+        settings.openapi_operation_schemas = super::settings::OperationSchemas::Ignored;
         if embedded.is_some() {
             // A standard metaschema conforms to its own draft's metaschema.
             settings.metaschema_check = super::settings::MetaschemaCheck::Skip;

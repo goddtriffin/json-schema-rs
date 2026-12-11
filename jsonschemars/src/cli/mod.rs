@@ -11,8 +11,8 @@ mod yaml;
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::{
     CompiledSchemaBuilder, ContentMode, ExclusiveBounds, FormatMode, InputFormat, IntegerSemantics,
-    JsonSchemaSettings, MetaschemaCheck, NullableRef, RefSiblings, SpecVersion, UnknownFormats,
-    UnknownSchemaUri,
+    JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas, RefSiblings, SpecVersion,
+    UnknownFormats, UnknownSchemaUri,
 };
 use retrieval::RefRetrieval;
 use std::path::PathBuf;
@@ -50,7 +50,7 @@ const SPEC_VERSIONS: [(&str, SpecVersion); 10] = [
 ];
 
 /// JSON Schema Settings (`jss-`) arguments shared by every subcommand that reads a schema.
-fn jss_args() -> [Arg; 14] {
+fn jss_args() -> [Arg; 15] {
     [
         Arg::new("jss-disallow-unknown-fields")
             .long("jss-disallow-unknown-fields")
@@ -124,6 +124,12 @@ fn jss_args() -> [Arg; 14] {
             .value_parser(["ignored", "allows-null"])
             .requires("jss-input-format")
             .help("JSON Schema Settings: with --jss-input-format openapi, OpenAPI 3.0's nullable: true beside a $ref (or an allOf of one $ref) is ignored as the specification says (ignored), or allows null (allows-null; an error for OpenAPI 3.1 and 3.2, which have no nullable) (default: ignored)"),
+        Arg::new("jss-openapi-operation-schemas")
+            .long("jss-openapi-operation-schemas")
+            .value_name("RULE")
+            .value_parser(["ignored", "included"])
+            .requires("jss-input-format")
+            .help("JSON Schema Settings: with --jss-input-format openapi, the inline schemas of each operation's request body, responses and parameters under paths are ignored, or also become types (included; named after the operationId, e.g. CreatePetRequest, GetPetResponse200) (default: ignored)"),
     ]
 }
 
@@ -205,6 +211,12 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
         builder = builder.openapi_nullable_ref(match rule.as_str() {
             "allows-null" => NullableRef::AllowsNull,
             _ => NullableRef::Ignored,
+        });
+    }
+    if let Some(rule) = matches.get_one::<String>("jss-openapi-operation-schemas") {
+        builder = builder.openapi_operation_schemas(match rule.as_str() {
+            "included" => OperationSchemas::Included,
+            _ => OperationSchemas::Ignored,
         });
     }
     builder.build()
