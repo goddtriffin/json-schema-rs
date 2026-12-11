@@ -173,7 +173,27 @@ fn cases() -> Vec<(Value, Value)> {
             json!({"prefixItems": [true], "unevaluatedItems": false}),
             json!([1, 2]),
         ),
+        (
+            json!({"items": {"enum": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, {"b": [1, 2.0], "a": null}]}}),
+            json!([{"a": null, "b": [1.0, 2]}, 9.0, {"b": [1, 2]}, 10]),
+        ),
+        (wide_all_of(100, Some(70)), wide_object(100)),
     ]
+}
+
+/// An object of `count` members `p000`, `p001`, ..., each the integer of its number.
+fn wide_object(count: usize) -> Value {
+    Value::Object((0..count).map(|i| (format!("p{i:03}"), json!(i))).collect())
+}
+
+/// `allOf` of one `properties` schema per member of [`wide_object`] but `skip`, next to
+/// `unevaluatedProperties: false`: enough branches that `properties` looks names up in the object.
+fn wide_all_of(count: usize, skip: Option<usize>) -> Value {
+    let branches: Vec<Value> = (0..count)
+        .filter(|i| Some(*i) != skip)
+        .map(|i| json!({"properties": {format!("p{i:03}"): {"type": "integer", "title": "P"}}}))
+        .collect();
+    json!({"allOf": branches, "unevaluatedProperties": false})
 }
 
 #[test]
@@ -373,5 +393,82 @@ fn not_in_enum_error_quotes_a_large_instance_cut_at_every_level() {
             _ => None,
         })
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn doc_instance_wide_object_errors_follow_member_order() {
+    // Under `unevaluatedProperties`, `properties` walks the object's members, and from the
+    // fourth `properties` on one object looks its names up in it instead; the errors still come
+    // in the members' order, which `doc` reverses.
+    let compiled: CompiledSchema = compile(&json!({"unevaluatedProperties": true, "allOf": [
+        {"properties": {"p000": true}},
+        {"properties": {"p001": true}},
+        {"properties": {"p002": true}},
+        {"properties": {"p005": {"type": "string"}, "p040": {"type": "string"}, "p100": {"type": "string"}}}
+    ]}));
+    let expected: Vec<String> = vec![
+        "/p100: expected string, got number".to_string(),
+        "/p040: expected string, got number".to_string(),
+        "/p005: expected string, got number".to_string(),
+    ];
+    let actual: Vec<String> = compiled
+        .validate(&doc(&wide_object(120)))
+        .expect_err("invalid")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// `annotations` with each list of names sorted, as the members' order differs between
+/// representations.
+fn sorted_names(annotations: Vec<Annotation>) -> Vec<Annotation> {
+    annotations
+        .into_iter()
+        .map(|mut annotation| {
+            if let Value::Array(names) = &mut annotation.value {
+                names.sort_by_key(ToString::to_string);
+            }
+            annotation
+        })
+        .collect()
+}
+
+#[test]
+fn doc_instance_wide_object_annotations_match_the_values() {
+    let mut schema: Value = wide_all_of(100, None);
+    schema["unevaluatedProperties"] = json!(true);
+    let compiled: CompiledSchema = compile_with(&schema, true);
+    let value: Value = wide_object(105);
+    let expected: Vec<Annotation> = sorted_names(compiled.annotations(&value).expect("valid"));
+    let actual: Vec<Annotation> = sorted_names(compiled.annotations(&doc(&value)).expect("valid"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn wide_object_annotations_name_each_branch_member_and_the_unevaluated_rest() {
+    let mut schema: Value = wide_all_of(100, None);
+    schema["unevaluatedProperties"] = json!(true);
+    let compiled: CompiledSchema = compile_with(&schema, true);
+    let annotations: Vec<Annotation> = compiled
+        .annotations(&doc(&wide_object(105)))
+        .expect("valid");
+    let named = |keyword_location: &str| -> Option<Value> {
+        annotations
+            .iter()
+            .find(|annotation| annotation.keyword_location.to_string() == keyword_location)
+            .map(|annotation| annotation.value.clone())
+    };
+    let expected: Vec<Option<Value>> = vec![
+        Some(json!(["p000"])),
+        Some(json!(["p077"])),
+        Some(json!(["p104", "p103", "p102", "p101", "p100"])),
+    ];
+    let actual: Vec<Option<Value>> = vec![
+        named("/allOf/0/properties"),
+        named("/allOf/77/properties"),
+        named("/unevaluatedProperties"),
+    ];
     assert_eq!(expected, actual);
 }

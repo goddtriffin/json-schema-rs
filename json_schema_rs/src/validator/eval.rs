@@ -198,6 +198,63 @@ impl Evaluated {
     }
 }
 
+/// The fewest members an object has before `properties` under annotations may look its names up
+/// instead of walking the object: a smaller object fits [`Evaluated`]'s inline word, and walking it
+/// costs less than an index.
+const INDEXED_MEMBERS: usize = 64;
+
+/// How many times `properties` walks one object under annotations before indexing its members:
+/// the index costs about two walks to build, and a schema that checks an object once or twice
+/// never needs it.
+const WALKS_BEFORE_INDEX: u32 = 2;
+
+/// Each member's position in an object, found by the address of its value (what
+/// [`InstanceObject::get`] gives), so `properties` under annotations can look its names up in the
+/// object and still mark each member's position in [`Evaluated`]. Many `properties` keywords on
+/// one object (an `allOf` of single-property schemas next to `unevaluatedProperties`) then cost
+/// their names, not the object's members each. The object is borrowed for the whole evaluation,
+/// so its address names it and its values' addresses stay put.
+struct MemberPositions {
+    /// The object's address.
+    object: usize,
+    /// The object's member count: with the address it tells apart an object from one inside it
+    /// at the same address, which an [`Instance`] laid out that way could give.
+    members: usize,
+    /// How many times `properties` walked the object before the index was built.
+    walks: u32,
+    /// Each value's address and its member's position, sorted by address; built at the walk after
+    /// [`WALKS_BEFORE_INDEX`].
+    entries: Option<Box<[(usize, u32)]>>,
+}
+
+impl MemberPositions {
+    /// The index of `object`'s members, or `None` when two members share an address (an
+    /// [`Instance`] of zero size) or the object has more than `u32::MAX` members.
+    fn index<I: Instance>(object: &I::Object) -> Option<Box<[(usize, u32)]>> {
+        let mut entries: Vec<(usize, u32)> = object
+            .iter()
+            .enumerate()
+            .map(|(i, (_, value))| {
+                Some((std::ptr::from_ref(value) as usize, u32::try_from(i).ok()?))
+            })
+            .collect::<Option<_>>()?;
+        entries.sort_unstable();
+        entries
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0)
+            .then(|| entries.into_boxed_slice())
+    }
+
+    /// The position of the member whose value is `value`.
+    fn position<I: Instance>(entries: &[(usize, u32)], value: &I) -> Option<usize> {
+        let address: usize = std::ptr::from_ref(value) as usize;
+        entries
+            .binary_search_by_key(&address, |(entry, _)| *entry)
+            .ok()
+            .map(|at| entries[at].1 as usize)
+    }
+}
+
 /// The branch each `anyOf` / `oneOf` chose for an object or array, keyed by the value's address
 /// and the union's: recorded under [`CompiledSchema::validate_recording_at`] so the trusted
 /// deserialization of generated types reads each union's variant without evaluating it again.
@@ -278,6 +335,8 @@ struct Context {
     /// Whether the limited mode holds its limit: every evaluation then fails at once and no
     /// further error is built.
     stopped: bool,
+    /// The member positions of the last large object `properties` checked under annotations.
+    positions: Option<Box<MemberPositions>>,
 }
 
 impl Context {
@@ -1504,8 +1563,20 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
+        // Another object's member positions (an enclosing object's) are set aside while this
+        // instance is evaluated and put back after, so nested objects do not rebuild each other's.
+        let instance: usize = match at.instance.view() {
+            InstanceRef::Object(object) => std::ptr::from_ref(object).cast::<()>() as usize,
+            _ => 0,
+        };
+        let outer: Option<Box<MemberPositions>> = cx
+            .positions
+            .take_if(|positions| instance != 0 && positions.object != instance);
         let mut local: Evaluated = Evaluated::default();
         let valid: bool = self.keywords::<M, _>(node, at, cx, Some(&mut local));
+        if outer.is_some() {
+            cx.positions = outer;
+        }
         if valid && let Some(parent) = evaluated {
             parent.merge(&local);
         }
@@ -2656,6 +2727,13 @@ impl CompiledSchema {
                 }
             );
         }
+        if object.len() >= INDEXED_MEMBERS
+            && object.len() > MERGE_RATIO * table.len()
+            && let Some(marks) = evaluated.as_deref_mut()
+            && let Some(valid) = self.properties_by_position::<M, I>(table, object, at, cx, marks)
+        {
+            return valid;
+        }
         each!(
             M,
             object
@@ -2673,6 +2751,84 @@ impl CompiledSchema {
                 }
             }
         )
+    }
+
+    /// [`CompiledSchema::properties`] under annotations on a large object, through
+    /// [`CompiledSchema::members_by_name`]; `None` when the caller walks the object instead. Out
+    /// of line, so the common walk keeps its code size.
+    #[inline(never)]
+    fn properties_by_position<M: Mode, I: Instance>(
+        &self,
+        table: &PropertyTable,
+        object: &I::Object,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        evaluated: &mut Evaluated,
+    ) -> Option<bool> {
+        let via: Via<'_> = Via::Member(Kw::Properties);
+        let members: Vec<(usize, &str, &I, NodeId)> =
+            Self::members_by_name::<I>(table, object, cx)?;
+        Some(each!(M, members, |(i, key, value, node)| {
+            evaluated.mark(i);
+            match self.leaf_verdict::<M, _>(node, value, cx) {
+                Some(true) => true,
+                Some(false) if !M::ALL => false,
+                _ => self.eval::<M, _>(node, value, &at.location.key(key, via), cx, None),
+            }
+        }))
+    }
+
+    /// The members of `object` that `table` lists, as position, name, value and schema, in the
+    /// object's order (the walk's), found by looking the table's names up in the object; `None`
+    /// while the object is not indexed yet, or when it cannot be (see [`MemberPositions`]), and
+    /// the caller walks the object instead.
+    #[inline(never)]
+    fn members_by_name<'o, 't, I: Instance>(
+        table: &'t PropertyTable,
+        object: &'o I::Object,
+        cx: &mut Context,
+    ) -> Option<Vec<(usize, &'t str, &'o I, NodeId)>> {
+        // Values of zero size share addresses, and objects of zero size can share one.
+        if size_of::<I>() == 0 || size_of_val(object) == 0 {
+            return None;
+        }
+        let address: usize = std::ptr::from_ref(object).cast::<()>() as usize;
+        let positions: &mut MemberPositions = match &mut cx.positions {
+            Some(positions) if positions.object == address && positions.members == object.len() => {
+                positions
+            }
+            slot => slot.insert(Box::new(MemberPositions {
+                object: address,
+                members: object.len(),
+                walks: 0,
+                entries: None,
+            })),
+        };
+        if positions.entries.is_none() {
+            if positions.walks < WALKS_BEFORE_INDEX {
+                positions.walks += 1;
+                return None;
+            }
+            positions.entries = Some(MemberPositions::index::<I>(object).unwrap_or_default());
+        }
+        let entries: &[(usize, u32)] = positions.entries.as_deref().unwrap_or_default();
+        if entries.is_empty() {
+            return None;
+        }
+        let mut members: Vec<(usize, &'t str, &'o I, NodeId)> = Vec::new();
+        for (name, node) in table.iter() {
+            if let Some(value) = object.get(name) {
+                members.push((
+                    MemberPositions::position(entries, value)?,
+                    name,
+                    value,
+                    node,
+                ));
+            }
+        }
+        // Sorted maps give the names in the object's order already.
+        members.sort_unstable_by_key(|(i, ..)| *i);
+        Some(members)
     }
 
     /// [`Keyword::ClosedProperties`]: `additionalProperties: false`, then `properties`, in one

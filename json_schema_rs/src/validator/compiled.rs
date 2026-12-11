@@ -601,24 +601,59 @@ pub(crate) enum Pick {
     Undecided,
 }
 
-/// An `enum` list, with an index of its strings: a string instance is decided by one lookup.
+/// The most values of other kinds than strings an `enum` list compares one by one instead of
+/// indexing: a scan over a few values is cheaper than hashing the instance.
+const LINEAR_ENUM_VALUES: usize = 8;
+
+/// An `enum` list, with an index of its strings and one of its other values: an instance is
+/// decided by one lookup.
 #[derive(Debug, PartialEq)]
 pub(crate) struct EnumList {
-    /// The values as the schema wrote them, for error messages and non-string instances.
+    /// The values as the schema wrote them, for error messages and comparisons.
     pub(crate) values: Box<[Value]>,
     /// An index of the values' strings, each at its value's position, when the list has at least
     /// two strings: one is compared directly, and an index for it would only cost an allocation
     /// at compile time.
     strings: Option<NameIndex>,
+    /// The [`number::json_hash`] of each value that is not a string, with its position, sorted,
+    /// when the list has more than [`LINEAR_ENUM_VALUES`] of them (empty otherwise): equal values
+    /// hash alike (`1` and `1.0`, objects in any key order), so an instance is compared only with
+    /// the values that share its hash.
+    others: Box<[(u64, u32)]>,
     /// Whether every value is a string, so no other instance can match.
     only_strings: bool,
+}
+
+/// The hash [`EnumList`] indexes a value by. The values are the schema's, and an instance only
+/// looks one up: a collision costs a comparison, never a wrong verdict, so the multiplicative
+/// [`IntHasher`] serves.
+fn enum_hash<I: Instance>(value: &I) -> u64 {
+    let mut hasher: IntHasher = IntHasher::default();
+    number::json_hash(value, &mut hasher);
+    hasher.finish()
 }
 
 impl EnumList {
     fn new(values: Box<[Value]>) -> EnumList {
         let string_count: usize = values.iter().filter(|value| value.is_string()).count();
+        // Positions are `u32`: a longer list (it could not fit in memory) is scanned.
+        let indexable: bool = u32::try_from(values.len()).is_ok();
+        let others: Box<[(u64, u32)]> =
+            if indexable && values.len() - string_count > LINEAR_ENUM_VALUES {
+                let mut others: Vec<(u64, u32)> = values
+                    .iter()
+                    .zip(0_u32..)
+                    .filter(|(value, _)| !value.is_string())
+                    .map(|(value, position)| (enum_hash(value), position))
+                    .collect();
+                others.sort_unstable();
+                others.into_boxed_slice()
+            } else {
+                Box::new([])
+            };
         EnumList {
             strings: (string_count > 1).then(|| NameIndex::new(values.iter().map(Value::as_str))),
+            others,
             only_strings: string_count == values.len(),
             values,
         }
@@ -639,14 +674,26 @@ impl EnumList {
                     .iter()
                     .any(|value| value.as_str() == Some(string)),
             },
-            _ => {
-                !self.only_strings
-                    && self
-                        .values
-                        .iter()
-                        .any(|value| number::json_equal(value, instance))
-            }
+            _ => !self.only_strings && self.contains_other(instance),
         }
+    }
+
+    /// [`EnumList::contains`] for an instance that is not a string: a scan, or a lookup in
+    /// `others`. Out of line, so `contains` stays small where the evaluator inlines it.
+    #[inline(never)]
+    fn contains_other<I: Instance>(&self, instance: &I) -> bool {
+        if self.others.is_empty() {
+            return self
+                .values
+                .iter()
+                .any(|value| number::json_equal(value, instance));
+        }
+        let hash: u64 = enum_hash(instance);
+        let start: usize = self.others.partition_point(|(other, _)| *other < hash);
+        self.others[start..]
+            .iter()
+            .take_while(|(other, _)| *other == hash)
+            .any(|(_, position)| number::json_equal(&self.values[*position as usize], instance))
     }
 }
 

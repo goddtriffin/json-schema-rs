@@ -1363,7 +1363,8 @@ Spec: [2020-12 validation §6.1.2](https://json-schema.org/draft/2020-12/draft-b
 §5.5.1](https://json-schema.org/draft-04/draft-fge-json-schema-validation-00.html#rfc.section.5.5.1)
 
 - **Validator:** the instance must equal one of the values; a miss is `NotInEnum`. Strings are found by
-  one index lookup when the list has several. An empty `enum` rejects every instance (no value to equal).
+  one index lookup when the list has several, other values by a hash lookup when the list has more than
+  eight of them (see [Fast paths](#fast-paths)). An empty `enum` rejects every instance (no value to equal).
   Duplicates are accepted. `NotInEnum::allowed` is an `Arc<[String]>` serialized once per list and shared
   by every error against it, so many misses against a large `enum` cost linear time and memory.
 - **Codegen:** the values (intersected across the conjunction by JSON equality, deduplicated, filtered by
@@ -2511,6 +2512,23 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   their values' positions, so it copies no string, and a one-string list gets none. Rejected: copying,
   sorting and deduplicating the strings, and indexing one-value lists, which slowed compile on schemas with
   many small enums more than the lookups saved.
+- **`enum` over other values** keeps the non-string values' JSON hashes (the `uniqueItems` hash, which
+  agrees with JSON equality: `1` and `1.0` hash alike, objects by sorted key, exact numbers normalised)
+  sorted with their positions, when there are more than eight. An instance is hashed once, and only the
+  values sharing its hash are compared with JSON equality, so a collision costs a comparison, never a
+  wrong verdict. Why: a 16,000-integer list was a linear scan per instance
+  ([#594](https://github.com/goddtriffin/json-schema-rs/issues/594)). Up to eight values stay a scan, where
+  hashing the instance cost more than the comparisons.
+- **`properties` under `unevaluatedProperties`** must mark what it evaluated, so it walked every member of
+  the object even when the object was much larger than its list: `allOf` of many one-name branches was
+  quadratic ([#606](https://github.com/goddtriffin/json-schema-rs/issues/606)). From the third such walk of
+  one object of at least 64 members within a call, it builds an index from each member value's address to
+  its position (kept in the call's context; a nested object sets the outer one aside and restores it), then
+  looks its names up in the object and finds their positions there. The found members are sorted by
+  position, so errors and evaluation keep the walk's order. Why lazy: a single walk is cheaper than
+  building the index, and most objects are walked once or twice. An instance whose members share an
+  address (zero-sized values) keeps the walk. `additionalProperties`, `patternProperties` and the closed
+  object form read every member anyway and are unchanged.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
   bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
   integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not
