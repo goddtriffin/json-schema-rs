@@ -913,6 +913,24 @@ mod openapi_nullable_ref_to_nullable_component {
     );
 }
 
+mod openapi_operation_schemas_included {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.0.3","paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}"#,
+        input_format = OpenApi,
+        openapi_operation_schemas = Included
+    );
+}
+
+#[test]
+fn openapi_operation_schemas_included_generates_the_request_body() {
+    use openapi_operation_schemas_included::schema_0::CreatePetRequest;
+    let expected: String = "Rex".to_string();
+    let body: CreatePetRequest =
+        serde_json::from_value(serde_json::json!({"name": "Rex"})).expect("body");
+    let actual: String = body.name;
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn openapi_nullable_ref_generates_an_option_of_the_component() {
     use openapi_nullable_ref_allows_null::schema_0::{Owner, Pet};

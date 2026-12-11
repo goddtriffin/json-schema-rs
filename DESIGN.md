@@ -326,7 +326,8 @@ validation and codegen then see only JSON Schema.
   `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
   many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
   wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
-  has `nullable: true`, or it is itself such a nullable ref or a ref to one), so codegen gives `Option<T>`,
+  has `nullable: true` and an `enum`, if any, that lists `null`, or it is itself such a nullable ref or a ref
+  to one), so codegen gives `Option<T>`,
   never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
   `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
   `OpenApiError::NullableRefWithoutOpenApi`.
@@ -355,7 +356,45 @@ validation and codegen then see only JSON Schema.
   [#670](https://github.com/goddtriffin/json-schema-rs/issues/670).
 - **Only the root document.** A document the registry loads, and a CLI `--resource`, is always read as
   JSON Schema: the setting describes the input file, not what it refers to.
-- **Error locations** name the rewritten document (`/definitions/Pet/...`), not `/components/schemas/...`.
+- **Operation schemas (opt-in).** `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
+  included`, macro `openapi_operation_schemas = Included`) also hoists every inline schema under `paths`
+  into the container, so each becomes a type. The default `Ignored` reads only `components/schemas`, as
+  datamodel-code-generator's default `--openapi-scopes schemas` does; hoisting adds types the caller may
+  not want, so it is the caller's choice. Read: path-level and operation `parameters` (`schema`, or the
+  `content` schema), `requestBody.content`, and each `responses` entry's `content`, for the methods
+  `get put post delete options head patch trace query` and 3.2's `additionalOperations`. Each name is
+  the words below in PascalCase (split at non-alphanumerics and case changes, as codegen splits type
+  names; done in the parser, so the name is the same without the `codegen` feature):
+
+  | Schema | Words | Type |
+  |---|---|---|
+  | request body of `operationId: createPet` | `createPet Request` | `CreatePetRequest` |
+  | `200` response of `getPet` | `getPet Response 200` | `GetPetResponse200` |
+  | `default` / `4XX` response | `getPet Response default` | `GetPetResponseDefault`, `...Response4xx` |
+  | query parameter `limit` of `listPets` | `listPets query limit` | `ListPetsQueryLimit` |
+  | path-level parameter `petId` on `/pets/{petId}` | `/pets/{petId} path petId` | `PetsPetIdPathPetId` |
+  | no `operationId`: `GET /pets/{petId}` 200 | `/pets/{petId} get Response 200` | `PetsPetIdGetResponse200` |
+  | a body with several media types | `createPet Request application/json` | `CreatePetRequestApplicationJson` |
+
+  The media type is added only when more than one media type of that body has a schema. A name already
+  taken (by a component key, its sanitized form, or an earlier operation schema) gets `2`, `3`, ...
+  (`CreatePetRequest2`; after a status code `GetPetResponse2002`, as codegen suffixes a collision);
+  components always keep their own names. "Earlier" is a
+  fixed order: paths, response statuses, media types and `additionalOperations` methods by sorted key
+  (not as written, so the numbers do not change with `serde_json/preserve_order`), `parameters` as
+  listed, and per path its parameters, then each operation in the method order above. A path-level
+  parameter that every operation of its path overrides (one with the same `name` and `in`) adds nothing;
+  one that some operation still uses keeps its type. A schema that is only a `$ref` adds nothing (it
+  already names a type), nor does a Reference Object (a path item, parameter, body or response that is a
+  `$ref`, such as `"/pets": {"$ref": "#/components/pathItems/Pets"}`). Response headers,
+  callbacks and webhooks are not read. A `paths` that is not an object is `OpenApiError::InvalidPaths`;
+  naming the setting under JSON Schema input is `OpenApiError::OperationSchemasWithoutOpenApi`.
+  `openapi_schema` can name a hoisted schema (`CreatePetRequest`).
+- **Error locations.** Parse errors (unknown fields, invalid keyword values, depth, metaschema) point into
+  the OpenAPI document: `/components/schemas/Pet/...` and, for operation schemas,
+  `/paths/~1pets/post/requestBody/content/application~1json/schema/...`. Inside a schema wrapped by
+  `openapi_nullable_ref` the location has an extra `/anyOf/0`. Validation errors' schema locations still
+  name the rewritten document (`/definitions/Pet/...`); mapping those would touch the validator.
 
 ### $id
 

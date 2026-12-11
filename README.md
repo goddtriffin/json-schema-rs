@@ -219,8 +219,10 @@ the components. With `disallow_unknown_fields`, the OpenAPI annotation fields (`
 `example`, `xml`, `externalDocs`, `x-*`, and 3.0's `nullable`, `readOnly`, `writeOnly`, `deprecated`) are
 accepted. OpenAPI 3.0 ignores `nullable: true` beside a `$ref`; `openapi_nullable_ref = AllowsNull`
 (`--jss-openapi-nullable-ref allows-null`) makes it allow `null` (OpenAPI 3.0 documents only). `validate` with
-`--jss-input-format openapi` needs `--schema`. Schemas in paths, request bodies and responses are not
-read yet.
+`--jss-input-format openapi` needs `--schema`. Inline schemas in paths, parameters, request bodies and
+responses become types under `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
+included`), named from the `operationId` (`CreatePetRequest`, `GetPetResponse200`) or else the path and
+method (`PetsPetIdGetResponse200`). Parse errors point at `/components/schemas/...` and `/paths/...`.
 
 ### Generate a schema from Rust types
 

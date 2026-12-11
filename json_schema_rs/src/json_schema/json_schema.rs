@@ -11,7 +11,7 @@ use super::error::{
 use super::openapi::{self, OpenApiKeywords};
 use super::settings::{
     DialectSettings, InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef,
-    resolve_dialect_for_uri,
+    OperationSchemas, resolve_dialect_for_uri,
 };
 use super::spec_version::SpecVersion;
 use super::type_set::TypeSet;
@@ -874,6 +874,7 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         && settings.input_format == InputFormat::JsonSchema
         && settings.openapi_schema.is_none()
         && settings.openapi_nullable_ref == NullableRef::Ignored
+        && settings.openapi_operation_schemas == OperationSchemas::Ignored
     {
         match raw.parse::<Schema>() {
             Ok(schema) => {
@@ -915,19 +916,23 @@ fn parse_value(
         settings.input_format,
         &settings.openapi_schema,
         settings.openapi_nullable_ref,
+        settings.openapi_operation_schemas,
     ) {
-        (InputFormat::JsonSchema, None, NullableRef::Ignored) => {
+        (InputFormat::JsonSchema, None, NullableRef::Ignored, OperationSchemas::Ignored) => {
             let resolved: ResolvedDialect = resolve_dialect_for_value(&value, settings)?;
             parse_value_in_dialect(value, &resolved, settings)
         }
-        (InputFormat::JsonSchema, Some(name), _) => Err(JsonSchemaParseError::OpenApi(
+        (InputFormat::JsonSchema, Some(name), _, _) => Err(JsonSchemaParseError::OpenApi(
             OpenApiError::SchemaWithoutOpenApi { name: name.clone() },
         )
         .into()),
-        (InputFormat::JsonSchema, None, NullableRef::AllowsNull) => {
+        (InputFormat::JsonSchema, None, NullableRef::AllowsNull, _) => {
             Err(JsonSchemaParseError::OpenApi(OpenApiError::NullableRefWithoutOpenApi).into())
         }
-        (InputFormat::OpenApi, _, _) => {
+        (InputFormat::JsonSchema, None, NullableRef::Ignored, OperationSchemas::Included) => {
+            Err(JsonSchemaParseError::OpenApi(OpenApiError::OperationSchemasWithoutOpenApi).into())
+        }
+        (InputFormat::OpenApi, _, _, _) => {
             let converted: openapi::Converted =
                 openapi::to_json_schema(value.into_owned(), settings)
                     .map_err(JsonSchemaParseError::OpenApi)?;
@@ -939,6 +944,7 @@ fn parse_value(
                 &converted.settings,
                 converted.keywords,
             )
+            .map_err(|errors| converted.locations.restore_errors(errors))
         }
     }
 }
@@ -6289,7 +6295,7 @@ mod openapi_input_tests {
     use super::Schema;
     use crate::json_schema::{
         InputFormat, IntegerSemantics, JsonSchemaParseError, JsonSchemaSettings, NullableRef,
-        OpenApiError,
+        OpenApiError, OperationSchemas,
     };
     use crate::validator::validate;
     use serde_json::{Value, json};
@@ -6598,6 +6604,55 @@ mod openapi_input_tests {
         let actual: (bool, bool) = (
             validate(&schema, &json!({"owner": "o"})).is_ok(),
             validate(&schema, &json!({"owner": 5})).is_ok(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_schemas_under_json_schema_input_is_an_error() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .build();
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::OperationSchemasWithoutOpenApi).to_string(),
+        ];
+        let actual: Vec<String> = errors_of(r#"{"type":"string"}"#, &settings);
+        assert_eq!(expected, actual);
+    }
+
+    /// A 3.0 document with a `bogus` keyword in a component and in a request body schema.
+    const BOGUS_30: &str = r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","properties":{"name":{"bogus":1}}}}},"paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"string","bogus":2}}}}}}}}"#;
+
+    #[test]
+    fn strict_errors_point_into_the_openapi_document() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .disallow_unknown_fields(true)
+            .build();
+        let mut expected: Vec<String> = vec![
+            "unknown keyword \"bogus\" at /components/schemas/Pet/properties/name".to_string(),
+            "unknown keyword \"bogus\" at /paths/~1pets/post/requestBody/content/application~1json/schema"
+                .to_string(),
+        ];
+        expected.sort();
+        let mut actual: Vec<String> = errors_of(BOGUS_30, &settings);
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn operation_schema_validates_when_named() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .openapi_schema("CreatePetRequest")
+            .build();
+        let schema: Schema = Schema::new_from_str(BOGUS_30, &settings).expect("parse");
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate(&schema, &json!("Rex")).is_ok(),
+            validate(&schema, &json!(5)).is_ok(),
         );
         assert_eq!(expected, actual);
     }
