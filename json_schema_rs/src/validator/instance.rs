@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
+use std::fmt::{self, Write as _};
 
 /// One JSON value of a representation the validator can check.
 ///
@@ -278,6 +279,171 @@ fn build_value<I: Instance>(instance: &I) -> Value {
                 Some(Frame::Object { built, .. }) => Some(Value::Object(built)),
                 None => unreachable!("a container is open while one is being finished"),
             };
+        }
+    }
+}
+
+/// The most characters of an instance value an error message quotes (`NotConst`, `NotInEnum`,
+/// `DuplicateArrayItems`). A longer value is cut there and ends in `...`, so building the
+/// message costs at most this much, however large the value: a schema that fails at every
+/// level of a deep instance would otherwise write the whole subtree at each level.
+pub(crate) const DISPLAY_LIMIT: usize = 128;
+
+/// `instance` as compact JSON text, as `serde_json::to_string` writes it, cut after
+/// [`DISPLAY_LIMIT`] characters and marked with `...` when cut. Reads only what it writes, so
+/// the cost is bounded whatever the size of `instance`; iterative, so a deep instance cannot
+/// overflow the stack.
+pub(crate) fn display_value<I: Instance>(instance: &I) -> String {
+    let mut out: Bounded = Bounded {
+        // Room for the limit and the `...`, in one allocation unless the text is not ASCII.
+        text: String::with_capacity(DISPLAY_LIMIT + 3),
+        left: DISPLAY_LIMIT,
+    };
+    if write_value(instance, &mut out).is_err() {
+        out.text.push_str("...");
+    }
+    out.text
+}
+
+/// Text that takes at most `left` more characters; writing past that fails.
+struct Bounded {
+    text: String,
+    left: usize,
+}
+
+impl Bounded {
+    /// Writes `s` whole, or nothing when it does not fit (an escape sequence is never cut).
+    fn write_whole(&mut self, s: &str) -> fmt::Result {
+        if s.len() > self.left {
+            self.left = 0;
+            return Err(fmt::Error);
+        }
+        self.text.push_str(s);
+        self.left -= s.len();
+        Ok(())
+    }
+}
+
+impl fmt::Write for Bounded {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        // At most one character per byte: when the bytes fit, so does the whole text.
+        if s.len() <= self.left {
+            self.text.push_str(s);
+            self.left -= s.chars().count();
+            return Ok(());
+        }
+        for c in s.chars() {
+            self.write_char(c)?;
+        }
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        if self.left == 0 {
+            return Err(fmt::Error);
+        }
+        self.text.push(c);
+        self.left -= 1;
+        Ok(())
+    }
+}
+
+/// Writes `s` as a JSON string, escaped as `serde_json` escapes it.
+fn write_string(s: &str, out: &mut Bounded) -> fmt::Result {
+    out.write_char('"')?;
+    // Runs of characters that need no escape are written as slices.
+    let mut start: usize = 0;
+    for (at, byte) in s.bytes().enumerate() {
+        let escape: &str = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            byte if byte < b' ' => "",
+            _ => continue,
+        };
+        out.write_str(&s[start..at])?;
+        if escape.is_empty() {
+            out.write_whole(&format!("\\u{byte:04x}"))?;
+        } else {
+            out.write_whole(escape)?;
+        }
+        start = at + 1;
+    }
+    out.write_str(&s[start..])?;
+    out.write_char('"')
+}
+
+/// One container of [`write_value`]'s walk, its members still to write.
+enum DisplayFrame<'a, I: Instance + 'a> {
+    Array {
+        items: std::slice::Iter<'a, I>,
+        first: bool,
+    },
+    Object {
+        members: Box<dyn Iterator<Item = (&'a str, &'a I)> + 'a>,
+        first: bool,
+    },
+}
+
+/// Writes `instance` to `out` until it is written or `out` is full.
+fn write_value<I: Instance>(instance: &I, out: &mut Bounded) -> fmt::Result {
+    let mut stack: Vec<DisplayFrame<'_, I>> = Vec::new();
+    let mut next: Option<&I> = Some(instance);
+    loop {
+        if let Some(value) = next.take() {
+            match value.view() {
+                InstanceRef::Null => out.write_str("null")?,
+                InstanceRef::Bool(b) => out.write_str(if b { "true" } else { "false" })?,
+                InstanceRef::Number(n) => write!(out, "{n}")?,
+                InstanceRef::String(s) => write_string(s, out)?,
+                InstanceRef::Array(items) => {
+                    out.write_char('[')?;
+                    stack.push(DisplayFrame::Array {
+                        items: items.iter(),
+                        first: true,
+                    });
+                }
+                InstanceRef::Object(object) => {
+                    out.write_char('{')?;
+                    stack.push(DisplayFrame::Object {
+                        members: Box::new(object.iter()),
+                        first: true,
+                    });
+                }
+            }
+        }
+        let Some(frame) = stack.last_mut() else {
+            return Ok(());
+        };
+        match frame {
+            DisplayFrame::Array { items, first } => {
+                if let Some(item) = items.next() {
+                    if !std::mem::take(first) {
+                        out.write_char(',')?;
+                    }
+                    next = Some(item);
+                } else {
+                    out.write_char(']')?;
+                    stack.pop();
+                }
+            }
+            DisplayFrame::Object { members, first } => {
+                if let Some((name, value)) = members.next() {
+                    if !std::mem::take(first) {
+                        out.write_char(',')?;
+                    }
+                    write_string(name, out)?;
+                    out.write_char(':')?;
+                    next = Some(value);
+                } else {
+                    out.write_char('}')?;
+                    stack.pop();
+                }
+            }
         }
     }
 }

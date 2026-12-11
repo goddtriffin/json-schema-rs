@@ -8485,6 +8485,44 @@ fn cli_validate_schema_with_a_keyword_set_to_null_is_refused() {
 }
 
 #[test]
+fn cli_validate_schema_with_a_raw_annotation_of_the_wrong_type_is_refused() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"readOnly": null, "$anchor": 5, "not": {"description": null}}"#,
+        ),
+        ("a.json", "1"),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "schema error: root: the value of \"$anchor\" must be a string\nschema error: root: the value of \"readOnly\" must be a boolean\nschema error: /not: the value of \"description\" must be a string\nerror: the schema cannot be used: 3 problem(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A failing `const` quotes at most 128 characters of the instance, so a value failing at
+/// every level of a deep instance does not write the whole subtree at each level.
+#[test]
+fn cli_validate_const_error_quotes_a_long_value_cut() {
+    let long: String = "x".repeat(200);
+    let payload: String = format!(r#"{{"a": "{long}"}}"#);
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", r#"{"const": 0}"#), ("a.json", &payload)]);
+    let actual: (i32, String, String) = cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        format!(
+            "root: value {{\"a\":\"{}... does not match const (expected: 0)\nerror: validation failed with 1 error(s)\n",
+            "x".repeat(122)
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn cli_validate_payload_with_two_boms_is_not_json() {
     let (_dir, path): (tempfile::TempDir, PathBuf) =
         cross_file_dir(&[("s.json", NAMED), ("a.json", &with_bom(&with_bom("{}")))]);

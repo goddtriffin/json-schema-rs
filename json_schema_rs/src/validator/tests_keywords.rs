@@ -5701,8 +5701,27 @@ fn root_union_is_discriminated(compiled: &CompiledSchema) -> bool {
         })
 }
 
-/// Unions the instance itself discriminates, each with whether a discriminator is built for it.
-const INSTANCE_UNIONS: [(&str, bool); 7] = [
+/// Whether some node of `compiled`, the root or deeper, has an `anyOf` / `oneOf` with a
+/// discriminator.
+fn some_union_is_discriminated(compiled: &CompiledSchema) -> bool {
+    compiled.nodes.iter().any(|node| {
+        node.keywords.iter().any(|keyword| match keyword {
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => union.discriminator.is_some(),
+            _ => false,
+        })
+    })
+}
+
+/// A union whose first branch has `enum` beside `$ref`: Drafts 4 to 7 ignore the sibling, so
+/// that branch takes any instance and the union is not discriminated; 2019-09 on apply it.
+const REF_SIBLING_UNION: &str = r##"{"anyOf":[{"$ref":"#/definitions/x","enum":["a"]},{"enum":["b"]}],"definitions":{"x":{}}}"##;
+
+/// Unions the instance itself discriminates, each with whether a discriminator is built for it
+/// (in Draft 2020-12).
+const INSTANCE_UNIONS: [(&str, bool); 9] = [
+    (REF_SIBLING_UNION, true),
+    // Not at the root: the union of each array item.
+    (r#"{"items":{"oneOf":[{"const":"a"},{"const":"b"}]}}"#, true),
     (r#"{"oneOf":[{"enum":["a","b"]},{"enum":["c"]}]}"#, true),
     (
         r#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"string","enum":["b"]}]}"#,
@@ -5740,7 +5759,19 @@ fn union_discriminated_by_the_instance_is_built_for_non_object_branches() {
     let expected: Vec<bool> = INSTANCE_UNIONS.iter().map(|(_, built)| *built).collect();
     let actual: Vec<bool> = INSTANCE_UNIONS
         .iter()
-        .map(|(json, _)| root_union_is_discriminated(&compile(&schema(json))))
+        .map(|(json, _)| some_union_is_discriminated(&compile(&schema(json))))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_with_a_ref_sibling_is_discriminated_only_where_siblings_apply() {
+    let expected: Vec<bool> = vec![false, false, false, true, true];
+    let actual: Vec<bool> = VERSIONS
+        .iter()
+        .map(|version| {
+            root_union_is_discriminated(&compile(&schema_in(REF_SIBLING_UNION, *version)))
+        })
         .collect();
     assert_eq!(expected, actual);
 }
@@ -5749,7 +5780,7 @@ fn union_discriminated_by_the_instance_is_built_for_non_object_branches() {
 fn union_discriminated_by_the_instance_matches_the_undiscriminated_union() {
     // The same compiled schema with its discriminators removed evaluates every branch. Both
     // must give the same verdict and the same errors, byte for byte, per instance and draft.
-    let instances: [Value; 8] = [
+    let instances: [Value; 10] = [
         json!("a"),
         json!("b"),
         json!("c"),
@@ -5758,6 +5789,8 @@ fn union_discriminated_by_the_instance_matches_the_undiscriminated_union() {
         json!(null),
         json!({"a": 1}),
         json!(["a"]),
+        json!(["b", "c"]),
+        json!(["a", 1, null]),
     ];
     let outcomes = |compiled: &CompiledSchema| -> Vec<(bool, ValidationResult)> {
         instances

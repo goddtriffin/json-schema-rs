@@ -134,9 +134,11 @@ mod tests {
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::JsonSchema;
+    use crate::json_schema::Registry;
     use crate::json_schema::RegistryError;
     use crate::json_schema::RegistryErrors;
     use crate::json_schema::{JsonType, Schema, SchemaRef};
+    use crate::validator::CompiledSchema;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -319,6 +321,263 @@ mod tests {
             );
             assert_eq!(expected, actual, "{template}");
         }
+    }
+
+    const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
+    const DRAFT7: &str = "http://json-schema.org/draft-07/schema#";
+    const DRAFT2019: &str = "https://json-schema.org/draft/2019-09/schema";
+    const DRAFT2020: &str = "https://json-schema.org/draft/2020-12/schema";
+
+    /// The verdict on instance `1` of `{"$schema": draft, ...keywords}`, with `keywords` written
+    /// at the root and, separately, in a subschema under `not` (read raw, keyword by keyword).
+    /// `None` when the model refuses the schema as it parses it.
+    fn root_and_under_not(draft: &str, keywords: &str) -> [Option<Result<(), ValidateError>>; 2] {
+        let verdict = |text: String| -> Option<Result<(), ValidateError>> {
+            let schema: Schema = serde_json::from_str(&text).ok()?;
+            Some(validate(&schema, &json!(1)))
+        };
+        [
+            verdict(format!(r#"{{"$schema":"{draft}",{keywords}}}"#)),
+            // `not` of an `anyOf` that always holds: the instance fails only for a schema error.
+            verdict(format!(
+                r#"{{"$schema":"{draft}","anyOf":[{{"not":{{{keywords}}}}},true]}}"#
+            )),
+        ]
+    }
+
+    fn invalid_keyword(location: &str, keyword: &str, expected: &'static str) -> ValidateError {
+        ValidateError::Schema(SchemaError::Compile(CompileErrors::new(
+            CompileError::InvalidKeywordValue {
+                location: location.to_string(),
+                keyword: keyword.to_string(),
+                expected,
+            },
+        )))
+    }
+
+    /// Every keyword the validator reads raw and no assertion or applicator uses (identifiers,
+    /// anchors, annotations) is checked against the type its draft's metaschema gives it, as the
+    /// keywords the model holds are when parsed: `null` and any other wrong type are a compile
+    /// error, in every draft that defines the keyword, at the root and under `not`.
+    #[test]
+    fn a_raw_annotation_or_identifier_of_the_wrong_type_is_refused() {
+        const STRING: &str = "a string";
+        const BOOLEAN: &str = "a boolean";
+        const SCHEMAS: &str = "an object whose values are schemas";
+        // (keyword, drafts defining it, a wrong value besides `null`, the shape it needs).
+        // Under `not` every keyword is read raw, the ones the model holds at the root too.
+        let cases: [(&str, &[&str], &str, &'static str); 17] = [
+            ("id", &[DRAFT4], "5", STRING),
+            ("$id", &[DRAFT6, DRAFT7, DRAFT2019, DRAFT2020], "5", STRING),
+            (
+                "$schema",
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020],
+                "5",
+                STRING,
+            ),
+            ("$anchor", &[DRAFT2019, DRAFT2020], "5", STRING),
+            ("$dynamicAnchor", &[DRAFT2020], "5", STRING),
+            ("$recursiveAnchor", &[DRAFT2019], r#""a""#, BOOLEAN),
+            ("$comment", &[DRAFT7, DRAFT2019, DRAFT2020], "5", STRING),
+            (
+                "$vocabulary",
+                &[DRAFT2019, DRAFT2020],
+                r#"{"a":5}"#,
+                "an object whose values are booleans",
+            ),
+            ("$defs", &[DRAFT2019, DRAFT2020], r#"{"a":5}"#, SCHEMAS),
+            (
+                "definitions",
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020],
+                r#"{"a":5}"#,
+                SCHEMAS,
+            ),
+            (
+                "title",
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020],
+                "5",
+                STRING,
+            ),
+            (
+                "description",
+                &[DRAFT4, DRAFT6, DRAFT7, DRAFT2019, DRAFT2020],
+                "5",
+                STRING,
+            ),
+            ("deprecated", &[DRAFT2019, DRAFT2020], "5", BOOLEAN),
+            ("readOnly", &[DRAFT7, DRAFT2019, DRAFT2020], "5", BOOLEAN),
+            ("writeOnly", &[DRAFT7, DRAFT2019, DRAFT2020], "5", BOOLEAN),
+            (
+                "examples",
+                &[DRAFT6, DRAFT7, DRAFT2019, DRAFT2020],
+                "5",
+                "an array",
+            ),
+            (
+                "contentSchema",
+                &[DRAFT2019, DRAFT2020],
+                "5",
+                "a schema (an object or a boolean)",
+            ),
+        ];
+        for (keyword, drafts, wrong, shape) in cases {
+            for draft in drafts {
+                for value in ["null", wrong] {
+                    let held_by_model: bool = !matches!(
+                        keyword,
+                        "id" | "$anchor"
+                            | "$dynamicAnchor"
+                            | "$recursiveAnchor"
+                            | "$vocabulary"
+                            | "readOnly"
+                            | "writeOnly"
+                            | "contentSchema"
+                    );
+                    let actual: [Option<Result<(), ValidateError>>; 2] =
+                        root_and_under_not(draft, &format!(r#""{keyword}":{value}"#));
+                    // The model refuses a keyword it holds when it parses.
+                    let at_root: Option<Result<(), ValidateError>> =
+                        (!held_by_model).then(|| Err(invalid_keyword("", keyword, shape)));
+                    let expected: [Option<Result<(), ValidateError>>; 2] = [
+                        at_root,
+                        Some(Err(invalid_keyword("/anyOf/0/not", keyword, shape))),
+                    ];
+                    assert_eq!(expected, actual, "{draft} {keyword}: {value}");
+                }
+            }
+        }
+    }
+
+    /// The opposite of the test above: each keyword with a value of its type compiles, and a
+    /// draft that does not define a keyword takes any value for it (an unknown keyword).
+    #[test]
+    fn a_raw_annotation_or_identifier_of_its_type_or_unknown_to_the_draft_is_accepted() {
+        let cases: [(&str, &str); 21] = [
+            (
+                DRAFT4,
+                r#""id":"a.json","title":"t","description":"d","definitions":{"a":{}}"#,
+            ),
+            (
+                DRAFT6,
+                r#""$id":"a.json","examples":[null],"definitions":{"a":true}"#,
+            ),
+            (
+                DRAFT7,
+                r#""$comment":"c","readOnly":true,"writeOnly":false,"contentMediaType":"text/plain","contentEncoding":"base64""#,
+            ),
+            (
+                DRAFT2019,
+                r#""$anchor":"a","$recursiveAnchor":true,"$vocabulary":{"https://example.com/v":false},"$defs":{"a":false},"deprecated":true,"contentSchema":{}"#,
+            ),
+            (
+                DRAFT2020,
+                r#""$dynamicAnchor":"a","contentSchema":true,"contentMediaType":"application/json","default":null,"examples":[]"#,
+            ),
+            // Keywords the draft does not define are annotations, of any type.
+            (DRAFT4, r#""readOnly":5,"$anchor":5,"$vocabulary":5"#),
+            (DRAFT6, r#""id":null,"readOnly":null,"writeOnly":5"#),
+            (DRAFT6, r#""contentMediaType":5,"contentEncoding":null"#),
+            (DRAFT7, r#""id":5,"$anchor":5,"contentSchema":5"#),
+            (
+                DRAFT7,
+                r#""$vocabulary":5,"$recursiveAnchor":5,"$dynamicAnchor":5"#,
+            ),
+            (DRAFT2019, r#""id":5,"$dynamicAnchor":5"#),
+            (DRAFT2020, r#""id":5,"$recursiveAnchor":"a""#),
+            // `default` takes any value; `examples` any array.
+            (
+                DRAFT2020,
+                r#""default":{"a":[null]},"examples":[1,"a",null]"#,
+            ),
+            (DRAFT4, r#""default":null"#),
+            // An empty map, and a boolean subschema where the draft allows one.
+            (DRAFT2020, r#""$defs":{},"$vocabulary":{}"#),
+            (DRAFT2019, r#""$defs":{"a":true}"#),
+            (DRAFT7, r#""definitions":{"a":false}"#),
+            (DRAFT2020, r#""definitions":{"a":{"type":"string"}}"#),
+            (DRAFT2019, r#""contentSchema":false"#),
+            (DRAFT7, r#""readOnly":false"#),
+            (DRAFT2020, r#""title":"","description":"","$comment":"""#),
+        ];
+        for (draft, keywords) in cases {
+            let expected: [Option<Result<(), ValidateError>>; 2] = [Some(Ok(())), Some(Ok(()))];
+            let actual: [Option<Result<(), ValidateError>>; 2] =
+                root_and_under_not(draft, keywords);
+            assert_eq!(expected, actual, "{draft} {keywords}");
+        }
+    }
+
+    /// A keyword the model holds is refused by the model at the root whatever the draft, but
+    /// under `not` it is read raw, and a draft that does not define it takes any value.
+    #[test]
+    fn a_model_keyword_unknown_to_the_draft_takes_any_value_under_not() {
+        let cases: [(&str, &str); 3] = [
+            (DRAFT4, r#""$id":null,"$comment":5,"examples":5"#),
+            (DRAFT6, r#""$comment":5,"$defs":null"#),
+            (DRAFT7, r#""$defs":5,"deprecated":5"#),
+        ];
+        for (draft, keywords) in cases {
+            let expected: [Option<Result<(), ValidateError>>; 2] = [None, Some(Ok(()))];
+            let actual: [Option<Result<(), ValidateError>>; 2] =
+                root_and_under_not(draft, keywords);
+            assert_eq!(expected, actual, "{draft} {keywords}");
+        }
+    }
+
+    /// A metaschema that leaves out the meta-data and content vocabularies makes their keywords
+    /// unknown, so they take any value; the core keywords are still checked.
+    #[test]
+    fn a_raw_annotation_outside_the_vocabularies_in_force_takes_any_value() {
+        let metaschema: serde_json::Value = json!({
+            "$schema": DRAFT2020,
+            "$id": "https://example.com/meta",
+            "$vocabulary": {
+                "https://json-schema.org/draft/2020-12/vocab/core": true,
+                "https://json-schema.org/draft/2020-12/vocab/applicator": true,
+                "https://json-schema.org/draft/2020-12/vocab/validation": true
+            }
+        });
+        let verdict = |keywords: &str| -> Result<(), CompileErrors> {
+            let schema: Schema = serde_json::from_str(&format!(
+                r#"{{"$schema":"https://example.com/meta",{keywords}}}"#
+            ))
+            .expect("parse");
+            let registry: Registry<'_> = Registry::builder()
+                .document("https://example.com/meta", metaschema.clone())
+                .build(&schema)
+                .expect("registry");
+            CompiledSchema::new(&registry).map(|_| ())
+        };
+        let expected: [Result<(), CompileErrors>; 2] = [
+            Ok(()),
+            Err(CompileErrors::new(CompileError::InvalidKeywordValue {
+                location: String::new(),
+                keyword: "$anchor".to_string(),
+                expected: "a string",
+            })),
+        ];
+        let actual: [Result<(), CompileErrors>; 2] = [
+            verdict(r#""readOnly":5,"writeOnly":null,"contentSchema":5,"contentMediaType":5"#),
+            verdict(r#""readOnly":5,"$anchor":5"#),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 7 asserts `contentMediaType` and `contentEncoding` (`ContentMode::Assertion`):
+    /// a wrong type is reported once, as before.
+    #[test]
+    fn an_asserted_content_keyword_of_the_wrong_type_is_reported_once() {
+        let expected: [Option<Result<(), ValidateError>>; 2] = [
+            Some(Err(invalid_keyword("", "contentMediaType", "a string"))),
+            Some(Err(invalid_keyword(
+                "/anyOf/0/not",
+                "contentMediaType",
+                "a string",
+            ))),
+        ];
+        let actual: [Option<Result<(), ValidateError>>; 2] =
+            root_and_under_not(DRAFT7, r#""contentMediaType":null"#);
+        assert_eq!(expected, actual);
     }
 
     #[test]

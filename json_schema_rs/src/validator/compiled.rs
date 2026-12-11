@@ -1949,6 +1949,61 @@ fn count(value: &Value) -> Option<u64> {
     }
 }
 
+/// The JSON type a metaschema gives a keyword the compiler otherwise does not read.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    String,
+    Boolean,
+    Array,
+    Schema,
+    /// An object whose values are schemas (`$defs`).
+    SchemaMap,
+    /// An object whose values are booleans (`$vocabulary`).
+    BooleanMap,
+}
+
+impl Shape {
+    fn fits(self, value: &Value) -> bool {
+        let schema = |v: &Value| matches!(v, Value::Object(_) | Value::Bool(_));
+        match (self, value) {
+            (Shape::String, Value::String(_))
+            | (Shape::Boolean, Value::Bool(_))
+            | (Shape::Array, Value::Array(_)) => true,
+            (Shape::Schema, v) => schema(v),
+            (Shape::SchemaMap, Value::Object(map)) => map.values().all(schema),
+            (Shape::BooleanMap, Value::Object(map)) => map.values().all(Value::is_boolean),
+            _ => false,
+        }
+    }
+}
+
+/// The shape and the error's description of `key`, a keyword nothing else type-checks (each
+/// draft's metaschema types it; the anchor and URI patterns and formats on top are not
+/// checked), or `None` for any other key. `meta_data` and `content` say whether their
+/// vocabularies' keywords are checked here, and `content_strings` whether `contentEncoding` and
+/// `contentMediaType` are.
+fn metaschema_shape(
+    key: &str,
+    meta_data: bool,
+    content: bool,
+    content_strings: bool,
+) -> Option<(Shape, &'static str)> {
+    const STRING: (Shape, &str) = (Shape::String, "a string");
+    const BOOLEAN: (Shape, &str) = (Shape::Boolean, "a boolean");
+    match key {
+        "$id" | "id" | "$schema" | "$anchor" | "$dynamicAnchor" | "$comment" => Some(STRING),
+        "$recursiveAnchor" => Some(BOOLEAN),
+        "$vocabulary" => Some((Shape::BooleanMap, "an object whose values are booleans")),
+        "$defs" | "definitions" => Some((Shape::SchemaMap, "an object whose values are schemas")),
+        "title" | "description" if meta_data => Some(STRING),
+        "deprecated" | "readOnly" | "writeOnly" if meta_data => Some(BOOLEAN),
+        "examples" if meta_data => Some((Shape::Array, "an array")),
+        "contentEncoding" | "contentMediaType" if content_strings => Some(STRING),
+        "contentSchema" if content => Some((Shape::Schema, "a schema (an object or a boolean)")),
+        _ => None,
+    }
+}
+
 impl<'r, 'a> Compiler<'r, 'a> {
     fn new(registry: &'r Registry<'a>) -> Self {
         let ref_targets: IntSet<(usize, Scope)> = registry
@@ -2543,6 +2598,31 @@ impl<'r, 'a> Compiler<'r, 'a> {
         if dialect.content_mode == ContentMode::Assertion {
             parts.content_encoding = string_at("contentEncoding", &mut errors);
             parts.content_media_type = string_at("contentMediaType", &mut errors);
+        }
+        // The keywords nothing above reads (identifiers, anchors and annotations) still have
+        // the type their draft's metaschema gives them; the typed model checks the ones it
+        // holds when it parses.
+        let entries: Option<Box<dyn Iterator<Item = (&'r String, &'r Value)> + 'r>> = match source {
+            Source::Bool(_) => None,
+            Source::Typed(s) if s.extensions.is_empty() => None,
+            Source::Typed(s) => Some(Box::new(s.extensions.iter())),
+            Source::Raw(o) => Some(Box::new(o.iter())),
+        };
+        let meta_data: bool = dialect.vocabulary_active(VocabularyKind::MetaData);
+        let content: bool = dialect.vocabulary_active(VocabularyKind::Content);
+        // Asserted, the content strings are read (and checked) above.
+        let content_strings: bool = content && dialect.content_mode != ContentMode::Assertion;
+        for (key, value) in entries.into_iter().flatten() {
+            let Some((shape, expected)) =
+                metaschema_shape(key, meta_data, content, content_strings)
+            else {
+                continue;
+            };
+            if let Some(keyword) = defined(key)
+                && !shape.fits(value)
+            {
+                errors.push((keyword.name, expected));
+            }
         }
         if assertions {
             parts.min_properties = count_at("minProperties", &mut errors);

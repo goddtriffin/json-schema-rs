@@ -315,6 +315,7 @@ pub enum ValidationErrorKind {
     /// Schema had `uniqueItems: true` but the array contained duplicate elements.
     DuplicateArrayItems {
         /// Serialized duplicate value (for user-facing context).
+        /// Cut after 128 characters, ending in `...`.
         duplicate_value: String,
     },
     /// Schema had `minItems` but the array had fewer elements.
@@ -345,6 +346,7 @@ pub enum ValidationErrorKind {
     /// Schema had `enum` but the instance value was not one of the allowed values.
     NotInEnum {
         /// Serialized invalid value (for user-facing context).
+        /// Cut after 128 characters, ending in `...`.
         invalid_value: String,
         /// Serialized allowed enum values (for user-facing context). Every error against the
         /// same `enum` shares this one list.
@@ -356,6 +358,7 @@ pub enum ValidationErrorKind {
         /// same `const` shares this one string.
         expected: Arc<str>,
         /// Serialized actual instance value (for user-facing context).
+        /// Cut after 128 characters, ending in `...`.
         actual: String,
     },
     /// Instance was below the schema's `minimum` (inclusive lower bound).

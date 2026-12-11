@@ -26426,6 +26426,9 @@ mod tests {
     /// standalone, and enters another unknown keyword. `const` holds data for both readers on
     /// every target (as the `enum` it becomes on draft 4), so neither instance equals its list
     /// (see [`a_const_literal_ref_inside_an_entered_keyword_stays_verbatim_on_every_target`]).
+    /// `readOnly` and `writeOnly` hold booleans where they are defined, so the list there is an
+    /// invalid schema that passes nothing: in the 2020-12 model on every target, and in the
+    /// document on draft 7 and later.
     #[test]
     fn a_ref_in_a_keyword_the_target_lacks_inside_an_entered_keyword_resolves_on_every_target() {
         let keywords: [(&str, [bool; 2]); 4] = [
@@ -26434,9 +26437,28 @@ mod tests {
             ("writeOnly", [true, false]),
             ("const", [false, false]),
         ];
+        let boolean_outcomes: Vec<UnknownKeywordOutcome> = UNKNOWN_KEYWORD_TARGETS
+            .iter()
+            .map(|dialect: &TargetDialect| {
+                let lacks_it: bool =
+                    matches!(dialect, TargetDialect::Draft06 | TargetDialect::Draft04);
+                (
+                    vec![vec![false, false], vec![lacks_it, false]],
+                    [Vec::new(), Vec::new()],
+                )
+            })
+            .collect();
         let expected: Vec<Vec<UnknownKeywordOutcome>> = keywords
             .iter()
-            .flat_map(|(_, verdicts)| [agreeing_outcomes(verdicts), agreeing_outcomes(verdicts)])
+            .flat_map(|(keyword, verdicts)| {
+                let outcomes: Vec<UnknownKeywordOutcome> =
+                    if matches!(*keyword, "readOnly" | "writeOnly") {
+                        boolean_outcomes.clone()
+                    } else {
+                        agreeing_outcomes(verdicts)
+                    };
+                [outcomes.clone(), outcomes]
+            })
             .collect();
         let actual: Vec<Vec<UnknownKeywordOutcome>> = keywords
             .iter()
