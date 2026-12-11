@@ -22,35 +22,48 @@ proc-macro = true
 all-features = true
 
 [features]
-uuid = ["dep:uuid", "json-schema-rs/uuid"]
-chrono = ["json-schema-rs/chrono"]
-indexmap = ["json-schema-rs/indexmap"]
+default = ["codegen"]
+# `json_schema_to_rust!`, which runs the library's codegen while compiling. On by default. The derives do not
+# need it: without it this crate does not depend on the library, so it compiles alongside the library instead of
+# after it (code that only derives, such as `jsonschemars generate` output, builds sooner).
+codegen = ["dep:json-schema-rs", "dep:serde_json"]
+# The library's features of the same names, for the types `json_schema_to_rust!` generates. Without `codegen`
+# they turn on nothing: enable them on json-schema-rs itself, which holds the `ToJsonSchema` impls.
+uuid = ["json-schema-rs?/uuid"]
+chrono = ["json-schema-rs?/chrono"]
+indexmap = ["json-schema-rs?/indexmap"]
 # Codegen inside the macro reads schema numbers exactly beyond 64 bits.
-arbitrary-precision = ["json-schema-rs/arbitrary-precision"]
+arbitrary-precision = ["json-schema-rs?/arbitrary-precision"]
 # `ToJsonSchema` for third-party types (the library's features of the same names).
-arrayvec = ["json-schema-rs/arrayvec"]
-bigdecimal = ["json-schema-rs/bigdecimal"]
-bytes = ["json-schema-rs/bytes"]
-either = ["json-schema-rs/either"]
-jiff = ["json-schema-rs/jiff"]
-raw_value = ["json-schema-rs/raw_value"]
-rust_decimal = ["json-schema-rs/rust_decimal"]
-smallvec = ["json-schema-rs/smallvec"]
-smol_str = ["json-schema-rs/smol_str"]
-url = ["json-schema-rs/url"]
+arrayvec = ["json-schema-rs?/arrayvec"]
+bigdecimal = ["json-schema-rs?/bigdecimal"]
+bytes = ["json-schema-rs?/bytes"]
+either = ["json-schema-rs?/either"]
+jiff = ["json-schema-rs?/jiff"]
+raw_value = ["json-schema-rs?/raw_value"]
+rust_decimal = ["json-schema-rs?/rust_decimal"]
+smallvec = ["json-schema-rs?/smallvec"]
+smol_str = ["json-schema-rs?/smol_str"]
+url = ["json-schema-rs?/url"]
 
 [lints]
 workspace = true
 
 [dependencies]
-json-schema-rs.workspace = true
+json-schema-rs = { workspace = true, optional = true }
 proc-macro2.workspace = true
 quote.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 syn = { workspace = true, features = ["full", "visit"] }
-uuid = { workspace = true, optional = true }
+
+# The derive tests run without `codegen` too (`make test`), but this one also expands `json_schema_to_rust!`.
+[[test]]
+name = "derive_shared_payloads"
+required-features = ["codegen"]
 
 [dev-dependencies]
+# The tests use the library's API next to the derives, also without `codegen`.
+json-schema-rs.workspace = true
 # Third-party fields (the features of the same names) with their serde impls, so the tests
 # round-trip their values.
 arrayvec = { workspace = true, features = ["serde"] }

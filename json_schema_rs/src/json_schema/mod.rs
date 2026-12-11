@@ -23,6 +23,7 @@ pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResu
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
 pub use json_schema::{JsonSchema, Schema, SchemaRef};
+#[cfg(feature = "codegen")]
 pub(crate) use registry::RegistryDocumentKind;
 #[cfg(feature = "async")]
 pub use registry::{AsyncRetrieve, RetrieveFuture};

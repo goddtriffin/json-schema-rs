@@ -32,6 +32,16 @@ cargo install --locked jsonschemars  # CLI
 `json_schema_to_rust!` and `#[derive(ToJsonSchema)]`. Generated code uses `json-schema-rs`,
 `json-schema-rs-macro`, `serde` and `serde_json`, so a crate that compiles it depends on all four.
 
+A crate that only compiles code `jsonschemars generate rust` wrote needs no codegen. Without the default
+`codegen` feature it builds sooner: the macro crate then compiles alongside the library instead of after it.
+
+```sh
+cargo add json-schema-rs json-schema-rs-macro --no-default-features
+```
+
+Turn on the features the generated code needs (`chrono`, `uuid`, ...) on `json-schema-rs`. Keep both crates
+at the same version: a derive checks it and stops the build on a mismatch.
+
 ### Install the CLI
 
 `cargo install --locked jsonschemars` builds the CLI from source. **Coming with the next release:**
@@ -63,10 +73,11 @@ The prebuilt CLI has the `chrono`, `uuid`, `indexmap` and `linear-regex` feature
 
 ### Cargo features
 
-Every feature is off by default.
+Every feature but `codegen` is off by default.
 
 | Feature | Crates | Effect |
 |---|---|---|
+| `codegen` | lib, macro | On by default. Codegen (`generate_rust`, `sanitizers`) and `json_schema_to_rust!`. Generated code and the derives do not need it. |
 | `uuid` | lib, macro, CLI | Codegen types `format: "uuid"` as `uuid::Uuid`. |
 | `chrono` | lib, macro, CLI | Codegen types `format: "date-time"` and `"date"` as `chrono` types; `ToJsonSchema` covers them. |
 | `indexmap` | lib, macro, CLI | Codegen can type `uniqueItems` arrays as `indexmap::IndexSet`. |

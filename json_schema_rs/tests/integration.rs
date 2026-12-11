@@ -1226,7 +1226,9 @@ fn optional_feature_dependencies() -> (String, String) {
     (features, dependencies)
 }
 
-/// Cargo.toml content for a workspace member with the given package name.
+/// Cargo.toml content for a workspace member with the given package name. Both crates are without
+/// default features, as the README tells a crate that only compiles generated code: so this build also
+/// proves that generated code needs neither the library's codegen nor the macro crate's.
 fn temp_crate_cargo_toml_with_reverse_codegen_named(package_name: &str) -> String {
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by Cargo");
@@ -1252,8 +1254,8 @@ path = "src/main.rs"
 [dependencies]
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-json-schema-rs = {{ path = "{}"{} }}
-json-schema-rs-macro = {{ path = "{}" }}
+json-schema-rs = {{ path = "{}", default-features = false{} }}
+json-schema-rs-macro = {{ path = "{}", default-features = false }}
 {}"#,
         package_name,
         package_name,

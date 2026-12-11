@@ -28,10 +28,14 @@
 //! # }
 //! ```
 //!
+//! Codegen ([`generate_rust`], [`sanitizers`]) is the `codegen` feature, on by default. Generated
+//! code needs only the validator, so a crate that just compiles it can turn default features off.
+//!
 //! The README's [Usage](https://github.com/goddtriffin/json-schema-rs#usage) section walks
 //! through validation, self-validating types, schema generation and the CLI.
 
 mod builder;
+#[cfg(feature = "codegen")]
 pub mod code_gen;
 pub mod error_list;
 #[doc(hidden)]
@@ -45,11 +49,13 @@ pub mod meta;
 mod nullable;
 mod number;
 pub mod reverse_code_gen;
+#[cfg(feature = "codegen")]
 pub mod sanitizers;
 mod validated;
 pub mod validator;
 
 pub use builder::{BuilderError, BuilderField, BuilderFieldError, BuilderProblem};
+#[cfg(feature = "codegen")]
 pub use code_gen::{
     CodeGenBackend, CodeGenError, CodeGenInput, CodeGenResult, CodeGenSettings,
     CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, FormatTypes, GenerateRustOutput,
@@ -91,3 +97,56 @@ pub use validator::{
     OutputUnit, SchemaError, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
     ValidateError, ValidationError, ValidationErrorKind, ValidationResult, validate,
 };
+
+/// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each
+/// `#[derive(ToJsonSchema)]` and `#[derive(Deserialize)]` expands to `const _: () =
+/// json_schema_rs::__check_macro_version("x.y.z");` with its own version. The expansions name this crate's
+/// `#[doc(hidden)]` items, which change between patch releases. With the macro crate's `codegen` feature
+/// Cargo already requires the two at the same version (it depends on this crate at `=x.y.z`); without it
+/// the macro does not depend on this crate, and this check turns a mismatch into one clear error.
+///
+/// # Panics
+///
+/// When `macro_version` is not this crate's version: a compile error where the derive is.
+#[doc(hidden)]
+pub const fn __check_macro_version(macro_version: &str) {
+    let own: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
+    let given: &[u8] = macro_version.as_bytes();
+    let mut same: bool = own.len() == given.len();
+    let mut i: usize = 0;
+    while same && i < own.len() {
+        same = own[i] == given[i];
+        i += 1;
+    }
+    assert!(
+        same,
+        "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::__check_macro_version;
+
+    #[test]
+    fn macro_version_check_accepts_this_version() {
+        const { __check_macro_version(env!("CARGO_PKG_VERSION")) };
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
+    )]
+    fn macro_version_check_rejects_another_version() {
+        __check_macro_version("0.0.0");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
+    )]
+    fn macro_version_check_rejects_a_version_prefix() {
+        let own: &str = env!("CARGO_PKG_VERSION");
+        __check_macro_version(&own[..own.len() - 1]);
+    }
+}

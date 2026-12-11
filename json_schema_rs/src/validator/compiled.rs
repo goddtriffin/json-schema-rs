@@ -1259,10 +1259,12 @@ pub(crate) type CompiledEntries = (CompiledSchema, Vec<Box<[NodeId]>>);
 
 /// Where compiled schemas sit: each as its document's retrieval URI and JSON Pointer segments,
 /// sorted and deduplicated.
+#[cfg(feature = "codegen")]
 pub(crate) type Positions = Vec<(String, Vec<String>)>;
 
 /// A schema compiled for several entry points and the positions its nodes were built from (see
 /// [`CompiledSchema::with_entries_located`]).
+#[cfg(feature = "codegen")]
 pub(crate) type LocatedEntries = (CompiledEntries, Positions);
 
 impl CompiledSchema {
@@ -1306,6 +1308,7 @@ impl CompiledSchema {
     ///
     /// Every [`CompileError`] found, including a `$ref` the registry does not know in its scope
     /// (a schema the registry was not built from).
+    #[cfg(feature = "codegen")]
     pub(crate) fn with_schema_entries<'r>(
         registry: &'r Registry<'r>,
         entries: &[Vec<(&'r JsonSchema, Scope)>],
@@ -1321,6 +1324,7 @@ impl CompiledSchema {
     /// # Errors
     ///
     /// See [`CompiledSchema::with_entries`].
+    #[cfg(feature = "codegen")]
     pub(crate) fn with_entries_located(
         registry: &Registry<'_>,
         entries: &[&[&str]],
@@ -1955,6 +1959,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
     }
 
     /// See [`CompiledSchema::with_schema_entries`].
+    #[cfg(feature = "codegen")]
     fn compile_schema_entries(
         mut self,
         entries: &[Vec<(&'r JsonSchema, Scope)>],

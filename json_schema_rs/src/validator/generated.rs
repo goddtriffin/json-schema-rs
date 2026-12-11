@@ -51,7 +51,9 @@
 //! never on the stack: the first marked union under it starts the stack, buffering the value
 //! when the unmarked union gave it no address.
 
-use super::compiled::{CompiledEntries, Keyword, LocatedEntries, NodeId, Union};
+#[cfg(feature = "codegen")]
+use super::compiled::LocatedEntries;
+use super::compiled::{CompiledEntries, Keyword, NodeId, Union};
 use super::eval::{UnionChoices, union_address};
 use super::value_ref::{UNION_TOKEN, UnionValue, ValueRef, take_any_union_value, take_union_value};
 use super::{CompileErrors, CompiledSchema, SchemaError, ValidationError};
@@ -1036,6 +1038,7 @@ impl<'a> TypeValidators<'a> {
 
     /// [`TypeValidators::compile`], also returning where every compiled schema sits (see
     /// [`CompiledSchema::with_entries_located`]): what codegen prunes the documents to.
+    #[cfg(feature = "codegen")]
     pub(crate) fn compile_located(&self) -> Result<LocatedEntries, EmbeddedSchemaError> {
         self.compile_with(CompiledSchema::with_entries_located)
     }

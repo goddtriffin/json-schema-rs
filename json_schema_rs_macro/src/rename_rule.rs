@@ -1,8 +1,153 @@
-//! Reading serde's `#[serde(rename_all = "...")]` (and `rename_all_fields`); the case conversion itself is
-//! [`json_schema_rs::sanitizers::RenameRule`], shared with codegen.
+//! serde's `#[serde(rename_all = "...")]` (and `rename_all_fields`): reading the rule and applying it.
+//!
+//! [`RenameRule`] is a copy of the library's `json_schema_rs::sanitizers::RenameRule`, which codegen uses to
+//! decide when one `rename_all` replaces per-member `rename`s. The derives need it at expansion time, and depending
+//! on the library for it would make every derive wait for the whole library to compile (DESIGN.md, *Crates*). A
+//! test checks that the two agree on every rule.
 
-use json_schema_rs::sanitizers::RenameRule;
 use syn::{Attribute, Error, LitStr, Result as SynResult, Token};
+
+/// A case rule of serde's container `#[serde(rename_all = "...")]`: how serde names the members that have no
+/// `rename` of their own. Fields are converted from their `snake_case` Rust names (without `r#`), variants from
+/// their `PascalCase` names, character for character as serde's derive does (ASCII case mapping only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameRule {
+    /// `lowercase`
+    Lower,
+    /// `UPPERCASE`
+    Upper,
+    /// `PascalCase`
+    Pascal,
+    /// `camelCase`
+    Camel,
+    /// `snake_case`
+    Snake,
+    /// `SCREAMING_SNAKE_CASE`
+    ScreamingSnake,
+    /// `kebab-case`
+    Kebab,
+    /// `SCREAMING-KEBAB-CASE`
+    ScreamingKebab,
+}
+
+impl RenameRule {
+    /// Every rule, in serde's order.
+    pub const ALL: [Self; 8] = [
+        Self::Lower,
+        Self::Upper,
+        Self::Pascal,
+        Self::Camel,
+        Self::Snake,
+        Self::ScreamingSnake,
+        Self::Kebab,
+        Self::ScreamingKebab,
+    ];
+
+    /// The rule's spelling in `#[serde(rename_all = "...")]`.
+    pub const fn serde_name(self) -> &'static str {
+        match self {
+            Self::Lower => "lowercase",
+            Self::Upper => "UPPERCASE",
+            Self::Pascal => "PascalCase",
+            Self::Camel => "camelCase",
+            Self::Snake => "snake_case",
+            Self::ScreamingSnake => "SCREAMING_SNAKE_CASE",
+            Self::Kebab => "kebab-case",
+            Self::ScreamingKebab => "SCREAMING-KEBAB-CASE",
+        }
+    }
+
+    /// The rule spelled `name` in `#[serde(rename_all = "...")]`, if serde has one.
+    pub fn from_serde_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|rule: &Self| rule.serde_name() == name)
+    }
+
+    /// The serde name of a field named `field` (`snake_case`, without `r#`).
+    pub fn apply_to_field(self, field: &str) -> String {
+        let mut out: String = String::with_capacity(field.len());
+        match self {
+            Self::Lower | Self::Snake => out.push_str(field),
+            Self::Upper | Self::ScreamingSnake => {
+                out.extend(field.chars().map(|ch: char| ch.to_ascii_uppercase()));
+            }
+            Self::Pascal | Self::Camel => {
+                let mut capitalize: bool = true;
+                for ch in field.chars() {
+                    if ch == '_' {
+                        capitalize = true;
+                    } else if capitalize {
+                        out.push(ch.to_ascii_uppercase());
+                        capitalize = false;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                if self == Self::Camel {
+                    lower_first(&mut out);
+                }
+            }
+            Self::Kebab => out.extend(
+                field
+                    .chars()
+                    .map(|ch: char| if ch == '_' { '-' } else { ch }),
+            ),
+            Self::ScreamingKebab => out.extend(field.chars().map(|ch: char| {
+                if ch == '_' {
+                    '-'
+                } else {
+                    ch.to_ascii_uppercase()
+                }
+            })),
+        }
+        out
+    }
+
+    /// The serde name of a variant named `variant` (`PascalCase`).
+    pub fn apply_to_variant(self, variant: &str) -> String {
+        let mut out: String = String::with_capacity(variant.len() + 4);
+        match self {
+            Self::Pascal => out.push_str(variant),
+            Self::Lower => out.extend(variant.chars().map(|ch: char| ch.to_ascii_lowercase())),
+            Self::Upper => out.extend(variant.chars().map(|ch: char| ch.to_ascii_uppercase())),
+            Self::Camel => {
+                out.push_str(variant);
+                lower_first(&mut out);
+            }
+            Self::Snake | Self::ScreamingSnake | Self::Kebab | Self::ScreamingKebab => {
+                let separator: char = if matches!(self, Self::Snake | Self::ScreamingSnake) {
+                    '_'
+                } else {
+                    '-'
+                };
+                let screaming: bool = matches!(self, Self::ScreamingSnake | Self::ScreamingKebab);
+                // serde writes the kebab rules as the snake name with every `_` replaced by `-`, the variant's own
+                // underscores included.
+                for (i, ch) in variant.char_indices() {
+                    if i > 0 && ch.is_uppercase() {
+                        out.push(separator);
+                    }
+                    out.push(if ch == '_' {
+                        separator
+                    } else if screaming {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch.to_ascii_lowercase()
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Lowercases the first character of `name` in place (ASCII case mapping, as serde does).
+fn lower_first(name: &mut str) {
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_lowercase();
+    }
+}
 
 /// The rule of `#[serde(<key> = "...")]` (`rename_all`, `rename_all_fields`) in `attrs`, or of
 /// its `deserialize = "..."` in the list form, if present; an unknown rule is an error at its
@@ -60,8 +205,7 @@ pub fn rename_rule_from_lit(lit: &LitStr) -> SynResult<RenameRule> {
 
 #[cfg(test)]
 mod tests {
-    use super::rename_rule_from_attrs;
-    use json_schema_rs::sanitizers::RenameRule;
+    use super::{RenameRule, rename_rule_from_attrs};
     use proc_macro2::TokenStream;
     use std::str::FromStr;
     use syn::DeriveInput;
@@ -119,6 +263,73 @@ mod tests {
             rule_of("#[serde(rename_all = \"Title Case\")] struct S;")
                 .err()
                 .map(|error| (error.to_string(), error.span().start().column));
+        assert_eq!(expected, actual);
+    }
+
+    /// Every rule names fields and variants exactly as the library's copy, which codegen uses: on the names
+    /// codegen writes, names with leading, trailing, doubled and inner underscores, digits, an already-cased
+    /// word, a keyword and non-ASCII letters.
+    #[cfg(feature = "codegen")]
+    #[test]
+    fn rules_match_the_library() {
+        use json_schema_rs::sanitizers::RenameRule as LibraryRule;
+        const FIELDS: &[&str] = &[
+            "",
+            "a",
+            "user_id_v2",
+            "_leading",
+            "trailing_",
+            "a__b",
+            "x1_2y",
+            "already",
+            "type",
+            "\u{e9}t\u{e9}_\u{e7}a",
+            "ab_c_d",
+        ];
+        const VARIANTS: &[&str] = &[
+            "",
+            "A",
+            "UserIdV2",
+            "lower_case",
+            "A_B",
+            "_Leading",
+            "HTTPServer",
+            "V2",
+            "\u{c9}t\u{e9}",
+            "AbCD",
+        ];
+        let expected: Vec<(&str, Vec<String>, Vec<String>)> = LibraryRule::ALL
+            .iter()
+            .map(|rule: &LibraryRule| {
+                (
+                    rule.serde_name(),
+                    FIELDS
+                        .iter()
+                        .map(|field: &&str| rule.apply_to_field(field))
+                        .collect(),
+                    VARIANTS
+                        .iter()
+                        .map(|variant: &&str| rule.apply_to_variant(variant))
+                        .collect(),
+                )
+            })
+            .collect();
+        let actual: Vec<(&str, Vec<String>, Vec<String>)> = RenameRule::ALL
+            .iter()
+            .map(|rule: &RenameRule| {
+                (
+                    rule.serde_name(),
+                    FIELDS
+                        .iter()
+                        .map(|field: &&str| rule.apply_to_field(field))
+                        .collect(),
+                    VARIANTS
+                        .iter()
+                        .map(|variant: &&str| rule.apply_to_variant(variant))
+                        .collect(),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 }

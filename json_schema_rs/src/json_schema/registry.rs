@@ -635,6 +635,7 @@ pub(crate) enum RegistryDocumentKind {
 /// A document of a [`Registry`] other than an embedded standard metaschema (see
 /// [`Registry::embeddable_documents`]).
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "codegen")]
 pub(crate) struct RegistryDocument<'r> {
     /// The document's retrieval URI, normalised and strict (`json-schema:///` for a root without
     /// a base).
@@ -2768,6 +2769,7 @@ impl<'a> Registry<'a> {
     /// enclosing resource's id keyword, as the resource was opened (2020-12 core §9.3), so a
     /// draft-4 resource inside a 2020-12 one is named by its `$id`, and a 2020-12 resource
     /// inside a draft-4 one by its `id`.
+    #[cfg(feature = "codegen")]
     pub(crate) fn resource_id(&self, scope: Scope, pointer: &str) -> Option<&str> {
         let resource: &Resource = &self.resources[scope.0];
         let id: &str = resource.id.as_deref()?;
@@ -2856,6 +2858,7 @@ impl<'a> Registry<'a> {
     /// a registry given these documents builds the same dialects, since it reads the same
     /// `$vocabulary`).
     #[must_use]
+    #[cfg(feature = "codegen")]
     pub(crate) fn embeddable_documents(&self) -> Vec<RegistryDocument<'_>> {
         let mut out: Vec<RegistryDocument<'_>> = self
             .documents
@@ -2883,6 +2886,7 @@ impl<'a> Registry<'a> {
 
     /// The retrieval URI of the document the resource `scope` is in, as
     /// [`Registry::embeddable_documents`] gives it; `None` for an embedded standard metaschema.
+    #[cfg(feature = "codegen")]
     pub(crate) fn document_uri(&self, scope: Scope) -> Option<&str> {
         let document: &Document<'a> = &self.documents[self.resources[scope.0].document];
         document.kind?;
@@ -2895,6 +2899,7 @@ impl<'a> Registry<'a> {
     /// `$ref` in drafts 4 to 7), a fragment-only id and an id keyword the draft does not define
     /// open none. The root of a document that is also a custom metaschema counts too: its id
     /// names the metaschema.
+    #[cfg(feature = "codegen")]
     pub(crate) fn resource_roots(&self) -> Vec<(&str, &[String])> {
         let metaschemas = self.metaschemas.iter().map(|(uri, strict, _)| {
             let uri: &str = strict.as_deref().unwrap_or(uri.as_str());
@@ -2919,6 +2924,7 @@ impl<'a> Registry<'a> {
     /// document. A reference written as an absolute URI, an absolute path or with `..` past the
     /// moved part of a path names the same URI wherever its document moves, so it fails when the
     /// document it names moves. `map` must leave the fragment of a URI as it is.
+    #[cfg(feature = "codegen")]
     pub(crate) fn moves_with(&self, map: impl Fn(&str) -> String) -> bool {
         let strict = |uri: &Uri| -> String {
             strict_spelling(uri).map_or_else(|| uri.as_str().to_string(), String::from)

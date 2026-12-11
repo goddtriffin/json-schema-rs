@@ -31,9 +31,15 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 # Every feature except `arbitrary-precision`, which changes how every number is parsed and
 # compared (exact beyond 64 bits). `make test` runs the workspace in both builds.
 FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex,json-schema-rs-website/chrono,json-schema-rs-website/uuid,json-schema-rs/arrayvec,json-schema-rs-macro/arrayvec,json-schema-rs/bigdecimal,json-schema-rs-macro/bigdecimal,json-schema-rs/bytes,json-schema-rs-macro/bytes,json-schema-rs/either,json-schema-rs-macro/either,json-schema-rs/jiff,json-schema-rs-macro/jiff,json-schema-rs/raw_value,json-schema-rs-macro/raw_value,json-schema-rs/rust_decimal,json-schema-rs-macro/rust_decimal,json-schema-rs/smallvec,json-schema-rs-macro/smallvec,json-schema-rs/smol_str,json-schema-rs-macro/smol_str,json-schema-rs/url,json-schema-rs-macro/url
+# Every feature of the library, and of the macro crate, but `codegen` (with `--no-default-features`). One crate per
+# build: with both selected, `json-schema-rs/uuid` would also turn on the macro crate's optional library dependency.
+LIBRARY_FEATURES_WITHOUT_CODEGEN := uuid,chrono,http,async,indexmap,linear-regex,arbitrary-precision,arrayvec,bigdecimal,bytes,either,jiff,raw_value,rust_decimal,smallvec,smol_str,url
+MACRO_FEATURES_WITHOUT_CODEGEN := uuid,chrono,indexmap,arbitrary-precision,arrayvec,bigdecimal,bytes,either,jiff,raw_value,rust_decimal,smallvec,smol_str,url
+# The macro crate's derive tests that need no `json_schema_to_rust!`, as `--test` flags.
+DERIVE_TESTS := $(patsubst json_schema_rs_macro/tests/%.rs,--test %,$(filter-out %/derive_shared_payloads.rs,$(wildcard json_schema_rs_macro/tests/derive_*.rs)))
 
 .PHONY: test
-test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features), type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
+test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and the library and derives without codegen, type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
 	./scripts/check_workflows.sh
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
@@ -45,6 +51,12 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	$(ADMIT) cargo clippy --tests
 	$(ADMIT) cargo clippy --tests --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	$(ADMIT) cargo clippy --tests --all-features
+	# Without the `codegen` feature (what a crate that only compiles generated code builds): the library and the
+	# macro crate's derives, alone and with every other feature. The derive tests also run so (below).
+	$(ADMIT) cargo clippy -p json-schema-rs -p json-schema-rs-macro --no-default-features
+	$(ADMIT) cargo clippy -p json-schema-rs --no-default-features --features $(LIBRARY_FEATURES_WITHOUT_CODEGEN)
+	$(ADMIT) cargo clippy -p json-schema-rs-macro --no-default-features --features $(MACRO_FEATURES_WITHOUT_CODEGEN)
+	$(ADMIT) cargo clippy -p json-schema-rs-macro --no-default-features --lib $(DERIVE_TESTS)
 	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features corvus
 	CARGO_TARGET_DIR=$(CURDIR)/target $(ADMIT) cargo clippy --all-targets --manifest-path $(BENCHMARK_ISOLATED) --features jsonschema-macros
 	# Fixture roots set to a directory without fixtures: only the built-in startup model is generated,
@@ -64,6 +76,7 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	$(ADMIT) cargo test
 	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	$(ADMIT) cargo test --all-features
+	$(ADMIT) cargo test -p json-schema-rs-macro --no-default-features --lib $(DERIVE_TESTS)
 
 .PHONY: fix
 fix: ## applies cargo fix and clippy --fix to the workspace, even with uncommitted changes

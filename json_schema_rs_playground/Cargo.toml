@@ -22,7 +22,8 @@ workspace = true
 wasm = ["toddstack-frontend-engine/wasm", "dep:wasm-bindgen", "dep:js-sys"]
 
 [dependencies]
-json-schema-rs.workspace = true
+# The playground generates Rust from the schema (a default feature, named so it stays on).
+json-schema-rs = { workspace = true, features = ["codegen"] }
 serde.workspace = true
 serde_json.workspace = true
 toddstack-frontend-engine.workspace = true

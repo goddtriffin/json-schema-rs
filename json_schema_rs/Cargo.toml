@@ -24,6 +24,11 @@ workspace = true
 all-features = true
 
 [features]
+default = ["codegen"]
+# Rust types from a schema: `generate_rust` and the `code_gen` and `sanitizers` modules. On by default.
+# Generated code does not call it: a crate that only compiles generated code (or validates, or derives
+# `ToJsonSchema`) can turn default features off and build without it, about a third of this crate.
+codegen = ["dep:heck"]
 uuid = ["dep:uuid"]
 # Codegen types `format: "date-time"` as `chrono::DateTime<chrono::FixedOffset>` and `"date"` as
 # `chrono::NaiveDate`, and `ToJsonSchema` covers them. Off by default: generated code then needs
@@ -70,7 +75,7 @@ chrono = { workspace = true, optional = true }
 either = { workspace = true, optional = true }
 # RFC 3986 / 3987 URI parsing, reference resolution and normalisation for `$id` / `$ref`.
 fluent-uri.workspace = true
-heck.workspace = true
+heck = { workspace = true, optional = true }
 indexmap = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 log.workspace = true

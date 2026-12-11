@@ -36,7 +36,8 @@ arbitrary-precision = ["json-schema-rs/arbitrary-precision"]
 
 [dependencies]
 clap.workspace = true
-json-schema-rs.workspace = true
+# `generate rust` runs the library's codegen (a default feature, named so it stays on).
+json-schema-rs = { workspace = true, features = ["codegen"] }
 reqwest = { workspace = true, optional = true, features = ["blocking"] }
 serde.workspace = true
 serde-saphyr.workspace = true
