@@ -6,6 +6,7 @@ pub mod error;
 #[expect(clippy::module_inception)]
 pub mod json_schema;
 mod model_traits;
+mod openapi;
 pub(crate) use model_traits::to_value_unchecked;
 pub mod registry;
 pub mod retrievers;
@@ -19,7 +20,7 @@ pub use dialect::{
     RefSiblings, ResolvedDialect, SubschemaPosition, UnknownFormats, Vocabulary, VocabularyKind,
     VocabularySet,
 };
-pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult};
+pub use error::{JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError};
 pub(crate) use json_schema::embedded_spec_version;
 pub(crate) use json_schema::opens_embedded_resource;
 pub use json_schema::{JsonSchema, Schema, SchemaRef};
@@ -35,7 +36,7 @@ pub use registry::{
 pub use retrievers::HttpRetriever;
 pub use retrievers::{FileRetriever, file_path, file_uri};
 pub use settings::{
-    DialectSettings, JsonSchemaSettings, JsonSchemaSettingsBuilder, MetaschemaCheck,
+    DialectSettings, InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, MetaschemaCheck,
     UnknownSchemaUri, resolve_dialect,
 };
 pub use spec_version::SpecVersion;

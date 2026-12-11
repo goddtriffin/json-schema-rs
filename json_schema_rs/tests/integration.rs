@@ -1548,6 +1548,7 @@ const SCENARIOS: &[&str] = &[
     "std_impls",
     "crate_visibility",
     "crate_path",
+    "openapi_components",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -3679,6 +3680,37 @@ fn main() {
     let actual: (bool, bool) = (
         compile_test::Root::try_from(invalid).is_ok(),
         compile_test::Root::try_from(valid).is_ok(),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "openapi_components" => {
+            // An OpenAPI 3.0 document: a type per component, `nullable` adds null, a component
+            // `$ref` reaches the sibling type, boolean `exclusiveMinimum` bounds the id, and an
+            // integer reads numerically (`1.0` is an integer, #670).
+            let settings: json_schema_rs::JsonSchemaSettings =
+                json_schema_rs::JsonSchemaSettings::builder()
+                    .input_format(json_schema_rs::InputFormat::OpenApi)
+                    .openapi_schema("Pet")
+                    .build();
+            let schema: Schema = Schema::new_from_str(
+                r##"{"openapi":"3.0.3","info":{"title":"Petstore","version":"1.0.0"},"paths":{},"components":{"schemas":{"Pet":{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":0,"exclusiveMinimum":true},"tag":{"type":"string","nullable":true},"owner":{"$ref":"#/components/schemas/Owner"}}},"Owner":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}}}}"##,
+                &settings,
+            )
+            .expect("parse");
+            let output = generate_rust(&[schema], default_code_gen).expect("generate");
+            let main_rs = r#"fn main() {
+    let valid: serde_json::Value =
+        serde_json::json!({"id": 1, "tag": null, "owner": {"name": "Ann"}});
+    let pet: compile_test::Pet = compile_test::Pet::try_from(valid.clone()).unwrap();
+    let expected: (serde_json::Value, bool, bool, bool) = (valid, false, false, true);
+    let actual: (serde_json::Value, bool, bool, bool) = (
+        serde_json::to_value(&pet).unwrap(),
+        compile_test::Pet::try_from(serde_json::json!({"id": 0})).is_ok(),
+        compile_test::Pet::try_from(serde_json::json!({"id": 1, "tag": 5})).is_ok(),
+        compile_test::Pet::try_from(serde_json::json!({"id": 1.0})).is_ok(),
     );
     assert_eq!(expected, actual);
 }

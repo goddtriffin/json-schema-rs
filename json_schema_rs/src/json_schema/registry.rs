@@ -1482,6 +1482,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         settings.forced_spec_version = None;
         settings.default_spec_version = draft.or(settings.default_spec_version);
         settings.unknown_schema_uri = super::settings::UnknownSchemaUri::Fallback;
+        // A loaded document is JSON Schema, whatever the root was read as.
+        settings.input_format = super::settings::InputFormat::JsonSchema;
+        settings.openapi_schema = None;
         if embedded.is_some() {
             // A standard metaschema conforms to its own draft's metaschema.
             settings.metaschema_check = super::settings::MetaschemaCheck::Skip;
@@ -5169,6 +5172,32 @@ mod tests {
             )
             .with_absolute_keyword_location("https://example.com/b.json#/$defs/x/type"),
         ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn retrieved_document_is_json_schema_under_openapi_input() {
+        // The remote document has an `openapi` field and no components: read as OpenAPI it
+        // would not parse; read as JSON Schema its `type` rejects a number.
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .build();
+        let root: Schema = Schema::new_from_serde_value(
+            &json!({"openapi": "3.1.0", "components": {"schemas": {"Pet": {"$ref": "https://example.com/remote.json"}}}}),
+            &settings,
+        )
+        .expect("parse");
+        let documents: HashMap<String, Value> = HashMap::from([(
+            "https://example.com/remote.json".to_string(),
+            json!({"openapi": "3.1.0", "type": "string"}),
+        )]);
+        let registry: Registry<'_> = Registry::builder()
+            .retriever(documents)
+            .build(&root)
+            .expect("build registry");
+        let expected: bool = false;
+        let actual: bool = validate_compiled(&registry, &json!(1)).is_ok();
         assert_eq!(expected, actual);
     }
 

@@ -859,3 +859,92 @@ fn crate_path_types_validate_through_the_given_paths() {
     );
     assert_eq!(expected, actual);
 }
+
+// --- input_format / openapi_schema ---
+
+mod input_format_openapi_30 {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","properties":{"tag":{"type":"string","nullable":true}},"required":["tag"]}}}}"#,
+        input_format = OpenApi
+    );
+}
+
+mod input_format_default_reads_openapi_as_json_schema {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.0.3","type":"object","properties":{"tag":{"type":"string","nullable":true}},"required":["tag"]}"#
+    );
+}
+
+mod input_format_openapi_31 {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"type":"object","properties":{"age":{"type":"integer","exclusiveMinimum":0}},"required":["age"]}}}}"#,
+        input_format = OpenApi
+    );
+}
+
+mod openapi_schema_pet {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}"#,
+        input_format = OpenApi,
+        openapi_schema = "Pet"
+    );
+}
+
+#[test]
+fn input_format_openapi_30_nullable_accepts_null() {
+    let expected: bool = true;
+    let actual: bool =
+        accepts::<input_format_openapi_30::schema_0::Pet>(serde_json::json!({"tag": null}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn input_format_openapi_30_nullable_rejects_another_type() {
+    let expected: bool = false;
+    let actual: bool =
+        accepts::<input_format_openapi_30::schema_0::Pet>(serde_json::json!({"tag": 5}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn input_format_openapi_root_without_openapi_schema_accepts_any_value() {
+    let expected: bool = true;
+    let actual: bool = accepts::<input_format_openapi_30::schema_0::Root>(serde_json::json!(5));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn input_format_default_ignores_nullable() {
+    let expected: bool = false;
+    let actual: bool = accepts::<input_format_default_reads_openapi_as_json_schema::schema_0::Root>(
+        serde_json::json!({"tag": null}),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn input_format_openapi_31_reads_numeric_exclusive_minimum() {
+    let expected: bool = false;
+    let actual: bool =
+        accepts::<input_format_openapi_31::schema_0::Pet>(serde_json::json!({"age": 0}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn input_format_openapi_31_accepts_a_value_above_exclusive_minimum() {
+    let expected: bool = true;
+    let actual: bool =
+        accepts::<input_format_openapi_31::schema_0::Pet>(serde_json::json!({"age": 1}));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn openapi_schema_makes_the_component_the_root_type() {
+    let expected: String = "Ada".to_string();
+    let actual: String = serde_json::from_value::<openapi_schema_pet::schema_0::Pet>(
+        serde_json::json!({"name": "Ada"}),
+    )
+    .expect("a Pet")
+    .name;
+    assert_eq!(expected, actual);
+}

@@ -8620,3 +8620,189 @@ fn cli_generate_rust_patch_file_with_a_bom() {
         cli_generate_from(&bom, &["basket.json"], &args);
     assert_eq!(expected, actual);
 }
+
+// --- CLI: OpenAPI input (`--jss-input-format openapi`, `--jss-openapi-schema`) ---
+
+const PETSTORE_30: &str = r##"{"openapi":"3.0.3","info":{"title":"Petstore","version":"1.0.0"},"paths":{},"components":{"schemas":{"Pet":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"tag":{"type":"string","nullable":true},"owner":{"$ref":"#/components/schemas/Owner"}}},"Owner":{"type":"object","properties":{"name":{"type":"string"}}}}}}"##;
+
+const PETSTORE_YAML: &str = "openapi: 3.1.0\ninfo: {title: Petstore, version: 1.0.0}\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      required: [age]\n      properties:\n        age: {type: integer, exclusiveMinimum: 0}\n";
+
+#[test]
+fn cli_validate_openapi_component_accepts_a_null_nullable_property() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETSTORE_30,
+        r#"{"name":"Rex","tag":null,"owner":{"name":"Ann"}}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+        ],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_component_rejects_an_invalid_instance() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETSTORE_30,
+        r#"{"tag":5}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+        ],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: missing required property \"name\"\n/tag: expected one of [null, string], got number\nerror: validation failed with 2 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_unknown_component_is_an_ingestion_error() {
+    let (path, actual): (String, (i32, String)) = run_cli_validate(
+        PETSTORE_30,
+        "{}",
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Cat",
+        ],
+    );
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error: {path}: no schema \"Cat\" in \"components/schemas\"\nerror: schema ingestion failed with 1 error(s)\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_input_rejects_a_json_schema_document() {
+    let (path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"type":"string"}"#,
+        r#""ok""#,
+        &["--jss-input-format", "openapi"],
+    );
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error: {path}: not an OpenAPI 3.x document: no string \"openapi\" field\nerror: schema ingestion failed with 1 error(s)\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_schema_requires_input_format() {
+    let (_path, actual): (String, (i32, String)) =
+        run_cli_validate(PETSTORE_30, "{}", &["--jss-openapi-schema", "Pet"]);
+    let expected: i32 = 2;
+    assert_eq!(expected, actual.0);
+}
+
+#[test]
+fn cli_validate_openapi_31_yaml_component_rejects_a_value_at_the_exclusive_minimum() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.yaml", PETSTORE_YAML)]);
+    let actual: (i32, String) = cli_validate_from(
+        &path,
+        "petstore.yaml",
+        r#"{"age":0}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+        ],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/age: value 0 is not above exclusiveMinimum 0\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_openapi_emits_a_struct_per_component() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.json", PETSTORE_30)]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) = cli_generate_from(
+        &path,
+        &["petstore.json"],
+        &["--jss-input-format", "openapi"],
+    );
+    let rust: String = files.get("petstore.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, bool, bool, String) = (true, true, true, true, String::new());
+    let actual: (bool, bool, bool, bool, String) = (
+        success,
+        rust.contains("pub struct Pet {"),
+        rust.contains("pub struct Owner {"),
+        rust.contains("pub tag: json_schema_rs::Nullable<String>,"),
+        stderr,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_openapi_referenced_file_stays_json_schema() {
+    // The referenced file has an `openapi` field but no components: read as OpenAPI it would
+    // fail.
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "api.json",
+            r#"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"type":"object","properties":{"owner":{"$ref":"owner.json"}}}}}}"#,
+        ),
+        (
+            "owner.json",
+            r#"{"openapi":"3.1.0","title":"Owner","type":"object","properties":{"name":{"type":"string"}}}"#,
+        ),
+    ]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&path, &["api.json"], &["--jss-input-format", "openapi"]);
+    let rust: String = files.get("api.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, String) = (true, true, String::new());
+    let actual: (bool, bool, String) = (success, rust.contains("pub struct Owner {"), stderr);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_resource_stays_json_schema() {
+    // The resource has an `openapi` field but no components: read as OpenAPI it would fail.
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "api.json",
+            r#"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"type":"object","properties":{"owner":{"$ref":"owner.json"}}}}}}"#,
+        ),
+        (
+            "owner.json",
+            r#"{"openapi":"3.1.0","type":"object","properties":{"name":{"type":"string"}}}"#,
+        ),
+    ]);
+    let actual: (i32, String) = cli_validate_from(
+        &path,
+        "api.json",
+        r#"{"owner":{"name":5}}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+            "--resource",
+            "owner.json",
+        ],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/owner/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}

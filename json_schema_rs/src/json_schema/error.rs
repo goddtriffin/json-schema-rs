@@ -60,7 +60,69 @@ pub enum JsonSchemaParseError {
         /// JSON Pointer to the first array or object past the limit.
         path: JsonPointer,
     },
+    /// [`InputFormat::OpenApi`](super::settings::InputFormat::OpenApi) input that is not an
+    /// `OpenAPI` 3.x document this library reads, or an
+    /// [`openapi_schema`](crate::JsonSchemaSettings::openapi_schema) it cannot apply.
+    OpenApi(OpenApiError),
 }
+
+/// Why an `OpenAPI` document cannot be read as JSON Schema
+/// ([`InputFormat::OpenApi`](super::settings::InputFormat::OpenApi)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenApiError {
+    /// The document is not an object with a string `openapi` field (a Swagger 2.0 document has
+    /// `swagger` instead).
+    MissingVersion,
+    /// The `openapi` field names a version other than 3.0, 3.1 or 3.2.
+    UnsupportedVersion {
+        /// The `openapi` value.
+        version: String,
+    },
+    /// `components` or `components/schemas` is not an object.
+    InvalidComponents,
+    /// [`openapi_schema`](crate::JsonSchemaSettings::openapi_schema) names no
+    /// `components/schemas` entry.
+    UnknownSchema {
+        /// The name asked for.
+        name: String,
+    },
+    /// [`openapi_schema`](crate::JsonSchemaSettings::openapi_schema) is set while the input is
+    /// read as JSON Schema.
+    SchemaWithoutOpenApi {
+        /// The name asked for.
+        name: String,
+    },
+}
+
+impl fmt::Display for OpenApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenApiError::MissingVersion => write!(
+                f,
+                "not an OpenAPI 3.x document: no string \"openapi\" field"
+            ),
+            OpenApiError::UnsupportedVersion { version } => write!(
+                f,
+                "unsupported OpenAPI version \"{version}\": expected 3.0, 3.1 or 3.2"
+            ),
+            OpenApiError::InvalidComponents => {
+                write!(
+                    f,
+                    "\"components\" and \"components/schemas\" must be objects"
+                )
+            }
+            OpenApiError::UnknownSchema { name } => {
+                write!(f, "no schema \"{name}\" in \"components/schemas\"")
+            }
+            OpenApiError::SchemaWithoutOpenApi { name } => write!(
+                f,
+                "an OpenAPI schema (\"{name}\") is named, but the input is read as JSON Schema"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OpenApiError {}
 
 impl fmt::Display for JsonSchemaParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -95,6 +157,7 @@ impl fmt::Display for JsonSchemaParseError {
                 "nested deeper than {limit} levels at {}",
                 path.display_root_or_path()
             ),
+            JsonSchemaParseError::OpenApi(error) => write!(f, "{error}"),
         }
     }
 }
@@ -106,10 +169,17 @@ impl std::error::Error for JsonSchemaParseError {
             JsonSchemaParseError::UnknownField { .. }
             | JsonSchemaParseError::InvalidKeywordValue { .. }
             | JsonSchemaParseError::UnknownSchemaUri { .. }
-            | JsonSchemaParseError::DepthLimitExceeded { .. } => None,
+            | JsonSchemaParseError::DepthLimitExceeded { .. }
+            | JsonSchemaParseError::OpenApi(_) => None,
             JsonSchemaParseError::Io(e) => Some(e),
             JsonSchemaParseError::Metaschema(e) => Some(e.as_ref()),
         }
+    }
+}
+
+impl From<OpenApiError> for JsonSchemaParseError {
+    fn from(e: OpenApiError) -> Self {
+        JsonSchemaParseError::OpenApi(e)
     }
 }
 

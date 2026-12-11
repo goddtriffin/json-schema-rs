@@ -10,7 +10,7 @@ mod yaml;
 
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::{
-    CompiledSchemaBuilder, ContentMode, ExclusiveBounds, FormatMode, IntegerSemantics,
+    CompiledSchemaBuilder, ContentMode, ExclusiveBounds, FormatMode, InputFormat, IntegerSemantics,
     JsonSchemaSettings, MetaschemaCheck, RefSiblings, SpecVersion, UnknownFormats,
     UnknownSchemaUri,
 };
@@ -50,7 +50,7 @@ const SPEC_VERSIONS: [(&str, SpecVersion); 10] = [
 ];
 
 /// JSON Schema Settings (`jss-`) arguments shared by every subcommand that reads a schema.
-fn jss_args() -> [Arg; 11] {
+fn jss_args() -> [Arg; 13] {
     [
         Arg::new("jss-disallow-unknown-fields")
             .long("jss-disallow-unknown-fields")
@@ -108,6 +108,16 @@ fn jss_args() -> [Arg; 11] {
             .value_name("CHECK")
             .value_parser(["skip", "validate"])
             .help("JSON Schema Settings: check each schema document against its draft's metaschema before using it (validate), or not (skip) (default: skip)"),
+        Arg::new("jss-input-format")
+            .long("jss-input-format")
+            .value_name("FORMAT")
+            .value_parser(["json-schema", "openapi"])
+            .help("JSON Schema Settings: read each schema document as JSON Schema, or as an OpenAPI 3.x document whose components/schemas are the definitions (openapi); resources and documents a $ref loads stay JSON Schema (default: json-schema)"),
+        Arg::new("jss-openapi-schema")
+            .long("jss-openapi-schema")
+            .value_name("NAME")
+            .requires("jss-input-format")
+            .help("JSON Schema Settings: with --jss-input-format openapi, the components/schemas entry the document's root validates against (default: none; the root accepts any value)"),
     ]
 }
 
@@ -175,6 +185,15 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
             "validate" => MetaschemaCheck::Validate,
             _ => MetaschemaCheck::Skip,
         });
+    }
+    if let Some(format) = matches.get_one::<String>("jss-input-format") {
+        builder = builder.input_format(match format.as_str() {
+            "openapi" => InputFormat::OpenApi,
+            _ => InputFormat::JsonSchema,
+        });
+    }
+    if let Some(name) = matches.get_one::<String>("jss-openapi-schema") {
+        builder = builder.openapi_schema(name.as_str());
     }
     builder.build()
 }

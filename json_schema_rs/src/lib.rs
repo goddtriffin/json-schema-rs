@@ -71,13 +71,13 @@ pub use json_schema::HttpRetriever;
 pub use json_schema::{AsyncRetrieve, RetrieveFuture};
 pub use json_schema::{
     ContentMode, DereferenceError, Dialect, DialectSettings, DialectWarning, ExclusiveBounds,
-    FileRetriever, FormatMode, IntegerSemantics, JsonSchema, JsonSchemaParseError,
+    FileRetriever, FormatMode, InputFormat, IntegerSemantics, JsonSchema, JsonSchemaParseError,
     JsonSchemaParseErrors, JsonSchemaParseResult, JsonSchemaSettings, JsonSchemaSettingsBuilder,
-    JsonType, Keyword, MetaschemaCheck, OfflineRetriever, RefSiblings, Registry, RegistryBuilder,
-    RegistryError, RegistryErrors, Resolved, ResolvedDialect, Retrieve, RetrieveError,
-    SCHEMA_NESTING_LIMIT, Schema, SchemaRef, Scope, SpecVersion, SubschemaPosition, TypeSet,
-    UnknownFormats, UnknownJsonType, UnknownRef, UnknownSchemaUri, Vocabulary, VocabularyKind,
-    VocabularySet, file_path, file_uri, resolve_dialect,
+    JsonType, Keyword, MetaschemaCheck, OfflineRetriever, OpenApiError, RefSiblings, Registry,
+    RegistryBuilder, RegistryError, RegistryErrors, Resolved, ResolvedDialect, Retrieve,
+    RetrieveError, SCHEMA_NESTING_LIMIT, Schema, SchemaRef, Scope, SpecVersion, SubschemaPosition,
+    TypeSet, UnknownFormats, UnknownJsonType, UnknownRef, UnknownSchemaUri, Vocabulary,
+    VocabularyKind, VocabularySet, file_path, file_uri, resolve_dialect,
 };
 pub use nullable::Nullable;
 pub use number::json_equal;

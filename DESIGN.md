@@ -275,6 +275,48 @@ succeeds: a subschema the model keeps as a raw value (`not`, `dependencies`, `pa
 bound without failing that parse. Strict parsing always goes through a `Value`, because the
 dialect must be known before unknown keys are rejected.
 
+### OpenAPI input
+
+Spec: [OAS 3.0.3 Schema Object](https://spec.openapis.org/oas/v3.0.3#schema-object),
+[OAS 3.1.0 Schema Object](https://spec.openapis.org/oas/v3.1.0#schema-object),
+[OAS 3.2.0](https://spec.openapis.org/oas/v3.2.0)
+([#230](https://github.com/goddtriffin/json-schema-rs/issues/230))
+
+An OpenAPI document is rewritten into a JSON Schema document before parsing; parsing, the registry,
+validation and codegen then see only JSON Schema.
+
+- **Selected by a setting, never detected.** `JsonSchemaSettings::input_format` (`--jss-input-format`,
+  macro `input_format`) is `JsonSchema` by default, so a JSON Schema with an `openapi` property is read
+  as written. An explicit setting keeps the spec-exact default unchanged, and a misspelt document fails
+  loudly instead of silently becoming a schema that accepts everything. The default parse path skips the
+  rewrite entirely.
+- **Which schemas become types.** Every entry of `components/schemas` moves to the draft's container
+  (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
+  definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
+  kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
+  a `$ref`-shaped value is untouched. Rewriting before parsing (instead of keeping `components` in place)
+  is what lets refs carry the component's key as the type name.
+- **Validation against a named component.** `openapi_schema` (`--jss-openapi-schema`) makes the root
+  `{"allOf": [{"$ref": "#/<container>/<name>"}]}`, so codegen emits the component as the root type and
+  the validator checks it. Without it the root is empty: it accepts any value and codegen emits
+  `pub type Root = serde_json::Value;` beside the component types. A name not in `components/schemas` is
+  an `OpenApiError::UnknownSchema`; naming one under JSON Schema input is `SchemaWithoutOpenApi`.
+- **Version.** `openapi: 3.0.x` reads as draft 4 (the 3.0 Schema Object is an extended draft-4 subset:
+  boolean `exclusiveMinimum`, draft-4 `format` handling). 3.1.x and 3.2.x read as 2020-12, or as the
+  document's `jsonSchemaDialect` when it is not the OAS dialect (whose vocabulary only adds annotations).
+  Any other version is an error.
+- **3.0 `nullable`.** `nullable: true` adds `"null"` to an explicit `type`, as datamodel-code-generator
+  does and as OAS 3.0.3 defines it ("a `true` value adds `null` to the allowed types"). Without `type` it
+  changes nothing, since such a schema already allows null (networknt's `handleNullableField` also
+  accepts null for a typed schema; with `type` both agree). `enum` is kept as written, as 3.0.3 says. A
+  boolean `nullable` is removed after use.
+- **3.0 integers.** 3.0 sets `integer_semantics = Numeric` unless the caller set it, so `1.0` is an
+  integer as in draft 6+ and in most OpenAPI tools. Whether a 3.0 integer should reject `1.0` is
+  [#670](https://github.com/goddtriffin/json-schema-rs/issues/670).
+- **Only the root document.** A document the registry loads, and a CLI `--resource`, is always read as
+  JSON Schema: the setting describes the input file, not what it refers to.
+- **Error locations** name the rewritten document (`/definitions/Pet/...`), not `/components/schemas/...`.
+
 ### $id
 
 Spec: [2020-12 core §8.2.1](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-01.html#section-8.2.1),
@@ -556,6 +598,7 @@ builder, then the `Retrieve`r.
   reaches it.
 - **Draft of a loaded document.** It is parsed with the builder's settings; without `$schema` it takes the
   referencing resource's draft.
+  It is always read as JSON Schema, even when the root was OpenAPI ([OpenAPI input](#openapi-input)).
 - **Parsed from the owned `Value`, never a copy.** A given document is moved out of the builder (each URI is
   fetched once). With a copy, the given value, the copy and the parsed model were alive at once, which
   measurably raised peak memory on schemas with many loaded documents

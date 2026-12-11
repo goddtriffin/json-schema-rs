@@ -3,9 +3,9 @@
 use crate::derive::one_of;
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, ExclusiveBounds, FormatMode, FormatTypes,
-    IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource, RefSiblings,
-    SpecVersion, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
-    UnknownProperties, UnknownSchemaUri, Visibility,
+    InputFormat, IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource,
+    RefSiblings, SpecVersion, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates,
+    UnknownFormats, UnknownProperties, UnknownSchemaUri, Visibility,
 };
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
@@ -201,7 +201,7 @@ fn json_text(tree: TokenTree) -> String {
 }
 
 /// Every setting name, in the order the error for an unknown name lists them.
-const SETTING_NAMES: [&str; 34] = [
+const SETTING_NAMES: [&str; 36] = [
     "model_name_source",
     "dedupe_mode",
     "unknown_properties",
@@ -236,6 +236,8 @@ const SETTING_NAMES: [&str; 34] = [
     "ref_siblings",
     "unknown_schema_uri",
     "metaschema_check",
+    "input_format",
+    "openapi_schema",
 ];
 
 const UNKNOWN_CRATES: &[(&str, UnknownCrates)] = &[
@@ -321,6 +323,11 @@ const METASCHEMA_CHECKS: &[(&str, MetaschemaCheck)] = &[
     ("Validate", MetaschemaCheck::Validate),
 ];
 
+const INPUT_FORMATS: &[(&str, InputFormat)] = &[
+    ("JsonSchema", InputFormat::JsonSchema),
+    ("OpenApi", InputFormat::OpenApi),
+];
+
 /// The variant names of `unique_items`, whether or not this build has `IndexSet`.
 const UNIQUE_ITEMS_NAMES: &[&str] = &["Vec", "HashSet", "BTreeSet", "IndexSet"];
 
@@ -364,6 +371,8 @@ struct Overrides {
     ref_siblings: Option<RefSiblings>,
     unknown_schema_uri: Option<UnknownSchemaUri>,
     metaschema_check: Option<MetaschemaCheck>,
+    input_format: Option<InputFormat>,
+    openapi_schema: Option<String>,
 }
 
 /// The settings a macro call's arguments produce.
@@ -449,6 +458,10 @@ impl Overrides {
                 metaschema_check: self
                     .metaschema_check
                     .unwrap_or(json_schema_default.metaschema_check),
+                input_format: self
+                    .input_format
+                    .unwrap_or(json_schema_default.input_format),
+                openapi_schema: self.openapi_schema.or(json_schema_default.openapi_schema),
             },
         }
     }
@@ -866,6 +879,11 @@ fn apply(overrides: &mut Overrides, setting: &str, arg: &SettingArg) -> SynResul
             &mut overrides.metaschema_check,
             variant(setting, value, METASCHEMA_CHECKS),
         ),
+        "input_format" => set(
+            &mut overrides.input_format,
+            variant(setting, value, INPUT_FORMATS),
+        ),
+        "openapi_schema" => set(&mut overrides.openapi_schema, string(setting, value)),
         _ => Err(unknown_setting(arg)),
     }
 }
@@ -915,9 +933,10 @@ mod tests {
     use super::{MacroSettings, SettingArg, resolve};
     use json_schema_rs::{
         CodeGenSettings, ContentMode, CrateSpec, CrateVersion, DedupeMode, ExclusiveBounds,
-        FormatMode, FormatTypes, IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck,
-        ModelNameSource, RefSiblings, SpecVersion, TypeConversion, TypePatch, UniqueItemsType,
-        UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri, Visibility,
+        FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
+        MetaschemaCheck, ModelNameSource, RefSiblings, SpecVersion, TypeConversion, TypePatch,
+        UniqueItemsType, UnknownCrates, UnknownFormats, UnknownProperties, UnknownSchemaUri,
+        Visibility,
     };
     use proc_macro2::TokenStream;
     use std::collections::BTreeMap;
@@ -1004,6 +1023,8 @@ mod tests {
                 .ref_siblings(RefSiblings::Evaluated)
                 .unknown_schema_uri(UnknownSchemaUri::Reject)
                 .metaschema_check(MetaschemaCheck::Validate)
+                .input_format(InputFormat::OpenApi)
+                .openapi_schema("Pet")
                 .build(),
         };
         let actual: MacroSettings = resolve_source(
@@ -1019,7 +1040,8 @@ mod tests {
              forced_spec_version = Draft07, default_spec_version = Draft04, \
              format_mode = Assertion, content_mode = Annotation, unknown_formats = Reject, integer_semantics = Lexical, \
              exclusive_bounds = BooleanModifier, ref_siblings = Evaluated, \
-             unknown_schema_uri = Reject, metaschema_check = Validate",
+             unknown_schema_uri = Reject, metaschema_check = Validate, input_format = OpenApi, \
+             openapi_schema = \"Pet\"",
         )
         .expect("resolve");
         assert_eq!(expected, actual);
@@ -1055,6 +1077,7 @@ mod tests {
                 .ref_siblings(RefSiblings::Ignored)
                 .unknown_schema_uri(UnknownSchemaUri::Fallback)
                 .metaschema_check(MetaschemaCheck::Skip)
+                .input_format(InputFormat::JsonSchema)
                 .build(),
         };
         let actual: MacroSettings = resolve_source(
@@ -1065,7 +1088,7 @@ mod tests {
              forced_spec_version = Draft201909, default_spec_version = Draft06, \
              format_mode = Annotation, content_mode = Assertion, unknown_formats = Ignore, integer_semantics = Numeric, \
              exclusive_bounds = Numeric, ref_siblings = Ignored, \
-             unknown_schema_uri = Fallback, metaschema_check = Skip",
+             unknown_schema_uri = Fallback, metaschema_check = Skip, input_format = JsonSchema",
         )
         .expect("resolve");
         assert_eq!(expected, actual);
@@ -1117,7 +1140,7 @@ mod tests {
              `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
              `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
              `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-             `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri` or `metaschema_check`"
+             `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format` or `openapi_schema`"
                 .to_string(),
             1,
             0,
@@ -1259,7 +1282,7 @@ mod tests {
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, \
                  `extra_attrs`, `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri` or `metaschema_check`"
+                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format` or `openapi_schema`"
                     .to_string(),
                 1,
                 0,

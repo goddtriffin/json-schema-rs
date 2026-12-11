@@ -427,6 +427,53 @@ mod tests {
     }
 
     #[test]
+    fn input_format_openapi_rejects_a_document_without_openapi_field() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            r#"not an OpenAPI 3.x document: no string "openapi" field"#.to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> =
+            expansion_errors(r##"r#"{"type":"string"}"#, input_format = OpenApi"##);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn input_format_openapi_expands_an_openapi_document() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"string"}}}}"#, input_format = OpenApi"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_schema_naming_no_component_is_an_error() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            r#"no schema "Cat" in "components/schemas""#.to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{}}}}"#, input_format = OpenApi, openapi_schema = "Cat""##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_schema_without_openapi_input_is_an_error() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            r#"an OpenAPI schema ("Pet") is named, but the input is read as JSON Schema"#
+                .to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> =
+            expansion_errors(r##"r#"{"type":"string"}"#, openapi_schema = "Pet""##);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn nonconforming_schema_expands_without_metaschema_check() {
         let expected: Vec<(String, usize, usize)> = Vec::new();
         let actual: Vec<(String, usize, usize)> =
@@ -474,7 +521,7 @@ mod tests {
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
                  `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri` or `metaschema_check`"
+                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format` or `openapi_schema`"
                     .to_string(),
                 1,
                 24,
