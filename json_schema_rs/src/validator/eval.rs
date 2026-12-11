@@ -27,7 +27,7 @@ use super::compiled::{
 use super::content::{Content, ContentFailure};
 use super::ecma_regex;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
-use super::instance::{Instance, InstanceObject, InstanceRef, type_name};
+use super::instance::{Instance, InstanceObject, InstanceRef, display_value, type_name};
 use super::name_index::PropertyTable;
 use crate::json_pointer::{self, JsonPointer};
 use crate::json_schema::{JsonType, Scope, TypeSet};
@@ -692,11 +692,6 @@ fn names_at<I: Instance>(object: &I::Object, at: impl Fn(usize) -> bool) -> Valu
             .map(|(_, (key, _))| Value::String(key.to_string()))
             .collect(),
     )
-}
-
-/// Serializes a JSON value to a string for error display. Never truncates.
-fn value_to_display_string(v: &Value) -> String {
-    serde_json::to_string(v).unwrap_or_else(|_| "?".to_string())
 }
 
 /// The error for an instance that `type` rejects: the single-type variant for a set of one,
@@ -2191,7 +2186,7 @@ impl CompiledSchema {
                 Kw::Const,
                 ValidationErrorKind::NotConst {
                     expected: Arc::clone(expected.display()),
-                    actual: value_to_display_string(&at.instance.to_value()),
+                    actual: display_value(at.instance),
                 }
             )
     }
@@ -2210,7 +2205,7 @@ impl CompiledSchema {
                 at.location,
                 Kw::Enum,
                 ValidationErrorKind::NotInEnum {
-                    invalid_value: value_to_display_string(&at.instance.to_value()),
+                    invalid_value: display_value(at.instance),
                     allowed: Arc::clone(self.enum_display(id)),
                 }
             )
@@ -2464,7 +2459,7 @@ impl CompiledSchema {
                     at.location,
                     Kw::UniqueItems,
                     ValidationErrorKind::DuplicateArrayItems {
-                        duplicate_value: value_to_display_string(&duplicate.to_value()),
+                        duplicate_value: display_value(duplicate),
                     }
                 ),
             },

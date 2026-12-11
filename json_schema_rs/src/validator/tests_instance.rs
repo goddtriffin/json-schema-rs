@@ -2,9 +2,10 @@
 //! type whose objects keep their members in the order given (unsorted), checked against the
 //! same instance as a `Value`.
 
+use super::instance::{DISPLAY_LIMIT, display_value};
 use super::{
     Annotation, CompiledSchema, Instance, InstanceObject, InstanceRef, Output, OutputFormat,
-    ValidationError,
+    ValidationError, ValidationErrorKind,
 };
 use crate::json_schema::{JsonSchemaSettings, Registry, Schema};
 use crate::number::json_equal;
@@ -286,5 +287,91 @@ fn value_instance_lends_itself() {
 fn map_object_claims_sorted_keys() {
     let expected: bool = true;
     let actual: bool = <Map<String, Value> as InstanceObject<Value>>::SORTED_KEYS;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn display_value_matches_serde_json_for_a_short_value() {
+    let values: [Value; 6] = [
+        json!(null),
+        json!(true),
+        json!(-12),
+        json!(2.5),
+        json!("q\"\\\n\r\t\u{8}\u{c}\u{1}é"),
+        json!({"b": [1, {"c": []}], "a": {}}),
+    ];
+    let expected: Vec<String> = values
+        .iter()
+        .map(|value| serde_json::to_string(value).expect("serialize"))
+        .collect();
+    let actual: Vec<String> = values.iter().map(display_value).collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn display_value_of_a_doc_matches_its_value_in_member_order() {
+    let value: Value = json!({"b": [1, null], "a": "x"});
+    let expected: String = r#"{"b":[1,null],"a":"x"}"#.to_string();
+    let actual: String = display_value(&doc(&value));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn display_value_cuts_after_the_limit() {
+    // `"` plus 126 `x` plus `"` is exactly the limit; one `x` more is cut.
+    let at_limit: Value = json!("x".repeat(DISPLAY_LIMIT - 2));
+    let over_limit: Value = json!("x".repeat(DISPLAY_LIMIT - 1));
+    let expected: [String; 2] = [
+        format!("\"{}\"", "x".repeat(DISPLAY_LIMIT - 2)),
+        format!("\"{}...", "x".repeat(DISPLAY_LIMIT - 1)),
+    ];
+    let actual: [String; 2] = [display_value(&at_limit), display_value(&over_limit)];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn display_value_never_cuts_an_escape_in_two() {
+    // 126 characters, then a 6-character escape that does not fit.
+    let value: Value = json!(format!("{}\u{1}", "x".repeat(DISPLAY_LIMIT - 3)));
+    let expected: String = format!("\"{}...", "x".repeat(DISPLAY_LIMIT - 3));
+    let actual: String = display_value(&value);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn display_value_of_a_deep_instance_stays_short() {
+    let mut value: Value = json!(0);
+    for _ in 0..1_000 {
+        value = json!({ "child": value });
+    }
+    let expected: String = format!(
+        "{}...",
+        r#"{"child":"#.repeat(15).chars().take(DISPLAY_LIMIT).collect::<String>()
+    );
+    let actual: String = display_value(&value);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn not_in_enum_error_quotes_a_large_instance_cut_at_every_level() {
+    // The issue's shape: each level fails `enum`, so each error quotes its own subtree.
+    let schema: Value = json!({"properties": {"child": {"$ref": "#"}}, "enum": [1]});
+    let mut instance: Value = json!({"leaf": "x".repeat(1_000)});
+    for _ in 0..50 {
+        instance = json!({ "child": instance });
+    }
+    let compiled: CompiledSchema = compile(&schema);
+    let errors: Vec<ValidationError> = compiled.validate(&instance).expect_err("invalid");
+    // One `enum` error per level, each quoting at most the limit plus `...`.
+    let expected: Vec<bool> = vec![true; 51];
+    let actual: Vec<bool> = errors
+        .iter()
+        .filter_map(|error| match &error.kind {
+            ValidationErrorKind::NotInEnum { invalid_value, .. } => {
+                Some(invalid_value.chars().count() <= DISPLAY_LIMIT + 3)
+            }
+            _ => None,
+        })
+        .collect();
     assert_eq!(expected, actual);
 }

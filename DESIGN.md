@@ -934,8 +934,8 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
   Without such a property, a union whose every branch pins the instance itself to strings no other branch
   pins (`{"enum": ["always"]}`, `{"type": "string", "enum": ["avoid"]}`, on the branch node itself; their
   `type` may exclude objects) is discriminated by the instance: a string picks the one branch that lists
-  it, and any other instance passes no branch, with the same fallbacks. Why: unions of single-value enums are common in config schemas, and each one otherwise
-  evaluated every branch in full.
+  it, and any other instance passes no branch, with the same fallbacks. Why: unions of single-value enums
+  are common in config schemas, and each one otherwise evaluated every branch in full.
 
 **Codegen: unions.** `anyOf` and `oneOf` lower the same way, in this order:
 
@@ -2159,8 +2159,12 @@ Spec: [2020-12 core §12.3](https://json-schema.org/draft/2020-12/draft-bhutton-
   - `RefCycle` ends at the reference that closed the loop.
   - Each draft's spelling is kept: `items/0` and `additionalItems` before 2020-12, `dependencies` before
     2019-09, `minContains` only when the schema has it.
-- **Messages are never truncated:** full allowed sets, values and lengths are shown. Display is the
-  instance location, then the message.
+- **Instance values are cut at 128 characters**, ending in `...`: the value quoted by `const`, `enum` and
+  `uniqueItems` errors (`actual`, `invalid_value`, `duplicate_value`). It is written straight from the
+  instance, which stops reading at the cut, so an error costs the same whatever the subtree's size. Why: a
+  value failing at every level of a deep instance otherwise wrote its whole subtree at each level
+  (quadratic in size). Shorter values read as before (`serde_json`'s compact form). Allowed sets, expected
+  values and lengths are never cut. Display is the instance location, then the message.
 - **Locations cost nothing until an error is built.** The location frames the evaluator already keeps on
   the native stack also record the schema step, and the pointers are read from them only in the cold error
   builder (see [Evaluator](#evaluator)). Building an error stays cheap because a failing combinator can
@@ -2325,6 +2329,14 @@ A schema is compiled once and validates any number of instances. Usage is in
   raw JSON, not re-parsed. A raw keyword whose value has the wrong shape (`{"not":{"required":[1]}}`) is a
   compile error, never dropped, matching what the typed model rejects at parse time. Compile errors are
   collected, every problem with its location.
+- **Raw identifiers and annotations are type-checked too**, against the draft's metaschema, so `null` or
+  `5` under `readOnly`, `$anchor` or draft 4's `id` is an `InvalidKeywordValue` like any assertion's.
+  Strings: `id`, `$id`, `$schema`, `$anchor`, `$dynamicAnchor`, `$comment`, `title`, `description`,
+  `contentEncoding`, `contentMediaType`. Booleans: `readOnly`, `writeOnly`, `deprecated`,
+  `$recursiveAnchor`. `examples` is an array, `$defs` and `definitions` objects of schemas, `$vocabulary`
+  an object of booleans, `contentSchema` a schema. Only keywords the draft defines are checked, and the
+  meta-data and content ones only while their vocabulary is active; `default` takes any value. Why types
+  only: the anchor-name pattern, `$id`'s no-fragment rule and the URI formats stay unchecked, as before.
 - **Every `$ref` resolves to a node at compile time.** A schema reached twice (two `$ref`s to one
   definition, recursion) is one node, keyed by address and scope, so cycles compile to cycles and nothing is
   rejected for being recursive. Only `$ref` targets and boolean schemas enter that map; any other subschema
