@@ -893,9 +893,9 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
   answers `false` at once and the collect mode evaluates every branch as usual, so errors never change;
   without the property (or with a non-string value) every branch is evaluated.
   Without such a property, a union whose every branch pins the instance itself to strings no other branch
-  pins (`{"enum": ["always"]}`, `{"enum": ["avoid"]}`, on the branch node itself) is discriminated by the
-  instance: a string picks the one branch that lists it, and any other instance passes no branch, with the
-  same fallbacks. Why: unions of single-value enums are common in config schemas, and each one otherwise
+  pins (`{"enum": ["always"]}`, `{"type": "string", "enum": ["avoid"]}`, on the branch node itself; their
+  `type` may exclude objects) is discriminated by the instance: a string picks the one branch that lists
+  it, and any other instance passes no branch, with the same fallbacks. Why: unions of single-value enums are common in config schemas, and each one otherwise
   evaluated every branch in full.
 
 **Codegen: unions.** `anyOf` and `oneOf` lower the same way, in this order:
