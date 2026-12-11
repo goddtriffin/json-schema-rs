@@ -194,10 +194,9 @@ fn type_null_rejects_integer() {
 
 #[test]
 fn unknown_type_name_fails_to_parse() {
-    let expected: String = "invalid JSON Schema: unknown type \"strng\", expected one of \
-                            \"array\", \"boolean\", \"integer\", \"null\", \"number\", \
-                            \"object\", \"string\" at line 1 column 15"
-        .to_string();
+    let expected: String =
+        "invalid \"type\" value \"strng\" at root: expected a type name or an array of type names"
+            .to_string();
     let actual: String =
         Schema::new_from_str(r#"{"type":"strng"}"#, &JsonSchemaSettings::default())
             .expect_err("unknown type name is a parse error")

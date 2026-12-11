@@ -1,6 +1,6 @@
 //! Errors that can occur during code generation.
 
-use crate::json_schema::RegistryErrors;
+use crate::json_schema::{JsonSchemaParseErrors, RegistryErrors};
 use crate::validator::EmbeddedSchemaError;
 use std::fmt;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ pub type CodeGenResult<T> = Result<T, CodeGenError>;
 ///
 /// Every schema the registry accepts gets a type: an unsatisfiable one (conflicting `allOf`
 /// branches, an empty `anyOf`, `"type": []`) becomes a type with no values. The errors are
+/// input schemas that were not parsed and hold keyword values their draft does not allow,
 /// `$ref` registries that cannot be built (an unresolved reference, a duplicate `$id`, ...),
 /// subschemas kept raw by the schema model that do not parse, schemas that cannot be embedded
 /// for self-validating types, settings that cannot be applied, `enum` / `const` numbers no Rust
@@ -26,6 +27,11 @@ pub enum CodeGenError {
         index: usize,
         source: Box<CodeGenError>,
     },
+    /// An input schema that was not parsed (read with serde's `Deserialize`, or built in code)
+    /// has keyword values its draft does not allow: every
+    /// [`InvalidKeywordValue`](crate::JsonSchemaParseError::InvalidKeywordValue) found, as
+    /// parsing would report them.
+    InvalidSchema(JsonSchemaParseErrors),
     /// `$ref` could not be resolved.
     RefResolution { ref_str: String, reason: String },
     /// A subschema kept raw by the schema model (`then` / `else`, a `patternProperties` value or
@@ -63,6 +69,7 @@ impl fmt::Display for CodeGenError {
                 write!(f, "invalid then / else subschema: {reason}")
             }
             CodeGenError::Registry(e) => write!(f, "{e}"),
+            CodeGenError::InvalidSchema(e) => write!(f, "invalid schema: {e}"),
             CodeGenError::Customization(problems) => {
                 write!(f, "the settings cannot be applied: {}", problems.join("; "))
             }
@@ -90,6 +97,7 @@ impl std::error::Error for CodeGenError {
             | CodeGenError::InexactNumber { .. } => None,
             CodeGenError::Batch { source, .. } => Some(source.as_ref()),
             CodeGenError::Registry(e) => Some(e),
+            CodeGenError::InvalidSchema(e) => Some(e),
             CodeGenError::SelfValidation(e) => Some(e.as_ref()),
         }
     }

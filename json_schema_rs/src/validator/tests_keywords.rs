@@ -29,6 +29,12 @@ fn schema_in(json: &str, version: SpecVersion) -> JsonSchema {
     schema_with(json, &settings)
 }
 
+/// Reads `json` straight through serde: the model keeps every keyword value as written, so a
+/// value parsing would refuse reaches the validator, which refuses it when it compiles.
+fn unchecked(json: &str) -> JsonSchema {
+    serde_json::from_str(json).expect("a schema object")
+}
+
 fn schema_with(json: &str, settings: &JsonSchemaSettings) -> JsonSchema {
     Schema::new_from_str(json, settings)
         .expect("parse schema")
@@ -1031,7 +1037,7 @@ fn depth_guard_inside_any_of_reports_depth_limit() {
 
 #[test]
 fn root_raw_keyword_with_invalid_value_is_a_compile_error() {
-    let schema: JsonSchema = schema(r#"{"minProperties":"x"}"#);
+    let schema: JsonSchema = unchecked(r#"{"minProperties":"x"}"#);
     let actual: Result<(), ValidateError> = validate(&schema, &json!({}));
     let expected: Result<(), ValidateError> = Err(ValidateError::Schema(SchemaError::Compile(
         CompileErrors::new(CompileError::InvalidKeywordValue {
@@ -3663,7 +3669,7 @@ fn compile_reports_every_invalid_pattern() {
 
 #[test]
 fn compile_rejects_invalid_raw_keyword_value() {
-    let schema: JsonSchema = schema(r#"{"not":{"minContains":"x"}}"#);
+    let schema: JsonSchema = unchecked(r#"{"not":{"minContains":"x"}}"#);
     let actual: Result<(), CompileErrors> = compile_result(&schema);
     let expected: Result<(), CompileErrors> =
         Err(CompileErrors::new(CompileError::InvalidKeywordValue {
@@ -3675,12 +3681,12 @@ fn compile_rejects_invalid_raw_keyword_value() {
 }
 
 #[test]
-fn strict_parse_accepts_invalid_raw_keyword_value() {
+fn strict_parse_refuses_invalid_raw_keyword_value() {
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
         .disallow_unknown_fields(true)
         .build();
     let actual: bool = Schema::new_from_str(r#"{"not":{"minContains":"x"}}"#, &settings).is_ok();
-    let expected: bool = true;
+    let expected: bool = false;
     assert_eq!(expected, actual);
 }
 
@@ -3737,7 +3743,7 @@ fn validate_reports_invalid_pattern_as_compile_error() {
 
 #[test]
 fn validate_reports_invalid_keyword_value_as_compile_error() {
-    let schema: JsonSchema = schema(r#"{"not":{"minContains":"x"}}"#);
+    let schema: JsonSchema = unchecked(r#"{"not":{"minContains":"x"}}"#);
     let actual: Result<(), ValidateError> = validate(&schema, &json!(1));
     let expected: Result<(), ValidateError> = Err(ValidateError::Schema(SchemaError::Compile(
         CompileErrors::new(CompileError::InvalidKeywordValue {
@@ -4129,7 +4135,7 @@ fn raw_shape_error(schema_json: &str, keyword: &str, expected: &'static str) {
             keyword: keyword.to_string(),
             expected,
         }));
-    let actual: Result<(), CompileErrors> = compile_result(&schema(schema_json));
+    let actual: Result<(), CompileErrors> = compile_result(&unchecked(schema_json));
     assert_eq!(expected_result, actual);
 }
 
@@ -4174,9 +4180,8 @@ fn raw_dependencies_non_object_fails_to_compile() {
             keyword: "dependencies".to_string(),
             expected: "an object whose values are schemas or arrays of strings",
         }));
-    let actual: Result<(), CompileErrors> = compile_result(&schema_in(
-        r#"{"not":{"dependencies":5}}"#,
-        SpecVersion::Draft07,
+    let actual: Result<(), CompileErrors> = compile_result(&unchecked(
+        r#"{"$schema":"http://json-schema.org/draft-07/schema#","not":{"dependencies":5}}"#,
     ));
     assert_eq!(expected, actual);
 }
@@ -4189,9 +4194,8 @@ fn raw_dependencies_array_with_non_string_fails_to_compile() {
             keyword: "dependencies".to_string(),
             expected: "an object whose values are schemas or arrays of strings",
         }));
-    let actual: Result<(), CompileErrors> = compile_result(&schema_in(
-        r#"{"not":{"dependencies":{"a":["b",1]}}}"#,
-        SpecVersion::Draft07,
+    let actual: Result<(), CompileErrors> = compile_result(&unchecked(
+        r#"{"$schema":"http://json-schema.org/draft-07/schema#","not":{"dependencies":{"a":["b",1]}}}"#,
     ));
     assert_eq!(expected, actual);
 }
@@ -7474,5 +7478,74 @@ fn defaults_leave_non_object_instance_unchanged() {
     let expected: (bool, Value) = (true, json!(5));
     let actual: (bool, Value) =
         with_defaults(&schema(r#"{"properties":{"a":{"default":1}}}"#), json!(5));
+    assert_eq!(expected, actual);
+}
+
+/// Which of 99, 100 and 101 `schema` accepts.
+fn accepts_99_100_101(schema: &JsonSchema) -> [bool; 3] {
+    let compiled: CompiledSchema = compile(schema);
+    [json!(99), json!(100), json!(101)].map(|n| compiled.is_valid(&n))
+}
+
+#[test]
+fn draft4_boolean_bound_read_straight_through_serde_is_exclusive() {
+    let schema: JsonSchema = unchecked(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":{"minimum":100,"exclusiveMinimum":true}}"#,
+    );
+    let actual: [bool; 3] = accepts_99_100_101(&schema);
+    let expected: [bool; 3] = [true, true, false];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft4_boolean_bound_built_in_code_is_exclusive() {
+    let schema: JsonSchema = JsonSchema {
+        schema: Some("http://json-schema.org/draft-04/schema#".to_string()),
+        minimum: Some(Number::from(100)),
+        extensions: [("exclusiveMinimum".to_string(), json!(true))]
+            .into_iter()
+            .collect(),
+        ..JsonSchema::default()
+    };
+    let actual: [bool; 3] = accepts_99_100_101(&schema);
+    let expected: [bool; 3] = [false, false, true];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft4_false_boolean_bound_read_straight_through_serde_is_inclusive() {
+    let schema: JsonSchema = unchecked(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","maximum":100,"exclusiveMaximum":false}"#,
+    );
+    let actual: [bool; 3] = accepts_99_100_101(&schema);
+    let expected: [bool; 3] = [true, true, false];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft4_wrong_typed_bound_read_straight_through_serde_is_refused() {
+    let schema: JsonSchema = unchecked(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","not":{"maximum":1,"exclusiveMaximum":"x"}}"#,
+    );
+    let actual: Result<(), CompileErrors> = compile_result(&schema);
+    let expected: Result<(), CompileErrors> =
+        Err(CompileErrors::new(CompileError::InvalidKeywordValue {
+            location: "/not".to_string(),
+            keyword: "exclusiveMaximum".to_string(),
+            expected: "a boolean",
+        }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn wrong_typed_model_keyword_read_straight_through_serde_is_refused() {
+    let schema: JsonSchema = unchecked(r#"{"minLength":"x"}"#);
+    let actual: Result<(), CompileErrors> = compile_result(&schema);
+    let expected: Result<(), CompileErrors> =
+        Err(CompileErrors::new(CompileError::InvalidKeywordValue {
+            location: String::new(),
+            keyword: "minLength".to_string(),
+            expected: "a non-negative integer",
+        }));
     assert_eq!(expected, actual);
 }

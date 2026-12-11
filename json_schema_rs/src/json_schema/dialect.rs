@@ -7,7 +7,7 @@
 //! dialect instead of branching on [`SpecVersion`].
 
 use super::spec_version::SpecVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -447,6 +447,21 @@ static DRAFT201909_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(&DRAFT7_TABLE, &[], DRAFT201909_ADDED));
 static DRAFT202012_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(&DRAFT201909_TABLE, DRAFT202012_REMOVED, DRAFT202012_ADDED));
+/// The name of every keyword some draft defines, sorted: one lookup for
+/// [`Dialect::is_standard_keyword`].
+static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let names: BTreeSet<&'static str> = [
+        &DRAFT4_TABLE,
+        &DRAFT6_TABLE,
+        &DRAFT7_TABLE,
+        &DRAFT201909_TABLE,
+        &DRAFT202012_TABLE,
+    ]
+    .into_iter()
+    .flat_map(|table| table.iter().map(|keyword| keyword.name))
+    .collect();
+    names.into_iter().collect()
+});
 
 impl Dialect {
     /// The default rules of `spec_version`, as its specification defines them.
@@ -559,15 +574,7 @@ impl Dialect {
     /// `name`.
     #[must_use]
     pub(crate) fn is_standard_keyword(name: &str) -> bool {
-        [
-            &DRAFT4_TABLE,
-            &DRAFT6_TABLE,
-            &DRAFT7_TABLE,
-            &DRAFT201909_TABLE,
-            &DRAFT202012_TABLE,
-        ]
-        .into_iter()
-        .any(|table| table.binary_search_by(|k| k.name.cmp(name)).is_ok())
+        STANDARD_KEYWORDS.binary_search(&name).is_ok()
     }
 
     /// The keyword named `name`, when this dialect defines it.

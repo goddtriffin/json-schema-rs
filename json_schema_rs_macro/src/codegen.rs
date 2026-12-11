@@ -378,9 +378,7 @@ mod tests {
     fn every_failing_literal_is_reported() {
         let expected: Vec<(String, usize, usize)> = vec![
             (
-                "invalid JSON Schema: invalid type: string \"x\", expected a JSON number at line 1 \
-                 column 14"
-                    .to_string(),
+                "invalid \"minimum\" value \"x\" at root: expected a number".to_string(),
                 1,
                 0,
             ),
@@ -391,9 +389,7 @@ mod tests {
                 22,
             ),
             (
-                "invalid JSON Schema: invalid type: string \"y\", expected a JSON number at line 1 \
-                 column 14"
-                    .to_string(),
+                "invalid \"maximum\" value \"y\" at root: expected a number".to_string(),
                 1,
                 38,
             ),
@@ -505,9 +501,7 @@ mod tests {
     #[test]
     fn boolean_exclusive_minimum_is_an_error_by_default() {
         let expected: Vec<(String, usize, usize)> = vec![(
-            "invalid JSON Schema: invalid type: boolean `true`, expected a \
-             JSON number at line 1 column 53"
-                .to_string(),
+            "invalid \"exclusiveMinimum\" value true at root: expected a number".to_string(),
             1,
             0,
         )];

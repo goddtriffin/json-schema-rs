@@ -19,9 +19,9 @@ use super::simple_pattern::SimplePattern;
 use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{
-    ContentMode, Dialect, FormatMode, IntegerSemantics, JsonSchema, JsonType,
+    ContentMode, Dialect, ExclusiveBounds, FormatMode, IntegerSemantics, JsonSchema, JsonType,
     Keyword as DialectKeyword, RefSiblings, Registry, Schema, SchemaRef, Scope, SpecVersion,
-    TypeSet, UnknownFormats, VocabularyKind,
+    TypeSet, UnknownFormats, ValueShape, VocabularyKind,
 };
 use crate::number;
 use serde::Deserialize;
@@ -1949,57 +1949,29 @@ fn count(value: &Value) -> Option<u64> {
     }
 }
 
-/// The JSON type a metaschema gives a keyword the compiler otherwise does not read.
-#[derive(Debug, Clone, Copy)]
-enum Shape {
-    String,
-    Boolean,
-    Array,
-    Schema,
-    /// An object whose values are schemas (`$defs`).
-    SchemaMap,
-    /// An object whose values are booleans (`$vocabulary`).
-    BooleanMap,
-}
-
-impl Shape {
-    fn fits(self, value: &Value) -> bool {
-        let schema = |v: &Value| matches!(v, Value::Object(_) | Value::Bool(_));
-        match (self, value) {
-            (Shape::String, Value::String(_))
-            | (Shape::Boolean, Value::Bool(_))
-            | (Shape::Array, Value::Array(_)) => true,
-            (Shape::Schema, v) => schema(v),
-            (Shape::SchemaMap, Value::Object(map)) => map.values().all(schema),
-            (Shape::BooleanMap, Value::Object(map)) => map.values().all(Value::is_boolean),
-            _ => false,
-        }
-    }
-}
-
-/// The shape and the error's description of `key`, a keyword nothing else type-checks (each
-/// draft's metaschema types it; the anchor and URI patterns and formats on top are not
-/// checked), or `None` for any other key. `meta_data` and `content` say whether their
-/// vocabularies' keywords are checked here, and `content_strings` whether `contentEncoding` and
-/// `contentMediaType` are.
+/// The shape of `key`, a keyword nothing else type-checks (each draft's metaschema types it;
+/// the anchor and URI patterns and formats on top are not checked), or `None` for any other
+/// key. `meta_data` and `content` say whether their vocabularies' keywords are checked here,
+/// and `content_strings` whether `contentEncoding` and `contentMediaType` are. Parsing checks
+/// the same shapes (DESIGN.md, *Keyword values*).
 fn metaschema_shape(
     key: &str,
     meta_data: bool,
     content: bool,
     content_strings: bool,
-) -> Option<(Shape, &'static str)> {
-    const STRING: (Shape, &str) = (Shape::String, "a string");
-    const BOOLEAN: (Shape, &str) = (Shape::Boolean, "a boolean");
+) -> Option<ValueShape> {
     match key {
-        "$id" | "id" | "$schema" | "$anchor" | "$dynamicAnchor" | "$comment" => Some(STRING),
-        "$recursiveAnchor" => Some(BOOLEAN),
-        "$vocabulary" => Some((Shape::BooleanMap, "an object whose values are booleans")),
-        "$defs" | "definitions" => Some((Shape::SchemaMap, "an object whose values are schemas")),
-        "title" | "description" if meta_data => Some(STRING),
-        "deprecated" | "readOnly" | "writeOnly" if meta_data => Some(BOOLEAN),
-        "examples" if meta_data => Some((Shape::Array, "an array")),
-        "contentEncoding" | "contentMediaType" if content_strings => Some(STRING),
-        "contentSchema" if content => Some((Shape::Schema, "a schema (an object or a boolean)")),
+        "$id" | "id" | "$schema" | "$anchor" | "$dynamicAnchor" | "$comment" => {
+            Some(ValueShape::String)
+        }
+        "$recursiveAnchor" => Some(ValueShape::Boolean),
+        "$vocabulary" => Some(ValueShape::BooleanMap),
+        "$defs" | "definitions" => Some(ValueShape::SchemaMap),
+        "title" | "description" if meta_data => Some(ValueShape::String),
+        "deprecated" | "readOnly" | "writeOnly" if meta_data => Some(ValueShape::Boolean),
+        "examples" if meta_data => Some(ValueShape::Array),
+        "contentEncoding" | "contentMediaType" if content_strings => Some(ValueShape::String),
+        "contentSchema" if content => Some(ValueShape::Schema),
         _ => None,
     }
 }
@@ -2517,8 +2489,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
             }
         }
 
-        // Keywords read raw: every keyword of a raw object, the rest of a typed one.
+        // Keywords read raw: every keyword of a raw object, the rest of a typed one. A typed
+        // object built in code or read straight through serde keeps a keyword the model holds
+        // in its extensions when the value is not of the field's type, so with extensions the
+        // model's keywords are read there too (and refused there, the value being wrong).
         let is_raw: bool = matches!(source, Source::Raw(_));
+        let raw_fields: bool =
+            is_raw || matches!(source, Source::Typed(s) if !s.extensions.is_empty());
         // The schema's own keys first: on a typed schema they are usually absent, which skips
         // the keyword-table lookup.
         let get = |name: &str| -> Option<&'r Value> {
@@ -2591,9 +2568,9 @@ impl<'r, 'a> Compiler<'r, 'a> {
 
         parts.dynamic_ref = string_at("$dynamicRef", &mut errors);
         parts.recursive_ref = string_at("$recursiveRef", &mut errors);
-        if is_raw {
-            parts.ref_ = string_at("$ref", &mut errors);
-            parts.format = string_at("format", &mut errors);
+        if raw_fields {
+            parts.ref_ = string_at("$ref", &mut errors).or(parts.ref_);
+            parts.format = string_at("format", &mut errors).or(parts.format);
         }
         if dialect.content_mode == ContentMode::Assertion {
             parts.content_encoding = string_at("contentEncoding", &mut errors);
@@ -2613,15 +2590,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
         // Asserted, the content strings are read (and checked) above.
         let content_strings: bool = content && dialect.content_mode != ContentMode::Assertion;
         for (key, value) in entries.into_iter().flatten() {
-            let Some((shape, expected)) =
-                metaschema_shape(key, meta_data, content, content_strings)
-            else {
+            let Some(shape) = metaschema_shape(key, meta_data, content, content_strings) else {
                 continue;
             };
             if let Some(keyword) = defined(key)
                 && !shape.fits(value)
             {
-                errors.push((keyword.name, expected));
+                errors.push((keyword.name, shape.expected()));
             }
         }
         if assertions {
@@ -2638,13 +2613,13 @@ impl<'r, 'a> Compiler<'r, 'a> {
                     )),
                 }
             }
-            if is_raw {
+            if raw_fields {
                 match get("type").map(TypeSet::deserialize) {
                     Some(Ok(types)) => parts.types = Some(types),
                     Some(Err(_)) => errors.push(("type", "a type name or an array of type names")),
                     None => {}
                 }
-                parts.const_value = get("const");
+                parts.const_value = get("const").or(parts.const_value);
                 match get("enum") {
                     Some(Value::Array(values)) => parts.enum_values = Some(values),
                     Some(_) => errors.push(("enum", "an array")),
@@ -2660,16 +2635,43 @@ impl<'r, 'a> Compiler<'r, 'a> {
                             n
                         })
                     };
-                parts.minimum = number("minimum", &mut errors);
-                parts.maximum = number("maximum", &mut errors);
-                parts.exclusive_minimum = number("exclusiveMinimum", &mut errors);
-                parts.exclusive_maximum = number("exclusiveMaximum", &mut errors);
-                parts.multiple_of = number("multipleOf", &mut errors);
-                parts.min_length = count_at("minLength", &mut errors);
-                parts.max_length = count_at("maxLength", &mut errors);
-                parts.min_items = count_at("minItems", &mut errors);
-                parts.max_items = count_at("maxItems", &mut errors);
-                parts.pattern = string_at("pattern", &mut errors);
+                parts.minimum = number("minimum", &mut errors).or(parts.minimum);
+                parts.maximum = number("maximum", &mut errors).or(parts.maximum);
+                parts.multiple_of = number("multipleOf", &mut errors).or(parts.multiple_of);
+                let boolean_bounds: bool =
+                    dialect.exclusive_bounds == ExclusiveBounds::BooleanModifier;
+                for (modifier, bound, exclusive) in [
+                    (
+                        "exclusiveMinimum",
+                        &mut parts.minimum,
+                        &mut parts.exclusive_minimum,
+                    ),
+                    (
+                        "exclusiveMaximum",
+                        &mut parts.maximum,
+                        &mut parts.exclusive_maximum,
+                    ),
+                ] {
+                    match get(modifier) {
+                        Some(Value::Number(n)) => *exclusive = Some(n),
+                        // Draft 4: `true` makes its bound exclusive; `false`, or either alone,
+                        // changes nothing (validation §5.1.2, §5.1.3).
+                        Some(Value::Bool(true)) if boolean_bounds => {
+                            if let Some(n) = bound.take() {
+                                *exclusive = Some(n);
+                            }
+                        }
+                        Some(Value::Bool(false)) if boolean_bounds => {}
+                        Some(_) if boolean_bounds => errors.push((modifier, "a boolean")),
+                        Some(_) => errors.push((modifier, "a number")),
+                        None => {}
+                    }
+                }
+                parts.min_length = count_at("minLength", &mut errors).or(parts.min_length);
+                parts.max_length = count_at("maxLength", &mut errors).or(parts.max_length);
+                parts.min_items = count_at("minItems", &mut errors).or(parts.min_items);
+                parts.max_items = count_at("maxItems", &mut errors).or(parts.max_items);
+                parts.pattern = string_at("pattern", &mut errors).or(parts.pattern);
                 match get("uniqueItems") {
                     Some(Value::Bool(unique)) => parts.unique_items = *unique,
                     Some(_) => errors.push(("uniqueItems", "a boolean")),
@@ -2711,12 +2713,15 @@ impl<'r, 'a> Compiler<'r, 'a> {
             parts.if_ = schema_at("if", &mut errors);
             parts.then = schema_at("then", &mut errors);
             parts.else_ = schema_at("else", &mut errors);
-            if is_raw {
-                parts.properties = map_at("properties", &mut errors);
-                parts.additional_properties = schema_at("additionalProperties", &mut errors);
-                parts.all_of = list_at("allOf", &mut errors);
-                parts.any_of = list_at("anyOf", &mut errors);
-                parts.one_of = list_at("oneOf", &mut errors);
+            if raw_fields {
+                if is_raw || get("properties").is_some() {
+                    parts.properties = map_at("properties", &mut errors);
+                }
+                parts.additional_properties =
+                    schema_at("additionalProperties", &mut errors).or(parts.additional_properties);
+                parts.all_of = list_at("allOf", &mut errors).or(parts.all_of.take());
+                parts.any_of = list_at("anyOf", &mut errors).or(parts.any_of.take());
+                parts.one_of = list_at("oneOf", &mut errors).or(parts.one_of.take());
             }
             // `items`: 2020-12 splits the tuple form out as `prefixItems`; earlier drafts take
             // an array (with `additionalItems` for the rest) or one schema.

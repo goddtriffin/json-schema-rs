@@ -3568,7 +3568,7 @@ mod tests {
         // (2020-12 core §8.1.1) and its bounds are read in 2020-12, where a boolean is no bound.
         let expected: Result<Vec<bool>, Vec<RegistryError>> = Err(vec![RegistryError::Parse {
             uri: "json-schema:///#/x/I".to_string(),
-            reason: "invalid JSON Schema: invalid type: boolean `true`, expected a JSON number"
+            reason: "invalid \"exclusiveMinimum\" value true at root: expected a number"
                 .to_string(),
         }]);
         let actual: Result<Vec<bool>, Vec<RegistryError>> = unknown_keyword_verdicts(
@@ -7301,6 +7301,21 @@ mod tests {
     #[test]
     fn custom_metaschema_without_validation_vocabulary_ignores_minimum() {
         let root: JsonSchema = custom_meta_root();
+        let registry: Registry<'_> = Registry::builder()
+            .document(
+                "https://example.com/meta",
+                custom_metaschema(&core_applicator_vocabulary()),
+            )
+            .build(&root)
+            .expect("build registry");
+        let actual: ValidationResult = validate_compiled(&registry, &json!(1));
+        let expected: ValidationResult = Ok(());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn custom_metaschema_without_meta_data_vocabulary_takes_any_title() {
+        let root: JsonSchema = parse(&json!({"$schema": "https://example.com/meta", "title": 5}));
         let registry: Registry<'_> = Registry::builder()
             .document(
                 "https://example.com/meta",

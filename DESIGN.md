@@ -188,6 +188,49 @@ One keyword table and one model serve both modes; there is no second strict stru
   [minimum, maximum, exclusiveMinimum, exclusiveMaximum](#minimum-maximum-exclusiveminimum-exclusivemaximum)),
   which lenient parsing drops.
 
+#### Keyword values
+
+A keyword's value is type-checked only where the draft, and the vocabularies in force, define that
+keyword, at every position: the root, a typed subschema and a subschema the model keeps raw (under
+`not`, say) are judged alike. Any other key takes any value (draft 4's `$comment`, `examples` or `$id`;
+`title` under a custom metaschema without the meta-data vocabulary), as every draft asks of unknown
+keywords.
+- **One table.** `keyword_value` gives each keyword's shape (a string, a count, a schema, a map of
+  schemas, ...) and the vocabulary that defines it. The parser and the compiler read the same table, so
+  they cannot disagree on a value.
+- **The model's `Deserialize` is tolerant.** A value of the wrong type for its field is kept raw in
+  `extensions` instead of failing serde, so the parser can report it with its keyword, its JSON Pointer
+  path and what was expected (`invalid "type" value 5 at /properties/a: expected a type name or an array
+  of type names`), never serde's line and column, and every wrong value is reported, not only the first.
+  Only a duplicate key and the nesting limit still fail the read itself.
+- **One walk after the read.** Parsing walks the model once with an explicit stack, carrying each
+  resource's dialect (an embedded resource of another draft switches it, see below) and checks every
+  key against the table, then normalises draft-4 boolean bounds ([Draft-4 normalisation](#draft-4-normalisation)).
+  Typed fields are right by construction, so the walk only has work where `extensions` holds a keyword
+  of some draft, or (in draft 4) where a typed field holds a boolean schema. The read marks each schema
+  object whose subtree holds one, by address; a document with no mark skips the walk, and the walk
+  descends only into marked typed subschemas (raw ones are always walked). A stale address of an object
+  freed during the read can only add a visit, never skip one.
+  Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
+  entry, then kept whole as written, so the usual case costs no extra copy.
+- **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
+  there; `"not": true` or `"properties": {"a": true}` is an `InvalidKeywordValue` with its path. No
+  draft-4 case of the JSON Schema Test Suite uses one elsewhere.
+- **A draft-4 bound that is not a number** keeps its `exclusiveMinimum` / `exclusiveMaximum` flag as
+  written, so the error names `minimum` / `maximum`, the keyword actually wrong.
+- **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
+  known: only core keywords (`$id`, `$ref`, `$defs`, ...) are checked there, and the compiler checks the
+  rest once the metaschema's `$vocabulary` is known ([Compiled form](#compiled-form)). `format` belongs to
+  the format vocabularies and `definitions` / `dependencies` to the standard metaschemas, not to core, so
+  an unknown `$schema` leaves them unchecked too.
+- **An array `items` is left to the compiler**, in 2020-12 too, where it is not a schema: reverse codegen
+  reads draft-less standalone documents, whose tuple `items` a 2020-12 default would otherwise refuse.
+- **A model read straight through serde** (`serde_json::from_str::<Schema>`) or built in code skips the
+  walk. Codegen runs it on each such input (in the draft its `$schema` and `dialect_settings` give) and
+  returns `CodeGenError::InvalidSchema` in the input's `Batch` error; a quick scan of the typed tree
+  skips the copy and the walk when nothing could be wrong. The compiler checks the same table when it
+  compiles it.
+
 #### Nesting limit
 
 - **A schema document may nest arrays and objects at most `SCHEMA_NESTING_LIMIT` (127) levels deep**,
@@ -266,14 +309,15 @@ enclosing draft.
 #### Draft-4 normalisation
 
 Draft 4's boolean `exclusiveMinimum` / `exclusiveMaximum` is rewritten at parse time into the numeric
-bound the model holds ([Numbers](#numbers)); identifiers are not normalised (see [$id](#id)). Lenient
-parsing goes straight from text to the model and re-parses through a `Value` only when needed (the text
-can contain an `exclusiveM...` key, a count checked lexically, or a draft-4 metaschema URI), so a document
-of one draft pays only a scan of its text. The `exclusiveM...` scan runs even when the direct parse
-succeeds: a subschema the model keeps as a raw value (`not`, `dependencies`, `patternProperties`,
-`additionalItems`, and `if` and the later keywords under the `ExclusiveBounds` setting) holds a boolean
-bound without failing that parse. Strict parsing always goes through a `Value`, because the
-dialect must be known before unknown keys are rejected.
+bound the model holds ([Numbers](#numbers)); identifiers are not normalised (see [$id](#id)). The rewrite
+is structural: the [keyword-value walk](#keyword-values) applies it to every schema object read under
+`BooleanModifier`, typed or kept raw (`not`, `dependencies`, `patternProperties`, `additionalItems`, ...),
+with no scan of the text. Lenient parsing goes straight from text to the model and re-parses through a
+`Value` only when needed (a count checked lexically, or a draft-4 metaschema URI). Strict parsing always
+goes through a `Value`, because the dialect must be known before unknown keys are rejected.
+- **A model the parser never saw** (read straight through serde, or built in code) keeps a boolean bound in
+  `extensions`; the compiler reads it there under `BooleanModifier` with the same rules, so
+  `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made.
 
 ### OpenAPI input
 
@@ -1629,8 +1673,11 @@ Spec: [2020-12 validation §6.2.2–§6.2.5](https://json-schema.org/draft/2020-
   codegen, serialization) then handles one form, and a normalised draft 4 schema serializes in the numeric
   form.
 - Under `BooleanModifier` a numeric `exclusiveMinimum` is also accepted and kept as the bound it
-  states: its meaning is unambiguous. Under `Numeric` a boolean is a parse error, like any keyword of
-  the wrong type. `JsonSchemaSettings::exclusive_bounds` overrides the draft.
+  states: its meaning is unambiguous. Any other value (`null`, a string) is an `InvalidKeywordValue` that
+  expects "a boolean", draft 4's type. Under `Numeric` a boolean is a parse error, like any keyword of
+  the wrong type.
+- A model read straight through serde or built in code is not normalised; the compiler applies the same
+  rules to the boolean it finds in `extensions` ([Draft-4 normalisation](#draft-4-normalisation)). `JsonSchemaSettings::exclusive_bounds` overrides the draft.
 - Drafts 00–02's `minimumCanEqual` / `maximumCanEqual` are not modelled; those drafts use draft 4's rules.
 - **Codegen.** Exclusive bounds count for integer type selection (`exclusiveMinimum: -1` with
   `exclusiveMaximum: 256` gives `u8`). Across an `allOf`, each bound keeps the tighter value, compared
@@ -2379,7 +2426,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   and its vocabulary is active.
 - **Raw keywords are compiled in place.** Keywords the typed model keeps in `extensions` are read from the
   raw JSON, not re-parsed. A raw keyword whose value has the wrong shape (`{"not":{"required":[1]}}`) is a
-  compile error, never dropped, matching what the typed model rejects at parse time. Compile errors are
+  compile error, never dropped, matching what parsing rejects. A typed object read straight through
+  serde or built in code may hold a wrong-typed model keyword in `extensions` (the tolerant read), so
+  the compiler reads the model's keywords there too and refuses the wrong value. Compile errors are
   collected, every problem with its location.
 - **Raw identifiers and annotations are type-checked too**, against the draft's metaschema, so `null` or
   `5` under `readOnly`, `$anchor` or draft 4's `id` is an `InvalidKeywordValue` like any assertion's.
@@ -2387,8 +2436,9 @@ A schema is compiled once and validates any number of instances. Usage is in
   `contentEncoding`, `contentMediaType`. Booleans: `readOnly`, `writeOnly`, `deprecated`,
   `$recursiveAnchor`. `examples` is an array, `$defs` and `definitions` objects of schemas, `$vocabulary`
   an object of booleans, `contentSchema` a schema. Only keywords the draft defines are checked, and the
-  meta-data and content ones only while their vocabulary is active; `default` takes any value. Why types
-  only: the anchor-name pattern, `$id`'s no-fragment rule and the URI formats stay unchecked, as before.
+  meta-data and content ones only while their vocabulary is active (so `title: 5` under a custom
+  metaschema without the meta-data vocabulary is accepted); `default` takes any value. Parsing checks the
+  same table ([Keyword values](#keyword-values)). Why types only: the anchor-name pattern, `$id`'s no-fragment rule and the URI formats stay unchecked, as before.
 - **Every `$ref` resolves to a node at compile time.** A schema reached twice (two `$ref`s to one
   definition, recursion) is one node, keyed by address and scope, so cycles compile to cycles and nothing is
   rejected for being recursive. Only `$ref` targets and boolean schemas enter that map; any other subschema
@@ -4539,8 +4589,9 @@ object into serde's `Content` at every nesting level, and does not compose with 
 the field list, so the keys held and the keys parsed cannot drift apart.
 
 **`null` is a wrong type, not an absent key.** A field reads its present key as the keyword's type, not
-as serde's `Option`, which reads `null` as `None`: `"enum": null` is a parse error like `"enum": 5`,
-instead of a schema that drops the constraint and accepts everything. Only an absent key leaves a field
+as serde's `Option`, which reads `null` as `None`: `"enum": null` is kept raw in `extensions` like
+`"enum": 5` and is a parse error ([Keyword values](#keyword-values)), instead of a schema that drops the
+constraint and accepts everything. Only an absent key leaves a field
 `None`. `null` stays a value where a keyword takes data: `const`, `default` and the members of `enum` and
 `examples`. A keyword the model does not hold is read raw by the validator, which reports `null` there as
 it reports any other wrong type.
