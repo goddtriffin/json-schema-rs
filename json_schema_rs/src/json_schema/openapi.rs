@@ -602,20 +602,13 @@ fn pascal_case(words: &str) -> String {
 
 /// The definition name for `words`: its [`pascal_case`] form, or the first of `<name>2`,
 /// `<name>3`, ... not in `taken` (component keys, their `PascalCase` forms and the names given so
-/// far), which it is added to. After a name ending in a digit the number follows a `_`
-/// (`GetPetResponse200_2`), so it does not run into the status code. A component keeps its own
-/// name.
+/// far), which it is added to. A component keeps its own name.
 fn unique_name(words: &str, taken: &mut BTreeSet<String>) -> String {
     let base: String = pascal_case(words);
-    let separator: &str = if base.ends_with(|c: char| c.is_ascii_digit()) {
-        "_"
-    } else {
-        ""
-    };
     let mut name: String = base.clone();
     let mut number: usize = 2;
     while taken.contains(&name) {
-        name = format!("{base}{separator}{number}");
+        name = format!("{base}{number}");
         number += 1;
     }
     taken.insert(name.clone());
@@ -2181,16 +2174,16 @@ mod tests {
                 "CreatePetRequest3".to_string(),
                 "PetGet".to_string(),
                 "GetPetResponse200".to_string(),
-                "GetPetResponse200_2".to_string(),
-                "GetPetResponse200_3".to_string(),
+                "GetPetResponse2002".to_string(),
+                "GetPetResponse2003".to_string(),
             ],
             [
                 "CreatePetRequest",
                 "CreatePetRequest2",
                 "CreatePetRequest3",
                 "GetPetResponse200",
-                "GetPetResponse200_2",
-                "GetPetResponse200_3",
+                "GetPetResponse2002",
+                "GetPetResponse2003",
                 "PetGet",
             ]
             .into_iter()
@@ -2305,11 +2298,11 @@ mod tests {
     }
 
     #[test]
-    fn number_after_a_digit_follows_an_underscore() {
+    fn number_after_a_digit_follows_it_directly() {
         let expected: Value = json!({
             "Pet": {"type": "object"},
             "GetPetResponse200": {"type": "string"},
-            "GetPetResponse200_2": {"type": "integer"},
+            "GetPetResponse2002": {"type": "integer"},
             "GetPetRequest": {"type": "boolean"},
             "GetPetRequest2": {"type": "null"},
         });
