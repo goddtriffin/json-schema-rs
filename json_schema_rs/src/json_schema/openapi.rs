@@ -16,9 +16,18 @@ const DRAFT_04_URI: &str = "http://json-schema.org/draft-04/schema#";
 /// `$schema` of a document converted from `OpenAPI` 3.1 or 3.2 without its own JSON Schema dialect.
 const DRAFT_2020_12_URI: &str = "https://json-schema.org/draft/2020-12/schema";
 
-/// The start of every `OpenAPI` dialect URI (`https://spec.openapis.org/oas/3.1/dialect/base`):
-/// Draft 2020-12 with `OpenAPI`'s annotation keywords.
-const OPENAPI_DIALECT_PREFIX: &str = "https://spec.openapis.org/oas/";
+/// The start of every `OpenAPI` URI (`https://spec.openapis.org/oas/3.1/dialect/base`).
+const OPENAPI_URI_PREFIX: &str = "https://spec.openapis.org/oas/";
+
+/// Whether `uri` names an `OpenAPI` dialect (`https://spec.openapis.org/oas/<version>/dialect/<id>`,
+/// e.g. `.../oas/3.1/dialect/base`): Draft 2020-12 with `OpenAPI`'s annotation keywords. The
+/// other `OpenAPI` URIs (the base vocabulary `.../oas/3.1/vocab/base`, its meta-schema
+/// `.../oas/3.1/meta/base`, the document schemas `.../oas/3.1/schema/...`) are not dialects.
+fn is_openapi_dialect(uri: &str) -> bool {
+    uri.strip_prefix(OPENAPI_URI_PREFIX)
+        .and_then(|rest| rest.split('/').nth(1))
+        .is_some_and(|segment| segment == "dialect")
+}
 
 /// The fragment of a reference to the `components/schemas` object.
 const COMPONENTS_SCHEMAS: &str = "#/components/schemas";
@@ -239,7 +248,7 @@ pub(crate) fn to_json_schema(
         SchemaObject::Draft202012 => document
             .get("jsonSchemaDialect")
             .and_then(Value::as_str)
-            .filter(|uri| !uri.starts_with(OPENAPI_DIALECT_PREFIX)),
+            .filter(|uri| !is_openapi_dialect(uri)),
     };
     let keywords: OpenApiKeywords = match (schema_object, own_dialect) {
         (SchemaObject::Draft04, _) => OpenApiKeywords::Oas30,
@@ -664,7 +673,7 @@ impl Rewrite {
             // Draft 2020-12 with the OAS vocabulary's annotations, which strict parsing accepts.
             if self.schema_object == SchemaObject::Draft202012
                 && let Some(Value::String(uri)) = map.get_mut("$schema")
-                && uri.starts_with(OPENAPI_DIALECT_PREFIX)
+                && is_openapi_dialect(uri)
             {
                 *uri = DRAFT_2020_12_URI.to_string();
             }
@@ -926,7 +935,7 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenApiKeywords, pascal_case, to_json_schema, unique_name};
+    use super::{OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema, unique_name};
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
@@ -1070,6 +1079,58 @@ mod tests {
             }}}}},
         }))["$defs"]["Pet"]["properties"]["tag"]["$schema"]
             .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_31_non_dialect_openapi_uri_is_kept_as_the_dialect() {
+        let expected: Value = json!({"$schema": "https://spec.openapis.org/oas/3.1/meta/base"});
+        let actual: Value = convert(json!({
+            "openapi": "3.1.0",
+            "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/meta/base",
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_non_dialect_openapi_uris_are_kept() {
+        let expected: Vec<Value> = vec![
+            json!("https://spec.openapis.org/oas/3.1/meta/base"),
+            json!("https://spec.openapis.org/oas/3.1/schema/2022-10-07"),
+            json!("https://spec.openapis.org/oas/3.1/vocab/base"),
+            json!("https://spec.openapis.org/oas/dialect"),
+        ];
+        let actual: Vec<Value> = expected
+            .iter()
+            .map(|uri| {
+                convert(json!({
+                    "openapi": "3.1.0",
+                    "components": {"schemas": {"Pet": {
+                        "$id": "https://example.com/pet",
+                        "$schema": uri,
+                    }}},
+                }))["$defs"]["Pet"]["$schema"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_dialect_uris_are_recognised_by_their_dialect_segment() {
+        let expected: Vec<bool> = vec![true, true, true, false, false, false, false];
+        let actual: Vec<bool> = [
+            "https://spec.openapis.org/oas/3.1/dialect/base",
+            "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
+            "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
+            "https://spec.openapis.org/oas/3.1/meta/base",
+            "https://spec.openapis.org/oas/3.1/schema/2022-10-07",
+            "https://spec.openapis.org/oas/dialect/base",
+            "https://example.com/oas/3.1/dialect/base",
+        ]
+        .into_iter()
+        .map(is_openapi_dialect)
+        .collect();
         assert_eq!(expected, actual);
     }
 

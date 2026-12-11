@@ -95,8 +95,10 @@ macro_rules! deserialize_untagged {
 /// The `Deserialize` of a generated union read by its `discriminator` (codegen's
 /// `Discriminators::Tagged`): the value is read once into a [`serde_json::Value`], its tag
 /// property picks the variant, and only that variant's type is read (with the tag, which the
-/// variant's struct declares). A tag no variant lists, or a missing one, is an error, unless a
-/// variant is the default (OAS 3.2 `defaultMapping`), which reads it instead.
+/// variant's struct declares). A value that is not an object is serde's `invalid type: ...,
+/// expected an object`. A tag no variant lists (an `unknown variant` error naming the tag
+/// property), or a missing one, is an error, unless a variant is the default (OAS 3.2
+/// `defaultMapping`), which reads it instead.
 ///
 /// `json_schema_rs::deserialize_tagged!(Name, "tag", { "a" | "b" => Variant(Type), ... })`,
 /// optionally followed by `, default = Variant(Type)`:
@@ -143,6 +145,7 @@ macro_rules! deserialize_tagged {
             fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
                 const TAGS: &[&str] = &[$($($value),+),+];
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
+                $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
                 let tag: ::core::option::Option<&::serde_json::Value> = value.get($tag);
                 let present: bool = tag.is_some();
                 let tag: ::core::option::Option<::std::string::String> =
@@ -154,7 +157,7 @@ macro_rules! deserialize_tagged {
                         }
                     )+
                     ::core::option::Option::Some(other) => Err(
-                        <::serde_json::Error as ::serde::de::Error>::unknown_variant(other, TAGS),
+                        $crate::generated_serde::__private::unknown_tag($tag, other, TAGS),
                     ),
                     ::core::option::Option::None if present => Err(
                         <::serde_json::Error as ::serde::de::Error>::custom(concat!(
@@ -179,6 +182,7 @@ macro_rules! deserialize_tagged {
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
                 let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
+                $crate::generated_serde::__private::tagged_object(&value).map_err(::serde::de::Error::custom)?;
                 let tag: ::core::option::Option<::std::string::String> = value
                     .get($tag)
                     .and_then(::serde_json::Value::as_str)
@@ -254,6 +258,49 @@ pub mod __private {
     use std::fmt;
     use std::hash::BuildHasher;
     use std::marker::PhantomData;
+
+    /// Checks that a [`deserialize_tagged!`](crate::deserialize_tagged) union reads from an
+    /// object: any other JSON value is serde's `invalid type: ..., expected an object`.
+    ///
+    /// # Errors
+    ///
+    /// When `value` is not an object.
+    pub fn tagged_object(value: &serde_json::Value) -> Result<(), serde_json::Error> {
+        let unexpected: de::Unexpected<'_> = match value {
+            serde_json::Value::Object(_) => return Ok(()),
+            serde_json::Value::Null => de::Unexpected::Unit,
+            serde_json::Value::Bool(b) => de::Unexpected::Bool(*b),
+            serde_json::Value::Number(n) => n
+                .as_u64()
+                .map(de::Unexpected::Unsigned)
+                .or_else(|| n.as_i64().map(de::Unexpected::Signed))
+                .or_else(|| n.as_f64().map(de::Unexpected::Float))
+                .unwrap_or(de::Unexpected::Other("number")),
+            serde_json::Value::String(s) => de::Unexpected::Str(s),
+            serde_json::Value::Array(_) => de::Unexpected::Seq,
+        };
+        Err(<serde_json::Error as de::Error>::invalid_type(
+            unexpected,
+            &"an object",
+        ))
+    }
+
+    /// The error of a [`deserialize_tagged!`](crate::deserialize_tagged) union whose tag
+    /// property `tag` holds `value`, which no variant lists: serde's `unknown variant` error,
+    /// naming the tag property.
+    #[must_use]
+    pub fn unknown_tag(tag: &str, value: &str, expected: &[&str]) -> serde_json::Error {
+        let quoted: Vec<String> = expected.iter().map(|e| format!("`{e}`")).collect();
+        let expected: String = match quoted.as_slice() {
+            [] => "there are no variants".to_string(),
+            [one] => format!("expected {one}"),
+            [a, b] => format!("expected {a} or {b}"),
+            _ => format!("expected one of {}", quoted.join(", ")),
+        };
+        <serde_json::Error as de::Error>::custom(format_args!(
+            "unknown variant `{value}` of the tag `{tag}`, {expected}"
+        ))
+    }
 
     /// The `#[serde(flatten)]` field of a struct: the keys its schema does not name, read one
     /// by one into a [`Builder`](AdditionalProperties::Builder) and then
@@ -755,6 +802,20 @@ pub mod __private {
 #[cfg(test)]
 mod tests {
     use super::__private::{Key, KeySeed, UnknownKey};
+
+    #[test]
+    fn unknown_tag_lists_one_or_two_expected_tags_as_serde_does() {
+        let expected: Vec<&str> = vec![
+            "unknown variant `x` of the tag `t`, there are no variants",
+            "unknown variant `x` of the tag `t`, expected `a`",
+            "unknown variant `x` of the tag `t`, expected `a` or `b`",
+        ];
+        let actual: Vec<String> = [&[][..], &["a"][..], &["a", "b"][..]]
+            .into_iter()
+            .map(|tags| super::__private::unknown_tag("t", "x", tags).to_string())
+            .collect();
+        assert_eq!(expected, actual);
+    }
     use serde::de::DeserializeSeed;
     use serde::de::value::{BorrowedStrDeserializer, Error, StringDeserializer};
 

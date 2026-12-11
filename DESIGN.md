@@ -317,7 +317,9 @@ validation and codegen then see only JSON Schema.
 - **The OAS dialect in a component.** In 3.1+ a schema's `$schema` naming the OAS dialect
   (`https://spec.openapis.org/oas/3.1/dialect/base`, any version) is rewritten to the 2020-12 URI, which
   it extends only with annotations. Without this, a component that declares it (with an `$id`) is read
-  through a failed metaschema load. Any other `$schema` is kept.
+  through a failed metaschema load. Only `.../oas/<version>/dialect/...` URIs count, here and in the
+  document's `jsonSchemaDialect`; any other `$schema` (including the vocabulary meta-schema
+  `.../oas/3.1/meta/base`) is kept.
 - **Strict parsing.** Under `disallow_unknown_fields`, the OAS annotation fields are not unknown in an
   OpenAPI input: in 3.0 `nullable` (a non-boolean one stays in the document), `discriminator`, `readOnly`,
   `writeOnly`, `xml`, `externalDocs`, `example` and `deprecated` (the 3.0.3 fields draft 4 lacks); in 3.1
