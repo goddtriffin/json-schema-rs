@@ -49,8 +49,8 @@
 //!
 //! `json_schema_to_rust!` needs the `codegen` feature, on by default. The derives do not: a crate
 //! that only compiles generated code can depend on both crates with `default-features = false`,
-//! and this crate then does not depend on the library, so the two compile in parallel. Keep both at
-//! the same version (each derive checks it at compile time).
+//! and this crate then does not depend on the library, so the two compile in parallel. Pin both to
+//! the same exact version with `=` (each derive checks it at compile time).
 //!
 //! Add `json-schema-rs` and `json-schema-rs-macro`, then invoke
 //! `json_schema_to_rust!("path/to/schema.json")` or
@@ -200,7 +200,18 @@ pub fn derive_deserialize(input: TokenStream) -> TokenStream {
 fn version_check(input: &DeriveInput) -> SynResult<TokenStream2> {
     let krate: syn::Path = crate_path(&input.attrs)?;
     let version: &str = env!("CARGO_PKG_VERSION");
-    Ok(quote! { const _: () = #krate::__check_macro_version(#version); })
+    let mismatch: String = version_mismatch_message(version);
+    Ok(quote! { const _: () = #krate::__check_macro_version(#version, #mismatch); })
+}
+
+/// The error a derive gives when the library is not `version`, this crate's own: the library cannot name the
+/// macro's version itself, so the macro builds the message.
+fn version_mismatch_message(version: &str) -> String {
+    format!(
+        "json-schema-rs-macro {version} needs json-schema-rs {version} exactly, but this build has another \
+         json-schema-rs version. Pin both to the same exact version with `=`: json-schema-rs = \"={version}\" \
+         and json-schema-rs-macro = \"={version}\" in Cargo.toml"
+    )
 }
 
 /// Generates Rust types from JSON Schema literals and settings: see the [crate docs](crate). Needs
@@ -212,5 +223,20 @@ pub fn json_schema_to_rust(input: TokenStream) -> TokenStream {
     match result {
         Ok(stream) => proc_macro::TokenStream::from(stream),
         Err(e) => syn::Error::to_compile_error(&e).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_mismatch_message;
+
+    #[test]
+    fn version_mismatch_message_names_the_version_and_the_fix() {
+        assert_eq!(
+            version_mismatch_message("1.2.3"),
+            "json-schema-rs-macro 1.2.3 needs json-schema-rs 1.2.3 exactly, but this build has another \
+             json-schema-rs version. Pin both to the same exact version with `=`: json-schema-rs = \"=1.2.3\" \
+             and json-schema-rs-macro = \"=1.2.3\" in Cargo.toml"
+        );
     }
 }

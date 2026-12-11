@@ -4278,9 +4278,11 @@ older library and fail to compile. The library depends on none of the others, so
 dependency order: library, macro, CLI. A project that depends on both always resolves one version of each, the
 same one; a lockfile or requirement that holds the library at another version fails in resolution, with Cargo
 naming both requirements, rather than in the macro's expansion. Without `codegen` the macro crate does not
-depend on the library, so Cargo cannot enforce the pair. Each derive therefore appends `const _: () =
-json_schema_rs::__check_macro_version("x.y.z");` with its own version: a mismatch is one compile error that
-says to give both the same version, instead of errors about missing `#[doc(hidden)]` items. Publish order is
+depend on the library, so Cargo cannot enforce the pair, and the README tells such crates to require both at
+`=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
+"<message>");` with its own version and a message the macro builds, since only the macro knows its version: a
+mismatch is one compile error that names the macro's version, the library version it needs and the fix (pin
+both with `=`), instead of errors about missing `#[doc(hidden)]` items. Publish order is
 unchanged, since the macro still depends on the library when `codegen` is on.
 
 **Library crates never touch competitor code.** `json_schema_rs`, `json_schema_rs_macro` and

@@ -36,11 +36,19 @@ A crate that only compiles code `jsonschemars generate rust` wrote needs no code
 `codegen` feature it builds sooner: the macro crate then compiles alongside the library instead of after it.
 
 ```sh
-cargo add json-schema-rs json-schema-rs-macro --no-default-features
+cargo add json-schema-rs@=<version> json-schema-rs-macro@=<version> --no-default-features
 ```
 
-Turn on the features the generated code needs (`chrono`, `uuid`, ...) on `json-schema-rs`. Keep both crates
-at the same version: a derive checks it and stops the build on a mismatch.
+Or in `Cargo.toml`:
+
+```toml
+json-schema-rs = { version = "=<version>", default-features = false }
+json-schema-rs-macro = { version = "=<version>", default-features = false }
+```
+
+Pin both to the same exact version with `=`: without `codegen` Cargo no longer keeps them in step, so a caret
+requirement can pair a newer macro with an older library, and every derive then stops the build. Turn on the
+features the generated code needs (`chrono`, `uuid`, ...) on `json-schema-rs`.
 
 ### Install the CLI
 

@@ -52,7 +52,9 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	$(ADMIT) cargo clippy --tests --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	$(ADMIT) cargo clippy --tests --all-features
 	# Without the `codegen` feature (what a crate that only compiles generated code builds): the library and the
-	# macro crate's derives, alone and with every other feature. The derive tests also run so (below).
+	# macro crate's derives, alone and with every other feature. The derive tests (below) build the macro crate
+	# without `codegen`, but its dev-dependency on the library keeps the library's default features (`codegen`
+	# included); the reverse-codegen integration crate covers the library without `codegen`.
 	$(ADMIT) cargo clippy -p json-schema-rs -p json-schema-rs-macro --no-default-features
 	$(ADMIT) cargo clippy -p json-schema-rs --no-default-features --features $(LIBRARY_FEATURES_WITHOUT_CODEGEN)
 	$(ADMIT) cargo clippy -p json-schema-rs-macro --no-default-features --features $(MACRO_FEATURES_WITHOUT_CODEGEN)

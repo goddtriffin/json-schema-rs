@@ -100,16 +100,18 @@ pub use validator::{
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each
 /// `#[derive(ToJsonSchema)]` and `#[derive(Deserialize)]` expands to `const _: () =
-/// json_schema_rs::__check_macro_version("x.y.z");` with its own version. The expansions name this crate's
+/// json_schema_rs::__check_macro_version("x.y.z", "<message>");` with its own version and the error message to
+/// give, which the macro builds because only it knows its own version. The expansions name this crate's
 /// `#[doc(hidden)]` items, which change between patch releases. With the macro crate's `codegen` feature
 /// Cargo already requires the two at the same version (it depends on this crate at `=x.y.z`); without it
 /// the macro does not depend on this crate, and this check turns a mismatch into one clear error.
 ///
 /// # Panics
 ///
-/// When `macro_version` is not this crate's version: a compile error where the derive is.
+/// When `macro_version` is not this crate's version, with `mismatch` as the message: a compile error where the
+/// derive is.
 #[doc(hidden)]
-pub const fn __check_macro_version(macro_version: &str) {
+pub const fn __check_macro_version(macro_version: &str, mismatch: &str) {
     let own: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
     let given: &[u8] = macro_version.as_bytes();
     let mut same: bool = own.len() == given.len();
@@ -118,10 +120,7 @@ pub const fn __check_macro_version(macro_version: &str) {
         same = own[i] == given[i];
         i += 1;
     }
-    assert!(
-        same,
-        "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
-    );
+    assert!(same, "{}", mismatch);
 }
 
 #[cfg(test)]
@@ -130,23 +129,19 @@ mod tests {
 
     #[test]
     fn macro_version_check_accepts_this_version() {
-        const { __check_macro_version(env!("CARGO_PKG_VERSION")) };
+        const { __check_macro_version(env!("CARGO_PKG_VERSION"), "unreachable") };
     }
 
     #[test]
-    #[should_panic(
-        expected = "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
-    )]
+    #[should_panic(expected = "the message the macro built")]
     fn macro_version_check_rejects_another_version() {
-        __check_macro_version("0.0.0");
+        __check_macro_version("0.0.0", "the message the macro built");
     }
 
     #[test]
-    #[should_panic(
-        expected = "json-schema-rs and json-schema-rs-macro are different versions: give both the same version"
-    )]
+    #[should_panic(expected = "the message the macro built")]
     fn macro_version_check_rejects_a_version_prefix() {
         let own: &str = env!("CARGO_PKG_VERSION");
-        __check_macro_version(&own[..own.len() - 1]);
+        __check_macro_version(&own[..own.len() - 1], "the message the macro built");
     }
 }
