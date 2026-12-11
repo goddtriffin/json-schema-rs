@@ -890,6 +890,14 @@ mod openapi_schema_pet {
     );
 }
 
+mod openapi_30_nullable_pet {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","nullable":true,"required":["name","kind"],"properties":{"name":{"type":"string","nullable":true},"age":{"type":"integer","nullable":true},"kind":{"type":"string","enum":["cat","dog"],"nullable":true},"color":{"type":"string","enum":["red",null],"nullable":true},"note":{"nullable":true},"owner":{"$ref":"#/components/schemas/Owner"},"nick":{"$ref":"#/components/schemas/Nick"},"loose":{"$ref":"#/components/schemas/Loose"}}},"Owner":{"type":"object","nullable":true,"properties":{"name":{"type":"string"}}},"Nick":{"type":"string","nullable":true},"Loose":{"nullable":true,"properties":{"id":{"type":"string"}}}}}}"##,
+        input_format = OpenApi,
+        openapi_schema = "Pet"
+    );
+}
+
 mod openapi_own_file_ref {
     json_schema_rs_macro::json_schema_to_rust!(
         "tests/fixtures/openapi/petstore.json",
@@ -1072,6 +1080,33 @@ fn input_format_openapi_31_accepts_a_value_above_exclusive_minimum() {
     let expected: bool = true;
     let actual: bool =
         accepts::<input_format_openapi_31::schema_0::Pet>(serde_json::json!({"age": 1}));
+    assert_eq!(expected, actual);
+}
+
+/// Whether the `nullable` root `Pet` of `openapi_30_nullable_pet` accepts each of: `null`; a
+/// `nullable` required property `null`; that property missing; `null` for an `enum` without
+/// `null`; `null` for every other `nullable` property; a value its `enum` does not list; and
+/// `null` for `loose`, whose component `Loose` is `nullable` without `type`, where `nullable`
+/// adds nothing: no `type` restricts `Loose`, so it accepts `null` anyway.
+#[test]
+fn openapi_30_nullable_root_properties_and_components_accept_null() {
+    let expected: Vec<bool> = vec![true, true, false, false, true, false, true];
+    let instances: [serde_json::Value; 7] = [
+        serde_json::json!(null),
+        serde_json::json!({"name": null, "kind": "cat"}),
+        serde_json::json!({"kind": "cat"}),
+        serde_json::json!({"name": "Rex", "kind": null}),
+        serde_json::json!({
+            "name": "Rex", "kind": "dog", "age": null, "color": null,
+            "note": null, "owner": null, "nick": null
+        }),
+        serde_json::json!({"name": "Rex", "kind": "dog", "color": "blue"}),
+        serde_json::json!({"name": "Rex", "kind": "dog", "loose": null}),
+    ];
+    let actual: Vec<bool> = instances
+        .into_iter()
+        .map(accepts::<openapi_30_nullable_pet::schema_0::Root>)
+        .collect();
     assert_eq!(expected, actual);
 }
 
