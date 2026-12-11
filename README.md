@@ -212,8 +212,15 @@ jsonschemars validate -s petstore.yaml -p pet.json --jss-input-format openapi --
 
 The macro takes `input_format = OpenApi` and `openapi_schema = "Pet"`; it reads JSON only, so convert a
 YAML document such as `petstore.yaml` to JSON first (the CLI reads both). OpenAPI 3.0 `nullable: true`
-adds `null` to the schema's `type`, and 3.0 schemas follow draft 4 otherwise. Schemas in paths, request
-bodies and responses are not read yet.
+adds `null` to the schema's `type`, and 3.0 schemas follow draft 4 otherwise. A `$ref` that names the
+document's own file (`petstore.yaml#/components/schemas/Pet`) and `discriminator.mapping` and
+`defaultMapping` values follow
+the components. With `disallow_unknown_fields`, the OpenAPI annotation fields (`discriminator`,
+`example`, `xml`, `externalDocs`, `x-*`, and 3.0's `nullable`, `readOnly`, `writeOnly`, `deprecated`) are
+accepted. OpenAPI 3.0 ignores `nullable: true` beside a `$ref`; `openapi_nullable_ref = AllowsNull`
+(`--jss-openapi-nullable-ref allows-null`) makes it allow `null` (OpenAPI 3.0 documents only). `validate` with
+`--jss-input-format openapi` needs `--schema`. Schemas in paths, request bodies and responses are not
+read yet.
 
 ### Generate a schema from Rust types
 

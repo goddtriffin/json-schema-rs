@@ -301,6 +301,38 @@ validation and codegen then see only JSON Schema.
   ([Name allocation](#name-allocation)). Keys that sanitize to one name (`pet-name`, `pet_name`) clash and are
   numbered like any other clash (`PetName0`, `PetName1`), in key order (`-` sorts before `_`), so the result is
   the same on every run.
+- **Own-file refs.** A `$ref` that spells out the document's own file (`petstore.yaml#/components/schemas/Pet`,
+  `./petstore.yaml#...`, or the absolute `file:` URI) is reduced to its fragment and then rewritten like a
+  fragment ref (`#` when it has none). The document's URI is `JsonSchemaSettings::openapi_document_uri`,
+  which the CLI, the macro (for a path input) and `Schema::new_from_path` fill in from the file; it is no
+  CLI flag or macro argument, and other entry points leave it unset, so there such a ref stays as written.
+  Each ref resolves against the base its nested id gives, as the registry would resolve it. A ref to
+  another file is kept. A URI that is not absolute is an `OpenApiError::InvalidDocumentUri`.
+- **`discriminator.mapping` and `defaultMapping`.** Each value (and OAS 3.2's `defaultMapping`) that names a component (`Cat`) becomes the `$ref` to it under the
+  container, and one that refers to a component (`#/components/schemas/Cat`, or through the own file) moves
+  like a `$ref`. A component name wins over reading the value as a relative URI (OAS 3.0.3 §4.7.25 allows
+  both forms). Any other value is kept, with no error: `discriminator` is an annotation and is never
+  resolved. Codegen does not use the discriminator yet (a tagged enum from `mapping` is a follow-up).
+- **Strict parsing.** Under `disallow_unknown_fields`, the OAS annotation fields are not unknown in an
+  OpenAPI input: in 3.0 `nullable` (a non-boolean one stays in the document), `discriminator`, `readOnly`,
+  `writeOnly`, `xml`, `externalDocs`, `example` and `deprecated` (the 3.0.3 fields draft 4 lacks); in 3.1
+  and 3.2 the OAS base vocabulary (`discriminator`, `xml`, `externalDocs`, `example`). Both accept `x-`
+  extensions. They are accepted anywhere in the converted document, as the Schema Object allows them in
+  every schema. A 3.1+ document whose `jsonSchemaDialect` is another dialect accepts none, since that
+  dialect defines its keywords. A JSON Schema input is checked exactly as before.
+- **3.0 `nullable` beside a `$ref` (opt-in).** OAS 3.0 ignores every sibling of `$ref`, so
+  `{"$ref": "...", "nullable": true}` (and `allOf` of one `$ref`) rejects `null` by default. Under
+  `openapi_nullable_ref = AllowsNull` (`--jss-openapi-nullable-ref allows-null`, macro
+  `openapi_nullable_ref = AllowsNull`) such a schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`, as
+  many generators read it; codegen then types it `Option<T>`. An `allOf` with more than one entry is not
+  wrapped, and neither is a ref to a component that already allows null (its `type` includes null, it
+  has `nullable: true`, or it is itself such a nullable ref or a ref to one), so codegen gives `Option<T>`,
+  never `Option<Option<T>>`. 3.1+ has no `nullable`, so the setting there is
+  `OpenApiError::NullableRefOutsideOpenApi30`; under JSON Schema input it is
+  `OpenApiError::NullableRefWithoutOpenApi`.
+- **CLI `validate` needs `--schema`.** Without it each payload's `$schema` names its schema, which the
+  registry loads as JSON Schema; so `--jss-input-format openapi` without `--schema` is a usage error
+  (exit 2) rather than a confusing parse error.
 - **Only `components/schemas` is kept.** The rest of `components` is dropped, so a `$ref` into it
   (`#/components/parameters/P/schema`, `#/components/responses/R`) is an `OpenApiError::UnsupportedReference`
   naming the ref, not an unresolved ref.

@@ -1485,6 +1485,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         // A loaded document is JSON Schema, whatever the root was read as.
         settings.input_format = super::settings::InputFormat::JsonSchema;
         settings.openapi_schema = None;
+        settings.openapi_document_uri = None;
+        settings.openapi_nullable_ref = super::settings::NullableRef::Ignored;
         if embedded.is_some() {
             // A standard metaschema conforms to its own draft's metaschema.
             settings.metaschema_check = super::settings::MetaschemaCheck::Skip;

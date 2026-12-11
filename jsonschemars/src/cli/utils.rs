@@ -1,7 +1,10 @@
 use super::stderr::write_stderr_line;
 use super::yaml;
 use json_schema_rs::sanitizers::unique_module_names;
-use json_schema_rs::{Dialect, DialectWarning, JsonSchemaSettings, Schema, resolve_dialect};
+use json_schema_rs::{
+    Dialect, DialectWarning, InputFormat, JsonSchemaSettings, Schema, file_uri, resolve_dialect,
+};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -27,6 +30,19 @@ pub(crate) fn read_schema_from_path(
     path: &Path,
     schema_settings: &JsonSchemaSettings,
 ) -> Result<Schema, String> {
+    // An OpenAPI document's own file URI, so a `$ref` that spells out its file name is local.
+    let settings: Cow<'_, JsonSchemaSettings> = if schema_settings.input_format
+        == InputFormat::OpenApi
+        && path.as_os_str() != "-"
+        && let Some(uri) = path.canonicalize().ok().as_deref().and_then(file_uri)
+    {
+        let mut settings: JsonSchemaSettings = schema_settings.clone();
+        settings.openapi_document_uri = Some(uri);
+        Cow::Owned(settings)
+    } else {
+        Cow::Borrowed(schema_settings)
+    };
+    let schema_settings: &JsonSchemaSettings = &settings;
     let schema: Schema = if path.as_os_str() == "-" {
         read_schema_from_reader(io::stdin(), schema_settings)?
     } else if is_yaml(path) {

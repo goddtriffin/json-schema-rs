@@ -4,8 +4,8 @@
 use crate::settings::{self, MacroSettings, SettingArg};
 use json_schema_rs::sanitizers::{path_stem, unique_module_names};
 use json_schema_rs::{
-    CodeGenBackend, CodeGenInput, FileRetriever, JsonSchemaSettings, Retrieve, RetrieveError,
-    Schema, file_path, file_uri,
+    CodeGenBackend, CodeGenInput, FileRetriever, InputFormat, JsonSchemaSettings, Retrieve,
+    RetrieveError, Schema, file_path, file_uri,
 };
 use proc_macro2::Span;
 use quote::quote;
@@ -150,8 +150,20 @@ fn load_schemas(
             (contents, path_stem(s).to_string(), uri)
         };
 
+        // An OpenAPI document's own file URI, so a `$ref` that spells out its file name is local.
+        let document_settings: JsonSchemaSettings;
+        let parse_settings: &JsonSchemaSettings = match &uri {
+            Some(uri) if json_schema_settings.input_format == InputFormat::OpenApi => {
+                document_settings = JsonSchemaSettings {
+                    openapi_document_uri: Some(uri.clone()),
+                    ..json_schema_settings.clone()
+                };
+                &document_settings
+            }
+            _ => json_schema_settings,
+        };
         // One error per problem, at the literal and with no prefix (DESIGN.md, *Entry points*).
-        match Schema::new_from_str(&json_str, json_schema_settings) {
+        match Schema::new_from_str(&json_str, parse_settings) {
             Ok(schema) => {
                 schemas.push((schema, uri));
                 stems.push((stem, lit.span()));
@@ -521,7 +533,7 @@ mod tests {
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
                  `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
-                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format` or `openapi_schema`"
+                 `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema` or `openapi_nullable_ref`"
                     .to_string(),
                 1,
                 24,

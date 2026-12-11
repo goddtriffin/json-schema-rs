@@ -62,7 +62,7 @@
 //! types several schemas share go in a module `shared`.
 //!
 //! Settings follow the schema literals as `name = value`, one per `CodeGenSettings` and
-//! `JsonSchemaSettings` field except `shared_path` and `header`, named like the builder methods
+//! `JsonSchemaSettings` field except `shared_path`, `header` and `openapi_document_uri`, named like the builder methods
 //! (`crates` for `external_crate`). A flag takes `true` / `false`, an enum its variant name and
 //! `root_name`, `crate_path`, `macro_crate_path` and `openapi_schema` a string. The others take:
 //!
@@ -83,7 +83,8 @@
 //! ```
 //!
 //! `input_format = OpenApi` reads an `OpenAPI` 3.x document (`openapi_schema` names the root
-//! component). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
+//! component; a path input is the document's own URI, `openapi_document_uri`, which is no
+//! setting). The macro reads JSON only: a YAML document (`petstore.yaml`) must be converted to
 //! JSON first.
 //!
 //! A setting left out keeps the builder's default. An unknown setting, an unknown or ill-typed

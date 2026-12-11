@@ -11,8 +11,8 @@ use clap::ArgMatches;
 #[cfg(feature = "linear-regex")]
 use json_schema_rs::RegexEngine;
 use json_schema_rs::{
-    CompiledSchema, CompiledSchemaBuilder, JsonSchemaSettings, Output, OutputFormat, Registry,
-    Schema, ValidationResult, file_uri,
+    CompiledSchema, CompiledSchemaBuilder, InputFormat, JsonSchemaSettings, Output, OutputFormat,
+    Registry, Schema, ValidationResult, file_uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -153,6 +153,13 @@ pub(crate) fn run_validate(
     {
         return Err(no_verdict(
             "--apply-defaults validates one payload, and prints it with its defaults".to_string(),
+        ));
+    }
+    if inputs.schema.is_none() && schema_settings.input_format == InputFormat::OpenApi {
+        // A payload's `$schema` names a document the registry loads, which is JSON Schema.
+        return Err(no_verdict(
+            "--jss-input-format openapi needs --schema: the OpenAPI document to validate against"
+                .to_string(),
         ));
     }
     let (schema, resources): (Option<Document>, Vec<Document>) =

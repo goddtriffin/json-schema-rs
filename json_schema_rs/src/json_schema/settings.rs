@@ -48,6 +48,21 @@ pub enum InputFormat {
     OpenApi,
 }
 
+/// Whether `OpenAPI` 3.0's `nullable: true` allows `null` beside a `$ref`, which the
+/// specification does not define (DESIGN.md, *`OpenAPI` input*).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NullableRef {
+    /// As `OpenAPI` 3.0.3 defines it: `nullable` adds `null` to an explicit `type` only. A `$ref`'s
+    /// siblings are ignored, so `{"$ref": ..., "nullable": true}` does not allow `null`, and
+    /// neither does `{"allOf": [{"$ref": ...}], "nullable": true}`, which has no `type`.
+    #[default]
+    Ignored,
+    /// `nullable: true` beside a `$ref`, or beside an `allOf` that holds only one `$ref`, also
+    /// allows `null`: the schema becomes `{"anyOf": [<schema>, {"type": "null"}]}`. A common
+    /// pattern in `OpenAPI` 3.0 documents, outside the specification.
+    AllowsNull,
+}
+
 /// Settings that affect how JSON Schema definitions are ingested (parsed).
 ///
 /// [`Default`] follows each document's `$schema` (Draft 2020-12 when absent) with no overrides.
@@ -127,6 +142,26 @@ pub struct JsonSchemaSettings {
     /// [`OpenApiError::SchemaWithoutOpenApi`](super::error::OpenApiError::SchemaWithoutOpenApi)
     /// under [`InputFormat::JsonSchema`].
     pub openapi_schema: Option<String>,
+
+    /// Under [`InputFormat::OpenApi`], the absolute URI the document was read from
+    /// (`file:///api/petstore.yaml`), so a `$ref` or `discriminator.mapping` value that spells out
+    /// the document's own name (`petstore.yaml#/components/schemas/Pet`) is read like the
+    /// fragment it holds (`#/components/schemas/Pet`). The CLI, the macro and
+    /// [`Schema::new_from_path`](super::Schema::new_from_path) set it from the file's path.
+    /// `None` (default): only fragment-only references name the document itself. Parsing fails
+    /// with [`OpenApiError::InvalidDocumentUri`](super::error::OpenApiError::InvalidDocumentUri)
+    /// when it is not an absolute URI. Not read under [`InputFormat::JsonSchema`].
+    pub openapi_document_uri: Option<String>,
+
+    /// Under [`InputFormat::OpenApi`] 3.0, whether `nullable: true` beside a `$ref` (or an
+    /// `allOf` of one `$ref`) allows `null`. [`NullableRef::Ignored`] (default) follows the
+    /// specification. Parsing fails with
+    /// [`OpenApiError::NullableRefWithoutOpenApi`](super::error::OpenApiError::NullableRefWithoutOpenApi)
+    /// when it is [`NullableRef::AllowsNull`] under [`InputFormat::JsonSchema`], and with
+    /// [`OpenApiError::NullableRefOutsideOpenApi30`](super::error::OpenApiError::NullableRefOutsideOpenApi30)
+    /// for an `OpenAPI` 3.1 or 3.2 document, which has no `nullable`. A `$ref` to a component
+    /// that already allows `null` is left as written.
+    pub openapi_nullable_ref: NullableRef,
 }
 
 /// Builder for [`JsonSchemaSettings`].
@@ -145,6 +180,8 @@ pub struct JsonSchemaSettingsBuilder {
     metaschema_check: Option<MetaschemaCheck>,
     input_format: Option<InputFormat>,
     openapi_schema: Option<String>,
+    openapi_document_uri: Option<String>,
+    openapi_nullable_ref: Option<NullableRef>,
 }
 
 impl JsonSchemaSettingsBuilder {
@@ -256,6 +293,22 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
+    /// The absolute URI an `OpenAPI` document was read from (see
+    /// [`JsonSchemaSettings::openapi_document_uri`]).
+    #[must_use]
+    pub fn openapi_document_uri(mut self, uri: impl Into<String>) -> Self {
+        self.openapi_document_uri = Some(uri.into());
+        self
+    }
+
+    /// Whether `OpenAPI` 3.0's `nullable: true` beside a `$ref` allows `null` (default:
+    /// [`NullableRef::Ignored`]; see [`JsonSchemaSettings::openapi_nullable_ref`]).
+    #[must_use]
+    pub fn openapi_nullable_ref(mut self, value: NullableRef) -> Self {
+        self.openapi_nullable_ref = Some(value);
+        self
+    }
+
     /// Build the settings. Any option not set uses its per-option default.
     #[must_use]
     pub fn build(self) -> JsonSchemaSettings {
@@ -273,6 +326,8 @@ impl JsonSchemaSettingsBuilder {
             metaschema_check: self.metaschema_check.unwrap_or_default(),
             input_format: self.input_format.unwrap_or_default(),
             openapi_schema: self.openapi_schema,
+            openapi_document_uri: self.openapi_document_uri,
+            openapi_nullable_ref: self.openapi_nullable_ref.unwrap_or_default(),
         }
     }
 }
@@ -360,6 +415,8 @@ impl JsonSchemaSettings {
             metaschema_check: MetaschemaCheck::Skip,
             input_format: InputFormat::JsonSchema,
             openapi_schema: None,
+            openapi_document_uri: None,
+            openapi_nullable_ref: NullableRef::Ignored,
         }
     }
 
@@ -436,7 +493,8 @@ pub(crate) fn resolve_dialect_for_uri(
 #[cfg(test)]
 mod tests {
     use super::{
-        InputFormat, JsonSchemaSettings, MetaschemaCheck, UnknownSchemaUri, resolve_dialect,
+        InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef, UnknownSchemaUri,
+        resolve_dialect,
     };
     use crate::json_schema::SpecVersion;
     use crate::json_schema::dialect::{
@@ -506,6 +564,8 @@ mod tests {
             metaschema_check: MetaschemaCheck::Validate,
             input_format: InputFormat::OpenApi,
             openapi_schema: Some("Pet".to_string()),
+            openapi_document_uri: Some("file:///api/petstore.yaml".to_string()),
+            openapi_nullable_ref: NullableRef::AllowsNull,
         };
         let actual: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -521,6 +581,8 @@ mod tests {
             .metaschema_check(MetaschemaCheck::Validate)
             .input_format(InputFormat::OpenApi)
             .openapi_schema("Pet")
+            .openapi_document_uri("file:///api/petstore.yaml")
+            .openapi_nullable_ref(NullableRef::AllowsNull)
             .build();
         assert_eq!(expected, actual);
     }
