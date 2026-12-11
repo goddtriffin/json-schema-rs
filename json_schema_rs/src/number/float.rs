@@ -75,12 +75,14 @@ pub(crate) fn is_integer(n: &Number, semantics: IntegerSemantics) -> bool {
 }
 
 /// Magnitude below which a whole `f64` converts to `i128` with room to add or subtract one.
+#[cfg(feature = "codegen")]
 const I128_SAFE_F64: f64 = 1_329_227_995_784_915_872_903_807_060_280_344_576.0; // 2^120
 
 /// The least integer that satisfies the lower bound `n`: `⌈n⌉` when inclusive (`minimum`),
 /// `⌊n⌋ + 1` when exclusive (`exclusiveMinimum`). `None` when `n` is an `f64` beyond ±2^120
 /// (beyond every 64-bit integer type).
 #[must_use]
+#[cfg(feature = "codegen")]
 pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
     match Num::from(n) {
         Num::Int(i) => Some(if exclusive { i + 1 } else { i }),
@@ -94,6 +96,7 @@ pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
 /// The greatest integer that satisfies the upper bound `n`: `⌊n⌋` when inclusive (`maximum`),
 /// `⌈n⌉ - 1` when exclusive (`exclusiveMaximum`). `None` when `n` is an `f64` beyond ±2^120.
 #[must_use]
+#[cfg(feature = "codegen")]
 pub(crate) fn integer_upper_bound(n: &Number, exclusive: bool) -> Option<i128> {
     match Num::from(n) {
         Num::Int(i) => Some(if exclusive { i - 1 } else { i }),
@@ -105,6 +108,7 @@ pub(crate) fn integer_upper_bound(n: &Number, exclusive: bool) -> Option<i128> {
 }
 
 /// A whole `f64` as `i128`, or `None` when it is not finite or beyond ±2^120.
+#[cfg(feature = "codegen")]
 fn float_to_i128(whole: f64) -> Option<i128> {
     if whole.is_finite() && whole.abs() < I128_SAFE_F64 {
         #[expect(clippy::cast_possible_truncation)]

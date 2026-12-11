@@ -1,5 +1,6 @@
 //! The settings arguments of `json_schema_to_rust!`. Their syntax: the crate docs.
 
+use crate::derive::one_of;
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, ExclusiveBounds, FormatMode, FormatTypes,
     IntegerSemantics, JsonSchemaSettings, MapType, MetaschemaCheck, ModelNameSource, RefSiblings,
@@ -453,16 +454,6 @@ impl Overrides {
     }
 }
 
-/// `names` as `` `a`, `b` or `c` ``.
-pub(crate) fn one_of(names: &[&str]) -> String {
-    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
-    match quoted.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
-        Some((last, _)) => last.clone(),
-        None => String::new(),
-    }
-}
-
 /// The boolean `value` of setting `setting`.
 fn boolean(setting: &str, value: &SettingValue) -> SynResult<bool> {
     match value {
@@ -646,7 +637,7 @@ fn patches(value: &SettingValue) -> SynResult<BTreeMap<String, TypePatch>> {
         let fields: &[SettingArg] = match group(&entry.value, &format!("the patch for `{name}`")) {
             Ok(fields) => fields,
             Err(error) => {
-                crate::push_error(&mut errors, error);
+                crate::codegen::push_error(&mut errors, error);
                 continue;
             }
         };
@@ -680,11 +671,11 @@ fn patches(value: &SettingValue) -> SynResult<BTreeMap<String, TypePatch>> {
                 ))
             };
             if let Err(error) = result {
-                crate::push_error(&mut errors, error);
+                crate::codegen::push_error(&mut errors, error);
             }
         }
         if out.insert(name.clone(), patch).is_some() {
-            crate::push_error(
+            crate::codegen::push_error(
                 &mut errors,
                 syn::Error::new(
                     entry.name.span(),
@@ -731,7 +722,7 @@ fn replacements(value: &SettingValue) -> SynResult<BTreeMap<String, String>> {
     let mut errors: Option<syn::Error> = None;
     for (name, rust_type) in entries {
         if out.insert(name.to_string(), rust_type.clone()).is_some() {
-            crate::push_error(
+            crate::codegen::push_error(
                 &mut errors,
                 syn::Error::new(
                     name.span(),
@@ -768,7 +759,7 @@ fn crates(value: &SettingValue) -> SynResult<BTreeMap<String, CrateSpec>> {
             Err(message) => Some(message),
         };
         if let Some(message) = error {
-            crate::push_error(&mut errors, syn::Error::new(lit.span(), message));
+            crate::codegen::push_error(&mut errors, syn::Error::new(lit.span(), message));
         }
     }
     match errors {
@@ -910,7 +901,7 @@ pub(crate) fn resolve(args: &[SettingArg]) -> SynResult<MacroSettings> {
             ))
         };
         if let Err(error) = result {
-            crate::push_error(&mut errors, error);
+            crate::codegen::push_error(&mut errors, error);
         }
     }
     match errors {

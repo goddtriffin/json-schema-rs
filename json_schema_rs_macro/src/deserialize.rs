@@ -7,8 +7,7 @@
 //! Why: DESIGN.md, *Struct `Deserialize`*. The attributes it accepts:
 //! [`macro@crate::Deserialize`].
 
-use crate::rename_rule::rename_rule_from_lit;
-use json_schema_rs::sanitizers::RenameRule;
+use crate::rename_rule::{RenameRule, rename_rule_from_lit};
 use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree, token_stream};
 use quote::{ToTokens, format_ident, quote};
 use syn::ext::IdentExt;

@@ -8,6 +8,7 @@ mod compiled;
 pub(crate) mod content;
 mod defaults;
 pub(crate) mod ecma_regex;
+#[cfg(feature = "codegen")]
 mod equivalence;
 mod error;
 mod eval;
@@ -30,7 +31,9 @@ pub use compiled::RegexEngine;
 pub use compiled::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword,
 };
+#[cfg(feature = "codegen")]
 pub(crate) use compiled::{CompiledEntries, NodeId};
+#[cfg(feature = "codegen")]
 pub(crate) use equivalence::validation_classes;
 pub use error::{
     MaskedValidationError, MaskedValidationErrorKind, SchemaError, ValidateError, ValidationError,

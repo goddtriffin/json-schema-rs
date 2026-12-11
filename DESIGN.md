@@ -4242,8 +4242,8 @@ step that reads them. The conversion keeps one JSON copy of the document: the co
 
 | Crate | Role |
 |---|---|
-| `json_schema_rs` | The library: model, registry, validator, codegen, schema generation |
-| `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!`, `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
+| `json_schema_rs` | The library: model, registry, validator, codegen (the default `codegen` feature), schema generation |
+| `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!` (the default `codegen` feature), `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
 | `json_schema_rs_playground`, `json_schema_rs_website` | jsonschemars.com: the playground's core and the server, not published ([Website](#website)) |
@@ -4254,6 +4254,22 @@ code, and a binary's dependencies are package dependencies: `clap` alone would b
 consumer's dependency tree. A separate crate also makes `cargo install jsonschemars` work with no feature
 flags.
 
+**Codegen is a default feature, `codegen`, of the library and of the macro crate**, so a crate that only
+compiles generated code (`jsonschemars generate rust` output) can turn it off. Generated code needs the
+validator and the derives, not codegen. With `codegen` the macro crate depends on the library, since
+`json_schema_to_rust!` runs codegen while compiling, so Cargo builds the macro after the whole library and a
+consumer waits for both in series. Without it the macro crate does not depend on the library at all and the two
+build in parallel; the library also drops `heck` and its codegen modules. The derives need only `RenameRule`
+from the library while expanding, so the macro crate keeps its own copy (`rename_rule.rs`), and a test with
+`codegen` on checks that both give the same names. The cut is a feature, not a separate derive crate: a
+proc-macro crate cannot re-export another's macros, so a third crate would change the paths users and
+generated code write (`json_schema_rs_macro::Deserialize`). `codegen` is on by default so `cargo add` still
+gives everything. The macro crate's features that forward to the library (`uuid`, `chrono`, ...) are weak
+(`json-schema-rs?/uuid`) and do nothing without `codegen`: they matter only for `json_schema_to_rust!`'s
+output. `jsonschemars` and the playground name `codegen` on their dependency, so they keep it however
+features unify. Cargo unifies features across a build, so if anything in a build enables `codegen`, the
+consumer waits for it again: that costs build time, never correctness.
+
 **This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
 `Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
 items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
@@ -4261,7 +4277,13 @@ against the library release it came from. A caret requirement would let a lockfi
 older library and fail to compile. The library depends on none of the others, so crates.io takes them in
 dependency order: library, macro, CLI. A project that depends on both always resolves one version of each, the
 same one; a lockfile or requirement that holds the library at another version fails in resolution, with Cargo
-naming both requirements, rather than in the macro's expansion.
+naming both requirements, rather than in the macro's expansion. Without `codegen` the macro crate does not
+depend on the library, so Cargo cannot enforce the pair, and the README tells such crates to require both at
+`=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
+"<message>");` with its own version and a message the macro builds, since only the macro knows its version: a
+mismatch is one compile error that names the macro's version, the library version it needs and the fix (pin
+both with `=`), instead of errors about missing `#[doc(hidden)]` items. Publish order is
+unchanged, since the macro still depends on the library when `codegen` is on.
 
 **Library crates never touch competitor code.** `json_schema_rs`, `json_schema_rs_macro` and
 `jsonschemars` never depend on, emit, derive or implement a competitor's code. Competitors live only in

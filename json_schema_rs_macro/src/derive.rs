@@ -1,9 +1,7 @@
 //! Derive macro for `ToJsonSchema`: the JSON Schema of a struct or enum as serde deserializes
 //! it, from its shape and its `serde` and `json_schema` attributes.
 
-use crate::rename_rule::rename_rule_from_attrs;
-use crate::settings::one_of;
-use json_schema_rs::sanitizers::RenameRule;
+use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::ext::IdentExt;
@@ -2738,6 +2736,16 @@ fn value_enum_body(
             ..__json_schema_rs::JsonSchema::default()
         }
     })
+}
+
+/// `names` as `` `a`, `b` or `c` ``.
+pub(crate) fn one_of(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]

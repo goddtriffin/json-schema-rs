@@ -30,6 +30,7 @@ const INT_DIGITS: usize = 40;
 
 /// Integer bounds at or beyond 2^120 in magnitude are `None` (beyond every 64-bit integer type),
 /// as in the default build.
+#[cfg(feature = "codegen")]
 const INTEGER_BOUND_LIMIT: u128 = 1 << 120;
 
 /// A JSON number lowered for arithmetic: an integer within `i128`, or any other decimal.
@@ -209,6 +210,7 @@ impl<'a> Decimal<'a> {
     }
 
     /// `(⌊self⌋, ⌈self⌉)` when both fit `i128`.
+    #[cfg(feature = "codegen")]
     fn floor_and_ceil(&self) -> Option<(i128, i128)> {
         if self.exponent >= 0 {
             let whole: i128 = self.whole_i128()?;
@@ -306,6 +308,7 @@ pub(crate) fn is_integer(n: &Number, semantics: IntegerSemantics) -> bool {
 }
 
 /// A bound kept only below 2^120 in magnitude.
+#[cfg(feature = "codegen")]
 fn within_bound_limit(bound: i128) -> Option<i128> {
     (bound.unsigned_abs() < INTEGER_BOUND_LIMIT).then_some(bound)
 }
@@ -314,6 +317,7 @@ fn within_bound_limit(bound: i128) -> Option<i128> {
 /// `⌊n⌋ + 1` when exclusive (`exclusiveMinimum`), exactly. `None` when it is 2^120 or more in
 /// magnitude (beyond every 64-bit integer type).
 #[must_use]
+#[cfg(feature = "codegen")]
 pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
     let bound: i128 = match Num::of(n) {
         Num::Int(i) if exclusive => i.checked_add(1)?,
@@ -334,6 +338,7 @@ pub(crate) fn integer_lower_bound(n: &Number, exclusive: bool) -> Option<i128> {
 /// `⌈n⌉ - 1` when exclusive (`exclusiveMaximum`), exactly. `None` when it is 2^120 or more in
 /// magnitude.
 #[must_use]
+#[cfg(feature = "codegen")]
 pub(crate) fn integer_upper_bound(n: &Number, exclusive: bool) -> Option<i128> {
     let bound: i128 = match Num::of(n) {
         Num::Int(i) if exclusive => i.checked_sub(1)?,
