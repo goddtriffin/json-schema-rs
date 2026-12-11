@@ -542,9 +542,14 @@ pub(crate) struct Union {
 /// (`const`, or an `enum` of strings), with no string shared by two branches. An object whose
 /// value there is one of those strings can pass only the branch that pins it: every other branch
 /// fails its `properties` or its `type` (a `{"type": "null"}` branch of a nullable union).
+///
+/// Without a property, every branch pins the instance itself to its own strings (a union of
+/// `{"enum": ["always"]}`, `{"enum": ["avoid"]}`): a string instance can pass only the branch
+/// that lists it, and any other instance passes none.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Discriminator {
-    pub(crate) property: Box<str>,
+    /// The property that holds the tag; `None` when the tag is the instance itself.
+    pub(crate) property: Option<Box<str>>,
     /// Each pinned string and its branch, sorted by string.
     pub(crate) values: Box<[(Box<str>, u32)]>,
 }
@@ -559,11 +564,19 @@ impl Union {
 }
 
 impl Discriminator {
-    /// The branch `object` can pass, by its value of the discriminator's property.
-    pub(crate) fn pick<I: Instance>(&self, object: &I::Object) -> Pick {
-        let Some(InstanceRef::String(value)) = object.get(&self.property).map(Instance::view)
-        else {
-            return Pick::Undecided;
+    /// The branch `instance` can pass, by its value of the discriminator's property, or by its
+    /// own value when the discriminator has no property.
+    pub(crate) fn pick<I: Instance>(&self, instance: &I) -> Pick {
+        let value: &str = match (&self.property, instance.view()) {
+            (Some(property), InstanceRef::Object(object)) => {
+                match object.get(property).map(Instance::view) {
+                    Some(InstanceRef::String(value)) => value,
+                    _ => return Pick::Undecided,
+                }
+            }
+            (Some(_), _) => return Pick::Undecided,
+            (None, InstanceRef::String(value)) => value,
+            (None, _) => return Pick::NoBranch,
         };
         match self
             .values
@@ -580,7 +593,8 @@ impl Discriminator {
 pub(crate) enum Pick {
     /// Only this branch can pass.
     Branch(usize),
-    /// No branch can pass: the value is a string no branch pins.
+    /// No branch can pass: the value is a string no branch pins, or the instance itself is the
+    /// tag and is not a string.
     NoBranch,
     /// Every branch can: the instance is not an object, or the property is absent or not a
     /// string.
@@ -1527,11 +1541,35 @@ impl CompiledSchema {
                 .map(|(string, branch)| (Box::from(string), branch))
                 .collect();
             return Some(Discriminator {
-                property: property.into(),
+                property: Some(property.into()),
                 values,
             });
         }
-        None
+        self.own_discriminator(branches)
+    }
+
+    /// The discriminator of `branches` when each pins the instance itself to its own strings,
+    /// with no string pinned by two branches (see [`Discriminator`]).
+    fn own_discriminator(&self, branches: &[NodeId]) -> Option<Discriminator> {
+        if branches.len() < 2 {
+            return None;
+        }
+        let mut values: BTreeMap<&str, u32> = BTreeMap::new();
+        for (branch, node) in branches.iter().enumerate() {
+            let branch: u32 = u32::try_from(branch).ok()?;
+            for string in self.pinned_strings(*node)? {
+                if values.insert(string, branch).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(Discriminator {
+            property: None,
+            values: values
+                .into_iter()
+                .map(|(string, branch)| (Box::from(string), branch))
+                .collect(),
+        })
     }
 
     /// Whether `node` rejects every object by its own `type` (or is `false`).
@@ -3309,11 +3347,11 @@ mod tests {
             .iter()
             .find_map(|keyword| match keyword {
                 Keyword::AnyOf(union) | Keyword::OneOf(union) => {
-                    union.discriminator.as_ref().map(|d| {
-                        (
-                            d.property.to_string(),
+                    union.discriminator.as_ref().and_then(|d| {
+                        Some((
+                            d.property.as_deref()?.to_string(),
                             d.values.iter().map(|(s, b)| (s.to_string(), *b)).collect(),
-                        )
+                        ))
                     })
                 }
                 _ => None,
@@ -3403,6 +3441,58 @@ mod tests {
         let actual: Option<(String, Vec<(String, u32)>)> = discriminator_of(&json!({"oneOf": [
             {"properties": {"kind": {"const": 1}}},
             {"properties": {"kind": {"const": 2}}}
+        ]}));
+        assert_eq!(expected, actual);
+    }
+
+    /// The pinned strings of the first `anyOf` / `oneOf` in `schema`'s root, when its branches
+    /// pin the instance itself.
+    fn own_discriminator_of(schema: &Value) -> Option<Vec<(String, u32)>> {
+        let compiled: CompiledSchema = compile(schema);
+        compiled
+            .node(compiled.root)
+            .keywords
+            .iter()
+            .find_map(|keyword| match keyword {
+                Keyword::AnyOf(union) | Keyword::OneOf(union) => union
+                    .discriminator
+                    .as_ref()
+                    .filter(|d| d.property.is_none())
+                    .map(|d| d.values.iter().map(|(s, b)| (s.to_string(), *b)).collect()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn union_of_string_enums_is_discriminated_by_the_instance() {
+        let expected: Option<Vec<(String, u32)>> = Some(vec![
+            ("always".to_string(), 0),
+            ("avoid".to_string(), 1),
+            ("never".to_string(), 1),
+        ]);
+        let actual: Option<Vec<(String, u32)>> = own_discriminator_of(&json!({"oneOf": [
+            {"enum": ["always"], "description": "a"},
+            {"enum": ["avoid", "never"]}
+        ]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_of_string_enums_sharing_a_string_has_no_discriminator() {
+        let expected: Option<Vec<(String, u32)>> = None;
+        let actual: Option<Vec<(String, u32)>> = own_discriminator_of(&json!({"anyOf": [
+            {"enum": ["a", "b"]},
+            {"const": "b"}
+        ]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_with_an_unpinned_branch_is_not_discriminated_by_the_instance() {
+        let expected: Option<Vec<(String, u32)>> = None;
+        let actual: Option<Vec<(String, u32)>> = own_discriminator_of(&json!({"anyOf": [
+            {"enum": ["a"]},
+            {"type": "string"}
         ]}));
         assert_eq!(expected, actual);
     }

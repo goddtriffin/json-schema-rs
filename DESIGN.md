@@ -860,6 +860,11 @@ Spec: [2020-12 core §10.2.1.2](https://json-schema.org/draft/2020-12/draft-bhut
   of evaluating every branch. When the picked branch fails, or no branch pins the string, the verdict mode
   answers `false` at once and the collect mode evaluates every branch as usual, so errors never change;
   without the property (or with a non-string value) every branch is evaluated.
+  Without such a property, a union whose every branch pins the instance itself to strings no other branch
+  pins (`{"enum": ["always"]}`, `{"enum": ["avoid"]}`, on the branch node itself) is discriminated by the
+  instance: a string picks the one branch that lists it, and any other instance passes no branch, with the
+  same fallbacks. Why: unions of single-value enums are common in config schemas, and each one otherwise
+  evaluated every branch in full.
 
 **Codegen: unions.** `anyOf` and `oneOf` lower the same way, in this order:
 
@@ -2319,7 +2324,10 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   sorting and deduplicating the strings, and indexing one-value lists, which slowed compile on schemas with
   many small enums more than the lookups saved.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
-  bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer.
+  bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
+  integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not
+  `f64::fract`, which on the baseline x86-64 target calls `trunc` through the dynamic linker, and which the
+  compiler hoisted into every `type` check of a number, `u64` and `i64` ones included.
 
 ### Recursion and in-place loops
 

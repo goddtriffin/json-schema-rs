@@ -5617,6 +5617,109 @@ fn discriminated_any_of_through_refs_accepts_the_picked_branch() {
     assert_eq!(expected, actual);
 }
 
+/// A union of single-string enums: the instance itself is the tag.
+const PARENS: &str = r#"{"oneOf":[{"enum":["always"],"description":"a"},{"const":"avoid"}]}"#;
+
+fn not_in_enum_at(
+    keyword_location: &str,
+    invalid_value: &str,
+    allowed: &[&str],
+) -> ValidationError {
+    ValidationError::new(
+        ValidationErrorKind::NotInEnum {
+            invalid_value: invalid_value.to_string(),
+            allowed: allowed.iter().map(|s| (*s).to_string()).collect(),
+        },
+        root(),
+        kl(keyword_location),
+    )
+}
+
+#[test]
+fn union_discriminated_by_the_instance_accepts_each_listed_string() {
+    let expected: (ValidationResult, ValidationResult) = (Ok(()), Ok(()));
+    let actual: (ValidationResult, ValidationResult) = (
+        validate_usable(&schema(PARENS), &json!("always")),
+        validate_usable(&schema(PARENS), &json!("avoid")),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_discriminated_by_the_instance_reports_every_branch_for_an_unlisted_string() {
+    let expected: ValidationResult = Err(vec![no_subschema_matched(
+        "",
+        "/oneOf",
+        2,
+        vec![
+            not_in_enum_at("/oneOf/0/enum", "\"never\"", &["\"always\""]),
+            not_const("", "/oneOf/1/const", "\"avoid\"", "\"never\""),
+        ],
+    )]);
+    let actual: ValidationResult = validate_usable(&schema(PARENS), &json!("never"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_discriminated_by_the_instance_reports_every_branch_for_a_non_string() {
+    let expected: ValidationResult = Err(vec![no_subschema_matched(
+        "",
+        "/oneOf",
+        2,
+        vec![
+            not_in_enum_at("/oneOf/0/enum", "1", &["\"always\""]),
+            not_const("", "/oneOf/1/const", "\"avoid\"", "1"),
+        ],
+    )]);
+    let actual: ValidationResult = validate_usable(&schema(PARENS), &json!(1));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_discriminated_by_the_instance_matches_the_undiscriminated_union() {
+    // Wrapping each branch in `allOf` keeps its meaning but hides its pinned strings, so the
+    // second schema evaluates every branch. Both modes must give the same verdict per instance.
+    let discriminated: &str = r#"{"oneOf":[{"enum":["a","b"]},{"enum":["c"]}]}"#;
+    let undiscriminated: &str =
+        r#"{"oneOf":[{"allOf":[{"enum":["a","b"]}]},{"allOf":[{"enum":["c"]}]}]}"#;
+    let instances: [Value; 7] = [
+        json!("a"),
+        json!("b"),
+        json!("c"),
+        json!("d"),
+        json!(1),
+        json!(null),
+        json!({"a": 1}),
+    ];
+    let versions: [SpecVersion; 5] = [
+        SpecVersion::Draft04,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+    let verdicts = |json: &str| -> Vec<(bool, bool)> {
+        versions
+            .iter()
+            .flat_map(|version| {
+                let compiled: CompiledSchema = compile(&schema_in(json, *version));
+                instances
+                    .iter()
+                    .map(|instance| {
+                        (
+                            compiled.is_valid(instance),
+                            compiled.validate(instance).is_ok(),
+                        )
+                    })
+                    .collect::<Vec<(bool, bool)>>()
+            })
+            .collect()
+    };
+    let expected: Vec<(bool, bool)> = verdicts(undiscriminated);
+    let actual: Vec<(bool, bool)> = verdicts(discriminated);
+    assert_eq!(expected, actual);
+}
+
 // --- Custom keywords ---
 
 /// `"maxDecimals": n`: a number has at most `n` digits after the decimal point.
