@@ -17,8 +17,12 @@
 //! `type`-array union: it buffers the value once as a [`serde_json::Value`] and tries each
 //! variant from it, where serde's `#[serde(untagged)]` derive buffers through `Content`.
 //!
-//! Neither path buffers through `Content`, where no typed number deserializes with
-//! `serde_json/arbitrary_precision` on (DESIGN.md, *Arbitrary precision*). Both accept and reject
+//! [`deserialize_tagged!`](crate::deserialize_tagged) is the `Deserialize` of a union a
+//! `discriminator` tags: it buffers a [`serde_json::Value`] too and reads the variant its tag
+//! names.
+//!
+//! None of these paths buffers through `Content`, where no typed number deserializes with
+//! `serde_json/arbitrary_precision` on (DESIGN.md, *Arbitrary precision*). The first two accept and reject
 //! what serde's derive does, with its error messages, except that a struct reads only from a JSON
 //! object (serde's derive also reads one from an array, positionally, which no object schema
 //! allows).
@@ -86,6 +90,111 @@ macro_rules! deserialize_untagged {
         let read: Result<$ty, ::serde_json::Error> = $with($value);
         read
     }};
+}
+
+/// The `Deserialize` of a generated union read by its `discriminator` (codegen's
+/// `Discriminators::Tagged`): the value is read once into a [`serde_json::Value`], its tag
+/// property picks the variant, and only that variant's type is read (with the tag, which the
+/// variant's struct declares). A tag no variant lists, or a missing one, is an error, unless a
+/// variant is the default (OAS 3.2 `defaultMapping`), which reads it instead.
+///
+/// `json_schema_rs::deserialize_tagged!(Name, "tag", { "a" | "b" => Variant(Type), ... })`,
+/// optionally followed by `, default = Variant(Type)`:
+///
+/// ```
+/// #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// pub struct Cat {
+///     #[serde(rename = "petType")]
+///     pub pet_type: String,
+///     pub name: Option<String>,
+/// }
+///
+/// #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// pub struct Dog {
+///     #[serde(rename = "petType")]
+///     pub pet_type: String,
+///     pub bark: Option<bool>,
+/// }
+///
+/// #[derive(Debug, PartialEq, serde::Serialize)]
+/// #[serde(untagged)]
+/// pub enum Pet {
+///     Cat(Cat),
+///     Dog(Dog),
+/// }
+///
+/// json_schema_rs::deserialize_tagged!(Pet, "petType", { "cat" => Cat(Cat), "dog" => Dog(Dog) });
+///
+/// // `Cat` would also read this value: the tag picks `Dog`.
+/// let pet: Pet = serde_json::from_str(r#"{"petType": "dog"}"#).unwrap();
+/// assert_eq!(pet, Pet::Dog(Dog { pet_type: "dog".to_string(), bark: None }));
+/// assert!(serde_json::from_str::<Pet>(r#"{"petType": "cow"}"#).is_err());
+/// assert!(serde_json::from_str::<Pet>(r#"{"name": "Tom"}"#).is_err());
+/// ```
+#[macro_export]
+macro_rules! deserialize_tagged {
+    (
+        $name:ident, $tag:literal,
+        { $( $($value:literal)|+ => $variant:ident ( $ty:ty ) ),+ $(,)? } $(,)?
+    ) => {
+        // A deprecated type or field is still read (as serde's derive does).
+        #[allow(deprecated)]
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+                const TAGS: &[&str] = &[$($($value),+),+];
+                let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
+                let tag: ::core::option::Option<&::serde_json::Value> = value.get($tag);
+                let present: bool = tag.is_some();
+                let tag: ::core::option::Option<::std::string::String> =
+                    tag.and_then(::serde_json::Value::as_str).map(::std::borrow::ToOwned::to_owned);
+                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                    $(
+                        ::core::option::Option::Some($($value)|+) => {
+                            <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)
+                        }
+                    )+
+                    ::core::option::Option::Some(other) => Err(
+                        <::serde_json::Error as ::serde::de::Error>::unknown_variant(other, TAGS),
+                    ),
+                    ::core::option::Option::None if present => Err(
+                        <::serde_json::Error as ::serde::de::Error>::custom(concat!(
+                            "invalid type: the tag `", $tag, "` is not a string"
+                        )),
+                    ),
+                    ::core::option::Option::None => Err(
+                        <::serde_json::Error as ::serde::de::Error>::missing_field($tag),
+                    ),
+                };
+                read.map_err(::serde::de::Error::custom)
+            }
+        }
+    };
+    (
+        $name:ident, $tag:literal,
+        { $( $($value:literal)|+ => $variant:ident ( $ty:ty ) ),+ $(,)? },
+        default = $default:ident ( $default_ty:ty ) $(,)?
+    ) => {
+        // A deprecated type or field is still read (as serde's derive does).
+        #[allow(deprecated)]
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<__D: ::serde::Deserializer<'de>>(deserializer: __D) -> Result<Self, __D::Error> {
+                let value: ::serde_json::Value = <::serde_json::Value as ::serde::Deserialize>::deserialize(deserializer)?;
+                let tag: ::core::option::Option<::std::string::String> = value
+                    .get($tag)
+                    .and_then(::serde_json::Value::as_str)
+                    .map(::std::borrow::ToOwned::to_owned);
+                let read: Result<Self, ::serde_json::Error> = match tag.as_deref() {
+                    $(
+                        ::core::option::Option::Some($($value)|+) => {
+                            <$ty as ::serde::Deserialize>::deserialize(value).map(Self::$variant)
+                        }
+                    )+
+                    _ => <$default_ty as ::serde::Deserialize>::deserialize(value).map(Self::$default),
+                };
+                read.map_err(::serde::de::Error::custom)
+            }
+        }
+    };
 }
 
 /// Lets a struct deriving `json_schema_rs_macro::Deserialize` hold the generated type `Name`

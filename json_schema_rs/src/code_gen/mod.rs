@@ -23,9 +23,9 @@ pub use error::{CodeGenError, CodeGenResult};
 pub use input::CodeGenInput;
 pub use rust_backend::{RustBackend, generate_rust};
 pub use settings::{
-    CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, FormatTypes,
-    MapType, ModelNameSource, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates,
-    UnknownProperties, Visibility,
+    CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, Discriminators,
+    FormatTypes, MapType, ModelNameSource, TypeConversion, TypePatch, UniqueItemsType,
+    UnknownCrates, UnknownProperties, Visibility,
 };
 
 /// Output of Rust code generation: optional shared buffer plus one buffer per input schema.

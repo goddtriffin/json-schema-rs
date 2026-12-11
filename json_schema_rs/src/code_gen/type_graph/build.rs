@@ -19,7 +19,8 @@ use super::{
     TypeNode, UnionKind, UnionNode, ValidationTarget, Variant,
 };
 use crate::code_gen::settings::{
-    CodeGenSettings, CrateVersion, FormatTypes, ModelNameSource, UnknownCrates, UnknownProperties,
+    CodeGenSettings, CrateVersion, Discriminators, FormatTypes, ModelNameSource, UnknownCrates,
+    UnknownProperties,
 };
 use crate::code_gen::{CodeGenError, CodeGenResult};
 use crate::json_pointer::JsonPointer;
@@ -1422,11 +1423,14 @@ impl<'r> Builder<'_, 'r> {
                     title: None,
                     is_ref: false,
                     branches: Vec::new(),
+                    tag_values: Vec::new(),
+                    tag_default: false,
                 });
             }
             return Ok(TypeNode::Union(UnionNode {
                 kind: UnionKind::TypeArray,
                 variants,
+                tag: None,
                 annotations,
             }));
         }
@@ -1790,28 +1794,14 @@ impl<'r> Builder<'_, 'r> {
             UnionKind::OneOf | UnionKind::TypeArray => "oneOf",
         };
         let base_pointer: String = pointer_push(&owner_conjunct.pointer, keyword);
-        let mut branch_conjuncts: Vec<Option<Conjunct<'r>>> = Vec::new();
-        for (i, branch) in branches.iter().enumerate() {
-            branch_conjuncts.push(match branch {
-                Schema::Bool(false) => None,
-                Schema::Bool(true) => Some(Conjunct {
-                    schema: empty_schema(),
-                    scope: owner_conjunct.scope,
-                    pointer: pointer_push(&base_pointer, &i.to_string()),
-                    skip: 0,
-                }),
-                Schema::Object(b) => Some(Conjunct {
-                    schema: b,
-                    scope: self.registry.enter(owner_conjunct.scope, b),
-                    pointer: pointer_push(&base_pointer, &i.to_string()),
-                    skip: 0,
-                }),
-            });
-        }
-        let live: Vec<(usize, Conjunct<'r>)> = branch_conjuncts
-            .into_iter()
+        let tags: Option<DiscriminatorTags> = self.union_tags(owner_conjunct, branches);
+        let live: Vec<(usize, Conjunct<'r>)> = branches
+            .iter()
             .enumerate()
-            .filter_map(|(i, c)| c.map(|c| (i, c)))
+            .filter_map(|(i, branch)| {
+                self.branch_conjunct(owner_conjunct, &base_pointer, i, branch)
+                    .map(|c| (i, c))
+            })
             .collect();
         // `anyOf` / `oneOf` with `null` branches and others: an optional value of the others.
         let nulls: Vec<bool> = live
@@ -1820,7 +1810,16 @@ impl<'r> Builder<'_, 'r> {
             .collect::<CodeGenResult<Vec<bool>>>()?;
         let others: usize = nulls.iter().filter(|null| !**null).count();
         if others == 0 || others == live.len() {
-            return self.union_of(flat, mask, context, kind, &carried, live, annotations);
+            return self.union_of(
+                flat,
+                mask,
+                context,
+                kind,
+                &carried,
+                live,
+                tags.as_ref(),
+                annotations,
+            );
         }
         let rest: Vec<(usize, Conjunct<'r>)> = live
             .into_iter()
@@ -1851,6 +1850,7 @@ impl<'r> Builder<'_, 'r> {
             kind,
             &carried,
             rest,
+            tags.as_ref(),
             annotations,
         )?;
         let id: TypeId = self.graph.push(inner);
@@ -1869,6 +1869,47 @@ impl<'r> Builder<'_, 'r> {
         Ok(TypeNode::Option(id))
     }
 
+    /// The conjunct of a union's branch `i` (at `base_pointer`/`i`); `None` for a `false` branch.
+    fn branch_conjunct(
+        &self,
+        owner: &Conjunct<'r>,
+        base_pointer: &str,
+        i: usize,
+        branch: &'r Schema,
+    ) -> Option<Conjunct<'r>> {
+        let pointer: String = pointer_push(base_pointer, &i.to_string());
+        match branch {
+            Schema::Bool(false) => None,
+            Schema::Bool(true) => Some(Conjunct {
+                schema: empty_schema(),
+                scope: owner.scope,
+                pointer,
+                skip: 0,
+            }),
+            Schema::Object(b) => Some(Conjunct {
+                schema: b,
+                scope: self.registry.enter(owner.scope, b),
+                pointer,
+                skip: 0,
+            }),
+        }
+    }
+
+    /// The union's discriminator tags, read only under `Discriminators::Tagged` without
+    /// self-validation (a self-validating union already picks the branch the spec accepts).
+    fn union_tags(
+        &self,
+        owner: &Conjunct<'r>,
+        branches: &'r [Schema],
+    ) -> Option<DiscriminatorTags> {
+        if self.settings.discriminators == Discriminators::Tagged && !self.settings.self_validating
+        {
+            self.discriminator_tags(owner, branches)
+        } else {
+            None
+        }
+    }
+
     /// The union of `live` (branch index, conjunct), each with the `carried` conjuncts.
     #[expect(clippy::too_many_arguments)]
     fn union_of(
@@ -1879,6 +1920,7 @@ impl<'r> Builder<'_, 'r> {
         kind: UnionKind,
         carried: &[Conjunct<'r>],
         live: Vec<(usize, Conjunct<'r>)>,
+        tags: Option<&DiscriminatorTags>,
         annotations: Annotations,
     ) -> CodeGenResult<TypeNode> {
         // Branches that are sets of strings (`enum` / `const`) become one string enum with all
@@ -1941,6 +1983,8 @@ impl<'r> Builder<'_, 'r> {
                     title: None,
                     is_ref: false,
                     branches: std::mem::take(&mut merged),
+                    tag_values: Vec::new(),
+                    tag_default: false,
                 });
                 continue;
             }
@@ -1967,18 +2011,126 @@ impl<'r> Builder<'_, 'r> {
                     is_root: false,
                 },
             )?;
+            let (tag_values, tag_default): (Vec<String>, bool) = DiscriminatorTags::of(tags, i);
             variants.push(Variant {
                 ty,
                 title,
                 is_ref,
                 branches: Vec::new(),
+                tag_values,
+                tag_default,
             });
         }
         Ok(TypeNode::Union(UnionNode {
             kind,
             variants,
+            tag: tags.map(|tags| tags.property.clone()),
             annotations,
         }))
+    }
+
+    /// The tag values of `branches` (the owner's `oneOf` / `anyOf`) from the owner's
+    /// `discriminator`, when it gives every branch at least one: a string `propertyName`, every
+    /// branch a `$ref`, each `mapping` value (a reference) naming one of the branches' targets,
+    /// a branch no `mapping` value names taking its target's `$defs` / `definitions` /
+    /// `components/schemas` key (the implicit mapping), no value naming two branches, and a
+    /// `defaultMapping`, when present, naming one of the branches. `None` otherwise: the union
+    /// stays untagged.
+    fn discriminator_tags(
+        &self,
+        owner: &Conjunct<'r>,
+        branches: &'r [Schema],
+    ) -> Option<DiscriminatorTags> {
+        let Some(Value::Object(discriminator)) = owner.schema.extensions.get("discriminator")
+        else {
+            return None;
+        };
+        let Some(Value::String(property)) = discriminator.get("propertyName") else {
+            return None;
+        };
+        // Each branch's `$ref` string and target (its address and location).
+        let mut targets: Vec<(&'r str, *const JsonSchema, &'r [String])> = Vec::new();
+        for branch in branches {
+            let Schema::Object(branch) = branch else {
+                return None;
+            };
+            let reference: &'r str = branch.ref_.as_deref()?;
+            let scope: Scope = self.registry.enter(owner.scope, branch);
+            let (target, pointer) = self.reference_target(scope, reference)?;
+            targets.push((reference, target, pointer));
+        }
+        // The branch a mapping value (a reference) names: one whose `$ref` is written the same,
+        // else one whose target the value resolves to.
+        let branch_of = |value: &str| -> Option<usize> {
+            if let Some(index) = targets
+                .iter()
+                .position(|(reference, _, _)| *reference == value)
+            {
+                return Some(index);
+            }
+            let (target, _) = self.reference_target(owner.scope, value)?;
+            targets
+                .iter()
+                .position(|(_, other, _)| std::ptr::eq(*other, target))
+        };
+        let mut values: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
+        match discriminator.get("mapping") {
+            None => {}
+            Some(Value::Object(mapping)) => {
+                for (value, reference) in mapping {
+                    let Value::String(reference) = reference else {
+                        return None;
+                    };
+                    values[branch_of(reference)?].push(value.clone());
+                }
+            }
+            Some(_) => return None,
+        }
+        for (branch_values, (_, _, pointer)) in values.iter_mut().zip(&targets) {
+            if branch_values.is_empty() {
+                let name: &String = match *pointer {
+                    [container, name] if container == "$defs" || container == "definitions" => name,
+                    [components, schemas, name]
+                        if components == "components" && schemas == "schemas" =>
+                    {
+                        name
+                    }
+                    _ => return None,
+                };
+                branch_values.push(name.clone());
+            }
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        if !values.iter().flatten().all(|value| seen.insert(value)) {
+            return None;
+        }
+        let default: Option<usize> = match discriminator.get("defaultMapping") {
+            None => None,
+            Some(Value::String(reference)) => Some(branch_of(reference)?),
+            Some(_) => return None,
+        };
+        Some(DiscriminatorTags {
+            property: property.clone(),
+            branches: values
+                .into_iter()
+                .enumerate()
+                .map(|(i, values)| (values, default == Some(i)))
+                .collect(),
+        })
+    }
+
+    /// The address and location of the object schema `reference` resolves to from `scope`;
+    /// `None` when it does not resolve or is a boolean schema.
+    fn reference_target(
+        &self,
+        scope: Scope,
+        reference: &str,
+    ) -> Option<(*const JsonSchema, &'r [String])> {
+        let resolved = self.registry.resolve(scope, reference).ok()?;
+        match resolved.schema {
+            SchemaRef::Object(target) => Some((std::ptr::from_ref(target), resolved.pointer)),
+            SchemaRef::Bool(_) => None,
+        }
     }
 
     /// Per branch, its values when the branch (with the carried conjuncts) is a string `enum` /
@@ -2103,6 +2255,24 @@ fn definition_name(pointer: &str) -> Option<String> {
     tokens.next()?;
     (container == "$defs" || container == "definitions")
         .then(|| key.replace("~1", "/").replace("~0", "~"))
+}
+
+/// A union's `discriminator` read as a tag ([`Discriminators::Tagged`]).
+struct DiscriminatorTags {
+    /// The `propertyName`.
+    property: String,
+    /// Per branch (by index in `oneOf` / `anyOf`), its tag values and whether it is the
+    /// `defaultMapping`.
+    branches: Vec<(Vec<String>, bool)>,
+}
+
+impl DiscriminatorTags {
+    /// Branch `i`'s tag values and whether it is the `defaultMapping` (none without tags).
+    fn of(tags: Option<&Self>, i: usize) -> (Vec<String>, bool) {
+        tags.and_then(|tags| tags.branches.get(i))
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// A pattern matching where both `a` and `b` match (`pattern` is a search, not anchored, so

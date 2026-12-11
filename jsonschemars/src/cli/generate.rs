@@ -8,8 +8,8 @@ use super::utils::{
 };
 use clap::ArgMatches;
 use json_schema_rs::{
-    CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, FormatTypes,
-    JsonSchemaSettings, MapType, ModelNameSource, Schema, TypePatch, UniqueItemsType,
+    CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
+    FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, Schema, TypePatch, UniqueItemsType,
     UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
 };
 use std::collections::BTreeMap;
@@ -207,6 +207,12 @@ fn type_customizations(
     matches: &ArgMatches,
 ) -> Result<CodeGenSettingsBuilder, String> {
     let flag = |name: &str| matches.get_one::<String>(name).map(String::as_str);
+    if let Some(mode) = flag("cgs-discriminators") {
+        b = b.discriminators(match mode {
+            "tagged" => Discriminators::Tagged,
+            _ => Discriminators::Ignored,
+        });
+    }
     let many = |name: &str| -> Vec<String> {
         matches
             .get_many::<String>(name)

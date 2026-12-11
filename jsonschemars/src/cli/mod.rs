@@ -413,6 +413,13 @@ pub fn run() {
                         .help("Codegen Settings: when a format with a Rust type gets it (uuid: uuid::Uuid with the `uuid` feature; date-time / date: chrono types with the `chrono` feature; ipv4 / ipv6: std::net): typed = always, even where 2019-09 / 2020-12 only annotate formats (a deliberate divergence); follow-dialect = only where the dialect asserts the format, else String (default: typed)"),
                 )
                 .arg(
+                    Arg::new("cgs-discriminators")
+                        .long("cgs-discriminators")
+                        .value_name("MODE")
+                        .value_parser(["ignored", "tagged"])
+                        .help("Codegen Settings: what an OpenAPI `discriminator` beside a oneOf / anyOf of $refs does: ignored = nothing; tagged = with --cgs-self-validating false, the tag property picks the variant a union deserializes (mapping, else the component name; defaultMapping for a missing or unmapped tag) when every variant's struct declares the tag as a required string (default: ignored)"),
+                )
+                .arg(
                     Arg::new("cgs-derive")
                         .long("cgs-derive")
                         .value_name("PATH")

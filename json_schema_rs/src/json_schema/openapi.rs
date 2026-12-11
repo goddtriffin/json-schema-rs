@@ -660,6 +660,14 @@ impl Rewrite {
                     && !self.references_null_component(map, base.map(|index| &bases[index]));
                 apply_nullable(map, wrap_reference);
             }
+            // OAS 3.1 §4.8.24.5: a Schema Object may name the OAS dialect in `$schema`; it is
+            // Draft 2020-12 with the OAS vocabulary's annotations, which strict parsing accepts.
+            if self.schema_object == SchemaObject::Draft202012
+                && let Some(Value::String(uri)) = map.get_mut("$schema")
+                && uri.starts_with(OPENAPI_DIALECT_PREFIX)
+            {
+                *uri = DRAFT_2020_12_URI.to_string();
+            }
             // Draft 4 ignores an `id` beside `$ref`, as it ignores every sibling.
             let ignores_id: bool =
                 self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
@@ -1029,6 +1037,53 @@ mod tests {
             "openapi": "3.1.0",
             "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
         }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_openapi_dialect_reads_as_2020_12() {
+        let expected: Value = json!({
+            "$id": "https://example.com/pet",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+        });
+        let actual: Value = convert(json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"Pet": {
+                "$id": "https://example.com/pet",
+                "$schema": "https://spec.openapis.org/oas/3.1/dialect/base",
+                "type": "object",
+            }}},
+        }))["$defs"]["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nested_openapi_dialect_reads_as_2020_12() {
+        let expected: Value = json!("https://json-schema.org/draft/2020-12/schema");
+        let actual: Value = convert(json!({
+            "openapi": "3.2.0",
+            "components": {"schemas": {"Pet": {"properties": {"tag": {
+                "$id": "https://example.com/tag",
+                "$schema": "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
+            }}}}},
+        }))["$defs"]["Pet"]["properties"]["tag"]["$schema"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn component_json_schema_dialect_is_kept() {
+        let expected: Value = json!("http://json-schema.org/draft-07/schema#");
+        let actual: Value = convert(json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"Pet": {
+                "$id": "https://example.com/pet",
+                "$schema": "http://json-schema.org/draft-07/schema#",
+            }}},
+        }))["$defs"]["Pet"]["$schema"]
+            .clone();
         assert_eq!(expected, actual);
     }
 
