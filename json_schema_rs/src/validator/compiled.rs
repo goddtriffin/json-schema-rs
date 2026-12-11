@@ -1506,8 +1506,10 @@ impl CompiledSchema {
             .enumerate()
             .filter(|(_, node)| !self.rejects_objects(*node))
             .collect();
+        // With fewer than two branches open to objects, no property can tell them apart; the
+        // instance itself still can (`{"type": "string", "enum": [...]}` branches).
         let [(_, first), _, ..] = open.as_slice() else {
-            return None;
+            return self.own_discriminator(branches);
         };
         let mut candidates: Vec<&str> = Vec::new();
         self.in_place_closure(*first, |node| {

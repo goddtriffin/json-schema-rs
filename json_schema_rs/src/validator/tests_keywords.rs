@@ -3,6 +3,7 @@
 //! `format` and content modes, error `Display` text and compile errors.
 
 use super::ValidationErrorKind;
+use super::compiled::Keyword;
 use super::eval::DEPTH_LIMIT;
 use super::{
     CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder, CustomKeyword, SchemaError,
@@ -5675,14 +5676,80 @@ fn union_discriminated_by_the_instance_reports_every_branch_for_a_non_string() {
     assert_eq!(expected, actual);
 }
 
+/// `compiled` with every `anyOf` / `oneOf` discriminator removed, so each union evaluates every
+/// branch: the slow path the discriminator must agree with.
+fn without_discriminators(mut compiled: CompiledSchema) -> CompiledSchema {
+    for node in &mut compiled.nodes {
+        for keyword in &mut node.keywords {
+            if let Keyword::AnyOf(union) | Keyword::OneOf(union) = keyword {
+                union.discriminator = None;
+            }
+        }
+    }
+    compiled
+}
+
+/// Whether the root of `compiled` has an `anyOf` / `oneOf` with a discriminator.
+fn root_union_is_discriminated(compiled: &CompiledSchema) -> bool {
+    compiled
+        .node(compiled.root)
+        .keywords
+        .iter()
+        .any(|keyword| match keyword {
+            Keyword::AnyOf(union) | Keyword::OneOf(union) => union.discriminator.is_some(),
+            _ => false,
+        })
+}
+
+/// Unions the instance itself discriminates, each with whether a discriminator is built for it.
+const INSTANCE_UNIONS: [(&str, bool); 7] = [
+    (r#"{"oneOf":[{"enum":["a","b"]},{"enum":["c"]}]}"#, true),
+    (
+        r#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"string","enum":["b"]}]}"#,
+        true,
+    ),
+    (
+        r#"{"oneOf":[{"type":"string","const":"a"},{"type":"string","enum":["b","c"]}]}"#,
+        true,
+    ),
+    (
+        r#"{"anyOf":[{"enum":["a"],"minLength":2},{"enum":["b"]}]}"#,
+        true,
+    ),
+    (r#"{"oneOf":[{"const":"a"},{"const":"b"}]}"#, true),
+    (
+        r#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"null"}]}"#,
+        false,
+    ),
+    (
+        r#"{"oneOf":[{"type":"string","enum":["a","b"]},{"type":"string","enum":["b"]}]}"#,
+        false,
+    ),
+];
+
+const VERSIONS: [SpecVersion; 5] = [
+    SpecVersion::Draft04,
+    SpecVersion::Draft06,
+    SpecVersion::Draft07,
+    SpecVersion::Draft201909,
+    SpecVersion::Draft202012,
+];
+
+#[test]
+fn union_discriminated_by_the_instance_is_built_for_non_object_branches() {
+    let expected: Vec<bool> = INSTANCE_UNIONS.iter().map(|(_, built)| *built).collect();
+    let actual: Vec<bool> = INSTANCE_UNIONS
+        .iter()
+        .map(|(json, _)| root_union_is_discriminated(&compile(&schema(json))))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn union_discriminated_by_the_instance_matches_the_undiscriminated_union() {
-    // Wrapping each branch in `allOf` keeps its meaning but hides its pinned strings, so the
-    // second schema evaluates every branch. Both modes must give the same verdict per instance.
-    let discriminated: &str = r#"{"oneOf":[{"enum":["a","b"]},{"enum":["c"]}]}"#;
-    let undiscriminated: &str =
-        r#"{"oneOf":[{"allOf":[{"enum":["a","b"]}]},{"allOf":[{"enum":["c"]}]}]}"#;
-    let instances: [Value; 7] = [
+    // The same compiled schema with its discriminators removed evaluates every branch. Both
+    // must give the same verdict and the same errors, byte for byte, per instance and draft.
+    let instances: [Value; 8] = [
         json!("a"),
         json!("b"),
         json!("c"),
@@ -5690,33 +5757,75 @@ fn union_discriminated_by_the_instance_matches_the_undiscriminated_union() {
         json!(1),
         json!(null),
         json!({"a": 1}),
+        json!(["a"]),
     ];
-    let versions: [SpecVersion; 5] = [
-        SpecVersion::Draft04,
-        SpecVersion::Draft06,
-        SpecVersion::Draft07,
-        SpecVersion::Draft201909,
-        SpecVersion::Draft202012,
-    ];
-    let verdicts = |json: &str| -> Vec<(bool, bool)> {
-        versions
+    let outcomes = |compiled: &CompiledSchema| -> Vec<(bool, ValidationResult)> {
+        instances
             .iter()
-            .flat_map(|version| {
-                let compiled: CompiledSchema = compile(&schema_in(json, *version));
-                instances
-                    .iter()
-                    .map(|instance| {
-                        (
-                            compiled.is_valid(instance),
-                            compiled.validate(instance).is_ok(),
-                        )
-                    })
-                    .collect::<Vec<(bool, bool)>>()
-            })
+            .map(|instance| (compiled.is_valid(instance), compiled.validate(instance)))
             .collect()
     };
-    let expected: Vec<(bool, bool)> = verdicts(undiscriminated);
-    let actual: Vec<(bool, bool)> = verdicts(discriminated);
+    for (json, _) in INSTANCE_UNIONS {
+        for version in VERSIONS {
+            let compiled: CompiledSchema = compile(&schema_in(json, version));
+            let actual: Vec<(bool, ValidationResult)> = outcomes(&compiled);
+            let expected: Vec<(bool, ValidationResult)> =
+                outcomes(&without_discriminators(compiled));
+            assert_eq!(expected, actual, "{json} in {version:?}");
+        }
+    }
+}
+
+#[test]
+fn draft4_union_of_consts_is_not_discriminated() {
+    // Draft 4 has no `const`: both branches accept anything, so `"a"` passes two `oneOf`
+    // branches and fails.
+    let compiled: CompiledSchema = compile(&schema_in(
+        r#"{"oneOf":[{"const":"a"},{"const":"b"}]}"#,
+        SpecVersion::Draft04,
+    ));
+    let expected: (bool, bool, ValidationResult) = (
+        false,
+        false,
+        Err(vec![ValidationError::new(
+            ValidationErrorKind::MultipleSubschemasMatched {
+                subschema_count: 2,
+                match_count: 2,
+            },
+            root(),
+            kl("/oneOf"),
+        )]),
+    );
+    let actual: (bool, bool, ValidationResult) = (
+        root_union_is_discriminated(&compiled),
+        compiled.is_valid(&json!("a")),
+        compiled.validate(&json!("a")),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn union_discriminated_by_the_instance_reports_every_branch_when_the_picked_branch_fails() {
+    let expected: ValidationResult = Err(vec![no_subschema_matched(
+        "",
+        "/anyOf",
+        2,
+        vec![
+            ValidationError::new(
+                ValidationErrorKind::TooShort {
+                    min_length: 2,
+                    actual_length: 1,
+                },
+                root(),
+                kl("/anyOf/0/minLength"),
+            ),
+            not_in_enum_at("/anyOf/1/enum", "\"a\"", &["\"b\""]),
+        ],
+    )]);
+    let actual: ValidationResult = validate_usable(
+        &schema(r#"{"anyOf":[{"enum":["a"],"minLength":2},{"enum":["b"]}]}"#),
+        &json!("a"),
+    );
     assert_eq!(expected, actual);
 }
 
