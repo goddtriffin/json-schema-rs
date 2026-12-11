@@ -1,0 +1,1 @@
+{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"string"},"Pet":{"type":"object","properties":{"owner":{"$ref":"petstore.json#/components/schemas/Owner"}},"required":["owner"]}}}}

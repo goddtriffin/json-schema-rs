@@ -11,7 +11,7 @@ mod yaml;
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::{
     CompiledSchemaBuilder, ContentMode, ExclusiveBounds, FormatMode, InputFormat, IntegerSemantics,
-    JsonSchemaSettings, MetaschemaCheck, RefSiblings, SpecVersion, UnknownFormats,
+    JsonSchemaSettings, MetaschemaCheck, NullableRef, RefSiblings, SpecVersion, UnknownFormats,
     UnknownSchemaUri,
 };
 use retrieval::RefRetrieval;
@@ -50,7 +50,7 @@ const SPEC_VERSIONS: [(&str, SpecVersion); 10] = [
 ];
 
 /// JSON Schema Settings (`jss-`) arguments shared by every subcommand that reads a schema.
-fn jss_args() -> [Arg; 13] {
+fn jss_args() -> [Arg; 14] {
     [
         Arg::new("jss-disallow-unknown-fields")
             .long("jss-disallow-unknown-fields")
@@ -118,6 +118,12 @@ fn jss_args() -> [Arg; 13] {
             .value_name("NAME")
             .requires("jss-input-format")
             .help("JSON Schema Settings: with --jss-input-format openapi, the components/schemas entry the document's root validates against (default: none; the root accepts any value)"),
+        Arg::new("jss-openapi-nullable-ref")
+            .long("jss-openapi-nullable-ref")
+            .value_name("RULE")
+            .value_parser(["ignored", "allows-null"])
+            .requires("jss-input-format")
+            .help("JSON Schema Settings: with --jss-input-format openapi, OpenAPI 3.0's nullable: true beside a $ref (or an allOf of one $ref) is ignored as the specification says (ignored), or allows null (allows-null) (default: ignored)"),
     ]
 }
 
@@ -194,6 +200,12 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     }
     if let Some(name) = matches.get_one::<String>("jss-openapi-schema") {
         builder = builder.openapi_schema(name.as_str());
+    }
+    if let Some(rule) = matches.get_one::<String>("jss-openapi-nullable-ref") {
+        builder = builder.openapi_nullable_ref(match rule.as_str() {
+            "allows-null" => NullableRef::AllowsNull,
+            _ => NullableRef::Ignored,
+        });
     }
     builder.build()
 }

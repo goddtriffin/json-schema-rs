@@ -98,6 +98,18 @@ pub enum OpenApiError {
         /// The name asked for.
         name: String,
     },
+    /// [`openapi_document_uri`](crate::JsonSchemaSettings::openapi_document_uri) is not an
+    /// absolute URI.
+    InvalidDocumentUri {
+        /// The URI given.
+        uri: String,
+        /// Why it is not an absolute URI.
+        reason: String,
+    },
+    /// [`openapi_nullable_ref`](crate::JsonSchemaSettings::openapi_nullable_ref) is
+    /// [`NullableRef::AllowsNull`](crate::NullableRef::AllowsNull) while the input is read as
+    /// JSON Schema.
+    NullableRefWithoutOpenApi,
 }
 
 impl fmt::Display for OpenApiError {
@@ -127,6 +139,14 @@ impl fmt::Display for OpenApiError {
             OpenApiError::SchemaWithoutOpenApi { name } => write!(
                 f,
                 "an OpenAPI schema (\"{name}\") is named, but the input is read as JSON Schema"
+            ),
+            OpenApiError::InvalidDocumentUri { uri, reason } => write!(
+                f,
+                "the OpenAPI document URI \"{uri}\" is not an absolute URI: {reason}"
+            ),
+            OpenApiError::NullableRefWithoutOpenApi => write!(
+                f,
+                "nullable beside $ref is allowed, but the input is read as JSON Schema"
             ),
         }
     }

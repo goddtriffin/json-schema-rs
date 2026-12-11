@@ -6,7 +6,7 @@ use super::retrieval::CliRetriever;
 use super::stderr::write_stderr_line;
 use super::utils::{display_schema_path, print_dialect_warnings, read_schema_from_path};
 use json_schema_rs::{
-    InputFormat, JsonSchemaSettings, Registry, RegistryBuilder, Schema, file_uri,
+    InputFormat, JsonSchemaSettings, NullableRef, Registry, RegistryBuilder, Schema, file_uri,
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,7 @@ pub(crate) fn read_documents(
     let mut resource_settings: JsonSchemaSettings = settings.clone();
     resource_settings.input_format = InputFormat::JsonSchema;
     resource_settings.openapi_schema = None;
+    resource_settings.openapi_nullable_ref = NullableRef::Ignored;
     let mut resources: Vec<Document> = Vec::with_capacity(resource_paths.len());
     for path in resource_paths {
         let document: Result<Document, String> = if path.as_os_str() == "-" {

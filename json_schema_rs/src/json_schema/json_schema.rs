@@ -8,9 +8,10 @@ use super::dialect::{
 use super::error::{
     JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError,
 };
-use super::openapi;
+use super::openapi::{self, OpenApiKeywords};
 use super::settings::{
-    DialectSettings, InputFormat, JsonSchemaSettings, MetaschemaCheck, resolve_dialect_for_uri,
+    DialectSettings, InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef,
+    resolve_dialect_for_uri,
 };
 use super::spec_version::SpecVersion;
 use super::type_set::TypeSet;
@@ -224,7 +225,9 @@ impl Schema {
         Self::new_from_slice(&buf, settings)
     }
 
-    /// Parses a JSON Schema document from a file path with the given settings.
+    /// Parses a JSON Schema document from a file path with the given settings. Under
+    /// [`InputFormat::OpenApi`] without [`JsonSchemaSettings::openapi_document_uri`], the file's
+    /// `file:` URI is the document's own URI.
     ///
     /// # Errors
     ///
@@ -235,6 +238,19 @@ impl Schema {
         settings: &JsonSchemaSettings,
     ) -> JsonSchemaParseResult<Self> {
         let f: std::fs::File = std::fs::File::open(path.as_ref())?;
+        if settings.input_format == InputFormat::OpenApi
+            && settings.openapi_document_uri.is_none()
+            && let Some(uri) = path
+                .as_ref()
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .and_then(super::retrievers::file_uri)
+        {
+            let mut settings: JsonSchemaSettings = settings.clone();
+            settings.openapi_document_uri = Some(uri);
+            return Self::new_from_reader(f, &settings);
+        }
         Self::new_from_reader(f, settings)
     }
 }
@@ -857,6 +873,7 @@ fn parse_raw(raw: RawSchema<'_>, settings: &JsonSchemaSettings) -> JsonSchemaPar
         && settings.metaschema_check == MetaschemaCheck::Skip
         && settings.input_format == InputFormat::JsonSchema
         && settings.openapi_schema.is_none()
+        && settings.openapi_nullable_ref == NullableRef::Ignored
     {
         match raw.parse::<Schema>() {
             Ok(schema) => {
@@ -894,21 +911,34 @@ fn parse_value(
     value: Cow<'_, Value>,
     settings: &JsonSchemaSettings,
 ) -> JsonSchemaParseResult<Schema> {
-    match (settings.input_format, &settings.openapi_schema) {
-        (InputFormat::JsonSchema, None) => {
+    match (
+        settings.input_format,
+        &settings.openapi_schema,
+        settings.openapi_nullable_ref,
+    ) {
+        (InputFormat::JsonSchema, None, NullableRef::Ignored) => {
             let resolved: ResolvedDialect = resolve_dialect_for_value(&value, settings)?;
             parse_value_in_dialect(value, &resolved, settings)
         }
-        (InputFormat::JsonSchema, Some(name)) => Err(JsonSchemaParseError::OpenApi(
+        (InputFormat::JsonSchema, Some(name), _) => Err(JsonSchemaParseError::OpenApi(
             OpenApiError::SchemaWithoutOpenApi { name: name.clone() },
         )
         .into()),
-        (InputFormat::OpenApi, _) => {
-            let (document, settings): (Value, JsonSchemaSettings) =
+        (InputFormat::JsonSchema, None, NullableRef::AllowsNull) => {
+            Err(JsonSchemaParseError::OpenApi(OpenApiError::NullableRefWithoutOpenApi).into())
+        }
+        (InputFormat::OpenApi, _, _) => {
+            let converted: openapi::Converted =
                 openapi::to_json_schema(value.into_owned(), settings)
                     .map_err(JsonSchemaParseError::OpenApi)?;
-            let resolved: ResolvedDialect = resolve_dialect_for_value(&document, &settings)?;
-            parse_value_in_dialect(Cow::Owned(document), &resolved, &settings)
+            let resolved: ResolvedDialect =
+                resolve_dialect_for_value(&converted.document, &converted.settings)?;
+            parse_value_with_keywords(
+                Cow::Owned(converted.document),
+                &resolved,
+                &converted.settings,
+                converted.keywords,
+            )
         }
     }
 }
@@ -927,14 +957,26 @@ fn resolve_dialect_for_value(
 /// builds the model. Keywords are checked before normalising, so a draft-4 document is held to
 /// draft 4's keywords as written (`exclusiveMinimum: true`).
 fn parse_value_in_dialect(
+    value: Cow<'_, Value>,
+    resolved: &ResolvedDialect,
+    settings: &JsonSchemaSettings,
+) -> JsonSchemaParseResult<Schema> {
+    parse_value_with_keywords(value, resolved, settings, OpenApiKeywords::None)
+}
+
+/// [`parse_value_in_dialect`] for a document converted from `OpenAPI`, whose schema objects also
+/// hold `openapi_keywords` (accepted by strict parsing).
+fn parse_value_with_keywords(
     mut value: Cow<'_, Value>,
     resolved: &ResolvedDialect,
     settings: &JsonSchemaSettings,
+    openapi_keywords: OpenApiKeywords,
 ) -> JsonSchemaParseResult<Schema> {
     // An embedded resource of draft 4 has draft-4 shapes and counts of its own.
     let embeds_draft4: bool = embeds_draft4_resource(&value, resolved.dialect, settings);
     let checks: KeywordChecks = KeywordChecks {
         reject_unknown: settings.disallow_unknown_fields,
+        openapi_keywords,
         lexical_counts: embeds_draft4
             || resolved.dialect.integer_semantics == IntegerSemantics::Lexical,
     };
@@ -1018,6 +1060,8 @@ const COUNT_KEYWORDS: [&str; 8] = [
 struct KeywordChecks {
     /// Reject keys that are not keywords of the dialect (strict parsing).
     reject_unknown: bool,
+    /// The `OpenAPI` keywords and extensions strict parsing accepts beside the dialect's own.
+    openapi_keywords: OpenApiKeywords,
     /// Reject count keywords written with a fraction or exponent (`2.0`, `2e0`), which are not
     /// integers under [`IntegerSemantics::Lexical`] (draft 4), in the schema objects whose
     /// dialect has it.
@@ -1071,7 +1115,8 @@ fn check_keywords(
             let Some(keyword) = dialect.keyword(key) else {
                 // The enclosing draft's id keyword, which named this resource.
                 let names_resource: bool = key == parent.id_keyword();
-                if checks.reject_unknown && !names_resource {
+                if checks.reject_unknown && !names_resource && !checks.openapi_keywords.allows(key)
+                {
                     errors.push(JsonSchemaParseError::UnknownField {
                         key: key.clone(),
                         path: path_to(&steps, at),
@@ -6243,7 +6288,8 @@ mod byte_order_mark_tests {
 mod openapi_input_tests {
     use super::Schema;
     use crate::json_schema::{
-        InputFormat, IntegerSemantics, JsonSchemaParseError, JsonSchemaSettings, OpenApiError,
+        InputFormat, IntegerSemantics, JsonSchemaParseError, JsonSchemaSettings, NullableRef,
+        OpenApiError,
     };
     use crate::validator::validate;
     use serde_json::{Value, json};
@@ -6393,6 +6439,149 @@ mod openapi_input_tests {
         let actual: Vec<String> = errors_of(
             r##"{"openapi":"3.0.3","components":{"parameters":{"P":{"name":"p","in":"query","schema":{"type":"string"}}},"schemas":{"Pet":{"properties":{"p":{"$ref":"#/components/parameters/P/schema"}}}}}}"##,
             &openapi(None),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// An `openapi` document whose `Pet` carries every `OpenAPI` annotation keyword of its version.
+    fn annotated(openapi_version: &str, extra: &str) -> String {
+        format!(
+            r#"{{"openapi":"{openapi_version}","components":{{"schemas":{{"Cat":{{"type":"object"}},"Pet":{{"type":"object","discriminator":{{"propertyName":"kind","mapping":{{"cat":"Cat"}}}},"example":{{"kind":"cat"}},"xml":{{"name":"pet"}},"externalDocs":{{"url":"https://example.com"}},"x-internal":true{extra}}}}}}}}}"#
+        )
+    }
+
+    fn strict_openapi() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .disallow_unknown_fields(true)
+            .build()
+    }
+
+    #[test]
+    fn strict_openapi_30_accepts_openapi_keywords() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = errors_of(
+            &annotated(
+                "3.0.3",
+                r#","readOnly":true,"deprecated":false,"nullable":"yes""#,
+            ),
+            &strict_openapi(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_openapi_31_accepts_openapi_keywords() {
+        let expected: Vec<String> = Vec::new();
+        let actual: Vec<String> = errors_of(&annotated("3.1.0", ""), &strict_openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_openapi_31_rejects_nullable() {
+        let expected: usize = 1;
+        let actual: usize = errors_of(
+            &annotated("3.1.0", r#","nullable":true"#),
+            &strict_openapi(),
+        )
+        .len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_openapi_still_rejects_an_unknown_keyword() {
+        let expected: usize = 1;
+        let actual: usize =
+            errors_of(&annotated("3.0.3", r#","bogus":1"#), &strict_openapi()).len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_openapi_with_a_custom_dialect_rejects_openapi_keywords() {
+        let document: String = json!({
+            "openapi": "3.1.0",
+            "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+            "components": {"schemas": {"Pet": {"example": 1, "x-internal": true}}},
+        })
+        .to_string();
+        let expected: usize = 2;
+        let actual: usize = errors_of(&document, &strict_openapi()).len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn strict_json_schema_still_rejects_openapi_keywords() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .disallow_unknown_fields(true)
+            .build();
+        let expected: usize = 2;
+        let actual: usize = errors_of(
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","example":1,"x-internal":true}"#,
+            &settings,
+        )
+        .len();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_ref_under_json_schema_input_is_an_error() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .openapi_nullable_ref(NullableRef::AllowsNull)
+            .build();
+        let expected: Vec<String> = vec![
+            JsonSchemaParseError::OpenApi(OpenApiError::NullableRefWithoutOpenApi).to_string(),
+        ];
+        let actual: Vec<String> = errors_of(r#"{"type":"string"}"#, &settings);
+        assert_eq!(expected, actual);
+    }
+
+    /// Whether `instance` is valid against `Pet`, whose `owner` is `nullable` beside a `$ref`.
+    fn nullable_owner_accepts(nullable_ref: NullableRef, instance: &Value) -> bool {
+        let document: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object"},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}}}}}}"##;
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .openapi_nullable_ref(nullable_ref)
+            .build();
+        let schema: Schema = Schema::new_from_str(document, &settings).expect("parse");
+        validate(&schema, instance).is_ok()
+    }
+
+    #[test]
+    fn nullable_ref_rejects_null_by_default() {
+        let expected: (bool, bool) = (false, true);
+        let actual: (bool, bool) = (
+            nullable_owner_accepts(NullableRef::Ignored, &json!({"owner": null})),
+            nullable_owner_accepts(NullableRef::Ignored, &json!({"owner": {}})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_ref_allows_null_when_set() {
+        let expected: (bool, bool, bool) = (true, true, false);
+        let actual: (bool, bool, bool) = (
+            nullable_owner_accepts(NullableRef::AllowsNull, &json!({"owner": null})),
+            nullable_owner_accepts(NullableRef::AllowsNull, &json!({"owner": {}})),
+            nullable_owner_accepts(NullableRef::AllowsNull, &json!({"owner": 5})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn new_from_path_reads_own_file_refs_as_local() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let path = temp_dir.path().join("petstore.json");
+        std::fs::write(
+            &path,
+            r#"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"string"},"Pet":{"properties":{"owner":{"$ref":"petstore.json#/components/schemas/Owner"}}}}}}"#,
+        )
+        .expect("write");
+        let schema: Schema = Schema::new_from_path(&path, &openapi(Some("Pet"))).expect("parse");
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate(&schema, &json!({"owner": "o"})).is_ok(),
+            validate(&schema, &json!({"owner": 5})).is_ok(),
         );
         assert_eq!(expected, actual);
     }

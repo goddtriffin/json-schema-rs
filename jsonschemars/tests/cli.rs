@@ -8806,3 +8806,126 @@ fn cli_validate_openapi_resource_stays_json_schema() {
     );
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn cli_validate_openapi_without_schema_is_an_error() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("petstore.json", PETSTORE_30),
+        ("a.json", r#"{"$schema":"petstore.json"}"#),
+    ]);
+    let actual: (i32, String, String) =
+        cli_validate_args(&path, &["-p", "a.json", "--jss-input-format", "openapi"]);
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "error: --jss-input-format openapi needs --schema: the OpenAPI document to validate against\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// A YAML `OpenAPI` 3.0 document whose `Pet.owner` refers to `Owner` through its own file name.
+const OWN_FILE_YAML: &str = "openapi: 3.0.3\ninfo: {title: Petstore, version: 1.0.0}\ncomponents:\n  schemas:\n    Owner: {type: string}\n    Pet:\n      type: object\n      properties:\n        owner: {$ref: 'petstore.yaml#/components/schemas/Owner'}\n";
+
+#[test]
+fn cli_validate_openapi_yaml_own_file_ref_is_local() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("petstore.yaml", OWN_FILE_YAML)]);
+    let actual: (i32, String) = cli_validate_from(
+        &path,
+        "petstore.yaml",
+        r#"{"owner":5}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+        ],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/owner: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_openapi_json_own_file_ref_is_local() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[(
+        "api.json",
+        r#"{"openapi":"3.1.0","components":{"schemas":{"Owner":{"type":"object","properties":{"name":{"type":"string"}}},"Pet":{"type":"object","properties":{"owner":{"$ref":"api.json#/components/schemas/Owner"}}}}}}"#,
+    )]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&path, &["api.json"], &["--jss-input-format", "openapi"]);
+    let rust: String = files.get("api.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, String) = (true, true, String::new());
+    let actual: (bool, bool, String) =
+        (success, rust.contains("pub owner: Option<Owner>,"), stderr);
+    assert_eq!(expected, actual, "{rust}");
+}
+
+/// A 3.0 document whose `Pet.owner` is `nullable` beside a `$ref`.
+const NULLABLE_REF_30: &str = r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"object"},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}}}}}}"##;
+
+#[test]
+fn cli_validate_openapi_nullable_ref_rejects_null_by_default() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        NULLABLE_REF_30,
+        r#"{"owner":null}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+        ],
+    );
+    let expected: i32 = 1;
+    assert_eq!(expected, actual.0);
+}
+
+#[test]
+fn cli_validate_openapi_nullable_ref_allows_null_with_the_flag() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        NULLABLE_REF_30,
+        r#"{"owner":null}"#,
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+            "--jss-openapi-nullable-ref",
+            "allows-null",
+        ],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_openapi_nullable_ref_requires_input_format() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        NULLABLE_REF_30,
+        "{}",
+        &["--jss-openapi-nullable-ref", "allows-null"],
+    );
+    let expected: i32 = 2;
+    assert_eq!(expected, actual.0);
+}
+
+#[test]
+fn cli_validate_strict_openapi_accepts_a_discriminator() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"openapi":"3.0.3","components":{"schemas":{"Cat":{"type":"object"},"Pet":{"type":"object","discriminator":{"propertyName":"kind","mapping":{"cat":"Cat"}},"example":{"kind":"cat"},"x-internal":true}}}}"#,
+        "{}",
+        &[
+            "--jss-input-format",
+            "openapi",
+            "--jss-openapi-schema",
+            "Pet",
+            "--jss-disallow-unknown-fields",
+        ],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}

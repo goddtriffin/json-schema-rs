@@ -37,7 +37,7 @@ pub use retrievers::HttpRetriever;
 pub use retrievers::{FileRetriever, file_path, file_uri};
 pub use settings::{
     DialectSettings, InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, MetaschemaCheck,
-    UnknownSchemaUri, resolve_dialect,
+    NullableRef, UnknownSchemaUri, resolve_dialect,
 };
 pub use spec_version::SpecVersion;
 pub use type_set::{JsonType, TypeSet, UnknownJsonType};

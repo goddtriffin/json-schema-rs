@@ -890,6 +890,45 @@ mod openapi_schema_pet {
     );
 }
 
+mod openapi_own_file_ref {
+    json_schema_rs_macro::json_schema_to_rust!(
+        "tests/fixtures/openapi/petstore.json",
+        input_format = OpenApi
+    );
+}
+
+mod openapi_nullable_ref_allows_null {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"openapi":"3.0.3","components":{"schemas":{"Owner":{"type":"string"},"Pet":{"type":"object","properties":{"owner":{"$ref":"#/components/schemas/Owner","nullable":true}},"required":["owner"]}}}}"##,
+        input_format = OpenApi,
+        openapi_nullable_ref = AllowsNull
+    );
+}
+
+#[test]
+fn openapi_own_file_ref_reaches_the_component() {
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        accepts::<openapi_own_file_ref::petstore::Pet>(serde_json::json!({"owner": "o"})),
+        accepts::<openapi_own_file_ref::petstore::Pet>(serde_json::json!({"owner": 5})),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn openapi_nullable_ref_allows_null_when_set() {
+    let expected: (bool, bool) = (true, true);
+    let actual: (bool, bool) = (
+        accepts::<openapi_nullable_ref_allows_null::schema_0::Pet>(
+            serde_json::json!({"owner": null}),
+        ),
+        accepts::<openapi_nullable_ref_allows_null::schema_0::Pet>(
+            serde_json::json!({"owner": "o"}),
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn input_format_openapi_30_nullable_accepts_null() {
     let expected: bool = true;
