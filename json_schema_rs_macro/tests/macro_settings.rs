@@ -921,6 +921,14 @@ mod openapi_operation_schemas_included {
     );
 }
 
+mod openapi_operation_references_callbacks_and_webhooks {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r##"{"openapi":"3.1.0","components":{"requestBodies":{"NewPet":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}},"paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"$ref":"#/components/requestBodies/NewPet"},"responses":{"201":{"description":"created","headers":{"X-Rate-Limit":{"schema":{"type":"object","properties":{"remaining":{"type":"integer"}},"required":["remaining"]}}}}},"callbacks":{"onAdded":{"{$url}":{"post":{"operationId":"petAdded","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}}}}}}}}}},"webhooks":{"newPet":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"]}}}}}}}}"##,
+        input_format = OpenApi,
+        openapi_operation_schemas = Included
+    );
+}
+
 mod discriminators_tagged {
     json_schema_rs_macro::json_schema_to_rust!(
         r##"{"openapi":"3.1.0","components":{"schemas":{"Pet":{"oneOf":[{"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}],"discriminator":{"propertyName":"petType"}},"Cat":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"name":{"type":"string"}}},"Dog":{"type":"object","required":["petType"],"properties":{"petType":{"type":"string"},"bark":{"type":"boolean"}}}}}}"##,
@@ -949,6 +957,29 @@ fn openapi_operation_schemas_included_generates_the_request_body() {
     let body: CreatePetRequest =
         serde_json::from_value(serde_json::json!({"name": "Rex"})).expect("body");
     let actual: String = body.name;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn openapi_operation_schemas_included_reads_references_headers_callbacks_and_webhooks() {
+    use openapi_operation_references_callbacks_and_webhooks::schema_0::{
+        CreatePetRequest, CreatePetResponse201HeaderXRateLimit, NewPetPostRequest, PetAddedRequest,
+    };
+    let expected: (String, i128, i128, String) = ("Rex".to_string(), 9, 7, "new".to_string());
+    let body: CreatePetRequest =
+        serde_json::from_value(serde_json::json!({"name": "Rex"})).expect("body");
+    let header: CreatePetResponse201HeaderXRateLimit =
+        serde_json::from_value(serde_json::json!({"remaining": 9})).expect("header");
+    let callback: PetAddedRequest =
+        serde_json::from_value(serde_json::json!({"id": 7})).expect("callback");
+    let webhook: NewPetPostRequest =
+        serde_json::from_value(serde_json::json!({"tag": "new"})).expect("webhook");
+    let actual: (String, i128, i128, String) = (
+        body.name,
+        i128::from(header.remaining),
+        i128::from(callback.id),
+        webhook.tag,
+    );
     assert_eq!(expected, actual);
 }
 

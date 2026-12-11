@@ -125,6 +125,21 @@ pub enum OpenApiError {
     /// [`OperationSchemas::Included`](crate::OperationSchemas::Included) is set and `paths` is not
     /// an object.
     InvalidPaths,
+    /// [`OperationSchemas::Included`](crate::OperationSchemas::Included) is set and an `OpenAPI`
+    /// 3.1 or 3.2 document's `webhooks` is not an object.
+    InvalidWebhooks,
+    /// Under [`OperationSchemas::Included`](crate::OperationSchemas::Included), a Reference
+    /// Object's `$ref` into the document (`#/components/parameters/Limit`) names nothing in it.
+    UnresolvedReference {
+        /// The `$ref` value.
+        reference: String,
+    },
+    /// Under [`OperationSchemas::Included`](crate::OperationSchemas::Included), a chain of
+    /// Reference Objects leads back to a `$ref` it already followed, so it names no object.
+    ReferenceCycle {
+        /// The `$ref` value met again.
+        reference: String,
+    },
 }
 
 impl fmt::Display for OpenApiError {
@@ -172,6 +187,17 @@ impl fmt::Display for OpenApiError {
                 "OpenAPI operation schemas are included, but the input is read as JSON Schema"
             ),
             OpenApiError::InvalidPaths => write!(f, "\"paths\" must be an object"),
+            OpenApiError::InvalidWebhooks => write!(f, "\"webhooks\" must be an object"),
+            OpenApiError::UnresolvedReference { reference } => {
+                write!(
+                    f,
+                    "\"$ref\" \"{reference}\" names nothing in the OpenAPI document"
+                )
+            }
+            OpenApiError::ReferenceCycle { reference } => write!(
+                f,
+                "\"$ref\" \"{reference}\" leads back to itself through other refs"
+            ),
         }
     }
 }

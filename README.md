@@ -219,10 +219,13 @@ the components. With `disallow_unknown_fields`, the OpenAPI annotation fields (`
 `example`, `xml`, `externalDocs`, `x-*`, and 3.0's `nullable`, `readOnly`, `writeOnly`, `deprecated`) are
 accepted. OpenAPI 3.0 ignores `nullable: true` beside a `$ref`; `openapi_nullable_ref = AllowsNull`
 (`--jss-openapi-nullable-ref allows-null`) makes it allow `null` (OpenAPI 3.0 documents only). `validate` with
-`--jss-input-format openapi` needs `--schema`. Inline schemas in paths, parameters, request bodies and
-responses become types under `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
-included`), named from the `operationId` (`CreatePetRequest`, `GetPetResponse200`) or else the path and
-method (`PetsPetIdGetResponse200`). Parse errors point at `/components/schemas/...` and `/paths/...`.
+`--jss-input-format openapi` needs `--schema`. Inline schemas in paths, parameters, request bodies,
+responses, response headers, callbacks and (3.1+) webhooks become types under
+`openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas included`), named from the
+`operationId` (`CreatePetRequest`, `GetPetResponse200`, `GetPetResponse200HeaderXRateLimit`) or else the
+path or webhook name and method (`PetsPetIdGetResponse200`, `NewPetPostRequest`). Reference Objects
+(`"requestBody": {"$ref": "#/components/requestBodies/NewPet"}`) give the same types as the inline form;
+a ref that names nothing or loops is an error. Parse errors point at `/components/schemas/...` and `/paths/...`.
 With self-validating types off, `discriminators = Tagged` (`--cgs-discriminators tagged`) makes a
 `oneOf`/`anyOf` of component `$ref`s with a `discriminator` deserialize by its tag (`mapping`, the
 component names and `defaultMapping`) instead of taking the first variant that fits; validation is
