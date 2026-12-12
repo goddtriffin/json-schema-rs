@@ -1072,30 +1072,47 @@ impl<'r> Builder<'_, 'r> {
     }
 
     /// The flattened conjunction of `seed` when it is only a `$ref`
-    /// ([`Builder::pure_ref_target`]), from the memo when known. Following `seed`'s chain of
-    /// such `$ref`s to its end `X`, the walk from `seed` is the walk from `X` with the chain's
-    /// targets in front, unless the walk from `X` visits a link of the chain (a loop): then
-    /// `None`, and the seed is walked as usual. Every link is remembered, so the n links of a
-    /// chain take linear time together.
+    /// ([`Builder::pure_ref_target`]) to another such `$ref`, from the memo when known.
+    /// Following `seed`'s chain of such `$ref`s to its end `X`, the walk from `seed` is the walk
+    /// from `X` with the chain's targets in front, unless the walk from `X` visits a link of the
+    /// chain (a loop): then `None`, and the seed is walked as usual. Every link is remembered, so
+    /// the n links of a chain take linear time together. A single `$ref` to `X` is walked as
+    /// usual too: that walk is no longer than the walk from `X`, and the memo would only add to it.
     fn ref_chain(&self, seed: &Conjunct<'r>) -> CodeGenResult<Option<Rc<Chain<'r>>>> {
+        let Some(first) = self.pure_ref_target(seed) else {
+            return Ok(None);
+        };
+        let Some(second) = self.pure_ref_target(&first) else {
+            return Ok(None);
+        };
         // The links not yet known, each with the conjunct its `$ref` reaches.
         let mut links: Vec<(ConjunctKey, (usize, u8), Conjunct<'r>)> = Vec::new();
         let mut on_path: HashSet<(usize, u8)> = HashSet::new();
-        let mut current: Conjunct<'r> = seed.clone();
+        // The link at hand, its target, and what that target's `$ref` reaches (if only a `$ref`).
+        let mut key: ConjunctKey = conjunct_key(seed);
+        let mut link: (usize, u8) = seed.key();
+        let mut target: Conjunct<'r> = first;
+        let mut next: Option<Conjunct<'r>> = Some(second);
         let known: Option<Option<Rc<Chain<'r>>>> = loop {
-            let key: ConjunctKey = conjunct_key(&current);
             if let Some(chain) = self.chains.borrow().get(&key) {
                 break Some(chain.clone());
             }
-            let Some(target) = self.pure_ref_target(&current) else {
-                break None;
-            };
-            if !on_path.insert(current.key()) {
+            if !on_path.insert(link) {
                 // A loop of `$ref`s alone.
                 return Ok(None);
             }
-            links.push((key, current.key(), target.clone()));
-            current = target;
+            let target_key: ConjunctKey = conjunct_key(&target);
+            let target_link: (usize, u8) = target.key();
+            let Some(after) = next else {
+                links.push((key, link, target));
+                // The last target is the chain's end.
+                key = target_key;
+                break None;
+            };
+            next = self.pure_ref_target(&after);
+            links.push((key, link, std::mem::replace(&mut target, after)));
+            key = target_key;
+            link = target_link;
         };
         let mut chain: Option<Rc<Chain<'r>>> = None;
         let (end, mut refs): (Rc<ChainEnd<'r>>, Rc<Refs<'r>>) = match known {
@@ -1111,16 +1128,17 @@ impl<'r> Builder<'_, 'r> {
                 }
                 return Ok(None);
             }
-            // `current` is the chain's end; a seed that is not a `$ref` alone has no chain.
-            None if links.is_empty() => return Ok(None),
             None => {
-                let key: ConjunctKey = conjunct_key(&current);
                 let known_end: Option<Rc<ChainEnd<'r>>> =
                     self.chain_ends.borrow().get(&key).cloned();
                 let end: Rc<ChainEnd<'r>> = if let Some(end) = known_end {
                     end
                 } else {
-                    let (flat, visited) = self.walk(vec![(current, false)])?;
+                    // The last link's target, the chain's end.
+                    let Some((_, _, start)) = links.last() else {
+                        return Ok(None);
+                    };
+                    let (flat, visited) = self.walk(vec![(start.clone(), false)])?;
                     let end: Rc<ChainEnd<'r>> = Rc::new(ChainEnd { flat, visited });
                     self.chain_ends.borrow_mut().insert(key, Rc::clone(&end));
                     end

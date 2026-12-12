@@ -3114,6 +3114,8 @@ on traversal order.
   better than positions. The label names both the branch's type and its variant in the enum
   (`Key(AuthKey)`, `Object(FooObject)`): a branch with a title, a `$ref` or a scalar type is still named after
   that (`String(String)`), and only a branch nothing tells apart keeps its position (`Variant1(StepVariant1)`).
+  A label equal to another branch's name (an object alone in requiring `string` beside a `string` branch) names
+  only the type: the variant keeps its position (`String(String)`, `Variant1(RootString)`).
 - **Array items take the singular of the property key** (`roles` → `Role`, `policies` → `Policy`); a key that
   does not look plural is kept.
 - **Names the generated code uses from std or its imports** (`String`, `Vec`, `Option`, `Uuid`, `Serialize`,
