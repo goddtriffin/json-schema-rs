@@ -1586,6 +1586,7 @@ const SCENARIOS: &[&str] = &[
     "crate_path",
     "openapi_components",
     "openapi_discriminator_tagged",
+    "read_write_only_optional",
 ];
 
 /// Build+deserialize scenarios that need the `indexmap` feature.
@@ -3866,6 +3867,44 @@ fn main() {
         serde_json::to_value(&read).unwrap(),
         matches!(lion, compile_test::Pet::Cat(_)),
         serde_json::from_value::<compile_test::Pet>(serde_json::json!({"petType": "dog", "bark": 1}))
+            .is_err(),
+    );
+    assert_eq!(expected, actual);
+}
+"#;
+            (output.per_schema[0].clone(), vec![], main_rs)
+        }
+        "read_write_only_optional" => {
+            // `ReadWriteOnly::Optional` on an `OpenAPI` 3.0 `Pet`: a request body without the
+            // server-set `id` and a response without the client-only `password` both read, while
+            // `TryFrom<Value>` still checks the schema's `required`.
+            let settings: json_schema_rs::JsonSchemaSettings =
+                json_schema_rs::JsonSchemaSettings::builder()
+                    .input_format(json_schema_rs::InputFormat::OpenApi)
+                    .build();
+            let schema: Schema = Schema::new_from_str(
+                r#"{"openapi":"3.0.3","info":{"title":"Pets","version":"1.0.0"},"components":{"schemas":{"Pet":{"type":"object","required":["id","name","password"],"properties":{"id":{"type":"integer","readOnly":true},"name":{"type":"string"},"password":{"type":"string","writeOnly":true}}}}}}"#,
+                &settings,
+            )
+            .expect("parse");
+            let code_gen: CodeGenSettings = CodeGenSettings::builder()
+                .read_write_only(json_schema_rs::ReadWriteOnly::Optional)
+                .build();
+            let output = generate_rust(&[schema], &code_gen).expect("generate");
+            let main_rs = r#"fn main() {
+    let request: compile_test::Pet =
+        serde_json::from_value(serde_json::json!({"name": "Rex", "password": "pw"})).unwrap();
+    let response: compile_test::Pet =
+        serde_json::from_value(serde_json::json!({"id": 7, "name": "Rex"})).unwrap();
+    let expected: (Option<i64>, Option<String>, Option<i64>, Option<String>, bool, bool) =
+        (None, Some("pw".to_string()), Some(7), None, false, true);
+    let actual: (Option<i64>, Option<String>, Option<i64>, Option<String>, bool, bool) = (
+        request.id,
+        request.password,
+        response.id,
+        response.password,
+        compile_test::Pet::try_from(serde_json::json!({"name": "Rex"})).is_ok(),
+        serde_json::from_value::<compile_test::Pet>(serde_json::json!({"password": "pw"}))
             .is_err(),
     );
     assert_eq!(expected, actual);

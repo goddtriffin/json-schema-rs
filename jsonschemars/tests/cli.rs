@@ -3553,6 +3553,35 @@ fn cli_generate_rust_discriminators_ignored_stays_untagged() {
     assert_eq!(expected, actual);
 }
 
+/// The `id` field line of the code generated for a `Pet` with a required `readOnly` `id`.
+fn cli_read_only_id(flags: &[&str]) -> (bool, String) {
+    let schema_json = r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","readOnly":true}}}"#;
+    let (success, generated): (bool, String) = cli_generate_single(schema_json, flags);
+    let line: String = generated
+        .lines()
+        .find(|line| line.contains("pub id:"))
+        .unwrap_or_default()
+        .to_string();
+    (success, line)
+}
+
+#[test]
+fn cli_generate_rust_read_write_only_optional_makes_required_read_only_an_option() {
+    let expected: (bool, String) = (true, "    pub id: Option<String>,".to_string());
+    let actual: (bool, String) = cli_read_only_id(&["--cgs-read-write-only", "optional"]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_rust_read_write_only_defaults_to_follow_required() {
+    let expected: Vec<(bool, String)> = vec![(true, "    pub id: String,".to_string()); 2];
+    let actual: Vec<(bool, String)> = vec![
+        cli_read_only_id(&[]),
+        cli_read_only_id(&["--cgs-read-write-only", "follow-required"]),
+    ];
+    assert_eq!(expected, actual);
+}
+
 #[cfg(feature = "uuid")]
 #[test]
 fn cli_generate_rust_format_types_follow_dialect_types_asserted_uuid() {

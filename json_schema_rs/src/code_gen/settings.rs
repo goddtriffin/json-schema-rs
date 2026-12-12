@@ -157,6 +157,27 @@ pub enum Discriminators {
     Tagged,
 }
 
+/// What codegen does with a required property marked `readOnly: true` or `writeOnly: true`.
+///
+/// `readOnly` and `writeOnly` are annotations ([2020-12 validation
+/// §9.4](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.4)):
+/// a `readOnly` property is sent only in responses and a `writeOnly` one only in requests, as
+/// `OpenAPI` reads them, so one type for both directions cannot hold a request that leaves out a
+/// required `readOnly` `id`. [`Optional`](ReadWriteOnly::Optional) makes such fields `Option`s.
+/// Validation never reads the annotations: `validate()` and `TryFrom<serde_json::Value>` still
+/// report the missing property, as `required` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadWriteOnly {
+    /// A field is required exactly when `required` names it (default).
+    #[default]
+    FollowRequired,
+    /// A required property whose schema (its own, or one it reaches through `$ref` or `allOf`)
+    /// has `readOnly: true` or `writeOnly: true` is an `Option` field, left out of the JSON
+    /// when `None`. The annotations are read in every draft, since `OpenAPI` 3.0 schemas follow
+    /// draft 4, which lacks them.
+    Optional,
+}
+
 /// Changes to one generated type, keyed by its generated name in
 /// [`CodeGenSettings::patches`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -368,6 +389,9 @@ pub struct CodeGenSettings {
     /// Whether an `OpenAPI` `discriminator` picks a union's variant when it deserializes
     /// (default [`Discriminators::Ignored`]; see [`Discriminators`]).
     pub discriminators: Discriminators,
+    /// Whether a required `readOnly` / `writeOnly` property is a required field (default
+    /// [`ReadWriteOnly::FollowRequired`]; see [`ReadWriteOnly`]).
+    pub read_write_only: ReadWriteOnly,
     /// Derive macros every generated struct, enum and union gets on top of its own, as paths
     /// (`schemars::JsonSchema`); default none. A derive the type already has (matched by its
     /// last path segment, so `serde::Deserialize` matches the generated `Deserialize`) is not
@@ -475,6 +499,7 @@ impl Default for CodeGenSettings {
             schema_defaults: false,
             format_types: FormatTypes::Typed,
             discriminators: Discriminators::Ignored,
+            read_write_only: ReadWriteOnly::FollowRequired,
             extra_derives: Vec::new(),
             extra_attrs: Vec::new(),
             patches: BTreeMap::new(),
@@ -508,6 +533,7 @@ pub struct CodeGenSettingsBuilder {
     schema_defaults: Option<bool>,
     format_types: Option<FormatTypes>,
     discriminators: Option<Discriminators>,
+    read_write_only: Option<ReadWriteOnly>,
     extra_derives: Vec<String>,
     extra_attrs: Vec<String>,
     patches: BTreeMap<String, TypePatch>,
@@ -618,6 +644,14 @@ impl CodeGenSettingsBuilder {
     #[must_use]
     pub fn discriminators(mut self, value: Discriminators) -> Self {
         self.discriminators = Some(value);
+        self
+    }
+
+    /// Choose whether a required `readOnly` / `writeOnly` property is a required field (see
+    /// [`ReadWriteOnly`]).
+    #[must_use]
+    pub fn read_write_only(mut self, value: ReadWriteOnly) -> Self {
+        self.read_write_only = Some(value);
         self
     }
 
@@ -749,6 +783,7 @@ impl CodeGenSettingsBuilder {
             schema_defaults: self.schema_defaults.unwrap_or_default(),
             format_types: self.format_types.unwrap_or_default(),
             discriminators: self.discriminators.unwrap_or_default(),
+            read_write_only: self.read_write_only.unwrap_or_default(),
             extra_derives: self.extra_derives,
             extra_attrs: self.extra_attrs,
             patches: self.patches,
