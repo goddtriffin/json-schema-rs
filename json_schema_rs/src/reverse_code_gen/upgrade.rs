@@ -299,6 +299,7 @@ fn rewrite(
         Ok(converted) => {
             *schema = JsonSchema {
                 dialect_settings: schema.dialect_settings,
+                openapi: schema.openapi.take(),
                 ..converted
             };
         }
