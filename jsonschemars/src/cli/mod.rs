@@ -567,7 +567,7 @@ pub fn run() {
         ))
         .subcommand(transform_command(
             "canonicalize",
-            "Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum` and `required`, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references",
+            "Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum`, `required` and `dependentRequired`, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references",
             "Write the canonical schema to this file (default: stdout)",
         ));
     let matches = cmd.get_matches();

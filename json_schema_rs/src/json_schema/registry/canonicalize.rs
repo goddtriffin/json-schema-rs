@@ -3,8 +3,10 @@
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
+use crate::number::JsonEqKey;
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// One step of the walk over the document's subschemas.
 enum Step {
@@ -28,19 +30,25 @@ impl Registry<'_> {
     ///
     /// - `type`: an array is deduplicated and sorted, `integer` beside `number` is dropped
     ///   (every integer is a number), and one type is written as a string.
-    /// - `enum` is deduplicated and sorted; an `enum` of one value becomes `const` (from
-    ///   draft 6). `required` is deduplicated and sorted.
+    /// - `enum` is deduplicated by JSON Schema equality (`1` equals `1.0`; of equal values the
+    ///   shortest spelling is kept) and sorted; an `enum` of one value becomes `const` (from
+    ///   draft 6). `required` and the lists of `dependentRequired` and of the array form of
+    ///   `dependencies` are deduplicated and sorted.
     /// - Assertions that accept everything are dropped: `minLength`, `minItems` and
     ///   `minProperties` of `0`, `minContains` of `1`, `uniqueItems: false`, `required: []`,
-    ///   and draft 4's `exclusiveMinimum` / `exclusiveMaximum` of `false`.
+    ///   an empty list in `dependentRequired` or `dependencies`, and draft 4's
+    ///   `exclusiveMinimum` / `exclusiveMaximum` of `false`.
+    /// - Keywords left empty are dropped: `dependentRequired`, `dependencies`,
+    ///   `patternProperties` and `dependentSchemas` of `{}`.
     /// - Of `minimum` and a numeric `exclusiveMinimum` (from draft 6), the looser bound is
     ///   dropped; likewise for `maximum` and `exclusiveMaximum`.
     /// - A schema left empty (`{}`) becomes `true` (from draft 6).
     /// - Keywords are in sorted order.
     ///
     /// No rewrite moves or removes a subschema, so every JSON Pointer into the document still
-    /// reaches the same schema, and `$ref`s are kept as written. Canonicalizing the output
-    /// returns it unchanged.
+    /// reaches the same schema, and `$ref`s are kept as written. The value of `contentSchema`
+    /// is left as written, since it is itself an annotation. Canonicalizing the output returns
+    /// it unchanged.
     ///
     /// ```
     /// use json_schema_rs::{JsonSchemaSettings, Registry, Schema};
@@ -72,7 +80,10 @@ impl Registry<'_> {
                     };
                     let scope: Scope = self.enter_raw(scope, object);
                     let dialect: Dialect = self.dialect(scope);
-                    let children: Vec<Vec<String>> = subschema_paths(object, dialect);
+                    let mut children: Vec<Vec<String>> = subschema_paths(object, dialect);
+                    // The value of `contentSchema` is the annotation it produces (2020-12
+                    // validation §8.5), so it is kept as written.
+                    children.retain(|child| child.first().is_none_or(|k| k != "contentSchema"));
                     stack.push(Step::Leave(path.clone(), dialect));
                     for child in children {
                         let mut child_path: Vec<String> = path.clone();
@@ -99,9 +110,17 @@ impl Registry<'_> {
 
 /// Applies every rewrite to one schema object, whose subschemas are canonical already.
 fn rewrite(object: &mut Map<String, Value>, dialect: Dialect) {
-    if !dialect.vocabulary_active(VocabularyKind::Validation) {
-        return;
+    let validation: bool = dialect.vocabulary_active(VocabularyKind::Validation);
+    if validation {
+        rewrite_assertions(object, dialect);
     }
+    if dialect.vocabulary_active(VocabularyKind::Applicator) {
+        rewrite_applicators(object, dialect, validation);
+    }
+}
+
+/// The rewrites of the validation vocabulary's keywords.
+fn rewrite_assertions(object: &mut Map<String, Value>, dialect: Dialect) {
     let defines = |keyword: &str| dialect.keyword(keyword).is_some();
     if defines("type") {
         canonical_type(object);
@@ -109,7 +128,7 @@ fn rewrite(object: &mut Map<String, Value>, dialect: Dialect) {
     if defines("enum")
         && let Some(Value::Array(values)) = object.get_mut("enum")
     {
-        sort_and_dedup(values);
+        canonical_enum(values);
         if values.len() == 1 && defines("const") && !object.contains_key("const") {
             let Some(Value::Array(mut values)) = object.remove("enum") else {
                 unreachable!("matched an array above");
@@ -121,9 +140,18 @@ fn rewrite(object: &mut Map<String, Value>, dialect: Dialect) {
         && let Some(Value::Array(names)) = object.get_mut("required")
         && names.iter().all(Value::is_string)
     {
-        sort_and_dedup(names);
+        sort_and_dedup_names(names);
         if names.is_empty() {
             object.remove("required");
+        }
+    }
+    if defines("dependentRequired")
+        && let Some(Value::Object(map)) = object.get_mut("dependentRequired")
+        && map.values().all(is_name_list)
+    {
+        canonical_name_lists(map);
+        if map.is_empty() {
+            object.remove("dependentRequired");
         }
     }
     for (keyword, accepts_all) in [
@@ -157,6 +185,28 @@ fn rewrite(object: &mut Map<String, Value>, dialect: Dialect) {
     }
 }
 
+/// The rewrites of the applicator vocabulary's keywords. None removes a subschema: an empty
+/// map holds none, and the array form of `dependencies` is not one. An empty
+/// `patternProperties` or `dependentSchemas` applies to no member, so it asserts nothing and
+/// annotates no name. `validation` is whether the array form of `dependencies` asserts.
+fn rewrite_applicators(object: &mut Map<String, Value>, dialect: Dialect, validation: bool) {
+    let defines = |keyword: &str| dialect.keyword(keyword).is_some();
+    if validation
+        && defines("dependencies")
+        && let Some(Value::Object(map)) = object.get_mut("dependencies")
+    {
+        canonical_name_lists(map);
+    }
+    for keyword in ["dependencies", "dependentSchemas", "patternProperties"] {
+        if defines(keyword)
+            && let Some(Value::Object(map)) = object.get(keyword)
+            && map.is_empty()
+        {
+            object.remove(keyword);
+        }
+    }
+}
+
 /// `type` deduplicated and sorted, `integer` dropped beside `number`, one type as a string.
 fn canonical_type(object: &mut Map<String, Value>) {
     let Some(Value::Array(types)) = object.get("type") else {
@@ -186,15 +236,56 @@ fn canonical_type(object: &mut Map<String, Value>) {
     object.insert("type".to_string(), value);
 }
 
-/// `values` sorted by their JSON text, with equal values once.
-fn sort_and_dedup(values: &mut Vec<Value>) {
+/// `enum` values with each set of equal ones (JSON Schema equality, as the validator reads
+/// `enum`: `1` equals `1.0`) kept once, in its shortest spelling (then the first by JSON text),
+/// sorted by their JSON text. The kept spelling depends only on the set of spellings, not on
+/// their order.
+fn canonical_enum(values: &mut Vec<Value>) {
     let mut keyed: Vec<(String, Value)> = values
         .drain(..)
         .map(|value| (value.to_string(), value))
         .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.dedup_by(|a, b| a.0 == b.0);
-    values.extend(keyed.into_iter().map(|(_, value)| value));
+    keyed.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut seen: HashSet<JsonEqKey<'_, Value>> = HashSet::with_capacity(keyed.len());
+    let first: Vec<bool> = keyed
+        .iter()
+        .map(|(_, value)| seen.insert(JsonEqKey(value)))
+        .collect();
+    drop(seen);
+    let mut kept: Vec<(String, Value)> = keyed
+        .into_iter()
+        .zip(first)
+        .filter_map(|(entry, first)| first.then_some(entry))
+        .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    values.extend(kept.into_iter().map(|(_, value)| value));
+}
+
+/// Whether `value` is an array of strings (property names).
+fn is_name_list(value: &Value) -> bool {
+    matches!(value, Value::Array(names) if names.iter().all(Value::is_string))
+}
+
+/// Each array of property names in `map` (`dependentRequired`, the array form of
+/// `dependencies`) deduplicated and sorted, and dropped when empty: it requires nothing. Other
+/// values (subschemas of `dependencies`) are left alone.
+fn canonical_name_lists(map: &mut Map<String, Value>) {
+    map.retain(|_, value| {
+        if !is_name_list(value) {
+            return true;
+        }
+        let Value::Array(names) = value else {
+            unreachable!("checked to be an array above");
+        };
+        sort_and_dedup_names(names);
+        !names.is_empty()
+    });
+}
+
+/// Property names sorted, with equal ones once.
+fn sort_and_dedup_names(names: &mut Vec<Value>) {
+    names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    names.dedup();
 }
 
 /// Of `inclusive` and the numeric `exclusive` bound, drops the one the other implies. `tighter`
@@ -262,7 +353,7 @@ fn exact_f64(n: &Number) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompiledSchema, Schema};
+    use crate::{CompiledSchema, Output, OutputFormat, Schema};
     use serde_json::json;
 
     /// The canonical form of `root`.
@@ -281,6 +372,34 @@ mod tests {
             instances.iter().map(|i| compiled.is_valid(i)).collect()
         };
         (compile(root), compile(&canonicalize(root)))
+    }
+
+    /// The `basic` output, annotations included, of each of `instances` against `root`, then
+    /// against its canonical form.
+    fn outputs(root: &Value, instances: &[Value]) -> (Vec<Value>, Vec<Value>) {
+        let evaluate = |value: &Value| -> Vec<Value> {
+            let schema: Schema = Schema::try_from(value).expect("parse");
+            let registry: Registry<'_> = Registry::builder().build(&schema).expect("build");
+            let compiled: CompiledSchema = CompiledSchema::builder()
+                .annotations(true)
+                .build(&registry)
+                .expect("compile");
+            instances
+                .iter()
+                .map(|i| {
+                    let output: Output = compiled.evaluate(i, OutputFormat::Basic);
+                    serde_json::to_value(&output).expect("output serializes")
+                })
+                .collect()
+        };
+        (evaluate(root), evaluate(&canonicalize(root)))
+    }
+
+    /// `root` canonicalized, and its canonical form canonicalized again.
+    fn twice(root: &Value) -> (Value, Value) {
+        let once: Value = canonicalize(root);
+        let again: Value = canonicalize(&once);
+        (once, again)
     }
 
     // --- type ---
@@ -386,9 +505,382 @@ mod tests {
     }
 
     #[test]
+    fn enum_equal_numbers_become_one_const() {
+        let expected: Vec<Value> = vec![
+            json!({"const": 1}),
+            json!({"const": 1}),
+            json!({"const": 0}),
+            json!({"const": 100}),
+            json!({"const": [1]}),
+            json!({"const": {"a": 1}}),
+            json!({"const": {"a": 1, "b": 2}}),
+        ];
+        let actual: Vec<Value> = [
+            json!({"enum": [1, 1]}),
+            json!({"enum": [1, 1.0]}),
+            json!({"enum": [0, -0.0]}),
+            json!({"enum": [1e2, 100, 100.0]}),
+            json!({"enum": [[1], [1.0]]}),
+            json!({"enum": [{"a": 1}, {"a": 1.0}]}),
+            json!({"enum": [{"a": 1, "b": 2}, {"b": 2, "a": 1}]}),
+        ]
+        .iter()
+        .map(canonicalize)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_keeps_the_shortest_spelling_whatever_the_order() {
+        let expected: Vec<Value> = vec![json!({"enum": ["a", 1, 2.5]}); 3];
+        let actual: Vec<Value> = [
+            json!({"enum": [1.0, "a", 2.5, 1]}),
+            json!({"enum": [1, 2.5, 1.0, "a"]}),
+            json!({"enum": ["a", 1.0, 2.5, 1, 1.0]}),
+        ]
+        .iter()
+        .map(canonicalize)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_lone_decimal_spelling_is_kept() {
+        let expected: Value = json!({"enum": [1.0, 2.5]});
+        let actual: Value = canonicalize(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_unequal_numbers_stay_apart() {
+        let expected: Value = json!({"enum": [1, 1.5, [1, 2.0], [2, 1]]});
+        let actual: Value = canonicalize(&json!({"enum": [[2, 1], 1.5, [1, 2.0], 1]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_enum_equal_numbers_are_deduplicated_and_stay_enum() {
+        let expected: Value =
+            json!({"$schema": "http://json-schema.org/draft-04/schema#", "enum": [1]});
+        let actual: Value = canonicalize(
+            &json!({"$schema": "http://json-schema.org/draft-04/schema#", "enum": [1.0, 1]}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_equal_numbers_keep_their_verdicts() {
+        let instances: Vec<Value> = vec![
+            json!(0),
+            json!(-0.0),
+            json!(1),
+            json!(1.0),
+            json!(100),
+            json!([1.0]),
+            json!({"a": 1.0}),
+            json!(2),
+        ];
+        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+            &json!({"anyOf": [
+                {"enum": [1, 1.0]},
+                {"enum": [0, -0.0]},
+                {"enum": [1e2, 100, 100.0]},
+                {"enum": [[1], [1.0]]},
+                {"enum": [{"a": 1}, {"a": 1.0}]}
+            ]}),
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn enum_canonical_form_is_idempotent() {
+        let (expected, actual): (Value, Value) =
+            twice(&json!({"enum": [1.0, [1.0], {"a": 1}, 1, [1], {"a": 1.0}, 2.5]}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn required_is_deduplicated_and_sorted() {
         let expected: Value = json!({"required": ["a", "b"]});
         let actual: Value = canonicalize(&json!({"required": ["b", "a", "b"]}));
+        assert_eq!(expected, actual);
+    }
+
+    // --- dependentRequired, dependencies, empty maps ---
+
+    #[test]
+    fn dependent_required_lists_are_deduplicated_and_sorted() {
+        let expected: Value = json!({"dependentRequired": {"c": ["a", "d"]}});
+        let actual: Value = canonicalize(&json!({"dependentRequired": {"c": ["d", "d", "a"]}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_required_empty_list_is_dropped() {
+        let expected: Value = json!({"dependentRequired": {"c": ["d"]}});
+        let actual: Value = canonicalize(&json!({"dependentRequired": {"a": [], "c": ["d"]}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_required_left_empty_is_dropped() {
+        let expected: Vec<Value> = vec![json!(true), json!(true)];
+        let actual: Vec<Value> = [
+            json!({"dependentRequired": {"a": []}}),
+            json!({"dependentRequired": {}}),
+        ]
+        .iter()
+        .map(canonicalize)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_dependent_required_is_not_a_keyword() {
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "dependentRequired": {"a": [], "c": ["d", "d"]},
+            "dependentSchemas": {},
+            "properties": {"x": {"dependentRequired": {}}}
+        });
+        let actual: Value = canonicalize(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_dependencies_name_lists_are_canonical_and_schemas_are_kept() {
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "dependencies": {"b": true, "c": ["a", "d"], "e": {"type": "string"}}
+        });
+        let actual: Value = canonicalize(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "dependencies": {"a": [], "b": {}, "c": ["d", "d", "a"], "e": {"type": ["string"]}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_dependencies_left_empty_is_dropped_and_the_schema_stays_an_object() {
+        let expected: Value = json!({"$schema": "http://json-schema.org/draft-04/schema#"});
+        let actual: Value = canonicalize(&json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "dependencies": {"a": []},
+            "patternProperties": {}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_empty_dependencies_subschema_stays_an_object() {
+        let expected: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "properties": {"x": {}}
+        });
+        let actual: Value = canonicalize(&json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "properties": {"x": {"dependencies": {}}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependencies_in_2020_12_name_lists_are_canonical() {
+        let expected: Value = json!({"dependencies": {"c": ["a", "d"]}});
+        let actual: Value = canonicalize(&json!({"dependencies": {"a": [], "c": ["d", "a", "d"]}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn empty_pattern_properties_and_dependent_schemas_are_dropped() {
+        let expected: Vec<Value> = vec![
+            json!(true),
+            json!(true),
+            json!(true),
+            json!({"$schema": "https://json-schema.org/draft/2019-09/schema"}),
+        ];
+        let actual: Vec<Value> = [
+            json!({"properties": {}}),
+            json!({"patternProperties": {}}),
+            json!({"dependentSchemas": {}}),
+            json!({"$schema": "https://json-schema.org/draft/2019-09/schema",
+                   "dependentSchemas": {}, "patternProperties": {}}),
+        ]
+        .iter()
+        .map(canonicalize)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_empty_pattern_properties_and_dependent_schemas_are_kept() {
+        let expected: Value = json!({
+            "dependentSchemas": {"a": true},
+            "patternProperties": {"^x": true}
+        });
+        let actual: Value = canonicalize(&json!({
+            "dependentSchemas": {"a": {}},
+            "patternProperties": {"^x": {}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_keywords_keep_their_verdicts() {
+        let instances: Vec<Value> = vec![
+            json!({}),
+            json!({"c": 1}),
+            json!({"c": 1, "d": 1}),
+            json!({"c": 1, "a": 1, "d": 1}),
+            json!({"a": 1, "x": 1}),
+            json!("c"),
+        ];
+        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+            &json!({
+                "dependentRequired": {"a": [], "c": ["d", "d", "a"]},
+                "dependentSchemas": {},
+                "patternProperties": {},
+                "properties": {"x": {"dependencies": {"y": [], "z": ["y", "y"]}}},
+                "unevaluatedProperties": false
+            }),
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_dependencies_keep_their_verdicts() {
+        let instances: Vec<Value> = vec![
+            json!({}),
+            json!({"a": 1}),
+            json!({"c": 1}),
+            json!({"c": 1, "a": 1, "d": 1}),
+            json!({"e": 1}),
+            json!({"e": "x"}),
+        ];
+        let (expected, actual): (Vec<bool>, Vec<bool>) = verdicts(
+            &json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "dependencies": {"a": [], "c": ["d", "d", "a"], "e": {"required": []}}
+            }),
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dropped_empty_maps_keep_their_annotations() {
+        let instances: Vec<Value> = vec![json!({}), json!({"a": 1, "x": 2}), json!([1])];
+        let (expected, actual): (Vec<Value>, Vec<Value>) = outputs(
+            &json!({
+                "dependentRequired": {"a": []},
+                "dependentSchemas": {},
+                "patternProperties": {},
+                "properties": {"x": true},
+                "title": "t"
+            }),
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn dependent_keywords_canonical_form_is_idempotent() {
+        let (expected, actual): (Value, Value) = twice(&json!({
+            "dependentRequired": {"a": [], "c": ["d", "d", "a"], "b": ["b"]},
+            "dependencies": {"x": [], "y": {}, "z": ["b", "a"]},
+            "dependentSchemas": {"q": {"patternProperties": {}}},
+            "patternProperties": {}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn keywords_of_an_inactive_applicator_vocabulary_are_left_alone() {
+        let metaschema: Value = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/meta/validation-only",
+            "$vocabulary": {
+                "https://json-schema.org/draft/2020-12/vocab/core": true,
+                "https://json-schema.org/draft/2020-12/vocab/validation": true
+            }
+        });
+        let root: Value = json!({
+            "$schema": "https://example.com/meta/validation-only",
+            "dependencies": {"a": [], "c": ["d", "d"]},
+            "dependentSchemas": {},
+            "patternProperties": {}
+        });
+        let schema: Schema = Schema::try_from(&root).expect("parse root");
+        let registry: Registry<'_> = Registry::builder()
+            .document("https://example.com/meta/validation-only", metaschema)
+            .build(&schema)
+            .expect("build registry");
+        let expected: Value = root.clone();
+        let actual: Value = registry.canonicalize().expect("canonicalize");
+        assert_eq!(expected, actual);
+    }
+
+    // --- contentSchema ---
+
+    #[test]
+    fn content_schema_is_left_as_written() {
+        let expected: Value = json!({
+            "contentMediaType": "application/json",
+            "contentSchema": {"enum": [1, 1], "minLength": 0, "type": ["string", "string"]}
+        });
+        let actual: Value = canonicalize(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn empty_content_schema_stays_empty() {
+        let expected: Value = json!({
+            "contentMediaType": "application/json",
+            "contentSchema": {},
+            "properties": {"a": {"contentSchema": {"properties": {}}}}
+        });
+        let actual: Value = canonicalize(&expected);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn content_schema_beside_rewrites_is_left_as_written() {
+        let expected: Value = json!({
+            "contentMediaType": "application/json",
+            "contentSchema": {"type": ["string", "string"]},
+            "type": "string"
+        });
+        let actual: Value = canonicalize(&json!({
+            "contentMediaType": "application/json",
+            "contentSchema": {"type": ["string", "string"]},
+            "type": ["string"]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn content_schema_keeps_its_annotation() {
+        let instances: Vec<Value> = vec![json!("x"), json!("{}"), json!(1)];
+        let (expected, actual): (Vec<Value>, Vec<Value>) = outputs(
+            &json!({
+                "contentMediaType": "application/json",
+                "contentSchema": {"minLength": 0, "enum": [1, 1], "type": ["string", "string"]},
+                "properties": {"a": {"contentMediaType": "text/plain", "contentSchema": {}}}
+            }),
+            &instances,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn content_schema_canonical_form_is_idempotent() {
+        let (expected, actual): (Value, Value) = twice(&json!({
+            "contentMediaType": "application/json",
+            "contentSchema": {"enum": [1, 1.0], "properties": {}},
+            "enum": ["a", "a"]
+        }));
         assert_eq!(expected, actual);
     }
 
