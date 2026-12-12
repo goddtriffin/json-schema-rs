@@ -108,6 +108,8 @@ pub(crate) struct Locations {
     container: &'static str,
     /// Each definition's key, and the segments of its pointer in the `OpenAPI` document.
     origins: BTreeMap<String, Vec<String>>,
+    /// [`Locations::origins`] the other way: each origin's segments, and the definition's key.
+    keys: BTreeMap<Vec<String>, String>,
 }
 
 impl Locations {
@@ -124,7 +126,41 @@ impl Locations {
                 (name.clone(), origin)
             })
             .collect();
-        Self { container, origins }
+        let keys: BTreeMap<Vec<String>, String> = origins
+            .iter()
+            .map(|(name, origin)| (origin.clone(), name.clone()))
+            .collect();
+        Self {
+            container,
+            origins,
+            keys,
+        }
+    }
+
+    /// Records that definition `name` was at `origin` in the `OpenAPI` document.
+    fn insert(&mut self, name: String, origin: Vec<String>) {
+        self.keys.insert(origin.clone(), name.clone());
+        self.origins.insert(name, origin);
+    }
+
+    /// `pointer` (segments into the `OpenAPI` document as written) as segments into the
+    /// converted document: one at or below a definition's origin starts at the definition
+    /// instead (`/components/schemas/Pet/properties` is `/definitions/Pet/properties`), the
+    /// inverse of [`Locations::restore`]. `None` when no definition holds it (the converted
+    /// document dropped that part).
+    fn convert(&self, pointer: &[String]) -> Option<Vec<String>> {
+        // Origins never nest (no definition is hoisted from inside another), so at most one
+        // prefix of `pointer` is an origin.
+        (1..=pointer.len()).rev().find_map(|length| {
+            let (origin, rest) = pointer.split_at(length);
+            let key: &String = self.keys.get(origin)?;
+            Some(
+                [self.container.to_string(), key.clone()]
+                    .into_iter()
+                    .chain(rest.iter().cloned())
+                    .collect(),
+            )
+        })
     }
 
     /// `pointer` (into the converted document) as a pointer into the `OpenAPI` document: one
@@ -295,6 +331,7 @@ pub(crate) fn to_json_schema(
         container,
         names: schemas.keys().cloned().collect(),
         document_uri,
+        root: None,
         nullable_ref: settings.openapi_nullable_ref,
         null_components: BTreeSet::new(),
     };
@@ -394,14 +431,17 @@ pub(crate) struct LoadedOpenApi {
 /// keeping its layout so every pointer into it still names what it named: its
 /// `components/schemas` are rewritten as the root's are ([`Rewrite::schemas`]: `OpenAPI` 3.0's
 /// `nullable`, under `nullable_ref` too; a reference to the document's own URI becomes a
-/// fragment; a `$schema` naming the `OpenAPI` dialect reads as Draft 2020-12) but stay where they
-/// are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
+/// fragment; a reference back into the root, `root_uri`, as written moves to where the converted
+/// root holds it; a `$schema` naming the `OpenAPI` dialect reads as Draft 2020-12) but stay where
+/// they are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
 /// Operation schemas are not read: only components are.
 pub(crate) fn convert_loaded(
     document: &mut Map<String, Value>,
     uri: &Uri,
-    nullable_ref: NullableRef,
+    root_uri: &Uri,
+    source: &OpenApiSource,
 ) -> Result<LoadedOpenApi, OpenApiError> {
+    let nullable_ref: NullableRef = source.nullable_ref;
     let schema_object: SchemaObject = SchemaObject::of(document)?;
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, document);
     let schemas: Option<&mut Map<String, Value>> = match document.get_mut("components") {
@@ -419,6 +459,7 @@ pub(crate) fn convert_loaded(
             container: LOADED_CONTAINER,
             names: schemas.keys().cloned().collect(),
             document_uri: Some(uri.clone()),
+            root: Some((root_uri.clone(), Arc::clone(&source.locations))),
             // `nullable` exists only in `OpenAPI` 3.0's Schema Object.
             nullable_ref: match schema_object {
                 SchemaObject::Draft04 => nullable_ref,
@@ -506,7 +547,7 @@ fn hoist_operation_schemas(
     );
     for found in operation_schemas(paths, webhooks, references)? {
         let name: String = names.unique(&found.words);
-        locations.origins.insert(name.clone(), found.origin);
+        locations.insert(name.clone(), found.origin);
         schemas.insert(name, found.schema);
     }
     Ok(())
@@ -1098,6 +1139,11 @@ struct Rewrite {
     names: BTreeSet<String>,
     /// The URI the document was read from, if known.
     document_uri: Option<Uri>,
+    /// In a document a `$ref` loaded under a root read from `OpenAPI`: the root's URI and where
+    /// its definitions were, so a reference back into the root as written
+    /// (`api.json#/components/schemas/Pet`) moves to where the converted root holds it
+    /// ([`Rewrite::root_reference`]).
+    root: Option<(Uri, Arc<Locations>)>,
     nullable_ref: NullableRef,
     /// Under [`NullableRef::AllowsNull`], the components that already allow `null`
     /// ([`Rewrite::null_components`]), so a nullable `$ref` to one is not wrapped again.
@@ -1164,6 +1210,8 @@ impl Rewrite {
                     });
                 } else if local.starts_with('#') {
                     *reference = local;
+                } else if let Some(moved) = self.root_reference(reference, base_uri) {
+                    *reference = moved;
                 }
             }
             if let Some(Value::Object(discriminator)) = map.get_mut("discriminator")
@@ -1320,7 +1368,32 @@ impl Rewrite {
             && (rest.is_empty() || rest.starts_with('/'))
         {
             *target = format!("#/{container}{rest}");
+        } else if !local.starts_with('#')
+            && let Some(moved) = self.root_reference(target, base)
+        {
+            *target = moved;
         }
+    }
+
+    /// In a document a `$ref` loaded ([`Rewrite::root`]): `reference` with its fragment moved to
+    /// where the converted root holds the schema, when it resolves against `base` to a pointer
+    /// into the root that the conversion moved (`api.json#/components/schemas/Pet` is
+    /// `api.json#/definitions/Pet`, and an operation schema's `#/paths/...` the definition it was
+    /// hoisted to). The part before `#` stays as written. `None` for any other reference.
+    fn root_reference(&self, reference: &str, base: Option<&Uri>) -> Option<String> {
+        let ((root_uri, locations), base) = (self.root.as_ref()?, base?);
+        let (written, fragment) = reference.split_once('#')?;
+        let resolved: Uri = resolve_uri(base, reference).ok()?;
+        if resolved.strip_fragment().normalize() != root_uri.strip_fragment().normalize() {
+            return None;
+        }
+        let pointer: JsonPointer =
+            JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()?;
+        let segments: Vec<String> = pointer.segments().map(str::to_string).collect();
+        let converted: Vec<String> = locations.convert(&segments)?;
+        let mut moved: String = format!("{written}#");
+        push_uri_fragment(converted.iter().map(String::as_str), &mut moved);
+        Some(moved)
     }
 }
 
@@ -1398,8 +1471,9 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, LoadedOpenApi, Names, OpenApiKeywords, convert_loaded, is_openapi_dialect,
-        is_openapi_document, is_openapi_object_field, pascal_case, to_json_schema,
+        Converted, LoadedOpenApi, Locations, Names, OpenApiKeywords, OpenApiSource, convert_loaded,
+        is_openapi_dialect, is_openapi_document, is_openapi_object_field, pascal_case,
+        to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
@@ -1410,6 +1484,7 @@ mod tests {
     };
     use serde_json::{Map, Value, json};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     fn openapi() -> JsonSchemaSettings {
         JsonSchemaSettings::builder()
@@ -3897,11 +3972,29 @@ mod tests {
         document: Value,
         nullable_ref: NullableRef,
     ) -> Result<(Value, OpenApiKeywords), OpenApiError> {
-        let Value::Object(mut map) = document else {
+        let Value::Object(map) = document else {
             panic!("an object");
         };
+        convert_loaded_under(map, &empty_root_source(nullable_ref))
+    }
+
+    /// The source of an `OpenAPI` root at `https://example.com/api.json` with no definitions.
+    fn empty_root_source(nullable_ref: NullableRef) -> OpenApiSource {
+        OpenApiSource {
+            locations: Arc::new(Locations::of_components("definitions", &Map::new())),
+            nullable_ref,
+        }
+    }
+
+    /// `document` read in place as a document loaded from `https://example.com/common.json`
+    /// under the root `https://example.com/api.json`, which `source` describes.
+    fn convert_loaded_under(
+        mut map: Map<String, Value>,
+        source: &OpenApiSource,
+    ) -> Result<(Value, OpenApiKeywords), OpenApiError> {
         let uri: Uri = parse_uri("https://example.com/common.json").expect("uri");
-        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, nullable_ref)?;
+        let root_uri: Uri = parse_uri("https://example.com/api.json").expect("uri");
+        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, &root_uri, source)?;
         Ok((Value::Object(map), loaded.keywords))
     }
 
@@ -4051,6 +4144,168 @@ mod tests {
             is_openapi_object_field("x-owner"),
             is_openapi_object_field("colour"),
         ];
+        assert_eq!(expected, actual);
+    }
+
+    /// The source of the `OpenAPI` root `document` (`https://example.com/api.json`) as `settings`
+    /// convert it.
+    fn root_source(document: Value, settings: &JsonSchemaSettings) -> OpenApiSource {
+        let converted: Converted = to_json_schema(document, settings).expect("convert");
+        OpenApiSource {
+            locations: Arc::new(converted.locations),
+            nullable_ref: converted.nullable_ref,
+        }
+    }
+
+    /// The `$ref` of `Back` in a loaded `OpenAPI` 3.0 document whose `Back` is `{"$ref":
+    /// reference}`, under the `OpenAPI` root `root` read with `settings`.
+    fn loaded_back_reference(root: Value, settings: &JsonSchemaSettings, reference: &str) -> Value {
+        let source: OpenApiSource = root_source(root, settings);
+        let Value::Object(map) = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Back": {"$ref": reference}
+        }}}) else {
+            panic!("an object");
+        };
+        let (document, _) = convert_loaded_under(map, &source).expect("convert");
+        document["components"]["schemas"]["Back"]["$ref"].clone()
+    }
+
+    fn openapi_input() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .build()
+    }
+
+    #[test]
+    fn loaded_reference_to_a_root_component_moves_to_its_definition() {
+        let root: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"properties": {"tag": {"type": "string"}}}
+        }}});
+        let expected: Vec<Value> = vec![
+            json!("api.json#/definitions/Pet"),
+            json!("api.json#/definitions/Pet/properties/tag"),
+            json!("https://example.com/api.json#/definitions/Pet"),
+            json!("./api.json#/definitions/Pet"),
+        ];
+        let actual: Vec<Value> = [
+            "api.json#/components/schemas/Pet",
+            "api.json#/components/schemas/Pet/properties/tag",
+            "https://example.com/api.json#/components/schemas/Pet",
+            "./api.json#/components/schemas/Pet",
+        ]
+        .into_iter()
+        .map(|reference| loaded_back_reference(root.clone(), &openapi_input(), reference))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_reference_to_a_root_31_component_moves_to_its_defs_entry() {
+        let root: Value = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "a/b": {"type": "string"}
+        }}});
+        let expected: Value = json!("api.json#/$defs/a~1b");
+        let actual: Value =
+            loaded_back_reference(root, &openapi_input(), "api.json#/components/schemas/a~1b");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_reference_to_a_root_operation_schema_moves_to_its_hoisted_definition() {
+        let root: Value = json!({"openapi": "3.0.3", "paths": {"/pets": {"post": {
+            "operationId": "createPet",
+            "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}}
+        }}}});
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_operation_schemas(OperationSchemas::Included)
+            .build();
+        let expected: Value = json!("api.json#/definitions/CreatePetRequest");
+        let actual: Value = loaded_back_reference(
+            root,
+            &settings,
+            "api.json#/paths/~1pets/post/requestBody/content/application~1json/schema",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_reference_to_what_the_root_conversion_dropped_stays_as_written() {
+        // Neither is in the converted root: `components/parameters` is dropped, and operation
+        // schemas are not hoisted by default. An unknown component and another file are left too.
+        let root: Value = json!({"openapi": "3.0.3",
+            "paths": {"/pets": {"post": {
+                "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}}
+            }}},
+            "components": {"schemas": {"Pet": {}}, "parameters": {"P": {"schema": {}}}}
+        });
+        let references: [&str; 5] = [
+            "api.json#/components/parameters/P/schema",
+            "api.json#/paths/~1pets/post/requestBody/content/application~1json/schema",
+            "api.json#/components/schemas/Missing",
+            "other.json#/components/schemas/Pet",
+            "api.json",
+        ];
+        let expected: Vec<Value> = references
+            .iter()
+            .map(|reference| json!(reference))
+            .collect();
+        let actual: Vec<Value> = references
+            .into_iter()
+            .map(|reference| loaded_back_reference(root.clone(), &openapi_input(), reference))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_discriminator_mapping_to_a_root_component_moves_to_its_definition() {
+        let source: OpenApiSource = root_source(
+            json!({"openapi": "3.0.3", "components": {"schemas": {"Cat": {}}}}),
+            &openapi_input(),
+        );
+        let Value::Object(map) = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"discriminator": {"propertyName": "kind", "mapping": {
+                "cat": "api.json#/components/schemas/Cat"
+            }}}
+        }}}) else {
+            panic!("an object");
+        };
+        let expected: Value = json!("api.json#/definitions/Cat");
+        let actual: Value =
+            convert_loaded_under(map, &source).expect("convert").0["components"]["schemas"]["Pet"]
+                ["discriminator"]["mapping"]["cat"]
+                .clone();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn locations_convert_is_the_inverse_of_restore() {
+        let converted: Converted = to_json_schema(
+            json!({"openapi": "3.0.3", "components": {"schemas": {"Pet": {}}}}),
+            &openapi_input(),
+        )
+        .expect("convert");
+        let written: Vec<String> = ["components", "schemas", "Pet", "properties", "x"]
+            .map(str::to_string)
+            .to_vec();
+        let moved: Option<Vec<String>> = converted.locations.convert(&written);
+        let expected: (Option<Vec<String>>, Vec<String>) = (
+            Some(
+                ["definitions", "Pet", "properties", "x"]
+                    .map(str::to_string)
+                    .to_vec(),
+            ),
+            written.clone(),
+        );
+        let actual: (Option<Vec<String>>, Vec<String>) = (
+            moved.clone(),
+            converted
+                .locations
+                .restore(&JsonPointer::from(moved.unwrap_or_default()))
+                .segments()
+                .map(str::to_string)
+                .collect(),
+        );
         assert_eq!(expected, actual);
     }
 }

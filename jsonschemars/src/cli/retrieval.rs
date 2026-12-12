@@ -1,8 +1,10 @@
 //! Retrieval of documents a `$ref` names, shared by every subcommand that reads a schema:
 //! `--file-root`, `--allow-remote-refs` and the HTTP client's options.
 
+use super::utils::is_yaml;
+use super::yaml;
 use clap::{Arg, ArgMatches};
-use json_schema_rs::{FileRetriever, Retrieve, RetrieveError};
+use json_schema_rs::{FileRetriever, Retrieve, RetrieveError, file_path};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -125,8 +127,8 @@ fn http_retriever(options: &HttpOptions) -> Result<json_schema_rs::HttpRetriever
     Ok(json_schema_rs::HttpRetriever::with_client(client))
 }
 
-/// The CLI's retriever: `file:` URIs inside the file root, and `http:` / `https:` URLs when
-/// remote retrieval is enabled.
+/// The CLI's retriever: `file:` URIs inside the file root (a `.yaml` / `.yml` file read as YAML,
+/// as on the command line), and `http:` / `https:` URLs when remote retrieval is enabled.
 #[derive(Clone)]
 pub(crate) struct CliRetriever {
     file: FileRetriever,
@@ -161,13 +163,27 @@ impl CliRetriever {
     }
 }
 
+impl CliRetriever {
+    /// The document at the `file:` URI `uri`: YAML when its path ends in `.yaml` or `.yml`
+    /// (the name the `$ref` wrote, before symbolic links), else JSON.
+    fn retrieve_file(&self, uri: &str) -> Result<Value, RetrieveError> {
+        if !file_path(uri).is_some_and(|path| is_yaml(&path)) {
+            return self.file.retrieve(uri);
+        }
+        let (path, text): (PathBuf, String) = self.file.read_text(uri)?;
+        yaml::from_slice(text.as_bytes()).map_err(|e| RetrieveError::Other {
+            reason: format!("{} is not YAML: {e}", path.display()),
+        })
+    }
+}
+
 impl Retrieve for CliRetriever {
     fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
         let scheme: String = uri
             .split_once(':')
             .map_or_default(|(scheme, _)| scheme.to_ascii_lowercase());
         match scheme.as_str() {
-            "file" => self.file.retrieve(uri).map_err(|e| match e {
+            "file" => self.retrieve_file(uri).map_err(|e| match e {
                 // Point at the flag only when the root is what refused the file.
                 RetrieveError::OutsideFileRoot { .. } => RetrieveError::Other {
                     reason: format!("{e} (set it with --file-root)"),

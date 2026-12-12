@@ -416,7 +416,12 @@ validation and codegen then see only JSON Schema.
   its root. The OpenAPI specs say a Reference Object's target is read as a Schema Object of the target
   document's version (OAS 3.0.3 §4.7.24, OAS 3.1.0 §4.8.24), so plain JSON Schema would misread `nullable`.
   The root carries the trigger (`JsonSchema::openapi`, set by parsing), so a JSON Schema root never reads a
-  loaded file as OpenAPI, and a loaded file without `openapi` stays JSON Schema. Not covered: a CLI
+  loaded file as OpenAPI, and a loaded file without `openapi` stays JSON Schema. A `$ref` (or `discriminator`
+  value) in it back into the root as written (`api.yaml#/components/schemas/Pet`, or an operation schema's
+  `api.yaml#/paths/...` under `openapi_operation_schemas = Included`) moves to where the converted root holds
+  that schema (`api.yaml#/definitions/Pet`), through the origins the root recorded; the part before `#` stays as
+  written. The root's URI is the registry's base URI. A `$ref` into a part of the root the conversion dropped
+  (`#/components/parameters/...`) stays as written and does not resolve. Not covered: a CLI
   `--resource` (parsed before the root, as JSON Schema) and operation schemas of a loaded file (only its
   components are read; a Reference Object to another file under `paths` is still skipped).
 - **Operation schemas (opt-in).** `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
@@ -2766,8 +2771,10 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   retrieved exactly like any `$ref`; payloads naming the same schema share one compile. The price is a
   `/$ref` prefix on evaluation paths, which is honest: evaluation does go through that `$ref`.
 - **YAML:** `.yaml` / `.yml` schema, resource and payload files are parsed with `serde-saphyr` into a
-  `Value`. Stdin stays JSON (no extension to go by), and retrieved documents stay JSON, since retrieval is the
-  library's `FileRetriever`, which takes no YAML dependency. Plain scalars resolve by the
+  `Value`, and so is a `file:` document a `$ref` names whose path (as the `$ref` wrote it, before symbolic
+  links) ends in `.yaml` / `.yml`: the CLI's retriever reads it through `FileRetriever::read_text` (the same
+  file-root checks) and parses it itself, so the library takes no YAML dependency. Stdin stays JSON (no
+  extension to go by), and so do `http:` / `https:` documents. Plain scalars resolve by the
   [YAML 1.2 core schema](https://yaml.org/spec/1.2.2/#103-core-schema), the one JSON-compatible YAML is
   written against: only `true` / `false` (any of their three cases) are booleans, so `NO` and `on` are
   strings, `<<` is an ordinary key, and a number spelling outside the schema (`1_000`, `0b11`, `-0x10`)
