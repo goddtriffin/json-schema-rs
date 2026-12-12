@@ -1714,12 +1714,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     ) -> bool {
         // Path arena: each entry is (parent entry, segment); materialised only when needed.
         let mut paths: Vec<(usize, Segment<'_>)> = Vec::new();
-        let mut stack: DiscoveryStack<'_> = vec![(node, None, parent_scope, 1)];
+        let mut stack: DiscoveryStack<'_> = vec![(node, None, parent_scope, 1, true)];
         let materialise = |paths: &Vec<(usize, Segment<'_>)>, at: Option<usize>| -> Vec<String> {
             materialise(base_pointer, paths, at)
         };
         let mut visit: usize = 0;
-        while let Some((node, path, parent_scope, depth)) = stack.pop() {
+        while let Some((node, path, parent_scope, depth, schema_position)) = stack.pop() {
             visit += 1;
             let dialect: Dialect = self.registry.resources[parent_scope.0].dialect;
             let mut scope: Scope = parent_scope;
@@ -1783,8 +1783,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             }
             let parent: Dialect = dialect;
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
-            // A document's schema positions; a schema found under an unknown keyword may be data.
-            if walk.is_some() {
+            // A document's schema positions only: a schema object under a keyword the dialect
+            // does not define, or whose vocabulary is not in force, is data.
+            if walk.is_some() && schema_position {
                 self.check_read_keywords(node, parent, dialect, || {
                     encoded_pointer(base_pointer, &paths, path)
                 });
@@ -1813,7 +1814,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 });
             }
             let depth: Option<usize> = bound.then_some(depth);
-            if !push_children(&mut stack, &mut paths, node, path, scope, dialect, depth) {
+            let children: ChildrenOf = ChildrenOf::new(path, scope, dialect, schema_position);
+            if !push_children(&mut stack, &mut paths, node, children, depth) {
                 return false;
             }
         }
@@ -1860,9 +1862,9 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut out: Vec<(usize, String)> = Vec::new();
         let mut changes = scope_changes.iter().peekable();
         let mut paths: Vec<(usize, Segment<'_>)> = Vec::new();
-        let mut stack: DiscoveryStack<'_> = vec![(node, None, document.scope, 1)];
+        let mut stack: DiscoveryStack<'_> = vec![(node, None, document.scope, 1, true)];
         let mut visit: usize = 0;
-        while let Some((node, path, parent_scope, _)) = stack.pop() {
+        while let Some((node, path, parent_scope, _, schema_position)) = stack.pop() {
             visit += 1;
             let scope: Scope = match changes.next_if(|(at, _)| *at == visit) {
                 Some((_, scope)) => *scope,
@@ -1872,7 +1874,8 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 out.push((visit, encoded_pointer(&[], &paths, path)));
             }
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
-            push_children(&mut stack, &mut paths, node, path, scope, dialect, None);
+            let children: ChildrenOf = ChildrenOf::new(path, scope, dialect, schema_position);
+            push_children(&mut stack, &mut paths, node, children, None);
         }
         out
     }
@@ -2340,11 +2343,52 @@ thread_local! {
     static NESTING_CHECKED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A discovery work stack: a node, its path-arena entry, the scope of its parent, and its depth
-/// in arrays and objects (the document root is 1).
-type DiscoveryStack<'r> = Vec<(Node<'r>, Option<usize>, Scope, usize)>;
+/// A discovery work stack: a node, its path-arena entry, the scope of its parent, its depth
+/// in arrays and objects (the document root is 1), and whether it is in a schema position (see
+/// [`in_force`]).
+type DiscoveryStack<'r> = Vec<(Node<'r>, Option<usize>, Scope, usize, bool)>;
 
-/// Pushes `node`'s children (in `dialect`, at `path` in the arena) onto a discovery stack, so
+/// What [`push_children`] needs to know about the node whose children it pushes.
+#[derive(Clone, Copy)]
+struct ChildrenOf {
+    /// The node's path-arena entry (`None` = the walk's root).
+    path: Option<usize>,
+    /// The node's scope.
+    scope: Scope,
+    /// The dialect of the node's resource.
+    dialect: Dialect,
+    /// Whether the node is in a schema position.
+    schema_position: bool,
+}
+
+impl ChildrenOf {
+    const fn new(
+        path: Option<usize>,
+        scope: Scope,
+        dialect: Dialect,
+        schema_position: bool,
+    ) -> Self {
+        ChildrenOf {
+            path,
+            scope,
+            dialect,
+            schema_position,
+        }
+    }
+}
+
+/// Whether `keyword` holds schemas in `dialect`: the dialect defines it and its vocabulary is in
+/// force. A schema object under any other keyword is data (the typed model walks `$defs`,
+/// `properties` and the rest whatever the dialect, so their objects may be data), and so is
+/// everything under it.
+fn in_force(keyword: &str, dialect: Dialect) -> bool {
+    dialect
+        .keyword(keyword)
+        .and_then(|k| checked_shape(k, dialect, true))
+        .is_some()
+}
+
+/// Pushes the children of `node` (described by `of`) onto a discovery stack, so
 /// they are popped in schema order. Children go straight onto the stack, and the children of one
 /// keyword share that keyword's arena entry, so a node costs no allocation of its own.
 ///
@@ -2356,11 +2400,15 @@ fn push_children<'r>(
     stack: &mut DiscoveryStack<'r>,
     paths: &mut Vec<(usize, Segment<'r>)>,
     node: Node<'r>,
-    path: Option<usize>,
-    scope: Scope,
-    dialect: Dialect,
+    of: ChildrenOf,
     bound: Option<usize>,
 ) -> bool {
+    let ChildrenOf {
+        path,
+        scope,
+        dialect,
+        schema_position,
+    } = of;
     #[cfg(test)]
     if bound.is_some() {
         NESTING_CHECKED_NODES.with(|nodes| nodes.set(nodes.get() + 1));
@@ -2378,6 +2426,8 @@ fn push_children<'r>(
         depth,
         bound: bound.is_some(),
         fits: true,
+        dialect,
+        schema_position,
     };
     match node {
         Node::Typed(schema) => {
@@ -2422,9 +2472,9 @@ fn push_children<'r>(
                     }),
                 );
             }
-            children.keywords(&schema.extensions, dialect);
+            children.keywords(&schema.extensions);
         }
-        Node::Raw(obj) => children.keywords(obj, dialect),
+        Node::Raw(obj) => children.keywords(obj),
     }
     let fits: bool = children.fits;
     stack[start..].reverse();
@@ -2505,9 +2555,18 @@ struct Children<'s, 'r> {
     bound: bool,
     /// Whether every value checked so far nests within the limit.
     fits: bool,
+    /// The dialect of the node's resource.
+    dialect: Dialect,
+    /// Whether the node is in a schema position (see [`in_force`]).
+    schema_position: bool,
 }
 
 impl<'r> Children<'_, 'r> {
+    /// Whether the children under `keyword` are in a schema position.
+    fn schema_position(&self, keyword: &str) -> bool {
+        self.schema_position && in_force(keyword, self.dialect)
+    }
+
     fn entry(&mut self, parent: usize, segment: Segment<'r>) -> usize {
         self.paths.push((parent, segment));
         self.paths.len() - 1
@@ -2516,14 +2575,16 @@ impl<'r> Children<'_, 'r> {
     /// The subschema that is the value of `keyword`.
     fn single(&mut self, keyword: &'r str, child: Node<'r>) {
         let at: usize = self.entry(self.parent, Segment::Key(keyword));
+        let schema_position: bool = self.schema_position(keyword);
         self.stack
-            .push((child, Some(at), self.scope, self.depth + 1));
+            .push((child, Some(at), self.scope, self.depth + 1, schema_position));
     }
 
     /// The subschemas in the value of `keyword`, each with its segment under it. The keyword's
     /// entry is pushed once, and only when it has a child.
     fn nested(&mut self, keyword: &'r str, items: impl Iterator<Item = (Segment<'r>, Node<'r>)>) {
         let mut keyword_at: Option<usize> = None;
+        let schema_position: bool = self.schema_position(keyword);
         for (segment, child) in items {
             let parent: usize = match keyword_at {
                 Some(at) => at,
@@ -2531,17 +2592,14 @@ impl<'r> Children<'_, 'r> {
             };
             let at: usize = self.entry(parent, segment);
             self.stack
-                .push((child, Some(at), self.scope, self.depth + 2));
+                .push((child, Some(at), self.scope, self.depth + 2, schema_position));
         }
     }
 
     /// The subschemas in raw `keywords`: only the keywords whose value holds subschemas in
-    /// `dialect`. When the walk checks nesting, any other value is checked here.
-    fn keywords(
-        &mut self,
-        keywords: impl IntoIterator<Item = (&'r String, &'r Value)>,
-        dialect: Dialect,
-    ) {
+    /// the node's dialect. When the walk checks nesting, any other value is checked here.
+    fn keywords(&mut self, keywords: impl IntoIterator<Item = (&'r String, &'r Value)>) {
+        let dialect: Dialect = self.dialect;
         for (key, value) in keywords {
             match dialect.keyword(key).and_then(|k| k.subschemas) {
                 Some(position) => self.raw(key, value, position),
@@ -7535,6 +7593,29 @@ mod tests {
         assert_eq!(x_json_declared_again_at_h(), actual);
     }
 
+    /// `x.json#a` inside `sub.json`, itself inside `x.json`, names an ancestor resource, not the
+    /// enclosing one: it opens a second `x.json`.
+    #[test]
+    fn draft7_id_with_fragment_of_an_ancestor_resource_is_a_duplicate_id() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$id": X_JSON,
+            "definitions": {
+                "s": {"$id": "sub.json", "definitions": {"h": {"$id": "x.json#a"}}}
+            }
+        });
+        let error = || {
+            Err(vec![RegistryError::DuplicateId {
+                uri: X_JSON.to_string(),
+                first: String::new(),
+                second: "/definitions/s/definitions/h".to_string(),
+            }])
+        };
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [error(), error(), error()];
+        let actual = verdicts_on_every_build_path(&root, &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
     /// An id fragment of another resource still opens that resource, named by the fragment.
     #[test]
     fn draft7_id_with_fragment_of_another_resource_opens_it() {
@@ -7660,6 +7741,94 @@ mod tests {
     fn wrong_id_under_an_unknown_keyword_is_not_read() {
         let expected: Result<(), Vec<RegistryError>> = Ok(());
         let actual = serde_build_error(&json!({"x-data": {"$id": 5, "type": "object"}}));
+        assert_eq!(expected, actual);
+    }
+
+    /// `$defs` is no draft 7 keyword, and draft 4 has neither `$defs` nor `$id`: an object under
+    /// it is data, even where the typed model reads it into a schema field.
+    #[test]
+    fn wrong_id_under_a_keyword_the_draft_does_not_define_is_not_read() {
+        let expected: [Result<(), Vec<RegistryError>>; 3] = [Ok(()), Ok(()), Ok(())];
+        let actual: [Result<(), Vec<RegistryError>>; 3] = [
+            serde_build_error(&json!({"$schema": DRAFT7, "$defs": {"a": {"$ref": 5}}})),
+            serde_build_error(&json!({"$schema": DRAFT7, "$defs": {"a": {"$id": 5}}})),
+            serde_build_error(&json!({"$schema": DRAFT4, "$defs": {"a": {"id": 5}}})),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Everything under a data position is data, schema keywords included.
+    #[test]
+    fn wrong_id_nested_under_a_keyword_the_draft_does_not_define_is_not_read() {
+        let expected: Result<(), Vec<RegistryError>> = Ok(());
+        let actual = serde_build_error(&json!({
+            "$schema": DRAFT7,
+            "$defs": {"a": {"properties": {"b": {"allOf": [{"$id": 5}]}}}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    /// The parse path reads the draft 7 `$defs` value as data too.
+    #[test]
+    fn draft7_defs_with_a_wrong_ref_parses() {
+        let expected: bool = true;
+        let actual: bool =
+            Schema::try_from(&json!({"$schema": DRAFT7, "$defs": {"a": {"$ref": 5}}}))
+                .is_ok_and(|schema| Registry::new(&schema).is_ok());
+        assert_eq!(expected, actual);
+    }
+
+    /// The same keyword in a draft that defines it is read.
+    #[test]
+    fn wrong_id_under_defs_in_draft2020_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("/$defs/a", "$ref", "a string")]);
+        let actual = serde_build_error(&json!({"$schema": DRAFT2020, "$defs": {"a": {"$ref": 5}}}));
+        assert_eq!(expected, actual);
+    }
+
+    /// The build errors of a registry for `schema`, read with serde, whose `$schema` is a custom
+    /// 2020-12 metaschema with only the core and validation vocabularies.
+    fn core_validation_build_error(schema: &Value) -> Result<(), Vec<RegistryError>> {
+        let schema: Schema = serde_json::from_value(schema.clone()).expect("serde read");
+        let vocabulary: Value = json!({
+            "https://json-schema.org/draft/2020-12/vocab/core": true,
+            "https://json-schema.org/draft/2020-12/vocab/validation": true
+        });
+        Registry::builder()
+            .document("https://example.com/meta", custom_metaschema(&vocabulary))
+            .build(&schema)
+            .map(|_| ())
+            .map_err(RegistryErrors::into_vec)
+    }
+
+    /// Without the applicator vocabulary, `properties` and `allOf` are unknown keywords: their
+    /// objects are data.
+    #[test]
+    fn wrong_id_under_an_applicator_out_of_force_is_not_read() {
+        let expected: [Result<(), Vec<RegistryError>>; 2] = [Ok(()), Ok(())];
+        let actual: [Result<(), Vec<RegistryError>>; 2] = [
+            core_validation_build_error(&json!({
+                "$schema": "https://example.com/meta",
+                "properties": {"a": {"$ref": 5}}
+            })),
+            core_validation_build_error(&json!({
+                "$schema": "https://example.com/meta",
+                "allOf": [{"$id": 5}]
+            })),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// `$defs` is core: in force under the same metaschema.
+    #[test]
+    fn wrong_id_under_defs_without_the_applicator_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("/$defs/a", "$id", "a string")]);
+        let actual = core_validation_build_error(&json!({
+            "$schema": "https://example.com/meta",
+            "$defs": {"a": {"$id": 5}}
+        }));
         assert_eq!(expected, actual);
     }
 

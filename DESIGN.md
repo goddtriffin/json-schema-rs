@@ -658,7 +658,12 @@ library crates depend on no competitor code ([Crates](#crates)).
   `RegistryError::InvalidKeywordValue` with its location and expected type, not a keyword ignored. Parsing
   already refuses such a value; a model read with serde's `Deserialize` or built in code can hold one in
   `extensions`. Only keywords the node's draft defines are checked ([Keyword values](#keyword-values)), at
-  schema positions of the documents the build walks.
+  schema positions of the documents the build walks: a node reached only through keywords the parent's
+  dialect defines with their vocabulary in force. The typed model reads `$defs`, `definitions`,
+  `properties` and the applicators into schema fields in every draft, so an object under draft 7's `$defs`,
+  or under `properties` with the applicator vocabulary out of force, is data and is not checked, nor is
+  anything under it. Draft 7 ignores `$ref` siblings, yet a wrong-typed id beside `$ref`
+  (`{"$ref": "#", "$id": 5}`) is an error on both read paths, as the parser already refuses it.
 
 #### Discovery
 
