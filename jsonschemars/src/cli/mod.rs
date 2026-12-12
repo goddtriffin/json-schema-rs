@@ -112,7 +112,7 @@ fn jss_args() -> [Arg; 15] {
             .long("jss-input-format")
             .value_name("FORMAT")
             .value_parser(["json-schema", "openapi"])
-            .help("JSON Schema Settings: read each schema document as JSON Schema, or as an OpenAPI 3.x document whose components/schemas are the definitions (openapi); resources and documents a $ref loads stay JSON Schema (default: json-schema)"),
+            .help("JSON Schema Settings: read each schema document as JSON Schema, or as an OpenAPI 3.x document whose components/schemas are the definitions (openapi); resources stay JSON Schema, and a document a $ref loads too unless it is an OpenAPI document (default: json-schema)"),
         Arg::new("jss-openapi-schema")
             .long("jss-openapi-schema")
             .value_name("NAME")

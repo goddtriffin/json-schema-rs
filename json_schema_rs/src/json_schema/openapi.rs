@@ -9,6 +9,7 @@ use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// `$schema` of a document converted from `OpenAPI` 3.0.
 const DRAFT_04_URI: &str = "http://json-schema.org/draft-04/schema#";
@@ -94,12 +95,14 @@ pub(crate) struct Converted {
     pub(crate) keywords: OpenApiKeywords,
     /// Where each definition of [`Converted::document`] was in the `OpenAPI` document.
     pub(crate) locations: Locations,
+    /// The root's [`JsonSchemaSettings::openapi_nullable_ref`].
+    pub(crate) nullable_ref: NullableRef,
 }
 
 /// Where each definition of a converted document was in the `OpenAPI` document
 /// (`/definitions/Pet` was `/components/schemas/Pet`), so a parse error names the location the
 /// user wrote.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Locations {
     /// The root keyword the definitions are under (`definitions` or `$defs`).
     container: &'static str,
@@ -169,6 +172,32 @@ impl Locations {
             }
             other => other,
         })
+    }
+}
+
+/// What a root parsed from an `OpenAPI` document ([`InputFormat::OpenApi`]) keeps of it, held in
+/// [`JsonSchema::openapi`](super::JsonSchema::openapi): where each of the root's definitions was
+/// in the `OpenAPI` document, so a validation error's `absoluteKeywordLocation` names the
+/// location the user wrote (`#/components/schemas/Pet/...`, not `#/definitions/Pet/...`), and
+/// how a document a `$ref` loads from it is read. Opaque; set only by parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiSource {
+    pub(crate) locations: Arc<Locations>,
+    /// The root's [`JsonSchemaSettings::openapi_nullable_ref`], applied to the `OpenAPI` 3.0
+    /// documents a `$ref` loads too.
+    pub(crate) nullable_ref: NullableRef,
+}
+
+impl OpenApiSource {
+    /// `segments` (a pointer into the converted root document) as segments of a pointer into the
+    /// `OpenAPI` document ([`Locations::restore`]).
+    pub(crate) fn restore(&self, segments: &[String]) -> Vec<String> {
+        let pointer: JsonPointer = JsonPointer::from(segments.to_vec());
+        self.locations
+            .restore(&pointer)
+            .segments()
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -243,22 +272,8 @@ pub(crate) fn to_json_schema(
             .to_string();
         return Err(OpenApiError::NullableRefOutsideOpenApi30 { version });
     }
-    let own_dialect: Option<&str> = match schema_object {
-        SchemaObject::Draft04 => None,
-        SchemaObject::Draft202012 => document
-            .get("jsonSchemaDialect")
-            .and_then(Value::as_str)
-            .filter(|uri| !is_openapi_dialect(uri)),
-    };
-    let keywords: OpenApiKeywords = match (schema_object, own_dialect) {
-        (SchemaObject::Draft04, _) => OpenApiKeywords::Oas30,
-        (SchemaObject::Draft202012, None) => OpenApiKeywords::Oas31,
-        (SchemaObject::Draft202012, Some(_)) => OpenApiKeywords::None,
-    };
-    let schema_uri: String = match schema_object {
-        SchemaObject::Draft04 => DRAFT_04_URI.to_string(),
-        SchemaObject::Draft202012 => own_dialect.unwrap_or(DRAFT_2020_12_URI).to_string(),
-    };
+    let (keywords, schema_uri): (OpenApiKeywords, String) =
+        schema_dialect(schema_object, &document);
     let document_uri: Option<Uri> = settings
         .openapi_document_uri
         .as_deref()
@@ -277,6 +292,7 @@ pub(crate) fn to_json_schema(
     let mut locations: Locations = Locations::of_components(container, &schemas);
     let mut rewrite: Rewrite = Rewrite {
         schema_object,
+        container,
         names: schemas.keys().cloned().collect(),
         document_uri,
         nullable_ref: settings.openapi_nullable_ref,
@@ -328,7 +344,117 @@ pub(crate) fn to_json_schema(
         settings,
         keywords,
         locations,
+        nullable_ref: rewrite.nullable_ref,
     })
+}
+
+/// The `OpenAPI` keywords strict parsing accepts in `document`'s schemas and the `$schema` its
+/// converted form declares: draft 4 for `OpenAPI` 3.0; for 3.1 and 3.2, the document's
+/// `jsonSchemaDialect` when it is not an `OpenAPI` dialect, else Draft 2020-12.
+fn schema_dialect(
+    schema_object: SchemaObject,
+    document: &Map<String, Value>,
+) -> (OpenApiKeywords, String) {
+    let own_dialect: Option<&str> = match schema_object {
+        SchemaObject::Draft04 => None,
+        SchemaObject::Draft202012 => document
+            .get("jsonSchemaDialect")
+            .and_then(Value::as_str)
+            .filter(|uri| !is_openapi_dialect(uri)),
+    };
+    match (schema_object, own_dialect) {
+        (SchemaObject::Draft04, _) => (OpenApiKeywords::Oas30, DRAFT_04_URI.to_string()),
+        (SchemaObject::Draft202012, None) => {
+            (OpenApiKeywords::Oas31, DRAFT_2020_12_URI.to_string())
+        }
+        (SchemaObject::Draft202012, Some(uri)) => (OpenApiKeywords::None, uri.to_string()),
+    }
+}
+
+/// Whether `document` (a document a `$ref` loaded) is an `OpenAPI` document: an object whose
+/// `openapi` field is a string (OAS 3.0.3 §4.7.1, OAS 3.1.0 §4.8.1).
+pub(crate) fn is_openapi_document(document: &Value) -> bool {
+    document.get("openapi").is_some_and(Value::is_string)
+}
+
+/// An `OpenAPI` document a `$ref` loaded, read as JSON Schema in place ([`convert_loaded`]).
+#[derive(Debug)]
+pub(crate) struct LoadedOpenApi {
+    /// The `OpenAPI` keywords strict parsing accepts in the document's schemas.
+    pub(crate) keywords: OpenApiKeywords,
+    /// Whether the document is `OpenAPI` 3.0, whose `"type": "integer"` stays numeric.
+    pub(crate) oas30: bool,
+}
+
+/// Reads `document`, an `OpenAPI` document ([`is_openapi_document`]) that a `$ref` loaded from
+/// `uri` while the root was read from `OpenAPI`, as the JSON Schema document it stands for,
+/// keeping its layout so every pointer into it still names what it named: its
+/// `components/schemas` are rewritten as the root's are ([`Rewrite::schemas`]: `OpenAPI` 3.0's
+/// `nullable`, under `nullable_ref` too; a reference to the document's own URI becomes a
+/// fragment; a `$schema` naming the `OpenAPI` dialect reads as Draft 2020-12) but stay where they
+/// are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
+/// Operation schemas are not read: only components are.
+pub(crate) fn convert_loaded(
+    document: &mut Map<String, Value>,
+    uri: &Uri,
+    nullable_ref: NullableRef,
+) -> Result<LoadedOpenApi, OpenApiError> {
+    let schema_object: SchemaObject = SchemaObject::of(document)?;
+    let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, document);
+    let schemas: Option<&mut Map<String, Value>> = match document.get_mut("components") {
+        None => None,
+        Some(Value::Object(components)) => match components.get_mut("schemas") {
+            None => None,
+            Some(Value::Object(schemas)) => Some(schemas),
+            Some(_) => return Err(OpenApiError::InvalidComponents),
+        },
+        Some(_) => return Err(OpenApiError::InvalidComponents),
+    };
+    if let Some(schemas) = schemas {
+        let mut rewrite: Rewrite = Rewrite {
+            schema_object,
+            container: "components/schemas",
+            names: schemas.keys().cloned().collect(),
+            document_uri: Some(uri.clone()),
+            // `nullable` exists only in `OpenAPI` 3.0's Schema Object.
+            nullable_ref: match schema_object {
+                SchemaObject::Draft04 => nullable_ref,
+                SchemaObject::Draft202012 => NullableRef::Ignored,
+            },
+            null_components: BTreeSet::new(),
+        };
+        if rewrite.nullable_ref == NullableRef::AllowsNull {
+            rewrite.null_components = rewrite.null_components(schemas);
+        }
+        rewrite.schemas(schemas)?;
+    }
+    document.insert("$schema".to_string(), Value::String(schema_uri));
+    Ok(LoadedOpenApi {
+        keywords,
+        oas30: schema_object == SchemaObject::Draft04,
+    })
+}
+
+/// The fixed fields of the `OpenAPI` Object (OAS 3.0.3 §4.7.1; OAS 3.1.0 §4.8.1 adds
+/// `jsonSchemaDialect` and `webhooks`; OAS 3.2 §4.1 adds `$self`), which strict parsing accepts
+/// at the root of an `OpenAPI` document a `$ref` loaded, beside `x-` extensions.
+const OPENAPI_OBJECT_FIELDS: [&str; 11] = [
+    "openapi",
+    "$self",
+    "info",
+    "jsonSchemaDialect",
+    "servers",
+    "paths",
+    "webhooks",
+    "components",
+    "security",
+    "tags",
+    "externalDocs",
+];
+
+/// Whether `key` is a field of the `OpenAPI` Object ([`OPENAPI_OBJECT_FIELDS`]) or an extension.
+pub(crate) fn is_openapi_object_field(key: &str) -> bool {
+    key.starts_with("x-") || OPENAPI_OBJECT_FIELDS.contains(&key)
 }
 
 /// `document`'s `components/schemas`, its `components` removed. A `components` or `schemas`
@@ -953,13 +1079,18 @@ impl Names {
 /// The `$ref` to component `name` once it is under `container`: `#/definitions/a~1b`.
 fn component_reference(container: &str, name: &str) -> String {
     let mut reference: String = "#".to_string();
-    push_uri_fragment([container, name].into_iter(), &mut reference);
+    // A container of several segments (`components/schemas`) is a pointer of its own.
+    push_uri_fragment(container.split('/').chain([name]), &mut reference);
     reference
 }
 
 /// How the schemas of `components/schemas` are rewritten.
 struct Rewrite {
     schema_object: SchemaObject,
+    /// Where the components are after the rewrite (`definitions`, `$defs`, or
+    /// `components/schemas` in a document a `$ref` loaded, which keeps its layout), which each
+    /// reference to one is moved to.
+    container: &'static str,
     /// The keys of `components/schemas`, which a `discriminator.mapping` value can name.
     names: BTreeSet<String>,
     /// The URI the document was read from, if known.
@@ -1019,7 +1150,7 @@ impl Rewrite {
                 if let Some(rest) = local.strip_prefix(COMPONENTS_SCHEMAS)
                     && (rest.is_empty() || rest.starts_with('/'))
                 {
-                    *reference = format!("#/{}{rest}", self.schema_object.container());
+                    *reference = format!("#/{}{rest}", self.container);
                 } else if let Some(rest) = local.strip_prefix(COMPONENTS)
                     && (rest.is_empty() || rest.starts_with('/'))
                 {
@@ -1174,7 +1305,7 @@ impl Rewrite {
     /// one (`#/components/schemas/Cat`, or through the document's own URI) moves to the container.
     /// Any other value is left as written: `discriminator` is an annotation, never resolved.
     fn rewrite_mapping(&self, target: &mut String, base: Option<&Uri>) {
-        let container: &'static str = self.schema_object.container();
+        let container: &'static str = self.container;
         if self.names.contains(target.as_str()) {
             *target = component_reference(container, target);
             return;
@@ -1262,11 +1393,13 @@ fn is_reference_schema(schema: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Converted, Names, OpenApiKeywords, is_openapi_dialect, pascal_case, to_json_schema,
+        Converted, LoadedOpenApi, Names, OpenApiKeywords, convert_loaded, is_openapi_dialect,
+        is_openapi_document, is_openapi_object_field, pascal_case, to_json_schema,
     };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::IntegerSemantics;
     use crate::json_schema::error::OpenApiError;
+    use crate::json_schema::registry::{Uri, parse_uri};
     use crate::json_schema::settings::{
         InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas,
     };
@@ -3751,6 +3884,154 @@ mod tests {
             "$defs",
             "CreatePetRequest",
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// `document` read in place as a document loaded from `https://example.com/common.json`.
+    fn convert_loaded_value(
+        document: Value,
+        nullable_ref: NullableRef,
+    ) -> Result<(Value, OpenApiKeywords), OpenApiError> {
+        let Value::Object(mut map) = document else {
+            panic!("an object");
+        };
+        let uri: Uri = parse_uri("https://example.com/common.json").expect("uri");
+        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, nullable_ref)?;
+        Ok((Value::Object(map), loaded.keywords))
+    }
+
+    #[test]
+    fn loaded_openapi_30_document_keeps_its_layout_and_applies_nullable() {
+        let document: Value = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Common", "version": "1"},
+            "components": {"schemas": {
+                "Code": {"type": "integer", "nullable": true},
+                "Item": {"$ref": "common.json#/components/schemas/Code"}
+            }}
+        });
+        let expected: Result<(Value, OpenApiKeywords), OpenApiError> = Ok((
+            json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "openapi": "3.0.3",
+                "info": {"title": "Common", "version": "1"},
+                "components": {"schemas": {
+                    "Code": {"type": ["integer", "null"]},
+                    "Item": {"$ref": "#/components/schemas/Code"}
+                }}
+            }),
+            OpenApiKeywords::Oas30,
+        ));
+        let actual: Result<(Value, OpenApiKeywords), OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_30_document_wraps_nullable_ref_under_allows_null() {
+        let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Code": {"$ref": "#/components/schemas/Number", "nullable": true},
+            "Number": {"type": "integer"}
+        }}});
+        let expected: Result<Value, OpenApiError> = Ok(json!({
+            "$ref": "#/components/schemas/Number"
+        }));
+        let actual: Result<Value, OpenApiError> =
+            convert_loaded_value(document, NullableRef::AllowsNull)
+                .map(|(value, _)| value["components"]["schemas"]["Code"]["anyOf"][0].clone());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_31_document_ignores_nullable_ref_setting() {
+        let document: Value = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "Code": {"type": "integer"}
+        }}});
+        let expected: Result<(Value, OpenApiKeywords), OpenApiError> = Ok((
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "openapi": "3.1.0",
+                "components": {"schemas": {"Code": {"type": "integer"}}}
+            }),
+            OpenApiKeywords::Oas31,
+        ));
+        let actual: Result<(Value, OpenApiKeywords), OpenApiError> =
+            convert_loaded_value(document, NullableRef::AllowsNull);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_31_json_schema_dialect_becomes_schema() {
+        let document: Value = json!({
+            "openapi": "3.1.0",
+            "jsonSchemaDialect": "https://json-schema.org/draft/2019-09/schema"
+        });
+        let expected: Result<(Option<Value>, OpenApiKeywords), OpenApiError> = Ok((
+            Some(json!("https://json-schema.org/draft/2019-09/schema")),
+            OpenApiKeywords::None,
+        ));
+        let actual: Result<(Option<Value>, OpenApiKeywords), OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored)
+                .map(|(value, keywords)| (value.get("$schema").cloned(), keywords));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_discriminator_mapping_name_names_its_component() {
+        let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"discriminator": {"propertyName": "kind", "mapping": {"cat": "Cat"}}},
+            "Cat": {"type": "object"}
+        }}});
+        let expected: Result<Value, OpenApiError> = Ok(json!("#/components/schemas/Cat"));
+        let actual: Result<Value, OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored).map(|(value, _)| {
+                value["components"]["schemas"]["Pet"]["discriminator"]["mapping"]["cat"].clone()
+            });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_with_invalid_components_is_an_error() {
+        let document: Value = json!({"openapi": "3.0.3", "components": []});
+        let expected: Result<(Value, OpenApiKeywords), OpenApiError> =
+            Err(OpenApiError::InvalidComponents);
+        let actual: Result<(Value, OpenApiKeywords), OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_with_unsupported_version_is_an_error() {
+        let document: Value = json!({"openapi": "2.0"});
+        let expected: Result<(Value, OpenApiKeywords), OpenApiError> =
+            Err(OpenApiError::UnsupportedVersion {
+                version: "2.0".to_string(),
+            });
+        let actual: Result<(Value, OpenApiKeywords), OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_document_is_an_object_with_a_string_openapi_field() {
+        let expected: [bool; 3] = [true, false, false];
+        let actual: [bool; 3] = [
+            is_openapi_document(&json!({"openapi": "3.1.0"})),
+            is_openapi_document(&json!({"openapi": 3.1})),
+            is_openapi_document(&json!({"type": "string"})),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_object_fields_and_extensions_are_accepted_at_a_loaded_root() {
+        let expected: [bool; 4] = [true, true, true, false];
+        let actual: [bool; 4] = [
+            is_openapi_object_field("paths"),
+            is_openapi_object_field("jsonSchemaDialect"),
+            is_openapi_object_field("x-owner"),
+            is_openapi_object_field("colour"),
+        ];
         assert_eq!(expected, actual);
     }
 }

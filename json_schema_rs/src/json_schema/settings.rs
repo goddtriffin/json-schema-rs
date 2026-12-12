@@ -148,7 +148,9 @@ pub struct JsonSchemaSettings {
 
     /// What kind of document the input is. [`InputFormat::JsonSchema`] (default) reads it as
     /// JSON Schema; [`InputFormat::OpenApi`] reads an `OpenAPI` 3.x document's
-    /// `components/schemas`. Documents a `$ref` loads are always read as JSON Schema.
+    /// `components/schemas`. A document a `$ref` loads is read as JSON Schema, unless the root
+    /// was read from `OpenAPI` and the document is an `OpenAPI` document (a string `openapi`
+    /// field), which is read as `OpenAPI` in place (DESIGN.md, *`OpenAPI` input*).
     pub input_format: InputFormat,
 
     /// Under [`InputFormat::OpenApi`], the name of the `components/schemas` entry the document's
