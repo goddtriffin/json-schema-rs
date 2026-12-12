@@ -6764,6 +6764,215 @@ fn cli_validate_json_extension_is_not_read_as_yaml() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn cli_validate_ref_to_a_yaml_file_reads_it_as_yaml() {
+    // From a JSON root and from a YAML root, to `.yaml` and `.yml`, with and without a fragment.
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"properties": {"name": {"$ref": "name.yaml"}, "zip": {"$ref": "defs.yml#/$defs/zip"}}}"#,
+        ),
+        (
+            "s.yaml",
+            "properties:\n  name: {$ref: name.yaml}\n  zip: {$ref: 'defs.yml#/$defs/zip'}\n",
+        ),
+        ("name.yaml", "type: string\n"),
+        ("defs.yml", "$defs:\n  zip:\n    type: integer\n"),
+        ("a.json", r#"{"name": 7, "zip": "x"}"#),
+    ]);
+    let expected_stderr: &str = "/name: expected string, got number\n/zip: expected integer, got string\nerror: validation failed with 2 error(s)\n";
+    let expected: Vec<(i32, String, String)> = vec![
+        (1, String::new(), expected_stderr.to_string()),
+        (1, String::new(), expected_stderr.to_string()),
+    ];
+    let actual: Vec<(i32, String, String)> = ["s.json", "s.yaml"]
+        .into_iter()
+        .map(|schema| cli_validate_args(&path, &["-s", schema, "-p", "a.json"]))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_ref_to_an_invalid_yaml_file_says_it_is_not_yaml() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", r#"{"$ref": "bad.yaml"}"#),
+        ("bad.yaml", "type: [unclosed\n"),
+        ("a.json", "1"),
+    ]);
+    let (code, _, stderr): (i32, String, String) =
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let actual: (i32, bool) = (code, stderr.contains("bad.yaml is not YAML: "));
+    let expected: (i32, bool) = (2, true);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_ref_to_a_json_file_holding_yaml_is_not_json() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", r#"{"$ref": "name.json"}"#),
+        ("name.json", "type: string\n"),
+        ("a.json", "1"),
+    ]);
+    let (code, _, stderr): (i32, String, String) =
+        cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
+    let actual: (i32, bool) = (code, stderr.contains("name.json is not JSON: "));
+    let expected: (i32, bool) = (2, true);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_ref_to_a_yaml_file_outside_the_file_root_is_refused() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    let root: PathBuf = dir.path().canonicalize().expect("canonical temp dir");
+    fs::create_dir(root.join("inside")).expect("create dir");
+    fs::write(root.join("inside/s.json"), r#"{"$ref": "../name.yaml"}"#).expect("write");
+    fs::write(root.join("name.yaml"), "type: string\n").expect("write");
+    fs::write(root.join("inside/a.json"), "1").expect("write");
+    let (code, _, stderr): (i32, String, String) =
+        cli_validate_args(&root.join("inside"), &["-s", "s.json", "-p", "a.json"]);
+    let actual: (i32, bool) = (code, stderr.contains("is outside the file root"));
+    let expected: (i32, bool) = (2, true);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_bundle_embeds_a_yaml_file_a_ref_names() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "name.yaml"}"#,
+        ),
+        ("name.yaml", "type: string\n"),
+    ]);
+    let output = Command::new(jsonschemars_bin())
+        .current_dir(&path)
+        .args(["bundle", "s.json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsonschemars");
+    let stdout: String = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let actual: (bool, bool) = (
+        output.status.success(),
+        stdout.contains(r#""type": "string""#),
+    );
+    let expected: (bool, bool) = (true, true);
+    assert_eq!(expected, actual, "{stdout}");
+}
+
+/// A YAML `OpenAPI` 3.0 root whose `Pet.owner` is `Owner` in `common.yaml`, which refers back to
+/// the root's `Tag` through the root's file name.
+const BACK_REF_API_YAML: &str = "openapi: 3.0.3\ninfo: {title: Pets, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Tag: {type: string}\n    Pet:\n      type: object\n      properties:\n        owner: {$ref: 'common.yaml#/components/schemas/Owner'}\n";
+
+/// The `OpenAPI` 3.0 file `BACK_REF_API_YAML` loads.
+const BACK_REF_COMMON_YAML: &str = "openapi: 3.0.3\ninfo: {title: Common, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Owner:\n      type: object\n      properties:\n        tag: {$ref: 'api.yaml#/components/schemas/Tag'}\n";
+
+#[test]
+fn cli_validate_openapi_loaded_file_ref_back_into_the_root_resolves() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.yaml", BACK_REF_API_YAML),
+        ("common.yaml", BACK_REF_COMMON_YAML),
+    ]);
+    let args: [&str; 4] = [
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-schema",
+        "Pet",
+    ];
+    let expected: Vec<(i32, String)> = vec![
+        (0, String::new()),
+        (
+            1,
+            "/owner/tag: expected string, got number\nerror: validation failed with 1 error(s)\n"
+                .to_string(),
+        ),
+    ];
+    let actual: Vec<(i32, String)> = [r#"{"owner":{"tag":"a"}}"#, r#"{"owner":{"tag":1}}"#]
+        .into_iter()
+        .map(|payload| cli_validate_from(&path, "api.yaml", payload, &args))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// An `OpenAPI` 3.0 root whose `Pet.a` is `A` in `common.yaml`.
+const OTHER_BACK_REF_API_YAML: &str = "openapi: 3.0.3\ninfo: {title: Pets, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Tag: {type: string}\n    Pet:\n      type: object\n      properties:\n        a: {$ref: 'common.yaml#/components/schemas/A'}\n";
+
+/// The file `OTHER_BACK_REF_API_YAML` loads: a parameter's schema, which nothing reaches, and the
+/// schema `A` both refer back to the root's `Tag`.
+const OTHER_BACK_REF_COMMON_YAML: &str = "openapi: 3.0.3\ninfo: {title: Common, version: '1'}\npaths: {}\ncomponents:\n  parameters:\n    P:\n      name: p\n      in: query\n      schema: {$ref: 'api.yaml#/components/schemas/Tag'}\n  schemas:\n    A: {$ref: 'api.yaml#/components/schemas/Tag'}\n";
+
+#[test]
+fn cli_validate_openapi_loaded_file_ref_back_into_the_root_outside_schemas_resolves() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.yaml", OTHER_BACK_REF_API_YAML),
+        ("common.yaml", OTHER_BACK_REF_COMMON_YAML),
+    ]);
+    let args: [&str; 4] = [
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-schema",
+        "Pet",
+    ];
+    let expected: Vec<(i32, String)> = vec![
+        (0, String::new()),
+        (
+            1,
+            "/a: expected string, got number\nerror: validation failed with 1 error(s)\n"
+                .to_string(),
+        ),
+    ];
+    let actual: Vec<(i32, String)> = [r#"{"a":"x"}"#, r#"{"a":1}"#]
+        .into_iter()
+        .map(|payload| cli_validate_from(&path, "api.yaml", payload, &args))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// The file `OTHER_BACK_REF_API_YAML` loads, whose parameter's schema has a property named
+/// `type` (a data keyword's name) that refers back to the root's `Tag`.
+const KEYWORD_NAMED_BACK_REF_COMMON_YAML: &str = "openapi: 3.0.3\ninfo: {title: Common, version: '1'}\npaths: {}\ncomponents:\n  parameters:\n    P:\n      name: p\n      in: query\n      schema:\n        properties:\n          type: {$ref: 'api.yaml#/components/schemas/Tag'}\n  schemas:\n    A: {$ref: 'api.yaml#/components/schemas/Tag'}\n";
+
+#[test]
+fn cli_validate_openapi_loaded_file_ref_back_into_the_root_under_a_keyword_named_property_resolves()
+{
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.yaml", OTHER_BACK_REF_API_YAML),
+        ("common.yaml", KEYWORD_NAMED_BACK_REF_COMMON_YAML),
+    ]);
+    let args: [&str; 4] = [
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-schema",
+        "Pet",
+    ];
+    let expected: Vec<(i32, String)> = vec![
+        (0, String::new()),
+        (
+            1,
+            "/a: expected string, got number\nerror: validation failed with 1 error(s)\n"
+                .to_string(),
+        ),
+    ];
+    let actual: Vec<(i32, String)> = [r#"{"a":"x"}"#, r#"{"a":1}"#]
+        .into_iter()
+        .map(|payload| cli_validate_from(&path, "api.yaml", payload, &args))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_openapi_loaded_file_ref_back_into_the_root_compiles() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.yaml", BACK_REF_API_YAML),
+        ("common.yaml", BACK_REF_COMMON_YAML),
+    ]);
+    let (success, files, stderr): (bool, BTreeMap<String, String>, String) =
+        cli_generate_from(&path, &["api.yaml"], &["--jss-input-format", "openapi"]);
+    let rust: String = files.get("api.rs").cloned().unwrap_or_default();
+    let expected: (bool, bool, String) = (true, true, String::new());
+    let actual: (bool, bool, String) = (success, rust.contains("pub struct Owner"), stderr);
+    assert_eq!(expected, actual, "{rust}");
+}
+
 // --- CLI: HTTP client options ---
 
 #[test]

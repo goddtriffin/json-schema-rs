@@ -136,8 +136,8 @@ pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, S
     }
 }
 
-/// Whether a file is read as YAML. Stdin and retrieved documents stay JSON (DESIGN.md,
-/// *CLI `validate`*).
+/// Whether a file (given on the command line, or a `file:` document a `$ref` names) is read as
+/// YAML. Stdin and `http:` / `https:` documents stay JSON (DESIGN.md, *CLI `validate`*).
 pub(crate) fn is_yaml(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())

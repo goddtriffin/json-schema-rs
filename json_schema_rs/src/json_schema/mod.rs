@@ -39,7 +39,7 @@ pub use registry::{
 };
 #[cfg(feature = "http")]
 pub use retrievers::HttpRetriever;
-pub use retrievers::{FileRetriever, file_path, file_uri};
+pub use retrievers::{FileRetriever, FileText, file_path, file_uri};
 pub use settings::{
     DialectSettings, InputFormat, JsonSchemaSettings, JsonSchemaSettingsBuilder, MetaschemaCheck,
     NullableRef, OperationSchemas, UnknownSchemaUri, resolve_dialect,

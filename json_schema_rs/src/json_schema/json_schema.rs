@@ -1706,14 +1706,15 @@ fn parse_value_in_dialect(
     parse_value_with_keywords(value, resolved, settings, OpenApiKeywords::None, false)
 }
 
-/// Parses `document`, an `OpenAPI` document a `$ref` loaded from `uri` while the root was read
-/// from `OpenAPI` (`source`), as the JSON Schema document it stands for, in place
+/// Parses `document`, an `OpenAPI` document a `$ref` loaded from `uri` while the root (at
+/// `root_uri`) was read from `OpenAPI` (`source`), as the JSON Schema document it stands for, in place
 /// ([`openapi::convert_loaded`]). Strict parsing accepts its root's `OpenAPI` Object fields and
 /// its schemas' `OpenAPI` keywords; `OpenAPI` 3.0's `"type": "integer"` stays numeric unless
 /// `settings` say otherwise, as in the root.
 pub(crate) fn parse_loaded_openapi(
     document: Value,
     uri: &super::registry::Uri,
+    root_uri: &super::registry::Uri,
     source: &OpenApiSource,
     settings: &JsonSchemaSettings,
 ) -> JsonSchemaParseResult<Schema> {
@@ -1725,7 +1726,7 @@ pub(crate) fn parse_loaded_openapi(
         return Err(JsonSchemaParseError::OpenApi(OpenApiError::MissingVersion).into());
     };
     let loaded: openapi::LoadedOpenApi =
-        openapi::convert_loaded(&mut document, uri, source.nullable_ref)
+        openapi::convert_loaded(&mut document, uri, root_uri, source)
             .map_err(JsonSchemaParseError::OpenApi)?;
     let mut settings: JsonSchemaSettings = settings.clone();
     if loaded.oas30 && settings.integer_semantics.is_none() {

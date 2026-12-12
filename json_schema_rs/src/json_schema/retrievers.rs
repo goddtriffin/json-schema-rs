@@ -70,6 +70,15 @@ fn local_file_path(uri: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
+/// The text of a file [`FileRetriever::read_text`] read, not parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileText {
+    /// The file's canonical path (symbolic links and `..` resolved).
+    pub path: PathBuf,
+    /// The file's content.
+    pub text: String,
+}
+
 /// Reads `file:` URIs from the local file system, only inside a root directory.
 ///
 /// The URI's path is resolved through symbolic links and `..` before the check, so nothing
@@ -95,10 +104,18 @@ impl FileRetriever {
     pub fn root(&self) -> &Path {
         &self.root
     }
-}
 
-impl Retrieve for FileRetriever {
-    fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
+    /// The text of the file the `file:` URI `uri` names, with its canonical path, under the same
+    /// checks as [`Retrieve::retrieve`] but not parsed: for a caller that reads another format
+    /// (the CLI reads a `.yaml` / `.yml` file as YAML).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetrieveError::UnsupportedUri`] for a URI that names no local file,
+    /// [`RetrieveError::OutsideFileRoot`] for a file outside the root, and
+    /// [`RetrieveError::FileRootUnreadable`] or [`RetrieveError::Io`] for a root or file that
+    /// cannot be read.
+    pub fn read_text(&self, uri: &str) -> Result<FileText, RetrieveError> {
         let path: PathBuf =
             local_file_path(uri).map_err(|reason| RetrieveError::UnsupportedUri { reason })?;
         let root: PathBuf =
@@ -117,6 +134,13 @@ impl Retrieve for FileRetriever {
         }
         let text: String =
             std::fs::read_to_string(&path).map_err(|e| RetrieveError::io(path.clone(), &e))?;
+        Ok(FileText { path, text })
+    }
+}
+
+impl Retrieve for FileRetriever {
+    fn retrieve(&self, uri: &str) -> Result<Value, RetrieveError> {
+        let FileText { path, text }: FileText = self.read_text(uri)?;
         serde_json::from_str(skip_bom(&text)).map_err(|e| RetrieveError::NotJson {
             path: Some(path),
             message: e.to_string(),
