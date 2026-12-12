@@ -5049,8 +5049,9 @@ enum Dropped {
     Nothing,
     /// Its identifier.
     Id,
-    /// Its identifier and its own `$schema`.
-    IdAndSchema,
+    /// Its identifier, its own `$schema`, and the identifier keyword of the draft that `$schema`
+    /// names.
+    IdAndSchema(&'static str),
 }
 
 /// The own `$schema` of a hand-written schema that [`settle_id`] reads.
@@ -5060,6 +5061,38 @@ struct OwnSchema<'a> {
     ignored_id_keyword: Option<&'static str>,
     /// The schema as JSON, and its `$ref`, when the draft ignores the siblings of `$ref`.
     json_and_ref: Option<(serde_json::Value, &'a str)>,
+}
+
+impl<'a> OwnSchema<'a> {
+    /// The own `$schema` of the typed schema `schema` read inside `parent`, if it names one.
+    fn of_typed(schema: &'a JsonSchema, parent: Reading) -> Option<Self> {
+        let ignored_id_keyword: Option<&'static str> =
+            Reading::named(schema.schema.as_deref()?, parent).dropped_id_keyword();
+        Some(OwnSchema {
+            ignored_id_keyword,
+            json_and_ref: ignored_id_keyword
+                .and(schema.ref_.as_deref())
+                .map(|reference: &str| (to_json(schema), reference)),
+        })
+    }
+
+    /// The own `$schema` of the raw schema `object` read inside `parent`, if it has one (a
+    /// value that is no string names no draft).
+    fn of_raw(
+        object: &'a serde_json::Map<String, serde_json::Value>,
+        parent: Reading,
+    ) -> Option<Self> {
+        let ignored_id_keyword: Option<&'static str> = object
+            .get("$schema")?
+            .as_str()
+            .and_then(|uri: &str| Reading::named(uri, parent).dropped_id_keyword());
+        Some(OwnSchema {
+            ignored_id_keyword,
+            json_and_ref: ignored_id_keyword
+                .and(object.get("$ref").and_then(serde_json::Value::as_str))
+                .map(|reference: &str| (serde_json::Value::Object(object.clone()), reference)),
+        })
+    }
 }
 
 /// What [`settle_id`] drops from a schema, with the identifier `id` (none when the schema has no
@@ -5103,7 +5136,7 @@ fn settle_id(
         (
             Some(id),
             Some(OwnSchema {
-                ignored_id_keyword: Some(_),
+                ignored_id_keyword: Some(keyword),
                 json_and_ref: Some((json, reference)),
             }),
         ) if beside_ignored_ref
@@ -5111,7 +5144,7 @@ fn settle_id(
             && !ref_stays_inside(refs, base, id, &json, reference) =>
         {
             refs.dropped.push((base, id.to_string()));
-            (Dropped::IdAndSchema, base)
+            (Dropped::IdAndSchema(keyword), base)
         }
         (Some(id), _) => (Dropped::Nothing, refs.push_base(base, id)),
         (None, _) => (as_dropped(beside_ignored_ref), base),
@@ -5234,20 +5267,7 @@ fn drop_ids_beside_refs(
                     .id
                     .as_deref()
                     .or_else(|| anchors::typed_id(current, id_keyword));
-                let own_schema: Option<OwnSchema<'_>> =
-                    current.schema.as_deref().map(|uri: &str| {
-                        let ignored_id_keyword: Option<&'static str> =
-                            Reading::named(uri, parent).dropped_id_keyword();
-                        OwnSchema {
-                            ignored_id_keyword,
-                            json_and_ref: ignored_id_keyword
-                                .and(current.ref_.as_deref())
-                                .map(|reference: &str| (to_json(&*current), reference)),
-                        }
-                    });
-                let ignored_id_keyword: Option<&'static str> = own_schema
-                    .as_ref()
-                    .and_then(|own: &OwnSchema<'_>| own.ignored_id_keyword);
+                let own_schema: Option<OwnSchema<'_>> = OwnSchema::of_typed(current, parent);
                 let (drop, base) = settle_id(
                     refs,
                     parent,
@@ -5261,11 +5281,9 @@ fn drop_ids_beside_refs(
                     current.id = None;
                     current.extensions.remove(id_keyword);
                 }
-                if drop == Dropped::IdAndSchema {
+                if let Dropped::IdAndSchema(keyword) = drop {
                     current.schema = None;
-                    if let Some(keyword) = ignored_id_keyword {
-                        current.extensions.remove(keyword);
-                    }
+                    current.extensions.remove(keyword);
                 }
                 if let (Some(h), Some(reference)) = (hand_written.as_mut(), &current.ref_) {
                     h.refs.push_ref(base, reference);
@@ -5293,19 +5311,7 @@ fn drop_ids_beside_refs(
                     .get("$id")
                     .or_else(|| object.get(id_keyword))
                     .and_then(serde_json::Value::as_str);
-                let ignored_id_keyword: Option<&'static str> = object
-                    .get("$schema")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|uri: &str| Reading::named(uri, parent).dropped_id_keyword());
-                let json: Option<serde_json::Value> = ignored_id_keyword
-                    .filter(|_| object.contains_key("$ref"))
-                    .map(|_| serde_json::Value::Object(object.clone()));
-                let own_schema: Option<OwnSchema<'_>> =
-                    object.contains_key("$schema").then(|| OwnSchema {
-                        ignored_id_keyword,
-                        json_and_ref: json
-                            .zip(object.get("$ref").and_then(serde_json::Value::as_str)),
-                    });
+                let own_schema: Option<OwnSchema<'_>> = OwnSchema::of_raw(object, parent);
                 let (drop, base) = settle_id(
                     refs,
                     parent,
@@ -5319,11 +5325,9 @@ fn drop_ids_beside_refs(
                     object.remove("$id");
                     object.remove(id_keyword);
                 }
-                if drop == Dropped::IdAndSchema {
+                if let Dropped::IdAndSchema(keyword) = drop {
                     object.remove("$schema");
-                    if let Some(keyword) = ignored_id_keyword {
-                        object.remove(keyword);
-                    }
+                    object.remove(keyword);
                 }
                 if let (Some(h), Some(reference)) = (
                     hand_written.as_mut(),
