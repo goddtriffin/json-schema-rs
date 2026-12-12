@@ -33,6 +33,7 @@ use crate::sanitizers::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
+use std::hash::Hash;
 use std::io::Write;
 
 /// Backend that emits Rust structs (serde-compatible).
@@ -939,45 +940,69 @@ fn qualify_collisions<K>(
     candidates: &[(NameProposal, K, Home)],
     clash: &impl Fn(Home, Home) -> bool,
 ) -> Vec<(String, Home)> {
-    let mut by_base: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let collides: Vec<bool> = clashing_twins(
+        &wanted
+            .iter()
+            .map(|(base, home)| (base.as_str(), *home))
+            .collect::<Vec<(&str, Home)>>(),
+        clash,
+    );
+    let mut qualified: Vec<(usize, String)> = Vec::new();
     for (i, (base, _)) in wanted.iter().enumerate() {
-        by_base.entry(base.as_str()).or_default().push(i);
-    }
-    let mut out: Vec<(String, Home)> = wanted.to_vec();
-    for members in by_base.values() {
-        let mut qualified: Vec<(usize, String)> = Vec::new();
-        for &i in members {
-            let base: &str = wanted[i].0.as_str();
-            let collides: bool = RESERVED_NAMES.contains(&base)
-                || members
-                    .iter()
-                    .any(|&j| j != i && clash(wanted[i].1, wanted[j].1));
-            if !collides {
-                continue;
-            }
-            if let Some(parent) = &candidates[i].0.qualifier {
-                let parent: String = sanitize_struct_name(parent);
-                // A base that already names its parent (`ExecutorsValueVariant0` under
-                // `ExecutorsValue`) or a parent ending in the base (`HomeAddress` for `Address`)
-                // gains nothing from the prefix.
-                if !base.starts_with(parent.as_str()) && !parent.ends_with(base) {
-                    qualified.push((i, format!("{parent}{base}")));
-                }
+        if !collides[i] && !RESERVED_NAMES.contains(&base.as_str()) {
+            continue;
+        }
+        if let Some(parent) = &candidates[i].0.qualifier {
+            let parent: String = sanitize_struct_name(parent);
+            // A base that already names its parent (`ExecutorsValueVariant0` under
+            // `ExecutorsValue`) or a parent ending in the base (`HomeAddress` for `Address`)
+            // gains nothing from the prefix.
+            if !base.starts_with(parent.as_str()) && !parent.ends_with(base.as_str()) {
+                qualified.push((i, format!("{parent}{base}")));
             }
         }
-        // Qualifying helps only where it tells an item apart: one whose qualified name another
-        // item of the group shares (two `Item`s under one parent) keeps its base and is
-        // numbered.
-        for (i, name) in &qualified {
-            let shared: bool = qualified
-                .iter()
-                .any(|(j, other)| j != i && other == name && clash(wanted[*i].1, wanted[*j].1));
-            if !shared {
-                out[*i].0.clone_from(name);
-            }
+    }
+    // Qualifying helps only where it tells an item apart: one whose qualified name another
+    // item of its base's group shares (two `Item`s under one parent) keeps its base and is
+    // numbered.
+    let shared: Vec<bool> = clashing_twins(
+        &qualified
+            .iter()
+            .map(|(i, name)| ((wanted[*i].0.as_str(), name.as_str()), wanted[*i].1))
+            .collect::<Vec<((&str, &str), Home)>>(),
+        clash,
+    );
+    let mut out: Vec<(String, Home)> = wanted.to_vec();
+    for ((i, name), shared) in qualified.into_iter().zip(shared) {
+        if !shared {
+            out[i].0 = name;
         }
     }
     out
+}
+
+/// For each item (`key`, `home`), whether another item with an equal key `clash`es with it.
+/// Two items of one home share a module, so they always clash; items are counted per key and
+/// home, so this takes time linear in the items (times the homes sharing a key), not a pass
+/// over every pair.
+fn clashing_twins<K: Copy + Eq + Hash>(
+    items: &[(K, Home)],
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<bool> {
+    let mut homes: HashMap<K, BTreeMap<Home, usize>> = HashMap::new();
+    for &(key, home) in items {
+        *homes.entry(key).or_default().entry(home).or_insert(0) += 1;
+    }
+    items
+        .iter()
+        .map(|&(key, home)| {
+            let counts: &BTreeMap<Home, usize> = &homes[&key];
+            counts[&home] > 1
+                || counts
+                    .keys()
+                    .any(|&other| other != home && clash(home, other))
+        })
+        .collect()
 }
 
 /// Final names for `wanted` items (base name and home, in allocation order). Items whose base
@@ -998,14 +1023,25 @@ fn allocate_names(
     for (i, (base, _)) in wanted.iter().enumerate() {
         by_base.entry(base.as_str()).or_default().push(i);
     }
+    let union = |parent: &mut [usize], i: usize, j: usize| {
+        let (ri, rj) = (find(parent, i), find(parent, j));
+        if ri != rj {
+            parent[rj.max(ri)] = rj.min(ri);
+        }
+    };
+    // Items of one home always clash, so each joins the first of its home; then the first items
+    // of each two homes that clash join: linear in the items, not a pass over every pair.
     for members in by_base.values() {
-        for (k, &i) in members.iter().enumerate() {
-            for &j in &members[k + 1..] {
-                if clash(wanted[i].1, wanted[j].1) {
-                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                    if ri != rj {
-                        parent[rj.max(ri)] = rj.min(ri);
-                    }
+        let mut first_in: BTreeMap<Home, usize> = BTreeMap::new();
+        for &i in members {
+            let first: usize = *first_in.entry(wanted[i].1).or_insert(i);
+            union(&mut parent, first, i);
+        }
+        let firsts: Vec<(Home, usize)> = first_in.into_iter().collect();
+        for (k, &(home, i)) in firsts.iter().enumerate() {
+            for &(other, j) in &firsts[k + 1..] {
+                if clash(home, other) {
+                    union(&mut parent, i, j);
                 }
             }
         }
@@ -1029,13 +1065,12 @@ fn allocate_names(
             }
         })
         .collect();
-    // Names in use per home: every unsuffixed base first, so a suffix never takes one.
-    let mut taken: Vec<(Home, String)> = wanted
-        .iter()
-        .zip(&suffixed)
-        .filter(|(_, s)| !**s)
-        .map(|((base, home), _)| (*home, base.clone()))
-        .collect();
+    // The homes each name is in use in: every unsuffixed base first, so a suffix never takes
+    // one. Looked up by name, so numbering n items takes linear time.
+    let mut taken: HashMap<String, BTreeSet<Home>> = HashMap::new();
+    for ((base, home), _) in wanted.iter().zip(&suffixed).filter(|(_, s)| !**s) {
+        taken.entry(base.clone()).or_default().insert(*home);
+    }
     let mut next: HashMap<usize, usize> = HashMap::new();
     let mut out: Vec<String> = Vec::with_capacity(n);
     for (((base, home), root), is_suffixed) in wanted.iter().zip(&roots).zip(&suffixed) {
@@ -1049,10 +1084,10 @@ fn allocate_names(
             let candidate: String = format!("{base}{counter}");
             *counter += 1;
             let used: bool = taken
-                .iter()
-                .any(|(h, name)| *name == candidate && clash(*h, home));
+                .get(&candidate)
+                .is_some_and(|homes| homes.iter().any(|&h| clash(h, home)));
             if !used {
-                taken.push((home, candidate.clone()));
+                taken.entry(candidate.clone()).or_default().insert(home);
                 out.push(candidate);
                 break;
             }

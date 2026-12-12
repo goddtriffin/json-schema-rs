@@ -661,6 +661,13 @@ pub(crate) fn render_union_deserialize(
         .union
         .map_or_else(|| "None".to_string(), |i| format!("Some({i})"));
     let indexes: Vec<String> = entries.variants.iter().map(usize::to_string).collect();
+    // The arm positions of each variant, gathered once (not a scan of every arm per variant).
+    let mut variant_arms: Vec<Vec<String>> = vec![Vec::new(); variants.len()];
+    for (position, &variant) in entries.arms.iter().enumerate() {
+        if let Some(arms) = variant_arms.get_mut(variant) {
+            arms.push(position.to_string());
+        }
+    }
     let mut out: String = String::new();
     let _ = writeln!(
         out,
@@ -681,14 +688,7 @@ pub(crate) fn render_union_deserialize(
         let arm: String = if i + 1 == variants.len() {
             "_".to_string()
         } else {
-            entries
-                .arms
-                .iter()
-                .enumerate()
-                .filter(|(_, variant)| **variant == i)
-                .map(|(position, _)| position.to_string())
-                .collect::<Vec<String>>()
-                .join(" | ")
+            variant_arms[i].join(" | ")
         };
         let read: String = if *integers {
             format!("{rt}::integer::deserialize::<_, {ty}>(value).map(Self::{variant})")
