@@ -434,7 +434,9 @@ pub(crate) struct LoadedOpenApi {
 /// fragment; a reference back into the root, `root_uri`, as written moves to where the converted
 /// root holds it; a `$schema` naming the `OpenAPI` dialect reads as Draft 2020-12) but stay where
 /// they are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
-/// Operation schemas are not read: only components are.
+/// Everywhere else in the document (parameters, responses, headers, paths), where the registry
+/// may still compile a schema it reaches, only a reference back into the root moves
+/// ([`Rewrite::root_references`]).
 pub(crate) fn convert_loaded(
     document: &mut Map<String, Value>,
     uri: &Uri,
@@ -444,34 +446,35 @@ pub(crate) fn convert_loaded(
     let nullable_ref: NullableRef = source.nullable_ref;
     let schema_object: SchemaObject = SchemaObject::of(document)?;
     let (keywords, schema_uri): (OpenApiKeywords, String) = schema_dialect(schema_object, document);
-    let schemas: Option<&mut Map<String, Value>> = match document.get_mut("components") {
-        None => None,
+    let mut rewrite: Rewrite = Rewrite {
+        schema_object,
+        container: LOADED_CONTAINER,
+        names: BTreeSet::new(),
+        document_uri: Some(uri.clone()),
+        root: Some((root_uri.clone(), Arc::clone(&source.locations))),
+        // `nullable` exists only in `OpenAPI` 3.0's Schema Object.
+        nullable_ref: match schema_object {
+            SchemaObject::Draft04 => nullable_ref,
+            SchemaObject::Draft202012 => NullableRef::Ignored,
+        },
+        null_components: BTreeSet::new(),
+    };
+    match document.get_mut("components") {
+        None => {}
         Some(Value::Object(components)) => match components.get_mut("schemas") {
-            None => None,
-            Some(Value::Object(schemas)) => Some(schemas),
+            None => {}
+            Some(Value::Object(schemas)) => {
+                rewrite.names = schemas.keys().cloned().collect();
+                if rewrite.nullable_ref == NullableRef::AllowsNull {
+                    rewrite.null_components = rewrite.null_components(schemas);
+                }
+                rewrite.schemas(schemas)?;
+            }
             Some(_) => return Err(OpenApiError::InvalidComponents),
         },
         Some(_) => return Err(OpenApiError::InvalidComponents),
-    };
-    if let Some(schemas) = schemas {
-        let mut rewrite: Rewrite = Rewrite {
-            schema_object,
-            container: LOADED_CONTAINER,
-            names: schemas.keys().cloned().collect(),
-            document_uri: Some(uri.clone()),
-            root: Some((root_uri.clone(), Arc::clone(&source.locations))),
-            // `nullable` exists only in `OpenAPI` 3.0's Schema Object.
-            nullable_ref: match schema_object {
-                SchemaObject::Draft04 => nullable_ref,
-                SchemaObject::Draft202012 => NullableRef::Ignored,
-            },
-            null_components: BTreeSet::new(),
-        };
-        if rewrite.nullable_ref == NullableRef::AllowsNull {
-            rewrite.null_components = rewrite.null_components(schemas);
-        }
-        rewrite.schemas(schemas)?;
     }
+    rewrite.root_references(document);
     document.insert("$schema".to_string(), Value::String(schema_uri));
     Ok(LoadedOpenApi {
         keywords,
@@ -1249,6 +1252,67 @@ impl Rewrite {
             }
         }
         Ok(())
+    }
+
+    /// In a document a `$ref` loaded ([`Rewrite::root`]): moves each `$ref` back into the root
+    /// ([`Rewrite::root_reference`]) found outside `components/schemas` (which
+    /// [`Rewrite::schemas`] reads), wherever the registry may compile one: a `$ref` to the
+    /// document enters its unknown keywords (`components`, `paths`), whose schemas the registry
+    /// finds by their content alone. So every object is entered, except the data keyword values
+    /// (`enum`, `default`) of one that holds a keyword of the dialect, which the registry never
+    /// enters either. Each `$id` (draft 4: `id`, ignored beside `$ref`) sets the base below it.
+    /// The walk uses an explicit stack.
+    fn root_references(&self, document: &mut Map<String, Value>) {
+        let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
+        let id_keyword: &'static str = dialect.id_keyword();
+        let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
+        let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
+        let mut stack: Vec<(&mut Value, Option<usize>)> = Vec::new();
+        for (key, value) in document.iter_mut() {
+            match (key.as_str(), value) {
+                ("components", Value::Object(components)) => stack.extend(
+                    components
+                        .iter_mut()
+                        .filter(|(key, _)| key.as_str() != "schemas")
+                        .map(|(_, value)| (value, start)),
+                ),
+                (_, value) => stack.push((value, start)),
+            }
+        }
+        while let Some((node, mut base)) = stack.pop() {
+            let map: &mut Map<String, Value> = match node {
+                Value::Object(map) => map,
+                Value::Array(items) => {
+                    stack.extend(items.iter_mut().map(|item| (item, base)));
+                    continue;
+                }
+                _ => continue,
+            };
+            let ignores_id: bool =
+                self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
+            if let (Some(index), Some(Value::String(id)), false) =
+                (base, map.get(id_keyword), ignores_id)
+                && let Ok(uri) = resolve_uri(&bases[index], id)
+            {
+                bases.push(uri);
+                base = Some(bases.len() - 1);
+            }
+            let base_uri: Option<&Uri> = base.map(|index| &bases[index]);
+            if let Some(Value::String(reference)) = map.get_mut("$ref")
+                && !reference.starts_with('#')
+                && let Some(moved) = self.root_reference(reference, base_uri)
+            {
+                *reference = moved;
+            }
+            let schema: bool = map.keys().any(|key| dialect.keyword(key).is_some());
+            for (key, child) in map.iter_mut() {
+                // A data keyword of a schema (`enum`, `default`): never a schema position.
+                if schema && dialect.keyword(key).is_some_and(|k| k.subschemas.is_none()) {
+                    continue;
+                }
+                stack.push((child, base));
+            }
+        }
     }
 
     /// `reference` as a fragment-only reference when it names the document itself: as written

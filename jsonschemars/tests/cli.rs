@@ -6893,6 +6893,40 @@ fn cli_validate_openapi_loaded_file_ref_back_into_the_root_resolves() {
     assert_eq!(expected, actual);
 }
 
+/// An `OpenAPI` 3.0 root whose `Pet.a` is `A` in `common.yaml`.
+const OTHER_BACK_REF_API_YAML: &str = "openapi: 3.0.3\ninfo: {title: Pets, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Tag: {type: string}\n    Pet:\n      type: object\n      properties:\n        a: {$ref: 'common.yaml#/components/schemas/A'}\n";
+
+/// The file `OTHER_BACK_REF_API_YAML` loads: a parameter's schema, which nothing reaches, and the
+/// schema `A` both refer back to the root's `Tag`.
+const OTHER_BACK_REF_COMMON_YAML: &str = "openapi: 3.0.3\ninfo: {title: Common, version: '1'}\npaths: {}\ncomponents:\n  parameters:\n    P:\n      name: p\n      in: query\n      schema: {$ref: 'api.yaml#/components/schemas/Tag'}\n  schemas:\n    A: {$ref: 'api.yaml#/components/schemas/Tag'}\n";
+
+#[test]
+fn cli_validate_openapi_loaded_file_ref_back_into_the_root_outside_schemas_resolves() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("api.yaml", OTHER_BACK_REF_API_YAML),
+        ("common.yaml", OTHER_BACK_REF_COMMON_YAML),
+    ]);
+    let args: [&str; 4] = [
+        "--jss-input-format",
+        "openapi",
+        "--jss-openapi-schema",
+        "Pet",
+    ];
+    let expected: Vec<(i32, String)> = vec![
+        (0, String::new()),
+        (
+            1,
+            "/a: expected string, got number\nerror: validation failed with 1 error(s)\n"
+                .to_string(),
+        ),
+    ];
+    let actual: Vec<(i32, String)> = [r#"{"a":"x"}"#, r#"{"a":1}"#]
+        .into_iter()
+        .map(|payload| cli_validate_from(&path, "api.yaml", payload, &args))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_generate_openapi_loaded_file_ref_back_into_the_root_compiles() {
     let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[

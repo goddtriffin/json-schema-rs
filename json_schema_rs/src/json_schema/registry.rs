@@ -5784,6 +5784,84 @@ mod tests {
     }
 
     #[test]
+    fn loaded_openapi_reference_back_into_the_root_outside_schemas_resolves() {
+        // `common.json` refs back into the root from a parameter, a response header, a path's
+        // parameter and a nested `$id` resource (none reached), and from `A`, which `Pet` reaches;
+        // its own parameter still resolves in place, and an `enum` value is data, left as written.
+        let root: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"properties": {
+                "a": {"$ref": "common.json#/components/schemas/A"},
+                "p": {"$ref": "common.json#/components/parameters/Q/schema"}
+            }},
+            "Tag": {"type": "string"}
+        }}});
+        let common: Value = json!({"openapi": "3.0.3",
+            "paths": {"/x": {"get": {"parameters": [{"name": "y", "in": "query",
+                "schema": {"$ref": "api.json#/components/schemas/Tag"}}]}}},
+            "components": {
+                "parameters": {
+                    "P": {"name": "p", "in": "query",
+                        "schema": {"$ref": "api.json#/components/schemas/Tag"}},
+                    "Q": {"name": "q", "in": "query", "schema": {"type": "integer"}},
+                    "N": {"name": "n", "in": "query", "schema": {
+                        "id": "https://example.com/nested/n.json",
+                        "properties": {"t": {"$ref": "../api.json#/components/schemas/Tag"}},
+                        "enum": [{"$ref": "api.json#/components/schemas/Tag"}]
+                    }}
+                },
+                "responses": {"R": {"description": "r", "headers": {"H": {
+                    "schema": {"$ref": "https://example.com/api.json#/components/schemas/Tag"}
+                }}}},
+                "schemas": {"A": {"$ref": "api.json#/components/schemas/Tag"}}
+            }
+        });
+        let settings: JsonSchemaSettings = openapi_root("Pet");
+        let expected: (Outcome, Outcome) = (
+            Ok(()),
+            Err(vec![
+                Some("https://example.com/api.json#/components/schemas/Tag/type".to_string()),
+                Some(
+                    "https://example.com/common.json#/components/parameters/Q/schema/type"
+                        .to_string(),
+                ),
+            ]),
+        );
+        let actual: (Outcome, Outcome) = (
+            validate_with_back_reference(
+                &root,
+                &settings,
+                common.clone(),
+                &json!({"a": "x", "p": 1}),
+            ),
+            validate_with_back_reference(&root, &settings, common, &json!({"a": 1, "p": "x"})),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_31_reference_back_into_the_root_outside_schemas_resolves() {
+        let root: Value = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "Pet": {"properties": {"a": {"$ref": "common.json#/components/schemas/A"}}},
+            "Tag": {"type": "string"}
+        }}});
+        let common: Value = json!({"openapi": "3.1.0", "components": {
+            "parameters": {"P": {"name": "p", "in": "query", "schema": {
+                "$id": "https://example.com/nested/p.json",
+                "$ref": "../api.json#/components/schemas/Tag"
+            }}},
+            "schemas": {"A": {"$ref": "api.json#/components/schemas/Tag"}}
+        }});
+        let settings: JsonSchemaSettings = openapi_root("Pet");
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate_with_back_reference(&root, &settings, common.clone(), &json!({"a": "x"}))
+                .is_ok(),
+            validate_with_back_reference(&root, &settings, common, &json!({"a": 1})).is_ok(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn loaded_json_schema_reference_into_an_openapi_root_keeps_the_converted_layout() {
         // A loaded file without `openapi` is JSON Schema and is not rewritten: it names the
         // converted root's own pointers, so `#/definitions/Tag` resolves and

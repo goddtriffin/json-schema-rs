@@ -4,7 +4,7 @@
 use super::utils::is_yaml;
 use super::yaml;
 use clap::{Arg, ArgMatches};
-use json_schema_rs::{FileRetriever, Retrieve, RetrieveError, file_path};
+use json_schema_rs::{FileRetriever, FileText, Retrieve, RetrieveError, file_path};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -170,7 +170,7 @@ impl CliRetriever {
         if !file_path(uri).is_some_and(|path| is_yaml(&path)) {
             return self.file.retrieve(uri);
         }
-        let (path, text): (PathBuf, String) = self.file.read_text(uri)?;
+        let FileText { path, text }: FileText = self.file.read_text(uri)?;
         yaml::from_slice(text.as_bytes()).map_err(|e| RetrieveError::Other {
             reason: format!("{} is not YAML: {e}", path.display()),
         })

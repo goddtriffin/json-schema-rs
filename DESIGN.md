@@ -420,8 +420,12 @@ validation and codegen then see only JSON Schema.
   value) in it back into the root as written (`api.yaml#/components/schemas/Pet`, or an operation schema's
   `api.yaml#/paths/...` under `openapi_operation_schemas = Included`) moves to where the converted root holds
   that schema (`api.yaml#/definitions/Pet`), through the origins the root recorded; the part before `#` stays as
-  written. The root's URI is the registry's base URI. A `$ref` into a part of the root the conversion dropped
-  (`#/components/parameters/...`) stays as written and does not resolve. Not covered: a CLI
+  written. This applies to every `$ref` in the file the registry may compile, not only under
+  `components/schemas`: a `$ref` entering the file's `components` or `paths` makes the registry discover every
+  schema there by content (parameters, responses, headers), so those `$ref`s move too (outside a schema's data
+  keywords, which the registry never enters). The root's URI is the registry's base URI. A `$ref` into a part of
+  the root the conversion dropped (`api.yaml#/components/parameters/...`) stays as written and does not
+  resolve, while one into the loaded file's own `#/components/parameters/...` resolves in place. Not covered: a CLI
   `--resource` (parsed before the root, as JSON Schema) and operation schemas of a loaded file (only its
   components are read; a Reference Object to another file under `paths` is still skipped).
 - **Operation schemas (opt-in).** `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
