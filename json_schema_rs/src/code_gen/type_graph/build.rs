@@ -31,9 +31,11 @@ use crate::json_schema::{
 use crate::number;
 use crate::validator::content::{Content, ContentCodecs};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 /// Keywords of a schema object a conjunct does not contribute (already expanded, or not
 /// carried into a union's variants).
@@ -88,7 +90,77 @@ struct Flat<'r> {
     never: bool,
     /// The `$ref` target of each expanded `$ref`, as it joined the conjunction (whether or not
     /// it contributes). Not part of the node's identity: a target's own conjuncts are.
-    refs: Vec<Conjunct<'r>>,
+    refs: Rc<Refs<'r>>,
+}
+
+/// The `$ref` targets of a conjunction in discovery order: its own, then those of `rest`. The
+/// definitions of a `$ref` chain share their tails, so n of them hold n targets, not n²/2.
+struct Refs<'r> {
+    own: Vec<Conjunct<'r>>,
+    rest: Option<Rc<Refs<'r>>>,
+}
+
+impl<'r> Refs<'r> {
+    fn list(own: Vec<Conjunct<'r>>) -> Rc<Self> {
+        Rc::new(Self { own, rest: None })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Conjunct<'r>> {
+        let mut next: Option<&Self> = Some(self);
+        let mut own = [].iter();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(c) = own.next() {
+                    return Some(c);
+                }
+                let refs: &Self = next.take()?;
+                own = refs.own.iter();
+                next = refs.rest.as_deref();
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for Refs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Unlinks the tail one link at a time: dropping a long chain recursively would overflow the
+/// stack.
+impl Drop for Refs<'_> {
+    fn drop(&mut self) {
+        let mut rest: Option<Rc<Refs<'_>>> = self.rest.take();
+        while let Some(link) = rest {
+            rest = Rc::try_unwrap(link).ok().and_then(|mut refs| refs.rest.take());
+        }
+    }
+}
+
+/// A conjunct as a memo key: its schema's address, its consumed keywords, its scope and its
+/// pointer.
+type ConjunctKey = (usize, u8, Scope, String);
+
+fn conjunct_key(c: &Conjunct<'_>) -> ConjunctKey {
+    let (address, skip): (usize, u8) = c.key();
+    (address, skip, c.scope, c.pointer.clone())
+}
+
+/// The flattened conjunction of a conjunct that is not a seed (the end of a `$ref` chain), and
+/// the conjuncts the walk visited.
+#[derive(Debug)]
+struct ChainEnd<'r> {
+    flat: Flat<'r>,
+    visited: HashSet<(usize, u8)>,
+}
+
+/// The flattened conjunction of a seed that is only a `$ref` ([`Builder::pure_ref_target`]):
+/// its chain's end, with the chain's targets before the end's own.
+#[derive(Debug)]
+struct Chain<'r> {
+    end: Rc<ChainEnd<'r>>,
+    refs: Rc<Refs<'r>>,
 }
 
 impl<'r> Flat<'r> {
@@ -504,6 +576,8 @@ pub(crate) fn build<'r>(
             schema_index: index,
             class: classes[index],
             queue: Vec::new(),
+            chains: RefCell::new(HashMap::new()),
+            chain_ends: RefCell::new(HashMap::new()),
         };
         let roots: SchemaRoots = builder
             .build_schema(schema)
@@ -652,6 +726,11 @@ struct Builder<'g, 'r> {
     class: usize,
     /// Reserved ids still to build.
     queue: Vec<(TypeId, Flat<'r>, TypeSet, Context)>,
+    /// [`Builder::ref_chain`] of each seed that is only a `$ref`; `None` where the chain loops
+    /// back through it.
+    chains: RefCell<HashMap<ConjunctKey, Option<Rc<Chain<'r>>>>>,
+    /// The end of each `$ref` chain, flattened once.
+    chain_ends: RefCell<HashMap<ConjunctKey, Rc<ChainEnd<'r>>>>,
 }
 
 impl<'r> Builder<'_, 'r> {
@@ -928,7 +1007,156 @@ impl<'r> Builder<'_, 'r> {
     /// beside a reference to another type do not change that type, while annotations among the
     /// branches that shape this one describe it. The group's kept conjunct is in the node's
     /// identity, and the branch is reached from it, so equal identities carry equal annotations.
+    ///
+    /// A seed that is only a `$ref` flattens to its target's conjunction, so the n definitions
+    /// of a chain (`D0` → `D1` → ... → `Dn`) share one walk ([`Builder::ref_chain`]) instead of
+    /// each walking the rest of the chain.
     fn flatten(&self, seeds: Vec<Conjunct<'r>>) -> CodeGenResult<Flat<'r>> {
+        if let [seed] = seeds.as_slice()
+            && let Some(chain) = self.ref_chain(seed)?
+        {
+            let end: &Flat<'r> = &chain.end.flat;
+            return Ok(Flat {
+                conjuncts: end.conjuncts.clone(),
+                annotation_only: end.annotation_only.clone(),
+                never: end.never,
+                refs: Rc::clone(&chain.refs),
+            });
+        }
+        let seeds: Vec<(Conjunct<'r>, bool)> = seeds.into_iter().map(|c| (c, true)).collect();
+        Ok(self.walk(seeds)?.0)
+    }
+
+    /// The conjunct `c`'s `$ref` reaches when `c` is only that `$ref` to a schema object: its
+    /// flattening keeps nothing of `c` and expands nothing else, so it is its target's (unless
+    /// the walk from the target comes back to `c`). `None` otherwise, or when the `$ref` does
+    /// not resolve (the walk reports it).
+    fn pure_ref_target(&self, c: &Conjunct<'r>) -> Option<Conjunct<'r>> {
+        let s: &'r JsonSchema = c.schema;
+        let ref_str: &str = s.ref_.as_deref()?;
+        if c.skips(skip::REF) {
+            return None;
+        }
+        let dialect: Dialect = self.registry.dialect(c.scope);
+        if dialect.ref_siblings != RefSiblings::Ignored {
+            let skip_bits: u8 = c.skip | skip::REF;
+            let single_entry = |list: &Option<Vec<Schema>>, bit: u8| {
+                matches!(list.as_deref(), Some([_])) && skip_bits & bit == 0
+            };
+            if (s.all_of.is_some() && skip_bits & skip::ALL_OF == 0)
+                || (self.settings.flatten_single_entry_combinators
+                    && (single_entry(&s.any_of, skip::ANY_OF)
+                        || single_entry(&s.one_of, skip::ONE_OF)))
+                || contributes(s, skip_bits, dialect)
+                || (self.settings.validates() && asserts_beyond_shape(s, dialect))
+                || (self.rust_types && s.extensions.contains_key(RUST_TYPE))
+            {
+                return None;
+            }
+        }
+        let resolved = self.registry.resolve(c.scope, ref_str).ok()?;
+        let SchemaRef::Object(target) = resolved.schema else {
+            return None;
+        };
+        Some(Conjunct {
+            schema: target,
+            scope: self.registry.enter(resolved.scope, target),
+            pointer: resolved
+                .pointer
+                .iter()
+                .fold(String::new(), |p, t| pointer_push(&p, t)),
+            skip: c.skip & skip::ANNOTATIONS,
+        })
+    }
+
+    /// The flattened conjunction of `seed` when it is only a `$ref`
+    /// ([`Builder::pure_ref_target`]), from the memo when known. Following `seed`'s chain of
+    /// such `$ref`s to its end `X`, the walk from `seed` is the walk from `X` with the chain's
+    /// targets in front, unless the walk from `X` visits a link of the chain (a loop): then
+    /// `None`, and the seed is walked as usual. Every link is remembered, so the n links of a
+    /// chain take linear time together.
+    fn ref_chain(&self, seed: &Conjunct<'r>) -> CodeGenResult<Option<Rc<Chain<'r>>>> {
+        // The links not yet known, each with the conjunct its `$ref` reaches.
+        let mut links: Vec<(ConjunctKey, (usize, u8), Conjunct<'r>)> = Vec::new();
+        let mut on_path: HashSet<(usize, u8)> = HashSet::new();
+        let mut current: Conjunct<'r> = seed.clone();
+        let known: Option<Option<Rc<Chain<'r>>>> = loop {
+            let key: ConjunctKey = conjunct_key(&current);
+            if let Some(chain) = self.chains.borrow().get(&key) {
+                break Some(chain.clone());
+            }
+            let Some(target) = self.pure_ref_target(&current) else {
+                break None;
+            };
+            if !on_path.insert(current.key()) {
+                // A loop of `$ref`s alone.
+                return Ok(None);
+            }
+            links.push((key, current.key(), target.clone()));
+            current = target;
+        };
+        let mut chain: Option<Rc<Chain<'r>>> = None;
+        let (end, mut refs): (Rc<ChainEnd<'r>>, Rc<Refs<'r>>) = match known {
+            Some(Some(known)) => {
+                let parts: (Rc<ChainEnd<'r>>, Rc<Refs<'r>>) =
+                    (Rc::clone(&known.end), Rc::clone(&known.refs));
+                chain = Some(known);
+                parts
+            }
+            Some(None) => {
+                for (key, _, _) in links {
+                    self.chains.borrow_mut().insert(key, None);
+                }
+                return Ok(None);
+            }
+            // `current` is the chain's end; a seed that is not a `$ref` alone has no chain.
+            None if links.is_empty() => return Ok(None),
+            None => {
+                let key: ConjunctKey = conjunct_key(&current);
+                let known_end: Option<Rc<ChainEnd<'r>>> =
+                    self.chain_ends.borrow().get(&key).cloned();
+                let end: Rc<ChainEnd<'r>> = if let Some(end) = known_end {
+                    end
+                } else {
+                    let (flat, visited) = self.walk(vec![(current, false)])?;
+                    let end: Rc<ChainEnd<'r>> = Rc::new(ChainEnd { flat, visited });
+                    self.chain_ends.borrow_mut().insert(key, Rc::clone(&end));
+                    end
+                };
+                let refs: Rc<Refs<'r>> = Rc::clone(&end.flat.refs);
+                (end, refs)
+            }
+        };
+        let mut looped: bool = false;
+        for (key, link, target) in links.into_iter().rev() {
+            looped |= end.visited.contains(&link);
+            if looped {
+                self.chains.borrow_mut().insert(key, None);
+                chain = None;
+                continue;
+            }
+            refs = Rc::new(Refs {
+                own: vec![target],
+                rest: Some(refs),
+            });
+            let link_chain: Rc<Chain<'r>> = Rc::new(Chain {
+                end: Rc::clone(&end),
+                refs: Rc::clone(&refs),
+            });
+            self.chains
+                .borrow_mut()
+                .insert(key, Some(Rc::clone(&link_chain)));
+            chain = Some(link_chain);
+        }
+        Ok(chain)
+    }
+
+    /// The walk [`Builder::flatten`] does, from `start` (each conjunct with whether it is a
+    /// seed), also returning the conjuncts it visited.
+    fn walk(
+        &self,
+        start: Vec<(Conjunct<'r>, bool)>,
+    ) -> CodeGenResult<(Flat<'r>, HashSet<(usize, u8)>)> {
         let mut out: Vec<Conjunct<'r>> = Vec::new();
         let mut never: bool = false;
         let mut seen: HashSet<(usize, u8)> = HashSet::new();
@@ -939,13 +1167,13 @@ impl<'r> Builder<'_, 'r> {
         let mut annotated: usize = 0;
         // Groups with a kept conjunct.
         let mut shaped_groups: HashSet<usize> = HashSet::new();
-        let mut next_group: usize = seeds.len();
+        let mut next_group: usize = start.len();
         let mut refs: Vec<Conjunct<'r>> = Vec::new();
-        let mut stack: Vec<(Conjunct<'r>, bool, usize)> = seeds
+        let mut stack: Vec<(Conjunct<'r>, bool, usize)> = start
             .into_iter()
             .enumerate()
             .rev()
-            .map(|(group, c)| (c, true, group))
+            .map(|(group, (c, is_seed))| (c, is_seed, group))
             .collect();
         while let Some((mut c, is_seed, group)) = stack.pop() {
             if !seen.insert(c.key()) {
@@ -1017,7 +1245,7 @@ impl<'r> Builder<'_, 'r> {
         // Only conjuncts whose annotations are skipped are dropped, so `annotation_only`'s
         // positions stay right.
         drop_redundant_type_conjuncts(&mut out, self.registry);
-        Ok(Flat {
+        let flat: Flat<'r> = Flat {
             conjuncts: out,
             annotation_only: annotation_only
                 .into_iter()
@@ -1025,8 +1253,9 @@ impl<'r> Builder<'_, 'r> {
                 .map(|(before, c, _)| (before, c))
                 .collect(),
             never,
-            refs,
-        })
+            refs: Refs::list(refs),
+        };
+        Ok((flat, seen))
     }
 
     /// Pushes the target of `c`'s `$ref` (unless consumed) onto `children` and marks the keyword
@@ -1574,7 +1803,7 @@ impl<'r> Builder<'_, 'r> {
         // The `$ref` targets whose own conjunction holds a union, each with that conjunction.
         let mut unions: Vec<(Conjunct<'r>, Flat<'r>)> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
-        for target in &flat.refs {
+        for target in flat.refs.iter() {
             if !seen.insert(address(target.schema)) {
                 continue;
             }
@@ -1596,7 +1825,7 @@ impl<'r> Builder<'_, 'r> {
                 .collect(),
             annotation_only: Vec::new(),
             never: false,
-            refs: Vec::new(),
+            refs: Refs::list(Vec::new()),
         };
         if rest.conjuncts.is_empty() || first_union(&rest).is_some() {
             return Ok(None);

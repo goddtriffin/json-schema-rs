@@ -1,5 +1,6 @@
 //! Generating Rust takes time close to linear in the size of a schema whose one keyword lists
-//! many values or subschemas (`enum`, `oneOf`, `allOf`), or whose many types all want one name.
+//! many values or subschemas (`enum`, `oneOf`, `allOf`), whose many types all want one name, or
+//! whose definitions form a long `$ref` chain.
 //!
 //! These tests time themselves, so they are ignored by default: in a debug build, or next to other
 //! tests, noise decides the ratio. `make test_codegen_linear` runs them in release, one at a time.
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 const GROWTH: usize = 16;
 
 /// How many times longer the large input may take: 16 when linear, 256 when quadratic. In
-/// release, `main` before the fix took 76x to 254x at these sizes; the fix 18x to 28x.
+/// release, `main` before the fixes took 76x to 355x at these sizes; the fixes 18x to 28x.
 const MAX_RATIO: f64 = 50.0;
 
 /// The small input of each test: large enough that `main`'s quadratic part dominates at
@@ -21,6 +22,7 @@ const ENUM_N: usize = 4_000;
 const ONE_OF_N: usize = 2_000;
 const ALL_OF_N: usize = 8_000;
 const SAME_N: usize = 4_000;
+const REF_CHAIN_N: usize = 500;
 
 /// The fastest of three generations of `document`.
 fn fastest_generation(document: &Value) -> Duration {
@@ -88,6 +90,24 @@ fn same_titles(n: usize) -> Value {
     json!({"title": "Root", "type": "object", "properties": properties})
 }
 
+/// A property referencing the first of `n` definitions, each a `$ref` to the next, the last an
+/// object.
+fn ref_chain(n: usize) -> Value {
+    let mut definitions: Map<String, Value> = (0..n)
+        .map(|i| (format!("D{i}"), json!({"$ref": format!("#/$defs/D{}", i + 1)})))
+        .collect();
+    definitions.insert(
+        format!("D{n}"),
+        json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+    );
+    json!({
+        "title": "Root",
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/D0"}},
+        "$defs": definitions
+    })
+}
+
 #[test]
 #[ignore = "timing"]
 fn enum_generation_time_grows_linearly_with_values() {
@@ -133,5 +153,17 @@ fn naming_time_grows_linearly_with_types_wanting_one_name() {
     assert_eq!(
         expected, actual,
         "{GROWTH}x the types took {ratio:.1}x as long"
+    );
+}
+
+#[test]
+#[ignore = "timing"]
+fn ref_chain_generation_time_grows_linearly_with_definitions() {
+    let ratio: f64 = growth(REF_CHAIN_N, ref_chain);
+    let expected: bool = true;
+    let actual: bool = ratio < MAX_RATIO;
+    assert_eq!(
+        expected, actual,
+        "{GROWTH}x the definitions took {ratio:.1}x as long"
     );
 }
