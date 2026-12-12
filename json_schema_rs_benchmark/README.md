@@ -103,6 +103,14 @@ moved after the first two rounds, and their confirmation rounds cleared every on
 captures with injected changes, the per-round rule caught 88% of cells at +4%, 93% at +5% and
 all at +10% (pooled medians: 83%, 90%, 99.5%).
 
+A code change also moves cells it does not reach, through the hot code's layout in the bench
+binary. On [#594](https://github.com/goddtriffin/json-schema-rs/issues/594) /
+[#606](https://github.com/goddtriffin/json-schema-rs/issues/606), whose `enum` and
+`unevaluatedProperties` paths `medium/package-json` and `massive/k8s-deployment` never take,
+each half of the change built alone moved those `validate (valid)` cells by -6% to +9%, and
+which cells moved changed between builds. Such a cell is noise: the PR body counts only cells
+on changed paths (AGENTS.md, *Pull request body*), and building each part alone tells which.
+
 Round length: three rounds of 0.3 s per side are as accurate as two of 1 s and take half
 the time. Measured on one day's A/A captures of the same 120 in-process cells, judged after the
 first rounds (before confirmation), with injected slowdowns:

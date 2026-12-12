@@ -7549,3 +7549,322 @@ fn wrong_typed_model_keyword_read_straight_through_serde_is_refused() {
         }));
     assert_eq!(expected, actual);
 }
+
+// --- enum: lists indexed by hash ---
+
+/// Whether `instance` is in an `enum` of `values` (JSON text, so numbers keep their spelling),
+/// checking that `is_valid` and `validate` agree.
+fn in_enum(values: &str, instance: &str) -> bool {
+    let compiled: CompiledSchema = compile(&schema(&format!(r#"{{"enum":{values}}}"#)));
+    let instance: Value = serde_json::from_str(instance).expect("instance JSON");
+    let valid: bool = compiled.is_valid(&instance);
+    assert_eq!(valid, compiled.validate(&instance).is_ok(), "{instance}");
+    valid
+}
+
+/// The JSON text of the integers `0..count`, then `extra`.
+fn integer_list(count: usize, extra: &[&str]) -> String {
+    let values: Vec<String> = (0..count)
+        .map(|i| i.to_string())
+        .chain(extra.iter().map(ToString::to_string))
+        .collect();
+    format!("[{}]", values.join(","))
+}
+
+#[test]
+fn indexed_numeric_enum_accepts_every_value_in_either_spelling() {
+    let values: String = integer_list(20, &[]);
+    let expected: Vec<bool> = vec![true; 40];
+    let actual: Vec<bool> = (0..20)
+        .flat_map(|i| [format!("{i}"), format!("{i}.0")])
+        .map(|instance| in_enum(&values, &instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_numeric_enum_rejects_values_outside_it() {
+    let values: String = integer_list(20, &["2.5", "-0.0"]);
+    let instances: [&str; 6] = ["20", "-1", "2.25", "2.5", "0", "-0"];
+    let expected: Vec<bool> = vec![false, false, false, true, true, true];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(&values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_numeric_enum_keeps_integers_beyond_f64_exact() {
+    let values: String = integer_list(
+        10,
+        &[
+            "9007199254740993",
+            "18446744073709551615",
+            "-9223372036854775808",
+        ],
+    );
+    let instances: [&str; 6] = [
+        "9007199254740993",
+        "9007199254740992",
+        "18446744073709551615",
+        "18446744073709551614",
+        "-9223372036854775808",
+        "-9223372036854775807",
+    ];
+    let expected: Vec<bool> = vec![true, false, true, false, true, false];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(&values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_numeric_enum_tells_close_floats_apart() {
+    let values: String = integer_list(10, &["0.1", "0.30000000000000004", "1e300", "-1.5e-300"]);
+    let instances: [&str; 6] = [
+        "0.1",
+        "0.3",
+        "0.30000000000000004",
+        "1e300",
+        "1e299",
+        "-1.5e-300",
+    ];
+    let expected: Vec<bool> = vec![true, false, true, true, false, true];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(&values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+/// Decimals past `f64` precision are told apart only where numbers are kept exactly.
+#[test]
+fn indexed_numeric_enum_tells_high_precision_decimals_apart() {
+    let values: String = integer_list(10, &["0.30000000000000000001"]);
+    let instances: [&str; 2] = ["0.30000000000000000001", "0.3"];
+    let expected: Vec<bool> = vec![true, !cfg!(feature = "arbitrary-precision")];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(&values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_enum_compares_objects_and_arrays_by_json_equality() {
+    let objects: Vec<String> = (0..10)
+        .map(|i| format!(r#"{{"k":{i},"v":[{i},"s",{{"x":null,"y":true}}]}}"#))
+        .collect();
+    let values: String = format!("[{},[1,2],[]]", objects.join(","));
+    let instances: [&str; 8] = [
+        r#"{"v":[3.0,"s",{"y":true,"x":null}],"k":3}"#,
+        r#"{"k":3,"v":[3,"s",{"x":null,"y":true}],"z":1}"#,
+        r#"{"k":3,"v":[3,"s",{"x":null}]}"#,
+        r#"{"k":3,"v":["s",3,{"x":null,"y":true}]}"#,
+        "[1.0,2]",
+        "[2,1]",
+        "[]",
+        "{}",
+    ];
+    let expected: Vec<bool> = vec![true, false, false, false, true, false, true, false];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(&values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_enum_mixes_strings_with_other_kinds() {
+    let values: &str = r#"["a","b",null,true,0,1,2,3,4,5,6,[0],{"a":"b"}]"#;
+    let instances: [&str; 9] = [
+        r#""a""#,
+        r#""c""#,
+        "null",
+        "true",
+        "false",
+        "6.0",
+        "7",
+        "[0.0]",
+        r#"{"a":"b"}"#,
+    ];
+    let expected: Vec<bool> = vec![true, false, true, true, false, true, false, true, true];
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance| in_enum(values, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn indexed_enum_error_lists_the_values_as_written() {
+    let schema: JsonSchema = schema(r#"{"enum":[1,2.0,3,4,5,6,7,8,9,{"b":1,"a":2}]}"#);
+    let actual: ValidationResult = validate_usable(&schema, &json!(10));
+    let expected: ValidationResult = Err(vec![ValidationError::new(
+        ValidationErrorKind::NotInEnum {
+            invalid_value: "10".to_string(),
+            allowed: [
+                "1",
+                "2.0",
+                "3",
+                "4",
+                "5",
+                "6",
+                "7",
+                "8",
+                "9",
+                r#"{"a":2,"b":1}"#,
+            ]
+            .map(ToString::to_string)
+            .into(),
+        },
+        root(),
+        kl("/enum"),
+    )]);
+    assert_eq!(expected, actual);
+}
+
+// --- properties under unevaluatedProperties: names looked up in large objects ---
+
+/// An object of `count` members `p000`, `p001`, ..., each the integer of its number.
+fn wide_object(count: usize) -> Value {
+    Value::Object((0..count).map(|i| (format!("p{i:03}"), json!(i))).collect())
+}
+
+/// `allOf` of one `properties` schema per member of [`wide_object`] (`{"type": "integer"}`)
+/// except `skip`, next to `unevaluatedProperties: false`, under `keyword` (`allOf`, `anyOf`).
+fn single_property_branches(keyword: &str, count: usize, skip: Option<usize>) -> String {
+    let branches: Vec<String> = (0..count)
+        .filter(|i| Some(*i) != skip)
+        .map(|i| format!(r#"{{"properties":{{"p{i:03}":{{"type":"integer"}}}}}}"#))
+        .collect();
+    format!(
+        r#"{{"{keyword}":[{}],"unevaluatedProperties":false}}"#,
+        branches.join(",")
+    )
+}
+
+/// The result of `instance` against `schema`, the same with sorted and unsorted maps, and
+/// `is_valid` agreeing with it.
+fn validate_both_ways(schema: &JsonSchema, instance: &Value) -> ValidationResult {
+    let compiled: CompiledSchema = compile(schema);
+    let result: ValidationResult = compiled.validate(instance);
+    assert_eq!(result.is_ok(), compiled.is_valid(instance));
+    assert_eq!(result, validate_unsorted(schema, instance));
+    result
+}
+
+#[test]
+fn unevaluated_properties_sees_each_of_many_single_property_branches() {
+    let schema: JsonSchema = schema(&single_property_branches("allOf", 200, None));
+    let actual: ValidationResult = validate_both_ways(&schema, &wide_object(200));
+    let expected: ValidationResult = Ok(());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_sees_each_of_many_passing_any_of_branches() {
+    let schema: JsonSchema = schema(&single_property_branches("anyOf", 200, None));
+    let actual: ValidationResult = validate_both_ways(&schema, &wide_object(200));
+    let expected: ValidationResult = Ok(());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_rejects_the_member_no_branch_names() {
+    let schema: JsonSchema = schema(&single_property_branches("allOf", 200, Some(57)));
+    let actual: ValidationResult = validate_both_ways(&schema, &wide_object(200));
+    let expected: ValidationResult =
+        Err(vec![unevaluated("/p057", "/unevaluatedProperties", "p057")]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_rejects_the_member_no_branch_names_in_2019_09() {
+    let schema: JsonSchema = schema_in(
+        &single_property_branches("allOf", 100, Some(99)),
+        SpecVersion::Draft201909,
+    );
+    let actual: ValidationResult = validate_both_ways(&schema, &wide_object(100));
+    let expected: ValidationResult =
+        Err(vec![unevaluated("/p099", "/unevaluatedProperties", "p099")]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_reports_failing_branches_in_member_order() {
+    // The fourth branch names three members; by then the object is indexed.
+    let mut branches: Vec<String> = (0..3)
+        .map(|i| format!(r#"{{"properties":{{"p{i:03}":{{}}}}}}"#))
+        .collect();
+    branches.push(
+        r#"{"properties":{"p100":{"type":"string"},"p005":{"type":"string"},"p040":{"type":"string"},"absent":{}}}"#
+            .to_string(),
+    );
+    let schema: JsonSchema = schema(&format!(
+        r#"{{"allOf":[{}],"unevaluatedProperties":true}}"#,
+        branches.join(",")
+    ));
+    let actual: ValidationResult = validate_both_ways(&schema, &wide_object(120));
+    let expected: ValidationResult = Err(vec![
+        expected_string("/p005", "/allOf/3/properties/p005/type", "number"),
+        expected_string("/p040", "/allOf/3/properties/p040/type", "number"),
+        expected_string("/p100", "/allOf/3/properties/p100/type", "number"),
+    ]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_marks_only_the_named_members_of_a_wide_object() {
+    // Members `p000`..`p099` are named; `p100`..`p104` reach `unevaluatedProperties`, a schema
+    // that fails on odd numbers.
+    let branches: Vec<String> = (0..100)
+        .map(|i| format!(r#"{{"properties":{{"p{i:03}":{{"type":"integer"}}}}}}"#))
+        .collect();
+    let schema: JsonSchema = schema(&format!(
+        r#"{{"allOf":[{}],"unevaluatedProperties":{{"multipleOf":2}}}}"#,
+        branches.join(",")
+    ));
+    let actual: Vec<String> = validate_both_ways(&schema, &wide_object(105))
+        .expect_err("invalid")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let expected: Vec<String> = vec![
+        "/p101: value 101 is not a multiple of 2".to_string(),
+        "/p103: value 103 is not a multiple of 2".to_string(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unevaluated_properties_indexes_nested_wide_objects_apart() {
+    // Each of the outer object's members is an object checked the same way, with one extra
+    // member in `p010`: its branch fails, so the outer object leaves `p010` unevaluated too.
+    let inner: String = single_property_branches("allOf", 70, None);
+    let outer_branches: Vec<String> = (0..70)
+        .map(|i| format!(r##"{{"properties":{{"p{i:03}":{{"$ref":"#/$defs/inner"}}}}}}"##))
+        .collect();
+    let schema: JsonSchema = schema(&format!(
+        r#"{{"$defs":{{"inner":{inner}}},"allOf":[{}],"unevaluatedProperties":false}}"#,
+        outer_branches.join(",")
+    ));
+    let mut instance: Value = Value::Object(
+        (0..70)
+            .map(|i| (format!("p{i:03}"), wide_object(70)))
+            .collect(),
+    );
+    instance["p010"]["zz"] = json!(1);
+    let actual: ValidationResult = validate_both_ways(&schema, &instance);
+    let expected: ValidationResult = Err(vec![
+        unevaluated(
+            "/p010/zz",
+            "/allOf/10/properties/p010/$ref/unevaluatedProperties",
+            "zz",
+        ),
+        unevaluated("/p010", "/unevaluatedProperties", "p010"),
+    ]);
+    assert_eq!(expected, actual);
+}
