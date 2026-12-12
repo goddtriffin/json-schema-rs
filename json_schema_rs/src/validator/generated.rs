@@ -268,6 +268,13 @@ impl From<SchemaError> for EmbeddedSchemaError {
 /// (see [`TypeValidators::deserialize_union`]). Generated code implements it with
 /// `json_schema_rs::deserialize_union!`.
 pub trait UnionVariants: Sized {
+    /// The positions (in the union's `variants` list) of branches that are plain nullable unions
+    /// (`{"anyOf": [X, {"type": "null"}]}`, or `oneOf` with an `X` that rejects `null`): their
+    /// type entry is `X`'s, and they take `null` without validating, so a value is checked
+    /// against `X` alone rather than the union around it. Empty unless generated code lists
+    /// them after `nullable` in `json_schema_rs::deserialize_union!`.
+    const NULLABLE: &'static [usize] = &[];
+
     /// Deserializes the variant at `position` from `deserializer`.
     ///
     /// # Errors
@@ -300,9 +307,9 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         if let (Some(address), Some(union)) = (take_union_value(), self.union)
-            && let Some(position) = self
-                .validators
-                .recorded_variant(address, union, self.variants)
+            && let Some(position) =
+                self.validators
+                    .recorded_variant(address, union, self.variants, T::NULLABLE)
         {
             return T::read_variant(position, deserializer);
         }
@@ -312,6 +319,7 @@ impl<'de, T: UnionVariants> Visitor<'de> for UnionVisitor<'_, '_, T> {
                 self.kind,
                 self.union,
                 self.variants,
+                T::NULLABLE,
                 &value,
                 |position, value| T::read_variant(position, value),
             )
@@ -353,9 +361,12 @@ impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
             same = Some(value);
             if given.container
                 && let Some(index) = this.union
-                && let Some(position) =
-                    this.validators
-                        .recorded_variant(given.address, index, this.variants)
+                && let Some(position) = this.validators.recorded_variant(
+                    given.address,
+                    index,
+                    this.variants,
+                    T::NULLABLE,
+                )
             {
                 let reading: Reading = Reading {
                     union,
@@ -378,6 +389,7 @@ impl<'de, T: UnionVariants> Visitor<'de> for InPlaceUnionVisitor<'_, '_, T> {
                     this.kind,
                     this.union,
                     this.variants,
+                    T::NULLABLE,
                     &value,
                     |position, value| T::read_variant(position, ValueRef(value)),
                 )
@@ -880,8 +892,15 @@ impl<'a> TypeValidators<'a> {
 
     /// The position in `variants` of the variant the recorded choice for the value at
     /// `address` names, for the union of type `union`: `None` when nothing was recorded, or the
-    /// branch is not exactly one variant's.
-    fn recorded_variant(&self, address: usize, union: usize, variants: &[usize]) -> Option<usize> {
+    /// branch is not exactly one variant's. A branch that is a plain nullable union (one
+    /// `anyOf` / `oneOf`) names the `nullable` position whose entry is one of its own branches.
+    fn recorded_variant(
+        &self,
+        address: usize,
+        union: usize,
+        variants: &[usize],
+        nullable: &[usize],
+    ) -> Option<usize> {
         let (schema, types) = self.compiled().ok()?;
         let mut unions = types[union].iter().flat_map(|node: &NodeId| {
             schema
@@ -919,8 +938,49 @@ impl<'a> TypeValidators<'a> {
             .enumerate()
             .filter(|(_, variant)| types[**variant].contains(&node))
             .map(|(position, _)| position);
+        if let Some(position) = positions.next() {
+            return positions.next().is_none().then_some(position);
+        }
+        // A plain nullable branch: its variant's entry is the branch's non-null branch.
+        let inner: &Union = match &*schema.node(node).keywords {
+            [Keyword::AnyOf(inner) | Keyword::OneOf(inner)] => inner,
+            _ => return None,
+        };
+        let holds_branch = |variant: usize| {
+            inner.nodes.iter().any(|&branch| {
+                let mut branch: NodeId = branch;
+                for _ in 0..schema.nodes.len() {
+                    if types[variant].contains(&branch) {
+                        return true;
+                    }
+                    match &*schema.node(branch).keywords {
+                        [Keyword::Ref { target, .. }] => branch = *target,
+                        _ => return false,
+                    }
+                }
+                false
+            })
+        };
+        let mut positions = nullable
+            .iter()
+            .copied()
+            .filter(|position| variants.get(*position).is_some_and(|v| holds_branch(*v)));
         let position: usize = positions.next()?;
         positions.next().is_none().then_some(position)
+    }
+
+    /// Whether `value` satisfies the variant at `position` in `variants`: its type's schema,
+    /// or for a `nullable` position (see [`UnionVariants::NULLABLE`]) `null` without validating.
+    fn variant_matches(
+        schema: &CompiledSchema,
+        types: &[Box<[NodeId]>],
+        variants: &[usize],
+        nullable: &[usize],
+        position: usize,
+        value: &Value,
+    ) -> bool {
+        (value.is_null() && nullable.contains(&position))
+            || schema.is_valid_at(&types[variants[position]], value)
     }
 
     /// [`TypeValidators::deserialize_union`] on the buffered value. `Err(None)`: variants match
@@ -930,13 +990,14 @@ impl<'a> TypeValidators<'a> {
         kind: UnionMatch,
         union: Option<usize>,
         variants: &[usize],
+        nullable: &[usize],
         value: &Value,
         read: impl Fn(usize, &Value) -> Result<T, serde_json::Error>,
     ) -> Result<T, Option<TypeValidationError>> {
         if kind == UnionMatch::OneOf && !trusted() {
             // Which variant is the one is only known once every variant is evaluated.
             let candidates: Vec<usize> = self
-                .union_candidates(kind, union, variants, value)
+                .union_candidates(kind, union, variants, nullable, value)
                 .map_err(Some)?;
             return candidates
                 .into_iter()
@@ -947,8 +1008,8 @@ impl<'a> TypeValidators<'a> {
             .compiled()
             .map_err(|error| Some(TypeValidationError::from(error)))?;
         let mut matched: bool = false;
-        for (position, variant) in variants.iter().enumerate() {
-            if schema.is_valid_at(&types[*variant], value) {
+        for position in 0..variants.len() {
+            if Self::variant_matches(schema, types, variants, nullable, position, value) {
                 matched = true;
                 if let Ok(variant) = read_trusted(|| read(position, value)) {
                     return Ok(variant);
@@ -960,7 +1021,7 @@ impl<'a> TypeValidators<'a> {
         }
         // No variant matched: explain why as the union's schema does.
         Err(Some(
-            self.union_candidates(kind, union, variants, value)
+            self.union_candidates(kind, union, variants, nullable, value)
                 .err()
                 .unwrap_or(TypeValidationError::UnionMismatch { kind, matched: 0 }),
         ))
@@ -987,12 +1048,13 @@ impl<'a> TypeValidators<'a> {
         kind: UnionMatch,
         union: Option<usize>,
         variants: &[usize],
+        nullable: &[usize],
         instance: &Value,
     ) -> Result<Vec<usize>, TypeValidationError> {
         let (schema, types) = self.compiled()?;
         let mut matched: Vec<usize> = Vec::new();
-        for (position, variant) in variants.iter().enumerate() {
-            if schema.is_valid_at(&types[*variant], instance) {
+        for position in 0..variants.len() {
+            if Self::variant_matches(schema, types, variants, nullable, position, instance) {
                 matched.push(position);
                 if kind == UnionMatch::OneOf && matched.len() > 1 {
                     break;
@@ -1118,7 +1180,8 @@ impl<'a> TypeValidators<'a> {
 /// variant position reading it from the deserializer bound to `value`. A trailing
 /// `in_place_loop` marks a union on an in-place loop, read through
 /// [`TypeValidators::deserialize_union_in_place`] instead (see the `generated` module docs,
-/// *In-place loops*).
+/// *In-place loops*). An optional `nullable [..]` after the variants lists the positions of
+/// plain nullable branches ([`UnionVariants::NULLABLE`]).
 ///
 /// ```ignore
 /// json_schema_rs::deserialize_union!(Shape, TYPE_VALIDATORS, OneOf, Some(4), [1, 3], |value| {
@@ -1133,7 +1196,7 @@ macro_rules! deserialize_union {
         |$value:ident| { $($position:pat => $read:expr),+ $(,)? }
     ) => {
         $crate::deserialize_union!(
-            @read deserialize_union, $name, $validators, $kind, $union, [$($variant),*],
+            @read deserialize_union, $name, $validators, $kind, $union, [$($variant),*], [],
             |$value| { $($position => $read),+ }
         );
     };
@@ -1143,15 +1206,38 @@ macro_rules! deserialize_union {
     ) => {
         $crate::deserialize_union!(
             @read deserialize_union_in_place, $name, $validators, $kind, $union, [$($variant),*],
-            |$value| { $($position => $read),+ }
+            [], |$value| { $($position => $read),+ }
+        );
+    };
+    (
+        $name:ident, $validators:expr, $kind:ident, $union:expr, [$($variant:expr),* $(,)?],
+        nullable [$($nullable:expr),* $(,)?],
+        |$value:ident| { $($position:pat => $read:expr),+ $(,)? }
+    ) => {
+        $crate::deserialize_union!(
+            @read deserialize_union, $name, $validators, $kind, $union, [$($variant),*],
+            [$($nullable),*], |$value| { $($position => $read),+ }
+        );
+    };
+    (
+        $name:ident, $validators:expr, $kind:ident, $union:expr, [$($variant:expr),* $(,)?],
+        nullable [$($nullable:expr),* $(,)?],
+        |$value:ident| { $($position:pat => $read:expr),+ $(,)? }, in_place_loop
+    ) => {
+        $crate::deserialize_union!(
+            @read deserialize_union_in_place, $name, $validators, $kind, $union, [$($variant),*],
+            [$($nullable),*], |$value| { $($position => $read),+ }
         );
     };
     (
         @read $method:ident, $name:ident, $validators:expr, $kind:ident, $union:expr,
-        [$($variant:expr),*], |$value:ident| { $($position:pat => $read:expr),+ }
+        [$($variant:expr),*], [$($nullable:expr),*],
+        |$value:ident| { $($position:pat => $read:expr),+ }
     ) => {
         #[allow(deprecated)]
         impl $crate::UnionVariants for $name {
+            const NULLABLE: &'static [usize] = &[$($nullable),*];
+
             fn read_variant<'de, D: ::serde::Deserializer<'de>>(
                 position: usize,
                 $value: D,
@@ -2085,8 +2171,13 @@ mod tests {
     fn any_of_candidates_are_every_matching_variant_in_order() {
         let validators: TypeValidators<'_> = union_validators();
         let expected: Result<Vec<usize>, Outcome> = Ok(vec![0, 1]);
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::AnyOf, Some(0), &[2, 3, 4], &json!(1)));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::AnyOf,
+            Some(0),
+            &[2, 3, 4],
+            &[],
+            &json!(1),
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2096,8 +2187,13 @@ mod tests {
         let instance: Value = json!(null);
         let expected: Result<Vec<usize>, Outcome> =
             Err(Outcome::Invalid(union_errors("Any", &instance)));
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::AnyOf, Some(0), &[2, 3, 4], &instance));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::AnyOf,
+            Some(0),
+            &[2, 3, 4],
+            &[],
+            &instance,
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2109,6 +2205,7 @@ mod tests {
             UnionMatch::OneOf,
             Some(1),
             &[2, 3, 4],
+            &[],
             &json!(1.5),
         ));
         assert_eq!(expected, actual);
@@ -2120,8 +2217,13 @@ mod tests {
         let instance: Value = json!(1);
         let expected: Result<Vec<usize>, Outcome> =
             Err(Outcome::Invalid(union_errors("One", &instance)));
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::OneOf, Some(1), &[2, 3, 4], &instance));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::OneOf,
+            Some(1),
+            &[2, 3, 4],
+            &[],
+            &instance,
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2131,8 +2233,13 @@ mod tests {
         let instance: Value = json!([]);
         let expected: Result<Vec<usize>, Outcome> =
             Err(Outcome::Invalid(union_errors("One", &instance)));
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::OneOf, Some(1), &[2, 3, 4], &instance));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::OneOf,
+            Some(1),
+            &[2, 3, 4],
+            &[],
+            &instance,
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2143,8 +2250,13 @@ mod tests {
             kind: UnionMatch::OneOf,
             matched: 2,
         });
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::OneOf, None, &[2, 3, 4], &json!(1)));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::OneOf,
+            None,
+            &[2, 3, 4],
+            &[],
+            &json!(1),
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2155,8 +2267,13 @@ mod tests {
             kind: UnionMatch::AnyOf,
             matched: 0,
         });
-        let actual: Result<Vec<usize>, Outcome> =
-            outcome(validators.union_candidates(UnionMatch::AnyOf, None, &[2, 3, 4], &json!(null)));
+        let actual: Result<Vec<usize>, Outcome> = outcome(validators.union_candidates(
+            UnionMatch::AnyOf,
+            None,
+            &[2, 3, 4],
+            &[],
+            &json!(null),
+        ));
         assert_eq!(expected, actual);
     }
 
@@ -2313,7 +2430,12 @@ mod tests {
         let (_, choices) = schema.validate_recording_at(&types[0], &instance);
         let expected: Option<usize> = Some(1);
         let actual: Option<usize> = with_choices(choices, || {
-            SHAPE_VALIDATORS.recorded_variant(std::ptr::from_ref(&instance) as usize, 0, &[1, 2])
+            SHAPE_VALIDATORS.recorded_variant(
+                std::ptr::from_ref(&instance) as usize,
+                0,
+                &[1, 2],
+                &[],
+            )
         });
         assert_eq!(expected, actual);
     }
@@ -2344,8 +2466,69 @@ mod tests {
                 std::ptr::from_ref(&instance) as usize,
                 0,
                 &[1, 2],
+                &[],
             )
         });
+        assert_eq!(expected, actual);
+    }
+
+    /// A `oneOf` (type 0) whose first branch is a plain nullable `anyOf` of an object (type 1,
+    /// the variant's entry) and `null`; the second branch is an array (type 2).
+    static NULLABLE_VALIDATORS: TypeValidators<'static> = TypeValidators::new(
+        None,
+        &[EmbeddedDocument {
+            uri: "json-schema:///",
+            json: r#"{"oneOf":[{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"null"}]},{"type":"array"}]}"#,
+            kind: EmbeddedDocumentKind::Parsed(None),
+        }],
+        &[
+            &["json-schema:///#"],
+            &["json-schema:///#/oneOf/0/anyOf/0"],
+            &["json-schema:///#/oneOf/1"],
+        ],
+    );
+
+    #[test]
+    fn nullable_variant_matches_null_and_its_inner_type() {
+        let candidates = |instance: Value| {
+            outcome(NULLABLE_VALIDATORS.union_candidates(
+                UnionMatch::OneOf,
+                Some(0),
+                &[1, 2],
+                &[0],
+                &instance,
+            ))
+        };
+        let expected: [Result<Vec<usize>, Outcome>; 3] = [Ok(vec![0]), Ok(vec![0]), Ok(vec![1])];
+        let actual: [Result<Vec<usize>, Outcome>; 3] = [
+            candidates(json!(null)),
+            candidates(json!({"a": "x"})),
+            candidates(json!([1])),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn recorded_choice_of_a_plain_nullable_branch_names_its_nullable_variant() {
+        let record = |instance: &Value, nullable: &[usize]| {
+            let (schema, types) = NULLABLE_VALIDATORS.compiled().expect("compiles");
+            let (_, choices) = schema.validate_recording_at(&types[0], instance);
+            with_choices(choices, || {
+                NULLABLE_VALIDATORS.recorded_variant(
+                    std::ptr::from_ref(instance) as usize,
+                    0,
+                    &[1, 2],
+                    nullable,
+                )
+            })
+        };
+        let (object, array): (Value, Value) = (json!({"a": "x"}), json!([1]));
+        let expected: [Option<usize>; 3] = [Some(0), Some(1), None];
+        let actual: [Option<usize>; 3] = [
+            record(&object, &[0]),
+            record(&array, &[0]),
+            record(&object, &[]),
+        ];
         assert_eq!(expected, actual);
     }
 
@@ -2376,6 +2559,7 @@ mod tests {
                 std::ptr::from_ref(&instance) as usize,
                 0,
                 &[1, 2],
+                &[],
             )
         });
         assert_eq!(expected, actual);

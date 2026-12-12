@@ -580,6 +580,7 @@ pub(crate) fn build<'r>(
             queue: Vec::new(),
             chains: RefCell::new(HashMap::new()),
             chain_ends: RefCell::new(HashMap::new()),
+            plain_nullable: None,
         };
         let roots: SchemaRoots = builder
             .build_schema(schema)
@@ -733,6 +734,9 @@ struct Builder<'g, 'r> {
     chains: RefCell<HashMap<ConjunctKey, Option<Rc<Chain<'r>>>>>,
     /// The end of each `$ref` chain, flattened once.
     chain_ends: RefCell<HashMap<ConjunctKey, Rc<ChainEnd<'r>>>>,
+    /// The inner node of the node being built when it is a plain nullable union's `Option`
+    /// (see [`TypeGraph::plain_nullables`]).
+    plain_nullable: Option<TypeId>,
 }
 
 impl<'r> Builder<'_, 'r> {
@@ -796,7 +800,13 @@ impl<'r> Builder<'_, 'r> {
             }
         }
         while let Some((id, flat, mask, context)) = self.queue.pop() {
+            self.plain_nullable = None;
             let node: TypeNode = self.build_node(&flat, mask, &context)?;
+            if let TypeNode::Option(inner) = node
+                && self.plain_nullable == Some(inner)
+            {
+                self.graph.plain_nullables.insert(id);
+            }
             if self.settings.constrained_newtypes && self.graph.targets[id.index()].is_some() {
                 self.graph.newtypes[id.index()] = self.newtype(&flat, mask, &node).map(Box::new);
             }
@@ -2059,7 +2069,7 @@ impl<'r> Builder<'_, 'r> {
         }))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn build_union(
         &mut self,
         flat: &Flat<'r>,
@@ -2129,7 +2139,7 @@ impl<'r> Builder<'_, 'r> {
             .filter(|(_, null)| !null)
             .map(|(branch, _)| branch)
             .collect();
-        if let [(_, value)] = rest.as_slice() {
+        if let [(index, value)] = rest.as_slice() {
             let mut conjuncts: Vec<Conjunct<'r>> = carried.clone();
             conjuncts.push(value.clone());
             let inner: TypeId = self.request(
@@ -2142,6 +2152,12 @@ impl<'r> Builder<'_, 'r> {
                     is_root: context.is_root,
                 },
             )?;
+            if self.settings.self_validating
+                && carried.is_empty()
+                && self.is_plain_nullable(flat, owner, kind, branches, *index, value)?
+            {
+                self.plain_nullable = Some(inner);
+            }
             return Ok(TypeNode::Option(inner));
         }
         // Several others: their union, validated as the whole union (`null` never reaches it).
@@ -2457,6 +2473,66 @@ impl<'r> Builder<'_, 'r> {
             );
         }
         Ok(out)
+    }
+
+    /// Whether `flat`'s union (at conjunct `owner`) is a plain nullable union, given its one
+    /// non-null branch `value` (at `index`) and nothing carried beside it: exactly that branch
+    /// and `{"type": "null"}`, no conjunct asserting what the type graph does not model, and for
+    /// `oneOf` a `value` that rejects `null` (else `null` matches both branches, and the union
+    /// rejects it). Such a union holds `null` and exactly the values `value` holds, so as a
+    /// variant it validates at `value`'s target and takes `null` directly (see
+    /// [`TypeGraph::plain_nullables`]).
+    fn is_plain_nullable(
+        &self,
+        flat: &Flat<'r>,
+        owner: usize,
+        kind: UnionKind,
+        branches: &'r [Schema],
+        index: usize,
+        value: &Conjunct<'r>,
+    ) -> CodeGenResult<bool> {
+        let [first, second] = branches else {
+            return Ok(false);
+        };
+        let null: &Schema = if index == 0 { second } else { first };
+        let Schema::Object(null) = null else {
+            return Ok(false);
+        };
+        let owner_conjunct: &Conjunct<'r> = &flat.conjuncts[owner];
+        let dialect: Dialect = self.registry.dialect(owner_conjunct.scope);
+        let only_null: bool = null.ref_.is_none()
+            && null.type_.and_then(TypeSet::single) == Some(JsonType::Null)
+            && !contributes_besides_type(null, 0, dialect)
+            && !asserts_beyond_shape(null, dialect);
+        if !only_null
+            || owner_conjunct.schema.ref_.is_some()
+            || flat
+                .conjuncts
+                .iter()
+                .any(|c| asserts_beyond_shape(c.schema, self.registry.dialect(c.scope)))
+        {
+            return Ok(false);
+        }
+        match kind {
+            UnionKind::AnyOf => Ok(true),
+            UnionKind::OneOf => self.rejects_null(value),
+            UnionKind::TypeArray => Ok(false),
+        }
+    }
+
+    /// Whether the conjunction of `c` alone rejects `null`: a conjunct (not holding a `$ref`,
+    /// whose siblings an older draft ignores) whose `type`, `const` or `enum` leaves it out.
+    fn rejects_null(&self, c: &Conjunct<'r>) -> CodeGenResult<bool> {
+        let flat: Flat<'r> = self.flatten(vec![c.clone()])?;
+        Ok(flat.conjuncts.iter().any(|c| {
+            let s: &JsonSchema = c.schema;
+            s.ref_.is_none()
+                && (s.type_.is_some_and(|t| !t.contains(JsonType::Null))
+                    || const_in(s, self.registry.dialect(c.scope)).is_some_and(|v| !v.is_null())
+                    || s.enum_values
+                        .as_ref()
+                        .is_some_and(|values| values.iter().all(|v| !v.is_null())))
+        }))
     }
 
     /// Whether the conjunction of `c` alone holds only `null`.

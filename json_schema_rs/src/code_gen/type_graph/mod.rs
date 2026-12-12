@@ -13,7 +13,7 @@ pub(crate) use build::{RawSubschemas, TargetSources, build};
 
 use crate::json_schema::{IntegerSemantics, JsonType};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Index of a node in a [`TypeGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -441,6 +441,17 @@ impl ValidationTarget {
     }
 }
 
+/// One branch of a union as its variant validates it: the branch's target and the position of
+/// the variant that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct VariantTarget {
+    pub(crate) position: usize,
+    pub(crate) target: Option<ValidationTarget>,
+    /// Whether the branch is a plain nullable union (see [`TypeGraph::plain_nullables`]): then
+    /// `target` is its non-null branch's, and the variant takes `null` without validating.
+    pub(crate) nullable: bool,
+}
+
 /// The arena of type nodes plus, per node, the names proposed for it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TypeGraph {
@@ -465,7 +476,12 @@ pub(crate) struct TypeGraph {
     /// Per `anyOf` / `oneOf` union with a variant target, its branches' targets as the union's
     /// walk built them, each with the position of the variant it reads (recorded by `dedup`,
     /// which may merge a variant with an equivalent type of another location).
-    pub(crate) variant_targets: HashMap<TypeId, Vec<(usize, Option<ValidationTarget>)>>,
+    pub(crate) variant_targets: HashMap<TypeId, Vec<VariantTarget>>,
+    /// The `Option` nodes of a plain nullable union (`{"anyOf": [X, {"type": "null"}]}` with
+    /// nothing else that asserts, and for `oneOf` an `X` that rejects `null`): as a union's
+    /// variant, each validates at `X`'s target and accepts `null` without validating (see
+    /// [`VariantTarget::nullable`]).
+    pub(crate) plain_nullables: HashSet<TypeId>,
     /// The unions on an in-place loop: each reaches itself through its variants' types, so its
     /// generated `Deserialize` guards against reading the same value again inside itself. Set by
     /// [`passes::in_place_loops`].

@@ -19,7 +19,7 @@
 
 use super::{
     Annotations, NameProposal, TypeGraph, TypeId, TypeNode, UnionKind, ValidationTarget,
-    scalar_json_type,
+    VariantTarget, scalar_json_type,
 };
 use crate::code_gen::settings::DedupeMode;
 use crate::json_schema::JsonType;
@@ -325,20 +325,24 @@ pub(crate) fn dedup(
 /// variant's type the target of an equivalent schema elsewhere, even in another document; the
 /// union keeps validating its variants at its own branches.
 fn record_variant_targets(graph: &mut TypeGraph) {
-    let mut recorded: HashMap<TypeId, Vec<(usize, Option<ValidationTarget>)>> = HashMap::new();
+    let mut recorded: HashMap<TypeId, Vec<VariantTarget>> = HashMap::new();
     for (i, node) in graph.nodes.iter().enumerate() {
         if let TypeNode::Union(union) = node
             && union.kind != UnionKind::TypeArray
         {
-            let mut targets: Vec<(usize, Option<ValidationTarget>)> = Vec::new();
+            let mut targets: Vec<VariantTarget> = Vec::new();
             for (position, v) in union.variants.iter().enumerate() {
                 if v.branches.is_empty() {
-                    targets.push((position, branch_target(graph, v.ty)));
+                    targets.push(branch_target(graph, position, v.ty));
                 } else {
-                    targets.extend(v.branches.iter().map(|t| (position, t.clone())));
+                    targets.extend(v.branches.iter().map(|t| VariantTarget {
+                        position,
+                        target: t.clone(),
+                        nullable: false,
+                    }));
                 }
             }
-            if targets.iter().any(|(_, t)| t.is_some()) {
+            if targets.iter().any(|t| t.target.is_some()) {
                 let id: TypeId = TypeId(u32::try_from(i).expect("fewer than 2^32 nodes"));
                 recorded.insert(id, targets);
             }
@@ -347,18 +351,35 @@ fn record_variant_targets(graph: &mut TypeGraph) {
     graph.variant_targets = recorded;
 }
 
-/// The target of a one-branch variant: the first one down its `Option` / `Box` chain. The
-/// branch's own node is outermost, so a nullable branch (`Option<X>`) validates at the branch,
-/// which accepts `null`, not at `X`, which rejects it.
-fn branch_target(graph: &TypeGraph, mut id: TypeId) -> Option<ValidationTarget> {
-    loop {
+/// The target of a one-branch variant at `position`: the first one down its `Option` / `Box`
+/// chain. The branch's own node is outermost, so a nullable branch (`Option<X>`) validates at
+/// the branch, which accepts `null`, not at `X`, which rejects it; except a plain nullable union
+/// (see [`TypeGraph::plain_nullables`]), which validates at `X` and takes `null` directly, so a
+/// value is not checked against the union around `X` as well.
+fn branch_target(graph: &TypeGraph, position: usize, mut id: TypeId) -> VariantTarget {
+    if graph.plain_nullables.contains(&id)
+        && let TypeNode::Option(inner) = graph.node(id)
+        && let Some(target) = &graph.targets[inner.index()]
+    {
+        return VariantTarget {
+            position,
+            target: Some(target.clone()),
+            nullable: true,
+        };
+    }
+    let target: Option<ValidationTarget> = loop {
         if let Some(target) = &graph.targets[id.index()] {
-            return Some(target.clone());
+            break Some(target.clone());
         }
         match graph.node(id) {
             TypeNode::Option(inner) | TypeNode::Box(inner) => id = *inner,
-            _ => return None,
+            _ => break None,
         }
+    };
+    VariantTarget {
+        position,
+        target,
+        nullable: false,
     }
 }
 
