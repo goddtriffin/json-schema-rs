@@ -5320,13 +5320,10 @@ fn drop_ids_beside_refs(
     };
     // The root's own identifier is read in the root's own draft.
     let top: Reading = Reading::of_document_root(schema.schema.as_deref(), around);
-    let keep_top: bool = hand_written
+    let (keep_top, base): (bool, Option<usize>) = hand_written
         .as_ref()
-        .is_some_and(|h: &HandWritten<'_>| h.keep_top);
-    let top_at: At = At {
-        base: hand_written.as_ref().and_then(|h: &HandWritten<'_>| h.base),
-        moved: None,
-    };
+        .map_or((false, None), |h: &HandWritten<'_>| (h.keep_top, h.base));
+    let top_at: At = At { base, moved: None };
     let mut stack: Vec<(RefNode<'_>, (Reading, At))> =
         vec![(RefNode::Typed(schema), (top, top_at))];
     let mut is_root: bool = true;
@@ -23531,7 +23528,7 @@ mod tests {
     /// definition `F`, `declaration`.
     fn hand_written_plain_name_beside_an_id_and_a_ref(
         target: TargetDialect,
-        declaration: serde_json::Value,
+        declaration: &serde_json::Value,
     ) -> serde_json::Value {
         let mut body: serde_json::Value = hand_written_schema_and_id_beside_a_ref(target);
         body["definitions"]["B"][id_keyword(target)] = serde_json::json!("#foo");
@@ -23563,7 +23560,7 @@ mod tests {
                     move |declaration: serde_json::Value| {
                         hand_written_verdicts_dangling_refs_and_validity(
                             target,
-                            &hand_written_plain_name_beside_an_id_and_a_ref(target, declaration),
+                            &hand_written_plain_name_beside_an_id_and_a_ref(target, &declaration),
                         )
                     },
                 )
@@ -23594,7 +23591,7 @@ mod tests {
                         target,
                         &hand_written_plain_name_beside_an_id_and_a_ref(
                             target,
-                            serde_json::json!({"$anchor": "foo"}),
+                            &serde_json::json!({"$anchor": "foo"}),
                         ),
                     )
                     .map(|generated: GeneratedSchema| generated.to_value())
