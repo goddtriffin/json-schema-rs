@@ -9,7 +9,7 @@ use super::error::{
     JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError,
 };
 use super::keyword_value;
-use super::openapi::{self, OpenApiKeywords};
+use super::openapi::{self, OpenApiKeywords, OpenApiSource};
 use super::settings::{
     DialectSettings, InputFormat, JsonSchemaSettings, MetaschemaCheck, NullableRef,
     OperationSchemas, resolve_dialect_for_uri,
@@ -28,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 /// A JSON Schema at any schema position: a boolean schema or a schema object.
@@ -471,6 +472,12 @@ pub struct JsonSchema {
     /// the registry applies them to every schema resource of the document. `None` on every
     /// subschema. Not serialized.
     pub dialect_settings: Option<DialectSettings>,
+
+    /// What a root parsed from an `OpenAPI` document ([`InputFormat::OpenApi`]) keeps of it:
+    /// where each definition was in that document, which validation error locations name, and
+    /// how a document a `$ref` loads from it is read. `None` on a root parsed from JSON Schema
+    /// and on every subschema. Not serialized.
+    pub openapi: Option<OpenApiSource>,
 }
 
 /// Generates the [`Field`] enum of the keys [`JsonSchema`] holds, its lookup from a key, and the
@@ -1659,13 +1666,21 @@ fn parse_value(
                     .map_err(JsonSchemaParseError::OpenApi)?;
             let resolved: ResolvedDialect =
                 resolve_dialect_for_value(&converted.document, &converted.settings)?;
-            parse_value_with_keywords(
+            let mut schema: Schema = parse_value_with_keywords(
                 Cow::Owned(converted.document),
                 &resolved,
                 &converted.settings,
                 converted.keywords,
+                false,
             )
-            .map_err(|errors| converted.locations.restore_errors(errors))
+            .map_err(|errors| converted.locations.restore_errors(errors))?;
+            if let Some(object) = schema.as_object_mut() {
+                object.openapi = Some(OpenApiSource {
+                    locations: Arc::new(converted.locations),
+                    nullable_ref: converted.nullable_ref,
+                });
+            }
+            Ok(schema)
         }
     }
 }
@@ -1688,7 +1703,44 @@ fn parse_value_in_dialect(
     resolved: &ResolvedDialect,
     settings: &JsonSchemaSettings,
 ) -> JsonSchemaParseResult<Schema> {
-    parse_value_with_keywords(value, resolved, settings, OpenApiKeywords::None)
+    parse_value_with_keywords(value, resolved, settings, OpenApiKeywords::None, false)
+}
+
+/// Parses `document`, an `OpenAPI` document a `$ref` loaded from `uri` while the root was read
+/// from `OpenAPI` (`source`), as the JSON Schema document it stands for, in place
+/// ([`openapi::convert_loaded`]). Strict parsing accepts its root's `OpenAPI` Object fields and
+/// its schemas' `OpenAPI` keywords; `OpenAPI` 3.0's `"type": "integer"` stays numeric unless
+/// `settings` say otherwise, as in the root.
+pub(crate) fn parse_loaded_openapi(
+    document: Value,
+    uri: &super::registry::Uri,
+    source: &OpenApiSource,
+    settings: &JsonSchemaSettings,
+) -> JsonSchemaParseResult<Schema> {
+    if let Err(error) = check_nesting(&document) {
+        drop_iteratively(document);
+        return Err(error.into());
+    }
+    let Value::Object(mut document) = document else {
+        return Err(JsonSchemaParseError::OpenApi(OpenApiError::MissingVersion).into());
+    };
+    let loaded: openapi::LoadedOpenApi =
+        openapi::convert_loaded(&mut document, uri, source.nullable_ref)
+            .map_err(JsonSchemaParseError::OpenApi)?;
+    let mut settings: JsonSchemaSettings = settings.clone();
+    if loaded.oas30 && settings.integer_semantics.is_none() {
+        // As in the root: goddtriffin/json-schema-rs#670.
+        settings.integer_semantics = Some(IntegerSemantics::Numeric);
+    }
+    let document: Value = Value::Object(document);
+    let resolved: ResolvedDialect = resolve_dialect_for_value(&document, &settings)?;
+    parse_value_with_keywords(
+        Cow::Owned(document),
+        &resolved,
+        &settings,
+        loaded.keywords,
+        true,
+    )
 }
 
 /// [`parse_value_in_dialect`] for a document converted from `OpenAPI`, whose schema objects also
@@ -1698,12 +1750,14 @@ fn parse_value_with_keywords(
     resolved: &ResolvedDialect,
     settings: &JsonSchemaSettings,
     openapi_keywords: OpenApiKeywords,
+    openapi_root: bool,
 ) -> JsonSchemaParseResult<Schema> {
     // An embedded resource of draft 4 has draft-4 shapes and counts of its own.
     let embeds_draft4: bool = embeds_draft4_resource(&value, resolved.dialect, settings);
     let checks: KeywordChecks = KeywordChecks {
         reject_unknown: settings.disallow_unknown_fields,
         openapi_keywords,
+        openapi_root,
         lexical_counts: embeds_draft4
             || resolved.dialect.integer_semantics == IntegerSemantics::Lexical,
     };
@@ -1836,6 +1890,9 @@ struct KeywordChecks {
     reject_unknown: bool,
     /// The `OpenAPI` keywords and extensions strict parsing accepts beside the dialect's own.
     openapi_keywords: OpenApiKeywords,
+    /// Whether the root is an `OpenAPI` Object, whose fields strict parsing accepts there
+    /// ([`openapi::is_openapi_object_field`]): a loaded `OpenAPI` document read in place.
+    openapi_root: bool,
     /// Reject count keywords written with a fraction or exponent (`2.0`, `2e0`), which are not
     /// integers under [`IntegerSemantics::Lexical`] (draft 4), in the schema objects whose
     /// dialect has it.
@@ -1889,7 +1946,12 @@ fn check_keywords(
             let Some(keyword) = dialect.keyword(key) else {
                 // The enclosing draft's id keyword, which named this resource.
                 let names_resource: bool = key == parent.id_keyword();
-                if checks.reject_unknown && !names_resource && !checks.openapi_keywords.allows(key)
+                let openapi_field: bool =
+                    at.is_none() && checks.openapi_root && openapi::is_openapi_object_field(key);
+                if checks.reject_unknown
+                    && !names_resource
+                    && !openapi_field
+                    && !checks.openapi_keywords.allows(key)
                 {
                     errors.push(JsonSchemaParseError::UnknownField {
                         key: key.clone(),

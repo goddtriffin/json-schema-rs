@@ -349,6 +349,7 @@ fn schema_children<'v>(schema: &'v JsonSchema, out: &mut Vec<(Step<'v>, Node<'v>
         one_of,
         extensions,
         dialect_settings: _,
+        openapi: _,
     } = schema;
     let mut push = |key: &'static str, node: Option<Node<'v>>| {
         if let Some(node) = node {
@@ -434,6 +435,7 @@ pub(super) fn schema_fits(schema: &JsonSchema, depth: usize) -> bool {
         one_of,
         extensions,
         dialect_settings: _,
+        openapi: _,
     } = schema;
     if depth > SCHEMA_NESTING_LIMIT {
         return false;

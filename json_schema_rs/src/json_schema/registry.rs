@@ -42,8 +42,10 @@
 
 use super::depth::{SCHEMA_NESTING_LIMIT, check_model_nesting, schema_fits, value_fits};
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
+use super::error::JsonSchemaParseResult;
 use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
 use super::keyword_value::checked_shape;
+use super::openapi::OpenApiSource;
 use super::settings::{DialectSettings, JsonSchemaSettings};
 use super::spec_version::SpecVersion;
 use crate::error_list::ErrorList;
@@ -1104,6 +1106,10 @@ struct Builder<'a, 'b> {
     parsed_added: Vec<bool>,
     retriever: Box<dyn Retrieve + 'b>,
     settings: JsonSchemaSettings,
+    /// What the root kept of the `OpenAPI` document it was parsed from
+    /// ([`JsonSchema::openapi`]): when set, a loaded `OpenAPI` document is read as `OpenAPI` too
+    /// (see [`Builder::fetch_uncached`]).
+    openapi: Option<OpenApiSource>,
     /// Documents fetched (for a `$ref` or a custom `$schema`), by URI, before or after they
     /// are discovered.
     fetched: HashMap<Uri, Arc<Schema>>,
@@ -1211,6 +1217,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             parsed_added,
             retriever: options.retriever,
             settings: options.settings,
+            openapi: None,
             fetched: HashMap::new(),
             detached_at: HashMap::new(),
             discovered_unknown: HashSet::new(),
@@ -1233,6 +1240,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
     /// registry is returned only when there was none.
     fn build(mut self, root: DocumentRoot<'a>) -> Result<Registry<'a>, RegistryErrors> {
         let base: Uri = self.root_base.clone();
+        self.openapi = root
+            .schema_ref()
+            .as_object()
+            .and_then(|object| object.openapi.clone());
         self.add_document(base, root, None, Some(RegistryDocumentKind::Root));
         if let Some(error) = self.too_deep.take() {
             return Err(RegistryErrors::new(error));
@@ -1532,11 +1543,16 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             // A standard metaschema conforms to its own draft's metaschema.
             settings.metaschema_check = super::settings::MetaschemaCheck::Skip;
         }
-        let schema: Schema = Schema::new_from_owned_serde_value(value, &settings).map_err(|e| {
-            RegistryError::Parse {
-                uri: uri.to_string(),
-                reason: e.to_string(),
+        // Under a root read from OpenAPI, an OpenAPI document is read as one, in place.
+        let parsed: JsonSchemaParseResult<Schema> = match &self.openapi {
+            Some(source) if embedded.is_none() && super::openapi::is_openapi_document(&value) => {
+                super::json_schema::parse_loaded_openapi(value, uri, source, &settings)
             }
+            _ => Schema::new_from_owned_serde_value(value, &settings),
+        };
+        let schema: Schema = parsed.map_err(|e| RegistryError::Parse {
+            uri: uri.to_string(),
+            reason: e.to_string(),
         })?;
         Ok(Arc::new(schema))
     }
@@ -2526,6 +2542,7 @@ fn typed_data_fits(schema: &JsonSchema, depth: usize) -> bool {
         // Checked as they are walked.
         extensions: _,
         dialect_settings: _,
+        openapi: _,
     } = schema;
     if depth >= SCHEMA_NESTING_LIMIT {
         // No container fits under it: the full check is as cheap and covers every field.
@@ -2975,15 +2992,29 @@ impl<'a> Registry<'a> {
     /// percent-encoded in the base and the fragment). `None` when the resource's URI is the
     /// placeholder [`DEFAULT_BASE_URI`] (the schema declares no absolute URI) or the schema does
     /// not sit under the resource's root.
+    ///
+    /// In a document parsed from `OpenAPI` ([`JsonSchema::openapi`]), the pointer is the one into
+    /// the `OpenAPI` document as written (`#/components/schemas/Pet`, not `#/definitions/Pet`)
+    /// when the resource is the document's root; a resource a nested `$id` declares keeps its
+    /// own pointers.
     pub(crate) fn canonical_uri(&self, scope: Scope, pointer: &[String]) -> Option<String> {
-        if self.resources[scope.0]
-            .uri
-            .as_str()
-            .starts_with("json-schema:")
-        {
+        let resource: &Resource = &self.resources[scope.0];
+        if resource.uri.as_str().starts_with("json-schema:") {
             return None;
         }
-        self.location_uri(scope, pointer)
+        let openapi: Option<&OpenApiSource> = if resource.pointer.is_empty() {
+            self.documents[resource.document]
+                .root
+                .schema_ref()
+                .as_object()
+                .and_then(|root| root.openapi.as_ref())
+        } else {
+            None
+        };
+        match openapi {
+            Some(source) => self.location_uri(scope, &source.restore(pointer)),
+            None => self.location_uri(scope, pointer),
+        }
     }
 
     /// [`Registry::canonical_uri`], also under the placeholder [`DEFAULT_BASE_URI`]
@@ -5349,29 +5380,284 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// The settings of an `OpenAPI` root that validates against `name`.
+    fn openapi_root(name: &str) -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema(name)
+            .build()
+    }
+
+    /// An `OpenAPI` 3.0 root whose `Pet` holds `code`, a `$ref` to `Code` in
+    /// `https://example.com/common.json`, and `common` (that document), validating `instance`.
+    fn validate_with_loaded_openapi(
+        root_settings: &JsonSchemaSettings,
+        common: Value,
+        instance: &Value,
+    ) -> ValidationResult {
+        let root: Schema = Schema::new_from_serde_value(
+            &json!({
+                "openapi": "3.0.3",
+                "info": {"title": "Pets", "version": "1"},
+                "paths": {},
+                "components": {"schemas": {"Pet": {
+                    "type": "object",
+                    "properties": {"code": {
+                        "$ref": "https://example.com/common.json#/components/schemas/Code"
+                    }}
+                }}}
+            }),
+            root_settings,
+        )
+        .expect("parse");
+        let documents: HashMap<String, Value> =
+            HashMap::from([("https://example.com/common.json".to_string(), common)]);
+        let registry: Registry<'_> = Registry::builder()
+            .settings(root_settings.clone())
+            .retriever(documents)
+            .build(&root)
+            .expect("build registry");
+        validate_compiled(&registry, instance)
+    }
+
     #[test]
-    fn retrieved_document_is_json_schema_under_openapi_input() {
-        // The remote document has an `openapi` field and no components: read as OpenAPI it
-        // would not parse; read as JSON Schema its `type` rejects a number.
+    fn loaded_openapi_30_document_applies_nullable_under_openapi_input() {
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Common", "version": "1"},
+            "paths": {},
+            "components": {"schemas": {"Code": {"type": "integer", "nullable": true}}}
+        });
+        let expected: bool = true;
+        let actual: bool =
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": null}))
+                .is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_30_document_applies_nullable_ref_setting() {
         let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
             .input_format(crate::json_schema::settings::InputFormat::OpenApi)
             .openapi_schema("Pet")
+            .openapi_nullable_ref(crate::json_schema::settings::NullableRef::AllowsNull)
+            .build();
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {
+                "Code": {"$ref": "#/components/schemas/Number", "nullable": true},
+                "Number": {"type": "integer"}
+            }}
+        });
+        let expected: bool = true;
+        let actual: bool =
+            validate_with_loaded_openapi(&settings, common, &json!({"code": null})).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_31_document_reads_as_2020_12_under_an_openapi_30_root() {
+        // Draft 4 has no `const`; read as Draft 2020-12, the loaded document's `const` holds.
+        let common: Value = json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"Code": {"const": 1}}}
+        });
+        let expected: bool = false;
+        let actual: bool =
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": 2})).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_reference_to_its_own_uri_resolves() {
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {
+                "Code": {"$ref": "common.json#/components/schemas/Number"},
+                "Number": {"type": "integer", "nullable": true}
+            }}
+        });
+        let expected: bool = true;
+        let actual: bool =
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": null}))
+                .is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_fields_pass_strict_parsing() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .disallow_unknown_fields(true)
+            .build();
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Common", "version": "1"},
+            "servers": [],
+            "paths": {},
+            "tags": [],
+            "x-owner": "pets",
+            "components": {"schemas": {"Code": {"type": "integer", "example": 1}}}
+        });
+        let expected: bool = true;
+        let actual: bool =
+            validate_with_loaded_openapi(&settings, common, &json!({"code": 1})).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_document_with_an_unknown_root_field_fails_strict_openapi_parsing() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("Pet")
+            .disallow_unknown_fields(true)
             .build();
         let root: Schema = Schema::new_from_serde_value(
-            &json!({"openapi": "3.1.0", "components": {"schemas": {"Pet": {"$ref": "https://example.com/remote.json"}}}}),
+            &json!({"openapi": "3.0.3", "components": {"schemas": {"Pet": {
+                "$ref": "https://example.com/common.json#/components/schemas/Code"
+            }}}}),
             &settings,
         )
         .expect("parse");
         let documents: HashMap<String, Value> = HashMap::from([(
-            "https://example.com/remote.json".to_string(),
-            json!({"openapi": "3.1.0", "type": "string"}),
+            "https://example.com/common.json".to_string(),
+            json!({"openapi": "3.0.3", "colour": "red", "components": {"schemas": {"Code": {}}}}),
+        )]);
+        let expected: bool = true;
+        let actual: bool = Registry::builder()
+            .settings(settings.clone())
+            .retriever(documents)
+            .build(&root)
+            .err()
+            .is_some_and(|errors| errors.to_string().contains("\"colour\""));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_stays_json_schema_under_json_schema_input() {
+        // Read as JSON Schema, `nullable` is an unknown keyword: `null` is not an integer.
+        let root: JsonSchema = parse(&json!({
+            "$ref": "https://example.com/common.json#/components/schemas/Code"
+        }));
+        let documents: HashMap<String, Value> = HashMap::from([(
+            "https://example.com/common.json".to_string(),
+            json!({
+                "openapi": "3.0.3",
+                "components": {"schemas": {"Code": {"type": "integer", "nullable": true}}}
+            }),
         )]);
         let registry: Registry<'_> = Registry::builder()
             .retriever(documents)
             .build(&root)
             .expect("build registry");
         let expected: bool = false;
-        let actual: bool = validate_compiled(&registry, &json!(1)).is_ok();
+        let actual: bool = validate_compiled(&registry, &json!(null)).is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_document_without_openapi_field_stays_json_schema_under_openapi_input() {
+        let common: Value = json!({"components": {"schemas": {"Code": {
+            "type": "integer", "nullable": true
+        }}}});
+        let expected: bool = false;
+        let actual: bool =
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": null}))
+                .is_ok();
+        assert_eq!(expected, actual);
+    }
+
+    /// The `absoluteKeywordLocation` of each error validating `instance` against `document`
+    /// (`OpenAPI`, read from `https://example.com/api.json` with `settings`).
+    fn openapi_error_locations(
+        document: &Value,
+        settings: &JsonSchemaSettings,
+        instance: &Value,
+    ) -> Vec<Option<String>> {
+        let root: Schema = Schema::new_from_serde_value(document, settings).expect("parse");
+        let registry: Registry<'_> = Registry::builder()
+            .base_uri("https://example.com/api.json")
+            .build(&root)
+            .expect("build registry");
+        validate_compiled(&registry, instance)
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|error| error.absolute_keyword_location)
+            .collect()
+    }
+
+    #[test]
+    fn openapi_component_error_names_its_components_location() {
+        let document: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"type": "object", "properties": {"name": {"type": "string"}}}
+        }}});
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/api.json#/components/schemas/Pet/properties/name/type".to_string(),
+        )];
+        let actual: Vec<Option<String>> =
+            openapi_error_locations(&document, &openapi_root("Pet"), &json!({"name": 1}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_31_component_reference_error_names_the_referenced_component() {
+        let document: Value = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "Pet": {"properties": {"id": {"$ref": "#/components/schemas/Id"}}},
+            "Id": {"type": "integer"}
+        }}});
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/api.json#/components/schemas/Id/type".to_string(),
+        )];
+        let actual: Vec<Option<String>> =
+            openapi_error_locations(&document, &openapi_root("Pet"), &json!({"id": "x"}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_operation_schema_error_names_its_path_location() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("CreatePetRequest")
+            .openapi_operation_schemas(crate::json_schema::settings::OperationSchemas::Included)
+            .build();
+        let document: Value = json!({"openapi": "3.0.3", "paths": {"/pets": {"post": {
+            "operationId": "createPet",
+            "requestBody": {"content": {"application/json": {"schema": {"maximum": 3}}}}
+        }}}});
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/api.json#/paths/~1pets/post/requestBody/content/application~1json/schema/maximum"
+                .to_string(),
+        )];
+        let actual: Vec<Option<String>> = openapi_error_locations(&document, &settings, &json!(9));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_component_with_its_own_id_keeps_its_resource_location() {
+        let document: Value = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "Pet": {"$id": "https://example.com/pet.json", "type": "object"}
+        }}});
+        let expected: Vec<Option<String>> =
+            vec![Some("https://example.com/pet.json#/type".to_string())];
+        let actual: Vec<Option<String>> =
+            openapi_error_locations(&document, &openapi_root("Pet"), &json!(1));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn json_schema_definitions_error_keeps_its_definitions_location() {
+        let document: Value = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "allOf": [{"$ref": "#/definitions/Pet"}],
+            "definitions": {"Pet": {"type": "object"}}
+        });
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/api.json#/definitions/Pet/type".to_string(),
+        )];
+        let actual: Vec<Option<String>> =
+            openapi_error_locations(&document, &JsonSchemaSettings::default(), &json!(1));
         assert_eq!(expected, actual);
     }
 
