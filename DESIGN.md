@@ -387,7 +387,8 @@ validation and codegen then see only JSON Schema.
   (exit 2) rather than a confusing parse error.
 - **Only `components/schemas` is kept.** The rest of `components` is dropped, so a schema `$ref` into it
   (`#/components/parameters/P/schema`, `#/components/responses/R`) is an `OpenApiError::UnsupportedReference`
-  naming the ref, not an unresolved ref. Reference Objects (a parameter, body, response, header, path
+  naming the ref, not an unresolved ref. A loaded OpenAPI document (below) keeps its layout, so there such a
+  `$ref` stays as written and resolves in place. Reference Objects (a parameter, body, response, header, path
   item, callback or 3.2 media type that is a `$ref`) are followed when operation schemas are read, below.
 - **Validation against a named component.** `openapi_schema` (`--jss-openapi-schema`) makes the root
   `{"allOf": [{"$ref": "#/<container>/<name>"}]}`, so codegen emits the component as the root type and

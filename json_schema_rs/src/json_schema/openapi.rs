@@ -377,6 +377,9 @@ pub(crate) fn is_openapi_document(document: &Value) -> bool {
     document.get("openapi").is_some_and(Value::is_string)
 }
 
+/// Where the components of an `OpenAPI` document a `$ref` loaded stay: it keeps its layout.
+const LOADED_CONTAINER: &str = "components/schemas";
+
 /// An `OpenAPI` document a `$ref` loaded, read as JSON Schema in place ([`convert_loaded`]).
 #[derive(Debug)]
 pub(crate) struct LoadedOpenApi {
@@ -413,7 +416,7 @@ pub(crate) fn convert_loaded(
     if let Some(schemas) = schemas {
         let mut rewrite: Rewrite = Rewrite {
             schema_object,
-            container: "components/schemas",
+            container: LOADED_CONTAINER,
             names: schemas.keys().cloned().collect(),
             document_uri: Some(uri.clone()),
             // `nullable` exists only in `OpenAPI` 3.0's Schema Object.
@@ -1107,7 +1110,8 @@ impl Rewrite {
     /// (a `$ref` and a `discriminator.mapping` value) to the container the components move to
     /// and, under `OpenAPI` 3.0, each `nullable`. A `$ref` into any other part of `components`
     /// (`#/components/parameters/P/schema`) is an [`OpenApiError::UnsupportedReference`]: only
-    /// `components/schemas` is kept.
+    /// `components/schemas` is kept. A document a `$ref` loaded keeps its layout
+    /// ([`LOADED_CONTAINER`]), so there such a `$ref` stays as written and resolves in place.
     fn schemas(&self, schemas: &mut Map<String, Value>) -> Result<(), OpenApiError> {
         let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
         let id_keyword: &'static str = dialect.id_keyword();
@@ -1153,6 +1157,7 @@ impl Rewrite {
                     *reference = format!("#/{}{rest}", self.container);
                 } else if let Some(rest) = local.strip_prefix(COMPONENTS)
                     && (rest.is_empty() || rest.starts_with('/'))
+                    && self.container != LOADED_CONTAINER
                 {
                     return Err(OpenApiError::UnsupportedReference {
                         reference: reference.clone(),
@@ -3987,6 +3992,20 @@ mod tests {
             convert_loaded_value(document, NullableRef::Ignored).map(|(value, _)| {
                 value["components"]["schemas"]["Pet"]["discriminator"]["mapping"]["cat"].clone()
             });
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_reference_into_components_parameters_stays_as_written() {
+        let document: Value = json!({"openapi": "3.0.3", "components": {
+            "parameters": {"Limit": {"name": "limit", "in": "query", "schema": {"type": "integer"}}},
+            "schemas": {"Limit": {"$ref": "common.json#/components/parameters/Limit/schema"}}
+        }});
+        let expected: Result<Value, OpenApiError> =
+            Ok(json!({"$ref": "#/components/parameters/Limit/schema"}));
+        let actual: Result<Value, OpenApiError> =
+            convert_loaded_value(document, NullableRef::Ignored)
+                .map(|(value, _)| value["components"]["schemas"]["Limit"].clone());
         assert_eq!(expected, actual);
     }
 

@@ -5568,6 +5568,83 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn loaded_openapi_reference_outside_components_schemas_resolves_in_place() {
+        // A loaded document keeps its layout, so its `$ref` to `components/parameters` resolves
+        // as written, used or not.
+        let settings: JsonSchemaSettings = openapi_root("Pet");
+        let root: Schema = Schema::new_from_serde_value(
+            &json!({"openapi": "3.0.3", "components": {"schemas": {"Pet": {
+                "type": "object",
+                "properties": {"limit": {
+                    "$ref": "https://example.com/common.json#/components/schemas/Limit"
+                }}
+            }}}}),
+            &settings,
+        )
+        .expect("parse");
+        let documents: HashMap<String, Value> = HashMap::from([(
+            "https://example.com/common.json".to_string(),
+            json!({"openapi": "3.0.3", "components": {
+                "parameters": {"Limit": {
+                    "name": "limit", "in": "query", "schema": {"type": "integer"}
+                }},
+                "schemas": {"Limit": {"$ref": "#/components/parameters/Limit/schema"}}
+            }}),
+        )]);
+        let registry: Registry<'_> = Registry::builder()
+            .settings(settings.clone())
+            .retriever(documents)
+            .build(&root)
+            .expect("build registry");
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate_compiled(&registry, &json!({"limit": 1})).is_ok(),
+            validate_compiled(&registry, &json!({"limit": "x"})).is_ok(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_30_integer_accepts_a_float_with_zero_fraction() {
+        // `OpenAPI` 3.0's `integer` is numeric, in a loaded document as in the root.
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {"Code": {"type": "integer"}}}
+        });
+        let expected: (bool, bool) = (true, false);
+        let actual: (bool, bool) = (
+            validate_with_loaded_openapi(
+                &openapi_root("Pet"),
+                common.clone(),
+                &json!({"code": 1.0}),
+            )
+            .is_ok(),
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": 1.5}))
+                .is_ok(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_document_error_names_its_location_in_that_document() {
+        let common: Value = json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {"Code": {"type": "integer"}}}
+        });
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/common.json#/components/schemas/Code/type".to_string(),
+        )];
+        let actual: Vec<Option<String>> =
+            validate_with_loaded_openapi(&openapi_root("Pet"), common, &json!({"code": "x"}))
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|error| error.absolute_keyword_location)
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// The `absoluteKeywordLocation` of each error validating `instance` against `document`
     /// (`OpenAPI`, read from `https://example.com/api.json` with `settings`).
     fn openapi_error_locations(
@@ -5628,6 +5705,25 @@ mod tests {
         }}}});
         let expected: Vec<Option<String>> = vec![Some(
             "https://example.com/api.json#/paths/~1pets/post/requestBody/content/application~1json/schema/maximum"
+                .to_string(),
+        )];
+        let actual: Vec<Option<String>> = openapi_error_locations(&document, &settings, &json!(9));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_parameter_schema_error_names_its_escaped_indexed_location() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(crate::json_schema::settings::InputFormat::OpenApi)
+            .openapi_schema("ListPetsQueryLimit")
+            .openapi_operation_schemas(crate::json_schema::settings::OperationSchemas::Included)
+            .build();
+        let document: Value = json!({"openapi": "3.0.3", "paths": {"/pets": {"get": {
+            "operationId": "listPets",
+            "parameters": [{"name": "limit", "in": "query", "schema": {"maximum": 3}}]
+        }}}});
+        let expected: Vec<Option<String>> = vec![Some(
+            "https://example.com/api.json#/paths/~1pets/get/parameters/0/schema/maximum"
                 .to_string(),
         )];
         let actual: Vec<Option<String>> = openapi_error_locations(&document, &settings, &json!(9));
