@@ -423,7 +423,9 @@ validation and codegen then see only JSON Schema.
   written. This applies to every `$ref` in the file the registry may compile, not only under
   `components/schemas`: a `$ref` entering the file's `components` or `paths` makes the registry discover every
   schema there by content (parameters, responses, headers), so those `$ref`s move too (outside a schema's data
-  keywords, which the registry never enters). The root's URI is the registry's base URI. A `$ref` into a part of
+  keywords, which the registry never enters; the entries of `properties` and the other subschema maps are
+  schemas whatever their names, so a property named `type` or `enum` is walked). The root's URI is the
+  registry's base URI. A `$ref` into a part of
   the root the conversion dropped (`api.yaml#/components/parameters/...`) stays as written and does not
   resolve, while one into the loaded file's own `#/components/parameters/...` resolves in place. Not covered: a CLI
   `--resource` (parsed before the root, as JSON Schema) and operation schemas of a loaded file (only its

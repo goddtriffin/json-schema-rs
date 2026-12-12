@@ -3,7 +3,7 @@
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
-use super::registry::{Uri, parse_uri, resolve_uri};
+use super::registry::{Uri, is_schema_content, parse_uri, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
@@ -1256,37 +1256,52 @@ impl Rewrite {
 
     /// In a document a `$ref` loaded ([`Rewrite::root`]): moves each `$ref` back into the root
     /// ([`Rewrite::root_reference`]) found outside `components/schemas` (which
-    /// [`Rewrite::schemas`] reads), wherever the registry may compile one: a `$ref` to the
+    /// [`Rewrite::schemas`] reads), wherever the registry may compile one. A `$ref` to the
     /// document enters its unknown keywords (`components`, `paths`), whose schemas the registry
-    /// finds by their content alone. So every object is entered, except the data keyword values
-    /// (`enum`, `default`) of one that holds a keyword of the dialect, which the registry never
-    /// enters either. Each `$id` (draft 4: `id`, ignored beside `$ref`) sets the base below it.
-    /// The walk uses an explicit stack.
+    /// classifies as its `discover_unknown` does, and so does this walk: an object is a schema
+    /// when it sits at a subschema position of a schema, or else when it holds a keyword of the
+    /// dialect. Below a schema, a data keyword's value (`enum`, `default`) is never entered, each
+    /// subschema position's schemas are (the entries of `properties` whatever their keys, so a
+    /// property named `type` or `enum` too), and an unknown keyword's value is classified again.
+    /// Any other object or array is a container whose values are classified. Each `$id` (draft
+    /// 4: `id`, ignored beside `$ref`) sets the base below it. The walk uses an explicit stack.
     fn root_references(&self, document: &mut Map<String, Value>) {
         let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
         let id_keyword: &'static str = dialect.id_keyword();
         let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
         let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
-        let mut stack: Vec<(&mut Value, Option<usize>)> = Vec::new();
+        // (value, base index, whether the value sits at a schema position of a schema).
+        let mut stack: Vec<(&mut Value, Option<usize>, bool)> = Vec::new();
         for (key, value) in document.iter_mut() {
             match (key.as_str(), value) {
                 ("components", Value::Object(components)) => stack.extend(
                     components
                         .iter_mut()
                         .filter(|(key, _)| key.as_str() != "schemas")
-                        .map(|(_, value)| (value, start)),
+                        .map(|(_, value)| (value, start, false)),
                 ),
-                (_, value) => stack.push((value, start)),
+                (_, value) => stack.push((value, start, false)),
             }
         }
-        while let Some((node, mut base)) = stack.pop() {
-            let map: &mut Map<String, Value> = match node {
-                Value::Object(map) => map,
-                Value::Array(items) => {
-                    stack.extend(items.iter_mut().map(|item| (item, base)));
-                    continue;
+        while let Some((node, mut base, known_schema)) = stack.pop() {
+            let schema: bool = known_schema
+                || node
+                    .as_object()
+                    .is_some_and(|map| is_schema_content(map, dialect));
+            if !schema {
+                match node {
+                    Value::Object(map) => {
+                        stack.extend(map.values_mut().map(|value| (value, base, false)));
+                    }
+                    Value::Array(items) => {
+                        stack.extend(items.iter_mut().map(|item| (item, base, false)));
+                    }
+                    _ => {}
                 }
-                _ => continue,
+                continue;
+            }
+            let Value::Object(map) = node else {
+                continue;
             };
             let ignores_id: bool =
                 self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
@@ -1304,13 +1319,33 @@ impl Rewrite {
             {
                 *reference = moved;
             }
-            let schema: bool = map.keys().any(|key| dialect.keyword(key).is_some());
             for (key, child) in map.iter_mut() {
-                // A data keyword of a schema (`enum`, `default`): never a schema position.
-                if schema && dialect.keyword(key).is_some_and(|k| k.subschemas.is_none()) {
-                    continue;
+                let position: SubschemaPosition = match dialect.keyword(key) {
+                    // An unknown keyword: its value is classified again.
+                    None => {
+                        stack.push((child, base, false));
+                        continue;
+                    }
+                    // A data keyword (`enum`, `default`): never a schema position.
+                    Some(keyword) => match keyword.subschemas {
+                        None => continue,
+                        Some(position) => position,
+                    },
+                };
+                match (position, child) {
+                    (
+                        SubschemaPosition::Single | SubschemaPosition::SingleOrArray,
+                        child @ Value::Object(_),
+                    ) => stack.push((child, base, true)),
+                    (
+                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                        Value::Array(items),
+                    ) => stack.extend(items.iter_mut().map(|item| (item, base, true))),
+                    (SubschemaPosition::Map, Value::Object(entries)) => {
+                        stack.extend(entries.values_mut().map(|entry| (entry, base, true)));
+                    }
+                    _ => {}
                 }
-                stack.push((child, base));
             }
         }
     }

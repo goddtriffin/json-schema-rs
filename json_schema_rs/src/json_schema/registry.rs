@@ -5862,6 +5862,141 @@ mod tests {
     }
 
     #[test]
+    fn loaded_openapi_reference_back_into_the_root_under_any_property_name_resolves() {
+        // A subschema map (`properties`, `$defs`, ...) holds subschemas whatever their keys, so a
+        // property named like a data keyword (`type`, `enum`) is still entered and its `$ref`
+        // back into the root moves; so is each other subschema position. Each case puts the
+        // `$ref` in an unreached parameter of `common.json`, which the registry still compiles.
+        let tag = || json!({"$ref": "api.json#/components/schemas/Tag"});
+        let named = |name: &str| json!({"properties": {name: tag()}});
+        let cases: Vec<(&str, &str, Value)> = vec![
+            ("3.0.3", "properties/type", named("type")),
+            ("3.0.3", "properties/default", named("default")),
+            ("3.0.3", "properties/format", named("format")),
+            ("3.0.3", "properties/description", named("description")),
+            ("3.0.3", "properties/example", named("example")),
+            ("3.0.3", "properties/enum", named("enum")),
+            ("3.0.3", "properties/const", named("const")),
+            (
+                "3.0.3",
+                "properties/type/properties/enum",
+                json!({"properties": {"type": named("enum")}}),
+            ),
+            (
+                "3.0.3",
+                "patternProperties/type",
+                json!({"patternProperties": {"type": tag()}}),
+            ),
+            (
+                "3.0.3",
+                "definitions/enum",
+                json!({"definitions": {"enum": tag()}}),
+            ),
+            (
+                "3.0.3",
+                "dependencies/default",
+                json!({"dependencies": {"default": tag(), "a": ["b"]}}),
+            ),
+            (
+                "3.0.3",
+                "additionalProperties",
+                json!({"type": "object", "additionalProperties": tag()}),
+            ),
+            ("3.0.3", "items", json!({"type": "array", "items": tag()})),
+            (
+                "3.0.3",
+                "items/0",
+                json!({"type": "array", "items": [tag()]}),
+            ),
+            ("3.0.3", "not", json!({"enum": ["a"], "not": tag()})),
+            ("3.0.3", "allOf/0", json!({"allOf": [tag()]})),
+            ("3.0.3", "anyOf/0", json!({"anyOf": [tag()]})),
+            ("3.0.3", "oneOf/0", json!({"oneOf": [tag()]})),
+            ("3.1.0", "properties/type", named("type")),
+            ("3.1.0", "properties/examples", named("examples")),
+            ("3.1.0", "$defs/const", json!({"$defs": {"const": tag()}})),
+            (
+                "3.1.0",
+                "dependentSchemas/enum",
+                json!({"dependentSchemas": {"enum": tag()}}),
+            ),
+            (
+                "3.1.0",
+                "patternProperties/default",
+                json!({"patternProperties": {"default": tag()}}),
+            ),
+            ("3.1.0", "prefixItems/0", json!({"prefixItems": [tag()]})),
+            ("3.1.0", "items", json!({"items": tag()})),
+        ];
+        let expected: Vec<(&str, &str, bool)> = cases
+            .iter()
+            .map(|(version, case, _)| (*version, *case, true))
+            .collect();
+        let actual: Vec<(&str, &str, bool)> = cases
+            .iter()
+            .map(|(version, case, schema)| {
+                let root: Value = json!({"openapi": version, "components": {"schemas": {
+                    "Pet": {"properties": {"a": {"$ref": "common.json#/components/schemas/A"}}},
+                    "Tag": {"type": "string"}
+                }}});
+                let common: Value = json!({"openapi": version, "components": {
+                    "parameters": {"P": {"name": "p", "in": "query", "schema": schema}},
+                    "schemas": {"A": {"$ref": "api.json#/components/schemas/Tag"}}
+                }});
+                let ok: bool = validate_with_back_reference(
+                    &root,
+                    &openapi_root("Pet"),
+                    common,
+                    &json!({"a": "x"}),
+                )
+                .is_ok();
+                (*version, *case, ok)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn loaded_openapi_reference_back_into_the_root_in_data_keyword_values_stays_as_written() {
+        // Under properties named `enum` and `const`, the `enum` and `const` values are data: a
+        // `$ref`-shaped value there is never moved, so the instance equal to it as written is
+        // valid, and one equal to the moved form is not.
+        let data = || json!({"$ref": "api.json#/components/schemas/Tag"});
+        let root: Value = json!({"openapi": "3.0.3", "components": {"schemas": {
+            "Pet": {"properties": {"e": {"$ref": "common.json#/components/parameters/E/schema"}}},
+            "Tag": {"type": "string"}
+        }}});
+        let common: Value = json!({"openapi": "3.0.3", "components": {"parameters": {"E": {
+            "name": "e", "in": "query", "schema": {"properties": {
+                "enum": {"enum": [data()], "default": data()},
+                "const": {"enum": [data(), 1], "example": data()}
+            }}
+        }}}});
+        let settings: JsonSchemaSettings = openapi_root("Pet");
+        let moved = || json!({"$ref": "#/components/schemas/Tag"});
+        let expected: (bool, bool, bool) = (true, false, false);
+        let actual: (bool, bool, bool) = (
+            validate_with_back_reference(
+                &root,
+                &settings,
+                common.clone(),
+                &json!({"e": {"enum": data(), "const": data()}}),
+            )
+            .is_ok(),
+            validate_with_back_reference(
+                &root,
+                &settings,
+                common.clone(),
+                &json!({"e": {"enum": moved()}}),
+            )
+            .is_ok(),
+            validate_with_back_reference(&root, &settings, common, &json!({"e": {"const": 2}}))
+                .is_ok(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn loaded_json_schema_reference_into_an_openapi_root_keeps_the_converted_layout() {
         // A loaded file without `openapi` is JSON Schema and is not rewritten: it names the
         // converted root's own pointers, so `#/definitions/Tag` resolves and
