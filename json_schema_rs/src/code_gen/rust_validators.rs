@@ -305,6 +305,9 @@ pub(crate) struct UnionEntries {
     /// Per branch, the position of the variant that reads it (several branches merged into one
     /// enum share one variant).
     pub(crate) arms: Vec<usize>,
+    /// The branches (positions in `variants`) of plain nullable unions: their entry is the
+    /// non-null branch's, and they take `null` without validating.
+    pub(crate) nullable: Vec<usize>,
 }
 
 /// The validators of one output buffer: per input schema, the entries its types use.
@@ -348,7 +351,7 @@ impl BufferValidators {
             let schema: Option<usize> = target.map(|t| t.schema).or_else(|| {
                 variant_targets
                     .iter()
-                    .find_map(|(_, t)| t.as_ref().map(|t| t.schema))
+                    .find_map(|v| v.target.as_ref().map(|t| t.schema))
             });
             let Some(schema) = schema else {
                 continue;
@@ -356,14 +359,20 @@ impl BufferValidators {
             let union_index: Option<usize> = target.map(|_| out.items[&id].1);
             let variants: Vec<usize> = variant_targets
                 .iter()
-                .map(|(_, target)| {
+                .map(|v| {
                     // A branch with no target accepts any value (a `true` branch): the empty
                     // conjunction.
-                    let uris: &[String] = target.as_ref().map_or(&[], |t| t.uris.as_slice());
+                    let uris: &[String] = v.target.as_ref().map_or(&[], |t| t.uris.as_slice());
                     out.register(schema, uris)
                 })
                 .collect();
-            let arms: Vec<usize> = variant_targets.iter().map(|(arm, _)| *arm).collect();
+            let arms: Vec<usize> = variant_targets.iter().map(|v| v.position).collect();
+            let nullable: Vec<usize> = variant_targets
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.nullable)
+                .map(|(position, _)| position)
+                .collect();
             out.unions.insert(
                 id,
                 (
@@ -373,6 +382,7 @@ impl BufferValidators {
                         union: union_index,
                         variants,
                         arms,
+                        nullable,
                     },
                 ),
             );
@@ -644,7 +654,9 @@ pub(crate) struct UnionVariant {
 /// deserializes. Each arm reads the variant of the branches at its positions. A union on an
 /// in-place loop (`in_place_loop`, see
 /// [`in_place_loops`](super::type_graph::passes::in_place_loops)) gets a trailing
-/// `in_place_loop`, so its runtime fails a read of a value it is already reading.
+/// `in_place_loop`, so its runtime fails a read of a value it is already reading. The branches
+/// of plain nullable unions are listed after `nullable` (see
+/// [`VariantTarget::nullable`](super::type_graph::VariantTarget::nullable)).
 pub(crate) fn render_union_deserialize(
     rt: &str,
     name: &str,
@@ -668,10 +680,17 @@ pub(crate) fn render_union_deserialize(
             arms.push(position.to_string());
         }
     }
+    // The branches of plain nullable unions, which take `null` without validating.
+    let nullable: String = if entries.nullable.is_empty() {
+        String::new()
+    } else {
+        let positions: Vec<String> = entries.nullable.iter().map(usize::to_string).collect();
+        format!(" nullable [{}],", positions.join(", "))
+    };
     let mut out: String = String::new();
     let _ = writeln!(
         out,
-        "{rt}::deserialize_union!({name}, {}, {mode}, {union}, [{}], |value| {{",
+        "{rt}::deserialize_union!({name}, {}, {mode}, {union}, [{}],{nullable} |value| {{",
         entries.validators,
         indexes.join(", ")
     );

@@ -519,6 +519,10 @@ fn root_try_from(generated: &str, root: &str) -> Result<Option<&'static str>, St
 fn schemars_source(generated: &str) -> Result<String, String> {
     let mut file: syn::File =
         syn::parse_file(generated).map_err(|e| format!("generated source is not Rust: {e}"))?;
+    // Our derive's import (`use json_schema_rs_macro::ToJsonSchema;`) goes with the derive.
+    file.items.retain(|item: &syn::Item| {
+        !matches!(item, syn::Item::Use(import) if quote::ToTokens::to_token_stream(&import.tree).to_string().replace(' ', "") == "json_schema_rs_macro::ToJsonSchema")
+    });
     let mut translator: Translator = Translator::default();
     translator.visit_file_mut(&mut file);
     if let Some(error) = translator.error {
@@ -682,7 +686,8 @@ fn serde_name(variant: &syn::Variant) -> String {
     variant.ident.to_string()
 }
 
-/// `#[derive(..., json_schema_rs_macro::ToJsonSchema, ...)]` with `schemars::JsonSchema`.
+/// `#[derive(..., ToJsonSchema, ...)]` (imported, or by its `json_schema_rs_macro::` path) with
+/// `schemars::JsonSchema`.
 fn replace_derive(attrs: &mut [syn::Attribute]) {
     for attr in attrs.iter_mut() {
         if !attr.path().is_ident("derive") {
@@ -697,7 +702,7 @@ fn replace_derive(attrs: &mut [syn::Attribute]) {
             .iter()
             .map(|path: &syn::Path| {
                 let text: String = path_text(path);
-                if text == "json_schema_rs_macro::ToJsonSchema" {
+                if text == "ToJsonSchema" || text == "json_schema_rs_macro::ToJsonSchema" {
                     "schemars::JsonSchema".to_owned()
                 } else {
                     text

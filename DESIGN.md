@@ -3191,7 +3191,14 @@ from it.
 - **Unions deserialize by validation.** An `anyOf` / `oneOf` union buffers the value once and returns the first
   variant, in order, whose target the value satisfies and that deserializes. A variant's target is its branch's
   location, not that of the type inside its `Option`: a nullable branch (`anyOf: [X, {"type": "null"}]`) reads as
-  `Option<X>`, and X's location rejects the `null` the branch accepts. `anyOf` evaluates lazily; `oneOf`
+  `Option<X>`, and X's location rejects the `null` the branch accepts. A *plain* nullable branch is the
+  exception: the union lists its variant as `nullable` (`UnionVariants::NULLABLE`), which matches `null` directly
+  and validates every other value at X alone, so a valid value skips evaluating the branch's `anyOf` / `oneOf`
+  around X. That is exact only for a branch that is nothing but the two (no `$ref` or other assertion beside
+  them, a null branch of only `{"type": "null"}`, and for `oneOf` an X that statically rejects `null`: a `type`
+  without `null`, or a non-null `const` or `enum`); every other branch keeps its own location. `TryFrom`'s
+  recorded choice names the branch, which no variant's entry holds, so the lookup steps to the nullable
+  variant whose entry is one of the branch's branches. `anyOf` evaluates lazily; `oneOf`
   evaluates every variant (stopping at a second match) unless read trusted. With no fit, the error holds the
   union's own validation errors. `type`-array unions (and every union with the setting off) use
   `deserialize_untagged!` instead: their variants hold different JSON types, so first match is exact.
@@ -3380,6 +3387,17 @@ these lints includes it as is. The generated-code workspace test enforces it for
 - **Emitter rules this forces**, for example: `serde::Deserialize` is imported only where generated code names it
   (a struct derives `json_schema_rs_macro::Deserialize` by path, whose expansion brings the trait into scope), and
   `validate()` documents its errors under `# Errors`.
+- **The `ToJsonSchema` derive is imported once per file** (`use json_schema_rs_macro::ToJsonSchema;`, through the
+  set macro crate path) and named bare in every derive, which shortens every derive line. A buffer that
+  defines an item named `ToJsonSchema` keeps the full path, since the import would clash with it; renaming the
+  item instead would change a public type's name for a size gain. `Deserialize` stays by path: serde's
+  `Deserialize` is imported for the trait, and the derive of the same name would clash with it.
+- **What else was weighed for size and left as is.** `skip_serializing_if = "Option::is_none"` on every optional
+  field: serde has no container-level form, and a shorter one (`serde_with`, or a derive of our own) is a new
+  dependency or a second serializer to keep in step with serde. `#[json_schema(...)]` descriptions are the
+  schema's docs, which reverse codegen reads back. The embedded schema is per file because each file's
+  validators compile on their own; sharing it is a redesign of the runtime's documents. Structurally identical
+  types and derives a type may not need are public API: merging or dropping them changes the generated types.
 
 #### Enum variant names
 
