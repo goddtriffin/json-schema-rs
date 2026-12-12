@@ -57,6 +57,11 @@ Backwards compatibility is **not** a priority and **never** a justification (req
      [json_schema_rs_benchmark/README.md](json_schema_rs_benchmark/README.md)).
      `make benchmark_smoke` checks every cell without timing, safe to run mid-work whenever a
      change could break a cell.
+   - **`make test_codegen_linear`**: run it on PRs that change how codegen scales with a
+     wide keyword (`enum`, `oneOf`, `allOf`) or with many types wanting one name. It times
+     generation at n and 16n in a release build, one test at a time, and fails above 50x (16x
+     when linear, 256x when quadratic). Timing tests are noisy in debug or in parallel, so
+     they are `#[ignore]`d and stay out of `make test` and CI.
    - **`make differential`**: run it when the PR has **even the slightest chance of changing
      correctness** in what it measures: validator verdicts or errors, schema parsing, drafts
      and dialects, `$ref` resolution and the registry, regex, formats, numbers, the

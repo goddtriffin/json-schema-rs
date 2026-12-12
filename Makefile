@@ -285,3 +285,7 @@ website_smoke_down: ## stops the smoke container (safe when it is not running)
 .PHONY: website_smoke_logs
 website_smoke_logs: ## prints the smoke container's output
 	docker logs json-schema-rs-website-smoke-$(WEB_PORT) 2>&1 || true
+
+.PHONY: test_codegen_linear
+test_codegen_linear: ## times codegen on wide enums, unions, allOfs and same-named types at n and 16n in release, one test at a time, and fails on quadratic growth (not part of make test: timing)
+	$(ADMIT) cargo test --release -p json-schema-rs --test codegen_linear -- --ignored --test-threads=1 --nocapture

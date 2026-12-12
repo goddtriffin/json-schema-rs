@@ -1,5 +1,8 @@
 //! Generating Rust takes time close to linear in the size of a schema whose one keyword lists
 //! many values or subschemas (`enum`, `oneOf`, `allOf`), or whose many types all want one name.
+//!
+//! These tests time themselves, so they are ignored by default: in a debug build, or next to other
+//! tests, noise decides the ratio. `make test_codegen_linear` runs them in release, one at a time.
 
 use json_schema_rs::{CodeGenSettings, Schema, generate_rust};
 use serde_json::{Map, Value, json};
@@ -8,9 +11,16 @@ use std::time::{Duration, Instant};
 /// How many times larger the large input is than the small one.
 const GROWTH: usize = 16;
 
-/// How many times longer the large input may take: 16 when linear, 256 when quadratic (the
-/// quadratic code took 30 to 120 times as long at these sizes).
-const MAX_RATIO: f64 = 28.0;
+/// How many times longer the large input may take: 16 when linear, 256 when quadratic. In
+/// release, `main` before the fix took 76x to 254x at these sizes; the fix 18x to 28x.
+const MAX_RATIO: f64 = 50.0;
+
+/// The small input of each test: large enough that `main`'s quadratic part dominates at
+/// `GROWTH` times the size, small enough that `main` takes seconds, not minutes.
+const ENUM_N: usize = 4_000;
+const ONE_OF_N: usize = 2_000;
+const ALL_OF_N: usize = 8_000;
+const SAME_N: usize = 4_000;
 
 /// The fastest of three generations of `document`.
 fn fastest_generation(document: &Value) -> Duration {
@@ -29,7 +39,9 @@ fn fastest_generation(document: &Value) -> Duration {
 fn growth(n: usize, build: impl Fn(usize) -> Value) -> f64 {
     let small: Duration = fastest_generation(&build(n));
     let large: Duration = fastest_generation(&build(GROWTH * n));
-    large.as_secs_f64() / small.as_secs_f64()
+    let ratio: f64 = large.as_secs_f64() / small.as_secs_f64();
+    eprintln!("n = {n}: {small:?} -> {large:?}, {ratio:.1}x");
+    ratio
 }
 
 /// An object whose one property is a string `enum` of `n` values.
@@ -77,8 +89,9 @@ fn same_titles(n: usize) -> Value {
 }
 
 #[test]
+#[ignore = "timing"]
 fn enum_generation_time_grows_linearly_with_values() {
-    let ratio: f64 = growth(1_000, enum_of);
+    let ratio: f64 = growth(ENUM_N, enum_of);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(
@@ -88,8 +101,9 @@ fn enum_generation_time_grows_linearly_with_values() {
 }
 
 #[test]
+#[ignore = "timing"]
 fn one_of_generation_time_grows_linearly_with_object_branches() {
-    let ratio: f64 = growth(500, one_of);
+    let ratio: f64 = growth(ONE_OF_N, one_of);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(
@@ -99,8 +113,9 @@ fn one_of_generation_time_grows_linearly_with_object_branches() {
 }
 
 #[test]
+#[ignore = "timing"]
 fn all_of_generation_time_grows_linearly_with_branches() {
-    let ratio: f64 = growth(500, all_of);
+    let ratio: f64 = growth(ALL_OF_N, all_of);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(
@@ -110,8 +125,9 @@ fn all_of_generation_time_grows_linearly_with_branches() {
 }
 
 #[test]
+#[ignore = "timing"]
 fn naming_time_grows_linearly_with_types_wanting_one_name() {
-    let ratio: f64 = growth(500, same_titles);
+    let ratio: f64 = growth(SAME_N, same_titles);
     let expected: bool = true;
     let actual: bool = ratio < MAX_RATIO;
     assert_eq!(
