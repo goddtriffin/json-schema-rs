@@ -9,8 +9,8 @@ use super::utils::{
 use clap::ArgMatches;
 use json_schema_rs::{
     CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
-    FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, Schema, TypePatch, UniqueItemsType,
-    UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
+    FormatTypes, JsonSchemaSettings, MapType, ModelNameSource, ReadWriteOnly, Schema, TypePatch,
+    UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, file_uri, generate_rust,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -211,6 +211,12 @@ fn type_customizations(
         b = b.discriminators(match mode {
             "tagged" => Discriminators::Tagged,
             _ => Discriminators::Ignored,
+        });
+    }
+    if let Some(mode) = flag("cgs-read-write-only") {
+        b = b.read_write_only(match mode {
+            "optional" => ReadWriteOnly::Optional,
+            _ => ReadWriteOnly::FollowRequired,
         });
     }
     let many = |name: &str| -> Vec<String> {

@@ -958,6 +958,24 @@ fn discriminators_tagged_reads_the_variant_the_tag_names() {
     assert_eq!(expected, actual);
 }
 
+mod read_write_only_optional {
+    json_schema_rs_macro::json_schema_to_rust!(
+        r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer","readOnly":true},"name":{"type":"string"}}}}}}"#,
+        input_format = OpenApi,
+        self_validating = false,
+        read_write_only = Optional
+    );
+}
+
+#[test]
+fn read_write_only_optional_reads_a_request_without_the_read_only_id() {
+    use read_write_only_optional::schema_0::Pet;
+    let expected: (Option<i64>, String) = (None, "Rex".to_string());
+    let pet: Pet = serde_json::from_value(serde_json::json!({"name": "Rex"})).expect("pet");
+    let actual: (Option<i64>, String) = (pet.id, pet.name);
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn openapi_operation_schemas_included_generates_the_request_body() {
     use openapi_operation_schemas_included::schema_0::CreatePetRequest;

@@ -19861,6 +19861,264 @@ pub type Root = Option<Foo>;
         assert_eq!(expected, actual);
     }
 
+    #[test]
+    fn property_key_names_a_titled_union_branch_after_its_title() {
+        let schema: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "geometry": {
+                    "oneOf": [
+                        {"title": "GeoJSON Point", "type": "object", "properties": {"type": {"enum": ["Point"]}, "c": {"type": "number"}}},
+                        {"title": "GeoJSON Line", "type": "object", "properties": {"type": {"enum": ["Line"]}, "d": {"type": "string"}}},
+                        {"type": "object", "properties": {"type": {"enum": ["Other"]}, "e": {"type": "boolean"}}},
+                        {"title": " ", "type": "object", "properties": {"type": {"enum": ["Blank"]}, "f": {"type": "integer"}}},
+                        {"title": "GeoJSON Collection", "type": "object", "required": ["items"], "properties": {"type": {"enum": ["Collection"]}, "items": {"type": "array"}}},
+                        {"$ref": "#/$defs/Shape"}
+                    ]
+                },
+                "shape": {
+                    "anyOf": [
+                        {"title": "Circle", "type": "object", "properties": {"r": {"type": "number"}, "kind": {"enum": ["c"]}}},
+                        {"title": "Square", "type": "object", "properties": {"s": {"type": "number"}, "kind": {"enum": ["s"]}}}
+                    ]
+                }
+            },
+            "$defs": {"Shape": {"title": "Shape Title", "type": "object", "properties": {"type": {"enum": ["Shape"]}, "g": {"type": "null"}}}}
+        });
+        let actual: Vec<Vec<String>> = [
+            ModelNameSource::TitleFirst,
+            ModelNameSource::PropertyKeyFirst,
+        ]
+        .into_iter()
+        .map(|source| {
+            let settings: CodeGenSettings = CodeGenSettings::builder()
+                .self_validating(false)
+                .model_name_source(source)
+                .build();
+            item_names(&schema, &settings).1
+        })
+        .collect();
+        // Untitled and blank-titled branches keep their position, a branch with a label keeps
+        // it (`GeometryItems`) and a `$ref` branch keeps its definition's name, under both.
+        let expected: Vec<Vec<&str>> = vec![
+            vec![
+                "Circle",
+                "CircleKind",
+                "GeoJsonCollection",
+                "GeoJsonCollectionType",
+                "GeoJsonLine",
+                "GeoJsonLineType",
+                "GeoJsonPoint",
+                "GeoJsonPointType",
+                "GeometryOneOf",
+                "GeometryVariant2",
+                "GeometryVariant2Type",
+                "GeometryVariant3",
+                "GeometryVariant3Type",
+                "Root",
+                "Shape",
+                "ShapeAnyOf",
+                "ShapeType",
+                "Square",
+                "SquareKind",
+            ],
+            vec![
+                "Circle",
+                "CircleKind",
+                "GeoJsonLine",
+                "GeoJsonLineType",
+                "GeoJsonPoint",
+                "GeoJsonPointType",
+                "GeometryItems",
+                "GeometryItemsType",
+                "GeometryOneOf",
+                "GeometryVariant2",
+                "GeometryVariant2Type",
+                "GeometryVariant3",
+                "GeometryVariant3Type",
+                "Root",
+                "Shape",
+                "ShapeAnyOf",
+                "ShapeType",
+                "Square",
+                "SquareKind",
+            ],
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// The field lines (`pub name: Type,`) of the code generated for `value` without
+    /// self-validation or newtypes, under `read_write_only`.
+    fn read_write_only_fields(
+        value: &serde_json::Value,
+        read_write_only: crate::ReadWriteOnly,
+    ) -> Vec<String> {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .read_write_only(read_write_only)
+            .build();
+        let output: super::GenerateRustOutput =
+            generate_rust(&schemas_of(std::slice::from_ref(value)), &settings).unwrap();
+        String::from_utf8(output.per_schema[0].clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("    pub "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Required properties marked `readOnly` / `writeOnly` directly, through a `$ref` target,
+    /// an `allOf` branch and a 2020-12 `$ref` sibling; `readOnly: false`; an optional one.
+    fn read_write_only_pet() -> serde_json::Value {
+        serde_json::json!({
+            "title": "Pet",
+            "type": "object",
+            "required": ["id", "password", "name", "flag", "owner", "tag", "label"],
+            "properties": {
+                "id": {"type": "integer", "readOnly": true},
+                "password": {"type": "string", "writeOnly": true},
+                "name": {"type": "string"},
+                "flag": {"type": "boolean", "readOnly": false},
+                "owner": {"$ref": "#/$defs/Owner"},
+                "tag": {"allOf": [{"$ref": "#/$defs/Tag"}, {"readOnly": true}]},
+                "label": {"$ref": "#/$defs/Tag", "writeOnly": true},
+                "note": {"type": "string", "readOnly": true}
+            },
+            "$defs": {
+                "Owner": {"type": "string", "readOnly": true},
+                "Tag": {"type": "string"}
+            }
+        })
+    }
+
+    #[test]
+    fn read_write_only_follow_required_keeps_required_fields() {
+        let expected: Vec<&str> = vec![
+            "    pub flag: bool,",
+            "    pub id: i64,",
+            "    pub label: String,",
+            "    pub name: String,",
+            "    pub note: Option<String>,",
+            "    pub owner: String,",
+            "    pub password: String,",
+            "    pub tag: String,",
+            "    pub additional: BTreeMap<String, serde_json::Value>,",
+        ];
+        let actual: Vec<String> =
+            read_write_only_fields(&read_write_only_pet(), crate::ReadWriteOnly::FollowRequired);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn read_write_only_optional_makes_marked_required_fields_options() {
+        let expected: Vec<&str> = vec![
+            "    pub flag: bool,",
+            "    pub id: Option<i64>,",
+            "    pub label: Option<String>,",
+            "    pub name: String,",
+            "    pub note: Option<String>,",
+            "    pub owner: Option<String>,",
+            "    pub password: Option<String>,",
+            "    pub tag: Option<String>,",
+            "    pub additional: BTreeMap<String, serde_json::Value>,",
+        ];
+        let actual: Vec<String> =
+            read_write_only_fields(&read_write_only_pet(), crate::ReadWriteOnly::Optional);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn read_write_only_optional_ignores_draft7_ref_siblings() {
+        let schema: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "required": ["sibling", "target"],
+            "properties": {
+                "sibling": {"$ref": "#/definitions/Plain", "readOnly": true},
+                "target": {"$ref": "#/definitions/Marked"}
+            },
+            "definitions": {
+                "Plain": {"type": "string"},
+                "Marked": {"type": "string", "writeOnly": true}
+            }
+        });
+        let expected: Vec<&str> = vec![
+            "    pub sibling: String,",
+            "    pub target: Option<String>,",
+            "    pub additional: BTreeMap<String, serde_json::Value>,",
+        ];
+        let actual: Vec<String> = read_write_only_fields(&schema, crate::ReadWriteOnly::Optional);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn read_write_only_optional_reads_required_from_another_conjunct() {
+        let schema: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "allOf": [{"required": ["id"]}],
+            "properties": {"id": {"type": "integer", "readOnly": true}}
+        });
+        let expected: Vec<&str> = vec![
+            "    pub id: Option<i64>,",
+            "    pub additional: BTreeMap<String, serde_json::Value>,",
+        ];
+        let actual: Vec<String> = read_write_only_fields(&schema, crate::ReadWriteOnly::Optional);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn read_write_only_optional_stops_at_a_ref_loop() {
+        let schema: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "required": ["a"],
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {
+                "A": {"type": "string", "allOf": [{"$ref": "#/$defs/B"}]},
+                "B": {"minLength": 1, "allOf": [{"$ref": "#/$defs/A"}]}
+            }
+        });
+        let expected: Vec<&str> = vec![
+            "    pub a: String,",
+            "    pub additional: BTreeMap<String, serde_json::Value>,",
+        ];
+        let actual: Vec<String> = read_write_only_fields(&schema, crate::ReadWriteOnly::Optional);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn read_write_only_optional_reads_openapi_3_0_components() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .read_write_only(crate::ReadWriteOnly::Optional)
+            .build();
+        let actual: String = generate_openapi(
+            r#"{"openapi":"3.0.3","components":{"schemas":{"Pet":{"type":"object","required":["id","name","secret"],"properties":{"id":{"type":"integer","readOnly":true},"name":{"type":"string"},"secret":{"type":"string","writeOnly":true}}}}}}"#,
+            &settings,
+        );
+        let expected: &str = r#"//! Generated by json-schema-rs. Do not edit manually.
+
+use serde::Serialize;
+use json_schema_rs_macro::ToJsonSchema;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
+pub struct Pet {
+    #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
+}
+
+pub type Root = serde_json::Value;
+
+"#;
+        assert_eq!(expected, actual);
+    }
+
     /// Each schema's root type and every item name, sorted (`pub struct X` / `pub enum X` /
     /// `pub type X`).
     fn item_names(

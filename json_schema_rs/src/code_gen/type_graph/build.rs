@@ -19,8 +19,8 @@ use super::{
     TypeNode, UnionKind, UnionNode, ValidationTarget, Variant,
 };
 use crate::code_gen::settings::{
-    CodeGenSettings, CrateVersion, Discriminators, FormatTypes, ModelNameSource, UnknownCrates,
-    UnknownProperties,
+    CodeGenSettings, CrateVersion, Discriminators, FormatTypes, ModelNameSource, ReadWriteOnly,
+    UnknownCrates, UnknownProperties,
 };
 use crate::code_gen::{CodeGenError, CodeGenResult};
 use crate::json_pointer::JsonPointer;
@@ -1906,6 +1906,50 @@ impl<'r> Builder<'_, 'r> {
         Ok(Some(TypeNode::Object(object)))
     }
 
+    /// Whether a schema of the conjunction `seeds` start (`$ref` and `allOf` followed) has
+    /// `readOnly: true` or `writeOnly: true` ([`ReadWriteOnly::Optional`]). Every such schema
+    /// applies at the property's location, so its annotation describes the property; a `$ref`'s
+    /// siblings count only where the dialect evaluates them.
+    fn read_or_write_only(&self, seeds: &[Conjunct<'r>]) -> CodeGenResult<bool> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<(&'r JsonSchema, Scope)> =
+            seeds.iter().map(|c| (c.schema, c.scope)).collect();
+        while let Some((s, scope)) = stack.pop() {
+            if !seen.insert(std::ptr::from_ref(s) as usize) {
+                continue;
+            }
+            let siblings_ignored: bool = s.ref_.is_some()
+                && self.registry.dialect(scope).ref_siblings == RefSiblings::Ignored;
+            if !siblings_ignored
+                && ["readOnly", "writeOnly"]
+                    .iter()
+                    .any(|k| s.extensions.get(*k) == Some(&Value::Bool(true)))
+            {
+                return Ok(true);
+            }
+            if let Some(ref_str) = s.ref_.as_deref() {
+                let resolved = self.registry.resolve(scope, ref_str).map_err(|e| {
+                    CodeGenError::RefResolution {
+                        ref_str: ref_str.to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                if let SchemaRef::Object(t) = resolved.schema {
+                    stack.push((t, self.registry.enter(resolved.scope, t)));
+                }
+            }
+            if siblings_ignored {
+                continue;
+            }
+            for branch in s.all_of.iter().flatten() {
+                if let Schema::Object(b) = branch {
+                    stack.push((b, self.registry.enter(scope, b)));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The keys that `seeds` (with `$ref`, `allOf`, `anyOf` and `oneOf` followed when `follow`)
     /// name in `properties` or `required`, or `None` unless they are *key-local*: whether an
     /// instance is valid depends only on the values of those keys (and that it is an object).
@@ -2013,10 +2057,13 @@ impl<'r> Builder<'_, 'r> {
                     },
                 )?
             };
+            let required: bool = property.required
+                && !(self.settings.read_write_only == ReadWriteOnly::Optional
+                    && self.read_or_write_only(&property.conjuncts)?);
             fields.push(Field {
                 json_key: key.clone(),
                 ty,
-                required: property.required,
+                required,
                 default: property.default.clone(),
                 description: property.description.clone(),
                 deprecated: property.deprecated,
@@ -2228,6 +2275,28 @@ impl<'r> Builder<'_, 'r> {
         }
     }
 
+    /// The key name of union branch `i` of `base_name`: `{base}_{label}` for a labelled branch,
+    /// else `{base}_Variant{i}`. Under `PropertyKeyFirst` the key outranks the title, and a
+    /// position is no property key, so an unlabelled titled branch takes its title
+    /// (`GeoJsonPoint`), as it does under `TitleFirst`, instead of `GeometryVariant1`.
+    fn branch_key_name(
+        &self,
+        base_name: &str,
+        i: usize,
+        label: Option<&str>,
+        title: Option<&str>,
+    ) -> String {
+        match (label, title) {
+            (Some(label), _) => format!("{base_name}_{label}"),
+            (None, Some(title))
+                if self.settings.model_name_source == ModelNameSource::PropertyKeyFirst =>
+            {
+                title.to_string()
+            }
+            (None, _) => format!("{base_name}_Variant{i}"),
+        }
+    }
+
     /// The union of `live` (branch index, conjunct), each with the `carried` conjuncts.
     #[expect(clippy::too_many_arguments)]
     fn union_of(
@@ -2311,6 +2380,8 @@ impl<'r> Builder<'_, 'r> {
             };
             let origin: String = branch.pointer.clone();
             let is_ref: bool = branch.schema.ref_.is_some();
+            let key_name: String =
+                self.branch_key_name(&base_name, i, label.as_deref(), title.as_deref());
             let mut conjuncts: Vec<Conjunct<'r>> = carried.to_vec();
             conjuncts.push(branch);
             let ty: TypeId = self.request(
@@ -2318,10 +2389,7 @@ impl<'r> Builder<'_, 'r> {
                 &Context {
                     schema_index: self.schema_index,
                     origin,
-                    key_name: Some(format!(
-                        "{base_name}_{}",
-                        label.as_deref().unwrap_or(&format!("Variant{i}"))
-                    )),
+                    key_name: Some(key_name),
                     parent: Some(parent.clone()),
                     is_root: false,
                 },

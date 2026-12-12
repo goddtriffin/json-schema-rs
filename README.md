@@ -233,7 +233,10 @@ JSON Schema.
 With self-validating types off, `discriminators = Tagged` (`--cgs-discriminators tagged`) makes a
 `oneOf`/`anyOf` of component `$ref`s with a `discriminator` deserialize by its tag (`mapping`, the
 component names and `defaultMapping`) instead of taking the first variant that fits; validation is
-unchanged. A component's `$schema` naming the OAS 3.1+ dialect reads as 2020-12.
+unchanged. `read_write_only = Optional` (`--cgs-read-write-only optional`) makes a required `readOnly` or
+`writeOnly` property an `Option` field, so one `Pet` reads a request body without its server-set `id` and a
+response without its `password`; `validate()` still reports them missing. A component's `$schema` naming
+the OAS 3.1+ dialect reads as 2020-12.
 
 ### Generate a schema from Rust types
 

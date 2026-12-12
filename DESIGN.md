@@ -2282,8 +2282,32 @@ uses should warn:
 Spec: [2020-12 validation §9.4](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.4); [draft 7 validation §10.3](https://json-schema.org/draft-07/draft-handrews-json-schema-validation-01.html#rfc.section.10.3)
 
 Annotations only, as the spec leaves acting on them to the application. The validator reports them as
-annotations; codegen generates nothing for them (generated types read and write every property), and
-they do not affect deduplication or `TypeConversion` matching.
+annotations, and they do not affect deduplication or `TypeConversion` matching.
+
+By default (`CodeGenSettings::read_write_only = FollowRequired`) codegen ignores them: generated types read
+and write every property, and a required property is a plain field. `ReadWriteOnly::Optional`
+(`--cgs-read-write-only optional`, macro `read_write_only = Optional`) makes a required property marked
+`readOnly: true` or `writeOnly: true` an `Option` field, so one type reads both an API's request body
+(without the server-set `id`) and its response (without the client-only `password`):
+
+```rust
+// {"required": ["id", "name"], "properties": {"id": {"type": "integer", "readOnly": true}, "name": {"type": "string"}}}
+pub struct Pet {
+    pub id: Option<i64>, // `i64` under FollowRequired
+    pub name: String,
+}
+```
+
+- **The mark is found in the property's own schema, a `$ref` target and `allOf` branches**, followed
+  recursively (a ref loop ends the search). A mark beside a `$ref` counts only where the dialect evaluates
+  `$ref` siblings (2019-09 and later), as validation reads it.
+- **Read in every draft.** The keywords arrived in draft 7, but OpenAPI 3.0 schemas follow draft 4 and keep
+  them, so an earlier draft's `readOnly` counts too.
+- **Only the Rust shape changes.** `validate()` and `TryFrom<Value>` still report the missing property, since
+  the schema still requires it; validating by access direction is a separate concern.
+- **Rejected: separate request and response types** (`PetRequest` without `id`, `PetResponse` without
+  `password`). That doubles every type reachable from a marked property and needs to know which schemas
+  are request bodies and which are responses, which only an OpenAPI document's operations tell.
 
 ### Output formats
 
@@ -3134,6 +3158,11 @@ on traversal order.
   that (`String(String)`), and only a branch nothing tells apart keeps its position (`Variant1(StepVariant1)`).
   A label equal to another branch's name (an object alone in requiring `string` beside a `string` branch) names
   only the type: the variant keeps its position (`String(String)`, `Variant1(RootString)`).
+- **A titled branch takes its title over its position.** A positional name like `GeometryVariant1` is
+  only a stand-in for a property key, so under `ModelNameSource::PropertyKeyFirst` an unlabelled branch
+  with a title is named after it (`GeoJsonPoint`, variant `Point(GeoJsonPoint)` in GeoJSON's `geometry`),
+  as it is under `TitleFirst`. A label (string value, required property or JSON type) still outranks the
+  title under `PropertyKeyFirst`, since it comes from the schema's keys (`GeometryGeometries`).
 - **Array items take the singular of the property key** (`roles` → `Role`, `policies` → `Policy`); a key that
   does not look plural is kept.
 - **Names the generated code uses from std or its imports** (`String`, `Vec`, `Option`, `Uuid`, `Serialize`,

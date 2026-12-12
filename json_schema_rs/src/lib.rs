@@ -59,8 +59,8 @@ pub use builder::{BuilderError, BuilderField, BuilderFieldError, BuilderProblem}
 pub use code_gen::{
     CodeGenBackend, CodeGenError, CodeGenInput, CodeGenResult, CodeGenSettings,
     CodeGenSettingsBuilder, CrateSpec, CrateVersion, DedupeMode, Discriminators, FormatTypes,
-    GenerateRustOutput, MapType, ModelNameSource, RustBackend, TypeConversion, TypePatch,
-    UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, generate_rust,
+    GenerateRustOutput, MapType, ModelNameSource, ReadWriteOnly, RustBackend, TypeConversion,
+    TypePatch, UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, generate_rust,
 };
 pub use error_list::ErrorList;
 pub use generated_impls::ParseEnumError;

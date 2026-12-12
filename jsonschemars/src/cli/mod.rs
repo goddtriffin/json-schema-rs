@@ -420,6 +420,13 @@ pub fn run() {
                         .help("Codegen Settings: what an OpenAPI `discriminator` beside a oneOf / anyOf of $refs does: ignored = nothing; tagged = with --cgs-self-validating false, the tag property picks the variant a union deserializes (mapping, else the component name; defaultMapping for a missing or unmapped tag) when every variant's struct declares the tag as a required string (default: ignored)"),
                 )
                 .arg(
+                    Arg::new("cgs-read-write-only")
+                        .long("cgs-read-write-only")
+                        .value_name("MODE")
+                        .value_parser(["follow-required", "optional"])
+                        .help("Codegen Settings: what a required property marked readOnly or writeOnly (OpenAPI: sent only in responses / only in requests) becomes: follow-required = a required field, as `required` says; optional = an Option field, so one type holds both requests and responses (validate() still checks `required`) (default: follow-required)"),
+                )
+                .arg(
                     Arg::new("cgs-derive")
                         .long("cgs-derive")
                         .value_name("PATH")
