@@ -3188,30 +3188,32 @@ fn rewrite_inlined_refs(
             })
     };
     for entered in inlined.entered {
-        let Some(value) = inlined_unknown_keywords::value_at(schema, location, entered) else {
+        let Some(slot) = inlined_unknown_keywords::value_at(schema, location, entered) else {
             continue;
         };
-        inlined_unknown_keywords::for_each_entered_schema(
-            value,
-            inlined.reading,
-            &mut |object: &mut serde_json::Map<String, serde_json::Value>| {
-                if recursive
-                    && object
-                        .get("$recursiveRef")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(is_static)
-                {
-                    recursive_ref_as_ref(object);
-                }
-                for keyword in keywords {
-                    if let Some(serde_json::Value::String(reference)) = object.get_mut(*keyword)
-                        && let Some(resolved) = resolve(reference)
+        slot.visit(|value: &mut serde_json::Value| {
+            inlined_unknown_keywords::for_each_entered_schema(
+                value,
+                inlined.reading,
+                &mut |object: &mut serde_json::Map<String, serde_json::Value>| {
+                    if recursive
+                        && object
+                            .get("$recursiveRef")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(is_static)
                     {
-                        *reference = resolved;
+                        recursive_ref_as_ref(object);
                     }
-                }
-            },
-        );
+                    for keyword in keywords {
+                        if let Some(serde_json::Value::String(reference)) = object.get_mut(*keyword)
+                            && let Some(resolved) = resolve(reference)
+                        {
+                            *reference = resolved;
+                        }
+                    }
+                },
+            );
+        });
     }
     if recursive {
         static_recursive_refs_as_refs(schema, inlined.target, &is_static);
@@ -5040,42 +5042,150 @@ struct HandWritten<'r> {
     keep_top: bool,
 }
 
-/// Whether the identifier `id` (none when the schema has no string one) of a schema read inside
-/// `parent` against `base` is dropped, and the base of what the schema holds. It is dropped
-/// when it sits beside a `$ref` (`has_ref`) in a dialect that ignores the siblings of `$ref`;
-/// in a `hand_written` schema only when it also names another resource than `base`
-/// ([`HandWrittenRefs::changes_base`]) and the schema names no `$schema` of its own
-/// (`own_schema`: the converter reads it as an embedded resource and wraps its `$ref`, so the
-/// ref resolves against it alike in the model and the document), and the generator's own
-/// identifier at the top (`kept_top`) never is.
+/// What [`settle_id`] removes from a schema beside its `$ref`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dropped {
+    /// Nothing.
+    Nothing,
+    /// Its identifier.
+    Id,
+    /// Its identifier and its own `$schema`.
+    IdAndSchema,
+}
+
+/// The own `$schema` of a hand-written schema that [`settle_id`] reads.
+struct OwnSchema<'a> {
+    /// The draft-04 to draft-07 identifier keyword of the draft that `$schema` names, when that
+    /// draft ignores the siblings of `$ref`; none for a later or unknown draft.
+    ignored_id_keyword: Option<&'static str>,
+    /// The schema as JSON, and its `$ref`, when the draft ignores the siblings of `$ref`.
+    json_and_ref: Option<(serde_json::Value, &'a str)>,
+}
+
+/// What [`settle_id`] drops from a schema, with the identifier `id` (none when the schema has no
+/// string one), read inside `parent` against `base`, and the base of what the schema holds. The
+/// identifier is dropped when it sits beside a `$ref` (`has_ref`) in a dialect that ignores the
+/// siblings of `$ref`; in a `hand_written` schema only when it also names another resource than
+/// `base` ([`HandWrittenRefs::changes_base`]). A hand-written schema naming its own `$schema`
+/// (`own_schema`) is read as an embedded resource: the converter wraps its `$ref`, so the ref
+/// resolves against the identifier alike in the model and the document. It keeps its identifier
+/// when that `$schema` names a draft that evaluates the siblings of `$ref` (2019-09 on, or an
+/// unknown one), or when its `$ref` resolves inside it ([`ref_stays_inside`]); else the draft it
+/// names ignores the identifier and the `$schema` too, so both are dropped and the `$ref`
+/// resolves against `base`. The generator's own identifier at the top (`kept_top`) is never
+/// dropped.
 fn settle_id(
     hand_written: Option<&mut HandWrittenRefs>,
     parent: Reading,
     base: Option<usize>,
     id: Option<&str>,
     has_ref: bool,
-    own_schema: bool,
+    own_schema: Option<OwnSchema<'_>>,
     kept_top: bool,
-) -> (bool, Option<usize>) {
+) -> (Dropped, Option<usize>) {
+    let as_dropped = |drop: bool| -> Dropped { if drop { Dropped::Id } else { Dropped::Nothing } };
     if kept_top {
-        return (false, base);
+        return (Dropped::Nothing, base);
     }
     let beside_ignored_ref: bool = has_ref && parent.dropped_id_keyword().is_some();
     let Some(refs) = hand_written else {
-        return (beside_ignored_ref, base);
+        return (as_dropped(beside_ignored_ref), base);
     };
-    match id {
-        Some(id) if beside_ignored_ref && !own_schema => {
+    match (id, own_schema) {
+        (Some(id), None) if beside_ignored_ref => {
             if refs.changes_base(base, id) {
                 refs.dropped.push((base, id.to_string()));
-                (true, base)
+                (Dropped::Id, base)
             } else {
-                (false, base)
+                (Dropped::Nothing, base)
             }
         }
-        Some(id) => (false, refs.push_base(base, id)),
-        None => (beside_ignored_ref, base),
+        (
+            Some(id),
+            Some(OwnSchema {
+                ignored_id_keyword: Some(_),
+                json_and_ref: Some((json, reference)),
+            }),
+        ) if beside_ignored_ref
+            && refs.changes_base(base, id)
+            && !ref_stays_inside(refs, base, id, &json, reference) =>
+        {
+            refs.dropped.push((base, id.to_string()));
+            (Dropped::IdAndSchema, base)
+        }
+        (Some(id), _) => (Dropped::Nothing, refs.push_base(base, id)),
+        (None, _) => (as_dropped(beside_ignored_ref), base),
     }
+}
+
+/// Whether the `$ref` `reference` of the schema `json`, whose identifier `id` is read against
+/// `base`, resolves inside that schema: it names the identifier's resource (or only a fragment),
+/// and its fragment is empty, a JSON Pointer that `json` holds, or a plain name that a schema in
+/// `json` declares (`$anchor`, or an identifier ending in `#name`).
+fn ref_stays_inside(
+    refs: &HandWrittenRefs,
+    base: Option<usize>,
+    id: &str,
+    json: &serde_json::Value,
+    reference: &str,
+) -> bool {
+    let (resource, fragment): (&str, &str) = reference.split_once('#').unwrap_or((reference, ""));
+    if !resource.is_empty() {
+        let climbs: usize = 1
+            + refs.climbs(base)
+            + resource_uri::parent_segments(id)
+            + resource_uri::parent_segments(reference);
+        let document: Placed = resource_uri::placeholder_bases(climbs);
+        let Some(here) = refs.place(&document, base) else {
+            return false;
+        };
+        let names_id: bool = match (
+            resource_uri::place(&here, id),
+            resource_uri::place(&here, reference),
+        ) {
+            (Ok(there), Ok(target)) => there == target,
+            _ => false,
+        };
+        if !names_id {
+            return false;
+        }
+    }
+    if fragment.is_empty() {
+        return true;
+    }
+    if fragment.starts_with('/') {
+        return fragment_to_pointer(fragment)
+            .is_some_and(|pointer: std::borrow::Cow<'_, str>| json.pointer(&pointer).is_some());
+    }
+    declares_plain_name(json, fragment)
+}
+
+/// Whether an object anywhere in `json` declares the plain-name fragment `name`: its `$anchor`
+/// is `name`, or its `$id` (draft-04 `id`) ends in `#name`.
+fn declares_plain_name(json: &serde_json::Value, name: &str) -> bool {
+    let suffix: String = format!("#{name}");
+    let mut stack: Vec<&serde_json::Value> = vec![json];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(object) => {
+                let declares: bool = object.get("$anchor").and_then(serde_json::Value::as_str)
+                    == Some(name)
+                    || ["$id", "id"].iter().any(|key: &&str| {
+                        object
+                            .get(*key)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id: &str| id.ends_with(&suffix))
+                    });
+                if declares {
+                    return true;
+                }
+                stack.extend(object.values());
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Removes every `$id`, and every draft-04 `id`, that sits beside a `$ref` in `schema` at any
@@ -5124,18 +5234,38 @@ fn drop_ids_beside_refs(
                     .id
                     .as_deref()
                     .or_else(|| anchors::typed_id(current, id_keyword));
+                let own_schema: Option<OwnSchema<'_>> =
+                    current.schema.as_deref().map(|uri: &str| {
+                        let ignored_id_keyword: Option<&'static str> =
+                            Reading::named(uri, parent).dropped_id_keyword();
+                        OwnSchema {
+                            ignored_id_keyword,
+                            json_and_ref: ignored_id_keyword
+                                .and(current.ref_.as_deref())
+                                .map(|reference: &str| (to_json(&*current), reference)),
+                        }
+                    });
+                let ignored_id_keyword: Option<&'static str> = own_schema
+                    .as_ref()
+                    .and_then(|own: &OwnSchema<'_>| own.ignored_id_keyword);
                 let (drop, base) = settle_id(
                     refs,
                     parent,
                     base,
                     id,
                     current.ref_.is_some(),
-                    current.schema.is_some(),
+                    own_schema,
                     at_root && keep_top,
                 );
-                if drop {
+                if drop != Dropped::Nothing {
                     current.id = None;
                     current.extensions.remove(id_keyword);
+                }
+                if drop == Dropped::IdAndSchema {
+                    current.schema = None;
+                    if let Some(keyword) = ignored_id_keyword {
+                        current.extensions.remove(keyword);
+                    }
                 }
                 if let (Some(h), Some(reference)) = (hand_written.as_mut(), &current.ref_) {
                     h.refs.push_ref(base, reference);
@@ -5163,18 +5293,37 @@ fn drop_ids_beside_refs(
                     .get("$id")
                     .or_else(|| object.get(id_keyword))
                     .and_then(serde_json::Value::as_str);
+                let ignored_id_keyword: Option<&'static str> = object
+                    .get("$schema")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|uri: &str| Reading::named(uri, parent).dropped_id_keyword());
+                let json: Option<serde_json::Value> = ignored_id_keyword
+                    .filter(|_| object.contains_key("$ref"))
+                    .map(|_| serde_json::Value::Object(object.clone()));
+                let own_schema: Option<OwnSchema<'_>> =
+                    object.contains_key("$schema").then(|| OwnSchema {
+                        ignored_id_keyword,
+                        json_and_ref: json
+                            .zip(object.get("$ref").and_then(serde_json::Value::as_str)),
+                    });
                 let (drop, base) = settle_id(
                     refs,
                     parent,
                     base,
                     id,
                     object.contains_key("$ref"),
-                    object.contains_key("$schema"),
+                    own_schema,
                     at_root && keep_top,
                 );
-                if drop {
+                if drop != Dropped::Nothing {
                     object.remove("$id");
                     object.remove(id_keyword);
+                }
+                if drop == Dropped::IdAndSchema {
+                    object.remove("$schema");
+                    if let Some(keyword) = ignored_id_keyword {
+                        object.remove(keyword);
+                    }
                 }
                 if let (Some(h), Some(reference)) = (
                     hand_written.as_mut(),
@@ -5348,11 +5497,11 @@ fn for_each_ref(
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
 ///
 /// The value of an unknown keyword (one neither table reads as subschemas and the schema's own
-/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft) is read only
-/// for the generator's own refs (provisional and resource refs):
-/// [`SchemaGenerator::inline_subschema`] writes them into the schemas there that a ref reaches
-/// (see [`inlined_unknown_keywords`]), so they resolve and keep their definitions alive like any
-/// other. A ref a user wrote there may be data, so it is not visited.
+/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft), and the
+/// model's `examples` (unknown on draft 4), is read only for the generator's own refs
+/// (provisional and resource refs): [`SchemaGenerator::inline_subschema`] writes them into the
+/// schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so they resolve and keep
+/// their definitions alive like any other. A ref a user wrote there may be data, so it is not visited.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
@@ -5376,6 +5525,15 @@ fn for_each_ref_of(
                     visit(reference);
                 }
                 let reading: Reading = Reading::of_typed(current, parent);
+                // A target that lacks `examples` (draft 4) reads it as an unknown keyword.
+                if let Some(examples) = current.examples.as_mut() {
+                    visit_generator_refs(
+                        examples.iter_mut().collect(),
+                        skip_resources,
+                        keywords,
+                        visit,
+                    );
+                }
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
                     visit_raw_keyword(
@@ -5421,7 +5579,18 @@ fn for_each_ref_of(
             }
         }
     }
-    while let Some(value) = unknown.pop() {
+    visit_generator_refs(unknown, skip_resources, keywords, visit);
+}
+
+/// Visits the generator's own refs (provisional and resource refs, of `keywords`) in the raw
+/// `values` and everything inside them, outside nested resources when `skip_resources`.
+fn visit_generator_refs(
+    mut values: Vec<&mut serde_json::Value>,
+    skip_resources: bool,
+    keywords: &[&str],
+    visit: &mut impl FnMut(&mut String),
+) {
+    while let Some(value) = values.pop() {
         match value {
             serde_json::Value::Object(object) => {
                 if skip_resources
@@ -5442,13 +5611,13 @@ fn for_each_ref_of(
                             visit(reference);
                         }
                         serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                            unknown.push(value);
+                            values.push(value);
                         }
                         _ => {}
                     }
                 }
             }
-            serde_json::Value::Array(items) => unknown.extend(items.iter_mut()),
+            serde_json::Value::Array(items) => values.extend(items.iter_mut()),
             _ => {}
         }
     }
@@ -15155,7 +15324,7 @@ mod tests {
         let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({"$defs": {"X": {
                 "$schema": "http://json-schema.org/draft-04/schema#",
                 "$id": "https://e.com/x",
-                "properties": {"p": {"id": "n", "type": "integer"}}
+                "properties": {"p": {"id": "n", "type": "number"}}
             }}, "properties": {"a": {"$ref": "https://e.com/n"}}}));
         assert_eq!(expected, actual);
     }
@@ -21779,6 +21948,7 @@ mod tests {
     const DRAFT_04_URI: &str = "http://json-schema.org/draft-04/schema#";
     const DRAFT_06_URI: &str = "http://json-schema.org/draft-06/schema#";
     const DRAFT_07_URI: &str = "http://json-schema.org/draft-07/schema#";
+    const DRAFT_2019_09_URI: &str = "https://json-schema.org/draft/2019-09/schema";
 
     #[test]
     fn an_absolute_id_beside_a_ref_is_dropped_on_draft_07() {
@@ -23071,21 +23241,17 @@ mod tests {
         body
     }
 
-    /// A schema naming its own `$schema` is read as an embedded resource, so its `$id` is kept
-    /// and the converter wraps its `$ref`, as on `main`; the ref then resolves against the `$id`
-    /// (goddtriffin/json-schema-rs#719).
+    /// A schema naming its own draft-07 `$schema` whose `$ref` leaves the resource of its `$id`:
+    /// draft 7 ignores both beside the `$ref`, so both are dropped and the ref resolves against
+    /// the document.
     #[test]
-    fn an_id_beside_a_ref_and_a_schema_is_kept_on_draft_07() {
+    fn an_id_and_a_schema_beside_a_ref_leaving_the_resource_are_dropped_on_draft_07() {
         let expected: serde_json::Value = serde_json::json!({
             "$schema": DRAFT_07_URI,
             "type": "object",
             "definitions": {"B": {"type": "string"}},
             "properties": {
-                "h": {
-                    "$schema": DRAFT_07_URI,
-                    "$id": "https://example.com/h.json",
-                    "allOf": [{"$ref": "#/definitions/B"}]
-                },
+                "h": {"$ref": "#/definitions/B"},
                 "k": {"$ref": "#/definitions/B"}
             }
         });
@@ -23095,6 +23261,89 @@ mod tests {
         )
         .expect("generated")
         .to_value();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_beside_an_id_and_a_schema_leaving_the_resource_resolves_on_draft_4_to_7() {
+        let expected: Vec<(Vec<Vec<bool>>, Vec<String>)> =
+            vec![(vec![vec![true, false, false]; 2], Vec::new()); 3];
+        let actual: Vec<(Vec<Vec<bool>>, Vec<String>)> = DRAFT_4_TO_7_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                hand_written_verdicts_and_dangling_refs(
+                    target,
+                    &hand_written_schema_and_id_beside_a_ref(target),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_id_dropped_with_its_schema_is_an_error_on_draft_4_to_7() {
+        let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> =
+            ref_to_ignored_id_on_draft_4_to_7(
+                "https://example.com/h.json",
+                "https://example.com/h.json",
+            );
+        let actual: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = DRAFT_4_TO_7_TARGETS
+            .into_iter()
+            .map(|target: TargetDialect| {
+                let mut body: serde_json::Value = hand_written_schema_and_id_beside_a_ref(target);
+                body["properties"]["k"] = serde_json::json!({"$ref": "https://example.com/h.json"});
+                generated_from_hand_written(target, &body)
+                    .map(|generated: GeneratedSchema| generated.to_value())
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema naming its own 2019-09 `$schema` evaluates the siblings of its `$ref`, so it
+    /// is read as an embedded resource and keeps its `$id` (the converter drops the `$schema`).
+    #[test]
+    fn an_id_beside_a_ref_and_a_2019_09_schema_is_kept_on_draft_07() {
+        let expected: serde_json::Value = serde_json::json!({
+            "$id": "https://example.com/h.json",
+            "allOf": [{"$ref": "#/definitions/B"}]
+        });
+        let mut body: serde_json::Value =
+            hand_written_schema_and_id_beside_a_ref(TargetDialect::Draft07);
+        body["properties"]["h"]["$schema"] = serde_json::json!(DRAFT_2019_09_URI);
+        let actual: serde_json::Value = generated_from_hand_written(TargetDialect::Draft07, &body)
+            .expect("generated")
+            .to_value()["properties"]["h"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema naming its own draft-07 `$schema` whose `$ref` resolves inside the resource of
+    /// its `$id` (by a pointer, a plain name, or the resource's own URI) keeps both.
+    #[test]
+    fn an_id_and_a_schema_beside_a_ref_resolving_inside_the_resource_are_kept_on_draft_07() {
+        let references: [&str; 3] = [
+            "#/definitions/S",
+            "#s",
+            "https://example.com/h.json#/definitions/S",
+        ];
+        let expected: Vec<bool> = vec![true; 3];
+        let actual: Vec<bool> = references
+            .into_iter()
+            .map(|reference: &str| {
+                let mut body: serde_json::Value =
+                    hand_written_schema_and_id_beside_a_ref(TargetDialect::Draft07);
+                body["properties"]["h"]["$ref"] = serde_json::json!(reference);
+                body["properties"]["h"]["definitions"] =
+                    serde_json::json!({"S": {"$id": "#s", "type": "string"}});
+                let h: serde_json::Value =
+                    generated_from_hand_written(TargetDialect::Draft07, &body)
+                        .expect("generated")
+                        .to_value()["properties"]["h"]
+                        .clone();
+                h.get("$id") == Some(&serde_json::json!("https://example.com/h.json"))
+                    && h.get("$schema") == Some(&serde_json::json!(DRAFT_07_URI))
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
@@ -26819,6 +27068,70 @@ mod tests {
                 serde_json::json!({"a": {"v": 1}}),
             ],
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema with a string definition `A` that a schema in `examples` refs, and a property
+    /// `p` that refs that schema.
+    fn ref_into_examples() -> serde_json::Value {
+        serde_json::json!({
+            "$defs": {"A": {"type": "string"}},
+            "examples": [{"$ref": "#/$defs/A"}],
+            "properties": {"p": {"$ref": "#/examples/0"}}
+        })
+    }
+
+    /// Draft 4 lacks `examples`, so its registry reads the schemas there as an unknown keyword's
+    /// once a ref enters it: their refs follow `$defs` to `definitions`, converted at the root and
+    /// inlined, and none dangles.
+    #[test]
+    fn a_ref_in_examples_that_a_ref_enters_follows_the_definitions_on_draft_04() {
+        let written: serde_json::Value = serde_json::json!([{"$ref": "#/definitions/A"}]);
+        let expected: [(serde_json::Value, Vec<String>); 2] =
+            [(written.clone(), Vec::new()), (written, Vec::new())];
+        let [(converted, converted_dangling), (inlined, inlined_dangling)] =
+            converted_and_inlined(TargetDialect::Draft04, &ref_into_examples());
+        let actual: [(serde_json::Value, Vec<String>); 2] = [
+            (converted["examples"].clone(), converted_dangling),
+            (
+                inlined["definitions"]["Inlined"]["examples"].clone(),
+                inlined_dangling,
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// The inlined schema of [`ref_into_examples`] keeps its verdicts on draft 4, in the model and
+    /// the document, and the document is valid against the draft-04 metaschema.
+    #[test]
+    fn a_ref_in_examples_that_a_ref_enters_keeps_its_verdicts_on_draft_04() {
+        let expected: (Vec<Vec<bool>>, bool) = (vec![vec![true, false]; 2], true);
+        let generated: GeneratedSchema =
+            inlined_beside_root_property(TargetDialect::Draft04, ref_into_examples());
+        let actual: (Vec<Vec<bool>>, bool) = (
+            model_and_document_verdicts(
+                &generated,
+                &[
+                    serde_json::json!({"s": {"p": "s"}}),
+                    serde_json::json!({"s": {"p": 1}}),
+                ],
+            ),
+            crate::meta::is_valid(&generated.to_value()),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Without a ref into it, `examples` is data on draft 4 too: a `$ref` there is left as written.
+    #[test]
+    fn a_ref_in_examples_that_no_ref_enters_is_left_as_written_on_draft_04() {
+        let expected: serde_json::Value = serde_json::json!([{"$ref": "#/$defs/A"}]);
+        let root: serde_json::Value = serde_json::json!({
+            "$defs": {"A": {"type": "string"}},
+            "examples": [{"$ref": "#/$defs/A"}],
+            "properties": {"p": {"$ref": "#/$defs/A"}}
+        });
+        let [(converted, _), _] = converted_and_inlined(TargetDialect::Draft04, &root);
+        let actual: serde_json::Value = converted["examples"].clone();
         assert_eq!(expected, actual);
     }
 

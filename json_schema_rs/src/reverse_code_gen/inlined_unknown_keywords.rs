@@ -99,7 +99,8 @@ struct Keyword<'a> {
     /// The index of its schema's location.
     at: usize,
     name: &'a str,
-    value: &'a Value,
+    /// Its value: a copy for a typed keyword the model holds as a list (`examples`).
+    value: Cow<'a, Value>,
     /// The root it sits in.
     root: usize,
 }
@@ -177,6 +178,19 @@ impl<'a> Walk<'a> {
                 self.push_typed(container, Cow::Owned(index.to_string()), entry);
             }
         }
+        // The model holds `examples` as data, and the target may lack it (draft 4), which makes
+        // it an unknown keyword there. Every target reads the model's other typed data keywords
+        // (`const`, `default`, `enum`) as data, under the name the conversion writes them as.
+        if let Some(examples) = &schema.examples
+            && matches!(self.reading.held("examples"), Held::Unknown)
+        {
+            self.keywords.push(Keyword {
+                at,
+                name: "examples",
+                value: Cow::Owned(Value::Array(examples.clone())),
+                root: self.root,
+            });
+        }
         for (key, value) in &schema.extensions {
             self.keyword(key, value, at);
         }
@@ -195,7 +209,7 @@ impl<'a> Walk<'a> {
                 self.keywords.push(Keyword {
                     at,
                     name: key,
-                    value,
+                    value: Cow::Borrowed(value),
                     root: self.root,
                 });
                 return;
@@ -318,7 +332,7 @@ fn enter<'a>(
         refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());
     }
     while let Some(id) = refs.next_entered() {
-        let mut value: Value = walk.keywords[id].value.clone();
+        let mut value: Value = walk.keywords[id].value.clone().into_owned();
         for_each_entered_schema(&mut value, reading, &mut |schema: &mut Map<
             String,
             Value,
@@ -411,15 +425,37 @@ pub(super) fn for_each_entered_schema(
     }
 }
 
-/// The value at `location` (JSON Pointer tokens, as [`entered_keywords`] gives them) in `piece`, a
-/// part of the flattened standalone located at `piece_location`. None when `location` is not under
-/// `piece_location`, or its place is not in `piece` (a hoisted definition, moved to a piece of its
-/// own).
+/// Where [`value_at`] found a value: a raw value, or the model's typed `examples`.
+pub(super) enum Slot<'a> {
+    Value(&'a mut Value),
+    Examples(&'a mut Vec<Value>),
+}
+
+impl Slot<'_> {
+    /// Calls `visit` on the value, the typed `examples` as one array.
+    pub(super) fn visit(self, visit: impl FnOnce(&mut Value)) {
+        match self {
+            Slot::Value(value) => visit(value),
+            Slot::Examples(items) => {
+                let mut value: Value = Value::Array(std::mem::take(items));
+                visit(&mut value);
+                if let Value::Array(visited) = value {
+                    *items = visited;
+                }
+            }
+        }
+    }
+}
+
+/// The value (a raw one, or the typed `examples`) at `location` (JSON Pointer tokens, as
+/// [`entered_keywords`] gives them) in `piece`, a part of the flattened standalone located at
+/// `piece_location`. None when `location` is not under `piece_location`, or its place is not in
+/// `piece` (a hoisted definition, moved to a piece of its own).
 pub(super) fn value_at<'a>(
     piece: &'a mut JsonSchema,
     piece_location: &[String],
     location: &[String],
-) -> Option<&'a mut Value> {
+) -> Option<Slot<'a>> {
     let mut tokens = location.strip_prefix(piece_location)?.iter();
     let mut schema: &mut JsonSchema = piece;
     let mut value: &mut Value = loop {
@@ -441,6 +477,9 @@ pub(super) fn value_at<'a>(
                 };
                 list.get_mut(tokens.next()?.parse::<usize>().ok()?)?
             }
+            "examples" if tokens.len() == 0 => {
+                return schema.examples.as_mut().map(Slot::Examples);
+            }
             _ => break schema.extensions.get_mut(token)?,
         };
         schema = entry.as_object_mut()?;
@@ -452,5 +491,5 @@ pub(super) fn value_at<'a>(
             _ => return None,
         };
     }
-    Some(value)
+    Some(Slot::Value(value))
 }
