@@ -1933,7 +1933,7 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
     let parse = |json: &str| -> Option<Option<String>> {
         serde_json::from_str::<Root>(json).ok().map(|root| match root {
             Some(RootOneOf::String(value)) => Some(value),
-            Some(RootOneOf::Variant0(object)) => Some(object.a),
+            Some(RootOneOf::A(object)) => Some(object.a),
             None => None,
         })
     };
@@ -1987,7 +1987,7 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         both(Some(r#"Some(String("s"))"#)),
         both(Some("Some(Variant0(None))")),
         both(None),
-        both(Some("Some(Variant0(None))")),
+        both(Some("Some(B(None))")),
         both(Some("Some(Boolean(true))")),
         both(None),
         both(Some(r#"Some(String(Some(RVariant0("ab"))))"#)),
@@ -2116,11 +2116,11 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
         both(None),
         both(Some(r#"Some(Variant0(String("s")))"#)),
         both(None),
-        both(Some("Some(Variant1(DX { x: 1, additional: {} }))")),
+        both(Some("Some(X(DX { x: 1, additional: {} }))")),
         both(None),
         both(Some(r#"Some(Array([Variant0(String("a")), Array([Variant0(String("b"))])]))"#)),
         both(None),
-        both(Some("Some(Variant1(UY { y: true, additional: {} }))")),
+        both(Some("Some(Y(UY { y: true, additional: {} }))")),
         both(Some(r#"Some(Variant0(String("s")))"#)),
         both(None),
         both(Some("Some(Boolean(true))")),
@@ -2160,7 +2160,7 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
             Root::try_from(value).ok().map(|root| format!("{root:?}")),
         )
     };
-    let read = r#"Root([Variant0(String("s")), Variant1(UA { a: 1, additional: {} })])"#;
+    let read = r#"Root([Variant0(String("s")), A(UA { a: 1, additional: {} })])"#;
     let expected: [(Option<String>, Option<String>); 3] = [
         (Some(read.to_string()), Some(read.to_string())),
         (None, None),
@@ -3236,7 +3236,7 @@ fn main() {
         read(serde_json::Value::Null),
     ];
     let root: compile_test::Root = serde_json::from_value(valid[1].clone()).unwrap();
-    let held: bool = matches!(root.shape, compile_test::Shape::Variant1(_));
+    let held: bool = matches!(root.shape, compile_test::Shape::Side(_));
     assert_eq!((expected, true), (actual, held));
 }
 "#,

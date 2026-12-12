@@ -3100,7 +3100,9 @@ on traversal order.
   one module (the same module, or a shared item and a module that uses `shared`). A clashing item takes its
   parent's name as a prefix (`type` under `GeoJSON Point` and `GeoJSON Polygon`: `GeoJsonPointType`,
   `GeoJsonPolygonType`), unless that adds nothing (the name already starts with the parent) or does not tell the
-  items apart (two `Item`s under one parent). Why: numeric suffixes say nothing about a type and renumber when a
+  items apart (two `Item`s under one parent). The prefix is the parent's own name as its proposals rank: with
+  `ModelNameSource::PropertyKeyFirst` the parent's key (`Root` for the root) comes before its title, so
+  `config` under `first` (titled `First Title`) is `FirstConfig`, not `FirstTitleConfig`. Why: numeric suffixes say nothing about a type and renumber when a
   branch is added, churning vendored diffs; a parent always exists and is stable.
 - **What still clashes is suffixed on every member** (`Item0`, `Item1`), never dropped or aliased.
 - **Clashes are found by grouping, not by comparing pairs.** Items are grouped by wanted name, then by module;
@@ -3109,7 +3111,11 @@ on traversal order.
   `Item`s took a minute); grouping gives the same names in time close to linear.
 - **Union variants are named by what tells the branch apart**: its single string value (`const` or one-value
   `enum`), a property only it requires, a JSON type only it has, else its position. These survive reordering
-  better than positions.
+  better than positions. The label names both the branch's type and its variant in the enum
+  (`Key(AuthKey)`, `Object(FooObject)`): a branch with a title, a `$ref` or a scalar type is still named after
+  that (`String(String)`), and only a branch nothing tells apart keeps its position (`Variant1(StepVariant1)`).
+  A label equal to another branch's name (an object alone in requiring `string` beside a `string` branch) names
+  only the type: the variant keeps its position (`String(String)`, `Variant1(RootString)`).
 - **Array items take the singular of the property key** (`roles` → `Role`, `policies` → `Policy`); a key that
   does not look plural is kept.
 - **Names the generated code uses from std or its imports** (`String`, `Vec`, `Option`, `Uuid`, `Serialize`,
@@ -4384,7 +4390,7 @@ Serde's representations, variants in declaration order.
   `{"C": null}`, but the schema accepts only the string `"C"`, stricter than serde. That is deliberate: a
   two-branch `oneOf` would double every unit enum's schema, give OpenAPI and TypeScript clients an awkward
   union, and break the codegen round trip (`enum Color { Red, Green }` would come back as
-  `Variant0(ColorString)` / `Variant1(ColorObject)`). Read from a buffered copy (a flattened field), the
+  `String(ColorString)` / `Object(ColorObject)`). Read from a buffered copy (a flattened field), the
   schema already allows `{"C": null}` (see *Buffered reads*).
 - **Adjacent tag as `{"Name": null}`.** serde_json also reads an adjacent tag `{"t": "A"}` as `{"t": {"A": null}}`,
   but outside a buffered copy the schema accepts only the string, stricter than serde for the same reasons as
