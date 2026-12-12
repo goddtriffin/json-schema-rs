@@ -606,7 +606,8 @@ fn debug_of_a_shallow_model_matches_the_derived_format() {
         minimum: None, maximum: None, exclusive_minimum: None, exclusive_maximum: None, \
         multiple_of: None, min_length: None, max_length: None, pattern: None, format: None, \
         default_value: None, deprecated: None, examples: None, all_of: None, any_of: None, \
-        one_of: None, extensions: {\"x\": String(\"y\")}, dialect_settings: None })"
+        one_of: None, extensions: {\"x\": String(\"y\")}, dialect_settings: None, \
+        openapi: None })"
         .to_string();
     let mut schema: JsonSchema = JsonSchema {
         title: Some("t".to_string()),

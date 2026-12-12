@@ -176,6 +176,7 @@ fn detach(schema: &mut JsonSchema, sink: &mut impl FnMut(Detached)) {
         one_of,
         extensions,
         dialect_settings: _,
+        openapi: _,
     } = schema;
     let is_object = |schema: &Schema| matches!(schema, Schema::Object(_));
     let maps = [
@@ -287,6 +288,7 @@ fn clone_with(
         one_of,
         extensions,
         dialect_settings,
+        openapi,
     } = schema;
     let map = |map: &BTreeMap<String, Schema>| -> BTreeMap<String, Schema> {
         map.iter()
@@ -334,6 +336,7 @@ fn clone_with(
             .map(|(key, data)| (key.clone(), value(data)))
             .collect(),
         dialect_settings: *dialect_settings,
+        openapi: openapi.clone(),
     }
 }
 
@@ -486,6 +489,7 @@ fn fields_eq<'a>(
         one_of,
         extensions,
         dialect_settings,
+        openapi,
     } = a;
     *schema == b.schema
         && *id == b.id
@@ -509,6 +513,7 @@ fn fields_eq<'a>(
         && *format == b.format
         && *deprecated == b.deprecated
         && *dialect_settings == b.dialect_settings
+        && *openapi == b.openapi
         && options_eq(enum_values.as_ref(), b.enum_values.as_ref(), |a, b| {
             value_lists_eq(a, b, value_eq)
         })
@@ -695,6 +700,7 @@ impl fmt::Debug for JsonSchema {
             one_of,
             extensions,
             dialect_settings,
+            openapi,
         } = self;
         f.debug_struct("JsonSchema")
             .field("schema", schema)
@@ -732,6 +738,7 @@ impl fmt::Debug for JsonSchema {
             .field("one_of", one_of)
             .field("extensions", &DebugExtensions(extensions))
             .field("dialect_settings", dialect_settings)
+            .field("openapi", openapi)
             .finish()
     }
 }
@@ -827,6 +834,7 @@ impl Serialize for JsonSchema {
             one_of,
             extensions,
             dialect_settings: _,
+            openapi: _,
         } = self;
         let mut map: S::SerializeMap = serializer.serialize_map(None)?;
         let defs: Option<&BTreeMap<String, Schema>> = defs.as_ref().filter(|m| !m.is_empty());

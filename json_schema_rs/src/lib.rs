@@ -73,7 +73,7 @@ pub use json_schema::{
     ContentMode, DereferenceError, Dialect, DialectSettings, DialectWarning, ExclusiveBounds,
     FileRetriever, FormatMode, InputFormat, IntegerSemantics, JsonSchema, JsonSchemaParseError,
     JsonSchemaParseErrors, JsonSchemaParseResult, JsonSchemaSettings, JsonSchemaSettingsBuilder,
-    JsonType, Keyword, MetaschemaCheck, NullableRef, OfflineRetriever, OpenApiError,
+    JsonType, Keyword, MetaschemaCheck, NullableRef, OfflineRetriever, OpenApiError, OpenApiSource,
     OperationSchemas, RefSiblings, Registry, RegistryBuilder, RegistryError, RegistryErrors,
     Resolved, ResolvedDialect, Retrieve, RetrieveError, SCHEMA_NESTING_LIMIT, Schema, SchemaRef,
     Scope, SpecVersion, SubschemaPosition, TypeSet, UnknownFormats, UnknownJsonType, UnknownRef,

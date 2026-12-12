@@ -406,8 +406,18 @@ validation and codegen then see only JSON Schema.
 - **3.0 integers.** 3.0 sets `integer_semantics = Numeric` unless the caller set it, so `1.0` is an
   integer as in draft 6+ and in most OpenAPI tools. Whether a 3.0 integer should reject `1.0` is
   [#670](https://github.com/goddtriffin/json-schema-rs/issues/670).
-- **Only the root document.** A document the registry loads, and a CLI `--resource`, is always read as
-  JSON Schema: the setting describes the input file, not what it refers to.
+- **Loaded OpenAPI documents.** Under a root read from OpenAPI, a document a `$ref` loads whose root has a
+  string `openapi` field (`common.yaml#/components/schemas/Error`) is read as OpenAPI too, in place: its
+  `components/schemas` get the root's rewrite (3.0 `nullable`, `openapi_nullable_ref`, references to its own
+  URI and `discriminator` names) but stay where they are, so every pointer into the file still names what it
+  named, and its root gets the `$schema` of its own `openapi` version (a 3.1 file under a 3.0 root is Draft
+  2020-12). Strict parsing accepts the OpenAPI Object's fields (`info`, `paths`, `components`, `x-*`, ...) at
+  its root. The OpenAPI specs say a Reference Object's target is read as a Schema Object of the target
+  document's version (OAS 3.0.3 §4.7.24, OAS 3.1.0 §4.8.24), so plain JSON Schema would misread `nullable`.
+  The root carries the trigger (`JsonSchema::openapi`, set by parsing), so a JSON Schema root never reads a
+  loaded file as OpenAPI, and a loaded file without `openapi` stays JSON Schema. Not covered: a CLI
+  `--resource` (parsed before the root, as JSON Schema) and operation schemas of a loaded file (only its
+  components are read; a Reference Object to another file under `paths` is still skipped).
 - **Operation schemas (opt-in).** `openapi_operation_schemas = Included` (`--jss-openapi-operation-schemas
   included`, macro `openapi_operation_schemas = Included`) also hoists every inline schema under `paths`
   into the container, so each becomes a type. The default `Ignored` reads only `components/schemas`, as
@@ -473,8 +483,14 @@ validation and codegen then see only JSON Schema.
 - **Error locations.** Parse errors (unknown fields, invalid keyword values, depth, metaschema) point into
   the OpenAPI document: `/components/schemas/Pet/...` and, for operation schemas,
   `/paths/~1pets/post/requestBody/content/application~1json/schema/...`. Inside a schema wrapped by
-  `openapi_nullable_ref` the location has an extra `/anyOf/0`. Validation errors' schema locations still
-  name the rewritten document (`/definitions/Pet/...`); mapping those would touch the validator.
+  `openapi_nullable_ref` the location has an extra `/anyOf/0`. Validation errors' `absoluteKeywordLocation`
+  names the same places (`api.yaml#/components/schemas/Pet/properties/name/type`, not
+  `#/definitions/Pet/...`): the parsed root keeps the conversion's origins (`JsonSchema::openapi`, not
+  serialized) and the compiler maps each reference target's canonical URI through them, once, at compile
+  time; validation itself is unchanged. A component with its own `$id` keeps its resource's URI. The
+  `keywordLocation` (evaluation path) still follows the converted root (`/allOf/0/$ref/...`), and registry
+  errors (an unresolvable `$ref`) still name the converted document; self-validating generated types embed
+  the converted document, so their errors name it too.
 
 ### $id
 
@@ -780,7 +796,8 @@ builder, then the `Retrieve`r.
   reaches it.
 - **Draft of a loaded document.** It is parsed with the builder's settings; without `$schema` it takes the
   referencing resource's draft.
-  It is always read as JSON Schema, even when the root was OpenAPI ([OpenAPI input](#openapi-input)).
+  It is read as JSON Schema, except an OpenAPI document under a root read from OpenAPI
+  ([OpenAPI input](#openapi-input)).
 - **Parsed from the owned `Value`, never a copy.** A given document is moved out of the builder (each URI is
   fetched once). With a copy, the given value, the copy and the parsed model were alive at once, which
   measurably raised peak memory on schemas with many loaded documents
