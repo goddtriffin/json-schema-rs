@@ -12,9 +12,9 @@ pub type CodeGenResult<T> = Result<T, CodeGenError>;
 ///
 /// Every schema the registry accepts gets a type: an unsatisfiable one (conflicting `allOf`
 /// branches, an empty `anyOf`, `"type": []`) becomes a type with no values. The errors are
-/// input schemas that were not parsed and hold keyword values their draft does not allow,
 /// `$ref` registries that cannot be built (an unresolved reference, a duplicate `$id`, ...),
-/// subschemas kept raw by the schema model that do not parse, schemas that cannot be embedded
+/// subschemas kept raw by the schema model that do not parse, input schemas that were not
+/// parsed and hold keyword values their draft does not allow, schemas that cannot be embedded
 /// for self-validating types, settings that cannot be applied, `enum` / `const` numbers no Rust
 /// literal holds exactly (with `arbitrary-precision`), and I/O failures.
 #[derive(Debug)]

@@ -4162,9 +4162,18 @@ fn raw_pattern_non_string_fails_to_compile() {
     raw_shape_error(r#"{"not":{"pattern":5}}"#, "pattern", "a string");
 }
 
+/// The registry reads `$ref` to resolve it, so it refuses the wrong type before compiling.
 #[test]
-fn raw_ref_non_string_fails_to_compile() {
-    raw_shape_error(r#"{"not":{"$ref":5}}"#, "$ref", "a string");
+fn raw_ref_non_string_fails_to_build_the_registry() {
+    let expected: Result<(), RegistryErrors> =
+        Err(RegistryErrors::new(RegistryError::InvalidKeywordValue {
+            location: "/not".to_string(),
+            keyword: "$ref".to_string(),
+            expected: "a string",
+        }));
+    let actual: Result<(), RegistryErrors> =
+        Registry::new(&unchecked(r#"{"not":{"$ref":5}}"#)).map(|_| ());
+    assert_eq!(expected, actual);
 }
 
 #[test]

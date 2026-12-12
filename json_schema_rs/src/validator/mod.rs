@@ -355,15 +355,40 @@ mod tests {
         )))
     }
 
+    /// A keyword the registry reads (an identifier, `$schema`, an anchor) of the wrong type: a
+    /// registry error, raised before compiling.
+    fn invalid_read_keyword(
+        location: &str,
+        keyword: &str,
+        expected: &'static str,
+    ) -> ValidateError {
+        ValidateError::Schema(SchemaError::Registry(RegistryErrors::new(
+            RegistryError::InvalidKeywordValue {
+                location: location.to_string(),
+                keyword: keyword.to_string(),
+                expected,
+            },
+        )))
+    }
+
     /// Every keyword the validator reads raw and no assertion or applicator uses (identifiers,
     /// anchors, annotations) is checked against the type its draft's metaschema gives it, as the
-    /// keywords the model holds are when parsed: `null` and any other wrong type are a compile
-    /// error, in every draft that defines the keyword, at the root and under `not`.
+    /// keywords the model holds are when parsed: `null` and any other wrong type are an error, in
+    /// every draft that defines the keyword, at the root and under `not`. The registry reports
+    /// the keywords it reads, the compiler the others.
     #[test]
     fn a_raw_annotation_or_identifier_of_the_wrong_type_is_refused() {
         const STRING: &str = "a string";
         const BOOLEAN: &str = "a boolean";
         const SCHEMAS: &str = "an object whose values are schemas";
+        const READ_BY_REGISTRY: [&str; 6] = [
+            "id",
+            "$id",
+            "$schema",
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+        ];
         // (keyword, drafts defining it, a wrong value besides `null`, the shape it needs).
         let cases: [(&str, &[&str], &str, &'static str); 17] = [
             ("id", &[DRAFT4], "5", STRING),
@@ -426,12 +451,15 @@ mod tests {
                         root_and_under_not(draft, &format!(r#""{keyword}":{value}"#));
                     // Read straight through serde, the model keeps the value as written; a
                     // second `$schema` at the root is a repeated key, which serde refuses.
+                    let error = if READ_BY_REGISTRY.contains(&keyword) {
+                        invalid_read_keyword
+                    } else {
+                        invalid_keyword
+                    };
                     let at_root: Option<Result<(), ValidateError>> =
-                        (keyword != "$schema").then(|| Err(invalid_keyword("", keyword, shape)));
-                    let expected: [Option<Result<(), ValidateError>>; 2] = [
-                        at_root,
-                        Some(Err(invalid_keyword("/anyOf/0/not", keyword, shape))),
-                    ];
+                        (keyword != "$schema").then(|| Err(error("", keyword, shape)));
+                    let expected: [Option<Result<(), ValidateError>>; 2] =
+                        [at_root, Some(Err(error("/anyOf/0/not", keyword, shape)))];
                     assert_eq!(expected, actual, "{draft} {keyword}: {value}");
                 }
             }
@@ -527,7 +555,7 @@ mod tests {
                 "https://json-schema.org/draft/2020-12/vocab/validation": true
             }
         });
-        let verdict = |keywords: &str| -> Result<(), CompileErrors> {
+        let verdict = |keywords: &str| -> Result<(), SchemaError> {
             let schema: Schema = serde_json::from_str(&format!(
                 r#"{{"$schema":"https://example.com/meta",{keywords}}}"#
             ))
@@ -535,18 +563,23 @@ mod tests {
             let registry: Registry<'_> = Registry::builder()
                 .document("https://example.com/meta", metaschema.clone())
                 .build(&schema)
-                .expect("registry");
-            CompiledSchema::new(&registry).map(|_| ())
+                .map_err(SchemaError::Registry)?;
+            CompiledSchema::new(&registry)
+                .map(|_| ())
+                .map_err(SchemaError::Compile)
         };
-        let expected: [Result<(), CompileErrors>; 2] = [
+        // `$anchor` is core, so the registry reads it and refuses the wrong type.
+        let expected: [Result<(), SchemaError>; 2] = [
             Ok(()),
-            Err(CompileErrors::new(CompileError::InvalidKeywordValue {
-                location: String::new(),
-                keyword: "$anchor".to_string(),
-                expected: "a string",
-            })),
+            Err(SchemaError::Registry(RegistryErrors::new(
+                RegistryError::InvalidKeywordValue {
+                    location: String::new(),
+                    keyword: "$anchor".to_string(),
+                    expected: "a string",
+                },
+            ))),
         ];
-        let actual: [Result<(), CompileErrors>; 2] = [
+        let actual: [Result<(), SchemaError>; 2] = [
             verdict(r#""readOnly":5,"writeOnly":null,"contentSchema":5,"contentMediaType":5"#),
             verdict(r#""readOnly":5,"$anchor":5"#),
         ];
