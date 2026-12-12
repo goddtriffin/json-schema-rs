@@ -935,7 +935,15 @@ returns it unchanged.
   `allOf`, deduplicating `anyOf` / `oneOf` branches and dropping `allOf: [true]`, which shift indices.
 - **Annotations are kept.** `items: true`, `additionalProperties: {}` and `true` property entries accept
   everything but mark items and properties evaluated for `unevaluated*` and appear in output formats, so they
-  stay (`{}` written as `true`).
+  stay (`{}` written as `true`). An empty `patternProperties` or `dependentSchemas` applies to no member and
+  annotates no name, so it goes, as an empty `properties` does.
+- **`contentSchema` is left as written.** Its value is the annotation it produces
+  ([2020-12 validation §8.5](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-8.5)), so
+  rewriting inside it would change an annotation (`{}` would become `true`).
+- **`enum` values are equal as the validator compares them** (`json_equal`: `1` equals `1.0`, nested values
+  included). Of equal values the shortest spelling is kept, then the first by JSON text, so the result does
+  not depend on the order they are written in. A value with no equal neighbour keeps its spelling
+  (`{"enum": [1.0]}` stays `{"const": 1.0}`): normalising number spelling in `const` and `enum` is left out.
 - **Errors may name another keyword** (`const` for a one-value `enum`, `exclusiveMinimum` for a dropped
   `minimum`): the verdict is the contract, not the error text.
 - **Not offered: a value-set algebra** like jsonschema-rs's experimental `canonical` module (intersections,
