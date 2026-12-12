@@ -2572,6 +2572,15 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
 - **`items` with a leaf schema swaps the loops**: each keyword once over every item, so the dispatch leaves
   the per-item loop. Safe because a leaf's keywords only assert, so order changes no verdict; a failure in
   collect mode falls back to the per-item path for its errors. `type` is one bit test against the type set.
+- **Array leaves**: a node whose keywords are leaf keywords, `minItems`, `maxItems` and an `items` with a leaf
+  schema (no `unevaluatedItems`) is decided by the same leaf function when a `properties`,
+  `additionalProperties` or `items` loop meets it as a child: arrays of numbers or strings skip the node's
+  dispatch and location frame. It reads two instance levels, so it is taken only where the items still sit
+  below the depth limit. In place (`allOf`, `$ref`) it is evaluated in full, since there its `items` annotates
+  for `unevaluatedItems`. Rejected: deciding it in the general node path too, which won on arrays but cost
+  small objects about 5% (a wider check on every node). Also rejected: deciding an `if` whose first keyword
+  is a `required` the object lacks without entering it; circleci, whose job types are such an `if` chain,
+  did not move, as entering a failing condition was a small share of its time.
 - **Name lookup is a head table** (`validator/name_index.rs`): sorted names with their length and first and
   last eight bytes in parallel arrays, an open-addressed index over the heads for longer lists, a linear head
   scan for short ones. Why: binary search or a merge walk over sorted names cost a `memcmp` call and a

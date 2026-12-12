@@ -4441,6 +4441,145 @@ fn no_additional_properties_unsorted_maps_give_the_same_errors() {
     assert_eq!(expected, actual);
 }
 
+// --- Array leaves: arrays of leaves decided in one leaf check ---
+
+/// `schema` with its `list` property an array leaf, and the same with `uniqueItems`, which no
+/// array leaf holds: the general path. Every instance below has unique items, so the two agree
+/// unless the leaf check does.
+fn array_leaf_pair(list: &str) -> (String, String) {
+    let unique: String = format!("{},\"uniqueItems\":true}}", &list[..list.len() - 1]);
+    (list.to_owned(), unique)
+}
+
+#[test]
+fn array_leaf_matches_general_path_in_every_draft() {
+    let list: &str = r#"{"items":{"type":"integer","minimum":0},"minItems":1,"maxItems":3}"#;
+    let (leaf, general) = array_leaf_pair(list);
+    let instances: Vec<Value> = vec![
+        json!({"list": [1, 2]}),
+        json!({"list": []}),
+        json!({"list": [1, 2, 3, 4]}),
+        json!({"list": [-1, "x", 2.5]}),
+        json!({"list": "not an array"}),
+        json!({"list": [[1], {"a": 1}]}),
+        json!({}),
+    ];
+    let versions: [SpecVersion; 5] = [
+        SpecVersion::Draft04,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+    for version in versions {
+        let leaf: JsonSchema =
+            schema_in(&format!(r#"{{"properties":{{"list":{leaf}}}}}"#), version);
+        let general: JsonSchema = schema_in(
+            &format!(r#"{{"properties":{{"list":{general}}}}}"#),
+            version,
+        );
+        let (leaf, general): (CompiledSchema, CompiledSchema) = (compile(&leaf), compile(&general));
+        for instance in &instances {
+            let expected: (ValidationResult, bool) =
+                (general.validate(instance), general.is_valid(instance));
+            let actual: (ValidationResult, bool) =
+                (leaf.validate(instance), leaf.is_valid(instance));
+            assert_eq!(expected, actual, "{version:?} on {instance}");
+        }
+    }
+}
+
+#[test]
+fn array_leaf_in_items_matches_general_path() {
+    let (leaf, general) = array_leaf_pair(r#"{"items":{"enum":["a","b"]},"maxItems":2}"#);
+    let leaf: CompiledSchema = compile(&schema(&format!(r#"{{"items":{leaf}}}"#)));
+    let general: CompiledSchema = compile(&schema(&format!(r#"{{"items":{general}}}"#)));
+    let instances: Vec<Value> = vec![
+        json!([["a"], ["a", "b"], []]),
+        json!([["a"], ["c"], ["a", "b", "c"], "x"]),
+    ];
+    for instance in &instances {
+        let expected: (ValidationResult, bool) =
+            (general.validate(instance), general.is_valid(instance));
+        let actual: (ValidationResult, bool) = (leaf.validate(instance), leaf.is_valid(instance));
+        assert_eq!(expected, actual, "on {instance}");
+    }
+}
+
+#[test]
+fn array_leaf_under_unevaluated_items_keeps_annotations() {
+    // The `allOf` branch is an array leaf; evaluated in place, its `items` still annotates
+    // the items it passed, and a branch that fails annotates none.
+    let schema: JsonSchema =
+        schema(r#"{"allOf":[{"items":{"type":"integer"}}],"unevaluatedItems":false}"#);
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<ValidationResult> = vec![
+        Ok(()),
+        Err(vec![
+            expected_integer("/1", "/allOf/0/items/type", "string"),
+            false_schema("/0", "/unevaluatedItems"),
+            false_schema("/1", "/unevaluatedItems"),
+        ]),
+    ];
+    let actual: Vec<ValidationResult> = vec![
+        compiled.validate(&json!([1, 2])),
+        compiled.validate(&json!([1, "x"])),
+    ];
+    assert_eq!(expected, actual);
+}
+
+/// `levels` objects nested under `next`, the innermost holding `list`.
+fn nested_lists(levels: usize, list: &Value) -> Value {
+    let mut value: Value = json!({"list": list});
+    for _ in 1..levels {
+        value = json!({"next": value});
+    }
+    value
+}
+
+#[test]
+fn array_leaf_matches_general_path_at_the_depth_limit() {
+    let (leaf, general) = array_leaf_pair(r#"{"items":{"type":"integer"}}"#);
+    // Each object level costs two evaluation levels; the root reaches `a` through one `$ref`
+    // or two, so `list` lands on either parity, the last level below the limit included.
+    let recursive = |list: &str, root: &str| -> CompiledSchema {
+        let a: String =
+            format!(r##"{{"properties":{{"next":{{"$ref":"#/$defs/a"}},"list":{list}}}}}"##);
+        let defs: String = format!(r##"{{"a":{a},"b":{{"$ref":"#/$defs/a"}}}}"##);
+        compile(&schema(&format!(
+            r##"{{"$defs":{defs},"$ref":"#/$defs/{root}"}}"##
+        )))
+    };
+    let is_depth = |result: &ValidationResult| -> bool {
+        let depth: ValidationErrorKind =
+            ValidationErrorKind::DepthLimitExceeded { limit: DEPTH_LIMIT };
+        result
+            .as_ref()
+            .is_err_and(|errors| errors.iter().any(|error| error.kind == depth))
+    };
+    let lists: [Value; 3] = [json!([1]), json!([]), json!(["x"])];
+    for root in ["a", "b"] {
+        let leaf: CompiledSchema = recursive(&leaf, root);
+        let general: CompiledSchema = recursive(&general, root);
+        let mut too_deep: bool = false;
+        for levels in 1..=DEPTH_LIMIT / 2 + 2 {
+            for list in &lists {
+                let instance: Value = nested_lists(levels, list);
+                let expected: (ValidationResult, bool) =
+                    (general.validate(&instance), general.is_valid(&instance));
+                let actual: (ValidationResult, bool) =
+                    (leaf.validate(&instance), leaf.is_valid(&instance));
+                too_deep |= is_depth(&expected.0);
+                assert_eq!(expected, actual, "via {root}, {levels} levels, list {list}");
+            }
+        }
+        assert!(
+            too_deep,
+            "via {root}, the deepest instances pass the depth limit"
+        );
+    }
+}
+
 // --- Fast paths of string keywords ---
 
 #[test]

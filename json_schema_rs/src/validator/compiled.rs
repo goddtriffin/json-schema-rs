@@ -477,6 +477,13 @@ pub(crate) struct Node {
     /// node with a `pattern` that may exceed the memory limit (see [`Pattern::is_match`]) is
     /// not a leaf.
     pub(crate) leaf: bool,
+    /// How many levels of the instance a leaf check of the node reads: 1 for a [`Node::leaf`];
+    /// 2 for an array leaf, whose keywords are leaf keywords, `minItems`, `maxItems` and an
+    /// `items` whose schema is a leaf; 0 otherwise. Callers that decide a child before
+    /// evaluating it take an array leaf as a leaf too: its items sit one level deeper, so it is
+    /// decided only where they stay below the depth limit. [`CompiledSchema::eval`] takes only
+    /// a plain leaf, since there `items` may have to annotate the items it evaluated.
+    pub(crate) leaf_levels: u8,
 }
 
 /// How a property or item applicator sees an object's members: the names `properties` lists
@@ -850,6 +857,35 @@ impl Keyword {
                 | Keyword::UserFormat(_)
                 | Keyword::Custom(_)
         )
+    }
+}
+
+/// Marks each node that is a leaf through an array of leaves (see [`Node::leaf_levels`]): its
+/// keywords are leaf keywords, `minItems`, `maxItems` and an `items` whose schema is a plain
+/// leaf, so a leaf check reads at most two levels of the instance.
+fn mark_array_leaves(nodes: &mut [Node]) {
+    let marked: Vec<usize> = (0..nodes.len())
+        .filter(|&index| {
+            let node: &Node = &nodes[index];
+            let mut has_items: bool = false;
+            let all: bool = !node.leaf
+                && !node.has_unevaluated
+                && node.keywords.iter().all(|keyword| match keyword {
+                    Keyword::MinItems(_) | Keyword::MaxItems(_) => true,
+                    Keyword::Items { node: items, .. } => {
+                        has_items = true;
+                        nodes[items.index()].leaf
+                    }
+                    // A `pattern` that may exceed the memory limit is no leaf keyword, and one
+                    // on an array asserts nothing.
+                    Keyword::Pattern(_) => false,
+                    keyword => keyword.is_leaf(),
+                });
+            all && has_items
+        })
+        .collect();
+    for index in marked {
+        nodes[index].leaf_levels = 2;
     }
 }
 
@@ -2176,7 +2212,8 @@ impl<'r, 'a> Compiler<'r, 'a> {
             return Err(errors);
         }
         inspect(&self);
-        let nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
+        let mut nodes: Box<[Node]> = self.nodes.into_iter().flatten().collect();
+        mark_array_leaves(&mut nodes);
         let mut compiled: CompiledSchema = CompiledSchema {
             nodes,
             root,
@@ -2341,6 +2378,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 scope,
                 has_unevaluated: false,
                 leaf: !b,
+                leaf_levels: u8::from(!b),
             };
         }
         let dialect: Dialect = self.registry.dialect(scope);
@@ -2395,6 +2433,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             scope,
             has_unevaluated,
             leaf,
+            leaf_levels: u8::from(leaf),
         }
     }
 
@@ -3713,6 +3752,48 @@ mod tests {
             if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
                 for (name, node) in compiled.property_table(*id).iter() {
                     actual.push((name.to_owned(), compiled.node(node).leaf));
+                }
+            }
+        }
+        actual.sort();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn array_leaves_are_arrays_of_leaves_read_two_levels_deep() {
+        let compiled: CompiledSchema = compile(&json!({
+            "properties": {
+                "name": {"type": "string"},
+                "ints": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
+                "bare": {"items": {"enum": ["a", "b"]}},
+                "any": {"items": true},
+                "nested": {"items": {"items": {"type": "integer"}}},
+                "patterned": {"items": {"type": "string"}, "pattern": "^a"},
+                "unique": {"items": {"type": "integer"}, "uniqueItems": true},
+                "unevaluated": {"items": {"type": "integer"}, "unevaluatedItems": false},
+                "tuple": {"prefixItems": [{"type": "integer"}], "items": {"type": "string"}},
+                "sized": {"minItems": 1},
+            },
+        }));
+        let mut expected: Vec<(String, u8)> = vec![
+            ("any".to_owned(), 0),
+            ("bare".to_owned(), 2),
+            ("ints".to_owned(), 2),
+            ("name".to_owned(), 1),
+            ("nested".to_owned(), 0),
+            ("patterned".to_owned(), 0),
+            ("sized".to_owned(), 0),
+            ("tuple".to_owned(), 0),
+            ("unevaluated".to_owned(), 0),
+            ("unique".to_owned(), 0),
+        ];
+        expected.sort();
+        let root: &Node = compiled.node(compiled.root);
+        let mut actual: Vec<(String, u8)> = Vec::new();
+        for keyword in &root.keywords {
+            if let Keyword::Properties(id) | Keyword::ClosedProperties(id) = keyword {
+                for (name, node) in compiled.property_table(*id).iter() {
+                    actual.push((name.to_owned(), compiled.node(node).leaf_levels));
                 }
             }
         }
