@@ -1729,6 +1729,8 @@ impl<'r> Builder<'_, 'r> {
         annotations: Annotations,
     ) -> CodeGenResult<TypeNode> {
         let mut fields: Vec<Field> = Vec::new();
+        // Once per object, not per property: it scans every conjunct (n `allOf` branches).
+        let parent: String = parent_name(flat, context, self.settings.root_name.as_deref());
         for (key, property) in &facts.properties {
             if property.forbidden {
                 continue;
@@ -1746,11 +1748,7 @@ impl<'r> Builder<'_, 'r> {
                         schema_index: self.schema_index,
                         origin: pointer,
                         key_name: Some(key.clone()),
-                        parent: Some(parent_name(
-                            flat,
-                            context,
-                            self.settings.root_name.as_deref(),
-                        )),
+                        parent: Some(parent.clone()),
                         is_root: false,
                     },
                 )?
@@ -2008,6 +2006,7 @@ impl<'r> Builder<'_, 'r> {
         let mut variants: Vec<Variant> = Vec::new();
         let mut combined_done: bool = false;
         let labels: Vec<String> = variant_labels(&base_name, &live, &string_values);
+        let parent: String = parent_name(flat, context, self.settings.root_name.as_deref());
         for (((i, branch), strings), label) in live.into_iter().zip(string_values).zip(labels) {
             if string_branches >= 2 && strings.is_some() {
                 if combined_done {
@@ -2024,11 +2023,7 @@ impl<'r> Builder<'_, 'r> {
                         schema_index: self.schema_index,
                         origin: branch.pointer.clone(),
                         key_name: Some(format!("{base_name}_Variant{i}")),
-                        parent: Some(parent_name(
-                            flat,
-                            context,
-                            self.settings.root_name.as_deref(),
-                        )),
+                        parent: Some(parent.clone()),
                         is_root: false,
                     },
                 );
@@ -2057,11 +2052,7 @@ impl<'r> Builder<'_, 'r> {
                     schema_index: self.schema_index,
                     origin,
                     key_name: Some(format!("{base_name}_{label}")),
-                    parent: Some(parent_name(
-                        flat,
-                        context,
-                        self.settings.root_name.as_deref(),
-                    )),
+                    parent: Some(parent.clone()),
                     is_root: false,
                 },
             )?;
@@ -2380,6 +2371,22 @@ fn variant_labels(
         .iter()
         .map(|(_, c)| c.schema.type_.and_then(TypeSet::single))
         .collect();
+    // How many branches require each key, and have each single type: counted once, so naming
+    // n branches takes linear time, not a scan of every other branch per branch.
+    let mut requiring: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (at, keys) in required.iter().enumerate() {
+        for key in *keys {
+            let (count, last) = requiring.entry(key.as_str()).or_insert((0, usize::MAX));
+            if *last != at {
+                *count += 1;
+                *last = at;
+            }
+        }
+    }
+    let mut typed: HashMap<JsonType, usize> = HashMap::new();
+    for ty in single_type.iter().flatten() {
+        *typed.entry(*ty).or_insert(0) += 1;
+    }
     live.iter()
         .enumerate()
         .map(|(at, (index, _))| {
@@ -2391,20 +2398,13 @@ fn variant_labels(
                 return value.clone();
             }
             let own_required = required[at].iter().find(|key| {
-                key.chars().any(char::is_alphanumeric)
-                    && required
-                        .iter()
-                        .enumerate()
-                        .all(|(other, keys)| other == at || !keys.contains(key))
+                key.chars().any(char::is_alphanumeric) && requiring[key.as_str()].0 == 1
             });
             if let Some(key) = own_required {
                 return key.clone();
             }
             if let Some(ty) = single_type[at]
-                && single_type
-                    .iter()
-                    .enumerate()
-                    .all(|(other, t)| other == at || *t != Some(ty))
+                && typed[&ty] == 1
             {
                 return ty.as_str().to_string();
             }
@@ -2797,10 +2797,14 @@ impl<'r> Facts<'r> {
                 let Some(values) = values else { continue };
                 enum_values = Some(match enum_values {
                     None => dedup_values(values),
-                    Some(existing) => existing
-                        .into_iter()
-                        .filter(|v| values.iter().any(|w| number::json_equal(v, w)))
-                        .collect(),
+                    Some(existing) => {
+                        let allowed: HashSet<number::JsonEqKey<'_, Value>> =
+                            values.iter().map(number::JsonEqKey).collect();
+                        existing
+                            .into_iter()
+                            .filter(|v| allowed.contains(&number::JsonEqKey(v)))
+                            .collect()
+                    }
                 });
             }
             facts.lower = tighter(facts.lower.take(), s.minimum.clone(), Ordering::Greater);
@@ -3115,15 +3119,21 @@ fn split_null(values: Vec<Value>) -> (bool, Vec<Value>) {
     )
 }
 
-/// Removes values equal (by JSON Schema equality) to an earlier one.
+/// Removes values equal (by JSON Schema equality) to an earlier one. Hashed, so an `enum` of
+/// many values dedupes in linear time.
 fn dedup_values(values: Vec<Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(values.len());
-    for v in values {
-        if !out.iter().any(|w| number::json_equal(w, &v)) {
-            out.push(v);
-        }
-    }
-    out
+    let keep: Vec<bool> = {
+        let mut seen: HashSet<number::JsonEqKey<'_, Value>> = HashSet::with_capacity(values.len());
+        values
+            .iter()
+            .map(|v| seen.insert(number::JsonEqKey(v)))
+            .collect()
+    };
+    values
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(v, keep)| keep.then_some(v))
+        .collect()
 }
 
 /// The enum of `values` (an `enum` / `const`, without `null`), once every number in them

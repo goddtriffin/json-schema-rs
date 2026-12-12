@@ -3054,6 +3054,10 @@ on traversal order.
   items apart (two `Item`s under one parent). Why: numeric suffixes say nothing about a type and renumber when a
   branch is added, churning vendored diffs; a parent always exists and is stable.
 - **What still clashes is suffixed on every member** (`Item0`, `Item1`), never dropped or aliased.
+- **Clashes are found by grouping, not by comparing pairs.** Items are grouped by wanted name, then by module;
+  only the first item of each module is compared with the other modules, and a suffix is checked against the
+  modules already holding it. Comparing every pair was quadratic in the items wanting one name (thousands of
+  `Item`s took a minute); grouping gives the same names in time close to linear.
 - **Union variants are named by what tells the branch apart**: its single string value (`const` or one-value
   `enum`), a property only it requires, a JSON type only it has, else its position. These survive reordering
   better than positions.
