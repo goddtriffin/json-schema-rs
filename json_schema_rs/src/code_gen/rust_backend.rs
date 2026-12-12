@@ -3364,8 +3364,9 @@ fn external_base(path: &str) -> String {
 }
 
 /// The variant name for a union branch: its title, the named type a `$ref` points to, the
-/// last segment of a user's type, the JSON kind of an unnamed type (`String`, `Array`, ...), else
-/// `Variant{i}`.
+/// last segment of a user's type, the JSON kind of an unnamed type (`String`, `Array`, ...), what
+/// tells the branch apart ([`type_graph::Variant::label`]: `Key` for a branch alone in requiring
+/// `key`), else `Variant{i}`.
 fn variant_base(graph: &TypeGraph, plan: &Plan, union: &UnionNode, index: usize) -> String {
     let variant = &union.variants[index];
     if let Some(ref title) = variant.title {
@@ -3392,7 +3393,15 @@ fn variant_base(graph: &TypeGraph, plan: &Plan, union: &UnionNode, index: usize)
         TypeNode::Object(_) if union.kind == UnionKind::TypeArray => Some("Object"),
         _ => None,
     };
-    kind.map_or_else(|| format!("Variant{index}"), str::to_string)
+    if let Some(kind) = kind {
+        return kind.to_string();
+    }
+    variant
+        .label
+        .as_deref()
+        .map(sanitize_struct_name)
+        .filter(|name| name.chars().any(char::is_alphanumeric))
+        .unwrap_or_else(|| format!("Variant{index}"))
 }
 
 /// The `deserialize_tagged!` call of a union `discriminator_tag` tags: one arm per variant, its tag
@@ -6556,11 +6565,11 @@ pub struct ShapeSide {
 #[serde(untagged)]
 #[json_schema(one_of)]
 pub enum Shape {
-    Variant0(ShapeRadius),
-    Variant1(ShapeSide),
+    Radius(ShapeRadius),
+    Side(ShapeSide),
 }
 
-json_schema_rs::deserialize_untagged!(Shape { Variant0(ShapeRadius), Variant1(ShapeSide) });
+json_schema_rs::deserialize_untagged!(Shape { Radius(ShapeRadius), Side(ShapeSide) });
 
 json_schema_rs::flattened!(Shape);
 
@@ -6647,10 +6656,10 @@ pub struct FooObject {
 #[serde(untagged)]
 pub enum FooAnyOf {
     String(String),
-    Variant1(FooObject),
+    Object(FooObject),
 }
 
-json_schema_rs::deserialize_untagged!(FooAnyOf { String(String), Variant1(FooObject) });
+json_schema_rs::deserialize_untagged!(FooAnyOf { String(String), Object(FooObject) });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
 pub struct Root {
@@ -6730,10 +6739,10 @@ pub struct FooObject {
 #[json_schema(one_of)]
 pub enum FooOneOf {
     String(String),
-    Variant1(FooObject),
+    Object(FooObject),
 }
 
-json_schema_rs::deserialize_untagged!(FooOneOf { String(String), Variant1(FooObject) });
+json_schema_rs::deserialize_untagged!(FooOneOf { String(String), Object(FooObject) });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, json_schema_rs_macro::ToJsonSchema)]
 pub struct Root {
@@ -11996,15 +12005,15 @@ json_schema_rs::self_validating!(AuthAnonymous, TYPE_VALIDATORS, 2);
 #[serde(untagged)]
 #[json_schema(one_of)]
 pub enum AuthOneOf {
-    Variant0(AuthKey),
-    Variant1(AuthRole),
-    Variant2(AuthAnonymous),
+    Key(AuthKey),
+    Role(AuthRole),
+    Anonymous(AuthAnonymous),
 }
 
 json_schema_rs::deserialize_union!(AuthOneOf, TYPE_VALIDATORS, OneOf, Some(3), [0, 1, 2], |value| {
-    0 => <AuthKey as Deserialize>::deserialize(value).map(Self::Variant0),
-    1 => <AuthRole as Deserialize>::deserialize(value).map(Self::Variant1),
-    _ => <AuthAnonymous as Deserialize>::deserialize(value).map(Self::Variant2),
+    0 => <AuthKey as Deserialize>::deserialize(value).map(Self::Key),
+    1 => <AuthRole as Deserialize>::deserialize(value).map(Self::Role),
+    _ => <AuthAnonymous as Deserialize>::deserialize(value).map(Self::Anonymous),
 });
 
 json_schema_rs::self_validating!(AuthOneOf, TYPE_VALIDATORS, 3);
@@ -12434,10 +12443,10 @@ pub struct RootObject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, json_schema_rs_macro::ToJsonSchema)]
 #[serde(untagged)]
 pub enum RootAnyOf {
-    Variant0(RootObject),
+    Object(RootObject),
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf { Variant0(RootObject) });
+json_schema_rs::deserialize_untagged!(RootAnyOf { Object(RootObject) });
 
 "#;
         assert_eq!(expected, actual);
@@ -12497,10 +12506,10 @@ pub struct RootObject {
 #[serde(untagged)]
 #[json_schema(one_of)]
 pub enum RootOneOf {
-    Variant0(RootObject),
+    Object(RootObject),
 }
 
-json_schema_rs::deserialize_untagged!(RootOneOf { Variant0(RootObject) });
+json_schema_rs::deserialize_untagged!(RootOneOf { Object(RootObject) });
 
 "#;
         assert_eq!(expected, actual);
@@ -19191,6 +19200,56 @@ pub type Root = Option<Foo>;
         ]
         .iter()
         .flat_map(|value| root_types_of(std::slice::from_ref(value)))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A clashing name takes its parent's own name as a prefix: with `PropertyKeyFirst` the
+    /// parent's key before its title (`FirstConfig`, not `FirstTitleConfig`), and `Root` for the
+    /// root before its title (`RootFirst`, not `ThingFirst`); with `TitleFirst` the title.
+    #[test]
+    fn clash_prefix_follows_the_model_name_source() {
+        let schema: serde_json::Value = serde_json::json!({
+            "title": "Thing",
+            "type": "object",
+            "properties": {
+                "first": {"title": "First Title", "type": "object", "properties": {"config": {"type": "object", "properties": {"a": {"type": "string"}}}}},
+                "second": {"title": "Second Title", "type": "object", "properties": {"config": {"type": "object", "properties": {"b": {"type": "integer"}}}}},
+                "nested": {"type": "object", "properties": {"first": {"type": "object", "properties": {"c": {"type": "boolean"}}}}}
+            }
+        });
+        let expected: Vec<Vec<&str>> = vec![
+            vec![
+                "First",
+                "FirstTitle",
+                "FirstTitleConfig",
+                "Nested",
+                "SecondTitle",
+                "SecondTitleConfig",
+                "Thing",
+            ],
+            vec![
+                "FirstConfig",
+                "Nested",
+                "NestedFirst",
+                "Root",
+                "RootFirst",
+                "Second",
+                "SecondConfig",
+            ],
+        ];
+        let actual: Vec<Vec<String>> = [
+            ModelNameSource::TitleFirst,
+            ModelNameSource::PropertyKeyFirst,
+        ]
+        .into_iter()
+        .map(|source| {
+            let settings: CodeGenSettings = CodeGenSettings::builder()
+                .self_validating(false)
+                .model_name_source(source)
+                .build();
+            item_names(&schema, &settings).1
+        })
         .collect();
         assert_eq!(expected, actual);
     }

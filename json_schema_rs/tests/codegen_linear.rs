@@ -94,7 +94,12 @@ fn same_titles(n: usize) -> Value {
 /// object.
 fn ref_chain(n: usize) -> Value {
     let mut definitions: Map<String, Value> = (0..n)
-        .map(|i| (format!("D{i}"), json!({"$ref": format!("#/$defs/D{}", i + 1)})))
+        .map(|i| {
+            (
+                format!("D{i}"),
+                json!({"$ref": format!("#/$defs/D{}", i + 1)}),
+            )
+        })
         .collect();
     definitions.insert(
         format!("D{n}"),

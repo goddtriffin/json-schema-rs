@@ -133,7 +133,9 @@ impl Drop for Refs<'_> {
     fn drop(&mut self) {
         let mut rest: Option<Rc<Refs<'_>>> = self.rest.take();
         while let Some(link) = rest {
-            rest = Rc::try_unwrap(link).ok().and_then(|mut refs| refs.rest.take());
+            rest = Rc::try_unwrap(link)
+                .ok()
+                .and_then(|mut refs| refs.rest.take());
         }
     }
 }
@@ -1691,6 +1693,7 @@ impl<'r> Builder<'_, 'r> {
                 variants.push(Variant {
                     ty: inner,
                     title: None,
+                    label: None,
                     is_ref: false,
                     branches: Vec::new(),
                     tag_values: Vec::new(),
@@ -1959,7 +1962,7 @@ impl<'r> Builder<'_, 'r> {
     ) -> CodeGenResult<TypeNode> {
         let mut fields: Vec<Field> = Vec::new();
         // Once per object, not per property: it scans every conjunct (n `allOf` branches).
-        let parent: String = parent_name(flat, context, self.settings.root_name.as_deref());
+        let parent: String = parent_name(flat, context, self.settings);
         for (key, property) in &facts.properties {
             if property.forbidden {
                 continue;
@@ -2234,8 +2237,8 @@ impl<'r> Builder<'_, 'r> {
         let base_name: String = base_name(flat, context, self.settings.root_name.as_deref());
         let mut variants: Vec<Variant> = Vec::new();
         let mut combined_done: bool = false;
-        let labels: Vec<String> = variant_labels(&base_name, &live, &string_values);
-        let parent: String = parent_name(flat, context, self.settings.root_name.as_deref());
+        let labels: Vec<Option<String>> = variant_labels(&base_name, &live, &string_values);
+        let parent: String = parent_name(flat, context, self.settings);
         for (((i, branch), strings), label) in live.into_iter().zip(string_values).zip(labels) {
             if string_branches >= 2 && strings.is_some() {
                 if combined_done {
@@ -2259,6 +2262,7 @@ impl<'r> Builder<'_, 'r> {
                 variants.push(Variant {
                     ty,
                     title: None,
+                    label: None,
                     is_ref: false,
                     branches: std::mem::take(&mut merged),
                     tag_values: Vec::new(),
@@ -2280,7 +2284,10 @@ impl<'r> Builder<'_, 'r> {
                 &Context {
                     schema_index: self.schema_index,
                     origin,
-                    key_name: Some(format!("{base_name}_{label}")),
+                    key_name: Some(format!(
+                        "{base_name}_{}",
+                        label.as_deref().unwrap_or(&format!("Variant{i}"))
+                    )),
                     parent: Some(parent.clone()),
                     is_root: false,
                 },
@@ -2289,6 +2296,7 @@ impl<'r> Builder<'_, 'r> {
             variants.push(Variant {
                 ty,
                 title,
+                label,
                 is_ref,
                 branches: Vec::new(),
                 tag_values,
@@ -2579,13 +2587,13 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 /// What each union variant is named after (appended to the union's base name), in order of
 /// preference: the branch's one string (`const`, or a one-value `enum`: `ParserFlow`) unless it
 /// repeats the union's name; a property it requires that no other branch requires
-/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); else its position
-/// (`StepVariant1`).
+/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); else `None`,
+/// and the variant takes its position (`StepVariant1`).
 fn variant_labels(
     base: &str,
     live: &[(usize, Conjunct<'_>)],
     strings: &[Option<Vec<Value>>],
-) -> Vec<String> {
+) -> Vec<Option<String>> {
     let letters = |text: &str| -> String {
         text.chars()
             .filter(char::is_ascii_alphanumeric)
@@ -2618,26 +2626,23 @@ fn variant_labels(
     }
     live.iter()
         .enumerate()
-        .map(|(at, (index, _))| {
+        .map(|(at, _)| {
             // A string that repeats the union's name (`"checkout"` in `checkout`) says nothing.
             if let Some([Value::String(value)]) = strings[at].as_deref()
                 && value.chars().any(char::is_alphanumeric)
                 && letters(value) != letters(base)
             {
-                return value.clone();
+                return Some(value.clone());
             }
             let own_required = required[at].iter().find(|key| {
                 key.chars().any(char::is_alphanumeric) && requiring[key.as_str()].0 == 1
             });
             if let Some(key) = own_required {
-                return key.clone();
+                return Some(key.clone());
             }
-            if let Some(ty) = single_type[at]
-                && typed[&ty] == 1
-            {
-                return ty.as_str().to_string();
-            }
-            format!("Variant{index}")
+            single_type[at]
+                .filter(|ty| typed[ty] == 1)
+                .map(|ty| ty.as_str().to_string())
         })
         .collect()
 }
@@ -2672,24 +2677,32 @@ fn singular(key: &str) -> String {
 }
 
 /// The provisional name of the type `flat` builds, as its children's qualifier (see
-/// [`NameProposal::qualifier`]): in the order its own name is chosen, the `$defs` key, the title,
-/// then the key it is reached under.
-fn parent_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> String {
-    root_name
-        .filter(|_| context.is_root)
-        .map(str::to_string)
-        .or_else(|| {
-            flat.conjuncts
-                .first()
-                .and_then(|c| definition_name(&c.pointer))
-        })
-        .or_else(|| {
-            flat.annotation_sources()
-                .into_iter()
-                .find_map(|c| non_empty(c.schema.title.as_deref()))
-        })
-        .or_else(|| context.key_name.clone())
-        .unwrap_or_else(|| "Root".to_string())
+/// [`NameProposal::qualifier`]): its own name's proposals in [`NameTier`] order. That is the
+/// `$defs` key, then the title, then the key it is reached under; with
+/// [`ModelNameSource::PropertyKeyFirst`], the `$defs` key, then the key, then `Root` for a root,
+/// then the title.
+fn parent_name(flat: &Flat<'_>, context: &Context, settings: &CodeGenSettings) -> String {
+    let definition = || {
+        flat.conjuncts
+            .first()
+            .and_then(|c| definition_name(&c.pointer))
+    };
+    let title = || {
+        flat.annotation_sources()
+            .into_iter()
+            .find_map(|c| non_empty(c.schema.title.as_deref()))
+    };
+    let key = || context.key_name.clone();
+    let given: Option<String> = settings.root_name.clone().filter(|_| context.is_root);
+    match settings.model_name_source {
+        ModelNameSource::TitleFirst => given.or_else(definition).or_else(title).or_else(key),
+        ModelNameSource::PropertyKeyFirst => given
+            .or_else(definition)
+            .or_else(key)
+            .or_else(|| context.is_root.then(|| "Root".to_string()))
+            .or_else(title),
+    }
+    .unwrap_or_else(|| "Root".to_string())
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {

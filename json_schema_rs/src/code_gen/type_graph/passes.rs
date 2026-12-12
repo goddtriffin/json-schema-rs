@@ -156,7 +156,8 @@ fn local_signature(node: &TypeNode, mode: DedupeMode) -> String {
             format!("enum|{values:?}|{}", annotations(&e.annotations))
         }
         TypeNode::Union(u) => {
-            let titles: Vec<&Option<String>> = u.variants.iter().map(|v| &v.title).collect();
+            let titles: Vec<(&Option<String>, &Option<String>)> =
+                u.variants.iter().map(|v| (&v.title, &v.label)).collect();
             let mut signature: String = format!(
                 "union|{:?}|{titles:?}|{}",
                 u.kind,

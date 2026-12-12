@@ -199,6 +199,10 @@ pub(crate) struct Variant {
     pub(crate) ty: TypeId,
     /// The branch's `title`, when it is an inline schema (not a `$ref`) that has one.
     pub(crate) title: Option<String>,
+    /// What tells the branch apart from the others (its one string, a property only it
+    /// requires, a JSON type only it has), when something does: its variant and its type are
+    /// named after it.
+    pub(crate) label: Option<String>,
     /// Whether the branch is a `$ref` (its variant is named after the target's type).
     pub(crate) is_ref: bool,
     /// When the variant stands for several branches (string `enum` / `const` branches merged

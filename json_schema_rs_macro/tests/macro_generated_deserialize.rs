@@ -251,7 +251,7 @@ fn self_validating_any_of_reads_float_into_struct_branch() {
         Some((1.25, BTreeMap::from([("y".to_string(), number("0.5"))])));
     let actual: Option<(f64, BTreeMap<String, serde_json::Value>)> = match root.point.unwrap() {
         schema_2::PointAnyOf::Number(_) => None,
-        schema_2::PointAnyOf::Variant1(point) => Some((point.x, point.additional)),
+        schema_2::PointAnyOf::X(point) => Some((point.x, point.additional)),
     };
     assert_eq!(expected, actual);
 }
