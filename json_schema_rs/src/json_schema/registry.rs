@@ -43,6 +43,7 @@
 use super::depth::{SCHEMA_NESTING_LIMIT, check_model_nesting, schema_fits, value_fits};
 use super::dialect::{Dialect, FormatMode, RefSiblings, SubschemaPosition, VocabularyKind};
 use super::json_schema::{JsonSchema, Schema, SchemaRef, opens_embedded_resource};
+use super::keyword_value::checked_shape;
 use super::settings::{DialectSettings, JsonSchemaSettings};
 use super::spec_version::SpecVersion;
 use crate::error_list::ErrorList;
@@ -459,6 +460,18 @@ pub enum RegistryError {
         /// The parse error.
         reason: String,
     },
+    /// A keyword the registry reads to name or find schemas (the draft's id keyword, `$schema`,
+    /// `$anchor`, `$dynamicAnchor`, `$recursiveAnchor`, `$ref`, `$dynamicRef`, `$recursiveRef`)
+    /// holds a value of the wrong type (`"$id": 5`). Parsing refuses such a value; a model read
+    /// with serde's `Deserialize` or built in code can hold one.
+    InvalidKeywordValue {
+        /// JSON Pointer (within its document) of the schema that has the keyword.
+        location: String,
+        /// The keyword.
+        keyword: String,
+        /// The shape the keyword needs (`a string`).
+        expected: &'static str,
+    },
     /// A custom metaschema requires a vocabulary this library does not know, so a schema using
     /// it cannot be processed (the specification requires refusing it).
     UnsupportedVocabulary {
@@ -481,6 +494,7 @@ impl RegistryError {
             | RegistryError::DuplicateAnchor { .. }
             | RegistryError::Retrieve { .. }
             | RegistryError::Parse { .. }
+            | RegistryError::InvalidKeywordValue { .. }
             | RegistryError::UnsupportedVocabulary { .. } => None,
         }
     }
@@ -530,6 +544,15 @@ impl fmt::Display for RegistryError {
             RegistryError::Parse { uri, reason } => {
                 write!(f, "\"{uri}\" is not a valid schema: {reason}")
             }
+            RegistryError::InvalidKeywordValue {
+                location,
+                keyword,
+                expected,
+            } => write!(
+                f,
+                "the value of \"{keyword}\" at {} must be {expected}",
+                display_location(location)
+            ),
             RegistryError::UnsupportedVocabulary {
                 metaschema,
                 vocabulary,
@@ -713,6 +736,15 @@ impl<'r> Node<'r> {
         }
     }
 
+    /// The value of `key` as written, when the model keeps it raw: a typed node keeps a keyword
+    /// it holds in a field there only when the value is not of the field's type.
+    fn raw_value(self, key: &str) -> Option<&'r Value> {
+        match self {
+            Node::Typed(schema) => schema.extensions.get(key),
+            Node::Raw(obj) => obj.get(key),
+        }
+    }
+
     fn get_bool(self, key: &str) -> Option<bool> {
         match self {
             Node::Typed(schema) => schema.extensions.get(key).and_then(Value::as_bool),
@@ -801,6 +833,14 @@ fn own_draft_anchor<'r>(
 /// gets here: the id is not a URI reference ([`RegistryError::InvalidUri`]).
 fn id_anchor_name(fragment: &str) -> Option<Cow<'_, str>> {
     fragment_to_pointer(fragment)
+}
+
+/// The anchor an id fragment declares, named as a `$ref` fragment names it (percent-decoded:
+/// `%C3%A4` is `ä`): none for an empty fragment or a JSON Pointer.
+fn plain_name_anchor(fragment: Option<&str>) -> Option<Cow<'_, str>> {
+    fragment
+        .and_then(id_anchor_name)
+        .filter(|name| !name.is_empty() && !name.starts_with('/'))
 }
 
 /// The references `node` makes that the registry resolves: `$ref`, and, where `dialect` defines
@@ -1585,6 +1625,54 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         resource.anchors.insert(name.to_string(), pointer);
     }
 
+    /// Reports each keyword discovery reads from `node` whose value is not of the type its draft
+    /// gives it ([`RegistryError::InvalidKeywordValue`]), where it would otherwise be ignored:
+    /// the id keyword of `parent`, the enclosing resource's dialect (`$id`, or draft 4's `id`),
+    /// and `$schema`, the anchors and the references that `dialect`, the node's own, defines.
+    /// All are core keywords, checked whatever the vocabularies. `location` gives the node's
+    /// JSON Pointer.
+    fn check_read_keywords(
+        &mut self,
+        node: Node<'_>,
+        parent: Dialect,
+        dialect: Dialect,
+        location: impl Fn() -> String,
+    ) {
+        const READ: [&str; 7] = [
+            "$schema",
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+            "$ref",
+            "$dynamicRef",
+            "$recursiveRef",
+        ];
+        if let Node::Typed(schema) = node
+            && schema.extensions.is_empty()
+        {
+            return;
+        }
+        let id: (&str, Dialect) = (parent.id_keyword(), parent);
+        for (name, dialect) in std::iter::once(id).chain(READ.map(|name| (name, dialect))) {
+            let Some(value) = node.raw_value(name) else {
+                continue;
+            };
+            let Some(shape) = dialect
+                .keyword(name)
+                .and_then(|keyword| checked_shape(keyword, dialect, true))
+            else {
+                continue;
+            };
+            if !shape.fits(value) {
+                self.errors.push(RegistryError::InvalidKeywordValue {
+                    location: location(),
+                    keyword: name.to_string(),
+                    expected: shape.expected(),
+                });
+            }
+        }
+    }
+
     /// The dialect of the resource `node` opens in `document`, inside a resource of `dialect`:
     /// its own `$schema`, unless the settings force a spec version.
     fn resource_dialect(&mut self, node: Node<'_>, document: usize, dialect: Dialect) -> Dialect {
@@ -1660,25 +1748,30 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
                 });
                 if let Some(uri) = resolved {
                     let node_dialect: Dialect = self.resource_dialect(node, document, dialect);
-                    if anchor.is_none() {
-                        anchor = own_draft_anchor(node, id, resource_part, node_dialect)
-                            .unwrap_or_else(|error| {
-                                self.errors.push(error);
-                                None
-                            });
-                    }
                     let pointer: Vec<String> = materialise(&paths, path);
-                    scope = match self.existing_at(&uri, document, &pointer) {
-                        Some(existing) => existing,
-                        None => self.add_resource(uri, document, pointer, node_dialect),
-                    };
-                    self.name_resource(scope, parent_scope, id);
+                    // Drafts 4 to 7: `x.json#a` inside the resource `x.json` names a location
+                    // there, as `#a` does, and changes no base URI (draft-04 core §7.2.2: the
+                    // id resolves against the enclosing scope to `x.json#a`; draft-07 core §8.2,
+                    // §8.2.3). It opens no second resource `x.json`.
+                    let names_enclosing: bool = plain_name_anchor(anchor).is_some()
+                        && node_dialect == dialect
+                        && self.is_enclosing_resource(parent_scope, &uri, document, &pointer);
+                    if !names_enclosing {
+                        if anchor.is_none() {
+                            anchor = own_draft_anchor(node, id, resource_part, node_dialect)
+                                .unwrap_or_else(|error| {
+                                    self.errors.push(error);
+                                    None
+                                });
+                        }
+                        scope = match self.existing_at(&uri, document, &pointer) {
+                            Some(existing) => existing,
+                            None => self.add_resource(uri, document, pointer, node_dialect),
+                        };
+                        self.name_resource(scope, parent_scope, id);
+                    }
                 }
-                // Named as a `$ref` fragment names it: percent-decoded (`%C3%A4` is `ä`).
-                if let Some(name) = anchor.and_then(id_anchor_name)
-                    && !name.is_empty()
-                    && !name.starts_with('/')
-                {
+                if let Some(name) = plain_name_anchor(anchor) {
                     let pointer: Vec<String> = materialise(&paths, path);
                     self.add_anchor(scope, &name, pointer, false);
                 }
@@ -1688,7 +1781,14 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             {
                 self.walks[walk].scope_changes.push((visit, scope));
             }
+            let parent: Dialect = dialect;
             let dialect: Dialect = self.registry.resources[scope.0].dialect;
+            // A document's schema positions; a schema found under an unknown keyword may be data.
+            if walk.is_some() {
+                self.check_read_keywords(node, parent, dialect, || {
+                    encoded_pointer(base_pointer, &paths, path)
+                });
+            }
             if dialect.keyword("$anchor").is_some()
                 && let Some(name) = node.get_str("$anchor")
             {
@@ -1775,6 +1875,19 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             push_children(&mut stack, &mut paths, node, path, scope, dialect, None);
         }
         out
+    }
+
+    /// Whether `uri` is the URI of `scope`, the resource enclosing the schema at `pointer` in
+    /// `document`, and that schema is not `scope`'s own root.
+    fn is_enclosing_resource(
+        &self,
+        scope: Scope,
+        uri: &Uri,
+        document: usize,
+        pointer: &[String],
+    ) -> bool {
+        let resource: &Resource = &self.registry.resources[scope.0];
+        resource.uri == *uri && (resource.document != document || resource.pointer != pointer)
     }
 
     /// The resource already registered for `uri` at exactly this location (a second discovery
@@ -7234,6 +7347,333 @@ mod tests {
             ["%C3%A4", "a%25b", "plain", "%25FF", "%FF", "a%zz", "a%"]
                 .map(|fragment| super::id_anchor_name(fragment).map(std::borrow::Cow::into_owned));
         assert_eq!(expected, actual.each_ref().map(Option::as_deref));
+    }
+
+    // --- An id naming its enclosing resource with a plain-name fragment ---
+
+    const X_JSON: &str = "https://example.com/x.json";
+
+    /// A draft `schema` root named `x.json` (by `id_keyword`) whose `allOf` references
+    /// `reference`, with a string subschema at `/definitions/h` whose id is `h_id`.
+    fn enclosing_fragment_id_root(
+        schema: &str,
+        id_keyword: &str,
+        h_id: &str,
+        reference: &str,
+    ) -> Value {
+        json!({
+            "$schema": schema,
+            id_keyword: X_JSON,
+            "allOf": [{"$ref": reference}],
+            "definitions": {"h": {id_keyword: h_id, "type": "string"}}
+        })
+    }
+
+    /// The verdicts on `1` and `"s"` of [`enclosing_fragment_id_root`], on every build path.
+    fn enclosing_fragment_id_verdicts(
+        schema: &str,
+        id_keyword: &str,
+        h_id: &str,
+        reference: &str,
+    ) -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let root: Value = enclosing_fragment_id_root(schema, id_keyword, h_id, reference);
+        verdicts_on_every_build_path(&root, &[json!(1), json!("s")])
+    }
+
+    /// `1` fails and `"s"` passes, on every build path: the reference reached `h`.
+    fn reaches_h() -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        [
+            Ok(vec![false, true]),
+            Ok(vec![false, true]),
+            Ok(vec![false, true]),
+        ]
+    }
+
+    #[test]
+    fn draft4_absolute_id_with_fragment_in_its_own_resource_is_an_anchor() {
+        let actual = enclosing_fragment_id_verdicts(
+            DRAFT4,
+            "id",
+            "https://example.com/x.json#a",
+            "https://example.com/x.json#a",
+        );
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft6_absolute_id_with_fragment_in_its_own_resource_is_an_anchor() {
+        let actual = enclosing_fragment_id_verdicts(
+            DRAFT6,
+            "$id",
+            "https://example.com/x.json#a",
+            "https://example.com/x.json#a",
+        );
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft7_absolute_id_with_fragment_in_its_own_resource_is_an_anchor() {
+        let actual = enclosing_fragment_id_verdicts(
+            DRAFT7,
+            "$id",
+            "https://example.com/x.json#a",
+            "https://example.com/x.json#a",
+        );
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft7_relative_id_with_fragment_in_its_own_resource_is_an_anchor() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT7, "$id", "x.json#a", "x.json#a");
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft7_id_with_fragment_in_its_own_resource_is_reached_by_the_fragment_alone() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT7, "$id", "x.json#a", "#a");
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft4_id_with_fragment_in_its_own_resource_is_reached_by_the_fragment_alone() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT4, "id", "x.json#a", "#a");
+        assert_eq!(reaches_h(), actual);
+    }
+
+    #[test]
+    fn draft7_id_with_fragment_in_its_own_resource_is_reached_by_its_pointer() {
+        let actual =
+            enclosing_fragment_id_verdicts(DRAFT7, "$id", "x.json#a", "x.json#/definitions/h");
+        assert_eq!(reaches_h(), actual);
+    }
+
+    /// The base URI below `x.json#a` stays `x.json`: a JSON Pointer `$ref` inside it walks from
+    /// the root of `x.json`, not from `h`.
+    #[test]
+    fn draft7_id_with_fragment_in_its_own_resource_keeps_the_base_uri() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$id": X_JSON,
+            "allOf": [{"$ref": "#/definitions/h"}],
+            "definitions": {
+                "h": {"$id": "x.json#a", "allOf": [{"$ref": "#/definitions/n"}]},
+                "n": {"type": "number"}
+            }
+        });
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+            Ok(vec![true, false]),
+        ];
+        let actual = verdicts_on_every_build_path(&root, &[json!(1), json!("s")]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft7_id_with_fragment_and_the_same_fragment_only_id_are_a_duplicate_anchor() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$id": X_JSON,
+            "definitions": {"h": {"$id": "x.json#a"}, "k": {"$id": "#a"}}
+        });
+        let error = || {
+            Err(vec![RegistryError::DuplicateAnchor {
+                uri: X_JSON.to_string(),
+                anchor: "a".to_string(),
+                first: "/definitions/h".to_string(),
+                second: "/definitions/k".to_string(),
+            }])
+        };
+        let expected: [Result<Vec<bool>, Vec<RegistryError>>; 3] = [error(), error(), error()];
+        let actual = verdicts_on_every_build_path(&root, &[json!(1)]);
+        assert_eq!(expected, actual);
+    }
+
+    /// The `DuplicateId` error for `x.json` declared again at `/definitions/h`, on every build
+    /// path.
+    fn x_json_declared_again_at_h() -> [Result<Vec<bool>, Vec<RegistryError>>; 3] {
+        let error = || {
+            Err(vec![RegistryError::DuplicateId {
+                uri: X_JSON.to_string(),
+                first: String::new(),
+                second: "/definitions/h".to_string(),
+            }])
+        };
+        [error(), error(), error()]
+    }
+
+    /// An empty fragment names the resource itself: a second `x.json`.
+    #[test]
+    fn draft7_id_with_empty_fragment_in_its_own_resource_is_a_duplicate_id() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT7, "$id", "x.json#", "x.json#");
+        assert_eq!(x_json_declared_again_at_h(), actual);
+    }
+
+    /// From 2019-09 an id fragment names no anchor (`$anchor` does): the id names `x.json`.
+    #[test]
+    fn draft2019_id_with_fragment_in_its_own_resource_is_a_duplicate_id() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT2019, "$id", "x.json#a", "x.json");
+        assert_eq!(x_json_declared_again_at_h(), actual);
+    }
+
+    #[test]
+    fn draft2020_id_with_fragment_in_its_own_resource_is_a_duplicate_id() {
+        let actual = enclosing_fragment_id_verdicts(DRAFT2020, "$id", "x.json#a", "x.json");
+        assert_eq!(x_json_declared_again_at_h(), actual);
+    }
+
+    /// A subschema whose own `$schema` names another draft opens an embedded resource, as the
+    /// parser reads it: its id still names a second `x.json`.
+    #[test]
+    fn draft7_id_with_fragment_and_another_drafts_schema_in_its_own_resource_is_a_duplicate_id() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$id": X_JSON,
+            "definitions": {"h": {"$schema": DRAFT6, "$id": "x.json#a"}}
+        });
+        let actual = verdicts_on_every_build_path(&root, &[json!(1), json!("s")]);
+        assert_eq!(x_json_declared_again_at_h(), actual);
+    }
+
+    /// An id fragment of another resource still opens that resource, named by the fragment.
+    #[test]
+    fn draft7_id_with_fragment_of_another_resource_opens_it() {
+        let root: Value = json!({
+            "$schema": DRAFT7,
+            "$id": X_JSON,
+            "allOf": [{"$ref": "y.json#a"}],
+            "definitions": {"h": {"$id": "y.json#a", "type": "string"}}
+        });
+        let actual = verdicts_on_every_build_path(&root, &[json!(1), json!("s")]);
+        assert_eq!(reaches_h(), actual);
+    }
+
+    // --- A keyword the registry reads holds a value of the wrong type ---
+
+    /// The build errors of a registry for `schema` read with serde's `Deserialize`, which keeps
+    /// a wrong-typed keyword value as written.
+    fn serde_build_error(schema: &Value) -> Result<(), Vec<RegistryError>> {
+        let schema: Schema = serde_json::from_value(schema.clone()).expect("serde read");
+        Registry::new(&schema)
+            .map(|_| ())
+            .map_err(RegistryErrors::into_vec)
+    }
+
+    fn wrong_value(location: &str, keyword: &str, expected: &'static str) -> RegistryError {
+        RegistryError::InvalidKeywordValue {
+            location: location.to_string(),
+            keyword: keyword.to_string(),
+            expected,
+        }
+    }
+
+    #[test]
+    fn non_string_id_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("", "$id", "a string")]);
+        let actual = serde_build_error(&json!({"$id": 5}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_string_id_in_a_raw_subschema_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("/not/properties/a", "$id", "a string")]);
+        let actual = serde_build_error(&json!({"not": {"properties": {"a": {"$id": [1]}}}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_string_id_beside_a_draft7_ref_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("/definitions/a", "$id", "a string")]);
+        let actual = serde_build_error(&json!({
+            "$schema": DRAFT7,
+            "definitions": {"a": {"$ref": "#", "$id": 5}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_non_string_id_is_a_build_error() {
+        let expected: Result<(), Vec<RegistryError>> =
+            Err(vec![wrong_value("/definitions/a", "id", "a string")]);
+        let actual = serde_build_error(&json!({
+            "$schema": DRAFT4,
+            "definitions": {"a": {"id": 5}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4's identifier is `id`: its `$id` is an unknown keyword, and `id` from draft 6 on.
+    #[test]
+    fn non_string_id_keyword_of_another_draft_is_not_read() {
+        let expected: [Result<(), Vec<RegistryError>>; 2] = [Ok(()), Ok(())];
+        let actual: [Result<(), Vec<RegistryError>>; 2] = [
+            serde_build_error(&json!({"$schema": DRAFT4, "$id": 5})),
+            serde_build_error(&json!({"$schema": DRAFT7, "id": 5})),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Each keyword the registry reads, in a draft defining it, with a wrong-typed value under
+    /// `not`.
+    #[test]
+    fn every_read_keyword_with_a_wrong_value_is_a_build_error() {
+        let cases: [(&str, &str, Value, &'static str); 8] = [
+            (DRAFT2020, "$schema", json!(5), "a string"),
+            (DRAFT2020, "$anchor", json!(5), "a string"),
+            (DRAFT2020, "$dynamicAnchor", json!(null), "a string"),
+            (DRAFT2020, "$ref", json!(5), "a string"),
+            (DRAFT2020, "$dynamicRef", json!({}), "a string"),
+            (DRAFT2019, "$recursiveAnchor", json!("x"), "a boolean"),
+            (DRAFT2019, "$recursiveRef", json!(5), "a string"),
+            (DRAFT6, "$ref", json!(true), "a string"),
+        ];
+        let expected: Vec<Result<(), Vec<RegistryError>>> = cases
+            .iter()
+            .map(|(_, keyword, _, shape)| Err(vec![wrong_value("/not", keyword, shape)]))
+            .collect();
+        let actual: Vec<Result<(), Vec<RegistryError>>> = cases
+            .iter()
+            .map(|(draft, keyword, value, _)| {
+                serde_build_error(&json!({"$schema": draft, "not": {*keyword: value}}))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A keyword a draft does not define is an unknown keyword there, whatever its value.
+    #[test]
+    fn read_keyword_of_a_later_draft_with_a_wrong_value_is_not_read() {
+        let expected: [Result<(), Vec<RegistryError>>; 3] = [Ok(()), Ok(()), Ok(())];
+        let actual: [Result<(), Vec<RegistryError>>; 3] = [
+            serde_build_error(&json!({"$schema": DRAFT7, "not": {"$anchor": 5}})),
+            serde_build_error(&json!({"$schema": DRAFT2019, "not": {"$dynamicRef": 5}})),
+            serde_build_error(&json!({"$schema": DRAFT2020, "not": {"$recursiveAnchor": 5}})),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// A value under an unknown keyword may be data, not a schema.
+    #[test]
+    fn wrong_id_under_an_unknown_keyword_is_not_read() {
+        let expected: Result<(), Vec<RegistryError>> = Ok(());
+        let actual = serde_build_error(&json!({"x-data": {"$id": 5, "type": "object"}}));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn wrong_keyword_value_displays_its_location_and_shape() {
+        let expected: [String; 2] = [
+            "the value of \"$id\" at root must be a string".to_string(),
+            "the value of \"$anchor\" at /not must be a string".to_string(),
+        ];
+        let actual: [String; 2] = [
+            wrong_value("", "$id", "a string").to_string(),
+            wrong_value("/not", "$anchor", "a string").to_string(),
+        ];
+        assert_eq!(expected, actual);
     }
 
     // --- Metaschemas and dialects ---

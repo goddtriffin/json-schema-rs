@@ -495,6 +495,16 @@ is not an identifier ([Schema registry](#schema-registry) covers unknown keyword
 | Fragment-only id (`"#foo"`) | plain-name anchor | plain-name anchor | not an anchor (`$anchor` is) |
 | Beside `$ref` | ignored | ignored | applies |
 
+- **Drafts 4 to 7: an id naming its own resource with a plain-name fragment is an anchor.** Inside the
+  resource `x.json`, `"x.json#a"` (relative or absolute) names the location `x.json#a`, like `"#a"`
+  (draft 4 core §7.2.2, draft 7 core §8.2 and §8.2.3), so it declares the anchor `a` in `x.json` and opens no
+  second `x.json`; the base URI inside it stays `x.json`. Only the immediately enclosing resource counts:
+  another URI opens that resource with the anchor, as before, and an empty fragment (`"x.json#"`), a JSON
+  Pointer fragment, a node whose own `$schema` switches the draft (the parser reads it as an embedded
+  resource) and every 2019-09 or 2020-12 `$id` still name the resource, so a second `x.json` is a
+  `DuplicateId`. The draft-7 spec calls an id matching a base URI other than its parent's an open question;
+  that case stays a `DuplicateId`.
+
 **Draft 4's `id` is not normalised into `$id`.** The model's `id` field holds `$id`; draft 4's `id` stays
 in `extensions` and round-trips as written. A draft-4 `$id` is an unknown keyword and declares nothing,
 though the model keeps it in its field.
@@ -641,6 +651,14 @@ library crates depend on no competitor code ([Crates](#crates)).
 - **Iterative.** Discovery and resolution use explicit stacks and a FIFO queue (see
   [Principles](#principles)); pointer paths are kept in a parent-linked arena and turned into strings only for
   resources and anchors.
+
+- **Wrong-typed keywords it reads are errors.** A keyword the registry reads to name or find schemas
+  (the draft's id keyword, `$schema`, `$anchor`, `$dynamicAnchor`, `$recursiveAnchor`, `$ref`,
+  `$dynamicRef`, `$recursiveRef`) holding a value of the wrong type (`"$id": 5`) is a
+  `RegistryError::InvalidKeywordValue` with its location and expected type, not a keyword ignored. Parsing
+  already refuses such a value; a model read with serde's `Deserialize` or built in code can hold one in
+  `extensions`. Only keywords the node's draft defines are checked ([Keyword values](#keyword-values)), at
+  schema positions of the documents the build walks.
 
 #### Discovery
 
