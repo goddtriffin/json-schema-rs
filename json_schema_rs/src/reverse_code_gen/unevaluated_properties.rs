@@ -507,15 +507,14 @@ impl Document<'_> {
                 continue;
             }
             for name in &evaluated.names {
-                let matches: Vec<Option<bool>> = compiled
+                let verdicts: Vec<Option<bool>> = compiled
                     .iter()
                     .map(|regex: &ecma_regex::EcmaRegex| regex.is_match(name))
                     .collect();
-                let matched: bool =
-                    always.names.contains(name) || matches.contains(&Some(true));
+                let matched: bool = always.names.contains(name) || verdicts.contains(&Some(true));
                 // A name the engine cannot decide leaves no exact form: either check could be
                 // wrong.
-                if !matched && matches.contains(&None) {
+                if !matched && verdicts.contains(&None) {
                     return None;
                 }
                 if !matched {
@@ -1051,7 +1050,10 @@ mod tests {
                 json!({"properties": {format!("p{i}"): {}}, "allOf": [next.clone(), next]}),
             );
         }
-        definitions.insert(format!("D{n}"), json!({"properties": {format!("p{n}"): {}}}));
+        definitions.insert(
+            format!("D{n}"),
+            json!({"properties": {format!("p{n}"): {}}}),
+        );
         json!({
             "$defs": definitions,
             "allOf": [{"$ref": "#/$defs/D0"}],
