@@ -2,7 +2,8 @@ use super::stderr::write_stderr_line;
 use super::yaml;
 use json_schema_rs::sanitizers::unique_module_names;
 use json_schema_rs::{
-    Dialect, DialectWarning, InputFormat, JsonSchemaSettings, Schema, file_uri, resolve_dialect,
+    Dialect, DialectWarning, InputFormat, JsonSchemaSettings, Schema, file_path, file_uri,
+    resolve_dialect,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,43 @@ use std::path::{Path, PathBuf};
 
 /// The name stdin's schema is generated under (`stdin.rs`).
 const STDIN_NAME: &str = "stdin";
+
+/// A file or directory argument (the value parser of every flag that names one): a plain path, or
+/// a `file:` URI ([RFC 8089](https://www.rfc-editor.org/rfc/rfc8089)) of an absolute local path
+/// (`file:///a/b%20c.json`, `file://localhost/a.json`, `file:///C:/a.json` on Windows), read as
+/// that path. Another `scheme://` URI is refused: these flags read local files only.
+pub(crate) fn path_arg(text: &str) -> Result<PathBuf, String> {
+    let scheme: Option<&str> = text
+        .split_once(':')
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file"));
+    if scheme.is_none() {
+        // `C:\a` is a Windows path, not a URI: a scheme is two or more characters (`http://...`).
+        if let Some((scheme, rest)) = text.split_once("://")
+            && scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.is_empty()
+        {
+            return Err(format!(
+                "only local files are read here, not {scheme}: URIs; give a path or a file: URI"
+            ));
+        }
+        return Ok(PathBuf::from(text));
+    }
+    let path: PathBuf = file_path(text).ok_or_else(|| {
+        "the file: URI names no local file; write file:///absolute/path or a plain path".to_string()
+    })?;
+    if !path.is_absolute() {
+        return Err(
+            "the file: URI holds a relative path; write file:///absolute/path or a plain path"
+                .to_string(),
+        );
+    }
+    Ok(path)
+}
 
 pub(crate) fn read_schema_from_reader<R: Read>(
     mut r: R,
@@ -173,12 +211,13 @@ fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String
 /// The INPUTs (files, directories or `-`) as (input path, output path relative to the output
 /// directory), each file once by its canonical path. A file input goes in the output root, and a
 /// directory input's files keep their paths under it.
-pub(crate) fn collect_schema_entries(inputs: &[String]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+pub(crate) fn collect_schema_entries(
+    inputs: &[PathBuf],
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     // Each input with its path as written relative to the output directory (`a-b/type.json`).
     let mut entries: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for input in inputs {
-        let path = PathBuf::from(input);
+    for path in inputs {
         if path.as_os_str() == "-" {
             entries.push((PathBuf::from("-"), PathBuf::from(STDIN_NAME)));
             continue;
@@ -380,6 +419,81 @@ pub(crate) fn write_mod_rs_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_arg_keeps_a_plain_path() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("dir/a:b.json"));
+        let actual: Result<PathBuf, String> = path_arg("dir/a:b.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_keeps_stdin() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("-"));
+        let actual: Result<PathBuf, String> = path_arg("-");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_keeps_a_windows_drive_path() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("C://a.json"));
+        let actual: Result<PathBuf, String> = path_arg("C://a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_arg_reads_a_file_uri_as_its_path() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("/a/b c.json"));
+        let actual: Result<PathBuf, String> = path_arg("file:///a/b%20c.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_arg_reads_a_file_uri_with_the_localhost_authority() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("/a.json"));
+        let actual: Result<PathBuf, String> = path_arg("FILE://localhost/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_arg_reads_a_file_uri_with_a_drive_letter() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("C:/a/b c.json"));
+        let actual: Result<PathBuf, String> = path_arg("file:///C:/a/b%20c.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_a_relative_file_uri() {
+        let expected: Result<PathBuf, String> = Err(
+            "the file: URI holds a relative path; write file:///absolute/path or a plain path"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("file:a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_a_file_uri_of_another_host() {
+        let expected: Result<PathBuf, String> = Err(
+            "the file: URI names no local file; write file:///absolute/path or a plain path"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("file://example.com/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_another_scheme() {
+        let expected: Result<PathBuf, String> = Err(
+            "only local files are read here, not https: URIs; give a path or a file: URI"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("https://example.com/a.json");
+        assert_eq!(expected, actual);
+    }
 
     /// The output paths of `relatives`, as strings.
     fn outputs(relatives: &[&str]) -> Vec<String> {

@@ -15,6 +15,7 @@ pub(crate) fn retrieval_args() -> [Arg; 6] {
         Arg::new("file-root")
             .long("file-root")
             .value_name("DIR")
+            .value_parser(super::utils::path_arg)
             .help("A $ref to a file that was not given on the command line is read only from inside DIR (default: the current directory)"),
         Arg::new("allow-remote-refs")
             .long("allow-remote-refs")
@@ -41,6 +42,7 @@ pub(crate) fn retrieval_args() -> [Arg; 6] {
         Arg::new("cacert")
             .long("cacert")
             .value_name("FILE")
+            .value_parser(super::utils::path_arg)
             .requires("allow-remote-refs")
             .help("Also trust the certificate authorities in this PEM file"),
     ]
@@ -79,13 +81,13 @@ impl RefRetrieval {
     /// The retrieval settings from the arguments added by [`retrieval_args`].
     pub(crate) fn from_matches(matches: &ArgMatches) -> Self {
         RefRetrieval {
-            file_root: matches.get_one::<String>("file-root").map(PathBuf::from),
+            file_root: matches.get_one::<PathBuf>("file-root").cloned(),
             allow_remote: matches.get_flag("allow-remote-refs"),
             http: HttpOptions {
                 connect_timeout: matches.get_one::<Duration>("connect-timeout").copied(),
                 timeout: matches.get_one::<Duration>("timeout").copied(),
                 insecure: matches.get_flag("insecure"),
-                cacert: matches.get_one::<String>("cacert").map(PathBuf::from),
+                cacert: matches.get_one::<PathBuf>("cacert").cloned(),
             },
         }
     }

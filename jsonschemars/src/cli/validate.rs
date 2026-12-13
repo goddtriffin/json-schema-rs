@@ -109,7 +109,7 @@ pub(crate) fn report<'a>(matches: &ArgMatches, messages: Option<&'a ErrorMessage
 /// The message templates of the `--messages` file, if any (YAML 1.2 when it ends in `.yaml` or
 /// `.yml`). Each problem with the file is an `error:` line, and then there is no verdict.
 pub(crate) fn error_messages(matches: &ArgMatches) -> Result<Option<ErrorMessages>, CliFailure> {
-    let Some(path) = matches.get_one::<String>("messages").map(Path::new) else {
+    let Some(path) = matches.get_one::<PathBuf>("messages").map(PathBuf::as_path) else {
         return Ok(None);
     };
     let problems: Vec<String> = match read_messages(path) {
