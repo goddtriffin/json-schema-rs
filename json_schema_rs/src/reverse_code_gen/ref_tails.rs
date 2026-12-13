@@ -6,9 +6,11 @@
 //! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
 //! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
 //! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
-//! has several), and `const` becomes `enum/0`, or `allOf/i/enum/0` beside a non-empty `enum` (draft 4 and
-//! `OpenAPI` 3.0). A `$ref` whose JSON
-//! Pointer passes through one of them names the schema where the unconverted document holds it.
+//! has several), and `const` becomes `enum/0`, or `allOf/i/enum/0` beside a non-empty `enum`
+//! (draft 4 and `OpenAPI` 3.0). `OpenAPI` 3.0 also splits a schema of several types into an
+//! `anyOf` of one copy per type, so a pointer into it names the first copy, `anyOf/0`. A `$ref`
+//! whose JSON Pointer passes through one of them names the schema where the unconverted document
+//! holds it.
 //! Before the conversion, each such pointer is followed through that
 //! document, each embedded resource (see [`Source::of`]) read in the draft its `$schema` names (one
 //! kept as written moves nothing), from the root of the resource it names: the ref's own schema
@@ -23,8 +25,8 @@
 
 use super::REFERENCE_KEYWORDS;
 use super::dialect::{
-    Source, const_joins_all_of, document_data, entered_data, holds_list, subschema_position,
-    written_as,
+    Source, const_joins_all_of, document_data, entered_data, holds_list, splits_types,
+    subschema_position, written_as,
 };
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
@@ -504,7 +506,7 @@ impl<'d> Document<'d> {
                         walk.rewrites.push((index, here(), keyword, mapped.clone()));
                     }
                 }
-                Some((uri, fragment)) if may_move(fragment) => {
+                Some((uri, fragment)) if may_move(self.target, fragment) => {
                     walk.pending.push(Pending {
                         piece: index,
                         location: here(),
@@ -638,7 +640,7 @@ impl<'d> Document<'d> {
     /// reads after the conversion, with its `#`: `None` when it stays as written (it is not a
     /// JSON Pointer, or no token changes).
     fn map_fragment(&self, base: Base<'d>, source: Source, fragment: &str) -> Option<String> {
-        if !may_move(fragment) {
+        if !may_move(self.target, fragment) {
             return None;
         }
         let pointer: std::borrow::Cow<'_, str> = fragment_to_pointer(fragment)?;
@@ -698,6 +700,14 @@ impl<'d> Document<'d> {
                 (Role::Schema, Value::Object(map)) => {
                     if !at_document_root {
                         source = Source::of(self.target, map, source.dialect).unwrap_or(source);
+                    }
+                    // `OpenAPI` 3.0 splits a schema of several types into an `anyOf` of
+                    // copies, one per type: the first holds what the pointer names.
+                    if self.target == TargetDialect::OpenApi30
+                        && !source.as_written(self.target)
+                        && splits_types(map)
+                    {
+                        mapped.extend(["anyOf".to_string(), "0".to_string()]);
                     }
                     let step: Mapped<'d> =
                         self.schema_step(map, source, &tokens[at..], at_document_root);
@@ -920,11 +930,14 @@ fn is_kept(data: bool, value: &Value) -> bool {
     }
 }
 
-/// Whether the URI fragment `fragment` is a JSON Pointer holding a token the conversion may
-/// rename or move under.
-fn may_move(fragment: &str) -> bool {
+/// Whether the URI fragment `fragment` is a JSON Pointer holding a token the conversion for
+/// `target` may rename or move under. On `OpenAPI` 3.0 that is any pointer: a schema of several
+/// types anywhere along it moves into an `anyOf` branch.
+fn may_move(target: TargetDialect, fragment: &str) -> bool {
     fragment_to_pointer(fragment).is_some_and(|pointer| {
-        pointer.starts_with('/') && pointer.split('/').any(|token: &str| MOVED.contains(&token))
+        pointer.starts_with('/')
+            && (target == TargetDialect::OpenApi30
+                || pointer.split('/').any(|token: &str| MOVED.contains(&token)))
     })
 }
 
@@ -1193,6 +1206,95 @@ mod tests {
             json!({"properties": {
                 "x": {"$defs": {"Y": true}},
                 "r": {"$ref": "#/properties/x/$defs/Y"}
+            }}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 splits a schema of several types into an `anyOf` of one branch per type,
+    /// each a copy of its other keywords: a ref into it names branch 0.
+    #[test]
+    fn a_ref_into_a_schema_of_several_types_names_its_first_branch_on_openapi_3_0() {
+        let expected: Vec<Value> = vec![
+            json!("#/properties/g/anyOf/0/enum/0"),
+            json!("#/properties/g/anyOf/0/properties/x"),
+            json!("#/properties/n/anyOf/0/allOf/1/enum/0"),
+            json!("#/properties/n/anyOf/0/enum/1"),
+            json!("#/properties/g/anyOf/0/properties/x/anyOf/0/items"),
+            json!("#/properties/g"),
+            json!("#/properties/one/properties/x"),
+        ];
+        let pointers: [&str; 7] = [
+            "#/properties/g/const",
+            "#/properties/g/properties/x",
+            "#/properties/n/const",
+            "#/properties/n/enum/1",
+            "#/properties/g/properties/x/items",
+            "#/properties/g",
+            "#/properties/one/properties/x",
+        ];
+        let actual: Vec<Value> = pointers
+            .iter()
+            .map(|pointer: &&str| {
+                mapped_ref(
+                    TargetDialect::OpenApi30,
+                    json!({"properties": {
+                        "g": {
+                            "type": ["string", "number"],
+                            "const": 1,
+                            "properties": {"x": {"type": ["array", "null", "object"], "items": true}}
+                        },
+                        "n": {
+                            "type": ["string", "null", "integer"],
+                            "const": 1,
+                            "enum": [1, 2],
+                            "allOf": [true]
+                        },
+                        "one": {"type": ["string", "null"], "properties": {"x": true}},
+                        "r": {"$ref": pointer}
+                    }}),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The split names branch 0 in a generated definition and at the document root too.
+    #[test]
+    fn a_ref_into_a_split_definition_or_root_names_its_first_branch_on_openapi_3_0() {
+        let expected: Vec<Value> = vec![
+            json!("#/components/schemas/G/anyOf/0/enum/0"),
+            json!("#/anyOf/0/properties/x"),
+        ];
+        let actual: Vec<Value> = vec![
+            mapped_ref_with(
+                TargetDialect::OpenApi30,
+                json!({"properties": {"r": {"$ref": "#/components/schemas/G/const"}}}),
+                vec![(
+                    "G".to_string(),
+                    json!({"type": ["string", "number"], "const": 1}),
+                )],
+            ),
+            mapped_ref(
+                TargetDialect::OpenApi30,
+                json!({
+                    "type": ["object", "string"],
+                    "properties": {"x": true, "r": {"$ref": "#/properties/x"}}
+                }),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// Other targets keep a `type` array: a ref into the schema is unchanged.
+    #[test]
+    fn a_ref_into_a_schema_of_several_types_is_unchanged_on_draft_07() {
+        let expected: Value = json!("#/properties/g/properties/x");
+        let actual: Value = mapped_ref(
+            TargetDialect::Draft07,
+            json!({"properties": {
+                "g": {"type": ["string", "number"], "properties": {"x": true}},
+                "r": {"$ref": "#/properties/g/properties/x"}
             }}),
         );
         assert_eq!(expected, actual);
