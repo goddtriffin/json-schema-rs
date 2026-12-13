@@ -3787,6 +3787,16 @@ as a separate document.
   escape comes back decoded (`#%61` is written `#a`). Beside an `$anchor` of another name the converter
   reports `$anchor`, since draft 4-7 cannot hold both. Embedded resources with their own `$schema` are left as
   written by both passes.
+- **A hand-written `$anchor` is inert below 2019-09 only where it collides.** A hand-written schema without
+  `$schema` (a root body, a `schema_with` result, an inlined standalone) is read in a draft 4-7 target's draft,
+  where `$anchor` names nothing and only the target's naming keyword does (`$id` on drafts 6 and 7, `id` on
+  draft 4, where a fragment `$id` names nothing either). So beside an identifier that declares the same name in
+  the same resource, the `$anchor` (and on draft 4 the fragment `$id`) is dropped before the model reads it
+  (`drop_inert_anchors`): `#foo` names the identifier's schema, as the target reads it, and no
+  `DuplicateAnchor` is raised. An identifier beside `$ref` is ignored there, so it makes nothing inert. A lone
+  `$anchor` stays a model anchor and is written in the target's naming form, since a ref may name it.
+  Rejected: dropping every hand-written `$anchor` below 2019-09 (breaks the refs that name a lone one today,
+  as `prefixItems` beside an array `items` is kept where it does not clash).
 
 ### Dynamic references
 
@@ -4004,6 +4014,18 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   keyword's, in the converted document and when inlined. A `$ref` in data (`default`, an `x-` value no ref
   enters) stays as written. Rejected: rewriting every `$ref` under every unknown keyword (rewrites data);
   generating the standalone at the root (no inlining).
+- **A value a ref names inside a data keyword is a schema** (`#/examples/0`, `#/$defs/H/enum/0`), since the
+  registry reads a ref's target as a schema whatever holds it, so its refs are rewritten like any schema's: into
+  the hoisted entries when inlined, through moved keywords (`$defs` to `definitions`) in the converted document.
+  Only the exact value a ref names is entered (`RefPointers::add_data_keyword`), never the whole keyword: the
+  rest of `examples`, `enum`, `const` or `default` stays data and is left as written. Inside the named value,
+  keywords are read as inside a schema of an entered unknown keyword. The walks register a data keyword only when
+  its value is an object or a list holding one (or a list), so documents without such data pay nothing.
+  Limits: a data keyword inside an entered unknown keyword or a named value is followed by the ref-tail walk
+  only, and the converter does not convert keywords inside a named value (a `$defs` or `$anchor` there is
+  left as written, which no verdict depends on unless a ref goes through it). Rejected: copying the named value
+  into a new definition and pointing the ref there (changes the data the user wrote, and a ref from outside
+  the document would still name the old place).
 
 #### Errors, never approximations
 

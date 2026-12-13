@@ -22,7 +22,7 @@
 //! [`is_schema_content`]: crate::json_schema::registry::is_schema_content
 
 use crate::json_pointer::{decode_token, fragment_to_pointer};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
 /// The multiplier of the rolling hash of a token sequence: `H(s + [t]) = H(s) * B + h(t)`.
@@ -53,6 +53,16 @@ pub(super) struct RefPointers {
     waiting: HashMap<u64, Vec<usize>>,
     /// Keywords entered and not yet handed out by [`RefPointers::next_entered`].
     entered: VecDeque<usize>,
+    /// The data keywords, each as its location and name.
+    data: Vec<(Vec<String>, String)>,
+    /// Each data keyword, by the same keys as `waiting`: unlike an unknown keyword, it keeps
+    /// waiting once a ref names it, since each ref names a value of its own there.
+    data_waiting: HashMap<u64, Vec<usize>>,
+    /// The values refs name inside data keywords, not yet handed out by
+    /// [`RefPointers::next_data_target`]: the keyword's number and the tokens past it.
+    data_targets: VecDeque<(usize, Vec<String>)>,
+    /// Every value handed to `data_targets`, so each is handed out once.
+    data_seen: HashSet<(usize, Vec<String>)>,
 }
 
 impl RefPointers {
@@ -65,6 +75,10 @@ impl RefPointers {
             keywords: Vec::new(),
             waiting: HashMap::new(),
             entered: VecDeque::new(),
+            data: Vec::new(),
+            data_waiting: HashMap::new(),
+            data_targets: VecDeque::new(),
+            data_seen: HashSet::new(),
         }
     }
 
@@ -105,6 +119,17 @@ impl RefPointers {
                     }
                     true
                 });
+            }
+            if let Some(waiting) = self.data_waiting.get(&key) {
+                for &id in waiting {
+                    let (location, name) = &self.data[id];
+                    if name == token && location.ends_with(&tokens[..index]) {
+                        let target: (usize, Vec<String>) = (id, tokens[index + 1..].to_vec());
+                        if self.data_seen.insert(target.clone()) {
+                            self.data_targets.push_back(target);
+                        }
+                    }
+                }
             }
             before = before.wrapping_mul(BASE).wrapping_add(hash);
         }
@@ -153,6 +178,44 @@ impl RefPointers {
             name: keyword,
             entered,
         });
+    }
+
+    /// Adds the data keyword `keyword` (one whose value the registry reads as data, such as
+    /// `examples` or `enum`) of the schema at `location`, numbered by the order of these calls
+    /// apart from the unknown keywords. Unlike an unknown keyword's, its value is no schema as a
+    /// whole: only a value a ref names exactly inside it is one, since the registry reads a ref's
+    /// target as a schema whatever holds it. Each such value, named by a ref matched as
+    /// [`RefPointers::add_keyword`] matches (its pointer names `keyword` right after tokens that
+    /// end `location`), is queued once for [`RefPointers::next_data_target`].
+    pub(super) fn add_data_keyword(&mut self, location: Vec<String>, keyword: String) {
+        let id: usize = self.data.len();
+        let name: u64 = self.token_hash(&keyword);
+        let mut suffix: u64 = 0;
+        let mut power: u64 = 1;
+        for start in (0..=location.len()).rev() {
+            if start < location.len() {
+                suffix = suffix.wrapping_add(self.token_hash(&location[start]).wrapping_mul(power));
+                power = power.wrapping_mul(BASE);
+            }
+            let key: u64 = self.key(suffix, name);
+            for &(pointer, index) in self.prefixes.get(&key).into_iter().flatten() {
+                let tokens: &[String] = &self.pointers[pointer];
+                if tokens[index] == keyword && location.ends_with(&tokens[..index]) {
+                    let target: (usize, Vec<String>) = (id, tokens[index + 1..].to_vec());
+                    if self.data_seen.insert(target.clone()) {
+                        self.data_targets.push_back(target);
+                    }
+                }
+            }
+            self.data_waiting.entry(key).or_default().push(id);
+        }
+        self.data.push((location, keyword));
+    }
+
+    /// The next value a ref names inside a data keyword: the keyword's number and the JSON
+    /// Pointer tokens of the value within the keyword's value. Each is handed out once.
+    pub(super) fn next_data_target(&mut self) -> Option<(usize, Vec<String>)> {
+        self.data_targets.pop_front()
     }
 
     /// The next keyword entered (by its number), each once.
@@ -212,6 +275,21 @@ pub(super) fn tokens_of(pointer: &str) -> Vec<String> {
         .skip(1)
         .map(|token: &str| decode_token(token).unwrap_or_else(|_| token.to_string()))
         .collect()
+}
+
+/// The value at the JSON Pointer tokens `tokens` in `value`, if any.
+pub(super) fn value_in<'v>(
+    value: &'v serde_json::Value,
+    tokens: &[String],
+) -> Option<&'v serde_json::Value> {
+    tokens.iter().try_fold(
+        value,
+        |value: &serde_json::Value, token: &String| match value {
+            serde_json::Value::Object(map) => map.get(token.as_str()),
+            serde_json::Value::Array(items) => items.get(token.parse::<usize>().ok()?),
+            _ => None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -274,6 +352,48 @@ mod tests {
         refs.add_keyword(Vec::new(), "x-other".to_string());
         refs.add("https://example.com/r#/x-k/S");
         let actual: Vec<usize> = drain(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    /// Every value named inside a data keyword, in the order they were.
+    fn drain_targets(refs: &mut RefPointers) -> Vec<(usize, Vec<String>)> {
+        std::iter::from_fn(|| refs.next_data_target()).collect()
+    }
+
+    /// Each value a ref names inside a data keyword is handed out once, with the tokens past
+    /// the keyword, whether the ref comes before or after the keyword; refs that name the same
+    /// value hand it out once, and the keyword keeps waiting for refs to other values.
+    #[test]
+    fn each_value_a_ref_names_in_a_data_keyword_is_handed_out_once() {
+        let expected: Vec<(usize, Vec<String>)> = vec![
+            (0, tokens(&["0"])),
+            (0, tokens(&["1", "x"])),
+            (1, Vec::new()),
+        ];
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add("#/properties/p/examples/0");
+        refs.add_data_keyword(tokens(&["properties", "p"]), "examples".to_string());
+        refs.add("#/properties/p/examples/0");
+        refs.add("#/properties/p/examples/1/x");
+        refs.add_data_keyword(tokens(&["properties", "p"]), "default".to_string());
+        refs.add("#/properties/q/default");
+        refs.add("#/properties/p/default");
+        let actual: Vec<(usize, Vec<String>)> = drain_targets(&mut refs);
+        assert_eq!(expected, actual);
+    }
+
+    /// A data keyword is never entered as a whole: [`RefPointers::next_data_target`] hands out
+    /// the values refs name in it, the whole value too (its caller reads only an object).
+    #[test]
+    fn a_data_keyword_is_never_entered() {
+        let expected: (Vec<usize>, Vec<(usize, Vec<String>)>) =
+            (Vec::new(), vec![(0, tokens(&["0"])), (0, Vec::new())]);
+        let mut refs: RefPointers = RefPointers::new();
+        refs.add_data_keyword(Vec::new(), "examples".to_string());
+        refs.add("#/examples/0");
+        refs.add("#/examples");
+        let actual: (Vec<usize>, Vec<(usize, Vec<String>)>) =
+            (drain(&mut refs), drain_targets(&mut refs));
         assert_eq!(expected, actual);
     }
 

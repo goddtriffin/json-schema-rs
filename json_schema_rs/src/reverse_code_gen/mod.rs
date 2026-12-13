@@ -1143,7 +1143,7 @@ impl SchemaGenerator {
         // Dropping first: a draft-04 `$schema` dropped beside a `$ref` leaves the `id`s it held to
         // be read in the target's draft.
         self.drop_hand_written_ids_beside_refs(&mut body, spec);
-        self.read_draft_04_ids_in_place(&mut body, spec);
+        self.read_ids_in_target_draft_in_place(&mut body, spec);
         self.resolve_self_refs(&mut body);
         // Before anything reads what the document refers to: a definition left unused may hold the
         // only `$ref` to a resource.
@@ -1356,25 +1356,35 @@ impl SchemaGenerator {
         }
     }
 
-    /// Spells the draft-04 `id` of every schema the document holds as the model's `$id` on a
-    /// draft-04 `target`: the root `body`, each resource's body, and every definition. A
-    /// hand-written schema there (a root body, a `schema_with` or hand-written
+    /// Reads the identifiers of every schema the document holds in a draft 4-7 `target`'s
+    /// draft: the root `body`, each resource's body, and every definition. A hand-written
+    /// schema there (a root body, a `schema_with` or hand-written
     /// [`ToJsonSchema::json_schema_with`] result) is read in the target's draft, as
-    /// [`SchemaGenerator::inline_subschema`] reads a standalone without `$schema` (see
-    /// [`read_draft_04_ids_as_model_ids`]), so `schema()` and `to_value()` read its `id` alike.
-    /// What `inline_subschema` already read holds no `id` it would rename.
-    fn read_draft_04_ids_in_place(&mut self, body: &mut JsonSchema, target: Option<SpecVersion>) {
-        if target != Some(SpecVersion::Draft04) {
+    /// [`SchemaGenerator::inline_subschema`] reads a standalone without `$schema`, so `schema()`
+    /// and `to_value()` read it alike: an `$anchor` an identifier of its name makes inert is
+    /// dropped ([`drop_inert_anchors`]), and on draft 4 `id` is spelled as the model's `$id`
+    /// ([`read_draft_04_ids_as_model_ids`]). What `inline_subschema` already read holds nothing
+    /// either would change.
+    fn read_ids_in_target_draft_in_place(
+        &mut self,
+        body: &mut JsonSchema,
+        target: Option<SpecVersion>,
+    ) {
+        if !matches!(
+            target,
+            Some(SpecVersion::Draft04 | SpecVersion::Draft06 | SpecVersion::Draft07)
+        ) {
             return;
         }
-        read_draft_04_ids_as_model_ids(body, target);
+        let read = |schema: &mut JsonSchema| read_ids_in_target_draft(schema, target);
+        read(body);
         let built = self
             .resources
             .iter_mut()
             .filter_map(|resource| resource.built.as_mut());
         let mut scopes: Vec<&mut Scope> = vec![&mut self.document];
         for (resource_body, scope) in built {
-            read_draft_04_ids_as_model_ids(resource_body, target);
+            read(resource_body);
             scopes.push(scope);
         }
         for definition in scopes
@@ -1382,7 +1392,7 @@ impl SchemaGenerator {
             .flat_map(|scope: &mut Scope| scope.definitions.iter_mut())
         {
             if let Some(schema) = definition.body.as_mut().and_then(Schema::as_object_mut) {
-                read_draft_04_ids_as_model_ids(schema, target);
+                read(schema);
             }
         }
     }
@@ -1915,14 +1925,17 @@ impl SchemaGenerator {
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
     /// the model reads the tuple as the target does. On a draft-04 target a schema without
     /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
-    /// anchors; `$id` also names them there, as in the model.
+    /// anchors; `$id` also names them there, as in the model. On a draft 4-7 target, a
+    /// hand-written `$anchor` (or, on draft 4, fragment `$id`) beside an identifier of the
+    /// target's that declares the same anchor in the same resource names nothing there, and is
+    /// dropped (see [`drop_inert_anchors`]).
     pub fn inline_subschema(&mut self, mut schema: JsonSchema) -> JsonSchema {
         let read_in_target_draft: bool = schema
             .schema
             .as_deref()
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
-        read_draft_04_ids_as_model_ids(&mut schema, self.settings.target().spec_version());
+        read_ids_in_target_draft(&mut schema, self.settings.target().spec_version());
         drop_ids_beside_refs(&mut schema, self.settings.target().spec_version(), None);
         let written_in_2019_09: bool = schema
             .schema
@@ -2966,7 +2979,7 @@ impl Scope {
         let document: std::cell::OnceCell<serde_json::Value> = std::cell::OnceCell::new();
         let reading: inlined_unknown_keywords::Reading =
             inlined_unknown_keywords::Reading::new(target);
-        let entered: Vec<Vec<String>> =
+        let entered: Vec<inlined_unknown_keywords::Entered> =
             inlined_unknown_keywords::entered_keywords(&standalone, reading);
         let rewrite = |schema: &mut JsonSchema, location: &[String]| {
             let inlined: Inlined<'_> = Inlined {
@@ -3145,8 +3158,9 @@ struct Inlined<'a> {
     standalone: &'a JsonSchema,
     /// `standalone` as JSON, once read.
     document: &'a std::cell::OnceCell<serde_json::Value>,
-    /// The locations of its unknown keywords a ref enters (see [`inlined_unknown_keywords`]).
-    entered: &'a [Vec<String>],
+    /// The values whose refs are refs though no schema walk reaches them: the unknown keywords
+    /// a ref enters, and the values refs name in data keywords (see [`inlined_unknown_keywords`]).
+    entered: &'a [inlined_unknown_keywords::Entered],
     /// How the model and the target read the keywords inside them.
     reading: inlined_unknown_keywords::Reading,
 }
@@ -3190,12 +3204,14 @@ fn rewrite_inlined_refs(
             })
     };
     for entered in inlined.entered {
-        let Some(slot) = inlined_unknown_keywords::value_at(schema, location, entered) else {
+        let Some(slot) = inlined_unknown_keywords::value_at(schema, location, &entered.location)
+        else {
             continue;
         };
         slot.visit(|value: &mut serde_json::Value| {
             inlined_unknown_keywords::for_each_entered_schema(
                 value,
+                entered.schema,
                 inlined.reading,
                 &mut |object: &mut serde_json::Map<String, serde_json::Value>| {
                     if recursive
@@ -5418,7 +5434,7 @@ fn drop_ids_beside_refs(
 
 /// Spells the draft-04 identifier `id` of `schema`, a standalone schema without `$schema`
 /// inlined on a draft-04 `target` (or a hand-written schema the document holds, see
-/// [`SchemaGenerator::read_draft_04_ids_in_place`]), with the model's `$id`, at any depth: the
+/// [`SchemaGenerator::read_ids_in_target_draft_in_place`]), with the model's `$id`, at any depth: the
 /// standalone is read
 /// in the target's draft, where `id` names a resource or an anchor and `$id` names nothing. So
 /// every walk that reads the model's `$id` (resources the inlining embeds whole, anchors, refs)
@@ -5489,6 +5505,153 @@ fn read_draft_04_ids_as_model_ids(schema: &mut JsonSchema, target: Option<SpecVe
             }
         }
     }
+}
+
+/// Reads the identifiers of `schema`, a standalone without `$schema` (or a hand-written schema
+/// the document holds), in a draft 4-7 `target`'s draft: drops the anchors that name nothing
+/// there ([`drop_inert_anchors`]), then spells draft 4's `id` as the model's `$id`
+/// ([`read_draft_04_ids_as_model_ids`]).
+fn read_ids_in_target_draft(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+    drop_inert_anchors(schema, target);
+    read_draft_04_ids_as_model_ids(schema, target);
+}
+
+/// Drops each `$anchor` (and, on draft 4, each fragment-only `$id`) of `schema` that names an
+/// anchor the target's own identifier keyword (`$id` on drafts 6 and 7, `id` on draft 4) declares
+/// in the same resource, in a standalone without `$schema` read in a draft 4-7 `target`'s draft.
+/// Neither keyword names anything in that draft, so the anchor names only the schema whose
+/// identifier declares it, as the target reads it, and the model must not declare it twice (a
+/// [`ReverseCodeGenError::DuplicateAnchor`]). An `$anchor` no such identifier declares stays one
+/// in the model, written in the target's naming form, since a ref may name it. An identifier
+/// beside a `$ref` is ignored there, so it declares nothing; a resource starts at a non-fragment
+/// identifier; an embedded schema with its own `$schema` is left as written. Raw (extension)
+/// subschemas are found as in [`drop_ids_beside_refs`]. Runs before draft-04 `id` is read as the
+/// model's `$id` ([`read_draft_04_ids_as_model_ids`]).
+fn drop_inert_anchors(schema: &mut JsonSchema, target: Option<SpecVersion>) {
+    let naming: &'static str = match target {
+        Some(SpecVersion::Draft04) => "id",
+        Some(SpecVersion::Draft06 | SpecVersion::Draft07) => "$id",
+        _ => return,
+    };
+    if schema.schema.is_some() {
+        return;
+    }
+    let declared: HashSet<(usize, String)> = walk_inert_anchors(schema, target, naming, None);
+    if !declared.is_empty() {
+        walk_inert_anchors(schema, target, naming, Some(&declared));
+    }
+}
+
+/// The walk of [`drop_inert_anchors`]: with no `drop`, returns each `(resource, name)` the
+/// identifier keyword `naming` declares as an anchor; with `drop`, drops the keywords that name
+/// one of those, and returns nothing. Both walks number the resources alike.
+fn walk_inert_anchors(
+    schema: &mut JsonSchema,
+    target: Option<SpecVersion>,
+    naming: &'static str,
+    drop: Option<&HashSet<(usize, String)>>,
+) -> HashSet<(usize, String)> {
+    let reading: Reading = Reading {
+        dialect: target.map(Dialect::for_spec_version),
+        tables: anchors::Tables::for_model(target),
+    };
+    let mut declared: HashSet<(usize, String)> = HashSet::new();
+    let mut resources: usize = 1;
+    // What the identifier `id` of a schema with or without a `$ref` makes of it: a resource of
+    // its own (the next number), or an anchor `declared` gets in `resource`.
+    let mut read_id = |id: Option<&str>, has_ref: bool, resource: usize, collect: bool| -> usize {
+        match id {
+            Some(id) if !has_ref => match id.strip_prefix('#') {
+                Some(name) => {
+                    if collect && !name.is_empty() {
+                        declared.insert((resource, name.to_string()));
+                    }
+                    resource
+                }
+                None if !id.is_empty() => {
+                    resources += 1;
+                    resources - 1
+                }
+                None => resource,
+            },
+            _ => resource,
+        }
+    };
+    // Whether `name` is one to drop in `resource`.
+    let names = |name: Option<&str>, resource: usize| -> bool {
+        drop.zip(name)
+            .is_some_and(|(declared, name)| declared.contains(&(resource, name.to_string())))
+    };
+    let mut stack: Vec<(RefNode<'_>, usize)> = vec![(RefNode::Typed(schema), 0)];
+    let mut is_root: bool = true;
+    while let Some((node, resource)) = stack.pop() {
+        let root: bool = std::mem::take(&mut is_root);
+        match node {
+            RefNode::Typed(current) => {
+                if !root && current.schema.is_some() {
+                    continue;
+                }
+                let resource: usize = read_id(
+                    anchors::typed_id(current, naming),
+                    current.ref_.is_some(),
+                    resource,
+                    drop.is_none(),
+                );
+                let anchor: Option<&str> = current
+                    .extensions
+                    .get("$anchor")
+                    .and_then(serde_json::Value::as_str);
+                if names(anchor, resource) {
+                    current.extensions.remove("$anchor");
+                }
+                if naming == "id" && names(fragment_name(current.id.as_deref()), resource) {
+                    current.id = None;
+                }
+                let (subschemas, extensions) = current.subschemas_mut();
+                for (keyword, value) in extensions {
+                    push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
+                }
+                stack.extend(
+                    subschemas
+                        .into_iter()
+                        .map(|child: &mut JsonSchema| (RefNode::Typed(child), resource)),
+                );
+            }
+            RefNode::Raw(value) => {
+                let serde_json::Value::Object(object) = value else {
+                    continue;
+                };
+                if object.contains_key("$schema") {
+                    continue;
+                }
+                let resource: usize = read_id(
+                    object.get(naming).and_then(serde_json::Value::as_str),
+                    object.contains_key("$ref"),
+                    resource,
+                    drop.is_none(),
+                );
+                if names(
+                    object.get("$anchor").and_then(serde_json::Value::as_str),
+                    resource,
+                ) {
+                    object.remove("$anchor");
+                }
+                let id: Option<&str> = object.get("$id").and_then(serde_json::Value::as_str);
+                if naming == "id" && names(fragment_name(id), resource) {
+                    object.remove("$id");
+                }
+                for (keyword, value) in object.iter_mut() {
+                    push_raw_by_tables_as(reading, resource, keyword, value, &mut stack);
+                }
+            }
+        }
+    }
+    declared
+}
+
+/// The anchor name a fragment-only identifier `id` (`#name`) gives, if it is one.
+fn fragment_name(id: Option<&str>) -> Option<&str> {
+    id?.strip_prefix('#')
 }
 
 /// Pushes the subschemas a raw `keyword: value` holds, where `reading`'s tables say, each read
@@ -5572,12 +5735,12 @@ fn for_each_ref(
 
 /// Like [`for_each_ref`], for the reference keywords in `keywords` (`$ref` among them).
 ///
-/// The value of an unknown keyword (one neither table reads as subschemas and the schema's own
-/// table does not define: 2020-12 in the model, or an embedded `$schema`'s draft), and the
-/// model's `examples` (unknown on draft 4), is read only for the generator's own refs
-/// (provisional and resource refs): [`SchemaGenerator::inline_subschema`] writes them into the
-/// schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so they resolve and keep
-/// their definitions alive like any other. A ref a user wrote there may be data, so it is not visited.
+/// The value of a keyword neither table reads as subschemas (an unknown keyword, or a data
+/// keyword such as `examples`, `enum`, `const` or `default`, typed or raw) is read only for the
+/// generator's own refs (provisional and resource refs): [`SchemaGenerator::inline_subschema`]
+/// writes them into the schemas there that a ref reaches (see [`inlined_unknown_keywords`]), so
+/// they resolve and keep their definitions alive like any other. A ref a user wrote there may be
+/// data, so it is not visited.
 fn for_each_ref_of(
     schema: &mut JsonSchema,
     target: Option<SpecVersion>,
@@ -5601,17 +5764,18 @@ fn for_each_ref_of(
                     visit(reference);
                 }
                 let reading: Reading = Reading::of_typed(current, parent);
-                // On every target, for the generator's own refs only: they are written into
-                // `examples` only where the target lacks it (draft 4) and reads it as an unknown
-                // keyword, so elsewhere none is found.
-                if let Some(examples) = current.examples.as_mut() {
-                    visit_generator_refs(
-                        examples.iter_mut().collect(),
-                        skip_resources,
-                        keywords,
-                        visit,
-                    );
-                }
+                // For the generator's own refs only: they are written into the typed data
+                // keywords only where a ref reaches (or, on draft 4, enters `examples`).
+                let data: Vec<&mut serde_json::Value> = current
+                    .examples
+                    .iter_mut()
+                    .chain(current.enum_values.iter_mut())
+                    .flatten()
+                    .chain(current.const_value.iter_mut())
+                    .chain(current.default_value.iter_mut())
+                    .filter(|value: &&mut serde_json::Value| value.is_object() || value.is_array())
+                    .collect();
+                visit_generator_refs(data, skip_resources, keywords, visit);
                 let (subschemas, extensions) = current.subschemas_mut();
                 for (keyword, value) in extensions {
                     visit_raw_keyword(
@@ -5703,8 +5867,8 @@ fn visit_generator_refs(
 
 /// Reads the raw `keyword: value` of a schema read as `reading` for [`for_each_ref_of`]: visits it
 /// when it is one of `keywords`, pushes the subschemas it holds where `reading`'s tables say, and
-/// queues it in `unknown` when the schema's own table (2020-12 in the model, or an embedded
-/// `$schema`'s draft) does not define it either.
+/// otherwise queues it in `unknown` when it is an object or an array (an unknown or a data
+/// keyword's value, which may hold the generator's refs).
 fn visit_raw_keyword<'a>(
     reading: Reading,
     keywords: &[&str],
@@ -5720,7 +5884,7 @@ fn visit_raw_keyword<'a>(
         }
     } else if reading.tables.position(keyword).is_some() {
         push_raw_by_tables(reading, keyword, value, stack);
-    } else if reading.tables.own.keyword(keyword).is_none() {
+    } else if value.is_object() || value.is_array() {
         unknown.push(value);
     }
 }
@@ -16301,14 +16465,38 @@ mod tests {
                 assert_eq!(expected, actual);
             }
 
+            /// Below 2019-09 a hand-written `$anchor` names nothing: beside a fragment `$id` of
+            /// its name in the same resource it is dropped on drafts 6 and 7, where that `$id`
+            /// names the anchor, so `#a` names `A`. On draft 4 neither names anything as written
+            /// and the generator reads both as anchors (`$id` as in the model), a duplicate.
             #[test]
-            fn a_hand_written_anchor_and_a_fragment_id_of_one_name_are_a_duplicate_anchor() {
+            fn a_hand_written_anchor_beside_a_fragment_id_of_its_name_is_dropped_on_drafts_06_and_07(
+            ) {
                 let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
-                    Err(vec![ReverseCodeGenError::DuplicateAnchor {
-                        first: "#/definitions/A".to_string(),
-                        second: "#/definitions/B".to_string(),
-                        anchor: "a".to_string(),
-                    }]);
+                    if DIALECT == TargetDialect::Draft04 {
+                        Err(vec![ReverseCodeGenError::DuplicateAnchor {
+                            first: "#/definitions/A".to_string(),
+                            second: "#/definitions/B".to_string(),
+                            anchor: "a".to_string(),
+                        }])
+                    } else {
+                        Ok(serde_json::json!({
+                            "$schema": $schema_uri,
+                            "type": "object",
+                            "definitions": {
+                                "A": {"$id": "#a", "type": "string"},
+                                "B": {"type": "integer"}
+                            },
+                            "properties": {
+                                "s": {
+                                    "properties": {
+                                        "y": {"$ref": "#a"},
+                                        "z": {"$ref": "#/definitions/B"}
+                                    }
+                                }
+                            }
+                        }))
+                    };
                 let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
                     generated_result_with_inlined(
                         settings_for(DIALECT),
@@ -23569,32 +23757,24 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// Drafts 4-7 define no `$anchor`, so one in `h` does not keep `h`'s identifier either: once
-    /// it is dropped, the generator (which reads a hand-written `$anchor` on every target) finds
-    /// `foo` twice in the document's resource, an error rather than a `#foo` that dangles.
+    /// Drafts 6 and 7 define no `$anchor`, so one in `h` does not keep `h`'s identifier either,
+    /// nor does it name anything beside `B`'s `$id` of its name in the document's resource: it
+    /// is dropped, and `#foo` resolves against the document, to `B`.
     #[test]
-    fn a_plain_name_ref_beside_an_id_and_an_anchor_of_that_name_is_an_error_on_draft_06_and_07() {
-        let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> =
-            vec![
-                Err(vec![ReverseCodeGenError::DuplicateAnchor {
-                    first: "#/properties/h/definitions/F".to_string(),
-                    second: "#/definitions/B".to_string(),
-                    anchor: "foo".to_string(),
-                }]);
-                2
-            ];
-        let actual: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> =
+    fn a_plain_name_ref_beside_an_id_and_an_anchor_of_that_name_resolves_on_draft_06_and_07() {
+        let expected: Vec<(Vec<Vec<bool>>, Vec<String>, bool)> =
+            vec![(vec![vec![true, false, false]; 2], Vec::new(), true); 2];
+        let actual: Vec<(Vec<Vec<bool>>, Vec<String>, bool)> =
             [TargetDialect::Draft06, TargetDialect::Draft07]
                 .into_iter()
                 .map(|target: TargetDialect| {
-                    generated_from_hand_written(
+                    hand_written_verdicts_dangling_refs_and_validity(
                         target,
                         &hand_written_plain_name_beside_an_id_and_a_ref(
                             target,
                             &serde_json::json!({"$anchor": "foo"}),
                         ),
                     )
-                    .map(|generated: GeneratedSchema| generated.to_value())
                 })
                 .collect();
         assert_eq!(expected, actual);
@@ -27385,6 +27565,261 @@ mod tests {
         });
         let [(converted, _), _] = converted_and_inlined(TargetDialect::Draft04, &root);
         let actual: serde_json::Value = converted["examples"].clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// One target's outcome for a standalone whose root property refs a string schema: the
+    /// verdicts (standalone, model, document) on [`string_property_instances`], the dangling refs
+    /// of the converted root, the inlined model and the inlined document, and whether the
+    /// inlined document is valid against its metaschema.
+    type StringPropertyOutcome = (Vec<Vec<bool>>, [Vec<String>; 3], bool);
+
+    /// The instances of a ref to a string schema under root property `property`: a string, an
+    /// integer.
+    fn string_property_instances(property: &str) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({property: "s"}),
+            serde_json::json!({property: 1}),
+        ]
+    }
+
+    /// What a standalone whose property `p` refs a string schema gives on each verdict target
+    /// (see [`string_property_outcomes_of`]).
+    fn string_property_outcomes(standalone: &serde_json::Value) -> Vec<StringPropertyOutcome> {
+        string_property_outcomes_of(&VERDICT_TARGETS, standalone, "p")
+    }
+
+    /// What a standalone whose property `property` refs a string schema gives on each of `targets`:
+    /// the verdicts of the standalone, the model and the document; the refs that dangle in the
+    /// document converted at the root, the model and the document of it inlined; and whether
+    /// that document is valid against its metaschema.
+    fn string_property_outcomes_of(
+        targets: &[(TargetDialect, &str, bool)],
+        standalone: &serde_json::Value,
+        property: &str,
+    ) -> Vec<StringPropertyOutcome> {
+        targets
+            .iter()
+            .map(|(dialect, schema_uri, _): &(TargetDialect, &str, bool)| {
+                let verdicts: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+                    *dialect,
+                    schema_uri,
+                    standalone,
+                    &string_property_instances(property),
+                );
+                let generated: GeneratedSchema =
+                    inlined_beside_root_property(*dialect, standalone.clone());
+                let model: serde_json::Value =
+                    serde_json::to_value(generated.schema()).expect("json");
+                let [(_, converted_dangling), (inlined, inlined_dangling)] =
+                    converted_and_inlined(*dialect, standalone);
+                (
+                    verdicts,
+                    [converted_dangling, dangling_refs(&model), inlined_dangling],
+                    crate::meta::is_valid(&inlined),
+                )
+            })
+            .collect()
+    }
+
+    /// The outcome of [`string_property_outcomes_of`] on `targets` targets when all of them agree
+    /// with the standalone and no ref dangles.
+    fn agreeing_string_property_outcomes(targets: usize) -> Vec<StringPropertyOutcome> {
+        vec![
+            (
+                vec![vec![true, false]; 3],
+                [Vec::new(), Vec::new(), Vec::new()],
+                true,
+            );
+            targets
+        ]
+    }
+
+    /// A ref into `examples` makes the value it names a schema on every target, `examples` a data
+    /// keyword or not: the ref inside it follows the definitions at the root and inlined, in the
+    /// model and the document, and every verdict agrees with the standalone's.
+    #[test]
+    fn a_ref_into_examples_keeps_its_verdicts_and_resolves_on_every_target() {
+        let expected: Vec<StringPropertyOutcome> =
+            agreeing_string_property_outcomes(VERDICT_TARGETS.len());
+        let actual: Vec<StringPropertyOutcome> = string_property_outcomes(&ref_into_examples());
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref into the value of `default`, an entry of `enum` or one of `examples` (of a definition
+    /// nothing else applies) makes that value a schema on every target: its ref resolves at the
+    /// root and inlined, in the model and the document, and every verdict agrees with the
+    /// standalone's.
+    #[test]
+    fn a_ref_into_a_data_keyword_keeps_its_verdicts_and_resolves_on_every_target() {
+        let pointers: [&str; 3] = [
+            "#/$defs/H/default",
+            "#/$defs/H/enum/0",
+            "#/$defs/H/examples/1",
+        ];
+        let expected: Vec<Vec<StringPropertyOutcome>> =
+            vec![agreeing_string_property_outcomes(VERDICT_TARGETS.len()); pointers.len()];
+        let actual: Vec<Vec<StringPropertyOutcome>> = pointers
+            .iter()
+            .map(|pointer: &&str| {
+                string_property_outcomes(&serde_json::json!({
+                    "$defs": {
+                        "A": {"type": "string"},
+                        "H": {
+                            "default": {"$ref": "#/$defs/A"},
+                            "enum": [{"$ref": "#/$defs/A"}],
+                            "examples": [1, {"$ref": "#/$defs/A"}]
+                        }
+                    },
+                    "properties": {"p": {"$ref": pointer}}
+                }))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Only the value a ref names becomes a schema: on draft 7 the ref into `examples/0` follows
+    /// `$defs` to `definitions` there, and the other entry of `examples`, `enum`, `const` and
+    /// `default`, which no ref names, keep theirs as written, at the root and inlined.
+    #[test]
+    fn data_no_ref_names_is_left_as_written_beside_a_ref_into_data_on_draft_07() {
+        let root: serde_json::Value = serde_json::json!({
+            "$defs": {"A": {"type": "string"}},
+            "examples": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/A"}],
+            "enum": [{"$ref": "#/$defs/A"}],
+            "const": {"$ref": "#/$defs/A"},
+            "default": {"$ref": "#/$defs/A"},
+            "properties": {"p": {"$ref": "#/examples/0"}}
+        });
+        let data: serde_json::Value = serde_json::json!({
+            "examples": [{"$ref": "#/definitions/A"}, {"$ref": "#/$defs/A"}],
+            "enum": [{"$ref": "#/$defs/A"}],
+            "const": {"$ref": "#/$defs/A"},
+            "default": {"$ref": "#/$defs/A"}
+        });
+        let expected: [serde_json::Value; 2] = [data.clone(), data];
+        let keywords: [&str; 4] = ["examples", "enum", "const", "default"];
+        let data_of = |schema: &serde_json::Value| -> serde_json::Value {
+            keywords
+                .iter()
+                .map(|keyword: &&str| ((*keyword).to_string(), schema[*keyword].clone()))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+                .into()
+        };
+        let [(converted, _), (inlined, _)] = converted_and_inlined(TargetDialect::Draft07, &root);
+        let actual: [serde_json::Value; 2] = [
+            data_of(&converted),
+            data_of(&inlined["definitions"]["Inlined"]),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// The draft 4-7 targets of [`VERDICT_TARGETS`].
+    fn draft_04_to_07_verdict_targets() -> Vec<(TargetDialect, &'static str, bool)> {
+        VERDICT_TARGETS
+            .into_iter()
+            .filter(|(dialect, _, _): &(TargetDialect, &str, bool)| {
+                matches!(
+                    dialect,
+                    TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07
+                )
+            })
+            .collect()
+    }
+
+    /// Drafts 6 and 7 define no `$anchor`, so beside a fragment `$id` naming `foo` an `$anchor`
+    /// of that name is no anchor: `#foo` names `B` only, at the root and inlined, in the model and
+    /// the document, with no `DuplicateAnchor`.
+    #[test]
+    fn a_hand_written_anchor_beside_a_fragment_id_of_its_name_is_inert_on_drafts_06_and_07() {
+        let targets: Vec<(TargetDialect, &str, bool)> = draft_04_to_07_verdict_targets()
+            .into_iter()
+            .filter(|(dialect, _, _): &(TargetDialect, &str, bool)| {
+                *dialect != TargetDialect::Draft04
+            })
+            .collect();
+        let expected: Vec<StringPropertyOutcome> = agreeing_string_property_outcomes(targets.len());
+        let actual: Vec<StringPropertyOutcome> = string_property_outcomes_of(
+            &targets,
+            &serde_json::json!({
+                "definitions": {
+                    "B": {"$id": "#foo", "type": "string"},
+                    "F": {"$anchor": "foo"}
+                },
+                "properties": {"k": {"$ref": "#foo"}}
+            }),
+            "k",
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 4 names an anchor with `id` only: beside an `id` naming `foo`, neither an `$anchor`
+    /// nor a `$id` of that name is one, so `#foo` names `B` only, at the root and inlined, in the
+    /// model and the document, with no `DuplicateAnchor`.
+    #[test]
+    fn a_hand_written_anchor_or_dollar_id_beside_an_id_of_its_name_is_inert_on_draft_04() {
+        let targets: Vec<(TargetDialect, &str, bool)> = draft_04_to_07_verdict_targets()
+            .into_iter()
+            .filter(|(dialect, _, _): &(TargetDialect, &str, bool)| {
+                *dialect == TargetDialect::Draft04
+            })
+            .collect();
+        let expected: Vec<Vec<StringPropertyOutcome>> =
+            vec![agreeing_string_property_outcomes(targets.len()); 2];
+        let actual: Vec<Vec<StringPropertyOutcome>> = [
+            serde_json::json!({"$anchor": "foo"}),
+            serde_json::json!({"$id": "#foo"}),
+        ]
+        .into_iter()
+        .map(|inert: serde_json::Value| {
+            string_property_outcomes_of(
+                &targets,
+                &serde_json::json!({
+                    "definitions": {
+                        "B": {"id": "#foo", "type": "string"},
+                        "F": inert
+                    },
+                    "properties": {"k": {"$ref": "#foo"}}
+                }),
+                "k",
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A lone hand-written `$anchor` still names its schema on drafts 4-7, written in the target's
+    /// naming form: a fragment `$id` on drafts 6 and 7, an `id` on draft 4, at the root and
+    /// inlined.
+    #[test]
+    fn a_lone_hand_written_anchor_is_written_in_each_drafts_naming_form() {
+        let root: serde_json::Value = serde_json::json!({
+            "definitions": {"F": {"$anchor": "foo", "type": "string"}},
+            "properties": {"k": {"$ref": "#foo"}}
+        });
+        let targets: [(TargetDialect, &str); 3] = [
+            (TargetDialect::Draft07, "$id"),
+            (TargetDialect::Draft06, "$id"),
+            (TargetDialect::Draft04, "id"),
+        ];
+        let expected: Vec<[serde_json::Value; 2]> = targets
+            .iter()
+            .map(|(_, keyword): &(TargetDialect, &str)| {
+                let written: serde_json::Value =
+                    serde_json::json!({*keyword: "#foo", "type": "string"});
+                [written.clone(), written]
+            })
+            .collect();
+        let actual: Vec<[serde_json::Value; 2]> = targets
+            .iter()
+            .map(|(dialect, _): &(TargetDialect, &str)| {
+                let [(converted, _), (inlined, _)] = converted_and_inlined(*dialect, &root);
+                [
+                    converted["definitions"]["F"].clone(),
+                    inlined["definitions"]["F"].clone(),
+                ]
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 

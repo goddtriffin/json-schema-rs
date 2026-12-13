@@ -8,6 +8,11 @@
 //! like the refs of its typed subschemas. A `$ref` in a keyword no ref enters is data, and is
 //! left as written.
 //!
+//! A data keyword (`examples`, `enum`, `const`, `default`) is never entered as a whole, yet the
+//! registry reads a ref's target as a schema whatever holds it: the value a ref names exactly
+//! inside one (`#/examples/0`) is a schema, whose refs are refs too. The rest of the keyword,
+//! which no ref names, stays data and is left as written.
+//!
 //! The standalone has two readers, the 2020-12 model and the document in the target's dialect,
 //! and a `$ref` either one follows is rewritten ([`Reading`]). Refs and keywords inside nested
 //! resources are skipped: their pointers name places in the nested resource, which moves as a
@@ -16,7 +21,7 @@
 use super::REFERENCE_KEYWORDS;
 use super::dialect::{holds_list, subschema_position, table_defines, written_as};
 use super::resource_uri;
-use super::unknown_keywords::RefPointers;
+use super::unknown_keywords::{RefPointers, value_in};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, JsonSchema, Schema, SpecVersion, SubschemaPosition};
 use serde_json::{Map, Value};
@@ -90,6 +95,11 @@ struct Walk<'a> {
     references: Vec<&'a str>,
     /// The unknown keywords read.
     keywords: Vec<Keyword<'a>>,
+    /// The data keywords read whose value may hold a schema a ref names (an object, or an array
+    /// that holds one or another array).
+    data: Vec<Keyword<'a>>,
+    /// The values refs name in `data`: each keyword's index, and the tokens past it.
+    targets: Vec<(usize, Vec<String>)>,
     /// The root being read.
     root: usize,
 }
@@ -181,15 +191,46 @@ impl<'a> Walk<'a> {
         // The model holds `examples` as data, and the target may lack it (draft 4), which makes
         // it an unknown keyword there. Every target reads the model's other typed data keywords
         // (`const`, `default`, `enum`) as data, under the name the conversion writes them as.
-        if let Some(examples) = &schema.examples
-            && matches!(self.reading.held("examples"), Held::Unknown)
-        {
-            self.keywords.push(Keyword {
-                at,
-                name: "examples",
-                value: Cow::Owned(Value::Array(examples.clone())),
-                root: self.root,
-            });
+        let lists: [(&'a str, Option<&'a Vec<Value>>); 2] = [
+            ("examples", schema.examples.as_ref()),
+            ("enum", schema.enum_values.as_ref()),
+        ];
+        for (name, list) in lists {
+            let Some(list) = list else {
+                continue;
+            };
+            match self.reading.held(name) {
+                Held::Unknown => self.keywords.push(Keyword {
+                    at,
+                    name,
+                    value: Cow::Owned(Value::Array(list.clone())),
+                    root: self.root,
+                }),
+                Held::Data if list.iter().any(may_hold_schema) => self.data.push(Keyword {
+                    at,
+                    name,
+                    value: Cow::Owned(Value::Array(list.clone())),
+                    root: self.root,
+                }),
+                Held::Data | Held::Schemas(..) => {}
+            }
+        }
+        let singles: [(&'a str, Option<&'a Value>); 2] = [
+            ("const", schema.const_value.as_ref()),
+            ("default", schema.default_value.as_ref()),
+        ];
+        for (name, value) in singles {
+            if let Some(value) = value
+                && value.is_object()
+                && matches!(self.reading.held(name), Held::Data)
+            {
+                self.data.push(Keyword {
+                    at,
+                    name,
+                    value: Cow::Borrowed(value),
+                    root: self.root,
+                });
+            }
         }
         for (key, value) in &schema.extensions {
             self.keyword(key, value, at);
@@ -214,7 +255,21 @@ impl<'a> Walk<'a> {
                 });
                 return;
             }
-            Held::Data => return,
+            Held::Data => {
+                if value.is_object()
+                    || value
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(may_hold_schema))
+                {
+                    self.data.push(Keyword {
+                        at,
+                        name: key,
+                        value: Cow::Borrowed(value),
+                        root: self.root,
+                    });
+                }
+                return;
+            }
             Held::Schemas(position, list) => (position, list),
         };
         let container: usize = self.child(at, Cow::Borrowed(key));
@@ -251,18 +306,45 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The locations (JSON Pointer tokens, the keyword's name last) of the unknown keywords of
-/// `standalone` that a ref enters, outside nested resources, read by `reading`. None are nested
-/// in another: the walk does not look for keywords inside an unknown keyword's value, since
-/// [`for_each_entered_schema`] reads all of it.
-pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec<Vec<String>> {
+/// A value of a standalone whose refs are refs, though its schema is not walked to it: the value
+/// of an unknown keyword a ref enters, or a value a ref names inside a data keyword.
+pub(super) struct Entered {
+    /// Its JSON Pointer tokens in the standalone.
+    pub(super) location: Vec<String>,
+    /// Whether it is a schema itself (a ref names it), else a container read by content.
+    pub(super) schema: bool,
+}
+
+/// The values of `standalone` whose refs [`for_each_entered_schema`] finds, outside nested
+/// resources, read by `reading`: the unknown keywords a ref enters, and the values refs name
+/// inside data keywords. None of these unknown keywords is nested in another: the walk does not
+/// look for keywords inside an unknown keyword's value, since [`for_each_entered_schema`] reads
+/// all of it. Nor does it look for data keywords inside one, or inside a value a ref names in a
+/// data keyword: a ref to a value in there is followed in the standalone, but its refs are not
+/// rewritten.
+pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec<Entered> {
     let (walk, refs, _): (Walk<'_>, RefPointers, _) = enter(&[(&[], standalone)], reading);
-    walk.keywords
+    let keywords = walk
+        .keywords
         .iter()
         .enumerate()
         .filter(|(id, _)| refs.is_entered(*id))
-        .map(|(_, keyword)| keyword.location(&walk))
-        .collect()
+        .map(|(_, keyword)| Entered {
+            location: keyword.location(&walk),
+            schema: false,
+        });
+    let targets = walk
+        .targets
+        .iter()
+        .map(|(id, rest): &(usize, Vec<String>)| {
+            let mut location: Vec<String> = walk.data[*id].location(&walk);
+            location.extend(rest.iter().cloned());
+            Entered {
+                location,
+                schema: true,
+            }
+        });
+    keywords.chain(targets).collect()
 }
 
 /// The refs inside the unknown keywords that a ref enters in a document made of `roots`, each
@@ -275,30 +357,44 @@ pub(super) fn refs_in_entered_keywords(
     reading: Reading,
     skipped: &[String],
 ) -> Vec<(usize, String)> {
-    let (walk, _, found): (Walk<'_>, RefPointers, Vec<(usize, String)>) = enter(roots, reading);
+    let (walk, _, found): (Walk<'_>, RefPointers, Vec<(Found, String)>) = enter(roots, reading);
     found
         .into_iter()
-        .filter(|(id, _)| {
-            let keyword: &Keyword<'_> = &walk.keywords[*id];
-            keyword.root != 0 || !keyword.location(&walk).starts_with(skipped)
+        .filter_map(|(found, reference)| {
+            let keyword: &Keyword<'_> = match found {
+                Found::Keyword(id) => &walk.keywords[id],
+                Found::Data(id) => &walk.data[id],
+            };
+            (keyword.root != 0 || !keyword.location(&walk).starts_with(skipped))
+                .then_some((keyword.root, reference))
         })
-        .map(|(id, reference)| (walk.keywords[id].root, reference))
         .collect()
 }
 
-/// Walks `roots` (see [`refs_in_entered_keywords`]) and enters their unknown keywords: the walk,
-/// the refs matched against its keywords, and each ref read inside an entered keyword with the
-/// keyword's index.
+/// Where [`enter`] read a ref: in an entered unknown keyword, or in a value a ref names inside a
+/// data keyword (each by its index in the walk).
+#[derive(Clone, Copy)]
+enum Found {
+    Keyword(usize),
+    Data(usize),
+}
+
+/// Walks `roots` (see [`refs_in_entered_keywords`]) and enters their unknown keywords and the
+/// values refs name in their data keywords: the walk (with those values), the refs matched
+/// against its keywords, and each ref read inside an entered keyword or a named value, with
+/// where.
 fn enter<'a>(
     roots: &[(&[String], &'a JsonSchema)],
     reading: Reading,
-) -> (Walk<'a>, RefPointers, Vec<(usize, String)>) {
+) -> (Walk<'a>, RefPointers, Vec<(Found, String)>) {
     let mut walk: Walk<'a> = Walk {
         reading,
         locations: Vec::new(),
         stack: Vec::new(),
         references: Vec::new(),
         keywords: Vec::new(),
+        data: Vec::new(),
+        targets: Vec::new(),
         root: 0,
     };
     for (root, &(tokens, schema)) in roots.iter().enumerate() {
@@ -321,8 +417,8 @@ fn enter<'a>(
         }
     }
     let mut refs: RefPointers = RefPointers::new();
-    let mut found: Vec<(usize, String)> = Vec::new();
-    if walk.keywords.is_empty() {
+    let mut found: Vec<(Found, String)> = Vec::new();
+    if walk.keywords.is_empty() && walk.data.is_empty() {
         return (walk, refs, found);
     }
     for reference in &walk.references {
@@ -331,21 +427,47 @@ fn enter<'a>(
     for keyword in &walk.keywords {
         refs.add_keyword(walk.tokens(keyword.at), keyword.name.to_string());
     }
-    while let Some(id) = refs.next_entered() {
-        let mut value: Value = walk.keywords[id].value.clone().into_owned();
-        for_each_entered_schema(&mut value, reading, &mut |schema: &mut Map<
+    for keyword in &walk.data {
+        refs.add_data_keyword(walk.tokens(keyword.at), keyword.name.to_string());
+    }
+    // Reading an entered keyword or a named value adds its refs, which may enter or name more.
+    loop {
+        let (mut value, schema, at): (Value, bool, Found) = if let Some(id) = refs.next_entered() {
+            (
+                walk.keywords[id].value.clone().into_owned(),
+                false,
+                Found::Keyword(id),
+            )
+        } else if let Some((id, rest)) = refs.next_data_target() {
+            let Some(value) = value_in(&walk.data[id].value, &rest).filter(|v| v.is_object())
+            else {
+                continue;
+            };
+            let value: Value = value.clone();
+            walk.targets.push((id, rest));
+            (value, true, Found::Data(id))
+        } else {
+            break;
+        };
+        for_each_entered_schema(&mut value, schema, reading, &mut |schema: &mut Map<
             String,
             Value,
         >| {
             for keyword in REFERENCE_KEYWORDS {
                 if let Some(Value::String(reference)) = schema.get(keyword) {
                     refs.add(reference);
-                    found.push((id, reference.clone()));
+                    found.push((at, reference.clone()));
                 }
             }
         });
     }
     (walk, refs, found)
+}
+
+/// Whether `value`, an entry of a data keyword's list, may hold a schema a ref names: an object,
+/// or an array, which may hold one.
+fn may_hold_schema(value: &Value) -> bool {
+    value.is_object() || value.is_array()
 }
 
 /// Whether the raw schema `object` starts a resource.
@@ -356,19 +478,21 @@ fn starts_resource(object: &Map<String, Value>) -> bool {
         .is_some_and(resource_uri::starts_resource)
 }
 
-/// Calls `visit` on each schema in `value`, the value of an entered unknown keyword, outside
-/// nested resources, read as the conversion reads it (see [`super::unknown_keywords`]): an
-/// object with a keyword of 2020-12 is a schema, any other object or array a container whose
-/// values are read the same way; inside a schema, a keyword is read by `reading`
-/// ([`Reading::held`]): subschemas, data, or an unknown keyword's container.
+/// Calls `visit` on each schema in `value`, outside nested resources, read as the conversion
+/// reads it (see [`super::unknown_keywords`]): `value` is a schema when `schema` holds (a value
+/// a ref names), else the value of an entered unknown keyword, where an object with a keyword of
+/// 2020-12 is a schema, any other object or array a container whose values are read the same
+/// way; inside a schema, a keyword is read by `reading` ([`Reading::held`]): subschemas, data,
+/// or an unknown keyword's container.
 pub(super) fn for_each_entered_schema(
     value: &mut Value,
+    schema: bool,
     reading: Reading,
     visit: &mut impl FnMut(&mut Map<String, Value>),
 ) {
     let dialect: Dialect = reading.model;
     // Each value, and whether it is a schema position (else to classify).
-    let mut stack: Vec<(&mut Value, bool)> = vec![(value, false)];
+    let mut stack: Vec<(&mut Value, bool)> = vec![(value, schema)];
     while let Some((value, schema)) = stack.pop() {
         let is_schema: bool = match &*value {
             Value::Object(map) => schema || is_schema_content(map, dialect),
@@ -480,6 +604,15 @@ pub(super) fn value_at<'a>(
             "examples" if tokens.len() == 0 => {
                 return schema.examples.as_mut().map(Slot::Examples);
             }
+            "examples" | "enum" => {
+                let list: &mut Vec<Value> = match token {
+                    "examples" => schema.examples.as_mut()?,
+                    _ => schema.enum_values.as_mut()?,
+                };
+                break list.get_mut(tokens.next()?.parse::<usize>().ok()?)?;
+            }
+            "const" if schema.const_value.is_some() => break schema.const_value.as_mut()?,
+            "default" if schema.default_value.is_some() => break schema.default_value.as_mut()?,
             _ => break schema.extensions.get_mut(token)?,
         };
         schema = entry.as_object_mut()?;
