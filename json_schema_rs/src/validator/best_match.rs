@@ -19,8 +19,8 @@ use std::cmp::{Ordering, Reverse};
 /// 2. When that error is an `anyOf` or `oneOf` no branch matched, the pick moves into the
 ///    branch that came closest, ranked by, in order:
 ///    - the instance being the kind of value the branch describes: a branch fails that test when
-///      it rejects the value's type, is the schema `false`, or has a `const` failing on the value
-///      or on one of its members (a tag, as in a discriminated union);
+///      it rejects the value's type, is the schema `false`, or has a tag failing on the value or
+///      on one of its members (a `const` or a single-value `enum`, as in a discriminated union);
 ///    - the deepest error in the branch: the branch the instance got furthest into;
 ///    - the fewest errors in the branch.
 ///
@@ -155,11 +155,11 @@ impl BranchRank {
 }
 
 /// Whether `error`, in a branch of a combinator evaluated at `at`, says the instance is not the
-/// kind of value the branch describes: the value's type rejected, the schema `false`, or a
-/// `const` failing on the value or on one of its members.
+/// kind of value the branch describes: the value's type rejected, the schema `false`, or a tag
+/// (a `const` or a single-value `enum`) failing on the value or on one of its members.
 fn rejects_kind(error: &ValidationError, at: &JsonPointer) -> bool {
     let location: &JsonPointer = &error.instance_location;
-    match error.kind {
+    match &error.kind {
         ValidationErrorKind::ExpectedObject { .. }
         | ValidationErrorKind::ExpectedString { .. }
         | ValidationErrorKind::ExpectedInteger { .. }
@@ -169,7 +169,8 @@ fn rejects_kind(error: &ValidationError, at: &JsonPointer) -> bool {
         | ValidationErrorKind::ExpectedNull { .. }
         | ValidationErrorKind::ExpectedType { .. }
         | ValidationErrorKind::FalseSchema => location == at,
-        ValidationErrorKind::NotConst { .. } => {
+        ValidationErrorKind::NotInEnum { allowed, .. } if allowed.len() != 1 => false,
+        ValidationErrorKind::NotConst { .. } | ValidationErrorKind::NotInEnum { .. } => {
             location == at
                 || (location.len() == at.len() + 1
                     && location.segments().take(at.len()).eq(at.segments()))
@@ -482,6 +483,81 @@ mod tests {
     }
 
     #[test]
+    fn best_match_passes_over_branch_whose_single_value_enum_tag_differs() {
+        let expected: Option<String> =
+            Some("/oneOf/0/required root: missing required property \"lives\"".to_string());
+        let actual: Option<String> = best(
+            &json!({"oneOf": [
+                {"properties": {"kind": {"enum": ["cat"]}}, "required": ["lives"]},
+                {"properties": {"kind": {"enum": ["dog"]}}, "required": ["barks"]}
+            ]}),
+            &json!({"kind": "cat"}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_passes_over_branch_whose_single_value_enum_differs() {
+        let expected: Option<String> =
+            Some("/anyOf/1/minimum root: value 3 is below minimum 5".to_string());
+        let actual: Option<String> = best(
+            &json!({"anyOf": [{"enum": [1]}, {"type": "integer", "minimum": 5}]}),
+            &json!(3),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_counts_multi_value_enum_as_ordinary_error() {
+        // The opposite of a single-value `enum`: an `enum` of several values constrains the
+        // member, so the branch with the deepest error wins.
+        let expected: Option<String> = Some(
+            "/oneOf/0/properties/kind/enum /kind: value \"dog\" not in enum (allowed: \"cat\", \"lion\")"
+                .to_string(),
+        );
+        let actual: Option<String> = best(
+            &json!({"oneOf": [
+                {"properties": {"kind": {"enum": ["cat", "lion"]}}},
+                {"required": ["z"]}
+            ]}),
+            &json!({"kind": "dog"}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_passes_over_single_value_enum_member_that_differs() {
+        // The single-value counterpart of the case above: the `enum` is a tag, so its branch
+        // is the wrong one however deep the error.
+        let expected: Option<String> =
+            Some("/oneOf/1/required root: missing required property \"z\"".to_string());
+        let actual: Option<String> = best(
+            &json!({"oneOf": [
+                {"properties": {"kind": {"enum": ["cat"]}}},
+                {"required": ["z"]}
+            ]}),
+            &json!({"kind": "dog"}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_counts_deeper_single_value_enum_as_ordinary_error() {
+        let expected: Option<String> = Some(
+            "/anyOf/0/properties/a/properties/b/enum /a/b: value 2 not in enum (allowed: 1)"
+                .to_string(),
+        );
+        let actual: Option<String> = best(
+            &json!({"anyOf": [
+                {"properties": {"a": {"properties": {"b": {"enum": [1]}}}}},
+                {"required": ["z"]}
+            ]}),
+            &json!({"a": {"b": 2}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn best_match_enters_branch_with_deepest_error() {
         let expected: Option<String> =
             Some("/anyOf/0/properties/a/type /a: expected string, got number".to_string());
@@ -648,6 +724,55 @@ mod tests {
             }),
             &json!({}),
             SpecVersion::Draft04,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_passes_over_single_value_enum_tag_through_definitions_ref_in_draft_4() {
+        // OpenAPI 3.0's discriminated unions: draft 4 has no `const`, so the tag is a
+        // single-value `enum`.
+        let expected: Option<String> =
+            Some("/oneOf/0/$ref/required root: missing required property \"name\"".to_string());
+        let actual: Option<String> = best_in(
+            &json!({
+                "oneOf": [{"$ref": "#/definitions/cat"}, {"$ref": "#/definitions/dog"}],
+                "definitions": {
+                    "cat": {
+                        "properties": {"kind": {"enum": ["cat"]}, "lives": {"maximum": 9}},
+                        "required": ["name"]
+                    },
+                    "dog": {
+                        "properties": {"kind": {"enum": ["dog"]}, "barks": {"type": "boolean"}},
+                        "required": ["barks"]
+                    }
+                }
+            }),
+            &json!({"kind": "cat", "lives": 10}),
+            SpecVersion::Draft04,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn best_match_passes_over_single_value_enum_tag_through_defs_ref() {
+        let expected: Option<String> =
+            Some("/oneOf/1/$ref/required root: missing required property \"name\"".to_string());
+        let actual: Option<String> = best(
+            &json!({
+                "oneOf": [{"$ref": "#/$defs/cat"}, {"$ref": "#/$defs/dog"}],
+                "$defs": {
+                    "cat": {
+                        "properties": {"kind": {"enum": ["cat"]}, "lives": {"maximum": 9}},
+                        "required": ["lives"]
+                    },
+                    "dog": {
+                        "properties": {"kind": {"enum": ["dog"]}, "barks": {"type": "boolean"}},
+                        "required": ["name"]
+                    }
+                }
+            }),
+            &json!({"kind": "dog", "barks": "loud"}),
         );
         assert_eq!(expected, actual);
     }

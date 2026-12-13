@@ -18,6 +18,7 @@ mod generated;
 mod instance;
 #[cfg(feature = "linear-regex")]
 mod linear_regex;
+mod messages;
 mod name_index;
 mod output;
 mod simple_pattern;
@@ -47,6 +48,7 @@ pub use generated::{
     NewtypeValue, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
 };
 pub use instance::{Instance, InstanceObject, InstanceRef};
+pub use messages::{ErrorMessages, ErrorMessagesError, WithMessages};
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};
 
 use crate::json_schema::{Registry, SchemaRef};

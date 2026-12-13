@@ -2701,8 +2701,9 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
   keyword's name. Kept: locations, property names, lengths and type names, since they are the payload's
   shape and an error without them cannot be acted on. Generated types' errors are `ValidationError`s, so
   `masked()` applies there too.
-- `--max-errors` and `--masked` conflict with `--output`: the output formats report every error with the
-  values the specification's output carries.
+- `--max-errors`, `--masked` and `--messages` conflict with `--output`: the output formats report every
+  error with the values and messages the specification's output carries. `--messages` also conflicts
+  with `--masked`, since a template may quote the value.
 - The macro takes no validator setting: generated types validate through their embedded schema with the
   defaults.
 
@@ -2722,17 +2723,19 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
      (python-jsonschema's weak keywords), and the first in the list wins a tie.
   2. A failed `anyOf` / `oneOf` is entered through its `causes`, at the branch that came closest: first the
      branch whose kind of value the instance is (none of its errors is a type mismatch or a `false` schema
-     at the combinator's value, or a `const` failing on that value or one of its members), then the
+     at the combinator's value, or a tag failing on that value or one of its members), then the
      branch with the deepest error (the one the instance got furthest into), then the branch with the
      fewest errors. Rule 1 then picks within that branch, and entering repeats for nested combinators.
   3. When two branches rank equal, nothing singles one out, and the `anyOf` / `oneOf` error itself is the
      pick rather than an arbitrary branch's.
 - **Deterministic**: the pick depends on the list alone, never on hashing or evaluation timing, and a tie
   falls to list order, which `validate` fixes.
-- **`const` counts as a tag one level down.** Tagged unions (OpenAPI's discriminator, the unions codegen
-  generates) select a branch with a `const` on a member, so a branch whose tag differs is the wrong
-  branch, however deep its other errors are. A `const` deeper down is a value constraint and ranks like
-  any other error. `enum` does not count: it more often constrains a value than selects a branch.
+- **A tag is a `const` or a single-value `enum`, on the value or one level down.** Tagged unions (OpenAPI's
+  discriminator, the unions codegen generates) select a branch with a tag on a member, so a branch whose
+  tag differs is the wrong branch, however deep its other errors are. A single-value `enum` means what a
+  `const` does, and is how draft 4 and OpenAPI 3.0, which have no `const`, write a tag. A tag deeper down
+  is a value constraint and ranks like any other error, and so does an `enum` of several values, which
+  more often constrains a value than selects a branch.
 - **Rejected:**
   - python-jsonschema's exact key. It ranks a type match only by whether the error's own subschema has a
     `type` the instance matches (which a branch without `type` never does), and its descent prefers the
@@ -2743,6 +2746,38 @@ to say what is wrong, for a CLI line or an API response that shows a single erro
     the keywords that branch.
   - `--best-match` with `--max-errors`: a cut list ranks only its prefix, so the CLI refuses the pair;
     the library documents it.
+
+### Custom and localised messages
+
+`ErrorMessages` (CLI `--messages FILE`) replaces the messages of chosen error kinds with templates, for
+custom wording or another language. `error.with_messages(&messages)` displays `<location>: <message>`, and
+`error.kind.with_messages(&messages)` the message alone. A kind with no template keeps its default message.
+
+| | Template (`{"AboveMaximum": ...}`) | Display of `{"maximum":10}` on `/age` = 15 |
+|---|---|---|
+| Default | none | `/age: value 15 is above maximum 10` |
+| Custom | `"must be at most {maximum}"` | `/age: must be at most 10` |
+| Localised | `"Wert {actual} ist größer als das Maximum {maximum}"` | `/age: Wert 15 ist größer als das Maximum 10` |
+
+- **A display over finished errors**, not a validator setting: the templates change no verdict and no error,
+  so `is_valid`, `validate` and the default `Display` cost nothing more, and the default messages stay
+  byte-identical. It composes with `best_match`. The macros take no argument, because generated types
+  return the same `ValidationError`s.
+- **Keyed by `ValidationErrorKind` variant name** (`AboveMaximum`, `MissingRequired`), with the variant's
+  fields as `{placeholders}` and `{{` / `}}` as literal braces (precedent: gojsonschema's `Locale`,
+  JsonSchema.Net's `ErrorMessages`, json_schemer's i18n keys, opis's `{placeholders}`). Keyword names were
+  rejected: one keyword has several kinds (`type` has 8, `oneOf` has 2) with different fields. `causes`
+  is not a placeholder; a list prints as its items joined with `, `, and a non-string `InvalidFormat`
+  value prints as JSON.
+- **Checked when set**: an unknown kind, an unknown placeholder or an unmatched brace is refused, every
+  problem collected into one `ErrorList` (the crate's rule), so rendering cannot fail.
+- **Rejected:**
+  - A message closure per kind: Rust callers who need logic match on `kind`, and a closure cannot come
+    from a file, which the CLI and translators need.
+  - A built-in catalogue of languages (ajv-i18n, JsonSchema.Net's resources): translations go stale with
+    every new kind, and a file per language is a caller's choice.
+  - Schema-level `errorMessage` (ajv-errors) and templates in the `--output` formats: deferred to #759;
+    `errorMessage` is non-standard and must stay opt-in.
 
 ### User-defined formats
 
