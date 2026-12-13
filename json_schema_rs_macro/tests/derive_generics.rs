@@ -406,14 +406,14 @@ fn a_flattened_generic_internally_tagged_enum_has_its_argument_schema() {
             "oneOf": [
                 {
                     "properties": {
-                        "kind": {"const": "Created", "type": "string"},
+                        "kind": {"enum": ["Created", 0], "type": ["integer", "string"]},
                         "payload": byte(),
                     },
                     "required": ["kind", "payload"],
                     "type": "object",
                 },
                 {
-                    "properties": {"kind": {"const": "Deleted", "type": "string"}},
+                    "properties": {"kind": {"enum": ["Deleted", 1], "type": ["integer", "string"]}},
                     "required": ["kind"],
                     "type": "object",
                 },
