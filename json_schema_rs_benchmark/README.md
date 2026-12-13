@@ -215,9 +215,10 @@ competitor (linked crates) are built by the driver.
 
 Every Rust tool, ours and every competitor's alike, is built with one profile, `benchmark` in
 [`profile.toml`](profile.toml): `codegen-units = 1` and `lto = "thin"` on top of `release`, and
-every function aligned to 64 bytes (`-Cllvm-args=-align-all-functions=6`, set as `build.rustflags`
-there because stable cargo has no per-profile rustflags; a `RUSTFLAGS` environment variable would
-replace it). Release builds and the published crates are untouched. The
+the functions it compiles aligned to 64 bytes (`-Cllvm-args=-align-all-functions=6`, set as
+`build.rustflags` there because stable cargo has no per-profile rustflags; a `RUSTFLAGS` environment
+variable would replace it). Functions std ships precompiled and does not instantiate in the build (its
+non-generic ones) keep their default alignment. Release builds and the published crates are untouched. The
 driver passes that file to every cargo command it runs (`--config profile.toml --profile
 benchmark`): the workspace builds and benches, both isolated builds, and the `cargo install` of
 each competitor CLI. Binaries land in `target/benchmark/`. The profile is recorded in the results
@@ -238,7 +239,16 @@ On [#742](https://github.com/goddtriffin/json-schema-rs/pull/742) against its pa
 alignment `make benchmark` reported `small/config` and `massive/k8s-deployment` validate (valid)
 27-29% slower, `large/api-catalog` 14% and `medium/user-profile` 12%, on paths the change speeds up
 or never reaches. With alignment, the same comparison moved no sub-microsecond cell more than 6.3%,
-and 17 cells moved instead of 23. Alignment costs nothing measurable and grows the binaries a little.
+and 17 cells moved instead of 23. Alignment costs nothing measurable at run time; it grows the code:
+`jsonschemars` (same profile, with and without the flag) has 6.24 MB of code instead of 6.13 MB
+(+108 KB, +1.8%), a 7.36 MB binary instead of 7.25 MB (+1.5%).
+
+The timings are therefore layout-pinned: they measure code at 64-byte alignment, not at the compiler's
+default that a user's build gets. A cell can differ from a default build by as much as the layout shifts
+above.
+
+`results.md` and `results.json` were last refreshed before this alignment was added; they stay from the
+unaligned profile until the next `make benchmark_full`.
 
 Outputs, committed for PR review:
 

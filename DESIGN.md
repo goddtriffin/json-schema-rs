@@ -2622,6 +2622,12 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   building the index, and most objects are walked once or twice. An instance whose members share an
   address (zero-sized values) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
+- **Unions stay in the general path.** Rejected: deciding a node whose `anyOf` / `oneOf` branches are all
+  leaves (prettierrc's `oneOf` of one-string `enum`s) by the leaf function, and looking a discriminator's tag
+  up in the head table instead of a binary search. Neither moved prettierrc, package-json or circleci beyond
+  noise: on those small objects the time is spread over the member lookups and node entries, not the union
+  step. Also rejected: plain nested loops in place of `patternProperties`' iterator chain, which moved
+  nothing.
 - Smaller ones: `minLength` passes from the byte length when that suffices (a code point is at most four
   bytes); `const` / `enum` compare scalars without the work stack; `propertyNames` reuses one string buffer; the
   integer check takes an `f64`'s fraction from an `i64` round trip (every `f64` from 2^52 up is whole), not
