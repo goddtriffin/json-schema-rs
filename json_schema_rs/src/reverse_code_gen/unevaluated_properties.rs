@@ -44,7 +44,7 @@ pub(super) fn distribute(model_path: &str, body: &mut Value, definitions: &mut [
 
 /// Where a schema is: the definition numbered `definition` (or the body for `None`), then the
 /// decoded tokens of the JSON Pointer inside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Location {
     definition: Option<usize>,
     tokens: Vec<String>,
@@ -313,16 +313,121 @@ impl Document<'_> {
         }
     }
 
+    /// The subschemas the object schema `object` at `at` applies in place, each with the
+    /// condition under which its annotations count (`None`: always), or `None` when a keyword
+    /// has an unexpected shape or a ref is not a same-resource JSON Pointer.
+    fn in_place(
+        &self,
+        at: &Location,
+        object: &Map<String, Value>,
+    ) -> Option<Vec<(Location, Option<Value>)>> {
+        let mut children: Vec<(Location, Option<Value>)> = Vec::new();
+        if let Some(entries) = object.get("allOf") {
+            for (index, _) in entries.as_array()?.iter().enumerate() {
+                children.push((at.child(&["allOf", &index.to_string()]), None));
+            }
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(branches) = object.get(keyword) {
+                for (index, branch) in branches.as_array()?.iter().enumerate() {
+                    if branch == &Value::Bool(false) {
+                        continue;
+                    }
+                    let child: Location = at.child(&[keyword, &index.to_string()]);
+                    let condition: Option<Value> = self.passes(&child, branch);
+                    children.push((child, condition));
+                }
+            }
+        }
+        if let Some(condition) = object.get("if") {
+            let child: Location = at.child(&["if"]);
+            let passes: Option<Value> = self.passes(&child, condition);
+            children.push((child, passes.clone()));
+            if object.contains_key("then") {
+                children.push((at.child(&["then"]), passes.clone()));
+            }
+            // An `if` every instance passes never applies its `else`.
+            if let (true, Some(passes)) = (object.contains_key("else"), passes) {
+                children.push((at.child(&["else"]), Some(json!({"not": passes}))));
+            }
+        }
+        if let Some(dependents) = object.get("dependentSchemas") {
+            for name in dependents.as_object()?.keys() {
+                let present: Value = json!({"required": [name]});
+                children.push((at.child(&["dependentSchemas", name]), Some(present)));
+            }
+        }
+        if let Some(reference) = object.get("$ref") {
+            children.push((self.resolve(reference.as_str()?)?, None));
+        }
+        Some(children)
+    }
+
+    /// The schemas the schema at `at` applies in place, for [`Document::cycles`].
+    fn in_place_locations(&self, at: &Location) -> Option<Vec<Location>> {
+        #[cfg(test)]
+        super::WORK.with(|work| work.unevaluated_visits.update(|visits| visits + 1));
+        match self.value(at)? {
+            Value::Object(object) => Some(
+                self.in_place(at, object)?
+                    .into_iter()
+                    .map(|(child, _)| child)
+                    .collect(),
+            ),
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// Whether the schemas applied in place from `location` reach one of themselves again (a
+    /// `$ref` back to a schema on the way), or `None` when one cannot be read. Each schema is
+    /// read once (a depth-first walk that marks the schemas on its path and those done).
+    fn cycles(&self, location: &Location) -> Option<bool> {
+        // Each schema seen: `false` while on the walk's path, `true` once done.
+        let mut done: BTreeMap<Location, bool> = BTreeMap::new();
+        let mut stack: Vec<(Location, Vec<Location>)> = Vec::new();
+        let mut children: Vec<Location> = self.in_place_locations(location)?;
+        children.reverse();
+        done.insert(location.clone(), false);
+        stack.push((location.clone(), children));
+        while let Some((at, children)) = stack.last_mut() {
+            let Some(child) = children.pop() else {
+                done.insert(at.clone(), true);
+                stack.pop();
+                continue;
+            };
+            match done.get(&child) {
+                Some(false) => return Some(true),
+                Some(true) => {}
+                None => {
+                    let mut grandchildren: Vec<Location> = self.in_place_locations(&child)?;
+                    grandchildren.reverse();
+                    done.insert(child.clone(), false);
+                    stack.push((child, grandchildren));
+                }
+            }
+        }
+        Some(false)
+    }
+
     /// What the schema at `location` evaluates, by the conditions under which each part of it
     /// does, or `None` when the exact form cannot be found: a ref that is not a same-resource
     /// JSON Pointer, a dynamic ref, a nested resource, an in-place ref cycle, or a keyword of
-    /// an unexpected shape.
+    /// an unexpected shape. Each schema is visited once per set of conditions it is reached
+    /// under, as what it evaluates there is the same on every path.
     fn evaluated(&self, location: &Location) -> Option<Terms> {
+        if self.cycles(location)? {
+            return None;
+        }
         let mut terms: Terms = BTreeMap::new();
-        // (schema, conditions, the ref targets followed to reach it).
-        let mut stack: Vec<(Location, Conditions, Vec<Location>)> =
-            vec![(location.clone(), Conditions::new(), Vec::new())];
-        while let Some((at, conditions, followed)) = stack.pop() {
+        let mut visited: BTreeSet<(Location, Vec<String>)> = BTreeSet::new();
+        let mut stack: Vec<(Location, Conditions)> = vec![(location.clone(), Conditions::new())];
+        while let Some((at, conditions)) = stack.pop() {
+            let key: Vec<String> = conditions.keys().cloned().collect();
+            if !visited.insert((at.clone(), key.clone())) {
+                continue;
+            }
+            #[cfg(test)]
+            super::WORK.with(|work| work.unevaluated_visits.update(|visits| visits + 1));
             if self.in_nested_resource(&at) {
                 return None;
             }
@@ -331,7 +436,6 @@ impl Document<'_> {
                 Value::Bool(_) => continue,
                 _ => return None,
             };
-            let key: Vec<String> = conditions.keys().cloned().collect();
             let term: &mut (Vec<Value>, Evaluated) = terms
                 .entry(key)
                 .or_insert_with(|| (conditions.values().cloned().collect(), Evaluated::default()));
@@ -348,66 +452,12 @@ impl Document<'_> {
                     _ => {}
                 }
             }
-            let push = |stack: &mut Vec<(Location, Conditions, Vec<Location>)>,
-                        child: Location,
-                        condition: Option<Value>| {
+            for (child, condition) in self.in_place(&at, object)? {
                 let mut conditions: Conditions = conditions.clone();
                 if let Some(condition) = condition {
                     conditions.insert(condition.to_string(), condition);
                 }
-                stack.push((child, conditions, followed.clone()));
-            };
-            if let Some(entries) = object.get("allOf") {
-                for (index, _) in entries.as_array()?.iter().enumerate() {
-                    push(&mut stack, at.child(&["allOf", &index.to_string()]), None);
-                }
-            }
-            for keyword in ["anyOf", "oneOf"] {
-                if let Some(branches) = object.get(keyword) {
-                    for (index, branch) in branches.as_array()?.iter().enumerate() {
-                        if branch == &Value::Bool(false) {
-                            continue;
-                        }
-                        let child: Location = at.child(&[keyword, &index.to_string()]);
-                        let condition: Option<Value> = self.passes(&child, branch);
-                        push(&mut stack, child, condition);
-                    }
-                }
-            }
-            if let Some(condition) = object.get("if") {
-                let child: Location = at.child(&["if"]);
-                let passes: Option<Value> = self.passes(&child, condition);
-                push(&mut stack, child, passes.clone());
-                if object.contains_key("then") {
-                    push(&mut stack, at.child(&["then"]), passes.clone());
-                }
-                // An `if` every instance passes never applies its `else`.
-                if let (true, Some(passes)) = (object.contains_key("else"), passes) {
-                    push(
-                        &mut stack,
-                        at.child(&["else"]),
-                        Some(json!({"not": passes})),
-                    );
-                }
-            }
-            if let Some(dependents) = object.get("dependentSchemas") {
-                for name in dependents.as_object()?.keys() {
-                    let present: Value = json!({"required": [name]});
-                    push(
-                        &mut stack,
-                        at.child(&["dependentSchemas", name]),
-                        Some(present),
-                    );
-                }
-            }
-            if let Some(reference) = object.get("$ref") {
-                let target: Location = self.resolve(reference.as_str()?)?;
-                if target == *location || followed.contains(&target) {
-                    return None;
-                }
-                let mut followed: Vec<Location> = followed.clone();
-                followed.push(target.clone());
-                stack.push((target, conditions, followed));
+                stack.push((child, conditions));
             }
         }
         Some(terms)
@@ -457,10 +507,17 @@ impl Document<'_> {
                 continue;
             }
             for name in &evaluated.names {
-                let matched: bool = always.names.contains(name)
-                    || compiled
-                        .iter()
-                        .any(|regex| regex.is_match(name) == Some(true));
+                let matches: Vec<Option<bool>> = compiled
+                    .iter()
+                    .map(|regex: &ecma_regex::EcmaRegex| regex.is_match(name))
+                    .collect();
+                let matched: bool =
+                    always.names.contains(name) || matches.contains(&Some(true));
+                // A name the engine cannot decide leaves no exact form: either check could be
+                // wrong.
+                if !matched && matches.contains(&None) {
+                    return None;
+                }
                 if !matched {
                     by_name
                         .entry(name.clone())
@@ -978,6 +1035,57 @@ mod tests {
                 "properties": {
                     "inner": {"properties": {"x": {}}, "unevaluatedProperties": false}
                 }
+            }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A root closed over a chain of `n + 1` definitions, each but the last applying the next
+    /// twice in place: `2^n` paths, `n + 1` schemas.
+    fn doubling_chain(n: usize) -> Value {
+        let mut definitions: serde_json::Map<String, Value> = serde_json::Map::new();
+        for i in 0..n {
+            let next: Value = json!({"$ref": format!("#/$defs/D{}", i + 1)});
+            definitions.insert(
+                format!("D{i}"),
+                json!({"properties": {format!("p{i}"): {}}, "allOf": [next.clone(), next]}),
+            );
+        }
+        definitions.insert(format!("D{n}"), json!({"properties": {format!("p{n}"): {}}}));
+        json!({
+            "$defs": definitions,
+            "allOf": [{"$ref": "#/$defs/D0"}],
+            "unevaluatedProperties": false
+        })
+    }
+
+    #[test]
+    fn schemas_shared_along_many_paths_are_visited_once_each() {
+        let expected: Vec<usize> = vec![6 * 20 + 6, 6 * 40 + 6];
+        let actual: Vec<usize> = [20, 40]
+            .into_iter()
+            .map(|n: usize| {
+                super::super::WORK.with(|work| work.unevaluated_visits.set(0));
+                document(TargetDialect::Draft07, &doubling_chain(n)).expect("a document");
+                super::super::WORK.with(|work| work.unevaluated_visits.get())
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The pattern has a loop inside a loop and about 4,000 units, so the engine refuses any
+    /// name over about 520 bytes (see `ecma_regex::PIKEVM_MEMORY_LIMIT`).
+    #[test]
+    fn a_name_the_pattern_engine_cannot_decide_keeps_the_error() {
+        let long: String = "a".repeat(1024);
+        let pattern: String = format!("^((a)+)+{}$", "b?".repeat(4000));
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = unrepresentable("");
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            TargetDialect::Draft07,
+            &json!({
+                "patternProperties": {pattern: {}},
+                "oneOf": [{"properties": {long.clone(): {}}, "required": [long]}],
+                "unevaluatedProperties": false
             }),
         );
         assert_eq!(expected, actual);

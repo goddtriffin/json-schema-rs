@@ -4065,6 +4065,8 @@ struct Work {
     pointer_tokens: std::cell::Cell<usize>,
     /// Standalones [`InlinedSchemas::find`] compared with one inlined before.
     inlined_compared: std::cell::Cell<usize>,
+    /// Schemas `unevaluated_properties` visited while collecting what a schema evaluates.
+    unevaluated_visits: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]

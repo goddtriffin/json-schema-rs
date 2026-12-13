@@ -4143,11 +4143,18 @@ nothing. The rewrite only has to be exact when the rest of `S` passes, which mak
 - A condition is a `$ref` to the subschema where it is (a branch that is only a `$ref` is named by that ref):
   a pointer, so nothing is copied and recursive definitions stay finite. The refs are written against the
   2020-12 document, and the ref-tail rewrite maps them with the others.
-- The size grows with the number of distinct in-place paths to a property, not with the product of the
-  branches; a document whose in-place `$ref`s fan in heavily can still grow large.
+- Output size grows with the number of distinct sets of conditions a property is evaluated under, not
+  with the number of paths to it. A document whose branches nest deeply can still produce large output.
+  Time is bounded by the schemas reached times the condition sets each is reached under. Each
+  `(schema, conditions)` pair is visited once, and a separate walk reads each schema once to find
+  in-place `$ref` cycles. A chain of definitions that each apply the next twice through `allOf` costs
+  linear time, not `2^n`.
 - Kept as an error (no exact form found): a condition-dependent `patternProperties`, a `$ref` that is not a
   same-resource JSON Pointer (an anchor, a URI), `$dynamicRef` / `$recursiveRef`, an in-place `$ref` cycle, a
-  nested resource (`$id`, `$schema`) on the way, a ref into an `unevaluatedProperties`, and a `U` that
+  nested resource (`$id`, `$schema`) on the way, a ref anywhere in the document that points into or through
+  an `unevaluatedProperties` (this keeps the keyword in every schema of the document, since rewriting any
+  of them could break that ref), a property name the pattern engine cannot decide against a static
+  pattern, and a `U` that
   declares an identifier or anchor or holds another `unevaluatedProperties` (it is copied). OpenAPI 3.0 always
   reports it. Rejected: copying the parent's properties and closure into each branch, which is not
   exact for `anyOf` (several passing branches evaluate the union of their keys) or `oneOf` (copying the
