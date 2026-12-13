@@ -1398,7 +1398,9 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf && cx.guard.is_none() && cx.depth < DEPTH_LIMIT)
+        (node.leaf_levels != 0
+            && cx.guard.is_none()
+            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
             .then(|| self.leaf_valid(&node.keywords, instance))
     }
 
@@ -1415,7 +1417,9 @@ impl CompiledSchema {
             return None;
         }
         let node: &Node = self.node(id);
-        (node.leaf && cx.guard.is_none() && cx.depth < DEPTH_LIMIT)
+        (node.leaf_levels != 0
+            && cx.guard.is_none()
+            && cx.depth + usize::from(node.leaf_levels) <= DEPTH_LIMIT)
             .then(|| self.leaf_valid_all(&node.keywords, instances))
     }
 
@@ -1512,6 +1516,23 @@ impl CompiledSchema {
                 instances.all(|instance| format.check(instance))
             }
             Keyword::Custom(id) => self.custom_leaf(*id, instances),
+            // Only in an array leaf (see `Node::leaf_levels`), whose `items` schema is a plain
+            // leaf: this nests one level at most.
+            Keyword::MinItems(min_items) => instances.all(|instance| match instance.view() {
+                InstanceRef::Array(items) => items.len() as u64 >= *min_items,
+                _ => true,
+            }),
+            Keyword::MaxItems(max_items) => instances.all(|instance| match instance.view() {
+                InstanceRef::Array(items) => items.len() as u64 <= *max_items,
+                _ => true,
+            }),
+            Keyword::Items { node, .. } => {
+                let keywords: &[Keyword] = &self.node(*node).keywords;
+                instances.all(|instance| match instance.view() {
+                    InstanceRef::Array(items) => self.leaf_valid_all(keywords, items),
+                    _ => true,
+                })
+            }
             _ => true,
         }
     }
