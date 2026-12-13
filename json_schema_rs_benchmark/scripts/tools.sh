@@ -262,11 +262,11 @@ tool_version() {
 
 # --- Rust competitor CLIs ---------------------------------------------------------------
 
-# profile_summary: the benchmark profile's own settings, comma-separated as profile.toml writes them
-# (`inherits` left out), e.g. `codegen-units = 1, lto = "thin"`.
+# profile_summary: the benchmark profile's own settings and its rustflags, comma-separated as
+# profile.toml writes them (`inherits` left out), e.g. `codegen-units = 1, lto = "thin", rustflags = [...]`.
 profile_summary() {
     awk '
-        /^\[/ { in_profile = ($0 == "[profile.benchmark]"); next }
+        /^\[/ { in_profile = ($0 == "[profile.benchmark]" || $0 == "[build]"); next }
         in_profile && /=/ && $1 != "inherits" { sub(/[[:space:]]*#.*/, ""); out = out sep $0; sep = ", " }
         END { print out }' "$(_profile_config)"
 }

@@ -5215,6 +5215,11 @@ choice and their numbers are in the README (*Quick mode*, *Cost*); the reasons:
   identical code got different layouts and moved cells
   ([#129](https://github.com/goddtriffin/json-schema-rs/issues/129)). Both sides therefore build
   through the same symbolic links with remapped paths.
+- **Functions aligned to 64 bytes.** A change moves the addresses of hot functions it never touches,
+  and an identical function placed across a different cache-line or fetch-block boundary ran
+  sub-microsecond cells up to 30% apart. The benchmark profile aligns every function on both sides
+  (and every competitor) so placement luck stops reading as a regression; release builds keep the
+  compiler's default.
 - **Each side's own harness measures it**, so a PR that changes the library's API still compares; a CLI
   cell's commands are the working tree's, pointed at each side's binary.
 - **Reverse codegen is left out**: its models take minutes to build per side.

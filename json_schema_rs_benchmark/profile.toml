@@ -7,8 +7,13 @@
 #   gets inlined into it) shifts when unrelated code is added to a crate.
 # - lto = "thin": with one codegen unit, thin LTO keeps an unrelated change from moving cells, and it
 #   is the fastest LTO setting for every tool.
+# - rustflags, -align-all-functions=6: every function starts on a 64-byte boundary, so a change
+#   that moves a hot function's address doesn't also move which cache lines and fetch blocks its
+#   code straddles. Stable cargo has no per-profile rustflags, so this is `build.rustflags`; it
+#   reaches only the cargo commands this file is passed to (never a release build), and a
+#   RUSTFLAGS environment variable or a `target.<triple>.rustflags` setting would replace it.
 #
-# The measurements behind both settings are in the README, *Build profile*.
+# The measurements behind these settings are in the README, *Build profile*.
 #
 # A profile defined here (not in a Cargo.toml) reaches the isolated crate's own workspace and the
 # competitor CLIs' own packages too. A change to its settings reinstalls the competitor CLIs (see tools.sh).
@@ -17,3 +22,6 @@
 inherits = "release"
 codegen-units = 1
 lto = "thin"
+
+[build]
+rustflags = ["-Cllvm-args=-align-all-functions=6"]

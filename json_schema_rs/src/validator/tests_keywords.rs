@@ -4580,6 +4580,153 @@ fn array_leaf_matches_general_path_at_the_depth_limit() {
     }
 }
 
+/// Asserts that `wrapper` (a schema with `{list}` where the list schema goes) gives the same
+/// errors and verdicts with `list` as with `list` plus `uniqueItems` (the general path), in
+/// every draft of `versions`, and that `list` compiles to an array leaf there.
+fn assert_array_leaf_matches_general_path(
+    wrapper: &str,
+    list: &str,
+    versions: &[SpecVersion],
+    instances: &[Value],
+) {
+    let (leaf, general) = array_leaf_pair(list);
+    for &version in versions {
+        let leaf: CompiledSchema = compile(&schema_in(&wrapper.replace("{list}", &leaf), version));
+        let general: CompiledSchema =
+            compile(&schema_in(&wrapper.replace("{list}", &general), version));
+        let array_leaves: usize = leaf
+            .nodes
+            .iter()
+            .filter(|node| node.leaf_levels == 2)
+            .count();
+        assert_eq!(1, array_leaves, "{version:?}: {list} is one array leaf");
+        for instance in instances {
+            let expected: (ValidationResult, bool) =
+                (general.validate(instance), general.is_valid(instance));
+            let actual: (ValidationResult, bool) =
+                (leaf.validate(instance), leaf.is_valid(instance));
+            assert_eq!(expected, actual, "{version:?} on {instance}");
+        }
+    }
+}
+
+#[test]
+fn array_leaf_under_additional_properties_matches_general_path() {
+    let list: &str = r#"{"items":{"type":"integer","minimum":0},"minItems":1,"maxItems":3}"#;
+    let instances: Vec<Value> = vec![
+        json!({"a": [1, 2], "b": [0]}),
+        json!({"a": [1, 2], "b": []}),
+        json!({"a": [1, 2, 3, 4], "b": [-1, "x"]}),
+        json!({"a": "not an array", "b": [[1], {"a": 1}]}),
+        json!({"known": "skipped", "a": [2.5]}),
+        json!({}),
+    ];
+    assert_array_leaf_matches_general_path(
+        r#"{"properties":{"known":{}},"additionalProperties":{list}}"#,
+        list,
+        &VERSIONS,
+        &instances,
+    );
+    // Without `properties`, closed by `additionalProperties` alone.
+    assert_array_leaf_matches_general_path(
+        r#"{"additionalProperties":{list}}"#,
+        list,
+        &VERSIONS,
+        &instances,
+    );
+}
+
+#[test]
+fn array_leaf_under_pattern_properties_matches_general_path() {
+    let list: &str = r#"{"items":{"type":"string","maxLength":2},"maxItems":2}"#;
+    let instances: Vec<Value> = vec![
+        json!({"l1": ["a", "bc"], "l2": [], "other": 1}),
+        json!({"l1": ["abc"], "l2": ["a", "b", "c"]}),
+        json!({"l1": [1, null], "l2": "not an array"}),
+        json!({"other": [1, 2, 3]}),
+        json!({}),
+    ];
+    // Alone, and beside `properties` and `additionalProperties` (a member both match).
+    for wrapper in [
+        r#"{"patternProperties":{"^l":{list}}}"#,
+        r#"{"properties":{"l1":{"type":"array"}},"patternProperties":{"^l":{list}},"additionalProperties":false}"#,
+    ] {
+        assert_array_leaf_matches_general_path(wrapper, list, &VERSIONS, &instances);
+    }
+}
+
+#[test]
+fn array_leaf_of_empty_tuple_and_additional_items_matches_general_path() {
+    // Array-form `items` with no schemas: `additionalItems` checks every item (drafts 4 to
+    // 2019-09; 2020-12 has no array-form `items`).
+    let drafts: [SpecVersion; 4] = [
+        SpecVersion::Draft04,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+    ];
+    let instances: Vec<Value> = vec![
+        json!({"list": []}),
+        json!({"list": [1, 2]}),
+        json!({"list": [1, "x", 3]}),
+        json!({"list": [1.5, null]}),
+        json!({"list": {"0": 1}}),
+        json!({}),
+    ];
+    for list in [
+        r#"{"items":[],"additionalItems":{"type":"integer"},"maxItems":2}"#,
+        r#"{"items":[],"additionalItems":false}"#,
+    ] {
+        assert_array_leaf_matches_general_path(
+            r#"{"properties":{"list":{list}}}"#,
+            list,
+            &drafts,
+            &instances,
+        );
+        assert_array_leaf_matches_general_path(
+            r#"{"items":{list}}"#,
+            list,
+            &drafts,
+            &[
+                json!([[], [1], [1, 2]]),
+                json!([[1, "x"], "not an array", [1, 2, 3]]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn array_leaf_of_items_false_matches_general_path() {
+    // Boolean schemas from draft 6 on.
+    let drafts: [SpecVersion; 4] = [
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ];
+    let instances: Vec<Value> = vec![
+        json!({"list": []}),
+        json!({"list": [1]}),
+        json!({"list": [1, "x"]}),
+        json!({"list": "not an array"}),
+        json!({}),
+    ];
+    for list in [r#"{"items":false}"#, r#"{"items":false,"minItems":1}"#] {
+        assert_array_leaf_matches_general_path(
+            r#"{"properties":{"list":{list}}}"#,
+            list,
+            &drafts,
+            &instances,
+        );
+        assert_array_leaf_matches_general_path(
+            r#"{"additionalProperties":{list}}"#,
+            list,
+            &drafts,
+            &instances,
+        );
+    }
+}
+
 // --- Fast paths of string keywords ---
 
 #[test]
