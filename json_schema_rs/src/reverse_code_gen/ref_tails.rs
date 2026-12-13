@@ -6,8 +6,9 @@
 //! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
 //! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
 //! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
-//! has several). A `$ref` whose JSON Pointer passes through one of them names the schema where the
-//! unconverted document holds it. Before the conversion, each such pointer is followed through that
+//! has several), and `const` becomes `enum/0` (draft 4 and `OpenAPI` 3.0). A `$ref` whose JSON
+//! Pointer passes through one of them names the schema where the unconverted document holds it.
+//! Before the conversion, each such pointer is followed through that
 //! document, each embedded resource (see [`Source::of`]) read in the draft its `$schema` names (one
 //! kept as written moves nothing), from the root of the resource it names: the ref's own schema
 //! resource for a fragment-only ref, else the resource of this document its base URI resolves to (a
@@ -20,10 +21,12 @@
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;
-use super::dialect::{Source, document_data, entered_data, holds_list, subschema_position};
+use super::dialect::{
+    Source, document_data, entered_data, holds_list, subschema_position, written_as,
+};
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
-use super::unknown_keywords::{RefPointers, tokens_of};
+use super::unknown_keywords::{RefPointers, tokens_of, value_in};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, SubschemaPosition};
@@ -35,6 +38,7 @@ use std::collections::HashMap;
 /// its decoded form.
 const MOVED: &[&str] = &[
     "$defs",
+    "const",
     "dependencies",
     "dependentRequired",
     "dependentSchemas",
@@ -76,7 +80,8 @@ enum Role {
     Value,
 }
 
-/// An unknown keyword [`Document::collect`] left, to enter once every ref is known.
+/// An unknown keyword [`Document::collect`] left, to enter once every ref is known, or a data
+/// keyword, a value inside which a ref may name.
 struct Deferred<'d> {
     piece: Option<usize>,
     value: &'d Value,
@@ -95,8 +100,11 @@ struct Start<'d> {
     location: String,
     resource: usize,
     source: Source,
-    /// Whether `value` lies in an entered unknown keyword, to be classified.
+    /// Whether `value` lies in an entered unknown keyword or a value a ref names in a data
+    /// keyword, where unknown keywords are walked at once.
     in_unknown: bool,
+    /// Whether `value` is a schema (else, in an entered unknown keyword, to be classified).
+    schema: bool,
 }
 
 /// The base a fragment-only `$ref` resolves against: the document root, which holds the
@@ -147,6 +155,9 @@ struct Walk<'d> {
     pending: Vec<Pending<'d>>,
     rewrites: Vec<Rewrite>,
     deferred: Vec<Deferred<'d>>,
+    /// The data keywords whose value may hold a schema a ref names (an object, or an array that
+    /// holds one or another array), numbered as `refs` numbers them once registered.
+    data: Vec<Deferred<'d>>,
     /// The pointer fragments of the refs of the schemas walked outside unknown keywords, and
     /// of those inside the ones entered.
     refs: RefPointers,
@@ -210,6 +221,7 @@ pub(super) fn convert_ref_tails(
             pending: Vec::new(),
             rewrites: Vec::new(),
             deferred: Vec::new(),
+            data: Vec::new(),
             refs: RefPointers::new(),
             unadded: Some(Vec::new()),
             mapped: HashMap::new(),
@@ -246,14 +258,16 @@ impl<'d> Document<'d> {
             resource: 0,
             source: Source::model(),
             in_unknown: false,
+            schema: true,
         };
         self.collect_from(start, walk);
     }
 
     /// Walks the unknown keywords [`Document::collect`] left that a ref may reach (see
-    /// [`super::unknown_keywords`]), as the registry reads them.
+    /// [`super::unknown_keywords`]), and the values refs name inside data keywords, as the
+    /// registry reads them: it reads a ref's target as a schema whatever holds it.
     fn enter_unknown_keywords(&self, walk: &mut Walk<'d>) {
-        if walk.deferred.is_empty() {
+        if walk.deferred.is_empty() && walk.data.is_empty() {
             return;
         }
         let deferred: Vec<Deferred<'d>> = std::mem::take(&mut walk.deferred);
@@ -266,20 +280,57 @@ impl<'d> Document<'d> {
                 keyword.keyword.to_string(),
             );
         }
-        // Walking an entered keyword adds its refs, which may enter more.
-        while let Some(id) = walk.refs.next_entered() {
-            let keyword: &Deferred<'d> = &deferred[id];
-            let start: Start<'d> = Start {
-                piece: keyword.piece,
-                value: keyword.value,
-                location: format!(
+        // Data keywords found from here on are registered as they are found.
+        for keyword in &walk.data {
+            walk.refs.add_data_keyword(
+                self.model_tokens(keyword.piece, &keyword.holder),
+                keyword.keyword.to_string(),
+            );
+        }
+        // Walking an entered keyword or a named value adds its refs, which may enter or name
+        // more.
+        loop {
+            let start: Start<'d> = if let Some(id) = walk.refs.next_entered() {
+                let keyword: &Deferred<'d> = &deferred[id];
+                Start {
+                    piece: keyword.piece,
+                    value: keyword.value,
+                    location: format!(
+                        "{}/{}",
+                        keyword.holder,
+                        super::escape_pointer_token(keyword.keyword)
+                    ),
+                    resource: keyword.resource,
+                    source: keyword.source,
+                    in_unknown: true,
+                    schema: false,
+                }
+            } else if let Some((id, rest)) = walk.refs.next_data_target() {
+                let keyword: &Deferred<'d> = &walk.data[id];
+                let Some(value) = value_in(keyword.value, &rest).filter(|value| value.is_object())
+                else {
+                    continue;
+                };
+                let mut location: String = format!(
                     "{}/{}",
                     keyword.holder,
                     super::escape_pointer_token(keyword.keyword)
-                ),
-                resource: keyword.resource,
-                source: keyword.source,
-                in_unknown: true,
+                );
+                for token in &rest {
+                    location.push('/');
+                    location.push_str(&super::escape_pointer_token(token));
+                }
+                Start {
+                    piece: keyword.piece,
+                    value,
+                    location,
+                    resource: keyword.resource,
+                    source: keyword.source,
+                    in_unknown: true,
+                    schema: true,
+                }
+            } else {
+                break;
             };
             self.collect_from(start, walk);
         }
@@ -295,11 +346,12 @@ impl<'d> Document<'d> {
             resource,
             source,
             in_unknown,
+            schema,
         } = start;
         let document_root: bool = index.is_none() && !in_unknown;
         let mut steps: Vec<(usize, Step<'d>)> = vec![(0, Step::Index(0))];
         let mut stack: Vec<(&'d Value, usize, usize, Source, bool)> =
-            vec![(top, 0, resource, source, in_unknown)];
+            vec![(top, 0, resource, source, !schema)];
         let here = |steps: &[(usize, Step<'d>)], at: usize| -> String {
             format!("{prefix}{}", location(steps, at))
         };
@@ -346,25 +398,21 @@ impl<'d> Document<'d> {
             self.collect_refs(map, index, resource, walk, || here(&steps, at));
             for (key, child) in map {
                 let Some(position) = position(source, self.target_table, key) else {
-                    let data: bool = if in_unknown {
-                        entered_data(self.target, source, key)
-                    } else {
-                        self.defines(source, key)
-                    };
-                    if !data && matches!(child, Value::Object(_) | Value::Array(_)) {
-                        if in_unknown {
-                            steps.push((at, Step::Key(key)));
-                            stack.push((child, steps.len() - 1, resource, source, true));
-                        } else {
-                            walk.deferred.push(Deferred {
-                                piece: index,
-                                value: child,
-                                holder: here(&steps, at),
-                                keyword: key,
-                                resource,
-                                source,
-                            });
-                        }
+                    let data: bool = self.is_data(in_unknown, source, key);
+                    let kept: bool = is_kept(data, child);
+                    if kept && !data && in_unknown {
+                        steps.push((at, Step::Key(key)));
+                        stack.push((child, steps.len() - 1, resource, source, true));
+                    } else if kept {
+                        let keyword: Deferred<'d> = Deferred {
+                            piece: index,
+                            value: child,
+                            holder: here(&steps, at),
+                            keyword: key,
+                            resource,
+                            source,
+                        };
+                        self.defer(keyword, data, walk);
                     }
                     continue;
                 };
@@ -390,6 +438,34 @@ impl<'d> Document<'d> {
                 }
             }
         }
+    }
+
+    /// Whether `key`, a keyword of a schema written in `source` that holds no subschemas, holds
+    /// data: as read inside an entered unknown keyword or a named value when `in_unknown`
+    /// ([`entered_data`]), else as the document reads it ([`Document::defines`]).
+    fn is_data(&self, in_unknown: bool, source: Source, key: &str) -> bool {
+        if in_unknown {
+            entered_data(self.target, source, key)
+        } else {
+            self.defines(source, key)
+        }
+    }
+
+    /// Records `keyword` in `walk`: a data keyword when `data` (registered at once when unknown
+    /// keywords are already being entered, see [`Document::enter_unknown_keywords`]), else an
+    /// unknown keyword to enter once every ref is known.
+    fn defer(&self, keyword: Deferred<'d>, data: bool, walk: &mut Walk<'d>) {
+        if !data {
+            walk.deferred.push(keyword);
+            return;
+        }
+        if walk.unadded.is_none() {
+            walk.refs.add_data_keyword(
+                self.model_tokens(keyword.piece, &keyword.holder),
+                keyword.keyword.to_owned(),
+            );
+        }
+        walk.data.push(keyword);
     }
 
     /// The refs (any of [`REFERENCE_KEYWORDS`]) of the schema `map` in `resource`, at the
@@ -685,6 +761,20 @@ impl<'d> Document<'d> {
             "prefixItems" if moves("prefixItems") => {
                 Mapped::one("items", map.get(token), Role::List)
             }
+            // `const` is a one-value `enum` on draft 4 and `OpenAPI` 3.0 (see
+            // [`super::dialect`]).
+            "const"
+                if moves("const")
+                    && written_as("const", source.dialect, self.target.spec_version())
+                        == "enum" =>
+            {
+                Mapped {
+                    tokens: vec!["enum".to_string(), "0".to_string()],
+                    consumed: 1,
+                    node: map.get(token),
+                    role: Role::Value,
+                }
+            }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
                 Mapped::one("additionalItems", map.get(token), Role::Schema)
             }
@@ -795,6 +885,23 @@ impl<'d> Document<'d> {
 /// [`subschema_position`].
 fn position(source: Source, target_table: Option<Dialect>, key: &str) -> Option<SubschemaPosition> {
     subschema_position(key, source.dialect, target_table)
+}
+
+/// Whether [`Document::collect_from`] keeps `value`, the value of a keyword that holds no
+/// subschemas: a data keyword's (`data`) when a ref may name a schema inside it (an object, or an
+/// array that holds one or another array), an unknown keyword's when it may hold schemas (an
+/// object or an array).
+fn is_kept(data: bool, value: &Value) -> bool {
+    match value {
+        Value::Object(_) => true,
+        Value::Array(items) => {
+            !data
+                || items
+                    .iter()
+                    .any(|item: &Value| matches!(item, Value::Object(_) | Value::Array(_)))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the URI fragment `fragment` is a JSON Pointer holding a token the conversion may

@@ -3787,6 +3787,21 @@ as a separate document.
   escape comes back decoded (`#%61` is written `#a`). Beside an `$anchor` of another name the converter
   reports `$anchor`, since draft 4-7 cannot hold both. Embedded resources with their own `$schema` are left as
   written by both passes.
+- **A hand-written `$anchor` is inert below 2019-09.** A hand-written schema without `$schema` (a root body,
+  a `schema_with` result, an inlined standalone) is read in a draft 4-7 target's draft, where `$anchor` names
+  nothing and only the target's naming keyword does (`$id` on drafts 6 and 7, `id` on draft 4, where a fragment
+  `$id` names nothing either). So every such `$anchor` (and on draft 4 every fragment `$id`) is dropped before
+  the model reads it (`drop_inert_anchors`), and a `$ref` that only a dropped one would satisfy (`#foo`, or the
+  resource's identifier with that fragment) is `RefToInertAnchor`: an error, never a ref that resolves in the
+  model and dangles in the standalone. Beside an identifier of the target's that declares the same name in the
+  same resource, `#foo` names that schema, as the target reads it, and no error or `DuplicateAnchor` is raised.
+  An identifier beside `$ref` is ignored there, so it declares nothing. An anchor inside data or an unknown
+  keyword's value is left as written, but a ref into the value makes it a schema in the model only, so a ref
+  to its name is `RefToInertAnchor` too. The model's own anchors stay (`model_anchors`): a type's fragment
+  `$id`, draft 4's `id` read as `$id`, and the `$anchor`s a standalone read in its own draft (2019-09 or later) keeps;
+  an inert anchor that shares a name with one of them is kept. Rejected: keeping a lone `$anchor` as a model
+  anchor written in the target's naming form (the model and the document resolve a ref the standalone
+  leaves dangling).
 
 ### Dynamic references
 
@@ -4004,6 +4019,21 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   keyword's, in the converted document and when inlined. A `$ref` in data (`default`, an `x-` value no ref
   enters) stays as written. Rejected: rewriting every `$ref` under every unknown keyword (rewrites data);
   generating the standalone at the root (no inlining).
+- **A value a ref names inside a data keyword is a schema** (`#/examples/0`, `#/$defs/H/enum/0`), since the
+  registry reads a ref's target as a schema whatever holds it, so its refs are rewritten like any schema's: into
+  the hoisted entries when inlined, through moved keywords (`$defs` to `definitions`) in the converted document.
+  Only the exact value a ref names is entered (`RefPointers::add_data_keyword`), never the whole keyword: the
+  rest of `examples`, `enum`, `const` or `default` stays data and is left as written. Inside the named value,
+  keywords are read as inside a schema of an entered unknown keyword. The walks register a data keyword only when
+  its value is an object or a list holding one (or a list), so documents without such data pay nothing.
+  A data keyword inside an entered unknown keyword or a named value is read once that value is entered, by
+  both walks, so a value a ref names there is entered too. The converter leaves a named value as written: a
+  ref through a `$defs` inside it follows it as written, and a `$anchor` inside it names nothing below
+  2019-09, so a ref to its name is `RefToInertAnchor`. On draft 4 and OpenAPI 3.0, `const` is a one-value
+  `enum` (beside `{"not": {}}` when an `enum` lacks the value), so a ref to `const` names `enum/0`.
+  Rejected: copying the named value
+  into a new definition and pointing the ref there (changes the data the user wrote, and a ref from outside
+  the document would still name the old place).
 
 #### Errors, never approximations
 
