@@ -20,8 +20,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// The targets with `unevaluatedProperties`, which a flattened enum needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
+/// Every target whose documents the validator reads.
+const EVERY_TARGET: [TargetDialect; 6] = [
+    TargetDialect::Draft04,
+    TargetDialect::Draft06,
+    TargetDialect::Draft07,
     TargetDialect::Draft201909,
     TargetDialect::Draft202012,
     TargetDialect::OpenApi31,
@@ -77,7 +80,7 @@ fn serde_verdicts<T: for<'de> Deserialize<'de>>(instances: &[Value]) -> Vec<bool
 fn schema_verdicts<T: ToJsonSchema>(instances: &[Value]) -> Vec<[Vec<bool>; 2]> {
     let mut verdicts: Vec<[Vec<bool>; 2]> = Vec::new();
     for inline_subschemas in [false, true] {
-        for target in UNEVALUATED_TARGETS {
+        for target in EVERY_TARGET {
             let generated: GeneratedSchema = SchemaGenerator::new(ReverseCodeGenSettings {
                 dialect: Some(target),
                 inline_subschemas,
@@ -105,7 +108,7 @@ fn schema_verdicts<T: ToJsonSchema>(instances: &[Value]) -> Vec<[Vec<bool>; 2]> 
 fn assert_agrees<T: for<'de> Deserialize<'de> + ToJsonSchema>(instances: &[Value], serde: &[bool]) {
     assert_eq!(serde, serde_verdicts::<T>(instances).as_slice(), "serde");
     let expected: Vec<[Vec<bool>; 2]> =
-        vec![[serde.to_vec(), serde.to_vec()]; 2 * UNEVALUATED_TARGETS.len()];
+        vec![[serde.to_vec(), serde.to_vec()]; 2 * EVERY_TARGET.len()];
     let actual: Vec<[Vec<bool>; 2]> = schema_verdicts::<T>(instances);
     assert_eq!(expected, actual);
 }

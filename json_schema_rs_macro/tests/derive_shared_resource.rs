@@ -22,13 +22,6 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
-/// The targets that express `unevaluatedProperties`, which a flattened resource needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// A hand-written type whose schema is a resource: an object with a required string `k`.
 #[derive(Deserialize)]
 #[expect(dead_code)]
@@ -226,8 +219,8 @@ fn a_resource_flattened_and_at_a_field_agrees_with_serde() {
         json!({"b": {"k": "t"}}),
         json!({"k": "s", "b": {"k": 2}}),
     ];
-    let expected = serde_verdicts::<FlattenedAndField>(&UNEVALUATED_TARGETS, &instances);
-    let actual = schema_verdicts::<FlattenedAndField>(&UNEVALUATED_TARGETS, &instances);
+    let expected = serde_verdicts::<FlattenedAndField>(&EVERY_TARGET, &instances);
+    let actual = schema_verdicts::<FlattenedAndField>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 

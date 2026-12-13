@@ -494,13 +494,6 @@ fn an_internally_tagged_struct_variant_flattening_the_tag_agrees_with_serde() {
     assert_eq!(expected, actual);
 }
 
-/// The targets with `unevaluatedProperties`, which a closed parent of an `allOf` part needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// [`schema_verdicts`] on `targets` only.
 fn schema_verdicts_on<T: ToJsonSchema>(
     targets: &[TargetDialect],
@@ -701,9 +694,9 @@ fn aliased_k_instances() -> [Value; 5] {
 fn a_flattened_struct_requiring_a_key_an_aliased_struct_takes_agrees_with_serde() {
     let instances: [Value; 5] = aliased_k_instances();
     let expected: Vec<[Vec<bool>; 2]> =
-        serde_verdicts_on::<AliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+        serde_verdicts_on::<AliasedKBesideSecondK>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<bool>; 2]> =
-        schema_verdicts_on::<AliasedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdicts_on::<AliasedKBesideSecondK>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 
@@ -788,12 +781,12 @@ fn a_flattened_struct_requiring_a_key_a_wrapper_takes_agrees_with_serde() {
     // A newtype's flattened schema is a `$ref` part, which a closed parent closes with
     // `unevaluatedProperties`.
     assert_eq!(
-        serde_verdicts_on::<WrappedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<WrappedKBesideSecondK>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<WrappedKBesideSecondK>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<WrappedKBesideSecondK>(&EVERY_TARGET, &instances)
     );
     assert_eq!(
-        serde_verdicts_on::<TransparentKBesideSecondK>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<TransparentKBesideSecondK>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<TransparentKBesideSecondK>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<TransparentKBesideSecondK>(&EVERY_TARGET, &instances)
     );
     assert_eq!(
         serde_verdicts::<BoxedKBesideSecondK>(&instances),
@@ -927,7 +920,7 @@ struct ExternalKOrJBesideSecondK {
 }
 
 /// For every target, the [`ReverseCodeGenError::FlattenKeyOrder`] errors generating `T`
-/// reports. Drafts 4-7 also report the parent's `unevaluatedProperties`, which they lack.
+/// reports, without any other error.
 fn errors_on_every_target<T: ToJsonSchema>() -> Vec<Vec<ReverseCodeGenError>> {
     EVERY_TARGET
         .into_iter()
@@ -1503,9 +1496,9 @@ fn a_lone_multi_variant_external_enum_agrees_with_serde() {
         json!({"J": "s"}),
     ];
     let expected: Vec<[Vec<bool>; 2]> =
-        serde_verdicts_on::<LoneExternalKOrJ>(&UNEVALUATED_TARGETS, &instances);
+        serde_verdicts_on::<LoneExternalKOrJ>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<bool>; 2]> =
-        schema_verdicts_on::<LoneExternalKOrJ>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdicts_on::<LoneExternalKOrJ>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 
@@ -1547,12 +1540,12 @@ fn one_seen_key_instances() -> [Value; 5] {
 fn a_multi_variant_external_enum_seeing_one_key_beside_a_map_agrees_with_serde() {
     let instances: [Value; 5] = one_seen_key_instances();
     assert_eq!(
-        serde_verdicts_on::<KBesideExternalKOrJBesideMap>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<KBesideExternalKOrJBesideMap>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<KBesideExternalKOrJBesideMap>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<KBesideExternalKOrJBesideMap>(&EVERY_TARGET, &instances)
     );
     assert_eq!(
-        serde_verdicts_on::<FirstKBesideExternalKOrJBesideMap>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<FirstKBesideExternalKOrJBesideMap>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<FirstKBesideExternalKOrJBesideMap>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<FirstKBesideExternalKOrJBesideMap>(&EVERY_TARGET, &instances)
     );
 }
 
@@ -1801,9 +1794,9 @@ struct ExternalKOrUntaggedBesideSecondK {
 fn a_flattened_struct_requiring_a_key_an_enum_with_an_untagged_variant_reads_agrees_with_serde() {
     let instances: [Value; 3] = k_instances();
     let expected: Vec<[Vec<bool>; 2]> =
-        serde_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+        serde_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<bool>; 2]> =
-        schema_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdicts_on::<ExternalKOrUntaggedBesideSecondK>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 
@@ -1853,12 +1846,12 @@ fn a_flattened_struct_requiring_an_adjacent_tag_or_content_agrees_with_serde() {
         json!({}),
     ];
     assert_eq!(
-        serde_verdicts_on::<AdjacentBesideSecondT>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<AdjacentBesideSecondT>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<AdjacentBesideSecondT>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<AdjacentBesideSecondT>(&EVERY_TARGET, &instances)
     );
     assert_eq!(
-        serde_verdicts_on::<AdjacentBesideSecondC>(&UNEVALUATED_TARGETS, &instances),
-        schema_verdicts_on::<AdjacentBesideSecondC>(&UNEVALUATED_TARGETS, &instances)
+        serde_verdicts_on::<AdjacentBesideSecondC>(&EVERY_TARGET, &instances),
+        schema_verdicts_on::<AdjacentBesideSecondC>(&EVERY_TARGET, &instances)
     );
 }
 
@@ -2783,8 +2776,8 @@ fn assert_agrees_in_both_orders<T: ToJsonSchema + for<'de> Deserialize<'de>>(ins
     let [sorted, reversed]: [Vec<bool>; 2] = serde_text_verdicts::<T>(instances);
     assert_eq!(sorted, reversed, "serde depends on the key order");
     assert_eq!(
-        serde_verdicts_on::<T>(&UNEVALUATED_TARGETS, instances),
-        schema_verdicts_on::<T>(&UNEVALUATED_TARGETS, instances)
+        serde_verdicts_on::<T>(&EVERY_TARGET, instances),
+        schema_verdicts_on::<T>(&EVERY_TARGET, instances)
     );
     assert_eq!(
         vec![sorted.clone(), sorted.clone()],

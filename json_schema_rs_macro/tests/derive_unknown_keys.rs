@@ -638,14 +638,6 @@ fn every_key_order(instance: &Value) -> Vec<String> {
     }
 }
 
-/// The targets with `unevaluatedProperties`, which a `deny_unknown_fields` parent flattening an
-/// externally tagged enum needs (the older drafts report it as unrepresentable).
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// For each of `targets`, the verdicts serde gives `T` from the text of each instance in every
 /// order of its keys, once for the model and once for the document.
 fn serde_verdicts_in_every_order<T: for<'de> Deserialize<'de>>(
@@ -807,7 +799,7 @@ fn a_flattened_externally_tagged_enum_accepts_two_valid_variant_keys() {
 fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_rejects_two_valid_variant_keys()
  {
     let expected: bool = false;
-    let actual: bool = UNEVALUATED_TARGETS
+    let actual: bool = EVERY_TARGET
         .into_iter()
         .map(generated::<DenyingFlatteningVariants>)
         .map(|generated: GeneratedSchema| Schema::from(generated.schema().clone()))
@@ -841,11 +833,10 @@ fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_agrees_with
         .into_iter()
         .chain(order_bound_variant_instances())
         .collect();
-    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> = serde_verdicts_in_every_order::<
-        DenyingFlatteningVariants,
-    >(&UNEVALUATED_TARGETS, &instances);
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<DenyingFlatteningVariants>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
-        schema_verdict_sets::<DenyingFlatteningVariants>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdict_sets::<DenyingFlatteningVariants>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 

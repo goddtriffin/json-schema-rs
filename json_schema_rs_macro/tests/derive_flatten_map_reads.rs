@@ -24,14 +24,6 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
-/// The targets with `unevaluatedProperties`, which a flattened part beside a map's
-/// `unevaluatedProperties` needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// For every target, whether the model and then the document of `T` accept each instance.
 fn schema_verdicts<T: ToJsonSchema>(instances: &[Value]) -> Vec<[Vec<bool>; 2]> {
     schema_verdicts_on::<T>(&EVERY_TARGET, instances)
@@ -377,9 +369,9 @@ fn a_map_before_a_multi_variant_external_enum_seeing_one_key_agrees_with_serde()
 fn a_multi_variant_external_enum_seeing_one_key_before_a_map_agrees_with_serde() {
     let instances: [Value; 6] = j_instances();
     let expected: Vec<[Vec<bool>; 2]> =
-        serde_verdicts_on::<JBesideNewtypeKOrJBeforeMap>(&UNEVALUATED_TARGETS, &instances);
+        serde_verdicts_on::<JBesideNewtypeKOrJBeforeMap>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<bool>; 2]> =
-        schema_verdicts_on::<JBesideNewtypeKOrJBeforeMap>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdicts_on::<JBesideNewtypeKOrJBeforeMap>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 

@@ -16,6 +16,7 @@ mod ref_tails;
 mod repeated_resources;
 mod resource_uri;
 mod settings;
+mod unevaluated_properties;
 mod unknown_keywords;
 mod upgrade;
 
@@ -4064,6 +4065,8 @@ struct Work {
     pointer_tokens: std::cell::Cell<usize>,
     /// Standalones [`InlinedSchemas::find`] compared with one inlined before.
     inlined_compared: std::cell::Cell<usize>,
+    /// Schemas `unevaluated_properties` visited while collecting what a schema evaluates.
+    unevaluated_visits: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -4204,6 +4207,9 @@ fn finish_document(
         .iter()
         .map(|(name, schema)| (name.clone(), to_json(schema)))
         .collect();
+    if is_draft_4_to_7(target) {
+        unevaluated_properties::distribute(model_path, &mut body_json, &mut definitions_json);
+    }
     ref_tails::convert_ref_tails(target, path, &mut body_json, &mut definitions_json);
     let mut pass: dialect::Converter<'_> =
         dialect::Converter::new(target, errors).with_root_siblings(root_siblings);
@@ -11370,7 +11376,7 @@ mod tests {
         let expected: Result<String, Vec<ReverseCodeGenError>> = Err(vec![
             ReverseCodeGenError::UnrepresentableKeyword {
                 dialect: TargetDialect::Draft07,
-                keyword: "unevaluatedProperties".to_string(),
+                keyword: "unevaluatedItems".to_string(),
                 pointer: String::new(),
             },
             ReverseCodeGenError::UnrepresentableKeyword {
@@ -11382,7 +11388,7 @@ mod tests {
         let actual: Result<String, Vec<ReverseCodeGenError>> = converted_document(
             TargetDialect::Draft07,
             serde_json::json!({
-                "unevaluatedProperties": false,
+                "unevaluatedItems": false,
                 "properties": {"a": {"minContains": 1}}
             }),
         );

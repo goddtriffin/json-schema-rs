@@ -24,14 +24,6 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
-/// The targets with `unevaluatedProperties`, which a `deny_unknown_fields` parent flattening an
-/// externally tagged enum needs (the older drafts report it as unrepresentable).
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// The document `T` generates for `target`.
 fn generated<T: ToJsonSchema>(target: TargetDialect) -> GeneratedSchema {
     SchemaGenerator::new(ReverseCodeGenSettings {
@@ -288,9 +280,9 @@ fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_agrees_with
         .chain(two_key_instances())
         .collect();
     let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
-        serde_verdicts::<DenyingFlatteningPayloads>(&UNEVALUATED_TARGETS, &instances);
+        serde_verdicts::<DenyingFlatteningPayloads>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
-        schema_verdicts::<DenyingFlatteningPayloads>(&UNEVALUATED_TARGETS, &instances);
+        schema_verdicts::<DenyingFlatteningPayloads>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
 }
 
