@@ -46,6 +46,7 @@ use std::fmt::{self, Write as _};
 ///     }
 /// }
 ///
+/// // Names may repeat in a list, so `UNIQUE_NAMES` keeps its default; a map would declare it.
 /// impl InstanceObject<Doc> for Members {
 ///     fn len(&self) -> usize {
 ///         self.0.len()

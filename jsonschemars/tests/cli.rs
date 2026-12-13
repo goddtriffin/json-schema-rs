@@ -4301,6 +4301,97 @@ fn cli_validate_masked_conflicts_with_output() {
     assert_eq!(expected, actual);
 }
 
+/// A tagged union: a `cat` needs `lives` of at most 9, a `dog` a boolean `barks`.
+const PETS: &str = r#"{"oneOf":[{"properties":{"kind":{"const":"cat"},"lives":{"maximum":9}},"required":["lives"]},{"properties":{"kind":{"const":"dog"},"barks":{"type":"boolean"}},"required":["barks"]}]}"#;
+
+#[test]
+fn cli_validate_reports_every_error_without_best_match() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r##"{"required":["id"],"properties":{"pet":{"$ref":"#/$defs/pet"}},"$defs":{"pet":{"oneOf":[{"type":"string"},{"type":"object","required":["name"]}]}}}"##,
+        r#"{"pet":{}}"#,
+        &[],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: missing required property \"id\"\n/pet: instance does not match any of the 2 subschema(s)\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_reports_one_error() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        r##"{"required":["id"],"properties":{"pet":{"$ref":"#/$defs/pet"}},"$defs":{"pet":{"oneOf":[{"type":"string"},{"type":"object","required":["name"]}]}}}"##,
+        r#"{"pet":{}}"#,
+        &["--best-match"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: missing required property \"id\"\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_enters_the_branch_of_the_tag() {
+    let (_path, actual): (String, (i32, String)) =
+        run_cli_validate(PETS, r#"{"kind":"cat","lives":10}"#, &["--best-match"]);
+    let expected: (i32, String) = (
+        1,
+        "/lives: value 10 is above maximum 9\nerror: validation failed with 1 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_masked_leaves_out_payload_values() {
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETS,
+        r#"{"kind":"cat","lives":10}"#,
+        &["--best-match", "--masked"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/lives: value is above maximum 9\nerror: validation failed with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_accepts_conforming_payload() {
+    let (_path, actual): (String, (i32, String)) =
+        run_cli_validate(PETS, r#"{"kind":"dog","barks":true}"#, &["--best-match"]);
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_conflicts_with_output() {
+    let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
+        r#"{"maximum":10}"#,
+        "15",
+        &["--best-match", "--output", "basic"],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_conflicts_with_max_errors() {
+    let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
+        r#"{"maximum":10}"#,
+        "15",
+        &["--best-match", "--max-errors", "1"],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_max_errors_conflicts_with_output() {
     let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
@@ -6433,6 +6524,36 @@ fn cli_validate_several_payloads_prefix_each_error_with_the_payload() {
         1,
         String::new(),
         "b.json: /name: expected string, got number\nc.json: root: missing required property \"name\"\nerror: 2 payload(s) failed validation with 2 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_reports_one_error_per_payload() {
+    let (_dir, path): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", NAMED),
+        ("a.json", r#"{"name":"a"}"#),
+        ("b.json", r#"{"name":1,"extra":{}}"#),
+        ("c.json", "[]"),
+    ]);
+    let actual: (i32, String, String) = cli_validate_args(
+        &path,
+        &[
+            "-s",
+            "s.json",
+            "-p",
+            "a.json",
+            "-p",
+            "b.json",
+            "-p",
+            "c.json",
+            "--best-match",
+        ],
+    );
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "b.json: /name: expected string, got number\nc.json: root: expected object, got array\nerror: 2 payload(s) failed validation with 2 error(s)\n".to_string(),
     );
     assert_eq!(expected, actual);
 }

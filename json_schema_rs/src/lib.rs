@@ -96,7 +96,7 @@ pub use validator::{
     EmbeddedSchemaError, ErrorIter, FlagOutput, Instance, InstanceObject, InstanceRef,
     MaskedValidationError, MaskedValidationErrorKind, NewtypeValue, Output, OutputFormat,
     OutputUnit, SchemaError, TypeValidationError, TypeValidators, UnionMatch, UnionVariants,
-    ValidateError, ValidationError, ValidationErrorKind, ValidationResult, validate,
+    ValidateError, ValidationError, ValidationErrorKind, ValidationResult, best_match, validate,
 };
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each

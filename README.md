@@ -123,6 +123,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `json_schema_rs::validate(&schema, &instance)` does all three steps in one call.
+`json_schema_rs::best_match(&errors)` picks the one error most likely to say what is wrong
+(python-jsonschema's `best_match`), for a CLI or an API response that shows a single error.
 
 A schema document may nest arrays and objects at most 127 levels deep (`SCHEMA_NESTING_LIMIT`), the
 depth `serde_json` reads from text. A deeper `serde_json::Value`, or deeper input from any serde
@@ -271,6 +273,7 @@ It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fie
 ```sh
 jsonschemars validate --schema schema.json --payload data.json
 jsonschemars validate --schema schema.json --payload data.json --output basic
+jsonschemars validate --schema schema.json --payload data.json --best-match
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
