@@ -21,7 +21,7 @@ use crate::json_schema::{
     ContentMode, Dialect, ExclusiveBounds, IntegerSemantics, JsonSchema, RefSiblings, SpecVersion,
     SubschemaPosition, embedded_spec_version,
 };
-use crate::number::{cmp_num, json_equal, least_common_multiple};
+use crate::number::{cmp_num, least_common_multiple};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -960,6 +960,12 @@ impl<'a> Converter<'a> {
             reported.insert("$defs".to_string());
         }
 
+        // Before the `$ref` below joins the `allOf`, so a `const` written there keeps the index
+        // `super::ref_tails` gives it.
+        if written_as("const", dialect, target.spec_version()) == "enum" {
+            self.convert_const(map, at, &mut reported);
+        }
+
         // `$ref` siblings are ignored before 2019-09: the reference goes into an `allOf`. A
         // source that ignores them too keeps them as they are.
         if ignores_ref_siblings
@@ -1009,9 +1015,6 @@ impl<'a> Converter<'a> {
             reported.insert("items".to_string());
         }
 
-        if written_as("const", dialect, target.spec_version()) == "enum" {
-            Self::convert_const(map);
-        }
         if target == TargetDialect::Draft04 || is_openapi_30 {
             convert_bound(map, "minimum", "exclusiveMinimum", Ordering::Greater);
             convert_bound(map, "maximum", "exclusiveMaximum", Ordering::Less);
@@ -1085,20 +1088,38 @@ impl<'a> Converter<'a> {
     }
 
     /// `const` is a one-value `enum` in a dialect without it, so a ref to `const` names
-    /// `enum/0` (see [`super::ref_tails`]). With an `enum` too, the value must be one of its
-    /// members and the `enum` shrinks to it; when it is not, nothing satisfies the schema, so
-    /// a `{"not": {}}` stands beside the one-value `enum` (an empty `enum` is invalid in
-    /// draft 4).
-    fn convert_const(map: &mut Map<String, Value>) {
+    /// `enum/0` (see [`super::ref_tails`]). An `enum` already there keeps its members, which a
+    /// ref may name, so the one-value `enum` goes last in the `allOf` instead (both must hold,
+    /// as `const` and `enum` must); a malformed `allOf` leaves no place, so `const` is
+    /// reported.
+    fn convert_const(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        reported: &mut BTreeSet<String>,
+    ) {
+        let beside_enum: bool = map.contains_key("enum");
+        if beside_enum && map.get("allOf").is_some_and(|all_of| !all_of.is_array()) {
+            self.report("const", at);
+            reported.insert("const".to_string());
+            return;
+        }
         let Some(value) = map.remove("const") else {
             return;
         };
-        if let Some(Value::Array(members)) = map.get("enum")
-            && !members.iter().any(|member| json_equal(member, &value))
-        {
-            map.insert("not".to_string(), Value::Object(Map::new()));
+        let one: Value = Value::Array(vec![value]);
+        if !beside_enum {
+            map.insert("enum".to_string(), one);
+            return;
         }
-        map.insert("enum".to_string(), Value::Array(vec![value]));
+        let mut entry: Map<String, Value> = Map::new();
+        entry.insert("enum".to_string(), one);
+        if let Value::Array(items) = map
+            .entry("allOf")
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            items.push(Value::Object(entry));
+        }
     }
 
     /// Draft 4's `integer` is lexical: a number written with a fraction or exponent (`1.0`) is
@@ -1952,22 +1973,79 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Beside an `enum`, which keeps its members for a ref that names one, `const` is a
+    /// one-value `enum` in the `allOf`, on draft 4 and `OpenAPI` 3.0: inside the `enum` or not,
+    /// after an `allOf` entry already there, and beside a `not`, which stays.
     #[test]
-    fn const_inside_the_enum_narrows_it_in_draft_04() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"enum": [2]}));
+    fn const_beside_an_enum_goes_last_in_the_all_of_in_draft_04_and_openapi_30() {
+        let inputs: [Value; 4] = [
+            json!({"const": 2, "enum": [1, 2, 3]}),
+            json!({"const": 4, "enum": [1, 2, 3]}),
+            json!({"const": 2, "enum": [1, 2], "allOf": [{"minimum": 0}]}),
+            json!({"const": 4, "enum": [1, 2], "not": {"type": "string"}}),
+        ];
+        let outputs: [Value; 4] = [
+            json!({"enum": [1, 2, 3], "allOf": [{"enum": [2]}]}),
+            json!({"enum": [1, 2, 3], "allOf": [{"enum": [4]}]}),
+            json!({"enum": [1, 2], "allOf": [{"minimum": 0}, {"enum": [2]}]}),
+            json!({"enum": [1, 2], "not": {"type": "string"}, "allOf": [{"enum": [4]}]}),
+        ];
+        let targets: [TargetDialect; 2] = [TargetDialect::Draft04, TargetDialect::OpenApi30];
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .flat_map(|_| outputs.iter().cloned().map(Ok))
+            .collect();
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .flat_map(|target: &TargetDialect| {
+                inputs
+                    .iter()
+                    .map(|input: &Value| converted(*target, input.clone()))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A `$ref` beside `const` and `enum` joins the `allOf` after the `const`, so the index a
+    /// ref to `const` is given holds.
+    #[test]
+    fn const_beside_an_enum_goes_into_the_all_of_before_a_ref_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+            "definitions": {"A": {"type": "number"}},
+            "properties": {
+                "p": {
+                    "enum": [1, 2],
+                    "allOf": [{"minimum": 0}, {"enum": [2]}, {"$ref": "#/definitions/A"}]
+                },
+                "q": {"$ref": "#/properties/p/allOf/1/enum/0"}
+            }
+        }));
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::Draft04,
-            json!({"const": 2, "enum": [1, 2, 3]}),
+            json!({
+                "$defs": {"A": {"type": "number"}},
+                "properties": {
+                    "p": {
+                        "$ref": "#/$defs/A",
+                        "const": 2,
+                        "enum": [1, 2],
+                        "allOf": [{"minimum": 0}]
+                    },
+                    "q": {"$ref": "#/properties/p/const"}
+                }
+            }),
         );
         assert_eq!(expected, actual);
     }
 
+    /// A malformed `allOf` leaves no place for `const` beside an `enum`: it is reported.
     #[test]
-    fn const_outside_the_enum_leaves_no_value_in_draft_04() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"enum": [4], "not": {}}));
+    fn const_beside_an_enum_and_a_malformed_all_of_is_unrepresentable_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable(TargetDialect::Draft04, "const", "")]);
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::Draft04,
-            json!({"const": 4, "enum": [1, 2, 3]}),
+            json!({"const": 2, "enum": [1, 2], "allOf": {}}),
         );
         assert_eq!(expected, actual);
     }

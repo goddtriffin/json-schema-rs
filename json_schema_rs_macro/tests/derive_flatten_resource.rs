@@ -242,3 +242,56 @@ fn a_resource_used_as_a_value_beside_its_flattened_twin_stays_closed() {
         json!({"name": "n", "value": {"r": 1}, "r": 1, "b": "s"}),
     ]);
 }
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct LeafAlias(Leaf);
+
+#[derive(Deserialize, ToJsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum UntaggedLeafAlias {
+    V(LeafAlias),
+}
+
+#[derive(Deserialize, ToJsonSchema)]
+#[expect(dead_code)]
+struct FlattensLeafAlias {
+    name: String,
+    #[serde(flatten)]
+    e: UntaggedLeafAlias,
+}
+
+#[test]
+fn flatten_through_an_alias_to_a_closed_definition_accepts_the_parent_keys() {
+    assert_agrees::<FlattensLeafAlias>(&[
+        json!({"name": "n", "b": "s"}),
+        json!({"name": "n"}),
+        json!({"name": "n", "b": "s", "z": 1}),
+        json!({"name": "n", "b": 1}),
+    ]);
+}
+
+/// The twins of the alias and of `Leaf` stand where the alias was, so nothing refers to the
+/// alias or to `Leaf` itself, and neither is written.
+#[test]
+fn flatten_through_an_alias_to_a_closed_definition_writes_only_its_twin() {
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "allOf": [{"anyOf": [{"$ref": "#/$defs/LeafAliasFlattened"}]}],
+        "$defs": {
+            "LeafAliasFlattened": {"$ref": "#/$defs/LeafFlattened"},
+            "LeafFlattened": {
+                "type": "object",
+                "properties": {"b": {"type": "string"}, "name": true},
+                "additionalProperties": false,
+                "required": ["b"]
+            }
+        }
+    });
+    let actual: Value = written::<FlattensLeafAlias>(TargetDialect::Draft202012);
+    assert_eq!(expected, actual);
+}
