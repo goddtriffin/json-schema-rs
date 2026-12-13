@@ -12,28 +12,29 @@ use crate::number::json_equal;
 use serde_json::{Map, Number, Value, json};
 use std::borrow::Cow;
 
-/// A JSON tree with objects as member lists in insertion order.
+/// A JSON tree with objects as member lists in insertion order; with `UNIQUE`, its objects
+/// declare [`InstanceObject::UNIQUE_NAMES`].
 #[derive(Debug)]
-enum Doc {
+enum Doc<const UNIQUE: bool = false> {
     Null,
     Bool(bool),
     Number(Number),
     Text(String),
-    List(Vec<Doc>),
-    Record(Members),
+    List(Vec<Doc<UNIQUE>>),
+    Record(Members<UNIQUE>),
 }
 
 /// An object's members; with `copies`, [`InstanceObject::get`] gives a copy of each value
 /// rather than the member [`InstanceObject::iter`] gives, which turns off `properties`'s lookup
 /// of member positions by value address (see [`walked_doc`]).
 #[derive(Debug)]
-struct Members {
-    members: Vec<(String, Doc)>,
-    copies: Option<Vec<Doc>>,
+struct Members<const UNIQUE: bool = false> {
+    members: Vec<(String, Doc<UNIQUE>)>,
+    copies: Option<Vec<Doc<UNIQUE>>>,
 }
 
-impl Members {
-    fn new(members: Vec<(String, Doc)>) -> Members {
+impl<const UNIQUE: bool> Members<UNIQUE> {
+    fn new(members: Vec<(String, Doc<UNIQUE>)>) -> Members<UNIQUE> {
         Members {
             members,
             copies: None,
@@ -41,10 +42,10 @@ impl Members {
     }
 }
 
-impl Instance for Doc {
-    type Object = Members;
+impl<const UNIQUE: bool> Instance for Doc<UNIQUE> {
+    type Object = Members<UNIQUE>;
 
-    fn view(&self) -> InstanceRef<'_, Doc> {
+    fn view(&self) -> InstanceRef<'_, Doc<UNIQUE>> {
         match self {
             Doc::Null => InstanceRef::Null,
             Doc::Bool(b) => InstanceRef::Bool(*b),
@@ -56,12 +57,14 @@ impl Instance for Doc {
     }
 }
 
-impl InstanceObject<Doc> for Members {
+impl<const UNIQUE: bool> InstanceObject<Doc<UNIQUE>> for Members<UNIQUE> {
+    const UNIQUE_NAMES: bool = UNIQUE;
+
     fn len(&self) -> usize {
         self.members.len()
     }
 
-    fn get(&self, name: &str) -> Option<&Doc> {
+    fn get(&self, name: &str) -> Option<&Doc<UNIQUE>> {
         let at: usize = self.members.iter().position(|(key, _)| key == name)?;
         Some(match &self.copies {
             Some(copies) => &copies[at],
@@ -69,9 +72,9 @@ impl InstanceObject<Doc> for Members {
         })
     }
 
-    fn iter<'a>(&'a self) -> impl Iterator<Item = (&'a str, &'a Doc)>
+    fn iter<'a>(&'a self) -> impl Iterator<Item = (&'a str, &'a Doc<UNIQUE>)>
     where
-        Doc: 'a,
+        Doc<UNIQUE>: 'a,
     {
         self.members
             .iter()
@@ -82,17 +85,26 @@ impl InstanceObject<Doc> for Members {
 /// `value` as a [`Doc`], each object's members in reverse sorted order, so no keyword can
 /// lean on sorted members. Recursive: test values are shallow.
 fn doc(value: &Value) -> Doc {
+    doc_with(value)
+}
+
+/// [`doc`] whose objects declare unique names, so `properties` may look its names up in them.
+fn unique_doc(value: &Value) -> Doc<true> {
+    doc_with(value)
+}
+
+fn doc_with<const UNIQUE: bool>(value: &Value) -> Doc<UNIQUE> {
     match value {
         Value::Null => Doc::Null,
         Value::Bool(b) => Doc::Bool(*b),
         Value::Number(n) => Doc::Number(n.clone()),
         Value::String(s) => Doc::Text(s.clone()),
-        Value::Array(items) => Doc::List(items.iter().map(doc).collect()),
+        Value::Array(items) => Doc::List(items.iter().map(doc_with).collect()),
         Value::Object(object) => Doc::Record(Members::new(
             object
                 .iter()
                 .rev()
-                .map(|(key, value)| (key.clone(), doc(value)))
+                .map(|(key, value)| (key.clone(), doc_with(value)))
                 .collect(),
         )),
     }
@@ -246,6 +258,56 @@ fn doc_instances_get_the_same_verdicts_and_errors_as_values() {
         .iter()
         .map(|(schema, instance)| outcome(schema, &doc(instance)))
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unique_doc_instances_get_the_same_verdicts_and_errors_as_values() {
+    let compiled: Vec<(CompiledSchema, Value)> = cases()
+        .into_iter()
+        .map(|(schema, instance)| (compile(&schema), instance))
+        .collect();
+    let expected: Vec<(bool, Vec<String>)> = compiled
+        .iter()
+        .map(|(schema, instance)| outcome(schema, instance))
+        .collect();
+    let actual: Vec<(bool, Vec<String>)> = compiled
+        .iter()
+        .map(|(schema, instance)| outcome(schema, &unique_doc(instance)))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unique_doc_properties_errors_follow_the_names_when_looked_up() {
+    // Unsorted unique names and an object at least as large as the list: `properties` looks its
+    // names up, so errors come in the names' order, not the members' (which `doc` reverses).
+    let compiled: CompiledSchema = compile(&json!({"properties": {
+        "a": {"type": "string"},
+        "b": {"type": "string"}
+    }}));
+    let value: Value = json!({"a": 1, "b": 2, "c": 3});
+    let expected: (Vec<String>, Vec<String>) = (
+        vec![
+            "/a: expected string, got number".to_string(),
+            "/b: expected string, got number".to_string(),
+        ],
+        vec![
+            "/b: expected string, got number".to_string(),
+            "/a: expected string, got number".to_string(),
+        ],
+    );
+    let errors = |result: Result<(), Vec<ValidationError>>| -> Vec<String> {
+        result
+            .expect_err("invalid")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let actual: (Vec<String>, Vec<String>) = (
+        errors(compiled.validate(&unique_doc(&value))),
+        errors(compiled.validate(&doc(&value))),
+    );
     assert_eq!(expected, actual);
 }
 
@@ -543,6 +605,158 @@ fn duplicate_member_names_are_each_evaluated_on_a_wide_object() {
         traced.annotations(&object(10)).is_ok(),
         traced.annotations(&object(70)).is_ok(),
     ];
+    assert_eq!(expected, actual);
+}
+
+/// An object of `members` in the given order, names repeated as given: what a custom
+/// [`Instance`] may hold, and `serde_json` never does.
+fn repeated(members: &[(&str, Value)]) -> Doc {
+    Doc::Record(Members::new(
+        members
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), doc(value)))
+            .collect(),
+    ))
+}
+
+#[test]
+fn repeated_member_names_get_the_walks_verdict_and_errors_on_every_path() {
+    // Each member is evaluated, whatever path a keyword takes: `properties` looking its names
+    // up in a larger object, the closed-object form's member count, and the name-presence
+    // keywords. Checked in the verdict, collect and annotation modes.
+    let cases: Vec<(Value, Vec<(&str, Value)>)> = vec![
+        (
+            json!({"properties": {"a": {"type": "integer"}}}),
+            vec![("a", json!(1)), ("a", json!("x"))],
+        ),
+        (
+            json!({"properties": {"a": {"type": "integer"}}}),
+            vec![("a", json!("x")), ("a", json!(1))],
+        ),
+        (
+            json!({"properties": {"a": {"type": "integer"}}}),
+            vec![("b", json!(0)), ("a", json!(1)), ("a", json!(2))],
+        ),
+        (
+            json!({"properties": {"a": {"type": "integer"}}, "additionalProperties": false}),
+            vec![("a", json!(1)), ("a", json!(2))],
+        ),
+        (
+            json!({"properties": {"a": {"type": "integer"}}, "additionalProperties": false}),
+            vec![("a", json!(1)), ("a", json!("x"))],
+        ),
+        (
+            json!({"properties": {"a": true}, "additionalProperties": false}),
+            vec![("a", json!(1)), ("a", json!(2)), ("b", json!(3))],
+        ),
+        (
+            json!({"required": ["a", "b"]}),
+            vec![("a", json!(1)), ("a", json!(2))],
+        ),
+        (
+            json!({"dependentRequired": {"a": ["b"]}}),
+            vec![("a", json!(1)), ("b", json!(2)), ("a", json!(3))],
+        ),
+        (
+            json!({"dependentSchemas": {"a": {"required": ["b"]}}}),
+            vec![("a", json!(1)), ("a", json!(2))],
+        ),
+        (
+            json!({"propertyNames": {"maxLength": 1}}),
+            vec![("a", json!(1)), ("a", json!(2))],
+        ),
+        (
+            json!({"maxProperties": 1}),
+            vec![("a", json!(1)), ("a", json!(2))],
+        ),
+    ];
+    let expected: Vec<(bool, Vec<String>, bool)> = vec![
+        (
+            false,
+            vec!["/a: expected integer, got string".to_string()],
+            false,
+        ),
+        (
+            false,
+            vec!["/a: expected integer, got string".to_string()],
+            false,
+        ),
+        (true, vec![], true),
+        (true, vec![], true),
+        (
+            false,
+            vec!["/a: expected integer, got string".to_string()],
+            false,
+        ),
+        (
+            false,
+            vec!["/b: additional property \"b\" not allowed".to_string()],
+            false,
+        ),
+        (
+            false,
+            vec!["root: missing required property \"b\"".to_string()],
+            false,
+        ),
+        (true, vec![], true),
+        (
+            false,
+            vec!["root: missing required property \"b\"".to_string()],
+            false,
+        ),
+        (true, vec![], true),
+        (
+            false,
+            vec!["root: object has 2 propert(ies), maximum is 1".to_string()],
+            false,
+        ),
+    ];
+    let actual: Vec<(bool, Vec<String>, bool)> = cases
+        .iter()
+        .map(|(schema, members)| {
+            let instance: Doc = repeated(members);
+            let (valid, errors): (bool, Vec<String>) = outcome(&compile(schema), &instance);
+            let traced: bool = compile_with(schema, true).annotations(&instance).is_ok();
+            (valid, errors, traced)
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn map_object_claims_unique_names() {
+    let expected: bool = true;
+    let actual: bool = <Map<String, Value> as InstanceObject<Value>>::UNIQUE_NAMES;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn doc_object_claims_no_unique_names() {
+    let expected: bool = false;
+    let actual: bool = <Members as InstanceObject<Doc>>::UNIQUE_NAMES;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn unique_names_claim_lets_properties_and_the_closed_form_assume_one_member_per_name() {
+    // The opposite of the walk above: an object that claims unique names falsely is looked up
+    // by name (the second `a` is never evaluated) and its member count read as an unknown member.
+    let open: CompiledSchema = compile(&json!({"properties": {"a": {"type": "integer"}}}));
+    let closed: CompiledSchema = compile(&json!({
+        "properties": {"a": {"type": "integer"}},
+        "additionalProperties": false
+    }));
+    let members = |second: Value| -> Doc<true> {
+        Doc::Record(Members::new(vec![
+            ("a".to_string(), unique_doc(&json!(1))),
+            ("a".to_string(), unique_doc(&second)),
+        ]))
+    };
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        open.is_valid(&members(json!("x"))),
+        closed.is_valid(&members(json!(2))),
+    );
     assert_eq!(expected, actual);
 }
 
