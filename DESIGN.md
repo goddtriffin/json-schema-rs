@@ -3956,7 +3956,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `$anchor` | drafts 4-7 | fragment of `$id` / `id` | an `$anchor` beside a fragment id of another name is an error |
 | `$id` | draft 4 | `id` | |
 | `prefixItems` / `items` | 2019-09, drafts 4-7 | array `items` / `additionalItems` | `prefixItems` beside an `additionalItems` (no 2020-12 keyword) is an error, since the rename would take its place; OpenAPI 3.0 has no array `items` |
-| `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with an `enum` present, the value if a member, else `{"not": {}}` | draft 4's metaschema requires a non-empty `enum` |
+| `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with an `enum` present, `{"enum": [value]}` last in `allOf`, ahead of a wrapped `$ref` (a malformed `allOf`: error) | the `enum` keeps its members, so a ref into it names the same value; draft 4's metaschema requires a non-empty `enum` |
 | numeric `exclusiveMinimum` / `exclusiveMaximum` | draft 4, OpenAPI 3.0 | boolean modifier on `minimum` / `maximum` | keeps the tighter of the two bounds, the exclusive one on a tie |
 | `type` `integer` | draft 4 | `number` with `multipleOf: 1` (the least common multiple with a `multipleOf` there; a whole one with no exact least common multiple stays; else `{"multipleOf": 1}` in `allOf`); dropped beside `number` | draft 4's [integer](#integer) is lexical, so `1.0` would stop matching; a whole `multipleOf` applies only to numbers, as `integer` does. A malformed `allOf` and `multipleOf` leave no place: error |
 | `type` `integer` of a draft-04 resource | drafts 6-7 | `UnrepresentableKeyword`, unless `number` is beside it | draft 4's [integer](#integer) is lexical and rejects `1.0`; the numeric `integer` of drafts 6-7 accepts it, and no keyword there tells the two apart |
@@ -4030,7 +4030,9 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   both walks, so a value a ref names there is entered too. The converter leaves a named value as written: a
   ref through a `$defs` inside it follows it as written, and a `$anchor` inside it names nothing below
   2019-09, so a ref to its name is `RefToInertAnchor`. On draft 4 and OpenAPI 3.0, `const` is a one-value
-  `enum` (beside `{"not": {}}` when an `enum` lacks the value), so a ref to `const` names `enum/0`.
+  `enum`, so a ref to `const` names `enum/0`, or `allOf/i/enum/0` beside an `enum`, which keeps its
+  members so a ref into it is unchanged. Rejected: narrowing the `enum` to the value (a ref to `enum/1`
+  would dangle or name another value) and reporting `const` beside `enum` as an error (both are common).
   Rejected: copying the named value
   into a new definition and pointing the ref there (changes the data the user wrote, and a ref from outside
   the document would still name the old place).
@@ -4447,7 +4449,7 @@ them), shared by equal uses; the original stays closed where used as a value. A 
 origin with the union of hidden keys. A twin of a schema resource is copied into the part's scope without its
 `$id`, its refs to its own definitions pointing at twinned copies. Twins are named after every other
 definition, so a user type `CFlattened` keeps its name. Unreached twins, and named types a flattened position
-copied with nothing else referring to them (and no identifier), are not emitted. **Why a twin, not an inline
+copied or twinned with nothing else referring to them (and no identifier), are not emitted. **Why a twin, not an inline
 copy:** a copy repeats the body at every use and never terminates on a self-referring definition. Rejected:
 removing the closure (accepts keys serde rejects); leaving the `$ref` to a resource (rejects the parent's
 keys) or moving the copy into the resource (changes what other uses see). `UnflattenableReference`: a
@@ -4691,7 +4693,8 @@ type with an `$id`) checks that `$id` and goes straight to finishing: no ref lea
 to copy, merge, lay out or rewrite. With other resources, the root's targets are the document's, so its refs are
 collected once. The ref-tail conversion maps each distinct fragment once per resource, since a document repeats
 refs to the same definition, and indexes ref pointers only once it enters an unknown keyword, which is the only
-step that reads them. The conversion keeps one JSON copy of the document: the converter rewrites JSON, and the
+step that reads them. A standalone schema inlined again reuses what it produced before, found by a hash of its
+shape, so `n` standalones cost linear time, not a comparison with each one inlined before. The conversion keeps one JSON copy of the document: the converter rewrites JSON, and the
 2020-12 model is returned beside it.
 
 ## Architecture

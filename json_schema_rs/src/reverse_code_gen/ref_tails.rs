@@ -6,7 +6,8 @@
 //! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
 //! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
 //! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
-//! has several), and `const` becomes `enum/0` (draft 4 and `OpenAPI` 3.0). A `$ref` whose JSON
+//! has several), and `const` becomes `enum/0`, or `allOf/i/enum/0` beside an `enum` (draft 4 and
+//! `OpenAPI` 3.0). A `$ref` whose JSON
 //! Pointer passes through one of them names the schema where the unconverted document holds it.
 //! Before the conversion, each such pointer is followed through that
 //! document, each embedded resource (see [`Source::of`]) read in the draft its `$schema` names (one
@@ -761,15 +762,24 @@ impl<'d> Document<'d> {
             "prefixItems" if moves("prefixItems") => {
                 Mapped::one("items", map.get(token), Role::List)
             }
-            // `const` is a one-value `enum` on draft 4 and `OpenAPI` 3.0 (see
-            // [`super::dialect`]).
+            // `const` is a one-value `enum` on draft 4 and `OpenAPI` 3.0, last in the `allOf`
+            // beside an `enum` (see [`super::dialect`]).
             "const"
                 if moves("const")
                     && written_as("const", source.dialect, self.target.spec_version())
                         == "enum" =>
             {
+                let mut tokens: Vec<String> = Vec::with_capacity(4);
+                if map.contains_key("enum") {
+                    let index: usize = map
+                        .get("allOf")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    tokens.extend(["allOf".to_string(), index.to_string()]);
+                }
+                tokens.extend(["enum".to_string(), "0".to_string()]);
                 Mapped {
-                    tokens: vec!["enum".to_string(), "0".to_string()],
+                    tokens,
                     consumed: 1,
                     node: map.get(token),
                     role: Role::Value,

@@ -283,6 +283,46 @@ struct InlinedSchema {
     inlined: JsonSchema,
 }
 
+/// The standalone schemas one scope has inlined, filed by [`shape_hash`]: finding an equal one
+/// costs its own size, not the number inlined before.
+#[derive(Debug, Default, Clone)]
+struct InlinedSchemas {
+    entries: Vec<InlinedSchema>,
+    by_hash: HashMap<u64, Vec<usize>>,
+}
+
+impl InlinedSchemas {
+    /// The hash of `standalone`, and what an equal standalone inlined before produced.
+    fn find(&self, standalone: &JsonSchema) -> (u64, Option<&JsonSchema>) {
+        let hash: u64 = shape_hash(standalone);
+        let previous: Option<&JsonSchema> = self.by_hash.get(&hash).and_then(|indices| {
+            indices
+                .iter()
+                .map(|&index: &usize| &self.entries[index])
+                .find(|previous: &&InlinedSchema| {
+                    #[cfg(test)]
+                    WORK.with(|work| work.inlined_compared.update(|steps| steps + 1));
+                    previous.standalone == *standalone
+                })
+                .map(|previous: &InlinedSchema| &previous.inlined)
+        });
+        (hash, previous)
+    }
+
+    /// Files `standalone`, whose hash [`InlinedSchemas::find`] gave as `hash`, and what it
+    /// produced.
+    fn push(&mut self, hash: u64, standalone: JsonSchema, inlined: JsonSchema) {
+        self.by_hash
+            .entry(hash)
+            .or_default()
+            .push(self.entries.len());
+        self.entries.push(InlinedSchema {
+            standalone,
+            inlined,
+        });
+    }
+}
+
 /// The `$defs` of one schema resource: the document root, or a derived type with `$id` whose
 /// body is being built. A `#/$defs/...` `$ref` inside a resource resolves against that
 /// resource (2020-12 core §9.2.1), so each resource carries the definitions its refs name.
@@ -302,14 +342,14 @@ struct Scope {
     forwarded_definitions: BTreeMap<(&'static str, bool), usize>,
     pending: BTreeSet<usize>,
     referenced_while_pending: BTreeSet<usize>,
-    inlined: Vec<InlinedSchema>,
+    inlined: InlinedSchemas,
     /// The twin of each schema a flattened position refers to (see
     /// [`SchemaGenerator::flattened_twin`]), by what it copies.
     flattened_twins: BTreeMap<TwinKey, usize>,
     /// What each twin copies, by the twin's index.
     twin_origins: BTreeMap<usize, TwinKey>,
-    /// The named types a flattened position copied in place of its ref (see
-    /// [`SchemaGenerator::mark_flattened_copy`]).
+    /// The named types a flattened position copied, or referred to through a twin, in place of
+    /// its ref (see [`SchemaGenerator::mark_flattened_copy`]).
     flattened_copies: BTreeSet<usize>,
     /// The definitions added while building the buffered twin of a resource or anchor and the
     /// strict copy it is compared with (see [`SchemaGenerator::buffered_resource_twin`]),
@@ -2002,10 +2042,7 @@ impl SchemaGenerator {
             match anchored_root {
                 Some(original) => {
                     // Reported once per scope, like the entries an equal standalone reuses.
-                    let seen: bool = scope
-                        .inlined
-                        .iter()
-                        .any(|previous: &InlinedSchema| previous.standalone == schema);
+                    let seen: bool = scope.inlined.find(&schema).1.is_some();
                     // The anchored root's own errors cover its dynamic `$recursiveRef`s.
                     if !seen {
                         let errors: Vec<ReverseCodeGenError> = recursive_anchor_errors(&original);
@@ -2363,7 +2400,7 @@ impl SchemaGenerator {
     }
 
     /// Records that a flattened position copied the body of the definition at `index` in the
-    /// current resource in place of its ref, so the definition is not emitted when nothing else
+    /// current resource, or a twin of it, in place of its ref, so the definition is not emitted when nothing else
     /// refers to it (see [`drop_unreferenced_definitions`]).
     pub(super) fn mark_flattened_copy(&mut self, index: usize) {
         self.current_scope().flattened_copies.insert(index);
@@ -2976,12 +3013,9 @@ impl Scope {
             schema.schema = None;
             return (schema, Vec::new(), Vec::new());
         }
-        if let Some(previous) = self
-            .inlined
-            .iter()
-            .find(|previous| previous.standalone == schema)
-        {
-            return (previous.inlined.clone(), Vec::new(), Vec::new());
+        let (hash, previous): (u64, Option<&JsonSchema>) = self.inlined.find(&schema);
+        if let Some(previous) = previous {
+            return (previous.clone(), Vec::new(), Vec::new());
         }
 
         let standalone: JsonSchema = schema.clone();
@@ -3062,10 +3096,7 @@ impl Scope {
             } else {
                 flat
             };
-        self.inlined.push(InlinedSchema {
-            standalone,
-            inlined: inlined.clone(),
-        });
+        self.inlined.push(hash, standalone, inlined.clone());
         kept.sort();
         kept.dedup();
         (inlined, kept, moved)
@@ -3077,12 +3108,9 @@ impl Scope {
     /// is written where it is used ([`write_payloads_in_place`]), with any keys set beside its
     /// `$ref` ([`written_in_place`]), as the resource was before.
     fn inline_resource(&mut self, schema: JsonSchema) -> JsonSchema {
-        if let Some(previous) = self
-            .inlined
-            .iter()
-            .find(|previous| previous.standalone == schema)
-        {
-            return previous.inlined.clone();
+        let (hash, previous): (u64, Option<&JsonSchema>) = self.inlined.find(&schema);
+        if let Some(previous) = previous {
+            return previous.clone();
         }
         let index: usize = self.definitions.len();
         self.definitions.push(Definition {
@@ -3094,10 +3122,7 @@ impl Scope {
         self.payload_definitions.insert(index);
         self.inlined_resources.insert(index);
         let inlined: JsonSchema = ref_schema(provisional_ref(index));
-        self.inlined.push(InlinedSchema {
-            standalone: schema,
-            inlined: inlined.clone(),
-        });
+        self.inlined.push(hash, schema, inlined.clone());
         inlined
     }
 }
@@ -4037,6 +4062,8 @@ struct Work {
     copies_looked_up: std::cell::Cell<usize>,
     /// Tokens [`anchors::Walk::pointer_below`] read.
     pointer_tokens: std::cell::Cell<usize>,
+    /// Standalones [`InlinedSchemas::find`] compared with one inlined before.
+    inlined_compared: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -4615,7 +4642,7 @@ fn ref_schema(reference: String) -> JsonSchema {
 /// body declares no identifier, and a named type in `buffered_copies` (added while building a
 /// resource's buffered twin, see [`SchemaGenerator::buffered_resource_twin`]). A twin made for one flattened position is replaced there by the
 /// twin that unions its keys with a later position's ([`SchemaGenerator::flattened_twin`]), and a
-/// named type a flattened position copies in place of its ref
+/// named type a flattened position copies, or refers to through a twin, in place of its ref
 /// ([`SchemaGenerator::mark_flattened_copy`]) may be referred to by nothing else; either is then
 /// left unused. Every other definition is kept, and what it reaches with it.
 fn drop_unreferenced_definitions(
@@ -6423,7 +6450,7 @@ fn ref_term(name: RefName, position: usize) -> u64 {
 
 /// A hash of `shape` that equal shapes share: serialized, with every zero written `0.0` (`-0.0`
 /// equals `0.0` but serializes apart).
-fn shape_hash(shape: &Schema) -> u64 {
+fn shape_hash(shape: &impl serde::Serialize) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut value: serde_json::Value = serde_json::to_value(shape).unwrap_or_default();
     let mut stack: Vec<&mut serde_json::Value> = vec![&mut value];
@@ -21167,11 +21194,6 @@ mod tests {
             "properties": {"name": {"type": "string"}},
             "allOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened"}]}],
             "$defs": {
-                "C": {
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}},
-                    "additionalProperties": false
-                },
                 "CFlattened": {
                     "type": "object",
                     "properties": {"a": {"type": "string"}, "name": true},
@@ -21800,11 +21822,6 @@ mod tests {
             "properties": {"name": {"type": "string"}, "d": {"$ref": "#/$defs/CFlattened"}},
             "allOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened0"}]}],
             "$defs": {
-                "C": {
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}},
-                    "additionalProperties": false
-                },
                 "CFlattened": {"type": "string"},
                 "CFlattened0": {
                     "type": "object",
@@ -21835,11 +21852,6 @@ mod tests {
                 "allOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened"}]}]
             }],
             "$defs": {
-                "C": {
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}},
-                    "additionalProperties": false
-                },
                 "CFlattened": {
                     "type": "object",
                     "properties": {"a": {"type": "string"}, "name": true, "q": true},
@@ -21892,7 +21904,7 @@ mod tests {
 
     #[test]
     fn an_internally_tagged_struct_variant_flatten_emits_only_the_twin_that_accepts_the_tag() {
-        let expected: Vec<String> = vec!["C".to_string(), "CFlattened".to_string()];
+        let expected: Vec<String> = vec!["CFlattened".to_string()];
         let actual: Vec<String> = placed_document(
             TargetDialect::Draft202012,
             Placement::Root,
@@ -28023,6 +28035,40 @@ mod tests {
                             "examples": [1, {"$ref": "#/$defs/A"}]
                         },
                         "C": {"const": {"$ref": "#/$defs/A"}}
+                    },
+                    "properties": {"p": {"$ref": pointer}}
+                }))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Beside `const`, an `enum` keeps its members on draft 4 (where `const` goes into the
+    /// `allOf`): a ref into `enum/0` or to `const` of a schema with both names the same value it
+    /// does in the standalone, at the root and inlined, in the model and the document, and every
+    /// verdict agrees with the standalone's.
+    #[test]
+    fn a_ref_into_the_enum_or_const_of_a_schema_with_both_keeps_its_verdicts_on_every_target() {
+        let pointers: [&str; 4] = [
+            "#/$defs/H/enum/0",
+            "#/$defs/H/const",
+            "#/$defs/G/enum/1",
+            "#/$defs/G/const",
+        ];
+        let expected: Vec<Vec<StringPropertyOutcome>> =
+            vec![agreeing_string_property_outcomes(VERDICT_TARGETS.len()); pointers.len()];
+        let actual: Vec<Vec<StringPropertyOutcome>> = pointers
+            .iter()
+            .map(|pointer: &&str| {
+                string_property_outcomes(&serde_json::json!({
+                    "$defs": {
+                        "A": {"type": "string"},
+                        "H": {"const": {"$ref": "#/$defs/A"}, "enum": [{"$ref": "#/$defs/A"}]},
+                        "G": {
+                            "const": {"$ref": "#/$defs/A"},
+                            "enum": [1, {"$ref": "#/$defs/A"}],
+                            "allOf": [{"minLength": 0}]
+                        }
                     },
                     "properties": {"p": {"$ref": pointer}}
                 }))
@@ -34373,6 +34419,45 @@ mod tests {
                 )
                 .expect("generated");
                 WORK.with(|work| work.copies_looked_up.get())
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Each standalone is compared only with the equal one inlined before it, not with every one:
+    /// `n` resources and `n` schemas with a ref into their own body, each inlined twice, take
+    /// `2n` comparisons.
+    #[test]
+    fn many_standalones_take_linear_work_to_find_an_equal_one() {
+        let n: usize = 50;
+        let expected: Vec<usize> = [n, 4 * n].map(|size: usize| 2 * size).to_vec();
+        let actual: Vec<usize> = [n, 4 * n]
+            .into_iter()
+            .map(|size: usize| {
+                let standalones: Vec<serde_json::Value> = (0..size)
+                    .flat_map(|i: usize| {
+                        [
+                            serde_json::json!({"$id": format!("https://example.com/s{i}.json")}),
+                            serde_json::json!({
+                                "title": format!("s{i}"),
+                                "properties": {
+                                    "a": {"type": "string"},
+                                    "b": {"$ref": "#/properties/a"}
+                                }
+                            }),
+                        ]
+                    })
+                    .collect();
+                let twice: Vec<serde_json::Value> =
+                    standalones.iter().chain(&standalones).cloned().collect();
+                WORK.with(|work| work.inlined_compared.set(0));
+                generated_with_each_inlined(
+                    settings_for(TargetDialect::Draft202012),
+                    &twice,
+                    serde_json::json!({}),
+                )
+                .expect("generated");
+                WORK.with(|work| work.inlined_compared.get())
             })
             .collect();
         assert_eq!(expected, actual);

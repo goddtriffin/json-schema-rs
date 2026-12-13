@@ -3069,6 +3069,11 @@ fn allow_keys_in_place(
                 && let Some((index, pointer)) = flattened_ref_target(generator, reference)
                 && sees_keys(generator, index, &pointer, hidden)
             {
+                // The twin stands in for the whole definition here, which is left unused if
+                // nothing else refers to it.
+                if pointer.is_empty() {
+                    generator.mark_flattened_copy(index);
+                }
                 let (twin, new): (usize, Option<TwinKey>) =
                     generator.flattened_twin((index, pointer, hidden.clone()));
                 if let Some(key) = new {
