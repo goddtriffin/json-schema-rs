@@ -6,8 +6,9 @@
 //! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
 //! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
 //! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
-//! has several). A `$ref` whose JSON Pointer passes through one of them names the schema where the
-//! unconverted document holds it. Before the conversion, each such pointer is followed through that
+//! has several), and `const` becomes `enum/0` (draft 4 and `OpenAPI` 3.0). A `$ref` whose JSON
+//! Pointer passes through one of them names the schema where the unconverted document holds it.
+//! Before the conversion, each such pointer is followed through that
 //! document, each embedded resource (see [`Source::of`]) read in the draft its `$schema` names (one
 //! kept as written moves nothing), from the root of the resource it names: the ref's own schema
 //! resource for a fragment-only ref, else the resource of this document its base URI resolves to (a
@@ -20,7 +21,9 @@
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;
-use super::dialect::{Source, document_data, entered_data, holds_list, subschema_position};
+use super::dialect::{
+    Source, document_data, entered_data, holds_list, subschema_position, written_as,
+};
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of, value_in};
@@ -35,6 +38,7 @@ use std::collections::HashMap;
 /// its decoded form.
 const MOVED: &[&str] = &[
     "$defs",
+    "const",
     "dependencies",
     "dependentRequired",
     "dependentSchemas",
@@ -756,6 +760,20 @@ impl<'d> Document<'d> {
             // it, and writes no document).
             "prefixItems" if moves("prefixItems") => {
                 Mapped::one("items", map.get(token), Role::List)
+            }
+            // `const` is a one-value `enum` on draft 4 and `OpenAPI` 3.0 (see
+            // [`super::dialect`]).
+            "const"
+                if moves("const")
+                    && written_as("const", source.dialect, self.target.spec_version())
+                        == "enum" =>
+            {
+                Mapped {
+                    tokens: vec!["enum".to_string(), "0".to_string()],
+                    consumed: 1,
+                    node: map.get(token),
+                    role: Role::Value,
+                }
             }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
                 Mapped::one("additionalItems", map.get(token), Role::Schema)

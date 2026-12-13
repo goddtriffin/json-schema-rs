@@ -108,7 +108,7 @@ struct Walk<'a> {
 struct Keyword<'a> {
     /// The index of its schema's location.
     at: usize,
-    name: &'a str,
+    name: Cow<'a, str>,
     /// Its value: a copy for a typed keyword the model holds as a list (`examples`).
     value: Cow<'a, Value>,
     /// The root it sits in.
@@ -202,13 +202,13 @@ impl<'a> Walk<'a> {
             match self.reading.held(name) {
                 Held::Unknown => self.keywords.push(Keyword {
                     at,
-                    name,
+                    name: Cow::Borrowed(name),
                     value: Cow::Owned(Value::Array(list.clone())),
                     root: self.root,
                 }),
                 Held::Data if list.iter().any(may_hold_schema) => self.data.push(Keyword {
                     at,
-                    name,
+                    name: Cow::Borrowed(name),
                     value: Cow::Owned(Value::Array(list.clone())),
                     root: self.root,
                 }),
@@ -226,7 +226,7 @@ impl<'a> Walk<'a> {
             {
                 self.data.push(Keyword {
                     at,
-                    name,
+                    name: Cow::Borrowed(name),
                     value: Cow::Borrowed(value),
                     root: self.root,
                 });
@@ -249,7 +249,7 @@ impl<'a> Walk<'a> {
             Held::Unknown => {
                 self.keywords.push(Keyword {
                     at,
-                    name: key,
+                    name: Cow::Borrowed(key),
                     value: Cow::Borrowed(value),
                     root: self.root,
                 });
@@ -263,7 +263,7 @@ impl<'a> Walk<'a> {
                 {
                     self.data.push(Keyword {
                         at,
-                        name: key,
+                        name: Cow::Borrowed(key),
                         value: Cow::Borrowed(value),
                         root: self.root,
                     });
@@ -293,6 +293,31 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Records the data keywords of the schemas in `value` (see [`data_keywords_in`]), entered
+    /// at the location `place` of root `root`, in `walk.data` and `refs`.
+    fn add_data_keywords_in(
+        &mut self,
+        value: &Value,
+        schema: bool,
+        place: usize,
+        root: usize,
+        refs: &mut RefPointers,
+    ) {
+        for (tokens, name, data) in data_keywords_in(value, schema, self.reading) {
+            let mut holder: usize = place;
+            for token in tokens {
+                holder = self.child(holder, Cow::Owned(token));
+            }
+            refs.add_data_keyword(self.tokens(holder), name.clone());
+            self.data.push(Keyword {
+                at: holder,
+                name: Cow::Owned(name),
+                value: Cow::Owned(data),
+                root,
+            });
+        }
+    }
+
     /// The JSON Pointer tokens of the location at `at`.
     fn tokens(&self, mut at: usize) -> Vec<String> {
         let mut tokens: Vec<String> = Vec::new();
@@ -319,9 +344,8 @@ pub(super) struct Entered {
 /// resources, read by `reading`: the unknown keywords a ref enters, and the values refs name
 /// inside data keywords. None of these unknown keywords is nested in another: the walk does not
 /// look for keywords inside an unknown keyword's value, since [`for_each_entered_schema`] reads
-/// all of it. Nor does it look for data keywords inside one, or inside a value a ref names in a
-/// data keyword: a ref to a value in there is followed in the standalone, but its refs are not
-/// rewritten.
+/// all of it. The data keywords inside an entered keyword, or inside a value a ref names in a
+/// data keyword, are read once it is entered, so a value a ref names in one is found too.
 pub(super) fn entered_keywords(standalone: &JsonSchema, reading: Reading) -> Vec<Entered> {
     let (walk, refs, _): (Walk<'_>, RefPointers, _) = enter(&[(&[], standalone)], reading);
     let keywords = walk
@@ -432,23 +456,39 @@ fn enter<'a>(
     }
     // Reading an entered keyword or a named value adds its refs, which may enter or name more.
     loop {
-        let (mut value, schema, at): (Value, bool, Found) = if let Some(id) = refs.next_entered() {
-            (
-                walk.keywords[id].value.clone().into_owned(),
-                false,
-                Found::Keyword(id),
-            )
-        } else if let Some((id, rest)) = refs.next_data_target() {
-            let Some(value) = value_in(&walk.data[id].value, &rest).filter(|v| v.is_object())
-            else {
-                continue;
+        let (mut value, schema, at, place, root): (Value, bool, Found, usize, usize) =
+            if let Some(id) = refs.next_entered() {
+                let keyword: &Keyword<'a> = &walk.keywords[id];
+                let (value, holder, name, root) = (
+                    keyword.value.clone().into_owned(),
+                    keyword.at,
+                    keyword.name.clone(),
+                    keyword.root,
+                );
+                let place: usize = walk.child(holder, name);
+                (value, false, Found::Keyword(id), place, root)
+            } else if let Some((id, rest)) = refs.next_data_target() {
+                let Some(value) = value_in(&walk.data[id].value, &rest).filter(|v| v.is_object())
+                else {
+                    continue;
+                };
+                let value: Value = value.clone();
+                let (holder, name, root) = (
+                    walk.data[id].at,
+                    walk.data[id].name.clone(),
+                    walk.data[id].root,
+                );
+                let mut place: usize = walk.child(holder, name);
+                for token in &rest {
+                    place = walk.child(place, Cow::Owned(token.clone()));
+                }
+                walk.targets.push((id, rest));
+                (value, true, Found::Data(id), place, root)
+            } else {
+                break;
             };
-            let value: Value = value.clone();
-            walk.targets.push((id, rest));
-            (value, true, Found::Data(id))
-        } else {
-            break;
-        };
+        // The data keywords of the schemas in there: a ref may name a value inside one too.
+        walk.add_data_keywords_in(&value, schema, place, root, &mut refs);
         for_each_entered_schema(&mut value, schema, reading, &mut |schema: &mut Map<
             String,
             Value,
@@ -462,6 +502,90 @@ fn enter<'a>(
         });
     }
     (walk, refs, found)
+}
+
+/// The data keywords ([`Reading::held`]) of the schemas in `value`, read as
+/// [`for_each_entered_schema`] reads it, whose value may hold a schema a ref names (an object,
+/// or an array that holds one or another array): each with the JSON Pointer tokens of its schema
+/// within `value`, its name and its value.
+fn data_keywords_in(
+    value: &Value,
+    schema: bool,
+    reading: Reading,
+) -> Vec<(Vec<String>, String, Value)> {
+    let dialect: Dialect = reading.model;
+    let mut found: Vec<(Vec<String>, String, Value)> = Vec::new();
+    // Each value, its tokens, and whether it is a schema position (else to classify).
+    let mut stack: Vec<(&Value, Vec<String>, bool)> = vec![(value, Vec::new(), schema)];
+    let child = |tokens: &[String], token: String| -> Vec<String> {
+        let mut tokens: Vec<String> = tokens.to_vec();
+        tokens.push(token);
+        tokens
+    };
+    while let Some((value, tokens, schema)) = stack.pop() {
+        let map: &Map<String, Value> = match value {
+            Value::Object(map) if schema || is_schema_content(map, dialect) => map,
+            Value::Object(map) => {
+                for (key, item) in map {
+                    stack.push((item, child(&tokens, key.clone()), false));
+                }
+                continue;
+            }
+            Value::Array(items) if !schema => {
+                for (index, item) in items.iter().enumerate() {
+                    stack.push((item, child(&tokens, index.to_string()), false));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if starts_resource(map) {
+            continue;
+        }
+        for (key, item) in map {
+            let (position, list): (SubschemaPosition, bool) = match reading.held(key) {
+                Held::Unknown => {
+                    stack.push((item, child(&tokens, key.clone()), false));
+                    continue;
+                }
+                Held::Data => {
+                    let holds: bool = item.is_object()
+                        || item
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(may_hold_schema));
+                    if holds {
+                        found.push((tokens.clone(), key.clone(), item.clone()));
+                    }
+                    continue;
+                }
+                Held::Schemas(position, list) => (position, list),
+            };
+            let at: Vec<String> = child(&tokens, key.clone());
+            let single: bool = matches!(
+                position,
+                SubschemaPosition::Single | SubschemaPosition::SingleOrArray
+            );
+            match item {
+                Value::Object(_) if position != SubschemaPosition::Map => {
+                    if single {
+                        stack.push((item, at, true));
+                    }
+                }
+                Value::Array(items) if list => {
+                    for (index, entry) in items.iter().enumerate() {
+                        stack.push((entry, child(&at, index.to_string()), true));
+                    }
+                }
+                Value::Object(entries) => {
+                    for (key, entry) in entries {
+                        stack.push((entry, child(&at, key.clone()), true));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// Whether `value`, an entry of a data keyword's list, may hold a schema a ref names: an object,

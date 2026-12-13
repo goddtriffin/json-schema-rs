@@ -186,6 +186,21 @@ pub enum ReverseCodeGenError {
         /// The `$ref` that names it, as written.
         reference: String,
     },
+    /// A hand-written schema read in a draft 4 to 7 target's draft (no `$schema` of its own)
+    /// declares a plain-name anchor with a keyword that draft does not read as one: `$anchor`,
+    /// which only 2019-09 on defines, or, on draft 4, a fragment-only `$id`, where `id` names
+    /// anchors. The generator drops it, and a `$ref` that only it would satisfy names nothing
+    /// there, so the target cannot resolve it.
+    RefToInertAnchor {
+        /// The dialect being written.
+        dialect: TargetDialect,
+        /// The keyword that declares it there: `$anchor` or `$id`.
+        keyword: String,
+        /// The anchor name, without `#`.
+        anchor: String,
+        /// The `$ref` that names it, as written.
+        reference: String,
+    },
 }
 
 impl fmt::Display for ReverseCodeGenError {
@@ -243,14 +258,7 @@ impl fmt::Display for ReverseCodeGenError {
                 parent,
                 field,
                 keys,
-            } => write!(
-                f,
-                "`{parent}.{field}` is a #[serde(flatten)] externally tagged enum, which takes \
-                 the first of its variant keys serde finds, and another flattened field of \
-                 `{parent}` may read {keys:?}, so what serde accepts depends on the order of the \
-                 object's keys, which a schema cannot see; rename the variant or field, or use an \
-                 internally or adjacently tagged enum"
-            ),
+            } => write_flatten_key_order(f, parent, field, keys),
             ReverseCodeGenError::InvalidDefinitionsPath { path, reason } => {
                 write!(f, "definitions path {path:?} is not usable: {reason}")
             }
@@ -289,8 +297,46 @@ impl fmt::Display for ReverseCodeGenError {
                  {dialect} ignores it; move the $id off the schema with the `$ref` (wrap the \
                  `$ref` in an `allOf`)"
             ),
+            ReverseCodeGenError::RefToInertAnchor {
+                dialect,
+                keyword,
+                anchor,
+                reference,
+            } => write_ref_to_inert_anchor(f, *dialect, keyword, anchor, reference),
         }
     }
+}
+
+fn write_flatten_key_order(
+    f: &mut fmt::Formatter<'_>,
+    parent: &str,
+    field: &str,
+    keys: &[String],
+) -> fmt::Result {
+    write!(
+        f,
+        "`{parent}.{field}` is a #[serde(flatten)] externally tagged enum, which takes the first \
+         of its variant keys serde finds, and another flattened field of `{parent}` may read \
+         {keys:?}, so what serde accepts depends on the order of the object's keys, which a \
+         schema cannot see; rename the variant or field, or use an internally or adjacently \
+         tagged enum"
+    )
+}
+
+fn write_ref_to_inert_anchor(
+    f: &mut fmt::Formatter<'_>,
+    dialect: TargetDialect,
+    keyword: &str,
+    anchor: &str,
+    reference: &str,
+) -> fmt::Result {
+    write!(
+        f,
+        "`$ref` {reference:?} names the anchor {anchor:?}, which only `{keyword}` declares, and \
+         {dialect} reads no anchor from `{keyword}`; declare it with the target's identifier \
+         keyword (a fragment `$id`, or `id` on draft 4), or give the schema a `$schema` that \
+         defines `{keyword}`"
+    )
 }
 
 impl std::error::Error for ReverseCodeGenError {}
@@ -390,6 +436,23 @@ mod tests {
             dialect: TargetDialect::Draft07,
             id: "h.json".to_string(),
             reference: "h.json".to_string(),
+        }
+        .to_string();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_to_inert_anchor_display_names_the_ref_the_anchor_and_a_next_step() {
+        let expected: String = "`$ref` \"#foo\" names the anchor \"foo\", which only `$anchor` \
+                                declares, and draft-07 reads no anchor from `$anchor`; declare it \
+                                with the target's identifier keyword (a fragment `$id`, or `id` on \
+                                draft 4), or give the schema a `$schema` that defines `$anchor`"
+            .to_string();
+        let actual: String = ReverseCodeGenError::RefToInertAnchor {
+            dialect: TargetDialect::Draft07,
+            keyword: "$anchor".to_string(),
+            anchor: "foo".to_string(),
+            reference: "#foo".to_string(),
         }
         .to_string();
         assert_eq!(expected, actual);

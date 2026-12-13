@@ -1084,24 +1084,21 @@ impl<'a> Converter<'a> {
         false
     }
 
-    /// `const` is a one-value `enum` in a dialect without it. With an `enum` too, the value
-    /// must be one of its members and the `enum` shrinks to it; when it is not, nothing
-    /// satisfies the schema, which is `{"not": {}}` (an empty `enum` is invalid in draft 4).
+    /// `const` is a one-value `enum` in a dialect without it, so a ref to `const` names
+    /// `enum/0` (see [`super::ref_tails`]). With an `enum` too, the value must be one of its
+    /// members and the `enum` shrinks to it; when it is not, nothing satisfies the schema, so
+    /// a `{"not": {}}` stands beside the one-value `enum` (an empty `enum` is invalid in
+    /// draft 4).
     fn convert_const(map: &mut Map<String, Value>) {
         let Some(value) = map.remove("const") else {
             return;
         };
-        match map.get("enum") {
-            Some(Value::Array(members))
-                if !members.iter().any(|member| json_equal(member, &value)) =>
-            {
-                map.remove("enum");
-                map.insert("not".to_string(), Value::Object(Map::new()));
-            }
-            _ => {
-                map.insert("enum".to_string(), Value::Array(vec![value]));
-            }
+        if let Some(Value::Array(members)) = map.get("enum")
+            && !members.iter().any(|member| json_equal(member, &value))
+        {
+            map.insert("not".to_string(), Value::Object(Map::new()));
         }
+        map.insert("enum".to_string(), Value::Array(vec![value]));
     }
 
     /// Draft 4's `integer` is lexical: a number written with a fraction or exponent (`1.0`) is
@@ -1967,7 +1964,7 @@ mod tests {
 
     #[test]
     fn const_outside_the_enum_leaves_no_value_in_draft_04() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"not": {}}));
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"enum": [4], "not": {}}));
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::Draft04,
             json!({"const": 4, "enum": [1, 2, 3]}),
