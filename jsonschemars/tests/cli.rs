@@ -4465,14 +4465,14 @@ fn cli_validate_best_match_with_messages() {
 
 #[test]
 fn cli_validate_messages_refuses_bad_templates() {
-    let messages = messages_file(r#"{"AboveMaximum":"{max}","Nope":"x"}"#, ".json");
+    let messages = messages_file(r#"{"AboveMaximum":"{max}","maximum":"x"}"#, ".json");
     let path: &str = messages.path().to_str().unwrap();
     let (_schema, actual): (String, (i32, String)) =
         run_cli_validate(AGE, r#"{"age":15}"#, &["--messages", path]);
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: the template for AboveMaximum has an unknown placeholder {{max}} (it has {{maximum}}, {{actual}})\nerror: {path}: unknown error kind \"Nope\"\nerror: --messages failed with 2 error(s)\n"
+            "error: {path}: the template for AboveMaximum has an unknown placeholder {{max}} (it has {{maximum}}, {{actual}})\nerror: {path}: unknown error kind \"maximum\" (did you mean AboveMaximum?)\nerror: --messages failed with 2 error(s)\n"
         ),
     );
     assert_eq!(expected, actual);

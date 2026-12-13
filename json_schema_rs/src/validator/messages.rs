@@ -15,6 +15,10 @@ use std::fmt;
 /// placeholder. A template that names an unknown kind or placeholder, or has an unmatched brace,
 /// is refused when it is set, so rendering cannot fail.
 ///
+/// The keys and placeholders are the Rust names of the variants and fields, so a release that
+/// renames a variant or field renames its key or placeholder too, and a template file using the
+/// old name is then refused rather than silently ignored.
+///
 /// Templates change only how an error is displayed, through
 /// [`ValidationError::with_messages`] (with its instance location, like the error's own
 /// [`Display`](fmt::Display)) or [`ValidationErrorKind::with_messages`] (the message alone).
@@ -71,11 +75,12 @@ impl ErrorMessages {
     ///
     /// Every problem with `kind` or `template`: an unknown kind, an unknown placeholder, an
     /// unmatched brace. The templates are unchanged then.
-    pub fn set(&mut self, kind: &str, template: &str) -> Result<(), ErrorList<ErrorMessagesError>> {
+    pub fn set(&mut self, kind: &str, template: &str) -> Result<(), ErrorMessagesErrors> {
         let (kind, fields): (&'static str, &'static [&'static str]) = kind_fields(kind)
             .ok_or_else(|| {
                 ErrorList::new(ErrorMessagesError::UnknownKind {
                     kind: kind.to_string(),
+                    suggestion: closest_kind(kind),
                 })
             })?;
         let template: Template = Template::parse(kind, fields, template)?;
@@ -87,9 +92,9 @@ impl ErrorMessages {
 /// Templates from a JSON object of template strings keyed by kind name
 /// (`{"AboveMaximum": "{actual} is too big"}`), as [`ErrorMessages::set`] takes them.
 impl TryFrom<&Value> for ErrorMessages {
-    type Error = ErrorList<ErrorMessagesError>;
+    type Error = ErrorMessagesErrors;
 
-    fn try_from(value: &Value) -> Result<ErrorMessages, ErrorList<ErrorMessagesError>> {
+    fn try_from(value: &Value) -> Result<ErrorMessages, ErrorMessagesErrors> {
         let Value::Object(object) = value else {
             return Err(ErrorList::new(ErrorMessagesError::NotAnObject));
         };
@@ -111,6 +116,9 @@ impl TryFrom<&Value> for ErrorMessages {
     }
 }
 
+/// Every problem [`ErrorMessages`] found with the templates it was given.
+pub type ErrorMessagesErrors = ErrorList<ErrorMessagesError>;
+
 /// Why [`ErrorMessages`] refused a template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorMessagesError {
@@ -125,6 +133,9 @@ pub enum ErrorMessagesError {
     UnknownKind {
         /// The name.
         kind: String,
+        /// The kind the name most likely meant (`"maximum"` or `"above_maximum"` for
+        /// `AboveMaximum`), if one is close; without one, the message lists every kind.
+        suggestion: Option<&'static str>,
     },
     /// The template names a placeholder its kind does not have.
     UnknownPlaceholder {
@@ -153,8 +164,19 @@ impl fmt::Display for ErrorMessagesError {
             ErrorMessagesError::NotAString { kind } => {
                 write!(f, "the template for {kind} is not a string")
             }
-            ErrorMessagesError::UnknownKind { kind } => {
-                write!(f, "unknown error kind \"{kind}\"")
+            ErrorMessagesError::UnknownKind { kind, suggestion } => {
+                write!(f, "unknown error kind \"{kind}\"")?;
+                if let Some(suggestion) = suggestion {
+                    return write!(f, " (did you mean {suggestion}?)");
+                }
+                f.write_str(" (the kinds are ")?;
+                for (i, (name, _)) in KINDS.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(name)?;
+                }
+                f.write_str(")")
             }
             ErrorMessagesError::UnknownPlaceholder {
                 kind,
@@ -259,7 +281,7 @@ impl Template {
         kind: &str,
         fields: &'static [&'static str],
         template: &str,
-    ) -> Result<Template, ErrorList<ErrorMessagesError>> {
+    ) -> Result<Template, ErrorMessagesErrors> {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut problems: Vec<ErrorMessagesError> = Vec::new();
         let mut text: String = String::new();
@@ -374,6 +396,53 @@ const KINDS: &[(&str, &[&str])] = &[
         &["subschema_count", "match_count"],
     ),
 ];
+
+/// The kind `name` most likely meant: the kind it names ignoring case, `_` and `-`
+/// (`"above_maximum"`); else the shortest kind whose name contains it (`"maximum"` for
+/// `AboveMaximum`); else the kind at most two edits away (`"AboveMaximun"`). Ties go to the first
+/// in [`KINDS`].
+fn closest_kind(name: &str) -> Option<&'static str> {
+    let wanted: String = name
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let lower = |kind: &str| kind.to_lowercase();
+    let names = || KINDS.iter().map(|(kind, _)| *kind);
+    if let Some(kind) = names().find(|kind| lower(kind) == wanted) {
+        return Some(kind);
+    }
+    if wanted.chars().count() >= 3
+        && let Some(kind) = names()
+            .filter(|kind| lower(kind).contains(&wanted))
+            .min_by_key(|kind| kind.len())
+    {
+        return Some(kind);
+    }
+    names()
+        .map(|kind| (edit_distance(&lower(kind), &wanted), kind))
+        .filter(|(distance, _)| *distance <= 2)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, kind)| kind)
+}
+
+/// The Levenshtein distance between `a` and `b`, in chars.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal: usize = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above: usize = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
 
 /// The kind named `name` and its placeholders.
 fn kind_fields(name: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -566,8 +635,9 @@ fn write_list(items: &[String], f: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorMessages, ErrorMessagesError, KINDS, kind_name};
-    use crate::error_list::ErrorList;
+    use super::{
+        ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, KINDS, closest_kind, kind_name,
+    };
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::{JsonSchemaSettings, JsonType, Schema, TypeSet};
     use crate::validator::{ValidationError, ValidationErrorKind, best_match, validate_usable};
@@ -594,7 +664,7 @@ mod tests {
     fn problems(templates: &Value) -> Vec<ErrorMessagesError> {
         ErrorMessages::try_from(templates)
             .err()
-            .map_or_else(Vec::new, |errors: ErrorList<ErrorMessagesError>| {
+            .map_or_else(Vec::new, |errors: ErrorMessagesErrors| {
                 errors.iter().cloned().collect()
             })
     }
@@ -751,6 +821,53 @@ mod tests {
     fn kinds_table_names_every_kind_once_in_variant_order() {
         let expected: Vec<&str> = KINDS.iter().map(|(name, _)| *name).collect();
         let actual: Vec<&str> = every_kind().iter().map(kind_name).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Each variant of `ValidationErrorKind` and its fields, read from its source, so a variant or
+    /// field added or renamed there fails [`kinds_table_matches_the_enum_source`] until [`KINDS`]
+    /// follows.
+    fn kinds_in_source() -> Vec<(String, Vec<String>)> {
+        let source: &str = include_str!("error.rs");
+        let start: usize = source
+            .find("pub enum ValidationErrorKind {")
+            .expect("the enum");
+        let body: &str = &source[start..];
+        let body: &str = &body[..body.find("\n}\n").expect("the enum's end")];
+        let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
+        for line in body.lines().skip(1) {
+            if let Some(variant) = line.strip_prefix("    ")
+                && variant.starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                let name: &str = variant.trim_end_matches([' ', '{', ',']);
+                kinds.push((name.to_string(), Vec::new()));
+            } else if let Some(field) = line.strip_prefix("        ")
+                && let Some((field, _)) = field.split_once(':')
+                && field.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                && field != "causes"
+            {
+                kinds
+                    .last_mut()
+                    .expect("a field follows its variant")
+                    .1
+                    .push(field.to_string());
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn kinds_table_matches_the_enum_source() {
+        let expected: Vec<(String, Vec<String>)> = kinds_in_source();
+        let actual: Vec<(String, Vec<String>)> = KINDS
+            .iter()
+            .map(|(name, fields)| {
+                (
+                    (*name).to_string(),
+                    fields.iter().map(ToString::to_string).collect(),
+                )
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
@@ -991,9 +1108,53 @@ mod tests {
     fn set_refuses_unknown_kind() {
         let expected: Vec<ErrorMessagesError> = vec![ErrorMessagesError::UnknownKind {
             kind: "TooBig".to_string(),
+            suggestion: None,
         }];
         let actual: Vec<ErrorMessagesError> = ErrorMessages::new()
             .set("TooBig", "x")
+            .err()
+            .map_or_else(Vec::new, |errors| errors.iter().cloned().collect());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unknown_kind_suggests_the_closest_kind() {
+        let expected: Vec<Option<&str>> = vec![
+            Some("AboveMaximum"),
+            Some("AboveMaximum"),
+            Some("AboveMaximum"),
+            Some("BelowMinimum"),
+            Some("MissingRequired"),
+            Some("NotInEnum"),
+            Some("ExpectedType"),
+            None,
+            None,
+        ];
+        let actual: Vec<Option<&str>> = [
+            "maximum",
+            "above_maximum",
+            "AboveMaximun",
+            "minimum",
+            "required",
+            "enum",
+            "type",
+            "Nope",
+            "TooBig",
+        ]
+        .iter()
+        .map(|name| closest_kind(name))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn set_suggests_the_closest_kind() {
+        let expected: Vec<ErrorMessagesError> = vec![ErrorMessagesError::UnknownKind {
+            kind: "maximum".to_string(),
+            suggestion: Some("AboveMaximum"),
+        }];
+        let actual: Vec<ErrorMessagesError> = ErrorMessages::new()
+            .set("maximum", "x")
             .err()
             .map_or_else(Vec::new, |errors| errors.iter().cloned().collect());
         assert_eq!(expected, actual);
@@ -1071,6 +1232,7 @@ mod tests {
             },
             ErrorMessagesError::UnknownKind {
                 kind: "Nope".to_string(),
+                suggestion: None,
             },
         ];
         let actual: Vec<ErrorMessagesError> = problems(&json!({
@@ -1100,7 +1262,15 @@ mod tests {
         let expected: Vec<String> = vec![
             "error messages must be a JSON object of templates keyed by error kind".to_string(),
             "the template for MissingRequired is not a string".to_string(),
-            "unknown error kind \"Nope\"".to_string(),
+            format!(
+                "unknown error kind \"Nope\" (the kinds are {})",
+                KINDS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<&str>>()
+                    .join(", ")
+            ),
+            "unknown error kind \"maximum\" (did you mean AboveMaximum?)".to_string(),
             "the template for AboveMaximum has an unknown placeholder {max} (it has {maximum}, {actual})"
                 .to_string(),
             "the template for FalseSchema has an unknown placeholder {value} (it has none)"
@@ -1115,6 +1285,11 @@ mod tests {
             },
             ErrorMessagesError::UnknownKind {
                 kind: "Nope".to_string(),
+                suggestion: None,
+            },
+            ErrorMessagesError::UnknownKind {
+                kind: "maximum".to_string(),
+                suggestion: Some("AboveMaximum"),
             },
             ErrorMessagesError::UnknownPlaceholder {
                 kind: "AboveMaximum".to_string(),

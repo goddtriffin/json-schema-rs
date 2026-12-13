@@ -2769,6 +2769,12 @@ custom wording or another language. `error.with_messages(&messages)` displays `<
   rejected: one keyword has several kinds (`type` has 8, `oneOf` has 2) with different fields. `causes`
   is not a placeholder; a list prints as its items joined with `, `, and a non-string `InvalidFormat`
   value prints as JSON.
+- **Keys follow the Rust names.** A release that renames a variant or field renames its key or
+  placeholder, and a template file with the old name is refused, not silently ignored. A test reads the
+  enum's source and fails until the table of kinds and fields matches it.
+- **An unknown kind names the closest one** (`"maximum"` or `"above_maximum"`: did you mean
+  `AboveMaximum`?), by case-insensitive match, then containment, then at most two edits; with no close
+  kind, the message lists every kind.
 - **Checked when set**: an unknown kind, an unknown placeholder or an unmatched brace is refused, every
   problem collected into one `ErrorList` (the crate's rule), so rendering cannot fail.
 - **Rejected:**
@@ -2776,8 +2782,8 @@ custom wording or another language. `error.with_messages(&messages)` displays `<
     from a file, which the CLI and translators need.
   - A built-in catalogue of languages (ajv-i18n, JsonSchema.Net's resources): translations go stale with
     every new kind, and a file per language is a caller's choice.
-  - Schema-level `errorMessage` (ajv-errors) and templates in the `--output` formats: deferred to #759;
-    `errorMessage` is non-standard and must stay opt-in.
+  - A schema-level `errorMessage` keyword (ajv-errors): it is non-standard, and templates in a file
+    keep a schema portable.
 
 ### User-defined formats
 

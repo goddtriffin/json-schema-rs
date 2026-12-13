@@ -93,11 +93,11 @@ pub use validator::RegexEngine;
 pub use validator::{
     Annotation, BasicOutput, CompileError, CompileErrors, CompiledSchema, CompiledSchemaBuilder,
     CustomKeyword, EmbeddedDocument, EmbeddedDocumentError, EmbeddedDocumentKind,
-    EmbeddedSchemaError, ErrorIter, ErrorMessages, ErrorMessagesError, FlagOutput, Instance,
-    InstanceObject, InstanceRef, MaskedValidationError, MaskedValidationErrorKind, NewtypeValue,
-    Output, OutputFormat, OutputUnit, SchemaError, TypeValidationError, TypeValidators, UnionMatch,
-    UnionVariants, ValidateError, ValidationError, ValidationErrorKind, ValidationResult,
-    WithMessages, best_match, validate,
+    EmbeddedSchemaError, ErrorIter, ErrorMessages, ErrorMessagesError, ErrorMessagesErrors,
+    FlagOutput, Instance, InstanceObject, InstanceRef, MaskedValidationError,
+    MaskedValidationErrorKind, NewtypeValue, Output, OutputFormat, OutputUnit, SchemaError,
+    TypeValidationError, TypeValidators, UnionMatch, UnionVariants, ValidateError, ValidationError,
+    ValidationErrorKind, ValidationResult, WithMessages, best_match, validate,
 };
 
 /// Checks, at compile time, that the json-schema-rs-macro whose derive called it is this release: each
