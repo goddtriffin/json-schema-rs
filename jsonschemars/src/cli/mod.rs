@@ -539,6 +539,13 @@ pub fn run() {
                         .help("Print the errors without the payload's values (`/age: value is above maximum 10`), for logs of sensitive data"),
                 )
                 .arg(
+                    Arg::new("best-match")
+                        .long("best-match")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with_all(["output", "max-errors"])
+                        .help("Print only the one error most likely to say what is wrong with each payload, as the library's best_match picks it (the summary still counts every error)"),
+                )
+                .arg(
                     Arg::new("apply-defaults")
                         .long("apply-defaults")
                         .action(clap::ArgAction::SetTrue)

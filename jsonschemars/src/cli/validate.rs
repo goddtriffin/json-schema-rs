@@ -12,7 +12,7 @@ use clap::ArgMatches;
 use json_schema_rs::RegexEngine;
 use json_schema_rs::{
     CompiledSchema, CompiledSchemaBuilder, InputFormat, JsonSchemaSettings, Output, OutputFormat,
-    Registry, Schema, ValidationResult, file_uri,
+    Registry, Schema, ValidationError, ValidationResult, best_match, file_uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -68,10 +68,15 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
 /// How `validate` reports its verdicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Report {
-    /// One line per error on stderr, without the payload's values when `masked` (`--masked`);
+    /// One line per error on stderr, without the payload's values when `masked` (`--masked`),
+    /// and only the most relevant error of each payload when `best_match` (`--best-match`);
     /// with `apply_defaults` (`--apply-defaults`), the payload with its defaults on stdout when
     /// it conforms.
-    Lines { masked: bool, apply_defaults: bool },
+    Lines {
+        masked: bool,
+        best_match: bool,
+        apply_defaults: bool,
+    },
     /// The output format `--output` names, on stdout, leaving out conforming payloads when
     /// `errors_only` (`--errors-only`).
     Output {
@@ -80,8 +85,8 @@ pub(crate) enum Report {
     },
 }
 
-/// How `--output`, `--errors-only`, `--masked` and `--apply-defaults` ask the verdicts to be
-/// reported.
+/// How `--output`, `--errors-only`, `--masked`, `--best-match` and `--apply-defaults` ask the
+/// verdicts to be reported.
 pub(crate) fn report(matches: &ArgMatches) -> Report {
     match output_format(matches) {
         Some(format) => Report::Output {
@@ -90,6 +95,7 @@ pub(crate) fn report(matches: &ArgMatches) -> Report {
         },
         None => Report::Lines {
             masked: matches.get_flag("masked"),
+            best_match: matches.get_flag("best-match"),
             apply_defaults: matches.get_flag("apply-defaults"),
         },
     }
@@ -408,14 +414,7 @@ fn print_verdicts(
             Verdict::Result(Err(errors)) => {
                 invalid += 1;
                 error_count += errors.len();
-                let masked: bool = matches!(report, Report::Lines { masked: true, .. });
-                for e in &errors {
-                    if masked {
-                        write_stderr_line(format_args!("{}{}", prefix(&name), e.masked()));
-                    } else {
-                        write_stderr_line(format_args!("{}{e}", prefix(&name)));
-                    }
-                }
+                print_errors(&prefix(&name), &errors, report);
             }
             Verdict::Output(output) => {
                 let valid: bool = output.is_valid();
@@ -465,6 +464,31 @@ fn print_verdicts(
         message,
         exit_code: EXIT_INVALID,
     })
+}
+
+/// Prints a payload's errors, one line each after `prefix`, as `report` asks: only the best match
+/// with `--best-match`, without the payload's values with `--masked`.
+fn print_errors(prefix: &str, errors: &[ValidationError], report: Report) {
+    let Report::Lines {
+        masked,
+        best_match: best,
+        ..
+    } = report
+    else {
+        return;
+    };
+    let shown: &[ValidationError] = if best {
+        best_match(errors).map_or(&[], std::slice::from_ref)
+    } else {
+        errors
+    };
+    for e in shown {
+        if masked {
+            write_stderr_line(format_args!("{prefix}{}", e.masked()));
+        } else {
+            write_stderr_line(format_args!("{prefix}{e}"));
+        }
+    }
 }
 
 /// Prints the payload with its defaults (`--apply-defaults`).

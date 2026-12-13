@@ -4,6 +4,7 @@
 //! resolved and every regular expression compiled), which then validates any number of
 //! instances. [`validate`] builds the registry, compiles and validates in one call.
 
+mod best_match;
 mod compiled;
 pub(crate) mod content;
 mod defaults;
@@ -26,6 +27,7 @@ mod tests_instance;
 mod tests_keywords;
 mod value_ref;
 
+pub use best_match::best_match;
 #[cfg(feature = "linear-regex")]
 pub use compiled::RegexEngine;
 pub use compiled::{

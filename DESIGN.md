@@ -2706,6 +2706,44 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
 - The macro takes no validator setting: generated types validate through their embedded schema with the
   defaults.
 
+### Best match
+
+`best_match(&errors)` (python-jsonschema's `best_match`; CLI `--best-match`) picks the one error most likely
+to say what is wrong, for a CLI line or an API response that shows a single error.
+
+- **A function over a finished error list**, not a validator setting or output format: it changes no
+  verdict and no error, works on every list the library hands out (`validate`, `ValidateError::Instance`,
+  generated types' `TypeValidationError::Invalid`), and costs nothing until it is called, so `is_valid`
+  and `validate` are untouched. Neither the macros nor `--output` take it: generated types return the same
+  `Vec<ValidationError>`, and the output formats report every error by specification.
+- **The ranking, in order:**
+  1. Among the list, the error nearest the instance's root wins: an error higher up means more is wrong
+     (python-jsonschema's rule). At the same depth an `anyOf` / `oneOf` error loses to any other
+     (python-jsonschema's weak keywords), and the first in the list wins a tie.
+  2. A failed `anyOf` / `oneOf` is entered through its `causes`, at the branch that came closest: first the
+     branch whose kind of value the instance is (none of its errors is a type mismatch or a `false` schema
+     at the combinator's value, or a `const` failing on that value or one of its members), then the
+     branch with the deepest error (the one the instance got furthest into), then the branch with the
+     fewest errors. Rule 1 then picks within that branch, and entering repeats for nested combinators.
+  3. When two branches rank equal, nothing singles one out, and the `anyOf` / `oneOf` error itself is the
+     pick rather than an arbitrary branch's.
+- **Deterministic**: the pick depends on the list alone, never on hashing or evaluation timing, and a tie
+  falls to list order, which `validate` fixes.
+- **`const` counts as a tag one level down.** Tagged unions (OpenAPI's discriminator, the unions codegen
+  generates) select a branch with a `const` on a member, so a branch whose tag differs is the wrong
+  branch, however deep its other errors are. A `const` deeper down is a value constraint and ranks like
+  any other error. `enum` does not count: it more often constrains a value than selects a branch.
+- **Rejected:**
+  - python-jsonschema's exact key. It ranks a type match only by whether the error's own subschema has a
+    `type` the instance matches (which a branch without `type` never does), and its descent prefers the
+    deepest error even when a `const` tag says the branch is the wrong one.
+  - Counting each branch's passing keywords (gojsonschema's score): it would cost the valid path a counter
+    on every keyword.
+  - A ranking callback or weak/strong keyword sets: no caller has needed one, and the rules above cover
+    the keywords that branch.
+  - `--best-match` with `--max-errors`: a cut list ranks only its prefix, so the CLI refuses the pair;
+    the library documents it.
+
 ### User-defined formats
 
 - **Two methods**, `format` (a `&str` check; other instance types pass, like the built-in formats) and
@@ -2770,12 +2808,12 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
 - **Repeated member names are evaluated like any member**: a custom representation may hold two members of
   one name (serde_json cannot), and every keyword then evaluates each, as a walk over `iter` does. The paths
   that assume one member per name (`properties` looking its names up with `get`, the closed-object form
-  reading extra members as unknown, the member index's name check) depend on
-  `InstanceObject::UNIQUE_NAMES`, a constant, so serde_json's maps (which declare it) pay nothing and other
-  representations walk unless they declare it. The name-presence keywords (`required`, `dependentRequired`,
-  `dependentSchemas`) need no flag, since a repeat changes no answer. Rejected: requiring unique names
-  of every `Instance` with a debug assertion, which gives wrong verdicts in release builds for an input the
-  trait can express, and a release-build check, which costs a sort per object on every path.
+  reading extra members as unknown, the member index's name check) depend on `InstanceObject::UNIQUE_NAMES`,
+  a constant, so serde_json's maps (which declare it) pay nothing and other representations walk unless
+  they declare it. The name-presence keywords (`required`, `dependentRequired`, `dependentSchemas`) need no
+  flag, since a repeat changes no answer. Rejected: requiring unique names of every `Instance` with a debug
+  assertion, which gives wrong verdicts in release builds for an input the trait can express, and a
+  release-build check, which costs a sort per object on every path.
 - **`to_value` for what needs a `Value`**: custom keywords, whole-value user formats, error details that
   carry the instance and output annotations. None runs on a valid instance unless the schema uses it, so the
   valid path of any representation never converts.
