@@ -745,13 +745,14 @@ fn a_deny_unknown_fields_struct_flattening_an_enum_closes_over_the_variant_that_
         ],
         "additionalProperties": false
     }));
-    let actual: Result<Value, Vec<ReverseCodeGenError>> = written_in::<Flat>(TargetDialect::Draft07);
+    let actual: Result<Value, Vec<ReverseCodeGenError>> =
+        written_in::<Flat>(TargetDialect::Draft07);
     assert_eq!(expected, actual);
 }
 
 #[test]
 fn a_deny_unknown_fields_struct_flattening_an_enum_needs_unevaluated_properties_which_openapi_3_0_lacks()
-{
+ {
     let expected: Result<Value, Vec<ReverseCodeGenError>> =
         Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
             dialect: TargetDialect::OpenApi30,

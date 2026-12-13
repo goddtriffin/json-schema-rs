@@ -175,9 +175,11 @@ impl Document<'_> {
             Some(index) => &self.definitions[index].1,
         };
         let starts: fn(&Value, bool) -> bool = |value: &Value, body_root: bool| {
-            value.as_object().is_some_and(|object: &Map<String, Value>| {
-                object.contains_key("$schema") || (!body_root && object.contains_key("$id"))
-            })
+            value
+                .as_object()
+                .is_some_and(|object: &Map<String, Value>| {
+                    object.contains_key("$schema") || (!body_root && object.contains_key("$id"))
+                })
         };
         let mut at: &Value = root;
         if starts(at, location.definition.is_none()) {
@@ -278,7 +280,10 @@ impl Document<'_> {
                             stack.push((location.child(&[key, name]), entry));
                         }
                     }
-                    (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+                    (
+                        SubschemaPosition::Array | SubschemaPosition::SingleOrArray,
+                        Value::Array(items),
+                    ) => {
                         for (index, item) in items.iter().enumerate() {
                             stack.push((location.child(&[key, &index.to_string()]), item));
                         }
@@ -378,13 +383,21 @@ impl Document<'_> {
                 }
                 // An `if` every instance passes never applies its `else`.
                 if let (true, Some(passes)) = (object.contains_key("else"), passes) {
-                    push(&mut stack, at.child(&["else"]), Some(json!({"not": passes})));
+                    push(
+                        &mut stack,
+                        at.child(&["else"]),
+                        Some(json!({"not": passes})),
+                    );
                 }
             }
             if let Some(dependents) = object.get("dependentSchemas") {
                 for name in dependents.as_object()?.keys() {
                     let present: Value = json!({"required": [name]});
-                    push(&mut stack, at.child(&["dependentSchemas", name]), Some(present));
+                    push(
+                        &mut stack,
+                        at.child(&["dependentSchemas", name]),
+                        Some(present),
+                    );
                 }
             }
             if let Some(reference) = object.get("$ref") {
@@ -415,8 +428,7 @@ impl Document<'_> {
         let terms: Terms = self.evaluated(&location)?;
         let always: Evaluated = terms
             .get(&Vec::new())
-            .map(|(_, evaluated)| evaluated.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, evaluated)| evaluated.clone());
         if always.all || accepts_anything(unevaluated) {
             return Some(Plan {
                 location,
@@ -593,9 +605,7 @@ fn insert_accepting(schema: &mut Map<String, Value>, keyword: &str, names: &BTre
         .or_insert_with(|| Value::Object(Map::new()))
     {
         for name in names {
-            entries
-                .entry(name.clone())
-                .or_insert(Value::Bool(true));
+            entries.entry(name.clone()).or_insert(Value::Bool(true));
         }
     }
 }

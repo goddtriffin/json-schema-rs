@@ -833,9 +833,8 @@ fn a_deny_unknown_fields_parent_flattening_an_externally_tagged_enum_agrees_with
         .into_iter()
         .chain(order_bound_variant_instances())
         .collect();
-    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> = serde_verdicts_in_every_order::<
-        DenyingFlatteningVariants,
-    >(&EVERY_TARGET, &instances);
+    let expected: Vec<[Vec<BTreeSet<bool>>; 2]> =
+        serde_verdicts_in_every_order::<DenyingFlatteningVariants>(&EVERY_TARGET, &instances);
     let actual: Vec<[Vec<BTreeSet<bool>>; 2]> =
         schema_verdict_sets::<DenyingFlatteningVariants>(&EVERY_TARGET, &instances);
     assert_eq!(expected, actual);
