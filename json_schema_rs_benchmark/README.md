@@ -214,7 +214,10 @@ competitor (linked crates) are built by the driver.
 ### Build profile
 
 Every Rust tool, ours and every competitor's alike, is built with one profile, `benchmark` in
-[`profile.toml`](profile.toml): `codegen-units = 1` and `lto = "thin"` on top of `release`. The
+[`profile.toml`](profile.toml): `codegen-units = 1` and `lto = "thin"` on top of `release`, and
+every function aligned to 64 bytes (`-Cllvm-args=-align-all-functions=6`, set as `build.rustflags`
+there because stable cargo has no per-profile rustflags; a `RUSTFLAGS` environment variable would
+replace it). Release builds and the published crates are untouched. The
 driver passes that file to every cargo command it runs (`--config profile.toml --profile
 benchmark`): the workspace builds and benches, both isolated builds, and the `cargo install` of
 each competitor CLI. Binaries land in `target/benchmark/`. The profile is recorded in the results
@@ -225,6 +228,17 @@ gets inlined into it, shifts when unrelated code is added to a crate. Adding a m
 never calls moved in-process validation by up to 12%, a "regression" no code path caused. With one
 codegen unit and thin LTO the same comparison moves no cell beyond noise; without LTO or with fat
 LTO a few cells still moved 3-5%. Thin LTO is also the fastest of the three for every tool.
+
+Function alignment: a change also moves the addresses of hot functions it never touches, and with
+them which cache lines and fetch blocks their code straddles. On
+[#731](https://github.com/goddtriffin/json-schema-rs/pull/731) the `generated/deep-nesting`
+validate cells ran 7.5-15.6% slower although their hot functions compiled to identical machine
+code at new addresses; with 64-byte alignment on both sides the PR was 2-3% faster.
+On [#742](https://github.com/goddtriffin/json-schema-rs/pull/742) against its parent, without
+alignment `make benchmark` reported `small/config` and `massive/k8s-deployment` validate (valid)
+27-29% slower, `large/api-catalog` 14% and `medium/user-profile` 12%, on paths the change speeds up
+or never reaches. With alignment, the same comparison moved no sub-microsecond cell more than 6.3%,
+and 17 cells moved instead of 23. Alignment costs nothing measurable and grows the binaries a little.
 
 Outputs, committed for PR review:
 
