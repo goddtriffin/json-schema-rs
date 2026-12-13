@@ -663,7 +663,7 @@ fn member_lookup_around_its_thresholds_matches_the_walk() {
     // either side of both thresholds, the result is the walk's (`walked_doc` turns the lookup
     // off): verdicts, errors in order, annotations and the detailed output.
     let mut expected: Vec<(usize, usize, bool)> = Vec::new();
-    let mut indexed: Vec<(usize, usize, bool)> = Vec::new();
+    let mut looked_up: Vec<(usize, usize, bool)> = Vec::new();
     for members in [63, 64, 65] {
         for branches in [2, 3, 4] {
             let value: Value = wide_object(members);
@@ -699,8 +699,8 @@ fn member_lookup_around_its_thresholds_matches_the_walk() {
                 "{members} members, {branches} branches"
             );
             expected.push((members, branches, members >= 64 && branches >= 3));
-            indexed.push((members, branches, indexes > 0));
+            looked_up.push((members, branches, indexes > 0));
         }
     }
-    assert_eq!(expected, indexed);
+    assert_eq!(expected, looked_up);
 }
