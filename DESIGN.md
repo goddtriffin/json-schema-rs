@@ -338,14 +338,16 @@ validation and codegen then see only JSON Schema.
   (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
   definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
   kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
-  a `$ref`-shaped value is untouched, unless a `$ref` names that value (`#/components/schemas/E/enum/0`):
-  the registry reads a ref's target as a schema, so the named value is rewritten as one (its refs follow the
-  container, its `nullable` applies), and only that value, once, with the values its own refs name. Rejected:
-  leaving it as written (its ref to `#/components/schemas` then dangles, `UnresolvableRef`) and resolving
-  such refs through the old locations in the registry (a special case there, and the named value would still
-  miss its `nullable`). The same choice as the reverse codegen's (*A value a ref names inside a data keyword
-  is a schema*). Rewriting before parsing (instead of keeping `components` in place)
-  is what lets refs carry the component's key as the type name.
+  a `$ref`-shaped value is untouched: data stays exactly as written, since an `enum` compares against it. A
+  `$ref` may name such a value (`#/components/schemas/E/enum/0`), and the registry reads a ref's target as a
+  schema. When rewriting it as one would change it (a ref inside follows the container, or its `nullable`
+  applies), a rewritten copy becomes a component of its own (`EEnum0`, named like a hoisted operation
+  schema) and every `$ref` to the value names that component. Under a nested `$id` the copy would resolve its
+  refs against another base, so there the value and its refs stay as written (as on `main`). Rejected:
+  rewriting the value in place (changes what the `enum` accepts); leaving it as written (its ref to
+  `#/components/schemas` dangles, `UnresolvableRef`); resolving such refs through the old locations in the
+  registry (a special case there, and `nullable` would still be missed). Rewriting before parsing (instead
+  of keeping `components` in place) is what lets refs carry the component's key as the type name.
 - **Component names.** A component keeps its key as its type name, also beside the root: a component `Root`
   stays `Root` and the empty root of a document without `openapi_schema` takes `Root0`
   ([Name allocation](#name-allocation)). Keys that sanitize to one name (`pet-name`, `pet_name`) clash and are
@@ -4048,11 +4050,12 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   copies, one per type (each keyword ignores the other types), so a ref into it names the same keyword in
   branch 0 (`dialect::splits_types`, shared by the converter and the ref-tail walk); on OpenAPI 3.0 every
   pointer is followed, since a split can sit anywhere along it. Rejected: reporting a ref into a split schema
-  (branch 0 is exact), and a branch per type picked by the named value (the copies are equal). Rejected: narrowing the `enum` to the value (a ref to `enum/1`
-  would dangle or name another value) and reporting `const` beside `enum` as an error (both are common).
-  Rejected: copying the named value
-  into a new definition and pointing the ref there (changes the data the user wrote, and a ref from outside
-  the document would still name the old place).
+  (branch 0 is exact), and a branch per type picked by the named value (the copies are equal).
+  Rejected: narrowing the `enum` to the value (a ref to `enum/1` would dangle or name another value) and
+  reporting `const` beside `enum` as an error (both are common). Rejected: copying the named value into a new
+  definition and pointing the ref there (a ref from outside the document would still name the old place).
+  The OpenAPI input reader does hoist a copy (*`OpenAPI` input*): there the refs are rewritten before parsing,
+  so every ref that names the value is known, and the input must keep the data byte for byte.
 
 #### Errors, never approximations
 
