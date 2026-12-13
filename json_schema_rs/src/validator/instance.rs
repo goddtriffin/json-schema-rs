@@ -122,6 +122,14 @@ pub trait InstanceObject<I: Instance> {
     /// default makes no such promise; claiming it falsely gives wrong verdicts.
     const SORTED_KEYS: bool = false;
 
+    /// Whether no two members share a name, which lets `properties` look its names up in the
+    /// object ([`InstanceObject::get`] gives one member per name) and lets the closed-object form
+    /// read a member count above its list of names as an unknown member. The default makes no
+    /// such promise, and an object whose names repeat has each of its members evaluated, as
+    /// every keyword's walk over [`InstanceObject::iter`] does; claiming it falsely gives wrong
+    /// verdicts.
+    const UNIQUE_NAMES: bool = false;
+
     /// The number of members.
     fn len(&self) -> usize;
 
@@ -170,6 +178,9 @@ impl InstanceObject<Value> for Map<String, Value> {
     /// `serde_json`'s map is sorted unless its `preserve_order` feature is on; a compiled schema
     /// checks which (see `CompiledSchema::sorted_maps`), as no feature of this crate decides it.
     const SORTED_KEYS: bool = true;
+
+    /// A map holds one value per key.
+    const UNIQUE_NAMES: bool = true;
 
     #[inline]
     fn len(&self) -> usize {

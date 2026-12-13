@@ -233,12 +233,15 @@ struct MemberPositions {
 impl MemberPositions {
     /// The index of `object`'s members, or `None` when two members share an address (an
     /// [`Instance`] of zero size) or a name (which [`InstanceObject::get`] gives one of, where
-    /// the walk evaluates each), or the object has more than `u32::MAX` members.
+    /// the walk evaluates each; not checked under [`InstanceObject::UNIQUE_NAMES`]), or the
+    /// object has more than `u32::MAX` members.
     fn index<I: Instance>(object: &I::Object) -> Option<Box<[(usize, u32)]>> {
-        let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
-        names.sort_unstable();
-        if names.windows(2).any(|pair| pair[0] == pair[1]) {
-            return None;
+        if !<I::Object as InstanceObject<I>>::UNIQUE_NAMES {
+            let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                return None;
+            }
         }
         let mut entries: Vec<(usize, u32)> = object
             .iter()
@@ -2770,10 +2773,12 @@ impl CompiledSchema {
     ) -> bool {
         let via: Via<'_> = Via::Member(Kw::Properties);
         // An object much larger than the list: look each name up in the object, unless
-        // annotations need each member's position. Without sorted maps the names' order is not
-        // the members', and errors follow the names whenever the object has at least as many
-        // members as the list has names.
+        // annotations need each member's position or a name may repeat (a lookup finds one of
+        // its members). Without sorted maps the names' order is not the members', and errors
+        // follow the names whenever the object has at least as many members as the list has
+        // names.
         let by_name: bool = evaluated.is_none()
+            && <I::Object as InstanceObject<I>>::UNIQUE_NAMES
             && if self.sorted_maps && <I::Object as InstanceObject<I>>::SORTED_KEYS {
                 object.len() > MERGE_RATIO * table.len()
             } else {
@@ -2913,8 +2918,8 @@ impl CompiledSchema {
         cx: &mut Context,
         mut evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        // More members than names: some member is unknown.
-        if !M::ALL && object.len() > table.len() {
+        // More members than names, none repeated: some member is unknown.
+        if !M::ALL && <I::Object as InstanceObject<I>>::UNIQUE_NAMES && object.len() > table.len() {
             return false;
         }
         let errors: usize = cx.errors.len();

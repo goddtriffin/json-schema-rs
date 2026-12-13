@@ -2597,7 +2597,9 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   prefixes inside the sorted walks, which saved nothing because the time went to the branches and loads, not
   the call. The short-list threshold is where scanning stopped beating hashing.
 - **`properties` picks its side**: it looks members up in its table, or its names up in the object when the
-  object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order).
+  object is much larger than the list (with unsorted maps, only when that keeps errors in the names' order),
+  and only when the representation's names are unique (see
+  [Instances other than `serde_json::Value`](#instances-other-than-serde_jsonvalue)).
 - **`required` merge walk**: when maps iterate in key order and the object and the name list are of
   comparable size, it walks both sorted; the schema-order list still builds the errors. Whether maps are
   sorted is checked when the schema is compiled, since serde_json's `preserve_order` is decided by the final
@@ -2607,7 +2609,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was
   evaluated, a failed walk that met an unknown member undoes what evaluating members left (the depth guard's
   error, recorded union choices), so `not` of such a schema still passes. Rejected: stopping the walk at the
-  first unknown member, which cost the valid path as much as the second lookup it saved.
+  first unknown member, which cost the valid path as much as the second lookup it saved. The verdict mode
+  rejects at once an object with more members than names, when names are unique.
 - **`enum` over strings** looks a string up in an index of the list's distinct strings (the same head
   table), and rejects a non-string at once when the list holds only strings. The index stores only heads, at
   their values' positions, so it copies no string, and a one-string list gets none. Rejected: copying,
@@ -2628,8 +2631,8 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   object sets the outer one aside and restores it), then looks its names up in the object and finds their
   positions there. The found members are sorted by position, so errors and evaluation keep the walk's
   order. Why lazy: a single walk is cheaper than building the index, and most objects are walked once or
-  twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`; a
-  lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
+  twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`
+  without unique names; a lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
 - **Unions stay in the general path.** Rejected: deciding a node whose `anyOf` / `oneOf` branches are all
   leaves (prettierrc's `oneOf` of one-string `enum`s) by the leaf function, and looking a discriminator's tag
@@ -2764,6 +2767,15 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
   walks run only when the representation declares sorted keys (`InstanceObject::SORTED_KEYS`) *and* the
   compiled schema found serde_json's maps sorted; any other representation takes the by-name path, with the
   same results.
+- **Repeated member names are evaluated like any member**: a custom representation may hold two members of
+  one name (serde_json cannot), and every keyword then evaluates each, as a walk over `iter` does. The paths
+  that assume one member per name (`properties` looking its names up with `get`, the closed-object form
+  reading extra members as unknown, the member index's name check) depend on
+  `InstanceObject::UNIQUE_NAMES`, a constant, so serde_json's maps (which declare it) pay nothing and other
+  representations walk unless they declare it. The name-presence keywords (`required`, `dependentRequired`,
+  `dependentSchemas`) need no flag, since a repeat changes no answer. Rejected: requiring unique names
+  of every `Instance` with a debug assertion, which gives wrong verdicts in release builds for an input the
+  trait can express, and a release-build check, which costs a sort per object on every path.
 - **`to_value` for what needs a `Value`**: custom keywords, whole-value user formats, error details that
   carry the instance and output annotations. None runs on a valid instance unless the schema uses it, so the
   valid path of any representation never converts.
