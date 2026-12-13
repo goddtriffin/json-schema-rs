@@ -11374,7 +11374,7 @@ mod tests {
         let expected: Result<String, Vec<ReverseCodeGenError>> = Err(vec![
             ReverseCodeGenError::UnrepresentableKeyword {
                 dialect: TargetDialect::Draft07,
-                keyword: "unevaluatedProperties".to_string(),
+                keyword: "unevaluatedItems".to_string(),
                 pointer: String::new(),
             },
             ReverseCodeGenError::UnrepresentableKeyword {
@@ -11386,7 +11386,7 @@ mod tests {
         let actual: Result<String, Vec<ReverseCodeGenError>> = converted_document(
             TargetDialect::Draft07,
             serde_json::json!({
-                "unevaluatedProperties": false,
+                "unevaluatedItems": false,
                 "properties": {"a": {"minContains": 1}}
             }),
         );
