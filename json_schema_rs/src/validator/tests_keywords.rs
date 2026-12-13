@@ -4636,6 +4636,8 @@ fn array_leaf_under_additional_properties_matches_general_path() {
     );
 }
 
+// `patternProperties` never takes the array-leaf fast path (it evaluates each matched member
+// in full), so this test pins only the verdict and errors there, not a fast path.
 #[test]
 fn array_leaf_under_pattern_properties_matches_general_path() {
     let list: &str = r#"{"items":{"type":"string","maxLength":2},"maxItems":2}"#;
