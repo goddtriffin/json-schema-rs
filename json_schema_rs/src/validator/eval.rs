@@ -43,6 +43,9 @@ thread_local! {
     /// How many evaluations started on this thread (one per [`CompiledSchema::context`]), so
     /// tests can tell how many passes a call made.
     pub(crate) static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many member indexes (see [`MemberPositions`]) were built on this thread, so tests can
+    /// tell when `properties` looks names up instead of walking.
+    pub(crate) static MEMBER_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How deeply schemas may nest during one evaluation (each subschema entered, in place or at a
@@ -229,8 +232,14 @@ struct MemberPositions {
 
 impl MemberPositions {
     /// The index of `object`'s members, or `None` when two members share an address (an
-    /// [`Instance`] of zero size) or the object has more than `u32::MAX` members.
+    /// [`Instance`] of zero size) or a name (which [`InstanceObject::get`] gives one of, where
+    /// the walk evaluates each), or the object has more than `u32::MAX` members.
     fn index<I: Instance>(object: &I::Object) -> Option<Box<[(usize, u32)]>> {
+        let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
         let mut entries: Vec<(usize, u32)> = object
             .iter()
             .enumerate()
@@ -1584,15 +1593,7 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        // Another object's member positions (an enclosing object's) are set aside while this
-        // instance is evaluated and put back after, so nested objects do not rebuild each other's.
-        let instance: usize = match at.instance.view() {
-            InstanceRef::Object(object) => std::ptr::from_ref(object).cast::<()>() as usize,
-            _ => 0,
-        };
-        let outer: Option<Box<MemberPositions>> = cx
-            .positions
-            .take_if(|positions| instance != 0 && positions.object != instance);
+        let outer: Option<Box<MemberPositions>> = Self::set_positions_aside(at.instance, cx);
         let mut local: Evaluated = Evaluated::default();
         let valid: bool = self.keywords::<M, _>(node, at, cx, Some(&mut local));
         if outer.is_some() {
@@ -1628,6 +1629,41 @@ impl CompiledSchema {
     /// subschema to, recorded after the subschemas' units.
     #[inline(never)]
     fn keywords_traced<I: Instance>(
+        &self,
+        node: &Node,
+        at: At<'_, '_, I>,
+        cx: &mut Context,
+        evaluated: Option<&mut Evaluated>,
+    ) -> bool {
+        // Every `properties` here marks positions, with or without `unevaluated*` beside it, so
+        // an enclosing object's member positions are set aside as in
+        // [`CompiledSchema::keywords_with_unevaluated`].
+        let outer: Option<Box<MemberPositions>> = Self::set_positions_aside(at.instance, cx);
+        let valid: bool = self.keywords_traced_each(node, at, cx, evaluated);
+        if outer.is_some() {
+            cx.positions = outer;
+        }
+        valid
+    }
+
+    /// The member positions in `cx` when they are another object's than `instance`, taken out of
+    /// it: an enclosing object's, put back once `instance` is evaluated, so nested objects do not
+    /// rebuild each other's.
+    #[inline]
+    fn set_positions_aside<I: Instance>(
+        instance: &I,
+        cx: &mut Context,
+    ) -> Option<Box<MemberPositions>> {
+        let instance: usize = match instance.view() {
+            InstanceRef::Object(object) => std::ptr::from_ref(object).cast::<()>() as usize,
+            _ => 0,
+        };
+        cx.positions
+            .take_if(|positions| instance != 0 && positions.object != instance)
+    }
+
+    /// [`CompiledSchema::keywords_traced`] once member positions are set aside.
+    fn keywords_traced_each<I: Instance>(
         &self,
         node: &Node,
         at: At<'_, '_, I>,
@@ -2830,6 +2866,8 @@ impl CompiledSchema {
                 positions.walks += 1;
                 return None;
             }
+            #[cfg(test)]
+            MEMBER_INDEXES.with(|count| count.set(count.get() + 1));
             positions.entries = Some(MemberPositions::index::<I>(object).unwrap_or_default());
         }
         let entries: &[(usize, u32)] = positions.entries.as_deref().unwrap_or_default();
