@@ -35,9 +35,11 @@
 //! one level per group; one to two or more groups is written out as the concatenation of numbered
 //! backreferences first, which is flat (see [`expand_shared_name_backreferences`]).
 //!
-//! A pattern with a loop inside a loop is matched by `regress`'s `PikeVM` backend rather than its
-//! backtracker (see [`EcmaRegex`]).
+//! A pattern in the regular subset [`SimplePattern`] decides is matched by its automaton, in
+//! time linear in the string; any other pattern with a loop inside a loop is matched by
+//! `regress`'s `PikeVM` backend rather than its backtracker (see [`EcmaRegex`]).
 
+use super::simple_pattern::SimplePattern;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -734,7 +736,13 @@ fn has_nested_loops(pattern: &str) -> bool {
     PatternShape::of(pattern).nested_loops
 }
 
-/// A pattern compiled by `regress`, matched by the `regress` backend that answers it correctly.
+/// A compiled pattern, matched by the engine that answers it correctly.
+///
+/// A pattern in the regular subset [`SimplePattern`] decides (no backreference, lookaround or
+/// word boundary, and a small enough automaton) is matched by that automaton, which reads each
+/// code point of the string once: a pattern a backtracker runs in exponential time
+/// (`^(a+)+b$`, `^(a|aa)+b$`, `^(a*)*b$`) costs no more than any other. `regress` matches the
+/// rest.
 ///
 /// `regress` 0.12.0's backtracking backend forgets a loop's iteration count when a loop inside
 /// another loop starts again and the match later backtracks into one of its earlier runs. The
@@ -754,24 +762,29 @@ fn has_nested_loops(pattern: &str) -> bool {
 /// `ValidationErrorKind::PatternMemoryLimitExceeded`. Its time is several times the
 /// backtracker's (10x on the hostname pattern above), and more for an unanchored pattern, whose
 /// search `regress` then starts at every position without its first-character prefilter
-/// (`(?:(?:ab)+c)+` over 10 MB of `"z"`: 0.28 s against 0.001 s). Exponential backtracking on a
-/// hostile pattern is unchanged.
+/// (`(?:(?:ab)+c)+` over 10 MB of `"z"`: 0.28 s against 0.001 s). Outside the automaton's
+/// subset, both backends can take time exponential in the string on a hostile pattern
+/// (`^(\p{L}+)+$`, `^(a+)+\1$`, `(?=(a+)+b)`): `regress` has no hook to stop a match.
 ///
 /// Both the routing and the limit go once a `regress` release holds the upstream fix (commit
 /// 941e2d8 on `master`, after 0.12.0).
 #[derive(Debug)]
 pub(crate) struct EcmaRegex {
     regex: regress::Regex,
+    /// The automaton, when the pattern is in the subset it decides.
+    simple: Option<SimplePattern>,
     /// For a pattern with a loop inside a loop, its `PikeVM` state per byte of the string, in
     /// bytes; `None` for a pattern the backtracker runs.
     pikevm_bytes_per_byte: Option<usize>,
 }
 
 impl EcmaRegex {
-    fn new(regex: regress::Regex, pattern: &str) -> Self {
-        let shape: PatternShape = PatternShape::of(pattern);
+    /// `regex`, compiled from `scanned` (`pattern` or its rewritten form).
+    fn new(regex: regress::Regex, pattern: &str, scanned: &str) -> Self {
+        let shape: PatternShape = PatternShape::of(scanned);
         Self {
             regex,
+            simple: SimplePattern::parse(pattern),
             pikevm_bytes_per_byte: shape
                 .nested_loops
                 .then(|| shape.units().saturating_mul(PIKEVM_BYTES_PER_UNIT)),
@@ -779,9 +792,13 @@ impl EcmaRegex {
     }
 
     /// Whether the pattern matches somewhere in `text` (ECMA-262 search semantics); `None` when
-    /// it has a loop inside a loop and matching `text` on the `PikeVM` backend is estimated to
-    /// need more than [`PIKEVM_MEMORY_LIMIT`] bytes, so no engine runs it.
+    /// it has a loop inside a loop, is outside the automaton's subset, and matching `text` on
+    /// the `PikeVM` backend is estimated to need more than [`PIKEVM_MEMORY_LIMIT`] bytes, so no
+    /// engine runs it.
     pub(crate) fn is_match(&self, text: &str) -> Option<bool> {
+        if let Some(simple) = &self.simple {
+            return Some(simple.is_match(text));
+        }
         match self.pikevm_bytes_per_byte {
             None => Some(self.regex.find(text).is_some()),
             Some(per_byte) => {
@@ -799,9 +816,31 @@ impl EcmaRegex {
     }
 
     /// Whether matching may refuse a string as over [`PIKEVM_MEMORY_LIMIT`] (the pattern has a
-    /// loop inside a loop).
+    /// loop inside a loop and is outside the automaton's subset).
     pub(crate) fn may_exceed_limit(&self) -> bool {
-        self.pikevm_bytes_per_byte.is_some()
+        self.simple.is_none() && self.pikevm_bytes_per_byte.is_some()
+    }
+
+    /// The automaton, when the pattern is in the subset it decides.
+    #[cfg_attr(
+        not(feature = "linear-regex"),
+        expect(dead_code, reason = "only the linear engine takes the automaton out")
+    )]
+    pub(crate) fn into_simple(self) -> Option<SimplePattern> {
+        self.simple
+    }
+
+    /// Whether the automaton decides the pattern (see [`SimplePattern`]).
+    #[cfg(test)]
+    fn is_linear(&self) -> bool {
+        self.simple.is_some()
+    }
+
+    /// The pattern matched by `regress` alone, so a test reaches its backends.
+    #[cfg(test)]
+    fn on_regress(mut self) -> Self {
+        self.simple = None;
+        self
     }
 
     /// The compiled `regress` regex.
@@ -856,13 +895,25 @@ fn has_quantified_word_boundary(pattern: &str) -> bool {
 /// pattern as written. A quantified `\b` or `\B`, which `regress` accepts, is refused (see
 /// [`has_quantified_word_boundary`]).
 pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
-    let regex: EcmaRegex = match compile_u(pattern) {
-        Ok(regex) => EcmaRegex::new(regex, pattern),
+    let (regex, scanned): (regress::Regex, Cow<'_, str>) = compile_regress(pattern)?;
+    Ok(EcmaRegex::new(regex, pattern, &scanned))
+}
+
+/// Whether `pattern` compiles (see [`compile`]), without building what matching needs.
+pub(crate) fn is_valid(pattern: &str) -> bool {
+    compile_regress(pattern).is_ok()
+}
+
+/// `pattern` compiled by `regress` (see [`compile`]), with the form it was compiled from: as
+/// written, or rewritten.
+fn compile_regress(pattern: &str) -> Result<(regress::Regex, Cow<'_, str>), regress::Error> {
+    let compiled: (regress::Regex, Cow<'_, str>) = match compile_u(pattern) {
+        Ok(regex) => (regex, Cow::Borrowed(pattern)),
         Err(error) => rewrite(pattern)
             .and_then(|rewritten| {
                 compile_u(&rewritten)
                     .ok()
-                    .map(|regex| EcmaRegex::new(regex, &rewritten))
+                    .map(|regex| (regex, Cow::Owned(rewritten)))
             })
             .ok_or(error)?,
     };
@@ -871,7 +922,7 @@ pub(crate) fn compile(pattern: &str) -> Result<EcmaRegex, regress::Error> {
             text: "Quantifier not allowed here".to_string(),
         });
     }
-    Ok(regex)
+    Ok(compiled)
 }
 
 /// Patterns with surrogate escapes, a string, and whether the pattern finds a match in it, as
@@ -1642,7 +1693,7 @@ mod tests {
         let actual: Vec<(&str, &str, bool)> = cases
             .iter()
             .map(|&(pattern, text, _)| {
-                let regex = compile(pattern).expect("valid pattern");
+                let regex = compile(pattern).expect("valid pattern").on_regress();
                 (
                     pattern,
                     text,
@@ -1707,8 +1758,10 @@ mod tests {
     /// without a loop inside a loop runs on the backtracker whatever the length.
     #[test]
     fn pikevm_memory_limit_refuses_only_strings_over_estimate() {
-        let hostname = compile(r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$").expect("valid");
-        let single = compile("^(?:ab)+é$").expect("valid");
+        let hostname = compile(r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$")
+            .expect("valid")
+            .on_regress();
+        let single = compile("^(?:ab)+é$").expect("valid").on_regress();
         let longest: usize = PIKEVM_MEMORY_LIMIT / (32 * 8);
         let within: String = format!("é{}", "a".repeat(longest - 2));
         let over: String = format!("é{}", "a".repeat(longest - 1));
@@ -1732,6 +1785,36 @@ mod tests {
             Option<bool>,
             Option<bool>,
         ) = (262_144, Some(false), None, Some(true), Some(true));
+        assert_eq!(expected, actual);
+    }
+
+    /// Ambiguous loops in the regular subset go to the automaton, which answers in one pass over
+    /// the text; the old engine backtracked through every way to split the a's once the text held
+    /// a non-ASCII character.
+    #[test]
+    fn ambiguous_loops_are_matched_by_the_automaton() {
+        let patterns: [&str; 8] = [
+            "^(a+)+b$",
+            "^(a*)*b$",
+            "^(a|aa)+b$",
+            "^(a|a)*b$",
+            "^((a+)+)+b$",
+            "^(?:(?:a?b?)?c)*$",
+            "^(?<n>a+)+é$",
+            r"^([a-zé0-9]+(-[a-zé0-9]+)*\.)+[a-z]{2,}$",
+        ];
+        let text: String = format!("{}é", "a".repeat(1 << 20));
+        let actual: Vec<(&str, bool, Option<bool>)> = patterns
+            .iter()
+            .map(|&pattern| {
+                let regex = compile(pattern).expect("valid pattern");
+                (pattern, regex.is_linear(), regex.is_match(&text))
+            })
+            .collect();
+        let expected: Vec<(&str, bool, Option<bool>)> = patterns
+            .iter()
+            .map(|&pattern| (pattern, true, Some(pattern == "^(?<n>a+)+é$")))
+            .collect();
         assert_eq!(expected, actual);
     }
 }

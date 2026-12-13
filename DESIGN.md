@@ -1889,7 +1889,8 @@ a loop's iteration count when a loop inside another loop starts over and the mat
 into an earlier run of it. The count is then wrong: `(?:(?:a?b?)?c)*(?=x)` against `"ac"` pushes
 backtracking states until memory runs out and the process aborts, and `(?:(?:a?a){2})+a` misses
 `"aaa"`. A linear scan of the compiled pattern finds every quantified group or backreference inside a
-quantified group, and such a pattern is matched by `regress`'s PikeVM backend instead. That backend
+quantified group, and such a pattern, unless the regular-subset automaton decides it (see *Fast path
+for the regular subset*), is matched by `regress`'s PikeVM backend instead. That backend
 copies every loop count into each path it tries, so it answers exactly as ECMA-262 does (backreferences
 and lookaround included). Every other pattern keeps the backtracker. The scan over-reports rather than
 under-reports (a quantified one-character group counts as a loop), which costs speed, never a verdict.
@@ -1901,7 +1902,8 @@ under-reports (a quantified one-character group counts as a loop), which costs s
   4.6 MB), and 64 capturing groups inside a loop inside a loop need more than 4 GiB on 5 MB. Time is several
   times the backtracker's (10x on that hostname case); an unanchored pattern also loses `regress`'s
   first-character prefilter, so its search starts at every position (`(?:(?:ab)+c)+` over 10 MB of `z`:
-  0.28 s against 0.001 s). Exponential backtracking on a hostile pattern is unchanged.
+  0.28 s against 0.001 s). An ambiguous loop outside the regular subset stays exponential in the string
+  (see *What stays exponential* below).
 - **A memory limit bounds it** (`PIKEVM_MEMORY_LIMIT`, 64 MiB). Before a match, the PikeVM's memory is
   estimated as the string's length in bytes × (1 + capturing groups + quantifiers) × 32 bytes, a bound
   over the measured cost (152, 105 and 137 bytes per byte against estimates of 256, 128 and 160). Over the
@@ -1921,14 +1923,32 @@ under-reports (a quantified one-character group counts as a loop), which costs s
   semver. The pin, the PikeVM routing and its limit go once a release holds the upstream fix (941e2d8 on
   `master`, ridiculousfish/regress#219).
 
-**Fast path for the regular subset** (`simple_pattern.rs`). `regress` backtracks and allocates on every
-match. A pattern with no backreference, lookaround or word boundary (ASCII sets, groups, alternation,
-quantifiers, `^` / `$` only at the edges of a top-level alternative) describes a regular language, so
-whether it matches does not depend on the order a backtracker tries paths. Such a pattern also compiles
-to a Glushkov automaton (at most 128 states, one `u128` state set) determinized to at most 256 states:
-its verdict is exactly `regress`'s, it reads each byte once and allocates nothing. On a non-ASCII byte
-it defers to `regress`, which keeps every Unicode rule. Determinizing costs compile time per distinct
-pattern; a bitset simulation without it compiled faster but matched slower.
+**Fast path for the regular subset** (`simple_pattern.rs`, inside `EcmaRegex`). `regress` backtracks
+and allocates on every match, and an ambiguous loop (`^(a+)+b$`, `^(a|aa)+b$`, `^(a*)*b$`) makes it
+try every way to split the string: exponential time, and even `a*c` is quadratic. A pattern with no
+backreference, lookaround or word boundary (literal characters, `.`, `\d` `\w` `\s` and their
+negations, classes, groups, named groups, alternation, quantifiers, `^` / `$` only at the edges of a
+top-level alternative) describes a regular language, so whether it matches does not depend on the
+order a backtracker tries paths. Such a pattern compiles to a Glushkov automaton (at most 128 states,
+one `u128` state set) determinized to at most 256 states: its verdict is exactly `regress`'s, it reads
+each character once and allocates nothing, so every ambiguous loop in the subset is linear in the
+string. ASCII runs one table lookup per byte; a non-ASCII character is decoded and found by binary
+search among the intervals no set of the pattern splits (U+0080 to U+10FFFF cut where any class, `.`
+or `\s` changes), each interval a column of the table. Every caller goes through it: `pattern`,
+`patternProperties`, and reverse codegen's name checks. Determinizing costs
+compile time per distinct pattern; a bitset simulation without it compiled faster but matched slower.
+
+- **What stays exponential:** a pattern outside the subset, under the default `Ecma` engine: one with a
+  backreference, lookaround, `\b`, a `\p{…}` property, a `\u` escape, a flag group, `^` / `$` inside a
+  group, more than 128 positions or more than 256 automaton states (`^(\p{L}+)+$`, `^(a+)+\1$`,
+  `(?=(a+)+b)` against a long non-matching string). Both `regress` backends can take time exponential in
+  the string there. `RegexEngine::Linear` bounds all of them but backreferences and lookaround, which it
+  refuses.
+- **Why not a step budget for the rest:** `regress` 0.12.0 has no hook to stop a match, and its matcher
+  is private; a budget means vendoring it (see *Loops inside loops*). A length cap before the match
+  would refuse valid strings well below any cost worth stopping.
+- **Why not widen the subset further:** each addition (`\p{…}`, case folding) must match `regress`
+  code point for code point; the subset grows when a case needs it.
 
 **Untrusted schemas: the linear engine** (`RegexEngine::Linear`, `linear_regex.rs`). A schema author
 can make one `regress` match take time exponential in the string (`^(a+)+$` against `aaa…b`). `Linear`
@@ -1952,8 +1972,9 @@ runs `pattern` and `patternProperties` on the `regex` crate, linear in the strin
 - `format: "regex"` stays ECMA-262 under either engine: it parses the string, never matches with it.
 - **Under the default `Ecma` engine, memory is bounded too, for one case:** a pattern with a loop inside a
   loop runs on `regress`'s PikeVM, whose memory grows with the string; a match estimated over 64 MiB is
-  not run and fails with `PatternMemoryLimitExceeded` (see *pattern*, *Loops inside loops*). Time is not
-  bounded there: only `Linear` bounds it.
+  not run and fails with `PatternMemoryLimitExceeded` (see *pattern*, *Loops inside loops*). Time is
+  bounded only for patterns in the regular subset (see *Fast path for the regular subset*); elsewhere only
+  `Linear` bounds it.
 - **Why not a time limit on `regress`** (as corvus's `pattern_match_limit` or jsonschema's
   `backtrack_limit` on fancy-regex): `regress` has no hook to stop a match, and a linear engine removes
   the cost instead of capping it.

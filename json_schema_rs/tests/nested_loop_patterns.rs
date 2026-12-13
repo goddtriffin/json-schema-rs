@@ -1,7 +1,7 @@
-//! Patterns that repeat a group inside a repeated group (`(?:(?:a?b?)?c)*`), matched through
-//! `regress`: whatever the string, a match ends with the ECMA-262 verdict, never by exhausting
-//! memory. The strings either hold a non-ASCII character or the pattern a lookahead, so the match
-//! reaches `regress` rather than the ASCII automaton.
+//! Patterns that repeat a group inside a repeated group (`(?:(?:a?b?)?c)*`): whatever the string,
+//! a match ends with the ECMA-262 verdict, never by exhausting memory or time. A pattern in the
+//! regular subset is matched by the automaton; one with a lookahead or backreference reaches
+//! `regress`.
 //!
 //! A match that would need more memory than the engine's limit (64 MiB) is not run: validation
 //! fails with `PatternMemoryLimitExceeded` alone.
@@ -269,5 +269,35 @@ fn nested_loop_patterns_keep_verdicts_on_non_ascii_strings() {
         .map(|&(pattern, instance, _)| (pattern, instance, matches_pattern(pattern, instance)))
         .collect();
     let expected: Vec<(&str, &str, bool)> = cases.to_vec();
+    assert_eq!(expected, actual);
+}
+
+/// Ambiguous loops (`(a+)+`, `(a|aa)+`) over a long string ending in a non-ASCII character: the
+/// old engine tried every way to split the a's and never finished; the automaton answers in one
+/// pass, under `pattern` and `patternProperties` alike.
+#[test]
+fn ambiguous_loops_reject_long_non_ascii_strings() {
+    let text: String = format!("{}é", "a".repeat(1 << 20));
+    let mut object: serde_json::Map<String, Value> = serde_json::Map::new();
+    object.insert(text.clone(), json!(1));
+    let patterns: [&str; 4] = ["^(a+)+b$", "^(a*)*b$", "^(a|aa)+b$", "^(a|a)*b$"];
+    let actual: Vec<(&str, bool, bool)> = patterns
+        .iter()
+        .map(|&pattern| {
+            (
+                pattern,
+                matches_pattern(pattern, &text),
+                compile(&json!({
+                    "patternProperties": { pattern: false },
+                    "additionalProperties": false
+                }))
+                .is_valid(&Value::Object(object.clone())),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = patterns
+        .iter()
+        .map(|&pattern| (pattern, false, false))
+        .collect();
     assert_eq!(expected, actual);
 }
