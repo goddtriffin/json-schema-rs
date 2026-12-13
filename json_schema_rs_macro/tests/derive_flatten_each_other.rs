@@ -301,6 +301,171 @@ mod keys {
     }
 }
 
+/// Eight structs that each flatten the other seven as `Option`s and share no key.
+mod keys_8 {
+    use super::{Deserialize, ToJsonSchema};
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S0 {
+        k0: u8,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S1 {
+        k1: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S2 {
+        k2: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S3 {
+        k3: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S4 {
+        k4: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S5 {
+        k5: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S6 {
+        k6: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s7: Option<Box<S7>>,
+    }
+
+    #[derive(Deserialize, ToJsonSchema)]
+    #[expect(dead_code)]
+    pub struct S7 {
+        k7: u8,
+        #[serde(flatten)]
+        s0: Option<Box<S0>>,
+        #[serde(flatten)]
+        s1: Option<Box<S1>>,
+        #[serde(flatten)]
+        s2: Option<Box<S2>>,
+        #[serde(flatten)]
+        s3: Option<Box<S3>>,
+        #[serde(flatten)]
+        s4: Option<Box<S4>>,
+        #[serde(flatten)]
+        s5: Option<Box<S5>>,
+        #[serde(flatten)]
+        s6: Option<Box<S6>>,
+    }
+}
+
 /// [`three`] where `Alpha` flattens `Beta` itself, not an `Option`: `Beta` nested in `Alpha` fails whenever it reads, as `Alpha` took `a`, so `Alpha` accepts nothing a nested `Beta` would read.
 mod required {
     use super::{Deserialize, ToJsonSchema};
@@ -835,10 +1000,11 @@ fn structs_that_flatten_each_other_agree_with_serde_with_a_definition_a_struct()
 }
 
 #[test]
-fn structs_that_flatten_each_other_with_no_key_they_share_agree_with_serde_with_parts_in_place() {
+fn structs_that_flatten_each_other_with_no_key_they_share_agree_with_serde_with_no_definition() {
     assert_agrees::<keys::Alpha>(&instances());
-    // Each part is held once, so it is written in place.
-    assert_eq!(vec!["Alpha".to_string()], definitions::<keys::Alpha>());
+    // Each `Option` part always holds, so the struct only lets the keys of the others through,
+    // and refers to none of them.
+    assert_eq!(Vec::<String>::new(), definitions::<keys::Alpha>());
 }
 
 #[test]
@@ -930,46 +1096,54 @@ fn structs_that_flatten_each_other_grow_the_document_linearly() {
     );
 }
 
+#[test]
+fn structs_that_flatten_each_other_as_options_with_no_key_they_share_grow_the_document_linearly() {
+    let [small, large]: [usize; 2] = [
+        document_size::<keys::Alpha>(),
+        document_size::<keys_8::S0>(),
+    ];
+    assert!(
+        large * 3 <= 2 * small * 8,
+        "{small} bytes for 3 structs, {large} for 8"
+    );
+}
+
 /// The schema of a `u8`.
 fn byte() -> Value {
     json!({"maximum": 255, "minimum": 0, "type": "integer"})
 }
 
-/// The part of an `Option` flattened field that reads `schema`.
-fn optional_part(schema: &Value) -> Value {
-    json!({"anyOf": [schema, true]})
-}
-
-/// The definition of a struct of [`three`] that reads `key`, a `list` of `next`, and the parts
-/// `parts`.
-fn three_struct(key: &str, next: &str, parts: [Value; 2]) -> Value {
+/// The definition of a struct of [`three`] that reads `key`, a `list` of `next`, and lets the
+/// keys `merged` of the structs it flattens through.
+fn three_struct(key: &str, next: &str, merged: &[&str]) -> Value {
+    let mut properties: serde_json::Map<String, Value> = serde_json::Map::new();
+    properties.insert(key.to_string(), byte());
+    properties.insert(
+        "list".to_string(),
+        json!({"items": {"$ref": format!("#/$defs/{next}")}, "type": "array"}),
+    );
+    for merged in merged {
+        properties.insert((*merged).to_string(), json!(true));
+    }
     json!({
-        "allOf": parts.map(|part: Value| optional_part(&part)),
-        "properties": {
-            key: byte(),
-            "list": {"items": {"$ref": format!("#/$defs/{next}")}, "type": "array"}
-        },
+        "properties": properties,
         "required": [key, "list"],
         "type": "object"
     })
 }
 
-// A nested struct never sees the `list` its parent took, so a struct nested in one that reads a
-// `list` rejects everything; the others refer to the definition of the struct.
+// An `Option` part always holds, so each struct only lets through the keys of the structs it
+// flattens; a nested struct never sees the `list` its parent took, so one nested in a struct that
+// reads a `list` adds no key.
 #[test]
-fn structs_that_flatten_each_other_write_a_definition_a_struct_and_refer_to_it() {
-    let never: Value = json!({"not": {}});
-    let alpha: Value = three_struct("a", "Beta", [never.clone(), never.clone()]);
+fn structs_that_flatten_each_other_write_a_definition_a_struct_that_lets_their_keys_through() {
+    let alpha: Value = three_struct("a", "Beta", &["b", "c"]);
     let mut expected: Value = alpha.clone();
     expected["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     expected["$defs"] = json!({
         "Alpha": alpha,
-        "Beta": three_struct("b", "Gamma", [json!({"$ref": "#/$defs/Alpha"}), never]),
-        "Gamma": three_struct(
-            "c",
-            "Alpha",
-            [json!({"$ref": "#/$defs/Alpha"}), json!({"$ref": "#/$defs/Beta"})]
-        ),
+        "Beta": three_struct("b", "Gamma", &["c"]),
+        "Gamma": three_struct("c", "Alpha", &[]),
     });
     let actual: Value = generated::<three::Alpha>(TargetDialect::Draft202012, false).to_value();
     assert_eq!(expected, actual);

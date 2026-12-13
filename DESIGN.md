@@ -4489,7 +4489,12 @@ body (`json_schema_flattened`), then:
    flattened map-plus-struct also stays on drafts 4-7;
 3. **anything else** (an enum, a struct with its own flatten) becomes an `allOf` part, and a
    `deny_unknown_fields` parent closes itself with `unevaluatedProperties: false`; an `Option` field wraps
-   the part as `anyOf: [part, true]`. When the parent's `unevaluatedProperties` judges keys (`false`, or a
+   the part as `anyOf: [part, true]`. An `Option` part that takes no key (a struct that flattens, an
+   internally tagged or untagged enum) is left out: it always holds, and a parent with such a part judges
+   keys with a closure check and map checks, never `unevaluatedProperties`, so what it evaluates is never
+   read. serde gives `None` when it rejects, and the parent's schema already judges every key it leaves.
+   Editors lose that part's hints; keeping them would copy the part once per set of keys its ancestors take
+   (exponential for structs that flatten each other as `Option`s). When the parent's `unevaluatedProperties` judges keys (`false`, or a
    later map's value schema), the `true` becomes branches that evaluate the keys serde takes when the part
    rejects the object and gives `None` (`rejected_takes`), so only the keys serde leaves are judged. An
    adjacently tagged enum takes its tag whenever it is there (`{"properties": {"t": true}}`), and its
@@ -4665,11 +4670,17 @@ Serde's representations, variants in declaration order.
   disjoint. A variant-level `#[serde(untagged)]` gives `anyOf` of the tagged `oneOf` then the untagged
   payloads, the order serde tries them. `#[serde(other)]`'s tag is a string `not` in the other tags;
   externally tagged, it is that string itself, except under `#[serde(flatten)]`, where serde reads no unknown name.
-  On the flattened view of an internally tagged enum it is also any unsigned integer past the named
-  variants' indexes: serde reads that tag from a buffered copy, where an unsigned integer is a variant's
-  index. A value that is merely inside buffered data (a field of an untagged variant) keeps string tags,
-  stricter than serde there: of what a buffered copy reads differently, only units are modeled (see
-  *Buffered reads*).
+- **Internal tag as a variant index.** serde reads an internal tag from an owned buffered copy (flattened,
+  an internally tagged payload, a field of an internally tagged variant) with `deserialize_identifier`,
+  which also takes an unsigned integer as the index of a variant among those it reads with a tag (skipped
+  and untagged variants have none). There each tag is `{"type": ["integer", "string"], "enum": [<names>,
+  <index>]}`, and a `#[serde(other)]` variant (the last) also takes every index from its own up. Read from
+  the text the tag is a string, so elsewhere a tag stays the names, as serde reads it. A value merely
+  inside borrowed buffered data (a field of an untagged variant) keeps string tags, stricter than serde
+  there, since the generator does not tell borrowed copies from the text: of what a buffered copy reads
+  differently, only units, adjacent tags and these indexes are modeled (see *Buffered reads*). An enum
+  read both ways is a definition each way. Rejected: names only everywhere (the schema would reject data
+  serde reads); the `{"Name": null}` forms read from the text (see below).
 - **Unit variant as `{"Name": null}`.** serde_json also reads an externally tagged unit variant `C` from
   `{"C": null}`, but the schema accepts only the string `"C"`, stricter than serde. That is deliberate: a
   two-branch `oneOf` would double every unit enum's schema, give OpenAPI and TypeScript clients an awkward
@@ -4746,9 +4757,10 @@ Serde's representations, variants in declaration order.
   and the document grow linearly with their flattened fields, not with the ways through them. The keys of a
   type that flattens or holds others (`KeyWalk`) are read once a walk, those that depend on the way to them (a
   type below holds one on the way again) included: a struct that flattens reads a buffered copy and takes no
-  keys either way. Keys the same on every way are kept for later walks. Structs that flatten each other and
-  share no required key still grow exponentially: each nested struct sees a different set of the keys its
-  ancestors read, so each set needs its own twin. So do tagged enums that hold each other in place in a cycle.
+  keys either way. Keys the same on every way are kept for later walks. Structs that flatten each other as
+  `Option`s stay linear too: such a part takes no key and is left out (see
+  [Flattened fields](#flattened-fields)). Tagged enums that hold each other in place in a cycle still grow
+  exponentially.
   Unused definitions go and payloads settle before resources are placed or merged, so neither leaves a
   resource nothing refers to, nor keeps equal resources apart. Rejected: a definition for a payload held once
   (small types would read worse).

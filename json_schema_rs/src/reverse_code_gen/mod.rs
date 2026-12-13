@@ -21277,7 +21277,7 @@ mod tests {
             derive_support::FlattenSpec {
                 field: "f",
                 schema: untagged_enum_of_a_named_closed_object,
-                keys: derive_support::no_keys_of_an_option,
+                keys: derive_support::no_keys,
             },
         ];
         const FIELDS: &[derive_support::FieldSpec] = &[
@@ -21303,7 +21303,7 @@ mod tests {
             "properties": {"name": {"type": "string"}, "c": {"$ref": "#/$defs/C"}},
             "allOf": [
                 {"anyOf": [{"$ref": "#/$defs/CFlattened"}]},
-                {"anyOf": [{"anyOf": [{"$ref": "#/$defs/CFlattened"}]}, true]}
+                {"anyOf": [{"$ref": "#/$defs/CFlattened"}]}
             ],
             "$defs": {
                 "C": {

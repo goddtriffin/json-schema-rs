@@ -1083,6 +1083,22 @@ fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Jso
         // An adjacently tagged enum of one variant is a plain object, but an `Option` of it takes
         // keys as any adjacently tagged enum does, not as a struct (see `rejected_takes`).
         if !is_plain_object(&inner) || optional && taken_keys.content.is_some() {
+            // An `Option` part that takes no key is `anyOf: [inner, true]`, which holds whatever
+            // `inner` says, and nothing reads what it evaluates: a parent with such a part closes
+            // itself with a closure check, and judges its maps with map checks, never with
+            // `unevaluatedProperties`. Left out, it evaluates nothing, and serde leaves every key
+            // it reads to the parent and the later fields, as the parent's schema then says.
+            // Structs that flatten each other as `Option`s would otherwise hold a copy of each
+            // other for every set of keys their ancestors take. A definition only the part
+            // referred to (a struct's own, met again while it is built) is left unused.
+            if optional && keys.is_empty() {
+                let target: Option<SpecVersion> = generator.settings.target().spec_version();
+                for index in super::provisional_targets(&mut inner, target) {
+                    generator.mark_flattened_copy(index);
+                }
+                reads.push(Reads::of_part(keys));
+                continue;
+            }
             parts_take_keys &= !keys.is_empty();
             // A part after a map evaluates keys the map read too; a part that takes no key
             // leaves every key it evaluates to the maps, wherever they are.
@@ -3324,6 +3340,7 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
         Reader::FlatMap => Reader::Buffered,
         reader => reader,
     };
+    let buffered: bool = reader == Reader::Buffered;
     let mut unit_names: Vec<serde_json::Value> = Vec::new();
     let mut tagged: Vec<Schema> = Vec::new();
     let mut untagged: Vec<Schema> = Vec::new();
@@ -3346,7 +3363,7 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
                     generator,
                     spec,
                     variant,
-                    tagging,
+                    (tagging, buffered),
                     &other_names,
                     &mut unit_names,
                 )
@@ -3422,12 +3439,13 @@ pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSche
 }
 
 /// The branch of `variant` in the schema of `spec` (none for an externally tagged unit
-/// variant, whose name joins `unit_names`), read with `tagging` (none for an untagged variant).
+/// variant, whose name joins `unit_names`), read with `tagging` (none for an untagged variant),
+/// with serde reading the enum from a buffered copy when `buffered`.
 fn variant_branch(
     generator: &mut SchemaGenerator,
     spec: &EnumSpec,
     variant: &VariantSpec,
-    tagging: Option<Tagging>,
+    (tagging, buffered): (Option<Tagging>, bool),
     other_names: &[serde_json::Value],
     unit_names: &mut Vec<serde_json::Value>,
 ) -> Option<JsonSchema> {
@@ -3435,9 +3453,14 @@ fn variant_branch(
         Some(Tagging::External) => {
             external_branch(generator, spec, variant, other_names, unit_names)
         }
-        Some(Tagging::Internal { tag }) => {
-            Some(internal_branch(generator, spec, variant, tag, other_names))
-        }
+        Some(Tagging::Internal { tag }) => Some(internal_branch(
+            generator,
+            spec,
+            variant,
+            tag,
+            other_names,
+            buffered,
+        )),
         Some(Tagging::Adjacent { tag, content }) => Some(adjacent_branch(
             generator,
             spec,
@@ -3700,26 +3723,41 @@ fn adjacent_variant_tag_schema(
     }
 }
 
-/// [`tag_schema`] for an internal tag. serde reads the tag of a flattened enum from a buffered
-/// copy, where an unsigned integer is a variant's index, so an index past the named variants also
-/// reaches the `#[serde(other)]` variant.
+/// [`tag_schema`] for an internal tag. serde reads the tag of an enum it reads from a buffered
+/// copy (`by_index`: [`Reader::Buffered`], or under `#[serde(flatten)]`) with
+/// `deserialize_identifier`, which also takes an unsigned integer as the index of a variant among
+/// those it reads with a tag (skipped and untagged ones have none); a `#[serde(other)]` variant,
+/// the last of them, also reads every index past its own. Read from the text, the tag is a string.
 fn internal_tag_schema(
     spec: &EnumSpec,
     variant: &VariantSpec,
     other_names: &[serde_json::Value],
+    by_index: bool,
 ) -> JsonSchema {
     let mut schema: JsonSchema = tag_schema(variant, other_names);
-    if variant.other && spec.flattened {
-        let named: usize = spec
-            .variants
-            .iter()
-            .filter(|variant: &&VariantSpec| !variant.other)
-            .count();
-        schema.type_ = Some(TypeSet::from(JsonType::String).with(JsonType::Integer));
-        schema.minimum = Some(serde_json::Number::from(named));
+    let Some(index) = spec
+        .variants
+        .iter()
+        .filter(|tagged: &&VariantSpec| !tagged.untagged)
+        .position(|tagged: &VariantSpec| std::ptr::eq(tagged, variant))
+        .filter(|_| by_index)
+    else {
+        return schema;
+    };
+    let types: TypeSet = TypeSet::from(JsonType::String).with(JsonType::Integer);
+    if variant.other {
+        schema.type_ = Some(types);
+        schema.minimum = Some(serde_json::Number::from(index));
         schema.maximum = Some(serde_json::Number::from(u64::MAX));
+        return schema;
     }
-    schema
+    let mut values: Vec<serde_json::Value> = variant_names(variant).collect();
+    values.push(serde_json::Value::from(index));
+    JsonSchema {
+        type_: Some(types),
+        enum_values: Some(values),
+        ..JsonSchema::default()
+    }
 }
 
 /// An internally tagged variant's branch: its fields' object with the tag key added.
@@ -3735,8 +3773,9 @@ fn internal_branch(
     variant: &VariantSpec,
     tag: &str,
     other_names: &[serde_json::Value],
+    by_index: bool,
 ) -> JsonSchema {
-    let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names));
+    let tag_value: Schema = Schema::from(internal_tag_schema(spec, variant, other_names, by_index));
     let mut object: JsonSchema = match variant.shape {
         // serde ignores every key but the tag, `deny_unknown_fields` or not.
         VariantShape::Unit | VariantShape::SkippedNewtype { .. } | VariantShape::Tuple { .. } => {
