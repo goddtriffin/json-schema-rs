@@ -73,7 +73,9 @@ impl InstanceObject<Doc> for Members {
     where
         Doc: 'a,
     {
-        self.members.iter().map(|(key, value)| (key.as_str(), value))
+        self.members
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
     }
 }
 
@@ -617,8 +619,18 @@ fn enum_around_the_index_threshold_matches_a_scan() {
                 let scan: bool = values.iter().any(|value| json_equal(value, instance));
                 expected.push((count, strings, instance.clone(), scan));
                 expected.push((count, strings, instance.clone(), scan));
-                actual.push((count, strings, instance.clone(), compiled.is_valid(instance)));
-                actual.push((count, strings, instance.clone(), compiled.is_valid(&doc(instance))));
+                actual.push((
+                    count,
+                    strings,
+                    instance.clone(),
+                    compiled.is_valid(instance),
+                ));
+                actual.push((
+                    count,
+                    strings,
+                    instance.clone(),
+                    compiled.is_valid(&doc(instance)),
+                ));
             }
         }
     }
