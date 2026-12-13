@@ -4113,10 +4113,45 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 Every construct the target cannot express is `UnrepresentableKeyword { dialect, keyword, pointer }`, all
 collected, the schema left unconverted there. A lossy schema silently accepts or rejects wrong instances, so
 approximations (`unevaluatedProperties` dropped, `Option<$ref>` as `allOf` + `nullable`, a `null`-only type
-as `nullable` alone) are rejected. Notable cases: `unevaluated*` before 2019-09 (no exact distribution over
-`allOf` exists); in OpenAPI 3.0 every key that is neither its Schema Object's nor `x-` (3.0 forbids them;
+as `nullable` alone) are rejected. Notable cases: `unevaluatedItems` before 2019-09, `unevaluatedProperties`
+on OpenAPI 3.0 and wherever drafts 4-7 have no exact form (see below); in OpenAPI 3.0 every key that is neither its Schema Object's nor `x-` (3.0 forbids them;
 the drafts ignore unknown keywords, so there they pass through). A field of type `Option<T>` is optional,
 not nullable, so it stays a plain `$ref`.
+
+#### `unevaluatedProperties` on drafts 4-7
+
+Drafts 4-7 lack the keyword, but its verdict can be written exactly in most documents the derive emits (a
+`deny_unknown_fields` parent closing over flattened enums and `Option` parts), so before the conversion
+(`unevaluated_properties::distribute`) each schema `S` with `unevaluatedProperties: U` is rewritten. What the
+in-place subschemas evaluate is collected per *condition*: a set of subschemas that must pass for their
+annotations to count ([2020-12 core §11.3](https://json-schema.org/draft/2020-12/json-schema-core#section-11.3)
+drops a failing subschema's). `allOf` and `$ref` add none, each `anyOf` / `oneOf` branch adds itself, `then`
+adds `if`, `else` adds `{"not": if}`, a `dependentSchemas` entry adds `{"required": [k]}`, and `not` evaluates
+nothing. The rewrite only has to be exact when the rest of `S` passes, which makes every `allOf` part pass:
+
+| Input (2020-12) | Draft 7 output |
+|---|---|
+| `{"properties": {"a": {}}, "allOf": [{"properties": {"b": {}}}], "unevaluatedProperties": false}` | `{"properties": {"a": {}, "b": true}, "allOf": [...], "additionalProperties": false}` |
+| `{"oneOf": [{"properties": {"b": {}}, "required": ["b"]}, ...], "unevaluatedProperties": false}` | `{"properties": {"b": true, ...}, "oneOf": [...], "additionalProperties": false, "allOf": [{"anyOf": [{"$ref": "#/oneOf/0"}, {"properties": {"b": false}}]}, ...]}` |
+| a branch with `additionalProperties` (it evaluates every key) | the `additionalProperties: U` check moves into `{"anyOf": [{"$ref": <branch>}, <check>]}` |
+| `U` is `true` or `{}`, or `S` has `additionalProperties` | the keyword is removed |
+
+- Keys evaluated unconditionally join `S`'s `properties` / `patternProperties` as `true`, and `U` becomes
+  `S`'s `additionalProperties`. A key only some conditions evaluate is exempt there too, and gets one check
+  per distinct set of conditions: `{"anyOf": [<each condition>, {"properties": {<keys>: U}}]}`, so it must
+  match `U` unless a subschema that evaluates it passes.
+- A condition is a `$ref` to the subschema where it is (a branch that is only a `$ref` is named by that ref):
+  a pointer, so nothing is copied and recursive definitions stay finite. The refs are written against the
+  2020-12 document, and the ref-tail rewrite maps them with the others.
+- The size grows with the number of distinct in-place paths to a property, not with the product of the
+  branches; a document whose in-place `$ref`s fan in heavily can still grow large.
+- Kept as an error (no exact form found): a condition-dependent `patternProperties`, a `$ref` that is not a
+  same-resource JSON Pointer (an anchor, a URI), `$dynamicRef` / `$recursiveRef`, an in-place `$ref` cycle, a
+  nested resource (`$id`, `$schema`) on the way, a ref into an `unevaluatedProperties`, and a `U` that
+  declares an identifier or anchor or holds another `unevaluatedProperties` (it is copied). OpenAPI 3.0 always
+  reports it. Rejected: copying the parent's properties and closure into each branch, which is not
+  exact for `anyOf` (several passing branches evaluate the union of their keys) or `oneOf` (copying the
+  parent into each branch changes which branches pass).
 
 Annotation-only keywords a draft ignores without losing an assertion (`$comment`, `deprecated`, `examples`,
 `readOnly`, `writeOnly`, `contentEncoding`, `contentMediaType`) are kept on drafts 4-7 rather than
@@ -4436,7 +4471,8 @@ flatten](#what-a-flattened-part-sees)).
 type is written. A type that holds itself with no struct or enum between (`FlattenedKeys::endless`) is none:
 serde never ends on it. A flattened `Nullable` is one: its `Deserialize` is `Option`'s, so it has the
 `Option`'s flattened schema and keys, and the same errors (a `deny_unknown_fields` parent with an `Option`
-part that takes keys closes with `unevaluatedProperties`, which drafts 4-7 and OpenAPI 3.0 lack). An `Option` of a map leaves the
+part that takes keys closes with `unevaluatedProperties`, which OpenAPI 3.0 lacks and drafts 4-7 write in
+their own form, see [`unevaluatedProperties` on drafts 4-7](#unevaluatedproperties-on-drafts-4-7)). An `Option` of a map leaves the
 object `additionalProperties: true`, not just open, so that an `unevaluatedProperties` around it sees the keys
 as read. Rejected: an `anyOf: [T, true]` in the
 `Option`'s own flattened schema, as an internally tagged payload has that schema too and is never `None`.

@@ -16,6 +16,7 @@ mod ref_tails;
 mod repeated_resources;
 mod resource_uri;
 mod settings;
+mod unevaluated_properties;
 mod unknown_keywords;
 mod upgrade;
 
@@ -4204,6 +4205,9 @@ fn finish_document(
         .iter()
         .map(|(name, schema)| (name.clone(), to_json(schema)))
         .collect();
+    if is_draft_4_to_7(target) {
+        unevaluated_properties::distribute(model_path, &mut body_json, &mut definitions_json);
+    }
     ref_tails::convert_ref_tails(target, path, &mut body_json, &mut definitions_json);
     let mut pass: dialect::Converter<'_> =
         dialect::Converter::new(target, errors).with_root_siblings(root_siblings);

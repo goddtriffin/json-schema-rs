@@ -27,14 +27,6 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
-/// The targets with `unevaluatedProperties`, which a map or a closed parent beside a flattened
-/// enum needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// The document `T` generates for `target`.
 fn generated<T: ToJsonSchema>(target: TargetDialect, inline_subschemas: bool) -> GeneratedSchema {
     SchemaGenerator::new(ReverseCodeGenSettings {
@@ -147,9 +139,9 @@ fn assert_schema_accepts<T: ToJsonSchema>(verdicts: &[bool], instances: &[Value]
 fn assert_agrees_unevaluated<T: for<'de> Deserialize<'de> + ToJsonSchema>(instances: &[Value]) {
     let verdicts: Vec<bool> = serde_verdicts::<T>(instances);
     let expected: Vec<[Result<Vec<bool>, String>; 2]> =
-        vec![[Ok(verdicts.clone()), Ok(verdicts)]; 2 * UNEVALUATED_TARGETS.len()];
+        vec![[Ok(verdicts.clone()), Ok(verdicts)]; 2 * EVERY_TARGET.len()];
     let actual: Vec<[Result<Vec<bool>, String>; 2]> =
-        schema_verdicts::<T>(&UNEVALUATED_TARGETS, instances);
+        schema_verdicts::<T>(&EVERY_TARGET, instances);
     assert_eq!(expected, actual);
 }
 

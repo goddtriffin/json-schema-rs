@@ -42,13 +42,6 @@ fn accepts(schema: &Schema, instances: &[Value]) -> Vec<bool> {
         .collect()
 }
 
-/// The targets with `unevaluatedProperties`, which a flattened enum of several variants needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
 /// Asserts that, on every target, the model and the document of `T` accept each instance
 /// exactly when serde reads `T` from it, and that serde gives `expected` (so the instances
 /// cover both verdicts the test names).
@@ -537,7 +530,7 @@ struct TwoClosedLast {
 #[test]
 fn closed_payloads_of_two_variants_reject_a_later_fields_key() {
     assert_agrees_on::<TwoClosedFirst>(
-        &UNEVALUATED_TARGETS,
+        &EVERY_TARGET,
         &[
             json!({"t": "V", "a": 1, "x": 1}),
             json!({"t": "W", "b": 1, "x": 1}),
@@ -545,7 +538,7 @@ fn closed_payloads_of_two_variants_reject_a_later_fields_key() {
         &[false, false],
     );
     assert_agrees_on::<TwoClosedLast>(
-        &UNEVALUATED_TARGETS,
+        &EVERY_TARGET,
         &[
             json!({"t": "V", "a": 1, "x": 1}),
             json!({"t": "W", "b": 1, "x": 1}),

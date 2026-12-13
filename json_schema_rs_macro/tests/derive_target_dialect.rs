@@ -687,23 +687,79 @@ fn a_nullable_ref_is_fine_in_draft_07() {
 }
 
 #[test]
-fn a_deny_unknown_fields_struct_flattening_an_enum_needs_unevaluated_properties_which_older_dialects_lack()
- {
-    let unevaluated = |dialect: TargetDialect| ReverseCodeGenError::UnrepresentableKeyword {
-        dialect,
-        keyword: "unevaluatedProperties".to_string(),
-        pointer: String::new(),
-    };
-    let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
-        Err(vec![unevaluated(TargetDialect::Draft04)]),
-        Err(vec![unevaluated(TargetDialect::Draft07)]),
-        Err(vec![unevaluated(TargetDialect::OpenApi30)]),
-    ];
-    let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
-        written_in::<Flat>(TargetDialect::Draft04),
-        written_in::<Flat>(TargetDialect::Draft07),
-        written_in::<Flat>(TargetDialect::OpenApi30),
-    ];
+fn a_deny_unknown_fields_struct_flattening_an_enum_closes_over_the_variant_that_passes_in_draft_07()
+{
+    let number: Value = json!({
+        "type": "number",
+        "minimum": -1.797_693_134_862_315_7e308,
+        "maximum": 1.797_693_134_862_315_7e308
+    });
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer", "minimum": 0, "maximum": 255},
+            "Circle": true,
+            "Square": true
+        },
+        "required": ["a"],
+        "allOf": [
+            {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {"Circle": number, "Square": false},
+                        "required": ["Circle"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "Circle": false,
+                            "Square": {
+                                "anyOf": [
+                                    {
+                                        "type": "object",
+                                        "properties": {"side": number},
+                                        "required": ["side"]
+                                    },
+                                    {
+                                        "type": "array",
+                                        "items": [number],
+                                        "minItems": 1,
+                                        "maxItems": 1
+                                    }
+                                ]
+                            }
+                        },
+                        "required": ["Square"]
+                    }
+                ]
+            },
+            {
+                "anyOf": [
+                    {"$ref": "#/allOf/0/oneOf/0"},
+                    {"$ref": "#/allOf/0/oneOf/1"},
+                    {"properties": {"Circle": false, "Square": false}}
+                ]
+            }
+        ],
+        "additionalProperties": false
+    }));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = written_in::<Flat>(TargetDialect::Draft07);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_deny_unknown_fields_struct_flattening_an_enum_needs_unevaluated_properties_which_openapi_3_0_lacks()
+{
+    let expected: Result<Value, Vec<ReverseCodeGenError>> =
+        Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+            dialect: TargetDialect::OpenApi30,
+            keyword: "unevaluatedProperties".to_string(),
+            pointer: String::new(),
+        }]);
+    let actual: Result<Value, Vec<ReverseCodeGenError>> =
+        written_in::<Flat>(TargetDialect::OpenApi30);
     assert_eq!(expected, actual);
 }
 

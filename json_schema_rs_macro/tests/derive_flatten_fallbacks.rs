@@ -26,21 +26,6 @@ const EVERY_TARGET: [TargetDialect; 6] = [
     TargetDialect::OpenApi31,
 ];
 
-/// The targets with `unevaluatedProperties`, which a flattened part that is not a plain object
-/// needs.
-const UNEVALUATED_TARGETS: [TargetDialect; 3] = [
-    TargetDialect::Draft201909,
-    TargetDialect::Draft202012,
-    TargetDialect::OpenApi31,
-];
-
-/// The targets without `unevaluatedProperties`.
-const DRAFTS_4_TO_7: [TargetDialect; 3] = [
-    TargetDialect::Draft04,
-    TargetDialect::Draft06,
-    TargetDialect::Draft07,
-];
-
 /// The document `T` generates for `target`.
 fn generated<T: ToJsonSchema>(
     target: TargetDialect,
@@ -60,8 +45,8 @@ fn accepts(schema: &Schema, instances: &[Value]) -> Vec<bool> {
         .collect()
 }
 
-/// Asserts that, on every target, the model and the document of `T` accept each instance
-/// exactly when serde reads `T` from it, and that serde gives `expected` (so the instances
+/// Asserts that the standalone schema of `T` and, on every target, the model and the document
+/// of `T` accept each instance exactly when serde reads `T` from it, and that serde gives `expected` (so the instances
 /// cover both verdicts the test names).
 fn assert_agrees<T: ToJsonSchema + for<'de> Deserialize<'de>>(
     instances: &[Value],
@@ -81,6 +66,8 @@ fn assert_agrees_on<T: ToJsonSchema + for<'de> Deserialize<'de>>(
         .map(|instance: &Value| T::deserialize(instance).is_ok())
         .collect();
     assert_eq!(expected, serde.as_slice(), "serde's verdicts");
+    let standalone: Schema = Schema::from(T::json_schema().expect("standalone schema"));
+    assert_eq!(serde, accepts(&standalone, instances), "standalone");
     for &target in targets {
         let generated: GeneratedSchema = generated::<T>(target).expect("schema");
         let model: Schema = Schema::from(generated.schema().clone());
@@ -95,26 +82,6 @@ fn assert_agrees_on<T: ToJsonSchema + for<'de> Deserialize<'de>>(
             serde,
             accepts(&document, instances),
             "{target:?} document: {text}"
-        );
-    }
-}
-
-/// [`assert_agrees_on`] the targets with `unevaluatedProperties`, and asserts that drafts 4-7,
-/// which cannot express the schema, report `unevaluatedProperties` at the root.
-fn assert_agrees_where_expressible<T: ToJsonSchema + for<'de> Deserialize<'de>>(
-    instances: &[Value],
-    expected: &[bool],
-) {
-    assert_agrees_on::<T>(&UNEVALUATED_TARGETS, instances, expected);
-    for target in DRAFTS_4_TO_7 {
-        let errors: Vec<ReverseCodeGenError> = generated::<T>(target).expect_err("unrepresentable");
-        assert!(
-            errors.iter().all(|error: &ReverseCodeGenError| matches!(
-                error,
-                ReverseCodeGenError::UnrepresentableKeyword { keyword, .. }
-                    if keyword == "unevaluatedProperties"
-            )),
-            "{target:?}: {errors:?}"
         );
     }
 }
@@ -346,7 +313,7 @@ struct ClosedStructThenX {
 
 #[test]
 fn a_closed_struct_that_flattens_an_enum_still_rejects_a_later_fields_key() {
-    assert_agrees_where_expressible::<ClosedStructThenX>(
+    assert_agrees::<ClosedStructThenX>(
         &[json!({"J": 1, "x": 1}), json!({"J": 1})],
         &[false, false],
     );
@@ -1161,7 +1128,7 @@ struct FlattensHoldsItself {
 
 #[test]
 fn a_flattened_newtype_that_holds_itself_has_a_schema() {
-    for target in UNEVALUATED_TARGETS {
+    for target in EVERY_TARGET {
         let actual: Result<GeneratedSchema, Vec<ReverseCodeGenError>> =
             generated::<FlattensHoldsItself>(target);
         assert!(actual.is_ok(), "{target:?}: {actual:?}");
@@ -1214,8 +1181,8 @@ struct DeniesBesideNewtypeOptionExternal {
 }
 
 #[test]
-fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_agrees_where_expressible() {
-    assert_agrees_where_expressible::<DeniesBesideNewtypeOptionExternal>(
+fn a_denying_parent_of_a_newtype_over_an_optional_external_enum_agrees_on_every_target() {
+    assert_agrees::<DeniesBesideNewtypeOptionExternal>(
         &[
             json!({"x": 1, "K": 1}),
             json!({"x": 1, "J": 1}),
@@ -1250,7 +1217,7 @@ struct NewtypeOptionExternalBesideMap {
 }
 
 // The map may read the enum's keys too, as beside the enum itself. The test ignores any
-// `unevaluatedProperties` report from targets that lack the keyword.
+// `unevaluatedProperties` report from a target that cannot express it.
 #[test]
 fn a_newtype_over_an_optional_external_enum_beside_a_map_is_a_key_order_error() {
     let expected: Vec<ReverseCodeGenError> = vec![ReverseCodeGenError::FlattenKeyOrder {
@@ -1986,7 +1953,7 @@ struct NewtypeFlatteningBesideMap {
 #[test]
 fn a_newtype_over_an_optional_flattening_struct_beside_a_map_accepts_either_key_order() {
     assert_agrees_on::<NewtypeFlatteningBesideMap>(
-        &UNEVALUATED_TARGETS,
+        &EVERY_TARGET,
         &[
             json!({"J": 1, "K": "s"}),
             json!({"K": "s", "J": 1}),
@@ -2129,7 +2096,7 @@ fn a_later_tag_alone_judges_the_key_an_optional_whole_map_reader_leaves() {
 #[test]
 fn a_later_tag_alone_judges_the_key_an_optional_reader_with_a_nullable_leaves() {
     assert_agrees_on::<OptionOfNullableThenTag>(
-        &UNEVALUATED_TARGETS,
+        &EVERY_TARGET,
         &[json!({"t": "A", "k": 1}), json!({"t": 1, "k": 1})],
         &[true, false],
     );
@@ -2180,7 +2147,7 @@ fn a_later_map_alone_judges_the_key_an_optional_whole_map_reader_leaves() {
 #[test]
 fn a_later_map_alone_judges_the_key_an_optional_reader_with_a_nullable_leaves() {
     assert_agrees_on::<OptionOfNullableThenNumbers>(
-        &UNEVALUATED_TARGETS,
+        &EVERY_TARGET,
         &[json!({"j": 1}), json!({"j": "s"}), json!({})],
         &[true, false, true],
     );
