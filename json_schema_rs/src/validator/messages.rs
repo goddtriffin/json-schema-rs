@@ -594,8 +594,9 @@ mod tests {
     fn problems(templates: &Value) -> Vec<ErrorMessagesError> {
         ErrorMessages::try_from(templates)
             .err()
-            .map(|errors: ErrorList<ErrorMessagesError>| errors.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |errors: ErrorList<ErrorMessagesError>| {
+                errors.iter().cloned().collect()
+            })
     }
 
     fn number(n: i64) -> Number {
@@ -603,6 +604,7 @@ mod tests {
     }
 
     /// One error of every kind, with each field distinct.
+    #[expect(clippy::too_many_lines, reason = "one sample per variant")]
     fn every_kind() -> Vec<ValidationErrorKind> {
         use ValidationErrorKind as K;
         let got = || "number".to_string();
@@ -993,8 +995,7 @@ mod tests {
         let actual: Vec<ErrorMessagesError> = ErrorMessages::new()
             .set("TooBig", "x")
             .err()
-            .map(|errors| errors.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |errors| errors.iter().cloned().collect());
         assert_eq!(expected, actual);
     }
 
