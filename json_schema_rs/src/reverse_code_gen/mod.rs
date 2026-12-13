@@ -27964,22 +27964,30 @@ mod tests {
         targets
             .iter()
             .map(|(dialect, schema_uri, _): &(TargetDialect, &str, bool)| {
+                let instances: [serde_json::Value; 2] = string_property_instances(property);
                 let verdicts: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
-                    *dialect,
-                    schema_uri,
-                    standalone,
-                    &string_property_instances(property),
+                    *dialect, schema_uri, standalone, &instances,
                 );
                 let generated: GeneratedSchema =
                     inlined_beside_root_property(*dialect, standalone.clone());
                 let model: serde_json::Value =
                     serde_json::to_value(generated.schema()).expect("json");
-                let [(_, converted_dangling), (inlined, inlined_dangling)] =
-                    converted_and_inlined(*dialect, standalone);
+                // `OpenAPI` 3.0 has no `$defs`: written at the root it is reported, so only the
+                // inlined document is checked there.
+                let (converted_dangling, inlined, inlined_dangling) =
+                    if *dialect == TargetDialect::OpenApi30 {
+                        let inlined: serde_json::Value = generated.to_value();
+                        let dangling: Vec<String> = dangling_refs(&inlined);
+                        (Vec::new(), inlined, dangling)
+                    } else {
+                        let [(_, converted_dangling), (inlined, inlined_dangling)] =
+                            converted_and_inlined(*dialect, standalone);
+                        (converted_dangling, inlined, inlined_dangling)
+                    };
                 (
                     verdicts,
                     [converted_dangling, dangling_refs(&model), inlined_dangling],
-                    crate::meta::is_valid(&inlined),
+                    passes_target_metaschema(*dialect, &inlined),
                 )
             })
             .collect()
@@ -28056,22 +28064,243 @@ mod tests {
             "#/$defs/G/const",
         ];
         let expected: Vec<Vec<StringPropertyOutcome>> =
-            vec![agreeing_string_property_outcomes(VERDICT_TARGETS.len()); pointers.len()];
+            vec![agreeing_string_property_outcomes(CONST_VERDICT_TARGETS.len()); pointers.len()];
         let actual: Vec<Vec<StringPropertyOutcome>> = pointers
             .iter()
             .map(|pointer: &&str| {
-                string_property_outcomes(&serde_json::json!({
-                    "$defs": {
-                        "A": {"type": "string"},
-                        "H": {"const": {"$ref": "#/$defs/A"}, "enum": [{"$ref": "#/$defs/A"}]},
-                        "G": {
-                            "const": {"$ref": "#/$defs/A"},
-                            "enum": [1, {"$ref": "#/$defs/A"}],
-                            "allOf": [{"minLength": 0}]
-                        }
-                    },
-                    "properties": {"p": {"$ref": pointer}}
-                }))
+                string_property_outcomes_of(
+                    &CONST_VERDICT_TARGETS,
+                    &serde_json::json!({
+                        "$defs": {
+                            "A": {"type": "string"},
+                            "H": {"const": {"$ref": "#/$defs/A"}, "enum": [{"$ref": "#/$defs/A"}]},
+                            "G": {
+                                "const": {"$ref": "#/$defs/A"},
+                                "enum": [1, {"$ref": "#/$defs/A"}],
+                                "allOf": [{"minLength": 0}]
+                            }
+                        },
+                        "properties": {"p": {"$ref": pointer}}
+                    }),
+                    "p",
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// [`VERDICT_TARGETS`] and `OpenAPI` 3.0, whose standalone is read as 2020-12 (the
+    /// generator converts it). `OpenAPI` 3.0 writes `const` as an `enum` too.
+    const CONST_VERDICT_TARGETS: [(TargetDialect, &str, bool); 7] = [
+        VERDICT_TARGETS[0],
+        VERDICT_TARGETS[1],
+        VERDICT_TARGETS[2],
+        VERDICT_TARGETS[3],
+        VERDICT_TARGETS[4],
+        VERDICT_TARGETS[5],
+        (TargetDialect::OpenApi30, SCHEMA_2020_12, false),
+    ];
+
+    /// Each of `instances` (as root property `s`) checked against the `OpenAPI` 3.0 document
+    /// `document`, read as `OpenAPI` 3.0 (draft 4 with `nullable`): its root becomes the
+    /// component `Root` beside the generated ones, which every ref of it names.
+    fn openapi_30_verdicts(
+        document: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<bool> {
+        let mut root: serde_json::Value = document.clone();
+        let mut schemas: serde_json::Value = root
+            .as_object_mut()
+            .and_then(|map| map.remove("components"))
+            .and_then(|mut components| components.get_mut("schemas").map(serde_json::Value::take))
+            .unwrap_or_else(|| serde_json::json!({}));
+        schemas["Root"] = root;
+        let openapi: serde_json::Value = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "t", "version": "1"},
+            "paths": {},
+            "components": {"schemas": schemas}
+        });
+        let settings: crate::json_schema::JsonSchemaSettings =
+            crate::json_schema::JsonSchemaSettings::builder()
+                .input_format(crate::json_schema::InputFormat::OpenApi)
+                .openapi_schema("Root")
+                .build();
+        let schema: Schema =
+            Schema::new_from_serde_value(&openapi, &settings).expect("an OpenAPI 3.0 document");
+        instances
+            .iter()
+            .map(|instance: &serde_json::Value| {
+                crate::validate(&schema, &serde_json::json!({"s": instance})).is_ok()
+            })
+            .collect()
+    }
+
+    /// Whether `document`, written for `dialect`, passes the metaschema of the draft it is
+    /// written in: `OpenAPI` 3.0's Schema Object is draft 4's (plus `nullable`).
+    fn passes_target_metaschema(dialect: TargetDialect, document: &serde_json::Value) -> bool {
+        let mut document: serde_json::Value = document.clone();
+        if dialect == TargetDialect::OpenApi30 {
+            document["$schema"] = serde_json::json!("http://json-schema.org/draft-04/schema#");
+        }
+        crate::meta::is_valid(&document)
+    }
+
+    /// One target's outcome for a standalone inlined as root property `s`: the verdicts of the
+    /// standalone, the model and the document (and, on `OpenAPI` 3.0, the document read as
+    /// `OpenAPI` 3.0), the refs that dangle in the document, and whether it passes its target's
+    /// metaschema.
+    type InlinedOutcome = (Vec<Vec<bool>>, Vec<String>, bool);
+
+    /// The [`InlinedOutcome`] of `standalone` on each of [`CONST_VERDICT_TARGETS`].
+    fn inlined_outcomes(
+        standalone: &serde_json::Value,
+        instances: &[serde_json::Value],
+    ) -> Vec<InlinedOutcome> {
+        CONST_VERDICT_TARGETS
+            .iter()
+            .map(|(dialect, schema_uri, _): &(TargetDialect, &str, bool)| {
+                let mut verdicts: Vec<Vec<bool>> = standalone_model_and_document_verdicts(
+                    *dialect, schema_uri, standalone, instances,
+                );
+                let document: serde_json::Value =
+                    inlined_beside_root_property(*dialect, standalone.clone()).to_value();
+                if *dialect == TargetDialect::OpenApi30 {
+                    verdicts.push(openapi_30_verdicts(&document, instances));
+                }
+                (
+                    verdicts,
+                    dangling_refs(&document),
+                    passes_target_metaschema(*dialect, &document),
+                )
+            })
+            .collect()
+    }
+
+    /// The [`inlined_outcomes`] when every reading gives `verdicts`, no ref dangles and every
+    /// document passes its metaschema.
+    fn agreeing_inlined_outcomes(verdicts: &[bool]) -> Vec<InlinedOutcome> {
+        CONST_VERDICT_TARGETS
+            .iter()
+            .map(|(dialect, _, _): &(TargetDialect, &str, bool)| {
+                let readings: usize = if *dialect == TargetDialect::OpenApi30 {
+                    4
+                } else {
+                    3
+                };
+                (vec![verdicts.to_vec(); readings], Vec::new(), true)
+            })
+            .collect()
+    }
+
+    /// An empty `enum` matches nothing, beside `const` (an `enum` itself on draft 4 and
+    /// `OpenAPI` 3.0), alone, and beside a `not` or an `allOf`: drafts 4 to 7 and `OpenAPI` 3.0,
+    /// which want an `enum` member, write `{"not": {}}`, and every target agrees and passes its
+    /// metaschema.
+    #[test]
+    fn an_empty_enum_matches_nothing_and_passes_the_metaschema_on_every_target() {
+        let standalones: [serde_json::Value; 5] = [
+            serde_json::json!({"const": 1, "enum": []}),
+            serde_json::json!({"enum": []}),
+            serde_json::json!({"enum": [], "not": {"type": "string"}}),
+            serde_json::json!({"const": 1, "enum": [], "not": {"type": "string"}}),
+            serde_json::json!({"enum": [], "allOf": [{"minimum": 0}], "not": {"type": "string"}}),
+        ];
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!(1),
+            serde_json::json!("a"),
+            serde_json::Value::Null,
+        ];
+        let expected: Vec<Vec<InlinedOutcome>> =
+            vec![agreeing_inlined_outcomes(&[false, false, false]); standalones.len()];
+        let actual: Vec<Vec<InlinedOutcome>> = standalones
+            .iter()
+            .map(|standalone: &serde_json::Value| inlined_outcomes(standalone, &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 has no `null` type: `type: null` beside an `enum` keeps the `enum`'s
+    /// members and a `not` already there, and every target agrees with the standalone and
+    /// passes its metaschema.
+    #[test]
+    fn a_type_of_only_null_beside_an_enum_keeps_its_verdicts_on_every_target() {
+        let standalones: [(serde_json::Value, [bool; 3]); 5] = [
+            (
+                serde_json::json!({"type": "null", "enum": [1, null]}),
+                [false, false, true],
+            ),
+            (
+                serde_json::json!({"type": "null", "enum": [1, "a"]}),
+                [false, false, false],
+            ),
+            (
+                serde_json::json!({"type": "null", "enum": [1, null], "not": {"type": "string"}}),
+                [false, false, true],
+            ),
+            (
+                serde_json::json!({"type": "null", "enum": [1, "a"], "not": {"type": "string"}}),
+                [false, false, false],
+            ),
+            (
+                serde_json::json!({"type": "null", "enum": [1], "allOf": [{"minimum": 0}]}),
+                [false, false, false],
+            ),
+        ];
+        let instances: [serde_json::Value; 3] = [
+            serde_json::json!(1),
+            serde_json::json!("a"),
+            serde_json::Value::Null,
+        ];
+        let expected: Vec<Vec<InlinedOutcome>> = standalones
+            .iter()
+            .map(|(_, verdicts): &(serde_json::Value, [bool; 3])| {
+                agreeing_inlined_outcomes(verdicts)
+            })
+            .collect();
+        let actual: Vec<Vec<InlinedOutcome>> = standalones
+            .iter()
+            .map(|(standalone, _): &(serde_json::Value, [bool; 3])| {
+                inlined_outcomes(standalone, &instances)
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref into the `enum` or the `not` of a `type: null` schema, or to the `const` of a schema
+    /// with an empty `enum`, names the same value it does in the standalone on every target,
+    /// `OpenAPI` 3.0 included: the `enum` keeps its members, the `not` stays, and `const` is the
+    /// one-value `enum`.
+    #[test]
+    fn a_ref_into_a_null_typed_enum_or_beside_an_empty_enum_keeps_its_verdicts_on_every_target() {
+        let pointers: [&str; 4] = [
+            "#/$defs/N/enum/0",
+            "#/$defs/N/not",
+            "#/$defs/M/enum/1",
+            "#/$defs/E/const",
+        ];
+        let expected: Vec<Vec<StringPropertyOutcome>> =
+            vec![agreeing_string_property_outcomes(CONST_VERDICT_TARGETS.len()); pointers.len()];
+        let actual: Vec<Vec<StringPropertyOutcome>> = pointers
+            .iter()
+            .map(|pointer: &&str| {
+                string_property_outcomes_of(
+                    &CONST_VERDICT_TARGETS,
+                    &serde_json::json!({
+                        "$defs": {
+                            "A": {"type": "string"},
+                            "N": {
+                                "type": "null",
+                                "enum": [{"$ref": "#/$defs/A"}],
+                                "not": {"$ref": "#/$defs/A"}
+                            },
+                            "M": {"type": "null", "enum": [null, {"$ref": "#/$defs/A"}]},
+                            "E": {"const": {"$ref": "#/$defs/A"}, "enum": []}
+                        },
+                        "properties": {"p": {"$ref": pointer}}
+                    }),
+                    "p",
+                )
             })
             .collect();
         assert_eq!(expected, actual);

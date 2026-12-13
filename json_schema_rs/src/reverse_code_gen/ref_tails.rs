@@ -6,7 +6,7 @@
 //! The conversion moves schemas: `$defs` entries into `definitions` (draft 4 to 7), `prefixItems`
 //! into `items` and `items` into `additionalItems` (draft 4 to 2019-09), and `dependentSchemas` /
 //! `dependentRequired` entries into `dependencies` (draft 4 to 7, under an `allOf` when a property
-//! has several), and `const` becomes `enum/0`, or `allOf/i/enum/0` beside an `enum` (draft 4 and
+//! has several), and `const` becomes `enum/0`, or `allOf/i/enum/0` beside a non-empty `enum` (draft 4 and
 //! `OpenAPI` 3.0). A `$ref` whose JSON
 //! Pointer passes through one of them names the schema where the unconverted document holds it.
 //! Before the conversion, each such pointer is followed through that
@@ -23,7 +23,8 @@
 
 use super::REFERENCE_KEYWORDS;
 use super::dialect::{
-    Source, document_data, entered_data, holds_list, subschema_position, written_as,
+    Source, const_joins_all_of, document_data, entered_data, holds_list, subschema_position,
+    written_as,
 };
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
@@ -179,8 +180,8 @@ type Rewrite = (Option<usize>, String, &'static str, String);
 /// `(name, schema)`, sorted by name) that names a schema of this document by a pointer through
 /// a keyword the conversion to `target` renames or moves: a fragment-only ref, or one whose base
 /// URI resolves to a resource of this document (the root or a nested `$id`), whose URI part is
-/// kept. A no-op for targets that move nothing (2020-12, `OpenAPI` 3.0 and 3.1, which keep the
-/// names or report the keywords).
+/// kept. A no-op for targets that move nothing (2020-12 and `OpenAPI` 3.1, which keep the
+/// names); `OpenAPI` 3.0 moves only `const` (it reports the other keywords).
 pub(super) fn convert_ref_tails(
     target: TargetDialect,
     path: &str,
@@ -191,7 +192,12 @@ pub(super) fn convert_ref_tails(
         target,
         TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07
     );
-    if !renames_containers && target != TargetDialect::Draft201909 {
+    if !renames_containers
+        && !matches!(
+            target,
+            TargetDialect::Draft201909 | TargetDialect::OpenApi30
+        )
+    {
         return;
     }
     debug_assert!(
@@ -770,7 +776,7 @@ impl<'d> Document<'d> {
                         == "enum" =>
             {
                 let mut tokens: Vec<String> = Vec::with_capacity(4);
-                if map.contains_key("enum") {
+                if const_joins_all_of(map) {
                     let index: usize = map
                         .get("allOf")
                         .and_then(Value::as_array)
