@@ -1736,7 +1736,7 @@ mod tests {
         let standalone: JsonSchema = serde_json::from_value(json!({
             "$schema": DRAFT_04,
             "id": "https://example.com/s.json",
-            "type": "integer"
+            "type": "string"
         }))
         .expect("a schema");
         let written = |target: TargetDialect| -> Result<Value, Vec<ReverseCodeGenError>> {
@@ -1758,7 +1758,7 @@ mod tests {
             Ok(json!({
                 "$schema": DRAFT_07,
                 "type": "object",
-                "properties": {"s": {"$id": "https://example.com/s.json", "type": "integer"}}
+                "properties": {"s": {"$id": "https://example.com/s.json", "type": "string"}}
             })),
             Ok(json!({
                 "$schema": DRAFT_2020_12,
@@ -1766,7 +1766,7 @@ mod tests {
                 "properties": {"s": {
                     "$schema": DRAFT_04,
                     "$id": "https://example.com/s.json",
-                    "type": "integer"
+                    "type": "string"
                 }}
             })),
         ];
@@ -2625,16 +2625,24 @@ mod tests {
     /// What [`outcomes`] gives for a draft-4 resource embedded at `pointer` (the standalone's
     /// `s`, or a subschema in it) on each target: the verdicts of the resource itself where the
     /// target can embed or convert a draft-4 resource (every target but `OpenAPI` 3.0, which
-    /// reports its keywords).
+    /// reports its keywords, and drafts 6 and 7, whose numeric `integer` cannot write the
+    /// lexical one of its definition `A`).
     fn embedded_draft_04_outcomes(pointer: &str, verdicts: &[bool]) -> Vec<Outcome> {
-        let unrepresentable = |dialect: TargetDialect, keywords: &[&str]| {
+        let unrepresentable = |dialect: TargetDialect, keywords: &[&str], at: &str| {
             Err(keywords
                 .iter()
                 .map(
                     |keyword: &&str| ReverseCodeGenError::UnrepresentableKeyword {
                         dialect,
                         keyword: (*keyword).to_string(),
-                        pointer: pointer.replace("{defs}", "/components/schemas"),
+                        pointer: format!("{pointer}{at}").replace(
+                            "{defs}",
+                            if dialect == TargetDialect::OpenApi30 {
+                                "/components/schemas"
+                            } else {
+                                "/definitions"
+                            },
+                        ),
                     },
                 )
                 .collect())
@@ -2645,11 +2653,15 @@ mod tests {
         ));
         vec![
             embeds.clone(),
+            unrepresentable(TargetDialect::Draft06, &["type"], "/definitions/A"),
+            unrepresentable(TargetDialect::Draft07, &["type"], "/definitions/A"),
             embeds.clone(),
             embeds.clone(),
-            embeds.clone(),
-            embeds.clone(),
-            unrepresentable(TargetDialect::OpenApi30, &["$schema", "$id", "definitions"]),
+            unrepresentable(
+                TargetDialect::OpenApi30,
+                &["$schema", "$id", "definitions"],
+                "",
+            ),
             embeds,
         ]
     }

@@ -168,6 +168,24 @@ pub(super) fn entered_data(target: TargetDialect, source: Source, key: &str) -> 
     }
 }
 
+/// Whether the document written for `target` reads `key`, a keyword that holds no subschemas,
+/// as holding data in a schema of `source` outside every entered unknown keyword. A keyword
+/// `source` defines is data where the registry reads it as data ([`entered_data`]): one the
+/// target lacks (`examples` on draft 4) is an unknown keyword there, whose value a ref may enter.
+/// A keyword `source` lacks is data where the target's keyword table `target_table` defines it.
+pub(super) fn document_data(
+    target: TargetDialect,
+    target_table: Option<Dialect>,
+    source: Source,
+    key: &str,
+) -> bool {
+    if source.dialect.keyword(key).is_some() {
+        entered_data(target, source, key)
+    } else {
+        target_table.is_some_and(|table: Dialect| table.keyword(key).is_some())
+    }
+}
+
 /// Where `key` holds subschemas for either reader of a schema written in `source`: `source`
 /// itself, and the target's keyword table `target_table`, which reads it under the name the
 /// conversion writes it as ([`written_as`]). The target reads 2020-12's `prefixItems` as an
@@ -904,6 +922,18 @@ impl<'a> Converter<'a> {
             return false;
         }
 
+        // Draft 4's `integer` is lexical: it rejects `1.0`, which a numeric `integer` (drafts 6
+        // and 7) accepts, and no keyword there tells the two apart.
+        if dialect.integer_semantics == IntegerSemantics::Lexical
+            && self
+                .target_table
+                .is_some_and(|table: Dialect| table.integer_semantics == IntegerSemantics::Numeric)
+            && lexical_integer_only(map.get("type"))
+        {
+            self.report("type", at);
+            reported.insert("type".to_string());
+        }
+
         // Definitions live in `definitions` before 2019-09 (refs to them were rewritten before
         // the walk, see `super::ref_tails`).
         if is_draft_4_to_7
@@ -1396,8 +1426,8 @@ struct Parent {
 
 /// Pushes the schemas `map`'s keywords hold, per the source's keyword table, then the target's
 /// (the conversion writes `additionalItems`, which 2020-12 lacks). Each pushed schema gets an
-/// entry of its own in `pointers`, below `parent`'s. The value of a keyword neither table
-/// defines goes to `unknown` (an object, an array, or a boolean a ref may name: nothing else
+/// entry of its own in `pointers`, below `parent`'s. The value of a keyword the document reads
+/// as unknown ([`document_data`]) goes to `unknown` (an object, an array, or a boolean a ref may name: nothing else
 /// is a schema); inside an entered unknown keyword, that of every keyword the registry reads as
 /// unknown there ([`entered_data`]) is pushed to be classified instead.
 fn push_subschemas<'a>(
@@ -1424,8 +1454,7 @@ fn push_subschemas<'a>(
             let defined: bool = if in_unknown {
                 entered_data(target, source, key)
             } else {
-                table.keyword(key).is_some()
-                    || target_table.is_some_and(|table: Dialect| table.keyword(key).is_some())
+                document_data(target, target_table, source, key)
             };
             if !defined && matches!(value, Value::Object(_) | Value::Array(_) | Value::Bool(_)) {
                 let here: usize = child(at, key);
@@ -1496,6 +1525,20 @@ fn push_subschemas<'a>(
                 region: Region::of_schema(in_unknown),
             });
         }
+    }
+}
+
+/// Whether the `type` value `ty` holds `integer` and not `number`, so that a lexical `integer`
+/// rejects a number such as `1.0` that a numeric one accepts.
+fn lexical_integer_only(ty: Option<&Value>) -> bool {
+    let named = |ty: &Value, name: &str| -> bool { ty.as_str() == Some(name) };
+    match ty {
+        Some(Value::String(ty)) => ty == "integer",
+        Some(Value::Array(types)) => {
+            types.iter().any(|ty: &Value| named(ty, "integer"))
+                && !types.iter().any(|ty: &Value| named(ty, "number"))
+        }
+        _ => false,
     }
 }
 
@@ -2589,7 +2632,7 @@ mod tests {
     fn resource_in(draft: SpecVersion) -> Value {
         let mut resource: Value = match draft {
             SpecVersion::Draft04 => json!({
-                "definitions": {"D": {"type": "integer"}, "A": {"id": "#a", "type": "string"}},
+                "definitions": {"D": {"type": "number"}, "A": {"id": "#a", "type": "string"}},
                 "properties": {"p": {"$ref": "#/definitions/D"}},
                 "items": [{"type": "boolean"}],
                 "additionalItems": {"type": "null"}
@@ -2654,7 +2697,7 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "type": "number"
                         }
                     },
                     "id": "https://example.com/r.json",
@@ -2705,7 +2748,7 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "type": "number"
                         }
                     },
                     "items": [
@@ -2755,7 +2798,7 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "type": "number"
                         }
                     },
                     "items": [
@@ -2805,7 +2848,7 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "type": "number"
                         }
                     },
                     "items": [
@@ -2858,7 +2901,7 @@ mod tests {
                             "type": "string"
                         },
                         "D": {
-                            "type": "integer"
+                            "type": "number"
                         }
                     },
                     "items": [
@@ -4121,6 +4164,82 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// Draft 4's lexical `integer` rejects `1.0`, which the numeric `integer` of drafts 6 and 7
+    /// accepts, so an embedded draft-04 resource's `integer` cannot be written there, nested in a
+    /// `not` or among other types alike.
+    #[test]
+    fn a_lexical_integer_of_an_embedded_draft_04_resource_is_unrepresentable_in_drafts_6_and_7() {
+        let cases: [(Value, &str); 3] = [
+            (json!({"type": "integer"}), "/definitions/R"),
+            (json!({"not": {"type": "integer"}}), "/definitions/R/not"),
+            (json!({"type": ["integer", "string"]}), "/definitions/R"),
+        ];
+        let mut expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = Vec::new();
+        let mut actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = Vec::new();
+        for target in [TargetDialect::Draft06, TargetDialect::Draft07] {
+            for (keywords, pointer) in &cases {
+                expected.push(Err(vec![unrepresentable(target, "type", pointer)]));
+                actual.push(document(target, &embedded(SpecVersion::Draft04, keywords)));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
+
+    /// The model reads the embedded draft-04 resource's `integer` lexically: it rejects `1.0`,
+    /// which is why drafts 6 and 7 cannot write it.
+    #[test]
+    fn the_model_of_an_embedded_draft_04_integer_rejects_one_point_zero() {
+        let expected: Vec<bool> = vec![true, false, false];
+        let generated: super::super::GeneratedSchema = generated(
+            TargetDialect::Draft202012,
+            &json!({
+                "$defs": {"R": {
+                    "$schema": SpecVersion::Draft04.schema_uri(),
+                    "$id": "https://example.com/r.json",
+                    "type": "integer"
+                }},
+                "properties": {"p": {"$ref": "https://example.com/r.json"}}
+            }),
+        )
+        .expect("generated");
+        let model: crate::json_schema::Schema = crate::json_schema::Schema::try_from(
+            serde_json::to_value(generated.schema())
+                .expect("json")
+                .to_string()
+                .as_str(),
+        )
+        .expect("a schema");
+        let actual: Vec<bool> = [json!({"p": 1}), json!({"p": 1.0}), json!({"p": "s"})]
+            .iter()
+            .map(|instance: &Value| crate::validate(&model, instance).is_ok())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `number` beside the lexical `integer` accepts `1.0` in every draft, so the types carry
+    /// over as written; 2019-09 keeps the draft-04 resource as written.
+    #[test]
+    fn an_embedded_draft_04_integer_beside_number_or_kept_as_written_is_representable() {
+        let expected: Vec<bool> = vec![true; 3];
+        let actual: Vec<bool> = [
+            (
+                TargetDialect::Draft06,
+                json!({"type": ["integer", "number"]}),
+            ),
+            (
+                TargetDialect::Draft07,
+                json!({"type": ["integer", "number"]}),
+            ),
+            (TargetDialect::Draft201909, json!({"type": "integer"})),
+        ]
+        .iter()
+        .map(|(target, keywords): &(TargetDialect, Value)| {
+            document(*target, &embedded(SpecVersion::Draft04, keywords)).is_ok()
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
     /// An annotation asserts nothing in either draft, so it carries over.
     #[test]
     fn an_annotation_draft_06_lacks_passes_through_to_draft_07() {
@@ -4683,7 +4802,8 @@ mod tests {
     }
 
     /// A `$id` in draft 4 names nothing, so `z` opens no resource: its `$schema` is read in draft
-    /// 4, and drafts 6 and 7 can write neither it nor the `$id`, which they would read.
+    /// 4, and drafts 6 and 7 can write neither it nor the `$id`, which they would read, nor the
+    /// lexical `integer` of `Y`, read in draft 4 too.
     #[test]
     fn a_dollar_id_inside_a_nested_draft_04_resource_opens_no_resource_in_drafts_6_and_7() {
         let body: Value = nested_draft_04_resource_body("$id");
@@ -4695,6 +4815,7 @@ mod tests {
                 Err(vec![
                     unrepresentable(*target, "$schema", pointer),
                     unrepresentable(*target, "$id", pointer),
+                    unrepresentable(*target, "type", &format!("{pointer}/$defs/Y")),
                 ])
             })
             .collect();

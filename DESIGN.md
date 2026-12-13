@@ -3699,12 +3699,18 @@ as a separate document.
   that names the resource of a dropped `$id` is a `RefToIgnoredId` error instead of a dangling ref. It skips
   the definitions `inline_subschema` hoisted (read already, and a 2020-12 standalone's `$id` there is kept on
   purpose) and keeps the identifier the generator declares itself: the top of a resource body, of the root
-  resource and of an anchor's definition (`resource_subschema` with a fragment-only `id`). It also keeps the
-  `$id` of a schema naming its own `$schema`, though drafts 4-7 ignore that sibling of `$ref` too: the
-  converter reads such a schema as an embedded resource and wraps its `$ref`, which embedded 2019-09 resources
-  (whose `$ref` siblings apply) and draft-07 resources with their own definitions rely on. So a `$ref` there
-  that points outside the resource still dangles (goddtriffin/json-schema-rs#719). 2019-09 and later are
-  unchanged.
+  resource and of an anchor's definition (`resource_subschema` with a fragment-only `id`). A schema naming its
+  own `$schema` is read by the converter as an embedded resource, which wraps its `$ref`. It keeps its `$id`
+  when that `$schema` names 2019-09 or later (or an unknown draft), whose `$ref` siblings apply, or when its
+  `$ref` resolves inside the resource (fragment-only or naming the `$id`'s URI, with an empty fragment, a
+  pointer the schema holds, or a plain name the resource declares in its draft's own identifier keyword,
+  outside its nested resources; drafts 4-7 have no `$anchor`), as draft-07 resources with their own
+  definitions do. Else its `$schema` names a draft 4-7 that ignores both siblings, so the `$id` and the
+  `$schema` are dropped together and the `$ref` resolves against the base around it; a `$ref` to that `$id`
+  is a `RefToIgnoredId` error. A relative `$id` inside a dropped one was resolved against it, so once it is
+  dropped that resource sits elsewhere: a `$ref` to where it was is a `RefToIgnoredId` error too, as for
+  any dropped `$id`. Rejected: keeping the `$id` for it (its draft ignores that `$id`, so the document would
+  read differently). 2019-09 and later are unchanged.
   Rejected: tracking which nodes are hand-written (every builder would need it, for the same answer).
 - **A standalone's own `$schema` decides how its keywords read.** `inline_subschema` drops a non-resource
   standalone's `$schema`, so its keywords would be re-read as 2020-12 (a draft-07 array `items`, a 2019-09
@@ -3929,6 +3935,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with an `enum` present, the value if a member, else `{"not": {}}` | draft 4's metaschema requires a non-empty `enum` |
 | numeric `exclusiveMinimum` / `exclusiveMaximum` | draft 4, OpenAPI 3.0 | boolean modifier on `minimum` / `maximum` | keeps the tighter of the two bounds, the exclusive one on a tie |
 | `type` `integer` | draft 4 | `number` with `multipleOf: 1` (the least common multiple with a `multipleOf` there; a whole one with no exact least common multiple stays; else `{"multipleOf": 1}` in `allOf`); dropped beside `number` | draft 4's [integer](#integer) is lexical, so `1.0` would stop matching; a whole `multipleOf` applies only to numbers, as `integer` does. A malformed `allOf` and `multipleOf` leave no place: error |
+| `type` `integer` of a draft-04 resource | drafts 6-7 | `UnrepresentableKeyword`, unless `number` is beside it | draft 4's [integer](#integer) is lexical and rejects `1.0`; the numeric `integer` of drafts 6-7 accepts it, and no keyword there tells the two apart |
 | `dependentRequired` / `dependentSchemas` | before 2019-09 | `dependencies`; a property in both becomes an `allOf` of `{"required"}` and the schema | not an object: error (nothing to move) |
 | `examples` | OpenAPI 3.0 | one `example` | several: error |
 | any other keyword the target lacks | all | `UnrepresentableKeyword` | see *Errors, never approximations* |
@@ -3941,20 +3948,21 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
   draft-04 resource kept as written keeps its `integer`.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
-  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4) is
-  converted from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as
-  written and convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule
-  reads the source draft: keywords move only where the source defines them, siblings are wrapped only where
-  the source evaluates them. A draft-4 resource's boolean bounds are numeric in the model (the parser
-  rewrites them) and come back as booleans when kept as written; inside it a draft-4 `id` names a resource
-  and a `$id` names nothing, so on drafts 6-7 each `id` is spelled `$id` and a stray `$id` is an error. Before
+  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4) is converted
+  from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
+  convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule reads the source
+  draft: keywords move only where the source defines them, siblings are wrapped only where the source
+  evaluates them. A draft-4 resource's boolean bounds are numeric in the model (the parser rewrites them) and
+  come back as booleans when kept as written; its lexical `integer` (alone, or in a `type` list without
+  `number`) has no spelling on drafts 6-7 and is an error there; inside it a draft-4 `id` names a resource and
+  a `$id` names nothing, so on drafts 6-7 each `id` is spelled `$id` and a stray `$id` is an error. Before
   2019-09 a `$ref` hides the `$id` beside it, so a resource whose root is a `$ref` is wrapped when the source
-  evaluates siblings, or when nothing beside it asserts; else `$ref` is an error. A keyword the source
-  ignores but the target would evaluate (`if` from draft 6 to 7, `const` from 4 to 6, content keywords from 4
-  or 6 to 7) is an error, and so are draft 7's asserting content keywords on drafts 4 and 6. A 2020-12 or
-  OpenAPI 3.1 target writes the model as is, except that an embedded draft-4 resource's bounds are written
-  back as booleans in the JSON beside the model (its `$schema` reads them as draft 4 there too); the model
-  keeps them numeric.
+  evaluates siblings, or when nothing beside it asserts; else `$ref` is an error. A keyword the source ignores
+  but the target would evaluate (`if` from draft 6 to 7, `const` from 4 to 6, content keywords from 4 or 6 to
+  7) is an error, and so are draft 7's asserting content keywords on drafts 4 and 6. A 2020-12 or OpenAPI 3.1
+  target writes the model as is, except that an embedded draft-4 resource's bounds are written back as
+  booleans in the JSON beside the model (its `$schema` reads them as draft 4 there too); the model keeps them
+  numeric.
 - **Refs follow the schemas the conversion moves.** Renames along a pointer (`$defs`, `prefixItems`,
   `items`, `dependent*`) would leave `#/properties/x/$defs/Y` dangling, so `ref_tails.rs` maps each
   fragment ref token by token by what the token is at that spot (keyword, entry name, index), reading each
@@ -3982,9 +3990,11 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   2019-09, one schema or a list, so a `prefixItems` written as one schema (invalid 2020-12, no schema to the
   model) is walked too; the converter and the ref-tail walk share this reading (`subschema_position`). So refs in
   OpenAPI 3.0's `example` are rewritten, which changes data in the 3.0 document but no verdict, and the model
-  needs it. A `$ref` in data (`default`, an `x-` value no ref enters) stays as written. Rejected: rewriting
-  every `$ref` under every unknown keyword (rewrites data); generating the standalone at the root (no
-  inlining).
+  needs it. A keyword is data or unknown by the document's reading: one the model defines but the target lacks is
+  unknown there, so on draft 4 the model's `examples` is entered and its refs rewritten like any unknown
+  keyword's, in the converted document and when inlined. A `$ref` in data (`default`, an `x-` value no ref
+  enters) stays as written. Rejected: rewriting every `$ref` under every unknown keyword (rewrites data);
+  generating the standalone at the root (no inlining).
 
 #### Errors, never approximations
 

@@ -20,7 +20,7 @@
 //! [`super::ReverseCodeGenError::UnrepresentableKeyword`], so no document is produced.
 
 use super::REFERENCE_KEYWORDS;
-use super::dialect::{Source, entered_data, holds_list, subschema_position};
+use super::dialect::{Source, document_data, entered_data, holds_list, subschema_position};
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
@@ -451,12 +451,10 @@ impl<'d> Document<'d> {
         tokens
     }
 
-    /// Whether `key` is a keyword of `source`'s dialect or of the target's.
+    /// Whether the document reads `key`, a keyword of a schema written in `source` that holds
+    /// no subschemas, as data ([`document_data`]).
     fn defines(&self, source: Source, key: &str) -> bool {
-        source.dialect.keyword(key).is_some()
-            || self
-                .target_table
-                .is_some_and(|table: Dialect| table.keyword(key).is_some())
+        document_data(self.target, self.target_table, source, key)
     }
 
     /// Maps each ref with a base URI in `walk` that resolves to a resource of this document,
