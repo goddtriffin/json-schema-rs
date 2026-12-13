@@ -1593,7 +1593,15 @@ impl CompiledSchema {
         cx: &mut Context,
         evaluated: Option<&mut Evaluated>,
     ) -> bool {
-        let outer: Option<Box<MemberPositions>> = Self::set_positions_aside(at.instance, cx);
+        // Another object's member positions (an enclosing object's) are set aside while this
+        // instance is evaluated and put back after, so nested objects do not rebuild each other's.
+        let instance: usize = match at.instance.view() {
+            InstanceRef::Object(object) => std::ptr::from_ref(object).cast::<()>() as usize,
+            _ => 0,
+        };
+        let outer: Option<Box<MemberPositions>> = cx
+            .positions
+            .take_if(|positions| instance != 0 && positions.object != instance);
         let mut local: Evaluated = Evaluated::default();
         let valid: bool = self.keywords::<M, _>(node, at, cx, Some(&mut local));
         if outer.is_some() {
@@ -1648,8 +1656,8 @@ impl CompiledSchema {
 
     /// The member positions in `cx` when they are another object's than `instance`, taken out of
     /// it: an enclosing object's, put back once `instance` is evaluated, so nested objects do not
-    /// rebuild each other's.
-    #[inline]
+    /// rebuild each other's. Trace mode only; [`CompiledSchema::keywords_with_unevaluated`] does
+    /// the same inline.
     fn set_positions_aside<I: Instance>(
         instance: &I,
         cx: &mut Context,
