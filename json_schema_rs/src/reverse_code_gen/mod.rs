@@ -28306,6 +28306,69 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// A ref into a schema of several types (split into an `anyOf` of one branch per type on
+    /// `OpenAPI` 3.0) or into an `enum` member names the same schema it does in the standalone on
+    /// every target: no ref dangles, and the standalone, the model, the document and the
+    /// document read as `OpenAPI` 3.0 agree.
+    #[test]
+    fn a_ref_into_a_schema_of_several_types_or_an_enum_member_keeps_its_verdicts_on_every_target() {
+        let pointers: [&str; 6] = [
+            "#/$defs/G/const",
+            "#/$defs/G/properties/x",
+            "#/$defs/N/const",
+            "#/$defs/N/enum/1",
+            "#/$defs/H/enum/0",
+            "#/$defs/G/properties/x/not/not",
+        ];
+        let instances: [serde_json::Value; 2] =
+            [serde_json::json!({"p": "s"}), serde_json::json!({"p": 1})];
+        let expected: Vec<Vec<InlinedOutcome>> =
+            vec![agreeing_inlined_outcomes(&[true, false]); pointers.len()];
+        let actual: Vec<Vec<InlinedOutcome>> = pointers
+            .iter()
+            .map(|pointer: &&str| {
+                inlined_outcomes(
+                    &serde_json::json!({
+                        "$defs": {
+                            "A": {"type": "string"},
+                            "G": {
+                                "type": ["string", "number"],
+                                "const": {"$ref": "#/$defs/A"},
+                                "properties": {"x": {"not": {"not": {"$ref": "#/$defs/A"}}}}
+                            },
+                            "N": {
+                                "type": ["string", "null", "number"],
+                                "const": {"$ref": "#/$defs/A"},
+                                "enum": [1, {"$ref": "#/$defs/A"}],
+                                "allOf": [{"minLength": 0}]
+                            },
+                            "H": {"enum": [{"$ref": "#/$defs/A"}]}
+                        },
+                        "properties": {"p": {"$ref": pointer}}
+                    }),
+                    &instances,
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref into a root of several types names its first branch on `OpenAPI` 3.0, and every
+    /// reading agrees with the standalone.
+    #[test]
+    fn a_ref_into_a_root_of_several_types_keeps_its_verdicts_on_every_target() {
+        let expected: Vec<InlinedOutcome> = agreeing_inlined_outcomes(&[true, false]);
+        let actual: Vec<InlinedOutcome> = inlined_outcomes(
+            &serde_json::json!({
+                "type": ["object", "string"],
+                "$defs": {"A": {"type": "string"}},
+                "properties": {"q": {"$ref": "#/$defs/A"}, "p": {"$ref": "#/properties/q"}}
+            }),
+            &[serde_json::json!({"p": "s"}), serde_json::json!({"p": 1})],
+        );
+        assert_eq!(expected, actual);
+    }
+
     /// Only the value a ref names becomes a schema: on draft 7 the ref into `examples/0` follows
     /// `$defs` to `definitions` there, and the other entry of `examples`, `enum`, `const` and
     /// `default`, which no ref names, keep theirs as written, at the root and inlined.

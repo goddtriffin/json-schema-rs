@@ -1286,6 +1286,10 @@ impl<'a> Converter<'a> {
                 false
             }
             several => {
+                debug_assert!(
+                    splits_types(map),
+                    "`super::ref_tails` maps refs into the split"
+                );
                 let branches: Vec<Value> = several
                     .iter()
                     .map(|ty| {
@@ -1308,6 +1312,21 @@ impl<'a> Converter<'a> {
 /// Whether `value` is an empty array (an `enum` with no member).
 fn is_empty_array(value: &Value) -> bool {
     value.as_array().is_some_and(Vec::is_empty)
+}
+
+/// Whether `OpenAPI` 3.0 splits `map` into an `anyOf` of one branch per type (see
+/// [`Converter::convert_type`]): its `type` array names two or more types besides `null`.
+/// Each branch is a copy of the other keywords, so a ref into `map` names branch 0 (see
+/// [`super::ref_tails`]).
+pub(super) fn splits_types(map: &Map<String, Value>) -> bool {
+    let Some(Value::Array(types)) = map.get("type") else {
+        return false;
+    };
+    types
+        .iter()
+        .filter(|ty: &&Value| ty.as_str().is_some_and(|ty: &str| ty != "null"))
+        .nth(1)
+        .is_some()
 }
 
 /// Whether a `const` in `map` goes into its `allOf` on draft 4 and `OpenAPI` 3.0: beside an
@@ -2112,6 +2131,16 @@ mod tests {
             TargetDialect::Draft04,
             json!({"const": 2, "enum": [1, 2], "allOf": {}}),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// Without `const`, a malformed `allOf` beside an `enum` needs no place: nothing is reported.
+    #[test]
+    fn an_enum_beside_a_malformed_all_of_without_const_is_kept_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Ok(json!({"enum": [1], "allOf": {}}));
+        let actual: Result<Value, Vec<ReverseCodeGenError>> =
+            converted(TargetDialect::Draft04, json!({"enum": [1], "allOf": {}}));
         assert_eq!(expected, actual);
     }
 

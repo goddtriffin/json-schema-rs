@@ -338,7 +338,13 @@ validation and codegen then see only JSON Schema.
   (`definitions` for 3.0, `$defs` for 3.1+), so each becomes a type named by its key, the same as a
   definitions bundle. A `#/components/schemas/...` `$ref` is rewritten to the container; other refs are
   kept. The rewrite walks only the draft's subschema positions, so a `const`, `enum` or `example` holding
-  a `$ref`-shaped value is untouched. Rewriting before parsing (instead of keeping `components` in place)
+  a `$ref`-shaped value is untouched, unless a `$ref` names that value (`#/components/schemas/E/enum/0`):
+  the registry reads a ref's target as a schema, so the named value is rewritten as one (its refs follow the
+  container, its `nullable` applies), and only that value, once, with the values its own refs name. Rejected:
+  leaving it as written (its ref to `#/components/schemas` then dangles, `UnresolvableRef`) and resolving
+  such refs through the old locations in the registry (a special case there, and the named value would still
+  miss its `nullable`). The same choice as the reverse codegen's (*A value a ref names inside a data keyword
+  is a schema*). Rewriting before parsing (instead of keeping `components` in place)
   is what lets refs carry the component's key as the type name.
 - **Component names.** A component keeps its key as its type name, also beside the root: a component `Root`
   stays `Root` and the empty root of a document without `openapi_schema` takes `Root0`
@@ -3970,7 +3976,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `dependentRequired` / `dependentSchemas` | before 2019-09 | `dependencies`; a property in both becomes an `allOf` of `{"required"}` and the schema | not an object: error (nothing to move) |
 | `examples` | OpenAPI 3.0 | one `example` | several: error |
 | any other keyword the target lacks | all | `UnrepresentableKeyword` | see *Errors, never approximations* |
-| `type` with `null` | OpenAPI 3.0 | `nullable: true` beside the one other type; several types become an `anyOf` of one single-type schema each, carrying every other keyword; `null` alone is `{"nullable": true, "enum": [null]}` (the 3.0.3 idiom); beside an `enum` with another member, the `enum` and a `not` stay and the idiom goes last in `allOf` (a malformed `allOf`: error) | exact: each keyword ignores instances of other types; the `enum` keeps its members, so a ref into it names the same value |
+| `type` with `null` | OpenAPI 3.0 | `nullable: true` beside the one other type; several types become an `anyOf` of one single-type schema each, carrying every other keyword; `null` alone is `{"nullable": true, "enum": [null]}` (the 3.0.3 idiom); beside an `enum` with another member, the `enum` and a `not` stay and the idiom goes last in `allOf` (a malformed `allOf`: error) | exact: each keyword ignores instances of other types; the `enum` keeps its members, so a ref into it names the same value; the branches are copies, so a ref into the split schema names branch 0 (`G/properties/x` → `G/anyOf/0/properties/x`, `G/const` → `G/anyOf/0/enum/0`) |
 | boolean subschemas | draft 4, OpenAPI 3.0 | `{}` / `{"not": {}}` | except where `additionalProperties` / `additionalItems` take a boolean |
 
 - **Draft 4 gets a whole `number`, not `integer`.** The document must give the model's verdicts, and the
@@ -4038,7 +4044,11 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   ref through a `$defs` inside it follows it as written, and a `$anchor` inside it names nothing below
   2019-09, so a ref to its name is `RefToInertAnchor`. On draft 4 and OpenAPI 3.0, `const` is a one-value
   `enum`, so a ref to `const` names `enum/0`, or `allOf/i/enum/0` beside a non-empty `enum`, which keeps its
-  members so a ref into it is unchanged. Rejected: narrowing the `enum` to the value (a ref to `enum/1`
+  members so a ref into it is unchanged. OpenAPI 3.0 splits a schema of several types into an `anyOf` of
+  copies, one per type (each keyword ignores the other types), so a ref into it names the same keyword in
+  branch 0 (`dialect::splits_types`, shared by the converter and the ref-tail walk); on OpenAPI 3.0 every
+  pointer is followed, since a split can sit anywhere along it. Rejected: reporting a ref into a split schema
+  (branch 0 is exact), and a branch per type picked by the named value (the copies are equal). Rejected: narrowing the `enum` to the value (a ref to `enum/1`
   would dangle or name another value) and reporting `const` beside `enum` as an error (both are common).
   Rejected: copying the named value
   into a new definition and pointing the ref there (changes the data the user wrote, and a ref from outside

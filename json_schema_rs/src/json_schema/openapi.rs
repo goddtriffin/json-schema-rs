@@ -1161,15 +1161,146 @@ impl Rewrite {
     /// (`#/components/parameters/P/schema`) is an [`OpenApiError::UnsupportedReference`]: only
     /// `components/schemas` is kept. A document a `$ref` loaded keeps its layout
     /// ([`LOADED_CONTAINER`]), so there such a `$ref` stays as written and resolves in place.
+    ///
+    /// A value a `$ref` names where no subschema position holds it (an `enum` member, a
+    /// `default`, a value under an unknown keyword) is a schema too: the registry reads a ref's
+    /// target as one. Each is rewritten the same way, once, with the refs it adds.
     fn schemas(&self, schemas: &mut Map<String, Value>) -> Result<(), OpenApiError> {
         let dialect: Dialect = Dialect::for_spec_version(self.schema_object.spec_version());
-        let id_keyword: &'static str = dialect.id_keyword();
         // The base URIs met so far (each nested `$id` adds one); each node carries its index.
         let mut bases: Vec<Uri> = self.document_uri.iter().cloned().collect();
         let start: Option<usize> = self.document_uri.as_ref().map(|_| 0);
-        let mut stack: Vec<(&mut Value, Option<usize>)> =
+        // The fragments the `$ref`s name in `components/schemas`, as written.
+        let mut named: Vec<String> = Vec::new();
+        let stack: Vec<(&mut Value, Option<usize>)> =
             schemas.values_mut().map(|schema| (schema, start)).collect();
-        while let Some((node, mut base)) = stack.pop() {
+        self.rewrite_schemas(stack, dialect, &mut bases, &mut named)?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(fragment) = named.pop() {
+            if !seen.insert(fragment.clone()) {
+                continue;
+            }
+            let Some((name, pointer, base)) =
+                self.named_value(schemas, dialect, &fragment, &mut bases, start)
+            else {
+                continue;
+            };
+            if let Some(value) = schemas
+                .get_mut(&name)
+                .and_then(|schema: &mut Value| schema.pointer_mut(&pointer))
+            {
+                self.rewrite_schemas(vec![(value, base)], dialect, &mut bases, &mut named)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The base below `map` (a schema at `base`): its `$id`'s (draft 4: `id`, ignored beside
+    /// `$ref`, as every sibling is), added to `bases`, else `base`.
+    fn base_of(
+        &self,
+        map: &Map<String, Value>,
+        id_keyword: &str,
+        base: Option<usize>,
+        bases: &mut Vec<Uri>,
+    ) -> Option<usize> {
+        let ignores_id: bool =
+            self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
+        if let (Some(index), Some(Value::String(id)), false) =
+            (base, map.get(id_keyword), ignores_id)
+            && let Ok(uri) = resolve_uri(&bases[index], id)
+        {
+            bases.push(uri);
+            return Some(bases.len() - 1);
+        }
+        base
+    }
+
+    /// Where the `#/components/schemas` fragment `fragment` names a value no subschema position
+    /// holds, as the component's name, the JSON Pointer of the value in it and the base of the
+    /// schema holding it: the pointer is followed through the subschema positions of the
+    /// draft until a token is no subschema keyword. `None` when it stays at subschema positions
+    /// (walked already), names no object (no schema to rewrite) or does not resolve.
+    fn named_value(
+        &self,
+        schemas: &Map<String, Value>,
+        dialect: Dialect,
+        fragment: &str,
+        bases: &mut Vec<Uri>,
+        start: Option<usize>,
+    ) -> Option<(String, String, Option<usize>)> {
+        let pointer: std::borrow::Cow<'_, str> = fragment_to_pointer(
+            fragment
+                .strip_prefix(COMPONENTS_SCHEMAS)?
+                .strip_prefix('/')?,
+        )?;
+        let tokens: Vec<String> = pointer
+            .split('/')
+            .map(decode_token)
+            .collect::<Result<Vec<String>, _>>()
+            .ok()?;
+        let (name, rest) = tokens.split_first()?;
+        let mut node: &Value = schemas.get(name)?;
+        let mut base: Option<usize> = start;
+        let mut at: usize = 0;
+        while at < rest.len() {
+            let map: &Map<String, Value> = node.as_object()?;
+            base = self.base_of(map, dialect.id_keyword(), base, bases);
+            let token: &str = rest[at].as_str();
+            let child: &Value = map.get(token)?;
+            let key: Option<&str> = rest.get(at + 1).map(String::as_str);
+            // As [`Rewrite::rewrite_schemas`] walks them.
+            let next: Option<&Value> =
+                match (dialect.keyword(token).and_then(|k| k.subschemas), child) {
+                    (
+                        Some(SubschemaPosition::Array | SubschemaPosition::SingleOrArray),
+                        Value::Array(items),
+                    ) => {
+                        at += 1;
+                        Some(items.get(key?.parse::<usize>().ok()?)?)
+                    }
+                    (Some(SubschemaPosition::Map), Value::Object(entries)) => {
+                        at += 1;
+                        Some(entries.get(key?)?)
+                    }
+                    (Some(SubschemaPosition::Single | SubschemaPosition::SingleOrArray), child) => {
+                        Some(child)
+                    }
+                    _ => None,
+                };
+            let Some(next) = next else {
+                let mut pointer: String = String::new();
+                for token in rest {
+                    pointer.push('/');
+                    pointer.push_str(&token.replace('~', "~0").replace('/', "~1"));
+                }
+                let named: &Value =
+                    rest[at..]
+                        .iter()
+                        .try_fold(node, |value, token| match value {
+                            Value::Object(map) => map.get(token.as_str()),
+                            Value::Array(items) => items.get(token.parse::<usize>().ok()?),
+                            _ => None,
+                        })?;
+                return named.is_object().then(|| (name.clone(), pointer, base));
+            };
+            node = next;
+            at += 1;
+        }
+        None
+    }
+
+    /// Rewrites each schema of `stack` and the schemas below it (see [`Rewrite::schemas`]),
+    /// adding to `named` each `#/components/schemas` fragment a `$ref` there names.
+    fn rewrite_schemas(
+        &self,
+        mut stack: Vec<(&mut Value, Option<usize>)>,
+        dialect: Dialect,
+        bases: &mut Vec<Uri>,
+        named: &mut Vec<String>,
+    ) -> Result<(), OpenApiError> {
+        let id_keyword: &'static str = dialect.id_keyword();
+        while let Some((node, base)) = stack.pop() {
             let Value::Object(map) = node else {
                 continue;
             };
@@ -1187,22 +1318,14 @@ impl Rewrite {
             {
                 *uri = DRAFT_2020_12_URI.to_string();
             }
-            // Draft 4 ignores an `id` beside `$ref`, as it ignores every sibling.
-            let ignores_id: bool =
-                self.schema_object == SchemaObject::Draft04 && map.contains_key("$ref");
-            if let (Some(index), Some(Value::String(id)), false) =
-                (base, map.get(id_keyword), ignores_id)
-                && let Ok(uri) = resolve_uri(&bases[index], id)
-            {
-                bases.push(uri);
-                base = Some(bases.len() - 1);
-            }
+            let base: Option<usize> = self.base_of(map, id_keyword, base, bases);
             let base_uri: Option<&Uri> = base.map(|index| &bases[index]);
             if let Some(Value::String(reference)) = map.get_mut("$ref") {
                 let local: String = self.local_reference(reference, base_uri);
                 if let Some(rest) = local.strip_prefix(COMPONENTS_SCHEMAS)
                     && (rest.is_empty() || rest.starts_with('/'))
                 {
+                    named.push(local.clone());
                     *reference = format!("#/{}{rest}", self.container);
                 } else if let Some(rest) = local.strip_prefix(COMPONENTS)
                     && (rest.is_empty() || rest.starts_with('/'))
@@ -1867,6 +1990,72 @@ mod tests {
             "components": {"schemas": {"Pet": {"enum": [{"$ref": "#/components/schemas/Owner"}]}}},
         }))["definitions"]["Pet"]["enum"]
             .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// A value a ref names inside a data keyword is a schema (the registry reads a ref's target
+    /// as one): its refs follow the components, and its `nullable` applies.
+    #[test]
+    fn a_value_a_ref_names_inside_a_value_keyword_is_read_as_a_schema() {
+        let expected: Value = json!({
+            "enum": [
+                {"$ref": "#/definitions/Owner", "x": {"$ref": "#/components/schemas/Owner"}},
+                {"$ref": "#/components/schemas/Owner"}
+            ],
+            "const": {"type": ["string", "null"]},
+            "properties": {
+                "a": {"$ref": "#/definitions/Pet/enum/0"},
+                "b": {"$ref": "#/definitions/Pet/const"}
+            }
+        });
+        let actual: Value = convert(json!({
+            "openapi": "3.0.3",
+            "components": {"schemas": {
+                "Owner": {"type": "string"},
+                "Pet": {
+                    "enum": [
+                        {"$ref": "#/components/schemas/Owner", "x": {"$ref": "#/components/schemas/Owner"}},
+                        {"$ref": "#/components/schemas/Owner"}
+                    ],
+                    "const": {"type": "string", "nullable": true},
+                    "properties": {
+                        "a": {"$ref": "#/components/schemas/Pet/enum/0"},
+                        "b": {"$ref": "#/components/schemas/Pet/const"}
+                    }
+                }
+            }},
+        }))["definitions"]["Pet"]
+            .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref into an `enum` member that refs a component resolves, and validates the way the
+    /// member reads as a schema.
+    #[test]
+    fn a_ref_into_an_enum_member_that_refs_a_component_validates_through_it() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .openapi_schema("Root")
+            .build();
+        let schema: crate::Schema = crate::Schema::new_from_serde_value(
+            &json!({
+                "openapi": "3.0.3",
+                "info": {"title": "t", "version": "1"},
+                "paths": {},
+                "components": {"schemas": {
+                    "A": {"type": "string"},
+                    "E": {"enum": [{"$ref": "#/components/schemas/A"}]},
+                    "Root": {"properties": {"p": {"$ref": "#/components/schemas/E/enum/0"}}}
+                }}
+            }),
+            &settings,
+        )
+        .expect("an OpenAPI 3.0 document");
+        let expected: Vec<bool> = vec![true, false];
+        let actual: Vec<bool> = [json!({"p": "s"}), json!({"p": 1})]
+            .iter()
+            .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+            .collect();
         assert_eq!(expected, actual);
     }
 
