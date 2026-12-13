@@ -960,6 +960,15 @@ impl<'a> Converter<'a> {
             reported.insert("$defs".to_string());
         }
 
+        // Drafts 4 to 7 and `OpenAPI` 3.0 want at least one `enum` member. An empty one matches
+        // nothing: so does `{"not": {}}`. Before `const`, which then has no `enum` beside it.
+        if (is_draft_4_to_7 || is_openapi_30)
+            && defines("enum")
+            && map.get("enum").is_some_and(is_empty_array)
+        {
+            self.convert_empty_enum(map, at, &mut reported);
+        }
+
         // Before the `$ref` below joins the `allOf`, so a `const` written there keeps the index
         // `super::ref_tails` gives it.
         if written_as("const", dialect, target.spec_version()) == "enum" {
@@ -1098,7 +1107,10 @@ impl<'a> Converter<'a> {
         at: usize,
         reported: &mut BTreeSet<String>,
     ) {
-        let beside_enum: bool = map.contains_key("enum");
+        if !map.contains_key("const") {
+            return;
+        }
+        let beside_enum: bool = const_joins_all_of(map);
         if beside_enum && map.get("allOf").is_some_and(|all_of| !all_of.is_array()) {
             self.report("const", at);
             reported.insert("const".to_string());
@@ -1119,6 +1131,34 @@ impl<'a> Converter<'a> {
             .or_insert_with(|| Value::Array(Vec::new()))
         {
             items.push(Value::Object(entry));
+        }
+    }
+
+    /// An empty `enum`, which matches nothing, becomes `"not": {}`, or `{"not": {}}` last in
+    /// the `allOf` beside a `not` already there; a malformed `allOf` leaves no place, so `enum`
+    /// is reported.
+    fn convert_empty_enum(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        reported: &mut BTreeSet<String>,
+    ) {
+        if !map.contains_key("not") {
+            map.remove("enum");
+            map.insert("not".to_string(), Value::Object(Map::new()));
+            return;
+        }
+        let mut nothing: Map<String, Value> = Map::new();
+        nothing.insert("not".to_string(), Value::Object(Map::new()));
+        if let Value::Array(items) = map
+            .entry("allOf")
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            items.push(Value::Object(nothing));
+            map.remove("enum");
+        } else {
+            self.report("enum", at);
+            reported.insert("enum".to_string());
         }
     }
 
@@ -1205,21 +1245,33 @@ impl<'a> Converter<'a> {
         let others: Vec<&String> = types.iter().filter(|ty| *ty != "null").collect();
         match others.as_slice() {
             [] if nullable && matches!(map.get("enum"), None | Some(Value::Array(_))) => {
-                // The `OpenAPI` 3.0.3 idiom: `null` is the only member of the `enum`. Only
-                // `null` satisfies `type: null`, so an `enum` keeps just its null members; with
-                // none, nothing satisfies the schema, which is `{"not": {}}`.
-                map.remove("type");
-                let has_null: bool = match map.get("enum") {
-                    Some(Value::Array(members)) => members.iter().any(Value::is_null),
+                // The `OpenAPI` 3.0.3 idiom: `null` is the only member of the `enum`. An `enum`
+                // already there keeps its members, which a ref may name; one with a member
+                // other than `null` gets the idiom last in the `allOf` (both must hold, as
+                // `type` and `enum` must). A malformed `allOf` leaves no place, so `type` is
+                // reported.
+                let null_only: Value = Value::Array(vec![Value::Null]);
+                let only_null: bool = match map.get("enum") {
+                    Some(Value::Array(members)) => members.iter().all(Value::is_null),
                     _ => true,
                 };
-                if has_null {
-                    map.insert("nullable".to_string(), Value::Bool(true));
-                    map.insert("enum".to_string(), Value::Array(vec![Value::Null]));
-                } else {
-                    map.remove("enum");
-                    map.insert("not".to_string(), Value::Object(Map::new()));
+                if !only_null {
+                    let mut idiom: Map<String, Value> = Map::new();
+                    idiom.insert("nullable".to_string(), Value::Bool(true));
+                    idiom.insert("enum".to_string(), null_only.clone());
+                    if let Value::Array(items) = map
+                        .entry("allOf")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    {
+                        items.push(Value::Object(idiom));
+                    } else {
+                        self.report("type", at);
+                        return false;
+                    }
                 }
+                map.remove("type");
+                map.insert("nullable".to_string(), Value::Bool(true));
+                map.entry("enum").or_insert(null_only);
                 false
             }
             [] => {
@@ -1251,6 +1303,19 @@ impl<'a> Converter<'a> {
             }
         }
     }
+}
+
+/// Whether `value` is an empty array (an `enum` with no member).
+fn is_empty_array(value: &Value) -> bool {
+    value.as_array().is_some_and(Vec::is_empty)
+}
+
+/// Whether a `const` in `map` goes into its `allOf` on draft 4 and `OpenAPI` 3.0: beside an
+/// `enum` that keeps its members. An empty `enum` becomes `{"not": {}}` first (see
+/// [`Converter::convert_empty_enum`]), so `const` there is the `enum`.
+pub(super) fn const_joins_all_of(map: &Map<String, Value>) -> bool {
+    map.get("enum")
+        .is_some_and(|members: &Value| !is_empty_array(members))
 }
 
 /// Draft 4's `exclusiveMinimum` / `exclusiveMaximum` is a boolean that makes `minimum` /
@@ -2228,23 +2293,181 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// `type: null` beside an `enum` with another member keeps the `enum`'s members (a ref may
+    /// name one) and a `not` already there: the null-only idiom goes last in the `allOf`, with
+    /// or without `null` in the `enum`, and after an `allOf` entry already there.
     #[test]
-    fn a_type_of_only_null_beside_a_mixed_enum_keeps_only_the_null_member_in_openapi_30() {
+    fn a_type_of_only_null_beside_a_mixed_enum_keeps_it_and_adds_the_idiom_to_the_all_of_in_openapi_30()
+     {
+        let inputs: [Value; 4] = [
+            json!({"type": "null", "enum": [1, null, "a"]}),
+            json!({"type": "null", "enum": [1, "a"]}),
+            json!({"type": "null", "enum": [1, "a"], "not": {"type": "string"}}),
+            json!({"type": ["null"], "enum": [1, null], "allOf": [{"minimum": 0}]}),
+        ];
+        let idiom: Value = json!({"nullable": true, "enum": [null]});
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"nullable": true, "enum": [1, null, "a"], "allOf": [idiom]})),
+            Ok(json!({"nullable": true, "enum": [1, "a"], "allOf": [idiom]})),
+            Ok(json!({
+                "nullable": true,
+                "enum": [1, "a"],
+                "not": {"type": "string"},
+                "allOf": [idiom]
+            })),
+            Ok(json!({"nullable": true, "enum": [1, null], "allOf": [{"minimum": 0}, idiom]})),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = inputs
+            .iter()
+            .map(|input: &Value| converted(TargetDialect::OpenApi30, input.clone()))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A malformed `allOf` leaves no place for the null-only idiom: `type` is reported.
+    #[test]
+    fn a_type_of_only_null_beside_a_mixed_enum_and_a_malformed_all_of_is_unrepresentable_in_openapi_30()
+     {
         let expected: Result<Value, Vec<ReverseCodeGenError>> =
-            Ok(json!({"nullable": true, "enum": [null]}));
+            Err(vec![unrepresentable(TargetDialect::OpenApi30, "type", "")]);
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::OpenApi30,
-            json!({"type": "null", "enum": [1, null, "a"]}),
+            json!({"type": "null", "enum": [1, null], "allOf": {}}),
         );
         assert_eq!(expected, actual);
     }
 
+    /// An `enum` of only `null` (or none) is the idiom itself, with no `allOf` entry.
     #[test]
-    fn a_type_of_only_null_beside_an_enum_without_null_matches_nothing_in_openapi_30() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"not": {}}));
+    fn a_type_of_only_null_beside_only_null_members_is_the_idiom_in_openapi_30() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"nullable": true, "enum": [null, null]})),
+            Ok(json!({"nullable": true, "enum": [null], "not": {"type": "string"}})),
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            converted(
+                TargetDialect::OpenApi30,
+                json!({"type": "null", "enum": [null, null]}),
+            ),
+            converted(
+                TargetDialect::OpenApi30,
+                json!({"type": "null", "not": {"type": "string"}}),
+            ),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    /// An empty `enum` matches nothing; drafts 4 to 7 and `OpenAPI` 3.0 want a member, so it is
+    /// `"not": {}`, or `{"not": {}}` last in the `allOf` beside a `not`. A `const` beside it is
+    /// then the `enum` on draft 4 and `OpenAPI` 3.0. 2019-09 and 2020-12 keep it.
+    #[test]
+    fn an_empty_enum_is_not_anything_on_drafts_04_to_07_and_openapi_30() {
+        let inputs: [Value; 4] = [
+            json!({"enum": []}),
+            json!({"const": 1, "enum": []}),
+            json!({"enum": [], "not": {"type": "string"}}),
+            json!({"const": 1, "enum": [], "not": {"type": "string"}, "allOf": [{"minimum": 0}]}),
+        ];
+        let with_enum_const: [Value; 4] = [
+            json!({"not": {}}),
+            json!({"not": {}, "enum": [1]}),
+            json!({"not": {"type": "string"}, "allOf": [{"not": {}}]}),
+            json!({
+                "not": {"type": "string"},
+                "allOf": [{"minimum": 0}, {"not": {}}],
+                "enum": [1]
+            }),
+        ];
+        let with_const: [Value; 4] = [
+            json!({"not": {}}),
+            json!({"not": {}, "const": 1}),
+            json!({"not": {"type": "string"}, "allOf": [{"not": {}}]}),
+            json!({
+                "const": 1,
+                "not": {"type": "string"},
+                "allOf": [{"minimum": 0}, {"not": {}}]
+            }),
+        ];
+        let targets: [TargetDialect; 6] = [
+            TargetDialect::Draft04,
+            TargetDialect::OpenApi30,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+            TargetDialect::Draft201909,
+            TargetDialect::Draft202012,
+        ];
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .flat_map(|target: &TargetDialect| match target {
+                TargetDialect::Draft04 | TargetDialect::OpenApi30 => with_enum_const.to_vec(),
+                TargetDialect::Draft06 | TargetDialect::Draft07 => with_const.to_vec(),
+                _ => inputs.to_vec(),
+            })
+            .map(Ok)
+            .collect();
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> = targets
+            .iter()
+            .flat_map(|target: &TargetDialect| {
+                inputs
+                    .iter()
+                    .map(|input: &Value| converted(*target, input.clone()))
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A malformed `allOf` beside an empty `enum` and a `not` leaves no place: `enum` is
+    /// reported.
+    #[test]
+    fn an_empty_enum_beside_a_not_and_a_malformed_all_of_is_unrepresentable_in_draft_04() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> =
+            Err(vec![unrepresentable(TargetDialect::Draft04, "enum", "")]);
+        let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
+            TargetDialect::Draft04,
+            json!({"enum": [], "not": {"type": "string"}, "allOf": {}}),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref to `const` beside an empty `enum` names `enum/0` on draft 4 and `OpenAPI` 3.0.
+    #[test]
+    fn a_ref_to_const_beside_an_empty_enum_names_the_enum_on_draft_04_and_openapi_30() {
+        let expected: Vec<Result<Value, Vec<ReverseCodeGenError>>> = vec![
+            Ok(json!({"properties": {
+                "p": {"not": {}, "enum": [{"type": "string"}]},
+                "q": {"$ref": "#/properties/p/enum/0"}
+            }}));
+            2
+        ];
+        let actual: Vec<Result<Value, Vec<ReverseCodeGenError>>> =
+            [TargetDialect::Draft04, TargetDialect::OpenApi30]
+                .iter()
+                .map(|target: &TargetDialect| {
+                    converted(
+                        *target,
+                        json!({"properties": {
+                            "p": {"const": {"type": "string"}, "enum": []},
+                            "q": {"$ref": "#/properties/p/const"}
+                        }}),
+                    )
+                })
+                .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// A ref to `const` beside an `enum` names its `allOf` entry on `OpenAPI` 3.0 too.
+    #[test]
+    fn a_ref_to_const_beside_an_enum_names_the_all_of_entry_on_openapi_30() {
+        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({"properties": {
+            "p": {"enum": [1], "allOf": [{"minimum": 0}, {"enum": [{"type": "string"}]}]},
+            "q": {"$ref": "#/properties/p/allOf/1/enum/0"}
+        }}));
         let actual: Result<Value, Vec<ReverseCodeGenError>> = converted(
             TargetDialect::OpenApi30,
-            json!({"type": "null", "enum": [1, "a"]}),
+            json!({"properties": {
+                "p": {"const": {"type": "string"}, "enum": [1], "allOf": [{"minimum": 0}]},
+                "q": {"$ref": "#/properties/p/const"}
+            }}),
         );
         assert_eq!(expected, actual);
     }

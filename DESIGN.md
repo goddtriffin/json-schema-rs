@@ -3956,14 +3956,15 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `$anchor` | drafts 4-7 | fragment of `$id` / `id` | an `$anchor` beside a fragment id of another name is an error |
 | `$id` | draft 4 | `id` | |
 | `prefixItems` / `items` | 2019-09, drafts 4-7 | array `items` / `additionalItems` | `prefixItems` beside an `additionalItems` (no 2020-12 keyword) is an error, since the rename would take its place; OpenAPI 3.0 has no array `items` |
-| `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with an `enum` present, `{"enum": [value]}` last in `allOf`, ahead of a wrapped `$ref` (a malformed `allOf`: error) | the `enum` keeps its members, so a ref into it names the same value; draft 4's metaschema requires a non-empty `enum` |
+| empty `enum` | drafts 4-7, OpenAPI 3.0 | `"not": {}`, or `{"not": {}}` last in `allOf` beside a `not` (a malformed `allOf`: error) | their metaschemas require an `enum` member; both match nothing. Runs before `const`, which then has no `enum` beside it |
+| `const` | draft 4, OpenAPI 3.0 | one-value `enum`; with a non-empty `enum` present, `{"enum": [value]}` last in `allOf`, ahead of a wrapped `$ref` (a malformed `allOf`: error) | the `enum` keeps its members, so a ref into it names the same value; draft 4's metaschema requires a non-empty `enum` |
 | numeric `exclusiveMinimum` / `exclusiveMaximum` | draft 4, OpenAPI 3.0 | boolean modifier on `minimum` / `maximum` | keeps the tighter of the two bounds, the exclusive one on a tie |
 | `type` `integer` | draft 4 | `number` with `multipleOf: 1` (the least common multiple with a `multipleOf` there; a whole one with no exact least common multiple stays; else `{"multipleOf": 1}` in `allOf`); dropped beside `number` | draft 4's [integer](#integer) is lexical, so `1.0` would stop matching; a whole `multipleOf` applies only to numbers, as `integer` does. A malformed `allOf` and `multipleOf` leave no place: error |
 | `type` `integer` of a draft-04 resource | drafts 6-7 | `UnrepresentableKeyword`, unless `number` is beside it | draft 4's [integer](#integer) is lexical and rejects `1.0`; the numeric `integer` of drafts 6-7 accepts it, and no keyword there tells the two apart |
 | `dependentRequired` / `dependentSchemas` | before 2019-09 | `dependencies`; a property in both becomes an `allOf` of `{"required"}` and the schema | not an object: error (nothing to move) |
 | `examples` | OpenAPI 3.0 | one `example` | several: error |
 | any other keyword the target lacks | all | `UnrepresentableKeyword` | see *Errors, never approximations* |
-| `type` with `null` | OpenAPI 3.0 | `nullable: true` beside the one other type; several types become an `anyOf` of one single-type schema each, carrying every other keyword; `null` alone is `{"nullable": true, "enum": [null]}` (the 3.0.3 idiom) | exact: each keyword ignores instances of other types; with an `enum` lacking `null`, a `null`-only type is `{"not": {}}` |
+| `type` with `null` | OpenAPI 3.0 | `nullable: true` beside the one other type; several types become an `anyOf` of one single-type schema each, carrying every other keyword; `null` alone is `{"nullable": true, "enum": [null]}` (the 3.0.3 idiom); beside an `enum` with another member, the `enum` and a `not` stay and the idiom goes last in `allOf` (a malformed `allOf`: error) | exact: each keyword ignores instances of other types; the `enum` keeps its members, so a ref into it names the same value |
 | boolean subschemas | draft 4, OpenAPI 3.0 | `{}` / `{"not": {}}` | except where `additionalProperties` / `additionalItems` take a boolean |
 
 - **Draft 4 gets a whole `number`, not `integer`.** The document must give the model's verdicts, and the
@@ -4030,7 +4031,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   both walks, so a value a ref names there is entered too. The converter leaves a named value as written: a
   ref through a `$defs` inside it follows it as written, and a `$anchor` inside it names nothing below
   2019-09, so a ref to its name is `RefToInertAnchor`. On draft 4 and OpenAPI 3.0, `const` is a one-value
-  `enum`, so a ref to `const` names `enum/0`, or `allOf/i/enum/0` beside an `enum`, which keeps its
+  `enum`, so a ref to `const` names `enum/0`, or `allOf/i/enum/0` beside a non-empty `enum`, which keeps its
   members so a ref into it is unchanged. Rejected: narrowing the `enum` to the value (a ref to `enum/1`
   would dangle or name another value) and reporting `const` beside `enum` as an error (both are common).
   Rejected: copying the named value
