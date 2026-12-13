@@ -23,8 +23,23 @@ enum Doc {
     Record(Members),
 }
 
+/// An object's members; with `copies`, [`InstanceObject::get`] gives a copy of each value
+/// rather than the member [`InstanceObject::iter`] gives, which turns off `properties`'s lookup
+/// of member positions by value address (see [`walked_doc`]).
 #[derive(Debug)]
-struct Members(Vec<(String, Doc)>);
+struct Members {
+    members: Vec<(String, Doc)>,
+    copies: Option<Vec<Doc>>,
+}
+
+impl Members {
+    fn new(members: Vec<(String, Doc)>) -> Members {
+        Members {
+            members,
+            copies: None,
+        }
+    }
+}
 
 impl Instance for Doc {
     type Object = Members;
@@ -43,21 +58,24 @@ impl Instance for Doc {
 
 impl InstanceObject<Doc> for Members {
     fn len(&self) -> usize {
-        self.0.len()
+        self.members.len()
     }
 
     fn get(&self, name: &str) -> Option<&Doc> {
-        self.0
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
+        let at: usize = self.members.iter().position(|(key, _)| key == name)?;
+        Some(match &self.copies {
+            Some(copies) => &copies[at],
+            None => &self.members[at].1,
+        })
     }
 
     fn iter<'a>(&'a self) -> impl Iterator<Item = (&'a str, &'a Doc)>
     where
         Doc: 'a,
     {
-        self.0.iter().map(|(key, value)| (key.as_str(), value))
+        self.members
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
     }
 }
 
@@ -70,13 +88,31 @@ fn doc(value: &Value) -> Doc {
         Value::Number(n) => Doc::Number(n.clone()),
         Value::String(s) => Doc::Text(s.clone()),
         Value::Array(items) => Doc::List(items.iter().map(doc).collect()),
-        Value::Object(object) => Doc::Record(Members(
+        Value::Object(object) => Doc::Record(Members::new(
             object
                 .iter()
                 .rev()
                 .map(|(key, value)| (key.clone(), doc(value)))
                 .collect(),
         )),
+    }
+}
+
+/// [`doc`] with every object's `get` giving copies (see [`Members`]): `properties` under
+/// annotations cannot place a looked-up value among the members, so it always walks the object.
+/// The oracle for the member lookup's thresholds.
+fn walked_doc(value: &Value) -> Doc {
+    match value {
+        Value::Array(items) => Doc::List(items.iter().map(walked_doc).collect()),
+        Value::Object(object) => Doc::Record(Members {
+            members: object
+                .iter()
+                .rev()
+                .map(|(key, value)| (key.clone(), walked_doc(value)))
+                .collect(),
+            copies: Some(object.values().rev().map(walked_doc).collect()),
+        }),
+        _ => doc(value),
     }
 }
 
@@ -471,4 +507,200 @@ fn wide_object_annotations_name_each_branch_member_and_the_unevaluated_rest() {
         named("/unevaluatedProperties"),
     ];
     assert_eq!(expected, actual);
+}
+
+/// How many member indexes `run` built.
+fn member_indexes(run: impl FnOnce()) -> usize {
+    let before: usize = super::eval::MEMBER_INDEXES.with(std::cell::Cell::get);
+    run();
+    super::eval::MEMBER_INDEXES.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn duplicate_member_names_are_each_evaluated_on_a_wide_object() {
+    // `get` gives the first `a` only; each `a` is evaluated all the same, as the walk of a small
+    // object evaluates it, so the second is not left to `unevaluatedProperties`.
+    let schema: Value = json!({"allOf": [
+        {"properties": {"p000": true}},
+        {"properties": {"p001": true}},
+        {"properties": {"p002": true}},
+        {"properties": {"a": true}}
+    ], "unevaluatedProperties": {"type": "integer"}});
+    let object = |count: usize| -> Doc {
+        let mut members: Vec<(String, Doc)> = vec![
+            ("a".to_string(), Doc::Number(1.into())),
+            ("a".to_string(), Doc::Text("x".to_string())),
+        ];
+        members.extend((0..count).map(|i| (format!("p{i:03}"), Doc::Number(i.into()))));
+        Doc::Record(Members::new(members))
+    };
+    let compiled: CompiledSchema = compile(&schema);
+    let traced: CompiledSchema = compile_with(&schema, true);
+    let expected: Vec<bool> = vec![true; 4];
+    let actual: Vec<bool> = vec![
+        compiled.validate(&object(10)).is_ok(),
+        compiled.validate(&object(70)).is_ok(),
+        traced.annotations(&object(10)).is_ok(),
+        traced.annotations(&object(70)).is_ok(),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn annotations_index_a_wide_object_once_around_nested_wide_objects() {
+    // Under annotations every `properties` marks positions, with or without
+    // `unevaluatedProperties`; a nested wide object must not take the outer object's index.
+    let branches: Vec<Value> = (0..6)
+        .map(|i| json!({"properties": {format!("p{i:03}"): true, "child": {"properties": {"p000": true}}}}))
+        .collect();
+    let compiled: CompiledSchema = compile_with(&json!({"allOf": branches}), true);
+    let mut value: Value = wide_object(70);
+    value["child"] = wide_object(70);
+    let instance: Doc = doc(&value);
+    let mut annotations: Vec<Annotation> = Vec::new();
+    let indexes: usize = member_indexes(|| {
+        annotations = compiled.annotations(&instance).expect("valid");
+    });
+    let expected: (usize, Vec<Annotation>) = (
+        1,
+        sorted_names(compiled.annotations(&value).expect("valid")),
+    );
+    assert_eq!(expected, (indexes, sorted_names(annotations)));
+}
+
+#[test]
+fn enum_around_the_index_threshold_matches_a_scan() {
+    // Up to eight values other than strings are scanned, more are indexed by hash: each list
+    // here, with and without strings beside, decides every instance as comparing it with each
+    // value does.
+    let others: Vec<Value> = vec![
+        json!(0),
+        json!(1.5),
+        json!(null),
+        json!(true),
+        json!([1, 2.0]),
+        json!({"b": 1, "a": [null]}),
+        json!(18_446_744_073_709_551_615_u64),
+        json!(-7),
+        json!(false),
+        json!(2.25),
+    ];
+    let instances: Vec<Value> = vec![
+        json!(0),
+        json!(0.0),
+        json!(1.5),
+        json!(null),
+        json!(true),
+        json!(false),
+        json!([1.0, 2]),
+        json!([2, 1]),
+        json!({"a": [null], "b": 1.0}),
+        json!({"a": [null]}),
+        json!(18_446_744_073_709_551_615_u64),
+        json!(18_446_744_073_709_551_614_u64),
+        json!(-7.0),
+        json!(2.25),
+        json!(3),
+        json!("0"),
+        json!("s"),
+        json!({}),
+        json!([]),
+    ];
+    let mut expected: Vec<(usize, bool, Value, bool)> = Vec::new();
+    let mut actual: Vec<(usize, bool, Value, bool)> = Vec::new();
+    for count in [8, 9, 10] {
+        for strings in [false, true] {
+            let mut values: Vec<Value> = others[..count].to_vec();
+            if strings {
+                values.extend([json!("s"), json!("t")]);
+            }
+            let compiled: CompiledSchema = compile(&json!({"enum": values}));
+            for instance in &instances {
+                let scan: bool = values.iter().any(|value| json_equal(value, instance));
+                expected.push((count, strings, instance.clone(), scan));
+                expected.push((count, strings, instance.clone(), scan));
+                actual.push((
+                    count,
+                    strings,
+                    instance.clone(),
+                    compiled.is_valid(instance),
+                ));
+                actual.push((
+                    count,
+                    strings,
+                    instance.clone(),
+                    compiled.is_valid(&doc(instance)),
+                ));
+            }
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+/// A schema of `branches` `properties` keywords on one object of [`wide_object`] members (each
+/// branch names one member and checks another), next to `unevaluatedProperties`: `true` for
+/// annotations, a failing schema for errors.
+fn branches_schema(branches: usize, valid: bool) -> Value {
+    let branches: Vec<Value> = (0..branches)
+        .map(|i| {
+            json!({"properties": {
+                format!("p{:03}", i * 5): {"type": "integer", "title": "P"},
+                format!("p{:03}", i * 5 + 61): {"type": if valid { "integer" } else { "string" }}
+            }})
+        })
+        .collect();
+    let unevaluated: Value = if valid {
+        json!(true)
+    } else {
+        json!({"maximum": 30})
+    };
+    json!({"allOf": branches, "unevaluatedProperties": unevaluated})
+}
+
+#[test]
+fn member_lookup_around_its_thresholds_matches_the_walk() {
+    // Objects of 64 members and more are indexed from the third `properties` that walks them;
+    // either side of both thresholds, the result is the walk's (`walked_doc` turns the lookup
+    // off): verdicts, errors in order, annotations and the detailed output.
+    let mut expected: Vec<(usize, usize, bool)> = Vec::new();
+    let mut looked_up: Vec<(usize, usize, bool)> = Vec::new();
+    for members in [63, 64, 65] {
+        for branches in [2, 3, 4] {
+            let value: Value = wide_object(members);
+            let (fast, walked): (Doc, Doc) = (doc(&value), walked_doc(&value));
+            let failing: CompiledSchema = compile(&branches_schema(branches, false));
+            let passing: CompiledSchema = compile_with(&branches_schema(branches, true), true);
+            let errors: Vec<String> = failing
+                .validate(&walked)
+                .expect_err("invalid")
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let annotations: Vec<Annotation> = passing.annotations(&walked).expect("valid");
+            let detailed: Output = failing.evaluate(&walked, OutputFormat::Detailed);
+            let mut fast_errors: Vec<String> = Vec::new();
+            let mut fast_annotations: Vec<Annotation> = Vec::new();
+            let mut fast_detailed: Option<Output> = None;
+            let mut fast_valid: bool = true;
+            let indexes: usize = member_indexes(|| {
+                fast_valid = failing.is_valid(&fast);
+                fast_errors = failing
+                    .validate(&fast)
+                    .expect_err("invalid")
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                fast_annotations = passing.annotations(&fast).expect("valid");
+                fast_detailed = Some(failing.evaluate(&fast, OutputFormat::Detailed));
+            });
+            assert_eq!(
+                (false, errors, annotations, Some(detailed)),
+                (fast_valid, fast_errors, fast_annotations, fast_detailed),
+                "{members} members, {branches} branches"
+            );
+            expected.push((members, branches, members >= 64 && branches >= 3));
+            looked_up.push((members, branches, indexes > 0));
+        }
+    }
+    assert_eq!(expected, looked_up);
 }

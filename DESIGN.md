@@ -2623,12 +2623,13 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
 - **`properties` under `unevaluatedProperties`** must mark what it evaluated, so it walked every member of
   the object even when the object was much larger than its list: `allOf` of many one-name branches was
   quadratic ([#606](https://github.com/goddtriffin/json-schema-rs/issues/606)). From the third such walk of
-  one object of at least 64 members within a call, it builds an index from each member value's address to
-  its position (kept in the call's context; a nested object sets the outer one aside and restores it), then
-  looks its names up in the object and finds their positions there. The found members are sorted by
-  position, so errors and evaluation keep the walk's order. Why lazy: a single walk is cheaper than
-  building the index, and most objects are walked once or twice. An instance whose members share an
-  address (zero-sized values) keeps the walk. `additionalProperties`, `patternProperties` and the closed
+  one object of at least 64 members within a call (under annotations, every `properties` walk counts), it
+  builds an index from each member value's address to its position (kept in the call's context; a nested
+  object sets the outer one aside and restores it), then looks its names up in the object and finds their
+  positions there. The found members are sorted by position, so errors and evaluation keep the walk's
+  order. Why lazy: a single walk is cheaper than building the index, and most objects are walked once or
+  twice. An instance whose members share an address (zero-sized values) or a name (a custom `Instance`; a
+  lookup finds one of them) keeps the walk. `additionalProperties`, `patternProperties` and the closed
   object form read every member anyway and are unchanged.
 - **Unions stay in the general path.** Rejected: deciding a node whose `anyOf` / `oneOf` branches are all
   leaves (prettierrc's `oneOf` of one-string `enum`s) by the leaf function, and looking a discriminator's tag
