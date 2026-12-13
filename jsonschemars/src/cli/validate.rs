@@ -6,13 +6,16 @@ use super::documents::{Document, no_verdict, read_documents, registry_builder};
 use super::retrieval::{CliRetriever, RefRetrieval};
 use super::stderr::write_stderr_line;
 use super::stdout::write_stdout;
-use super::utils::{read_payload_from_path, read_payload_from_reader};
+use super::utils::{
+    display_schema_path, is_yaml, read_payload_from_path, read_payload_from_reader, skip_bom,
+};
+use super::yaml;
 use clap::ArgMatches;
 #[cfg(feature = "linear-regex")]
 use json_schema_rs::RegexEngine;
 use json_schema_rs::{
-    CompiledSchema, CompiledSchemaBuilder, InputFormat, JsonSchemaSettings, Output, OutputFormat,
-    Registry, Schema, ValidationError, ValidationResult, best_match, file_uri,
+    CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat, JsonSchemaSettings, Output,
+    OutputFormat, Registry, Schema, ValidationError, ValidationResult, best_match, file_uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -67,13 +70,14 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
 
 /// How `validate` reports its verdicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Report {
+pub(crate) enum Report<'a> {
     /// One line per error on stderr, without the payload's values when `masked` (`--masked`),
-    /// and only the most relevant error of each payload when `best_match` (`--best-match`);
-    /// with `apply_defaults` (`--apply-defaults`), the payload with its defaults on stdout when
-    /// it conforms.
+    /// with the templates of `messages` (`--messages`), and only the most relevant error of each
+    /// payload when `best_match` (`--best-match`); with `apply_defaults` (`--apply-defaults`),
+    /// the payload with its defaults on stdout when it conforms.
     Lines {
         masked: bool,
+        messages: Option<&'a ErrorMessages>,
         best_match: bool,
         apply_defaults: bool,
     },
@@ -85,9 +89,9 @@ pub(crate) enum Report {
     },
 }
 
-/// How `--output`, `--errors-only`, `--masked`, `--best-match` and `--apply-defaults` ask the
-/// verdicts to be reported.
-pub(crate) fn report(matches: &ArgMatches) -> Report {
+/// How `--output`, `--errors-only`, `--masked`, `--messages` (read into `messages`),
+/// `--best-match` and `--apply-defaults` ask the verdicts to be reported.
+pub(crate) fn report<'a>(matches: &ArgMatches, messages: Option<&'a ErrorMessages>) -> Report<'a> {
     match output_format(matches) {
         Some(format) => Report::Output {
             format,
@@ -95,9 +99,46 @@ pub(crate) fn report(matches: &ArgMatches) -> Report {
         },
         None => Report::Lines {
             masked: matches.get_flag("masked"),
+            messages,
             best_match: matches.get_flag("best-match"),
             apply_defaults: matches.get_flag("apply-defaults"),
         },
+    }
+}
+
+/// The message templates of the `--messages` file, if any (YAML 1.2 when it ends in `.yaml` or
+/// `.yml`). Each problem with the file is an `error:` line, and then there is no verdict.
+pub(crate) fn error_messages(matches: &ArgMatches) -> Result<Option<ErrorMessages>, CliFailure> {
+    let Some(path) = matches.get_one::<String>("messages").map(Path::new) else {
+        return Ok(None);
+    };
+    let problems: Vec<String> = match read_messages(path) {
+        Ok(templates) => match ErrorMessages::try_from(&templates) {
+            Ok(messages) => return Ok(Some(messages)),
+            Err(errors) => errors.iter().map(ToString::to_string).collect(),
+        },
+        Err(problem) => vec![problem],
+    };
+    for problem in &problems {
+        write_stderr_line(format_args!(
+            "error: {}: {problem}",
+            display_schema_path(path)
+        ));
+    }
+    Err(no_verdict(format!(
+        "--messages failed with {} error(s)",
+        problems.len()
+    )))
+}
+
+/// Reads the `--messages` file.
+fn read_messages(path: &Path) -> Result<Value, String> {
+    let bytes: Vec<u8> =
+        std::fs::read(path).map_err(|e| format!("failed to open messages file: {e}"))?;
+    if is_yaml(path) {
+        yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML messages: {e}"))
+    } else {
+        serde_json::from_slice(skip_bom(&bytes)).map_err(|e| format!("invalid JSON messages: {e}"))
     }
 }
 
@@ -146,7 +187,7 @@ pub(crate) fn run_validate(
     schema_settings: &JsonSchemaSettings,
     retrieval: &RefRetrieval,
     compile: &CompiledSchemaBuilder,
-    report: Report,
+    report: Report<'_>,
 ) -> Result<(), CliFailure> {
     if inputs.payloads.len() > 1
         && matches!(
@@ -283,7 +324,7 @@ impl Documents<'_> {
 fn judge(
     compiled: &Result<CompiledSchema, Vec<String>>,
     payload: &mut Payload,
-    report: Report,
+    report: Report<'_>,
 ) -> Verdict {
     match compiled {
         Err(problems) => Verdict::None {
@@ -371,7 +412,7 @@ struct Record {
 /// a payload got no verdict, else with `1` when one does not conform.
 fn print_verdicts(
     verdicts: Vec<(String, Option<Value>, Verdict)>,
-    report: Report,
+    report: Report<'_>,
 ) -> Result<(), CliFailure> {
     let several: bool = verdicts.len() > 1;
     let prefix = |name: &str| {
@@ -467,10 +508,12 @@ fn print_verdicts(
 }
 
 /// Prints a payload's errors, one line each after `prefix`, as `report` asks: only the best match
-/// with `--best-match`, without the payload's values with `--masked`.
-fn print_errors(prefix: &str, errors: &[ValidationError], report: Report) {
+/// with `--best-match`, without the payload's values with `--masked`, with the `--messages`
+/// templates.
+fn print_errors(prefix: &str, errors: &[ValidationError], report: Report<'_>) {
     let Report::Lines {
         masked,
+        messages,
         best_match: best,
         ..
     } = report
@@ -485,6 +528,8 @@ fn print_errors(prefix: &str, errors: &[ValidationError], report: Report) {
     for e in shown {
         if masked {
             write_stderr_line(format_args!("{prefix}{}", e.masked()));
+        } else if let Some(messages) = messages {
+            write_stderr_line(format_args!("{prefix}{}", e.with_messages(messages)));
         } else {
             write_stderr_line(format_args!("{prefix}{e}"));
         }

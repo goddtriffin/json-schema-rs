@@ -4392,6 +4392,152 @@ fn cli_validate_best_match_conflicts_with_max_errors() {
     assert_eq!(expected, actual);
 }
 
+/// A `--messages` file holding `contents`, ending in `suffix` (`.json`, `.yaml`).
+fn messages_file(contents: &str, suffix: &str) -> tempfile::NamedTempFile {
+    let mut file = tempfile::Builder::new()
+        .suffix(suffix)
+        .tempfile()
+        .expect("temp messages");
+    std::io::Write::write_all(&mut file, contents.as_bytes()).expect("write messages");
+    file.flush().expect("flush messages");
+    file
+}
+
+/// A schema with a `maximum` and a `required` property, failed by `{"age":15}` twice.
+const AGE: &str = r#"{"properties":{"age":{"maximum":10}},"required":["name"]}"#;
+
+#[test]
+fn cli_validate_messages_replace_their_kinds_messages() {
+    let messages = messages_file(
+        r#"{"AboveMaximum":"Wert {actual} ist größer als das Maximum {maximum}"}"#,
+        ".json",
+    );
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        AGE,
+        r#"{"age":15}"#,
+        &["--messages", messages.path().to_str().unwrap()],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: missing required property \"name\"\n/age: Wert 15 ist größer als das Maximum 10\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_read_yaml() {
+    let messages = messages_file(
+        "AboveMaximum: \"höchstens {maximum}\"\nMissingRequired: \"{property} fehlt\"\n",
+        ".yaml",
+    );
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        AGE,
+        r#"{"age":15}"#,
+        &["--messages", messages.path().to_str().unwrap()],
+    );
+    let expected: (i32, String) = (
+        1,
+        "root: name fehlt\n/age: höchstens 10\nerror: validation failed with 2 error(s)\n"
+            .to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_best_match_with_messages() {
+    let messages = messages_file(r#"{"AboveMaximum":"höchstens {maximum}"}"#, ".json");
+    let (_path, actual): (String, (i32, String)) = run_cli_validate(
+        PETS,
+        r#"{"kind":"cat","lives":10}"#,
+        &[
+            "--best-match",
+            "--messages",
+            messages.path().to_str().unwrap(),
+        ],
+    );
+    let expected: (i32, String) = (
+        1,
+        "/lives: höchstens 9\nerror: validation failed with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_refuses_bad_templates() {
+    let messages = messages_file(r#"{"AboveMaximum":"{max}","maximum":"x"}"#, ".json");
+    let path: &str = messages.path().to_str().unwrap();
+    let (_schema, actual): (String, (i32, String)) =
+        run_cli_validate(AGE, r#"{"age":15}"#, &["--messages", path]);
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error: {path}: the template for AboveMaximum has an unknown placeholder {{max}} (it has {{maximum}}, {{actual}})\nerror: {path}: unknown error kind \"maximum\" (did you mean AboveMaximum?)\nerror: --messages failed with 2 error(s)\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_refuses_invalid_json() {
+    let messages = messages_file("{", ".json");
+    let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
+        AGE,
+        r#"{"age":15}"#,
+        &["--messages", messages.path().to_str().unwrap()],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_refuses_missing_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path: String = dir
+        .path()
+        .join("missing.json")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (_schema, (code, _stderr)): (String, (i32, String)) =
+        run_cli_validate(AGE, r#"{"age":15}"#, &["--messages", &path]);
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_conflicts_with_masked() {
+    let messages = messages_file(r#"{"AboveMaximum":"zu groß"}"#, ".json");
+    let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
+        AGE,
+        r#"{"age":15}"#,
+        &["--messages", messages.path().to_str().unwrap(), "--masked"],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_messages_conflicts_with_output() {
+    let messages = messages_file(r#"{"AboveMaximum":"zu groß"}"#, ".json");
+    let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(
+        AGE,
+        r#"{"age":15}"#,
+        &[
+            "--messages",
+            messages.path().to_str().unwrap(),
+            "--output",
+            "basic",
+        ],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn cli_validate_max_errors_conflicts_with_output() {
     let (_path, (code, _stderr)): (String, (i32, String)) = run_cli_validate(

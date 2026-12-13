@@ -10,9 +10,9 @@ mod yaml;
 
 use clap::{Arg, ArgMatches, Command};
 use json_schema_rs::{
-    CompiledSchemaBuilder, ContentMode, ExclusiveBounds, FormatMode, InputFormat, IntegerSemantics,
-    JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas, RefSiblings, SpecVersion,
-    UnknownFormats, UnknownSchemaUri,
+    CompiledSchemaBuilder, ContentMode, ErrorMessages, ExclusiveBounds, FormatMode, InputFormat,
+    IntegerSemantics, JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas,
+    RefSiblings, SpecVersion, UnknownFormats, UnknownSchemaUri,
 };
 use retrieval::RefRetrieval;
 use std::path::PathBuf;
@@ -539,6 +539,13 @@ pub fn run() {
                         .help("Print the errors without the payload's values (`/age: value is above maximum 10`), for logs of sensitive data"),
                 )
                 .arg(
+                    Arg::new("messages")
+                        .long("messages")
+                        .value_name("FILE")
+                        .conflicts_with_all(["output", "masked"])
+                        .help("A JSON object (YAML 1.2 when the file ends in .yaml or .yml) of message templates keyed by error kind, replacing those kinds' messages, for custom wording or another language: {\"AboveMaximum\": \"Wert {actual} ist größer als {maximum}\"}. Keys are the library's ValidationErrorKind variant names; placeholders are their fields"),
+                )
+                .arg(
                     Arg::new("best-match")
                         .long("best-match")
                         .action(clap::ArgAction::SetTrue)
@@ -626,7 +633,8 @@ pub fn run() {
                 .map_or_default(|it| it.map(PathBuf::from).collect());
             let schema_settings: JsonSchemaSettings = jss_settings(val_m);
             let retrieval: RefRetrieval = RefRetrieval::from_matches(val_m);
-            validate::compile_options(val_m).and_then(|compile: CompiledSchemaBuilder| {
+            validate::error_messages(val_m).and_then(|messages: Option<ErrorMessages>| {
+                let compile: CompiledSchemaBuilder = validate::compile_options(val_m)?;
                 validate::run_validate(
                     &validate::Inputs {
                         schema: schema.as_deref(),
@@ -636,7 +644,7 @@ pub fn run() {
                     &schema_settings,
                     &retrieval,
                     &compile,
-                    validate::report(val_m),
+                    validate::report(val_m, messages.as_ref()),
                 )
             })
         }
