@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 pub(crate) enum LintOutput {
     /// One line per finding on stderr: `[<path>: ]<severity>: <location>: <message> [<rule>]`.
     Text,
-    /// A JSON array on stdout: the findings of one schema, or `{"schema", "findings"}` per schema.
+    /// A JSON array on stdout: the findings of one schema, or per schema `{"schema", "findings"}`
+    /// (`{"schema", "error"}` for one that could not be read).
     Json,
 }
 
@@ -45,6 +46,9 @@ pub(crate) fn run_lint(
             Err(problem) => {
                 unreadable += 1;
                 write_stderr_line(format_args!("error: {name}: {problem}"));
+                if several && output == LintOutput::Json {
+                    records.push(json!({"schema": name, "error": problem}));
+                }
                 continue;
             }
         };
@@ -72,12 +76,14 @@ pub(crate) fn run_lint(
             }
         }
     }
-    if output == LintOutput::Json {
-        let value: Value = if several {
-            Value::Array(records)
-        } else {
-            records.pop().unwrap_or_else(|| Value::Array(Vec::new()))
-        };
+    // One schema that could not be read prints nothing to stdout, as `validate` prints no
+    // output for a payload without a verdict: `[]` would read as "no findings".
+    let value: Option<Value> = match output {
+        LintOutput::Json if several => Some(Value::Array(records)),
+        LintOutput::Json => records.pop(),
+        LintOutput::Text => None,
+    };
+    if let Some(value) = value {
         let mut text: String = serde_json::to_string_pretty(&value)
             .map_err(|e| no_verdict(format!("failed to serialize the findings: {e}")))?;
         text.push('\n');

@@ -10599,3 +10599,68 @@ fn cli_lint_spec_version_flags_pick_the_draft() {
     ];
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn cli_lint_json_output_reports_unreadable_schemas() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("ok.json"), r#"{"anyOf": [{}]}"#).expect("write ok");
+    let (code, stdout, _): (i32, String, String) = cli_lint_from(
+        dir.path(),
+        &["--output", "json", "missing.json", "ok.json"],
+        "",
+    );
+    let records: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
+    let expected: (i32, usize, Vec<(String, bool, bool)>) = (
+        2,
+        2,
+        vec![
+            ("missing.json".to_string(), true, false),
+            ("ok.json".to_string(), false, true),
+        ],
+    );
+    let actual: (i32, usize, Vec<(String, bool, bool)>) = (
+        code,
+        records.as_array().map_or(0, Vec::len),
+        records
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|record: &serde_json::Value| {
+                (
+                    record["schema"].as_str().unwrap_or_default().to_string(),
+                    record["error"]
+                        .as_str()
+                        .is_some_and(|e: &str| e.starts_with("failed to read the schema: ")),
+                    record["findings"] == serde_json::json!([]),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(expected, actual, "{stdout}");
+}
+
+#[test]
+fn cli_lint_json_output_of_one_unreadable_schema_is_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (code, stdout, stderr): (i32, String, String) =
+        cli_lint_from(dir.path(), &["--output", "json", "missing.json"], "");
+    let expected: (i32, String, bool) = (2, String::new(), true);
+    let actual: (i32, String, bool) = (
+        code,
+        stdout,
+        stderr.starts_with("error: missing.json: failed to read the schema: "),
+    );
+    assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
+fn cli_lint_allows_extension_keywords() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    let actual: (i32, String, String) = cli_lint_from(
+        dir.path(),
+        &["-"],
+        r#"{"type":"object","nullable":true,"discriminator":{},"markdownDescription":"m","errorMessage":"e"}"#,
+    );
+    assert_eq!(expected, actual);
+}
