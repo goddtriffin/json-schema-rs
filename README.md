@@ -17,7 +17,8 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 | Validator | Validates JSON against a schema on any of the five drafts, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
 | Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
-| CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference` and `canonicalize`. |
+| Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, unused definitions and more. |
+| CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference`, `canonicalize` and `lint`. |
 
 ## Install
 
@@ -349,6 +350,7 @@ jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
 jsonschemars generate json-schema src/model.rs --root Order -o schema.json
+jsonschemars lint schema.json other.yaml --output json
 ```
 
 `generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
@@ -367,6 +369,15 @@ error: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only c
 ```
 
 A warning (an inactive `cfg_attr`) has the same form, on stderr, and the exit code stays 0.
+
+`lint` prints one line per likely mistake and exits 1 when there is any, so it can fail a CI step:
+
+```text
+warning: /properties/name/minLenght: "minLenght" is not a draft 2020-12 keyword, so it is ignored; did you mean "minLength"? [unknown-keyword]
+error: /required/1: "age" is required, but "additionalProperties": false forbids it (no "properties" or "patternProperties" entry allows it), so no object is valid [required-undeclared]
+```
+
+The rules, each with an example: [`json_schema_rs::lint`](https://docs.rs/json-schema-rs/latest/json_schema_rs/lint/).
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).
