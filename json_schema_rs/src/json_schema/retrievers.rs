@@ -33,16 +33,15 @@ pub fn file_uri(path: &Path) -> Option<String> {
 }
 
 /// The local path a `file:` URI names (`file:///a/b%20c.json` → `/a/b c.json`; the inverse of
-/// [`file_uri`]), or `None` when `uri` is not a `file:` URI for this machine (another scheme, a
-/// remote host, or a path that is not UTF-8).
-#[must_use]
-pub fn file_path(uri: &str) -> Option<PathBuf> {
-    local_file_path(uri).ok()
-}
-
-/// [`file_path`], with the reason a URI names no local file.
-fn local_file_path(uri: &str) -> Result<PathBuf, String> {
-    let parsed: Iri<&str> = Iri::parse(uri).map_err(|e| e.to_string())?;
+/// [`file_uri`]).
+///
+/// # Errors
+///
+/// The reason `uri` names no file on this machine: it is not a URI, has another scheme or a
+/// remote host, encodes a path separator inside a segment (`%2F`, and `%5C` on Windows), or its
+/// decoded path is not UTF-8.
+pub fn file_path(uri: &str) -> Result<PathBuf, String> {
+    let parsed: Iri<&str> = Iri::parse(uri).map_err(|e| format!("it is not a URI: {e}"))?;
     if !parsed.scheme().as_str().eq_ignore_ascii_case("file") {
         return Err("it is not a file: URI".to_string());
     }
@@ -54,6 +53,21 @@ fn local_file_path(uri: &str) -> Result<PathBuf, String> {
             "it names the host \"{}\"; only local files are read",
             authority.as_str()
         ));
+    }
+    // Decoding `%2F` would join two segments into one path (`d%2Fe` → `d/e`), naming another file
+    // than the URI does; no file name holds a separator.
+    let raw_path: &str = parsed.path().as_str();
+    let encoded_separators: &[&str] = if cfg!(windows) {
+        &["%2F", "%5C"]
+    } else {
+        &["%2F"]
+    };
+    for encoded in encoded_separators {
+        if raw_path.to_ascii_uppercase().contains(encoded) {
+            return Err(format!(
+                "its path encodes a path separator ({encoded}) inside a segment, which no file name holds"
+            ));
+        }
     }
     let path: String = parsed
         .path()
@@ -117,7 +131,7 @@ impl FileRetriever {
     /// cannot be read.
     pub fn read_text(&self, uri: &str) -> Result<FileText, RetrieveError> {
         let path: PathBuf =
-            local_file_path(uri).map_err(|reason| RetrieveError::UnsupportedUri { reason })?;
+            file_path(uri).map_err(|reason| RetrieveError::UnsupportedUri { reason })?;
         let root: PathBuf =
             self.root
                 .canonicalize()
@@ -225,7 +239,7 @@ impl Retrieve for HttpRetriever {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileRetriever, file_path, file_uri, local_file_path};
+    use super::{FileRetriever, file_path, file_uri};
     use crate::json_schema::registry::{Retrieve, RetrieveError};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
@@ -255,47 +269,91 @@ mod tests {
 
     #[test]
     #[cfg(not(windows))]
-    fn local_file_path_decodes_percent_escapes() {
+    fn file_path_decodes_percent_escapes() {
         let expected: Result<PathBuf, String> = Ok(PathBuf::from("/a/b c.json"));
-        let actual: Result<PathBuf, String> = local_file_path("file:///a/b%20c.json");
+        let actual: Result<PathBuf, String> = file_path("file:///a/b%20c.json");
         assert_eq!(expected, actual);
     }
 
     #[test]
     #[cfg(not(windows))]
-    fn local_file_path_accepts_localhost_authority() {
+    fn file_path_accepts_localhost_authority() {
         let expected: Result<PathBuf, String> = Ok(PathBuf::from("/a.json"));
-        let actual: Result<PathBuf, String> = local_file_path("file://localhost/a.json");
+        let actual: Result<PathBuf, String> = file_path("file://localhost/a.json");
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn local_file_path_rejects_remote_host() {
+    fn file_path_rejects_remote_host() {
         let expected: Result<PathBuf, String> =
             Err("it names the host \"example.com\"; only local files are read".to_string());
-        let actual: Result<PathBuf, String> = local_file_path("file://example.com/a.json");
+        let actual: Result<PathBuf, String> = file_path("file://example.com/a.json");
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn local_file_path_rejects_other_scheme() {
+    fn file_path_rejects_other_scheme() {
         let expected: Result<PathBuf, String> = Err("it is not a file: URI".to_string());
-        let actual: Result<PathBuf, String> = local_file_path("https://example.com/a.json");
+        let actual: Result<PathBuf, String> = file_path("https://example.com/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_path_rejects_an_encoded_slash() {
+        let expected: Result<PathBuf, String> = Err(
+            "its path encodes a path separator (%2F) inside a segment, which no file name holds"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = file_path("file:///d%2fe/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn file_path_rejects_an_encoded_backslash() {
+        let expected: Result<PathBuf, String> = Err(
+            "its path encodes a path separator (%5C) inside a segment, which no file name holds"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = file_path("file:///C:/d%5Ce/a.json");
         assert_eq!(expected, actual);
     }
 
     #[test]
     #[cfg(not(windows))]
-    fn file_path_of_file_uri_is_its_path() {
-        let expected: Option<PathBuf> = Some(PathBuf::from("/a/b c.json"));
-        let actual: Option<PathBuf> = file_path("file:///a/b%20c.json");
+    fn file_path_keeps_an_encoded_backslash_in_a_file_name() {
+        let expected: Result<PathBuf, String> = Ok(PathBuf::from("/d\\e/a.json"));
+        let actual: Result<PathBuf, String> = file_path("file:///d%5Ce/a.json");
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn file_path_of_other_scheme_is_none() {
-        let expected: Option<PathBuf> = None;
-        let actual: Option<PathBuf> = file_path("https://example.com/a.json");
+    fn file_path_rejects_a_path_that_is_not_utf8() {
+        let expected: Result<PathBuf, String> = Err("its decoded path is not UTF-8".to_string());
+        let actual: Result<PathBuf, String> = file_path("file:///a%FF.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_path_rejects_a_bad_percent_escape() {
+        let expected: bool = true;
+        let actual: bool = file_path("file:///a%ZZ.json")
+            .is_err_and(|reason| reason.starts_with("it is not a URI: "));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn file_retriever_refuses_an_encoded_slash() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root: PathBuf = dir.path().canonicalize().expect("canonical temp dir");
+        std::fs::create_dir_all(root.join("d")).expect("create dir");
+        std::fs::write(root.join("d").join("e"), "{}").expect("write file");
+        let uri: String = format!("{}/d%2Fe", file_uri(&root).expect("file uri"));
+        let expected: bool = true;
+        let actual: bool = matches!(
+            FileRetriever::new(root).retrieve(&uri),
+            Err(RetrieveError::UnsupportedUri { reason }) if reason == "its path encodes a path separator (%2F) inside a segment, which no file name holds"
+        );
         assert_eq!(expected, actual);
     }
 

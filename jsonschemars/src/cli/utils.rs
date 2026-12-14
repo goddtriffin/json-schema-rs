@@ -40,9 +40,16 @@ pub(crate) fn path_arg(text: &str) -> Result<PathBuf, String> {
         }
         return Ok(PathBuf::from(text));
     }
-    let path: PathBuf = file_path(text).ok_or_else(|| {
-        "the file: URI names no local file; write file:///absolute/path or a plain path".to_string()
-    })?;
+    // A query or fragment names nothing in a file; dropping it would read a file other than the
+    // one the URI means (`?` and `#` in a file name are percent-encoded).
+    if text.contains(['?', '#']) {
+        return Err(
+            "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)"
+                .to_string(),
+        );
+    }
+    let path: PathBuf =
+        file_path(text).map_err(|reason| format!("the file: URI names no local file: {reason}"))?;
     if !path.is_absolute() {
         return Err(
             "the file: URI holds a relative path; write file:///absolute/path or a plain path"
@@ -478,10 +485,48 @@ mod tests {
     #[test]
     fn path_arg_refuses_a_file_uri_of_another_host() {
         let expected: Result<PathBuf, String> = Err(
-            "the file: URI names no local file; write file:///absolute/path or a plain path"
+            "the file: URI names no local file: it names the host \"example.com\"; only local files are read"
                 .to_string(),
         );
         let actual: Result<PathBuf, String> = path_arg("file://example.com/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_an_encoded_slash() {
+        let expected: Result<PathBuf, String> = Err(
+            "the file: URI names no local file: its path encodes a path separator (%2F) inside a segment, which no file name holds"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("file:///d%2Fe/a.json");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_a_query() {
+        let expected: Result<PathBuf, String> = Err(
+            "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("file:///a.json?q=1");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_refuses_a_fragment() {
+        let expected: Result<PathBuf, String> = Err(
+            "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)"
+                .to_string(),
+        );
+        let actual: Result<PathBuf, String> = path_arg("file:///a.json#frag");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn path_arg_reports_why_a_path_is_not_utf8() {
+        let expected: Result<PathBuf, String> =
+            Err("the file: URI names no local file: its decoded path is not UTF-8".to_string());
+        let actual: Result<PathBuf, String> = path_arg("file:///a%FF.json");
         assert_eq!(expected, actual);
     }
 

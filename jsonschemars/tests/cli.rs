@@ -10312,7 +10312,7 @@ fn cli_file_uri_with_a_relative_path_is_refused() {
 fn cli_file_uri_naming_another_host_is_refused() {
     let expected: (i32, String) = (
         2,
-        "error: invalid value 'file://example.com/s.json' for '--schema <FILE>': the file: URI names no local file; write file:///absolute/path or a plain path\n\nFor more information, try '--help'.\n".to_string(),
+        "error: invalid value 'file://example.com/s.json' for '--schema <FILE>': the file: URI names no local file: it names the host \"example.com\"; only local files are read\n\nFor more information, try '--help'.\n".to_string(),
     );
     let actual: (i32, String) = cli_validate_schema_arg("file://example.com/s.json");
     assert_eq!(expected, actual);
@@ -10345,6 +10345,87 @@ fn cli_http_uri_payload_is_refused() {
         2,
         String::new(),
         "error: invalid value 'http://example.com/a.json' for '--payload <FILE>': only local files are read here, not http: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// `validate -s <schema>`'s stderr line for a refused `--schema` value.
+fn refused_schema(schema: &str, reason: &str) -> (i32, String) {
+    (
+        2,
+        format!(
+            "error: invalid value '{schema}' for '--schema <FILE>': {reason}\n\nFor more information, try '--help'.\n"
+        ),
+    )
+}
+
+#[test]
+fn cli_file_uri_with_an_encoded_slash_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///d%2Fe/s.json",
+        "the file: URI names no local file: its path encodes a path separator (%2F) inside a segment, which no file name holds",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///d%2Fe/s.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_query_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///s.json?q=1",
+        "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///s.json?q=1");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_fragment_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///s.json#frag",
+        "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///s.json#frag");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_path_that_is_not_utf8_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///a%FF.json",
+        "the file: URI names no local file: its decoded path is not UTF-8",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///a%FF.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_bad_percent_escape_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///a%ZZ.json",
+        "the file: URI names no local file: it is not a URI: invalid percent-encoded octet at index 9",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///a%ZZ.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_ref_to_a_file_uri_with_an_encoded_slash_is_refused() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("d/e.json", r#"{"type":"string"}"#),
+        ("a.json", r#""text""#),
+    ]);
+    let schema: String = format!(r#"{{"$ref":"{}/d%2Fe.json"}}"#, uri_of(&dir));
+    fs::write(dir.join("s.json"), schema).expect("write schema");
+    let actual: (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", "s.json", "-p", "a.json"]);
+    let uri: String = format!("{}/d%2Fe.json", uri_of(&dir));
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        format!(
+            "schema error: $ref \"{uri}\" at root (\"{uri}\") does not resolve: could not retrieve \"{uri}\": its path encodes a path separator (%2F) inside a segment, which no file name holds\nerror: the schema cannot be used: 1 problem(s)\n"
+        ),
     );
     assert_eq!(expected, actual);
 }

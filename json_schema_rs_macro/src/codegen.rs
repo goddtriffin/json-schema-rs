@@ -244,7 +244,7 @@ pub(crate) fn json_schema_to_rust_impl(
         .retrieved
         .into_inner()
         .iter()
-        .filter_map(|uri| file_path(uri))
+        .filter_map(|uri| file_path(uri).ok())
         .map(|path| path.canonicalize().unwrap_or(path))
         .collect();
     tracked.extend(

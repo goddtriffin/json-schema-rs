@@ -169,7 +169,7 @@ impl CliRetriever {
     /// The document at the `file:` URI `uri`: YAML when its path ends in `.yaml` or `.yml`
     /// (the name the `$ref` wrote, before symbolic links), else JSON.
     fn retrieve_file(&self, uri: &str) -> Result<Value, RetrieveError> {
-        if !file_path(uri).is_some_and(|path| is_yaml(&path)) {
+        if !file_path(uri).is_ok_and(|path| is_yaml(&path)) {
             return self.file.retrieve(uri);
         }
         let FileText { path, text }: FileText = self.file.read_text(uri)?;

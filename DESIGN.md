@@ -2918,7 +2918,11 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   `./` in front. A relative `file:` URI or one naming another host is refused, since there is no base to resolve
   it against and no remote file to read. Any other `scheme://` is refused with a pointer to the path or
   `file:` forms rather than read as a missing file; without `//` (`a:b.json`, `C:\a`) the argument stays a
-  path, since a colon is legal in a Unix file name and a drive letter is not a scheme.
+  path, since a colon is legal in a Unix file name and a drive letter is not a scheme. A query or fragment is
+  refused too: no file has one, and dropping it would read a file the URI does not name.
+- **Encoded separators in `file:` URIs:** `file_path` (and so `FileRetriever`, a `$ref` and every CLI argument)
+  refuses `%2F` in a path, and `%5C` on Windows. Decoding it would merge two segments into one path
+  (`d%2Fe/a.json` → `d/e/a.json`), so another file than the URI names would be read.
 - **HTTP options** (`--connect-timeout`, `--timeout`, `-k/--insecure`, `--cacert`, all needing
   `--allow-remote-refs`) live in the CLI only: it builds a `reqwest` blocking client and hands it to
   `HttpRetriever::with_client`. Rejected: a library options struct restating reqwest's builder, and TLS
