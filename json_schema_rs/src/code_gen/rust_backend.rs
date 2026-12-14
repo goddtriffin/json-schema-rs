@@ -380,7 +380,8 @@ impl Plan {
             }
         }
         candidates.sort();
-        let wanted: Vec<(String, Home)> = base_names(graph, &candidates);
+        let (wanted, suffixed): (Vec<(String, Home)>, Vec<Option<String>>) =
+            base_names(graph, &candidates);
         // Two items clash when they share a module, or one is shared and the other's schema
         // uses the shared module.
         let clash = |a: Home, b: Home| -> bool {
@@ -391,13 +392,14 @@ impl Plan {
             }
         };
         let wanted: Vec<(String, Home)> = cede_root_names(graph, &candidates, wanted, &clash);
+        let wanted: Vec<(String, Home)> = keep_root_union_suffixes(wanted, suffixed, &clash);
         let wanted: Vec<(String, Home)> = cede_default_root_names(&candidates, wanted, &clash);
         let wanted: Vec<(String, Home)> = qualify_collisions(&wanted, &candidates, &clash);
-        let given: Vec<bool> = candidates
+        let ranks: Vec<KeepRank> = candidates
             .iter()
-            .map(|(proposal, _, _)| proposal.tier == NameTier::Given)
+            .map(|(proposal, _, _)| KeepRank::of(proposal.tier))
             .collect();
-        let names: Vec<String> = allocate_names(&wanted, &given, clash);
+        let names: Vec<String> = allocate_names(&wanted, &ranks, clash);
         let (candidates, mut names): (Vec<Candidate>, Vec<String>) =
             if settings.replacements.is_empty() {
                 (candidates, names)
@@ -919,8 +921,13 @@ fn root_alias_proposal(graph: &TypeGraph, schema: usize, root: TypeId) -> NamePr
         })
 }
 
-/// Each candidate's base name ([`item_base_name`]) and home, before clashes are resolved.
-fn base_names(graph: &TypeGraph, candidates: &[Candidate]) -> Vec<(String, Home)> {
+/// Each candidate's base name ([`item_base_name`]) and home, before clashes are resolved, and
+/// for a schema's root union (whose base drops the suffix) its suffixed name
+/// ([`keep_root_union_suffixes`]).
+fn base_names(
+    graph: &TypeGraph,
+    candidates: &[Candidate],
+) -> (Vec<(String, Home)>, Vec<Option<String>>) {
     let roots: HashSet<TypeId> = graph
         .schemas
         .iter()
@@ -929,39 +936,90 @@ fn base_names(graph: &TypeGraph, candidates: &[Candidate]) -> Vec<(String, Home)
     candidates
         .iter()
         .map(|(proposal, key, home)| {
-            let base: String = match key {
-                ItemKey::Node(id) => item_base_name(graph, &roots, *id, proposal),
-                ItemKey::RootAlias(_) if proposal.tier == NameTier::Given => proposal.text.clone(),
-                ItemKey::RootAlias(_) => sanitize_struct_name(&proposal.text),
+            let base: String = item_base_name(proposal);
+            let suffix: Option<&str> = match key {
+                ItemKey::Node(id) => union_suffix(graph, *id, proposal),
+                ItemKey::RootAlias(_) => None,
             };
-            (base, *home)
+            match (suffix, key) {
+                (Some(suffix), ItemKey::Node(id)) if roots.contains(id) => {
+                    let suffixed: String = format!("{base}{suffix}");
+                    ((base, *home), Some(suffixed))
+                }
+                (Some(suffix), _) => ((format!("{base}{suffix}"), *home), None),
+                (None, _) => ((base, *home), None),
+            }
         })
-        .collect()
+        .unzip()
 }
 
-/// The base name of a named node from its best proposal: a union reached through a property or
-/// title gets an `AnyOf` / `OneOf` suffix, unless it is a schema's root (`Config`, `Root`); a
-/// `$defs` key is used as written, and a given root name exactly as written.
-/// `roots` holds every schema's root, past its `Option` or `Box`.
-fn item_base_name(
-    graph: &TypeGraph,
-    roots: &HashSet<TypeId>,
-    id: TypeId,
-    proposal: &NameProposal,
-) -> String {
+/// `wanted` with each schema's root union back to its suffixed name (`suffixed`: `RootOneOf`,
+/// `ConfigAnyOf`) when another item it `clash`es with wants its bare name (a `$defs/Root`, a
+/// property `config`), so the union does not push that item to a number or a prefix.
+fn keep_root_union_suffixes(
+    mut wanted: Vec<(String, Home)>,
+    suffixed: Vec<Option<String>>,
+    clash: &impl Fn(Home, Home) -> bool,
+) -> Vec<(String, Home)> {
+    if suffixed.iter().all(Option::is_none) {
+        return wanted;
+    }
+    let shared: Vec<bool> = clashing_twins(
+        &wanted
+            .iter()
+            .map(|(base, home)| (base.as_str(), *home))
+            .collect::<Vec<(&str, Home)>>(),
+        clash,
+    );
+    for ((item, suffixed), shared) in wanted.iter_mut().zip(suffixed).zip(shared) {
+        if let Some(suffixed) = suffixed.filter(|_| shared) {
+            item.0 = suffixed;
+        }
+    }
+    wanted
+}
+
+/// The name an item's best proposal gives, before any union suffix ([`union_suffix`]): a given
+/// root name exactly as written, else sanitized.
+fn item_base_name(proposal: &NameProposal) -> String {
     if proposal.tier == NameTier::Given {
         return proposal.text.clone();
     }
-    let base: String = sanitize_struct_name(&proposal.text);
+    sanitize_struct_name(&proposal.text)
+}
+
+/// The suffix a union reached through a property, title or `Root` takes after its name (`AnyOf`
+/// / `OneOf`); a `$defs` key and a given root name are used as written. A schema's root union
+/// drops it unless another item wants the bare name ([`keep_root_union_suffixes`]).
+fn union_suffix(graph: &TypeGraph, id: TypeId, proposal: &NameProposal) -> Option<&'static str> {
     match (graph.node(id), proposal.tier) {
-        (TypeNode::Union(u), tier) if tier != NameTier::Definition && !roots.contains(&id) => {
-            match u.kind {
-                UnionKind::AnyOf => format!("{base}AnyOf"),
-                UnionKind::OneOf => format!("{base}OneOf"),
-                UnionKind::TypeArray => base,
-            }
+        (_, NameTier::Given | NameTier::Definition) => None,
+        (TypeNode::Union(u), _) => match u.kind {
+            UnionKind::AnyOf => Some("AnyOf"),
+            UnionKind::OneOf => Some("OneOf"),
+            UnionKind::TypeArray => None,
+        },
+        _ => None,
+    }
+}
+
+/// Which item of a group wanting one name keeps it unnumbered ([`allocate_names`]): a given root
+/// name, else a `$defs` key, so names derived from context (a branch label, a parent prefix)
+/// yield to the names the schema author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepRank {
+    Given,
+    Definition,
+    Derived,
+}
+
+impl KeepRank {
+    fn of(tier: NameTier) -> KeepRank {
+        match tier {
+            NameTier::Given => KeepRank::Given,
+            NameTier::Definition => KeepRank::Definition,
+            _ => KeepRank::Derived,
         }
-        _ => base,
     }
 }
 
@@ -982,9 +1040,23 @@ fn qualify_collisions<K>(
             .collect::<Vec<(&str, Home)>>(),
         clash,
     );
+    // A `$defs` key that no other key or given name shares keeps its name; the derived names
+    // around it are qualified or numbered.
+    let mut written: HashMap<&str, usize> = HashMap::new();
+    for ((base, _), (proposal, _, _)) in wanted.iter().zip(candidates) {
+        if KeepRank::of(proposal.tier) != KeepRank::Derived {
+            *written.entry(base.as_str()).or_insert(0) += 1;
+        }
+    }
     let mut qualified: Vec<(usize, String)> = Vec::new();
     for (i, (base, _)) in wanted.iter().enumerate() {
         if !collides[i] && !RESERVED_NAMES.contains(&base.as_str()) {
+            continue;
+        }
+        if candidates[i].0.tier == NameTier::Definition
+            && written[base.as_str()] == 1
+            && !RESERVED_NAMES.contains(&base.as_str())
+        {
             continue;
         }
         if let Some(parent) = &candidates[i].0.qualifier {
@@ -1044,11 +1116,12 @@ fn clashing_twins<K: Copy + Eq + Hash>(
 /// names are equal and that `clash` (would be visible in one module) form a group; when a group
 /// has two or more items, or its name is reserved, every item in it gets a numeric suffix
 /// (`Name0`, `Name1`) in allocation order. A suffixed name already used where the item is
-/// visible moves to the next number. A `given` item (a root named by `root_name`) keeps its name
-/// while it is the only given one in its group, and the others are numbered around it.
+/// visible moves to the next number. A given item (a root named by `root_name`) keeps its name
+/// while it is the only given one in its group, and the others are numbered around it; in a
+/// group without one, a `$defs` key does the same while it is the only key ([`KeepRank`]).
 fn allocate_names(
     wanted: &[(String, Home)],
-    given: &[bool],
+    ranks: &[KeepRank],
     clash: impl Fn(Home, Home) -> bool,
 ) -> Vec<String> {
     let n: usize = wanted.len();
@@ -1084,19 +1157,26 @@ fn allocate_names(
     let roots: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
     let mut group_size: HashMap<usize, usize> = HashMap::new();
     let mut group_given: HashMap<usize, usize> = HashMap::new();
-    for (root, is_given) in roots.iter().zip(given) {
+    let mut group_keys: HashMap<usize, usize> = HashMap::new();
+    for (root, rank) in roots.iter().zip(ranks) {
         *group_size.entry(*root).or_insert(0) += 1;
-        *group_given.entry(*root).or_insert(0) += usize::from(*is_given);
+        *group_given.entry(*root).or_insert(0) += usize::from(*rank == KeepRank::Given);
+        *group_keys.entry(*root).or_insert(0) += usize::from(*rank == KeepRank::Definition);
     }
     let suffixed: Vec<bool> = wanted
         .iter()
         .zip(&roots)
-        .zip(given)
-        .map(|(((base, _), root), is_given)| {
-            if *is_given && group_given[root] == 1 {
-                false
-            } else {
-                group_size[root] > 1 || RESERVED_NAMES.contains(&base.as_str())
+        .zip(ranks)
+        .map(|(((base, _), root), rank)| {
+            let reserved: bool = RESERVED_NAMES.contains(&base.as_str());
+            match rank {
+                KeepRank::Given if group_given[root] == 1 => false,
+                KeepRank::Definition
+                    if group_given[root] == 0 && group_keys[root] == 1 && !reserved =>
+                {
+                    false
+                }
+                _ => group_size[root] > 1 || reserved,
             }
         })
         .collect();
@@ -20498,6 +20578,113 @@ pub type Root = serde_json::Value;
     }
 
     // --- Root unions take the root's name without a suffix ---
+
+    #[test]
+    fn root_union_beside_a_root_definition_keeps_its_suffix() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "RootOneOf",
+            "RootOneOf::Root(Root)",
+            "RootOneOf::String(String)",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "oneOf": [{"$ref": "#/$defs/Root"}, {"type": "string"}],
+                "$defs": {"Root": {"type": "object", "properties": {"a": {}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn titled_root_union_beside_a_type_of_its_name_keeps_its_suffix() {
+        let expected: Vec<String> = strings(&[
+            "Config",
+            "ConfigObject",
+            "ConfigOneOf",
+            "ConfigOneOf::Object(ConfigObject)",
+            "ConfigOneOf::String(String)",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "title": "Config",
+                "oneOf": [
+                    {"type": "object", "properties": {"config": {"type": "object", "properties": {"a": {}}}}},
+                    {"type": "string"}
+                ]
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn definition_keeps_its_name_over_a_declared_property_label() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "StepOneOf",
+            "StepOneOf::Run(StepRun0)",
+            "StepOneOf::When(StepWhen)",
+            "StepRun",
+            "StepRun0",
+            "StepWhen",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"step": {"oneOf": [
+                    {"type": "object", "properties": {"run": {}}},
+                    {"type": "object", "properties": {"when": {}}}
+                ]}},
+                "$defs": {"StepRun": {"type": "object", "properties": {"x": {}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn definition_keeps_its_name_over_a_required_property_label() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "StepOneOf",
+            "StepOneOf::Run(StepRun0)",
+            "StepOneOf::When(StepWhen)",
+            "StepRun",
+            "StepRun0",
+            "StepWhen",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"step": {"oneOf": [
+                    {"type": "object", "properties": {"run": {}, "when": {}}, "required": ["run"]},
+                    {"type": "object", "properties": {"run": {}, "when": {}}, "required": ["when"]}
+                ]}},
+                "$defs": {"StepRun": {"type": "object", "properties": {"x": {}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn definition_keeps_its_name_over_an_all_of_owner() {
+        let expected: Vec<String> = strings(&["Owner", "Person", "Root", "RootOwner"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}},
+                "$defs": {
+                    "Person": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "Owner": {"type": "object", "properties": {"x": {}}}
+                }
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
 
     #[test]
     fn titled_root_union_takes_the_title() {

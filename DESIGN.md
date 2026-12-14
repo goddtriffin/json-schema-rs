@@ -3332,8 +3332,14 @@ on traversal order.
   definition carrying the definition's properties) is another type: it is named by what holds it (`Owner`, or
   the branch label `XB`), not by its first `$ref`, and its own children are qualified by that name.
 - **A schema's root union takes the root's name without a suffix** (`Root`, the title, or `root_name`:
-  `{"title": "Config", "oneOf": [...]}` is `Config`). Other unions not named by a `$defs` key take `AnyOf` or
-  `OneOf` after their name (`PetAnyOf` for a property `pet`), so the union and its branches (`PetCat`) stay apart.
+  `{"title": "Config", "oneOf": [...]}` is `Config`), unless another item wants that name (a `$defs/Root`, a
+  property `config`): then it keeps the suffix (`RootOneOf`). Other unions not named by a `$defs` key take
+  `AnyOf` or `OneOf` after their name (`PetAnyOf` for a property `pet`), so the union and its branches
+  (`PetCat`) stay apart.
+- **A `$defs` key outranks names derived from context.** When a branch label, a parent prefix or an `allOf`
+  holder gives a name a `$defs` key also has, the key keeps it and the derived name is qualified by its
+  parent or numbered (`$defs/StepRun` stays `StepRun`; the `step` branch declaring `run` is `StepRun0`). Only
+  when two keys (or a given root name) want one name are they qualified or numbered alike.
 - **Array items take the singular of the property key** (`roles` → `Role`, `policies` → `Policy`); a key that
   does not look plural is kept.
 - **Names the generated code uses from std or its imports** (`String`, `Vec`, `Option`, `Uuid`, `Serialize`,
