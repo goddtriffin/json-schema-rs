@@ -236,6 +236,7 @@ fn transform_command(
                 .short('s')
                 .long("schema")
                 .value_name("FILE")
+                .value_parser(utils::path_arg)
                 .required_unless_present("schema_file")
                 .conflicts_with("schema_file")
                 .help("Path to the JSON Schema file. Use \"-\" for stdin."),
@@ -243,6 +244,7 @@ fn transform_command(
         .arg(
             Arg::new("schema_file")
                 .value_name("SCHEMA")
+                .value_parser(utils::path_arg)
                 .help("Path to the JSON Schema file, as an alternative to --schema"),
         )
         .arg(
@@ -250,6 +252,7 @@ fn transform_command(
                 .short('r')
                 .long("resource")
                 .value_name("FILE")
+                .value_parser(utils::path_arg)
                 .action(clap::ArgAction::Append)
                 .help("A JSON Schema document the schema may reference, reached by its file: URI or its root $id. Repeatable."),
         )
@@ -258,6 +261,7 @@ fn transform_command(
                 .short('o')
                 .long("output")
                 .value_name("FILE")
+                .value_parser(utils::path_arg)
                 .help(output_help),
         )
         .args(jss_args())
@@ -283,6 +287,7 @@ pub fn run() {
                         .short('o')
                         .long("output")
                         .value_name("DIR")
+                        .value_parser(utils::path_arg)
                         .required(true)
                         .help("Output directory; generated .rs files use sanitized paths and each dir has a mod.rs"),
                 )
@@ -290,6 +295,7 @@ pub fn run() {
                     Arg::new("inputs")
                         .required(true)
                         .value_name("INPUT")
+                        .value_parser(utils::path_arg)
                         .num_args(1..)
                         .help("JSON Schema file(s), directory(ies) to search for .json, or \"-\" for stdin"),
                 )
@@ -444,6 +450,7 @@ pub fn run() {
                     Arg::new("cgs-patch")
                         .long("cgs-patch")
                         .value_name("FILE")
+                        .value_parser(utils::path_arg)
                         .help("Codegen Settings: a JSON file of changes to single generated types, keyed by generated name: {\"Veg\": {\"rename\": \"Vegetable\", \"derives\": [\"Hash\"], \"attrs\": [\"non_exhaustive\"]}}"),
                 )
                 .arg(
@@ -484,6 +491,7 @@ pub fn run() {
                         .short('s')
                         .long("schema")
                         .value_name("FILE")
+                        .value_parser(utils::path_arg)
                         .help("Path to the JSON Schema file (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. If omitted, each payload's `$schema` property names its schema, resolved against the payload's file"),
                 )
                 .arg(
@@ -491,6 +499,7 @@ pub fn run() {
                         .short('p')
                         .long("payload")
                         .value_name("FILE")
+                        .value_parser(utils::path_arg)
                         .action(clap::ArgAction::Append)
                         .help("Path to a JSON payload to validate (YAML 1.2 when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
                 )
@@ -499,6 +508,7 @@ pub fn run() {
                         .short('r')
                         .long("resource")
                         .value_name("FILE")
+                        .value_parser(utils::path_arg)
                         .action(clap::ArgAction::Append)
                         .help("A JSON Schema document the schema may reference, reached by its file: URI or its root $id. Repeatable."),
                 )
@@ -542,6 +552,7 @@ pub fn run() {
                     Arg::new("messages")
                         .long("messages")
                         .value_name("FILE")
+                        .value_parser(utils::path_arg)
                         .conflicts_with_all(["output", "masked"])
                         .help("A JSON object (YAML 1.2 when the file ends in .yaml or .yml) of message templates keyed by error kind, replacing those kinds' messages, for custom wording or another language: {\"AboveMaximum\": \"Wert {actual} ist größer als {maximum}\"}. Keys are the library's ValidationErrorKind variant names; placeholders are their fields"),
                 )
@@ -600,12 +611,12 @@ pub fn run() {
                 .map(String::as_str)
                 .expect("required LANG");
             let output_dir: PathBuf = gen_m
-                .get_one::<String>("output")
-                .map(|s| PathBuf::from(s.as_str()))
+                .get_one::<PathBuf>("output")
+                .cloned()
                 .expect("required --output");
-            let inputs: Vec<String> = gen_m
-                .get_many::<String>("inputs")
-                .map_or_default(|it| it.map(String::from).collect());
+            let inputs: Vec<PathBuf> = gen_m
+                .get_many::<PathBuf>("inputs")
+                .map_or_default(|it| it.cloned().collect());
             let schema_settings: JsonSchemaSettings = jss_settings(gen_m);
             let retrieval: RefRetrieval = RefRetrieval::from_matches(gen_m);
             generate::code_gen_settings(gen_m)
@@ -622,15 +633,13 @@ pub fn run() {
                 .map_err(CliFailure::from)
         }
         Some(("validate", val_m)) => {
-            let schema: Option<PathBuf> = val_m
-                .get_one::<String>("schema")
-                .map(|s| PathBuf::from(s.as_str()));
+            let schema: Option<PathBuf> = val_m.get_one::<PathBuf>("schema").cloned();
             let payloads: Vec<PathBuf> = val_m
-                .get_many::<String>("payload")
-                .map_or_default(|it| it.map(PathBuf::from).collect());
+                .get_many::<PathBuf>("payload")
+                .map_or_default(|it| it.cloned().collect());
             let resources: Vec<PathBuf> = val_m
-                .get_many::<String>("resource")
-                .map_or_default(|it| it.map(PathBuf::from).collect());
+                .get_many::<PathBuf>("resource")
+                .map_or_default(|it| it.cloned().collect());
             let schema_settings: JsonSchemaSettings = jss_settings(val_m);
             let retrieval: RefRetrieval = RefRetrieval::from_matches(val_m);
             validate::error_messages(val_m).and_then(|messages: Option<ErrorMessages>| {
@@ -655,16 +664,14 @@ pub fn run() {
                 _ => Transform::Canonicalize,
             };
             let schema: PathBuf = transform_m
-                .get_one::<String>("schema")
-                .or_else(|| transform_m.get_one::<String>("schema_file"))
-                .map(|s| PathBuf::from(s.as_str()))
+                .get_one::<PathBuf>("schema")
+                .or_else(|| transform_m.get_one::<PathBuf>("schema_file"))
+                .cloned()
                 .expect("--schema or SCHEMA is required");
             let resources: Vec<PathBuf> = transform_m
-                .get_many::<String>("resource")
-                .map_or_default(|it| it.map(PathBuf::from).collect());
-            let output: Option<PathBuf> = transform_m
-                .get_one::<String>("output")
-                .map(|s| PathBuf::from(s.as_str()));
+                .get_many::<PathBuf>("resource")
+                .map_or_default(|it| it.cloned().collect());
+            let output: Option<PathBuf> = transform_m.get_one::<PathBuf>("output").cloned();
             transform::run_transform(
                 transform,
                 &schema,

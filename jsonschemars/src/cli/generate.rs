@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn run_generate(
     lang: &str,
-    inputs: &[String],
+    inputs: &[PathBuf],
     output_dir: &Path,
     schema_settings: &JsonSchemaSettings,
     code_gen_settings: &CodeGenSettings,
@@ -224,8 +224,8 @@ fn type_customizations(
             .get_many::<String>(name)
             .map_or_else(Vec::new, |values| values.cloned().collect())
     };
-    if let Some(path) = flag("cgs-patch") {
-        for (name, patch) in read_patches(Path::new(path))? {
+    if let Some(path) = matches.get_one::<PathBuf>("cgs-patch") {
+        for (name, patch) in read_patches(path)? {
             b = b.patch(name, patch);
         }
     }

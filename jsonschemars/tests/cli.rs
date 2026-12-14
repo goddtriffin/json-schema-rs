@@ -5089,7 +5089,9 @@ const CUSTOMER: &str = r#"{"title":"Customer","type":"object","properties":{"nam
 fn cross_file_dir(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, json) in files {
-        fs::write(dir.path().join(name), json).expect("write schema file");
+        let path: PathBuf = dir.path().join(name);
+        fs::create_dir_all(path.parent().expect("a file has a parent")).expect("create parent dir");
+        fs::write(path, json).expect("write schema file");
     }
     let canonical: PathBuf = dir.path().canonicalize().expect("canonical temp dir");
     (dir, canonical)
@@ -9889,5 +9891,541 @@ fn cli_validate_strict_openapi_accepts_a_discriminator() {
         ],
     );
     let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+/// The `file:` URI of `path` (absolute), as another tool would print it.
+fn uri_of(path: &Path) -> String {
+    json_schema_rs::file_uri(path).expect("an absolute UTF-8 path has a file: URI")
+}
+
+/// Runs `jsonschemars <args>` from `cwd` with no stdin; returns its exit code, stdout and stderr.
+fn cli_run(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(jsonschemars_bin())
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsonschemars");
+    (
+        output.status.code().expect("exit code"),
+        String::from_utf8(output.stdout).expect("utf8 stdout"),
+        String::from_utf8(output.stderr).expect("utf8 stderr"),
+    )
+}
+
+/// An order whose `customer` is the sibling file `customer.json`, with a payload missing the
+/// customer's name.
+const ORDER_FILES: [(&str, &str); 3] = [
+    (
+        "order.json",
+        r#"{"title":"Order","type":"object","properties":{"customer":{"$ref":"customer.json"}},"required":["customer"]}"#,
+    ),
+    (
+        "customer.json",
+        r#"{"title":"Customer","type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+    ),
+    ("bad.json", r#"{"customer":{}}"#),
+];
+
+#[test]
+fn cli_file_uri_schema_validates_like_its_path() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&ORDER_FILES);
+    let schema: PathBuf = dir.join("order.json");
+    let args = |schema: &str| -> (i32, String, String) {
+        cli_run(
+            &dir,
+            &[
+                "validate", "-s", schema, "-p", "bad.json", "--output", "verbose",
+            ],
+        )
+    };
+    let expected: (i32, String, String) = args(schema.to_str().unwrap());
+    let actual: (i32, String, String) = args(&uri_of(&schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_schema_resolves_its_ids_like_its_path() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "root.json",
+            r##"{"$id":"sub/root.json","type":"object","properties":{"a":{"$ref":"item.json"},"b":{"$ref":"#/$defs/inner"}},"$defs":{"inner":{"$id":"inner/x.json","$ref":"../item.json"}}}"##,
+        ),
+        ("item.json", r#"{"type":"string"}"#),
+        ("sub/item.json", r#"{"type":"integer"}"#),
+        ("payload.json", r#"{"a":"text","b":"text"}"#),
+    ]);
+    let schema: PathBuf = dir.join("root.json");
+    let args = |schema: &str| -> (i32, String, String) {
+        cli_run(
+            &dir,
+            &[
+                "validate",
+                "-s",
+                schema,
+                "-p",
+                "payload.json",
+                "--output",
+                "verbose",
+            ],
+        )
+    };
+    let expected: (i32, String, String) = args(schema.to_str().unwrap());
+    let actual: (i32, String, String) = args(&uri_of(&schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_schema_decodes_a_percent_encoded_space() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("my dir/s.json", NAMED), ("a.json", r#"{"name":"a"}"#)]);
+    let uri: String = uri_of(&dir.join("my dir").join("s.json"));
+    let actual: (bool, (i32, String, String)) = (
+        uri.contains("my%20dir"),
+        cli_run(&dir, &["validate", "-s", &uri, "-p", "a.json"]),
+    );
+    let expected: (bool, (i32, String, String)) = (true, (0, String::new(), String::new()));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_schema_accepts_the_localhost_authority() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", NAMED), ("a.json", r#"{"name":1}"#)]);
+    let uri: String = uri_of(&dir.join("s.json")).replacen("file://", "file://localhost", 1);
+    let expected: (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", "s.json", "-p", "a.json"]);
+    let actual: (i32, String, String) = cli_run(&dir, &["validate", "-s", &uri, "-p", "a.json"]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_yaml_schema_is_read_as_yaml() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.yaml", "type: object\nrequired: [name]\n"),
+        ("a.json", "{}"),
+    ]);
+    let schema: PathBuf = dir.join("s.yaml");
+    let expected: (i32, String, String) = cli_run(
+        &dir,
+        &["validate", "-s", schema.to_str().unwrap(), "-p", "a.json"],
+    );
+    let actual: (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", &uri_of(&schema), "-p", "a.json"]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_openapi_document_reaches_itself_by_file_name() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "api.yaml",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      properties:\n        tag:\n          $ref: 'api.yaml#/components/schemas/Tag'\n    Tag:\n      type: string\n",
+        ),
+        ("a.json", r#"{"tag":1}"#),
+    ]);
+    let schema: PathBuf = dir.join("api.yaml");
+    let args = |schema: &str| -> (i32, String, String) {
+        cli_run(
+            &dir,
+            &[
+                "validate",
+                "-s",
+                schema,
+                "-p",
+                "a.json",
+                "--jss-input-format",
+                "openapi",
+                "--jss-openapi-schema",
+                "Pet",
+            ],
+        )
+    };
+    let expected: (i32, String, String) = args(schema.to_str().unwrap());
+    let actual: (i32, String, String) = args(&uri_of(&schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_payload_is_read() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", NAMED), ("a.yaml", "name: 1\n")]);
+    let payload: PathBuf = dir.join("a.yaml");
+    let expected: (i32, String, String) = cli_run(
+        &dir,
+        &["validate", "-s", "s.json", "-p", payload.to_str().unwrap()],
+    );
+    let actual: (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", "s.json", "-p", &uri_of(&payload)]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_payload_without_schema_resolves_its_schema_like_its_path() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", NAMED),
+        ("a.json", r#"{"$schema":"s.json","name":1}"#),
+    ]);
+    let payload: PathBuf = dir.join("a.json");
+    let expected: (i32, String, String) =
+        cli_run(&dir, &["validate", "-p", payload.to_str().unwrap()]);
+    let actual: (i32, String, String) = cli_run(&dir, &["validate", "-p", &uri_of(&payload)]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_resource_is_reached_by_its_id() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"properties":{"customer":{"$ref":"https://example.com/customer.json"}}}"#,
+        ),
+        (
+            "customer.json",
+            r#"{"$id":"https://example.com/customer.json","required":["name"]}"#,
+        ),
+        ("a.json", r#"{"customer":{"name":"a"}}"#),
+    ]);
+    let actual: (i32, String, String) = cli_run(
+        &dir,
+        &[
+            "validate",
+            "-s",
+            "s.json",
+            "-r",
+            &uri_of(&dir.join("customer.json")),
+            "-p",
+            "a.json",
+        ],
+    );
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_messages_file_is_read() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", AGE),
+        ("a.json", r#"{"age":15}"#),
+        ("messages.json", r#"{"AboveMaximum":"too old: {actual}"}"#),
+    ]);
+    let messages: PathBuf = dir.join("messages.json");
+    let args = |messages: &str| -> (i32, String, String) {
+        cli_run(
+            &dir,
+            &[
+                "validate",
+                "-s",
+                "s.json",
+                "-p",
+                "a.json",
+                "--messages",
+                messages,
+            ],
+        )
+    };
+    let expected: (i32, String, String) = args(messages.to_str().unwrap());
+    let actual: (i32, String, String) = args(&uri_of(&messages));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_file_root_lets_a_ref_read_files_under_it() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&ORDER_FILES);
+    let elsewhere = tempfile::tempdir().expect("temp cwd");
+    let actual: (i32, String, String) = cli_run(
+        elsewhere.path(),
+        &[
+            "validate",
+            "-s",
+            dir.join("order.json").to_str().unwrap(),
+            "-p",
+            dir.join("bad.json").to_str().unwrap(),
+            "--file-root",
+            &uri_of(&dir),
+            "--output",
+            "flag",
+        ],
+    );
+    let expected: (i32, String, String) = (
+        1,
+        "{\n  \"valid\": false\n}\n".to_string(),
+        "error: validation failed\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn cli_file_uri_cacert_is_read() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("s.json", NAMED),
+        ("a.json", r#"{"name":"a"}"#),
+        ("ca.pem", "not a certificate"),
+    ]);
+    let actual: (i32, String, String) = cli_run(
+        &dir,
+        &[
+            "validate",
+            "-s",
+            "s.json",
+            "-p",
+            "a.json",
+            "--allow-remote-refs",
+            "--cacert",
+            &uri_of(&dir.join("ca.pem")),
+        ],
+    );
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        format!(
+            "error: --cacert {} holds no certificate\n",
+            dir.join("ca.pem").display()
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_bundle_schema_resource_and_output() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        (
+            "s.json",
+            r#"{"properties":{"customer":{"$ref":"https://example.com/customer.json"},"order":{"$ref":"order.json"}}}"#,
+        ),
+        (
+            "customer.json",
+            r#"{"$id":"https://example.com/customer.json","required":["name"]}"#,
+        ),
+        (ORDER_FILES[0].0, ORDER_FILES[0].1),
+        (ORDER_FILES[1].0, ORDER_FILES[1].1),
+    ]);
+    let run = |schema: &str, resource: &str, output: &str| -> (i32, String, String, String) {
+        let (code, stdout, stderr): (i32, String, String) = cli_run(
+            &dir,
+            &["bundle", "-s", schema, "-r", resource, "-o", output],
+        );
+        let written: String = fs::read_to_string(dir.join("out.json")).unwrap_or_default();
+        let _ = fs::remove_file(dir.join("out.json"));
+        (code, stdout, stderr, written)
+    };
+    let expected: (i32, String, String, String) = run(
+        dir.join("s.json").to_str().unwrap(),
+        dir.join("customer.json").to_str().unwrap(),
+        dir.join("out.json").to_str().unwrap(),
+    );
+    let actual: (i32, String, String, String) = run(
+        &uri_of(&dir.join("s.json")),
+        &uri_of(&dir.join("customer.json")),
+        &uri_of(&dir.join("out.json")),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_transforms_take_the_schema_as_a_positional_argument() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&ORDER_FILES);
+    let schema: PathBuf = dir.join("order.json");
+    let run = |schema: &str| -> Vec<(i32, String, String)> {
+        ["bundle", "dereference", "canonicalize"]
+            .iter()
+            .map(|command| cli_run(&dir, &[command, schema]))
+            .collect()
+    };
+    let expected: Vec<(i32, String, String)> = run(schema.to_str().unwrap());
+    let actual: Vec<(i32, String, String)> = run(&uri_of(&schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_dereference_and_canonicalize_read_the_schema_flag() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&ORDER_FILES);
+    let schema: PathBuf = dir.join("order.json");
+    let run = |schema: &str| -> Vec<(i32, String, String)> {
+        ["dereference", "canonicalize"]
+            .iter()
+            .map(|command| cli_run(&dir, &[command, "-s", schema]))
+            .collect()
+    };
+    let expected: Vec<(i32, String, String)> = run(schema.to_str().unwrap());
+    let actual: Vec<(i32, String, String)> = run(&uri_of(&schema));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_generate_inputs_output_and_patch() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("basket.json", BASKET),
+        ("more/order.json", ORDER_FILES[0].1),
+        ("more/customer.json", ORDER_FILES[1].1),
+        ("patch.json", r#"{"Veg":{"rename":"Vegetable"}}"#),
+    ]);
+    let run = |path: &dyn Fn(&Path) -> String| -> (i32, String, String, Vec<(String, String)>) {
+        let out = tempfile::tempdir().expect("temp out dir");
+        let out_path: PathBuf = out.path().canonicalize().expect("canonical out dir");
+        let (code, stdout, stderr): (i32, String, String) = cli_run(
+            &dir,
+            &[
+                "generate",
+                "rust",
+                "-o",
+                &path(&out_path),
+                "--cgs-patch",
+                &path(&dir.join("patch.json")),
+                &path(&dir.join("basket.json")),
+                &path(&dir.join("more")),
+            ],
+        );
+        let mut files: Vec<(String, String)> = walkdir_files(&out_path);
+        files.sort();
+        (code, stdout, stderr, files)
+    };
+    let expected: (i32, String, String, Vec<(String, String)>) =
+        run(&|path: &Path| path.to_str().unwrap().to_string());
+    let actual: (i32, String, String, Vec<(String, String)>) = run(&|path: &Path| uri_of(path));
+    assert_eq!(expected, actual);
+}
+
+/// Runs `validate -s <schema> -p a.json` in a directory holding `s.json` and `a.json`; returns
+/// the exit code and stderr.
+fn cli_validate_schema_arg(schema: &str) -> (i32, String) {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) =
+        cross_file_dir(&[("s.json", NAMED), ("a.json", r#"{"name":"a"}"#)]);
+    let (code, _stdout, stderr): (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", schema, "-p", "a.json"]);
+    (code, stderr)
+}
+
+#[test]
+fn cli_file_uri_with_a_relative_path_is_refused() {
+    let expected: (i32, String) = (
+        2,
+        "error: invalid value 'file:s.json' for '--schema <FILE>': the file: URI holds a relative path; write file:///absolute/path or a plain path\n\nFor more information, try '--help'.\n".to_string(),
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:s.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_naming_another_host_is_refused() {
+    let expected: (i32, String) = (
+        2,
+        "error: invalid value 'file://example.com/s.json' for '--schema <FILE>': the file: URI names no local file: it names the host \"example.com\"; only local files are read\n\nFor more information, try '--help'.\n".to_string(),
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file://example.com/s.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_http_uri_argument_is_refused() {
+    let expected: (i32, String) = (
+        2,
+        "error: invalid value 'https://example.com/s.json' for '--schema <FILE>': only local files are read here, not https: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\n".to_string(),
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("https://example.com/s.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_http_uri_payload_is_refused() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[("s.json", NAMED)]);
+    let actual: (i32, String, String) = cli_run(
+        &dir,
+        &[
+            "validate",
+            "-s",
+            "s.json",
+            "-p",
+            "http://example.com/a.json",
+        ],
+    );
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        "error: invalid value 'http://example.com/a.json' for '--payload <FILE>': only local files are read here, not http: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// `validate -s <schema>`'s stderr line for a refused `--schema` value.
+fn refused_schema(schema: &str, reason: &str) -> (i32, String) {
+    (
+        2,
+        format!(
+            "error: invalid value '{schema}' for '--schema <FILE>': {reason}\n\nFor more information, try '--help'.\n"
+        ),
+    )
+}
+
+#[test]
+fn cli_file_uri_with_an_encoded_slash_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///d%2Fe/s.json",
+        "the file: URI names no local file: its path encodes a path separator (%2F) inside a segment, which no file name holds",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///d%2Fe/s.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_query_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///s.json?q=1",
+        "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///s.json?q=1");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_fragment_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///s.json#frag",
+        "the file: URI has a query or fragment, which no file has; percent-encode a ? or # in the file name (%3F, %23)",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///s.json#frag");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_path_that_is_not_utf8_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///a%FF.json",
+        "the file: URI names no local file: its decoded path is not UTF-8",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///a%FF.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_file_uri_with_a_bad_percent_escape_is_refused() {
+    let expected: (i32, String) = refused_schema(
+        "file:///a%ZZ.json",
+        "the file: URI names no local file: it is not a URI: invalid percent-encoded octet at index 9",
+    );
+    let actual: (i32, String) = cli_validate_schema_arg("file:///a%ZZ.json");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_ref_to_a_file_uri_with_an_encoded_slash_is_refused() {
+    let (_dir, dir): (tempfile::TempDir, PathBuf) = cross_file_dir(&[
+        ("d/e.json", r#"{"type":"string"}"#),
+        ("a.json", r#""text""#),
+    ]);
+    let schema: String = format!(r#"{{"$ref":"{}/d%2Fe.json"}}"#, uri_of(&dir));
+    fs::write(dir.join("s.json"), schema).expect("write schema");
+    let actual: (i32, String, String) =
+        cli_run(&dir, &["validate", "-s", "s.json", "-p", "a.json"]);
+    let uri: String = format!("{}/d%2Fe.json", uri_of(&dir));
+    let expected: (i32, String, String) = (
+        2,
+        String::new(),
+        format!(
+            "schema error: $ref \"{uri}\" at root (\"{uri}\") does not resolve: could not retrieve \"{uri}\": its path encodes a path separator (%2F) inside a segment, which no file name holds\nerror: the schema cannot be used: 1 problem(s)\n"
+        ),
+    );
     assert_eq!(expected, actual);
 }

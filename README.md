@@ -283,7 +283,8 @@ jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
 ```
 
-`jsonschemars <command> --help` lists every option.
+`jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
+`file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).
 
 Coming from another CLI: `jsonschema-cli validate schema.json -i a.json -i b.json` and
 `boon schema.json a.json b.json` become `jsonschemars validate -s schema.json -p a.json -p b.json`.
