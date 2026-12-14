@@ -97,6 +97,34 @@ function sameSlot(a: Action, b: Action): boolean {
   return true;
 }
 
+/**
+ * A fetch that never got a response: the network dropped, or leaving the page aborted it. Nothing
+ * is wrong with the site, so it is not reported; the next change tries again.
+ */
+export class NetworkFailure extends Error {
+  override name: string = "NetworkFailure";
+}
+
+/**
+ * The core's wasm response. A fetch that gets no response is a {@link NetworkFailure}; a response
+ * that is not 2xx is a plain error, reported like any other.
+ */
+export async function fetchCore(url: string, fetcher: (url: string) => Promise<Response> = fetch): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetcher(url);
+  } catch (error) {
+    throw new NetworkFailure(String(error), { cause: error });
+  }
+  if (!response.ok) throw new Error(`the core's wasm (${url}) answered HTTP ${response.status}`);
+  return response;
+}
+
+/** Whether `error` is an expected network failure ({@link NetworkFailure}, or an aborted fetch), kept out of error reports. */
+export function isNetworkFailure(error: unknown): boolean {
+  return error instanceof NetworkFailure || (error instanceof DOMException && error.name === "AbortError");
+}
+
 /** The validator for `page`; nothing runs until {@link Validator.start}. */
 export function startValidator(page: Page): Validator {
   const words: Words = page.words ?? VALIDATOR_WORDS;
@@ -179,9 +207,9 @@ export function startValidator(page: Page): Validator {
   }
 
   /**
-   * {@link boot}, never rejecting: a failed start (a flaky wasm fetch, a blocked worker) shows
-   * the page's start failure, goes to the error reports as an uncaught error would, and is
-   * retried by the next change.
+   * {@link boot}, never rejecting: a failed start (a dropped wasm fetch, a blocked worker) shows
+   * the page's start failure and is retried by the next change. It goes to the error reports as an
+   * uncaught error would, unless it is a {@link isNetworkFailure network failure}.
    */
   async function launch(): Promise<void> {
     try {
@@ -189,7 +217,7 @@ export function startValidator(page: Page): Validator {
     } catch (error) {
       stopped = true;
       page.startFailed();
-      reportError(error);
+      if (!isNetworkFailure(error)) reportError(error);
     }
   }
 
@@ -198,11 +226,17 @@ export function startValidator(page: Page): Validator {
     stopped = false;
     const started: Worker = new Worker(page.worker, { type: "module" });
     worker = started;
-    wasm ??= WebAssembly.compileStreaming(fetch(page.wasm));
+    wasm ??= WebAssembly.compileStreaming(fetchCore(page.wasm));
     try {
       started.postMessage({ t: "module", module: await wasm });
     } catch (error) {
       wasm = null;
+      // The worker would only echo it back as a plain error: keep it whole, so it can stay quiet.
+      if (isNetworkFailure(error)) {
+        started.terminate();
+        if (worker === started) worker = null;
+        throw error;
+      }
       started.postMessage({ t: "module", error: String(error) });
     }
     try {

@@ -1,6 +1,7 @@
 use super::stderr::write_stderr_line;
 use super::yaml;
 use json_schema_rs::sanitizers::unique_module_names;
+use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
     Dialect, DialectWarning, InputFormat, JsonSchemaSettings, Schema, file_path, file_uri,
     resolve_dialect,
@@ -155,21 +156,11 @@ pub(crate) fn display_schema_path(path: &Path) -> String {
     }
 }
 
-/// The byte order mark U+FEFF, as UTF-8 writes it (`EF BB BF`).
-const UTF8_BOM: &[u8] = "\u{FEFF}".as_bytes();
-
-/// `bytes` without a leading UTF-8 byte order mark. RFC 8259 §8.1 lets a parser ignore one,
-/// and Windows tools write one by default; `serde_json` refuses it. Schemas skip it in
-/// [`Schema::new_from_slice`] and documents a `$ref` names in the library's retrievers.
-pub(crate) fn skip_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
-}
-
 pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::Value, String> {
     let mut buf: Vec<u8> = Vec::new();
     r.read_to_end(&mut buf)
         .map_err(|e| format!("failed to read payload: {e}"))?;
-    serde_json::from_slice(skip_bom(&buf)).map_err(|e| format!("invalid JSON payload: {e}"))
+    serde_json::from_slice(skip_bom_bytes(&buf)).map_err(|e| format!("invalid JSON payload: {e}"))
 }
 
 pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, String> {
@@ -177,7 +168,8 @@ pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, S
     if is_yaml(path) {
         yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML payload: {e}"))
     } else {
-        serde_json::from_slice(skip_bom(&bytes)).map_err(|e| format!("invalid JSON payload: {e}"))
+        serde_json::from_slice(skip_bom_bytes(&bytes))
+            .map_err(|e| format!("invalid JSON payload: {e}"))
     }
 }
 

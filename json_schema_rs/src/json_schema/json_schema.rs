@@ -1571,14 +1571,36 @@ fn read_data_field<'de, A: MapAccess<'de>>(
 /// The byte order mark U+FEFF, as UTF-8 writes it (`EF BB BF`).
 const UTF8_BOM: &str = "\u{FEFF}";
 
-/// `text` without a leading byte order mark. RFC 8259 §8.1 lets a parser ignore one, and
-/// Windows tools write one by default; `serde_json` refuses it.
-pub(crate) fn skip_bom(text: &str) -> &str {
+/// `text` without one leading byte order mark (U+FEFF). [RFC 8259 §8.1] lets a parser ignore
+/// one, and Windows tools write one by default; `serde_json` refuses it. [`Schema::new_from_str`],
+/// [`Schema::new_from_slice`] and the retrievers already skip it; call this before handing other
+/// JSON text to `serde_json`. Only the first character: a second BOM, or one after whitespace,
+/// stays.
+///
+/// ```
+/// use json_schema_rs::skip_bom;
+///
+/// assert_eq!(skip_bom("\u{FEFF}{}"), "{}");
+/// assert_eq!(skip_bom("\u{FEFF}\u{FEFF}{}"), "\u{FEFF}{}");
+/// assert_eq!(skip_bom(" \u{FEFF}{}"), " \u{FEFF}{}");
+/// ```
+///
+/// [RFC 8259 §8.1]: https://www.rfc-editor.org/rfc/rfc8259#section-8.1
+#[must_use]
+pub fn skip_bom(text: &str) -> &str {
     text.strip_prefix(UTF8_BOM).unwrap_or(text)
 }
 
-/// [`skip_bom`] for bytes.
-fn skip_bom_bytes(bytes: &[u8]) -> &[u8] {
+/// [`skip_bom`] for bytes not yet decoded: one leading `EF BB BF` removed.
+///
+/// ```
+/// use json_schema_rs::skip_bom_bytes;
+///
+/// assert_eq!(skip_bom_bytes(b"\xEF\xBB\xBF{}"), b"{}");
+/// assert_eq!(skip_bom_bytes(b"\xEF\xBB{}"), b"\xEF\xBB{}");
+/// ```
+#[must_use]
+pub fn skip_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(UTF8_BOM.as_bytes()).unwrap_or(bytes)
 }
 

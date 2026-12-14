@@ -24,7 +24,7 @@ use std::num::NonZeroUsize;
 
 use json_schema_rs::{
     CompiledSchema, FormatMode, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
-    RegistryBuilder, Schema, SpecVersion, ValidationError,
+    RegistryBuilder, Schema, SpecVersion, ValidationError, skip_bom,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -594,9 +594,11 @@ fn percent_decode(fragment: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
 }
 
-/// The document's text as JSON, or where and why it is not.
+/// The document's text as JSON, or where and why it is not. One leading byte order mark is
+/// skipped, as the library and the CLI do (a file a Windows tool wrote, pasted in); positions
+/// still count it, since the editor holds it.
 fn parse_json(document: &Document) -> Result<Value, Problem> {
-    serde_json::from_str(&document.text).map_err(|error: serde_json::Error| {
+    serde_json::from_str(skip_bom(&document.text)).map_err(|error: serde_json::Error| {
         let message: String = error.to_string();
         // serde_json appends " at line L column C"; the position is reported on its own.
         let message: String = message
@@ -692,7 +694,7 @@ pub fn choose_root(request: &Request) -> RootChoice {
 fn referenced_documents(documents: &[Document], settings: Settings) -> BTreeSet<usize> {
     let values: Vec<Option<Value>> = documents
         .iter()
-        .map(|document: &Document| serde_json::from_str(&document.text).ok())
+        .map(|document: &Document| serde_json::from_str(skip_bom(&document.text)).ok())
         .collect();
     let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
     for (index, (document, value)) in documents.iter().zip(&values).enumerate() {

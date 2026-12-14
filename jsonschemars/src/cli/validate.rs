@@ -7,12 +7,13 @@ use super::retrieval::{CliRetriever, RefRetrieval};
 use super::stderr::write_stderr_line;
 use super::stdout::write_stdout;
 use super::utils::{
-    display_schema_path, is_yaml, read_payload_from_path, read_payload_from_reader, skip_bom,
+    display_schema_path, is_yaml, read_payload_from_path, read_payload_from_reader,
 };
 use super::yaml;
 use clap::ArgMatches;
 #[cfg(feature = "linear-regex")]
 use json_schema_rs::RegexEngine;
+use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
     CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat, JsonSchemaSettings, Output,
     OutputFormat, Registry, Schema, ValidationError, ValidationResult, best_match, file_uri,
@@ -138,7 +139,8 @@ fn read_messages(path: &Path) -> Result<Value, String> {
     if is_yaml(path) {
         yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML messages: {e}"))
     } else {
-        serde_json::from_slice(skip_bom(&bytes)).map_err(|e| format!("invalid JSON messages: {e}"))
+        serde_json::from_slice(skip_bom_bytes(&bytes))
+            .map_err(|e| format!("invalid JSON messages: {e}"))
     }
 }
 

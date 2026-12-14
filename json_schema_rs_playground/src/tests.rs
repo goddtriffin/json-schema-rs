@@ -752,3 +752,219 @@ fn rendered_error_separates_its_instance_and_schema_places() {
     );
     assert_eq!(expected, actual);
 }
+
+const BOM: &str = "\u{FEFF}";
+
+fn with_bom(text: &str) -> String {
+    format!("{BOM}{text}")
+}
+
+/// Each error's instance location, instance position and schema position.
+type Places = Vec<(String, Option<Position>, Option<Position>)>;
+
+/// Each instance's error places, or the malformed problem's position.
+fn verdicts(report: &Report) -> Vec<Result<Places, Option<Position>>> {
+    (0..report.instances.len())
+        .map(|index: usize| match outcome(report, index) {
+            Outcome::Malformed { problem } => Err(problem.at),
+            _ => Ok(errors(report, index)
+                .into_iter()
+                .map(|error: Error| (error.instance_location, error.at, error.schema_at))
+                .collect()),
+        })
+        .collect()
+}
+
+/// A position as the editor counts it in the text with a leading BOM: one more UTF-16 column on
+/// the first line, the BOM's.
+fn after_bom(position: Option<Position>) -> Option<Position> {
+    position.map(|position: Position| Position {
+        line: position.line,
+        column: if position.line == 1 {
+            position.column + 1
+        } else {
+            position.column
+        },
+    })
+}
+
+#[test]
+fn schema_and_instance_with_a_bom_validate_like_the_documents_without_it() {
+    let schema: &str = "{\"properties\": {\"n\": {\"minimum\": 3}}}";
+    let instances: [&str; 3] = ["{\"n\": 1}", "{\n  \"n\": 1\n}", "{\"n\": 5}"];
+    for (index, instance) in instances.iter().enumerate() {
+        let plain: Report = validate(&request(
+            &[("s.json", schema)],
+            &[instance],
+            Settings::default(),
+        ));
+        let bom: Report = validate(&request(
+            &[("s.json", &with_bom(schema))],
+            &[&with_bom(instance)],
+            Settings::default(),
+        ));
+        let expected: Vec<(bool, Places)> = vec![(
+            is_valid(&plain, 0),
+            errors(&plain, 0)
+                .into_iter()
+                .map(|error: Error| {
+                    (
+                        error.instance_location,
+                        after_bom(error.at),
+                        after_bom(error.schema_at),
+                    )
+                })
+                .collect(),
+        )];
+        let actual: Vec<(bool, Places)> = vec![(
+            is_valid(&bom, 0),
+            errors(&bom, 0)
+                .into_iter()
+                .map(|error: Error| (error.instance_location, error.at, error.schema_at))
+                .collect(),
+        )];
+        assert_eq!(expected, actual, "instance {index}");
+        assert_eq!(index == 2, is_valid(&bom, 0), "instance {index}");
+        assert_eq!(0, problems(&bom).len(), "instance {index}");
+    }
+}
+
+#[test]
+fn bom_in_one_pane_only_is_skipped_in_either() {
+    let schema: &str = "{\"type\": \"string\"}";
+    let expected: Vec<bool> = vec![true, false, true, false];
+    let actual: Vec<bool> = [
+        (with_bom(schema), "\"a\"".to_string()),
+        (with_bom(schema), "1".to_string()),
+        (schema.to_string(), with_bom("\"a\"")),
+        (schema.to_string(), with_bom("1")),
+    ]
+    .iter()
+    .map(|(schema, instance): &(String, String)| {
+        let report: Report = validate(&request(
+            &[("s.json", schema)],
+            &[instance],
+            Settings::default(),
+        ));
+        assert_eq!(0, problems(&report).len());
+        assert!(!matches!(outcome(&report, 0), Outcome::Malformed { .. }));
+        is_valid(&report, 0)
+    })
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn malformed_instance_with_a_bom_is_located_where_the_editor_shows_it() {
+    let cases: [&str; 3] = ["{\"a\": tru}", "{\n  \"a\": tru\n}", "[1,"];
+    for text in cases {
+        let plain: Report = validate(&request(&[("s.json", "{}")], &[text], Settings::default()));
+        let bom: Report = validate(&request(
+            &[("s.json", "{}")],
+            &[&with_bom(text)],
+            Settings::default(),
+        ));
+        let expected = verdicts(&plain)
+            .into_iter()
+            .map(|verdict| verdict.map_err(after_bom))
+            .collect::<Vec<_>>();
+        let actual = verdicts(&bom);
+        assert_eq!(expected, actual, "{text}");
+        assert!(
+            matches!(outcome(&bom, 0), Outcome::Malformed { .. }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn malformed_schema_with_a_bom_is_located_where_the_editor_shows_it() {
+    let report: Report = validate(&request(
+        &[("s.json", &with_bom("{\"type\": }"))],
+        &["1"],
+        Settings::default(),
+    ));
+    let expected: Vec<(Option<String>, Option<Position>)> = vec![(
+        Some("s.json".to_string()),
+        Some(Position {
+            line: 1,
+            column: 11,
+        }),
+    )];
+    let actual: Vec<(Option<String>, Option<Position>)> = problems(&report)
+        .into_iter()
+        .map(|problem: Problem| (problem.document, problem.at))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn only_one_leading_bom_is_skipped() {
+    let texts: [String; 4] = [
+        with_bom(&with_bom("{}")),
+        format!(" {BOM}{{}}"),
+        BOM.to_string(),
+        format!("{{}}{BOM}"),
+    ];
+    for text in &texts {
+        let report: Report = validate(&request(&[("s.json", "{}")], &[text], Settings::default()));
+        assert!(
+            matches!(outcome(&report, 0), Outcome::Malformed { .. }),
+            "{text:?}"
+        );
+        let report: Report = validate(&request(&[("s.json", text)], &["1"], Settings::default()));
+        assert_eq!(1, problems(&report).len(), "{text:?}");
+    }
+}
+
+#[test]
+fn referenced_document_with_a_bom_is_not_the_root() {
+    let expected: (Option<String>, ChosenBy) =
+        (Some("root.json".to_string()), ChosenBy::Unreferenced);
+    let choice = choose_root(&request(
+        &[
+            ("defs/address.json", &with_bom(ADDRESS)),
+            ("root.json", &with_bom(ROOT)),
+            ("id.json", &with_bom(ID)),
+        ],
+        &[],
+        Settings::default(),
+    ));
+    let actual: (Option<String>, ChosenBy) = (choice.name, choice.by);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn error_through_a_reference_into_a_document_with_a_bom_points_into_it() {
+    let report: Report = validate(&request(
+        &[
+            ("defs/address.json", &with_bom(ADDRESS)),
+            ("root.json", &with_bom(ROOT)),
+            ("id.json", &with_bom(ID)),
+        ],
+        &[&with_bom(r#"{"home": {}}"#), &with_bom(r#"{"id": "x"}"#)],
+        Settings::default(),
+    ));
+    let expected: Vec<Vec<(Option<String>, Option<Position>)>> = vec![
+        vec![(
+            Some("defs/address.json".to_string()),
+            Some(Position { line: 3, column: 3 }),
+        )],
+        vec![(
+            Some("id.json".to_string()),
+            Some(Position {
+                line: 1,
+                column: 41,
+            }),
+        )],
+    ];
+    let actual: Vec<Vec<(Option<String>, Option<Position>)>> = (0..2)
+        .map(|index: usize| {
+            errors(&report, index)
+                .into_iter()
+                .map(|error: Error| (error.schema_document, error.schema_at))
+                .collect()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}

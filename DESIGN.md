@@ -4992,7 +4992,9 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   settings) are the only ways to parse a document. Codegen, the CLI and the macro take the `Schema` they
   return, so draft resolution, strict parsing and the metaschema check happen in one place.
 - **A leading byte order mark is skipped** wherever JSON text is read: `Schema::new_from_*`,
-  `FileRetriever`, `HttpRetriever`, and the CLI's payloads and `--cgs-patch` file. Windows tools write one by
+  `FileRetriever`, `HttpRetriever`, the CLI's payloads and `--cgs-patch` file, and the playground's panes,
+  all through the public `skip_bom` and `skip_bom_bytes`. The playground's positions still count it, one
+  column on the first line, because its editor holds the character and places the caret by it. Windows tools write one by
   default (PowerShell's `Out-File -Encoding utf8`, Notepad's "UTF-8 with BOM"), and
   [RFC 8259 §8.1](https://www.rfc-editor.org/rfc/rfc8259#section-8.1) lets a parser ignore it. Only the
   first character: a second BOM, or one after whitespace, is still invalid JSON. Rejected: an error that
@@ -5043,6 +5045,10 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   The browser Sentry SDK sends the page's URL with every event (request URL, navigation breadcrumbs, span
   data), so the playground registers an event processor (`lib/reports.ts`) that cuts every `#v1=` fragment
   out of each string an event holds before it is sent.
+- **A dropped core download is not an error report.** A wasm fetch that gets no response (the network
+  dropped, or leaving the page aborted it) is the visitor's connection, not a site fault: the page shows that
+  the validator could not start, the next edit retries, and nothing goes to Sentry. A response that is not
+  2xx is a site fault and is reported.
 - **The editor is a plain textarea** with a line-number gutter, behind one small interface so it can be
   swapped: it makes the server-rendered page the working editor (no script swaps it out, so nothing shifts
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
