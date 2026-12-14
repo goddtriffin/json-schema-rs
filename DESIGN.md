@@ -4031,7 +4031,7 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
 
 ### Target dialect and document layout
 
-`ReverseCodeGenSettings` picks the target dialect (draft 4 to 2020-12, OpenAPI 3.0 / 3.1), the definitions
+`ReverseCodeGenSettings` picks the target dialect (draft 3 to 2020-12, OpenAPI 3.0 / 3.1), the definitions
 path, inlining, the `$schema` written and number formats; the default is spec-exact 2020-12.
 
 - **Build as 2020-12, convert once.** The derive, containers and hand-written impls all produce 2020-12 and
@@ -4181,6 +4181,49 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   definition and pointing the ref there (a ref from outside the document would still name the old place).
   The OpenAPI input reader does hoist a copy (*`OpenAPI` input*): there the refs are rewritten before parsing,
   so every ref that names the value is known, and the input must keep the data byte for byte.
+
+#### Draft 5 and draft 3
+
+- **Draft 5 is draft 4.** Draft 5 changed only wording and published no metaschema, so a draft-05 target
+  writes the draft-04 document byte for byte, `$schema` `http://json-schema.org/draft-04/schema#` included.
+  Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
+  it).
+- **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
+  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Draft 3 has no `$schema` reader in this library
+  (drafts 0 to 3 read as draft 4), so its tests read it back through a test-only translator into draft 4:
+  the draft-03 metaschema, translated, checks each document, and the translated document must accept and
+  reject what the model does.
+
+| Draft 4 | Draft 3 | Why / quirk |
+|---|---|---|
+| `allOf` | `extends` (an array) | |
+| `anyOf` | `type` holding the schemas | a union type: valid against any member |
+| `oneOf` | `type` holding the schemas, when no instance can match two branches; else `UnrepresentableKeyword` | the exact form needs every pair negated, quadratic in size |
+| `not` | `disallow: [S]` | |
+| `type` beside `anyOf` or `oneOf`, or both of those | the last disjunction stays in `type`; each other one is an `extends` entry `{"type": ...}` | one `type` per schema |
+| `required: [names]` | `"required": true` on each named property schema | a `$ref` property is wrapped `{"extends": [{"$ref"}], "required": true}`, since draft 3 replaces a schema holding `$ref` with its target |
+| a required name with no `properties` entry | an entry: `{"required": true}`, `{"required": true, "disallow": ["any"]}` under `additionalProperties: false`, or `{"required": true, "extends": [{"$ref": ".../additionalProperties"}]}` under a schema there | a `properties` entry takes the name from `additionalProperties`; beside `patternProperties` too: error (which one reads it depends on the patterns) |
+| `multipleOf` | `divisibleBy` | |
+| `format` `ipv4`, `hostname` | `ip-address`, `host-name` | |
+| boolean schema in a moved position | `{}` / `{"disallow": ["any"]}` | |
+| `minProperties`, `maxProperties`, `$schema` below the root, a fragment-only `id` | `UnrepresentableKeyword` | draft 3 lacks them (a draft-3 `id` is a URI only) |
+| `extends`, `disallow`, `divisibleBy` passed through as unknown keywords | `UnrepresentableKeyword` | draft 3 would read them |
+
+- **A `oneOf` is kept only when its branches are disjoint**, judged syntactically pair by pair, each branch
+  with its inline `allOf` members: their `type`s do not overlap (`integer` is inside `number`), their `enum`s
+  share no value or one's values are outside the other's types, one requires a property the other forbids
+  (a `never` schema, or closed `additionalProperties` without it), or both require a property whose schemas
+  are disjoint leaves (a tag). The derive's tagged enums all pass; an untagged enum is an `anyOf`.
+  Rejected: approximating an overlapping `oneOf` as `anyOf` (accepts instances the model rejects).
+- **Refs follow moved schemas.** Each schema the pass moves records its old and new pointer, and every
+  same-document pointer `$ref` is remapped by its deepest moved prefix, relative to the resource (`id`) it
+  is in. A ref whose target is no schema of the rewritten document, or a ref to another resource whose
+  pointer passes through `allOf`, `anyOf`, `oneOf` or `not`, is an error.
+- **Known gap.** A hand-written pointer `$ref` to a required property's own schema (`#/properties/a`) carries
+  that schema's `"required": true` along, so a property whose schema is that ref becomes required too. The
+  derive writes no such ref (it refers to definitions only).
+- **Drafts 0 to 2 are not targets.** They need `optional` instead of `required` and differ in more keywords;
+  each is a separate pass.
 
 #### Errors, never approximations
 

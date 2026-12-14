@@ -341,6 +341,30 @@ fn write_ref_to_inert_anchor(
 
 impl std::error::Error for ReverseCodeGenError {}
 
+impl ReverseCodeGenError {
+    /// Names `written` as the dialect of each of `errors` the generator reported while
+    /// converting for `converted_as`, the target `written` is converted through
+    /// ([`TargetDialect::converted_as`]): the error is about the dialect asked for.
+    pub(super) fn name_written_dialect(
+        errors: &mut [ReverseCodeGenError],
+        converted_as: TargetDialect,
+        written: TargetDialect,
+    ) {
+        for error in errors {
+            match error {
+                ReverseCodeGenError::UnrepresentableKeyword { dialect, .. }
+                | ReverseCodeGenError::RefToIgnoredId { dialect, .. }
+                | ReverseCodeGenError::RefToInertAnchor { dialect, .. }
+                    if *dialect == converted_as =>
+                {
+                    *dialect = written;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
