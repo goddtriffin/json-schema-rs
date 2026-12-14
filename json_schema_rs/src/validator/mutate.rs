@@ -226,10 +226,10 @@ impl CompiledSchema {
                                 }
                             }
                         }
-                        Keyword::AdditionalProperties { node, known } => {
-                            if self.is_known(known, key) == Ok(false) {
-                                nodes.push(*node);
-                            }
+                        Keyword::AdditionalProperties { node, known }
+                            if self.is_known(known, key) == Ok(false) =>
+                        {
+                            nodes.push(*node);
                         }
                         _ => {}
                     }
