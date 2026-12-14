@@ -129,6 +129,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 with `{"AboveMaximum": "Wert {actual} ist größer als das Maximum {maximum}"}`,
 `error.with_messages(&messages)` displays `/age: Wert 15 ist größer als das Maximum 10`.
 
+`CompiledSchema::validate_mut(&mut value)` changes the instance before validating it, as the builder
+asks (opt-in, outside the specification; `validate` and `is_valid` never change anything):
+`coerce_types(Some(CoerceTypes::Scalars))` turns `"2"` into `2` where the schema wants an integer
+(`CoerceTypes::Arrays` also wraps `"a"` into `["a"]`), `remove_additional(Some(RemoveAdditional::Disallowed))`
+drops the members `additionalProperties: false` rejects (`Undeclared`: also those no `properties`
+names), and `apply_defaults(true)` inserts missing properties' `default`. Only schemas that apply
+whatever the value holds change it, never `anyOf` / `oneOf` / `if` branches
+([why](DESIGN.md#changing-the-instance-validate_mut)).
+
 A schema document may nest arrays and objects at most 127 levels deep (`SCHEMA_NESTING_LIMIT`), the
 depth `serde_json` reads from text. A deeper `serde_json::Value`, or deeper input from any serde
 Deserializer, is a parse error, never a stack overflow.
@@ -278,6 +287,7 @@ jsonschemars validate --schema schema.json --payload data.json
 jsonschemars validate --schema schema.json --payload data.json --output basic
 jsonschemars validate --schema schema.json --payload data.json --best-match
 jsonschemars validate --schema schema.json --payload data.json --messages messages.de.json
+jsonschemars validate --schema schema.json --payload query.json --coerce-types scalars --remove-additional disallowed --apply-defaults
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json

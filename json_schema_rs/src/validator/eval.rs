@@ -1243,7 +1243,7 @@ impl CompiledSchema {
         }
     }
 
-    fn is_false(&self, id: NodeId) -> bool {
+    pub(crate) fn is_false(&self, id: NodeId) -> bool {
         matches!(*self.node(id).keywords, [Keyword::False])
     }
 

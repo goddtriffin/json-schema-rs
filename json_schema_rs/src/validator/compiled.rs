@@ -14,6 +14,7 @@ use super::format::Format;
 use super::instance::{Instance, InstanceObject, InstanceRef};
 #[cfg(feature = "linear-regex")]
 use super::linear_regex;
+use super::mutate::{CoerceTypes, Mutations, RemoveAdditional};
 use super::name_index::{NameIndex, PropertyTable};
 #[cfg(feature = "linear-regex")]
 use super::simple_pattern::SimplePattern;
@@ -937,8 +938,10 @@ pub struct CompiledSchema {
     /// only by the trace.
     pub(crate) annotations: IntMap<NodeId, NodeAnnotations>,
     /// Each node's `default` value, when it has one (see
-    /// [`CompiledSchema::validate_with_defaults`]). Cold: read only when defaults are applied.
+    /// [`CompiledSchemaBuilder::apply_defaults`]). Cold: read only when defaults are applied.
     pub(crate) defaults: IntMap<NodeId, Value>,
+    /// The changes [`CompiledSchema::validate_mut`] makes. Cold: read only by it.
+    pub(crate) mutations: Mutations,
 }
 
 /// The annotations a schema object produces when it passes.
@@ -1005,6 +1008,7 @@ pub struct CompiledSchemaBuilder {
     max_depth: Option<usize>,
     max_errors: Option<NonZeroUsize>,
     annotations: bool,
+    mutations: Mutations,
 }
 
 impl CompiledSchemaBuilder {
@@ -1308,6 +1312,37 @@ impl CompiledSchemaBuilder {
         self
     }
 
+    /// Whether [`CompiledSchema::validate_mut`] converts a value to a type its schema asks for
+    /// before validating it, and how (`None`, the default, converts nothing): `"5"` becomes `5`
+    /// where `type` is `integer`, `1` becomes `true` where it is `boolean`, and so on (see
+    /// [`CoerceTypes`]). This diverges from the specification, which never changes the
+    /// instance; [`CompiledSchema::validate`] and [`CompiledSchema::is_valid`] are unaffected.
+    #[must_use]
+    pub fn coerce_types(mut self, mode: Option<CoerceTypes>) -> Self {
+        self.mutations.coerce_types = mode;
+        self
+    }
+
+    /// Whether [`CompiledSchema::validate_mut`] removes members of an object its schema
+    /// forbids (or does not declare) before validating it, and which (`None`, the default,
+    /// removes nothing; see [`RemoveAdditional`]). This diverges from the specification, which
+    /// never changes the instance; [`CompiledSchema::validate`] and
+    /// [`CompiledSchema::is_valid`] are unaffected.
+    #[must_use]
+    pub fn remove_additional(mut self, mode: Option<RemoveAdditional>) -> Self {
+        self.mutations.remove_additional = mode;
+        self
+    }
+
+    /// Whether [`CompiledSchema::validate_mut`] inserts the `default` of each missing property
+    /// before validating (off by default). The specification makes `default` an annotation
+    /// only; [`CompiledSchema::validate`] and [`CompiledSchema::is_valid`] are unaffected.
+    #[must_use]
+    pub fn apply_defaults(mut self, enabled: bool) -> Self {
+        self.mutations.apply_defaults = enabled;
+        self
+    }
+
     fn register(mut self, name: String, check: FormatCheck) -> Self {
         let name: Box<str> = name.into_boxed_str();
         self.formats.retain(|format| format.name != name);
@@ -1349,7 +1384,9 @@ impl CompiledSchemaBuilder {
             return Err(errors);
         }
         compiler.custom_definitions.clone_from(&self.keywords);
-        compiler.compile()
+        let mut schema: CompiledSchema = compiler.compile()?;
+        schema.mutations = self.mutations;
+        Ok(schema)
     }
 }
 
@@ -2236,6 +2273,7 @@ impl<'r, 'a> Compiler<'r, 'a> {
             max_errors: self.max_errors,
             annotations: self.annotations,
             defaults: self.defaults,
+            mutations: Mutations::default(),
         };
         compiled.add_discriminators(&unions);
         Ok(compiled)
