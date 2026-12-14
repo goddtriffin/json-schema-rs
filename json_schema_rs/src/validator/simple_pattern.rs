@@ -1,17 +1,21 @@
 //! A non-allocating matcher for the patterns in a regular subset of ECMA-262, tried before the
 //! regular expression engine.
 //!
-//! The subset: ASCII character sets (a literal, `.`, `\d` / `\w` / `\s` and their negations, an
+//! The subset: character sets (a literal, `.`, `\d` / `\w` / `\s` and their negations, an
 //! escaped punctuation character, or a bracket class of those and ranges), groups (`(...)`,
-//! `(?:...)`), alternation, and the quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (greedy or
-//! lazy), with `^` only at the start and `$` only at the end of a top-level alternative. Without
-//! backreferences, lookaround or word boundaries, whether a pattern matches somewhere in a text
-//! does not depend on the order a backtracking engine tries its paths: it is a question about a
-//! regular language, which a Glushkov automaton (one state per character-set occurrence, at most
-//! 128 so a state set is one `u128`) decides in one pass over the text, without allocating. The
-//! matcher refuses any other pattern. It answers only while the text it reads is ASCII; on a
-//! non-ASCII byte it gives no answer and the caller asks the regular expression engine, so every
-//! Unicode rule stays with `regress`.
+//! `(?:...)`, `(?<name>...)`), alternation, and the quantifiers `*`, `+`, `?`, `{n}`, `{n,}`,
+//! `{n,m}` (greedy or lazy), with `^` only at the start and `$` only at the end of a top-level
+//! alternative. Without backreferences, lookaround or word boundaries, whether a pattern matches
+//! somewhere in a text does not depend on the order a backtracking engine tries its paths: it is
+//! a question about a regular language, which a Glushkov automaton (one state per character-set
+//! occurrence, at most 128 so a state set is one `u128`) decides in one pass over the text,
+//! without allocating. The matcher refuses any other pattern.
+//!
+//! It answers for every text, in time linear in the text whatever the pattern, so a pattern a
+//! backtracker runs in exponential time (`^(a+)+b$`, `^(a|aa)+b$`) costs no more than any other.
+//! Reading is by code point, as with the `u` flag: an ASCII byte takes one table lookup, a
+//! non-ASCII code point a binary search for the interval it falls in, among the intervals of
+//! non-ASCII code points no set of the pattern tells apart.
 
 use super::compiled::IntMap;
 
@@ -53,28 +57,121 @@ const WORD: AsciiSet = DIGIT
     .union(AsciiSet::single(b'_'));
 /// ECMA-262 `\s` within ASCII: TAB, LF, VT, FF, CR and SPACE.
 const SPACE: AsciiSet = AsciiSet::range(9, 13).union(AsciiSet::single(b' '));
-/// `.`: everything but the ASCII line terminators LF and CR.
+/// `.` within ASCII: everything but the line terminators LF and CR.
 const DOT: AsciiSet = AsciiSet::single(b'\n')
     .union(AsciiSet::single(b'\r'))
     .complement();
 
+/// The first code point above ASCII.
+const WIDE_MIN: u32 = 0x80;
+/// The last code point.
+const WIDE_MAX: u32 = 0x0010_FFFF;
+/// ECMA-262 `\s` above ASCII ([`WhiteSpace`] and [`LineTerminator`]): NBSP, the other space
+/// separators (`Zs`), LS, PS and ZWNBSP.
+///
+/// [`WhiteSpace`]: https://tc39.es/ecma262/#prod-WhiteSpace
+/// [`LineTerminator`]: https://tc39.es/ecma262/#prod-LineTerminator
+const WIDE_SPACE: [(u32, u32); 8] = [
+    (0xA0, 0xA0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x2028, 0x2029),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x3000, 0x3000),
+    (0xFEFF, 0xFEFF),
+];
+/// `.` above ASCII: everything but the line terminators LS and PS.
+const WIDE_DOT: [(u32, u32); 2] = [(WIDE_MIN, 0x2027), (0x202A, WIDE_MAX)];
+
+/// A set of code points: the ASCII ones as bits, the others as sorted, disjoint, non-adjacent
+/// inclusive ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CharSet {
+    ascii: AsciiSet,
+    wide: Vec<(u32, u32)>,
+}
+
+impl CharSet {
+    fn new(ascii: AsciiSet, wide: &[(u32, u32)]) -> CharSet {
+        CharSet {
+            ascii,
+            wide: wide.to_vec(),
+        }
+    }
+
+    /// Every code point from `lo` to `hi` inclusive.
+    fn range(lo: u32, hi: u32) -> CharSet {
+        let ascii: AsciiSet = match (u8::try_from(lo), u8::try_from(hi.min(127))) {
+            (Ok(lo), Ok(hi)) if lo < 128 => AsciiSet::range(lo, hi),
+            _ => AsciiSet::EMPTY,
+        };
+        let wide: Vec<(u32, u32)> = if hi >= WIDE_MIN {
+            vec![(lo.max(WIDE_MIN), hi)]
+        } else {
+            Vec::new()
+        };
+        CharSet { ascii, wide }
+    }
+
+    fn union(&mut self, other: &CharSet) {
+        self.ascii = self.ascii.union(other.ascii);
+        self.wide.extend_from_slice(&other.wide);
+        self.wide.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.wide.len());
+        for &(lo, hi) in &self.wide {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        self.wide = merged;
+    }
+
+    fn complement(&self) -> CharSet {
+        let mut wide: Vec<(u32, u32)> = Vec::with_capacity(self.wide.len() + 1);
+        let mut next: u32 = WIDE_MIN;
+        for &(lo, hi) in &self.wide {
+            if lo > next {
+                wide.push((next, lo - 1));
+            }
+            next = hi + 1;
+        }
+        if next <= WIDE_MAX {
+            wide.push((next, WIDE_MAX));
+        }
+        CharSet {
+            ascii: self.ascii.complement(),
+            wide,
+        }
+    }
+
+    /// Whether the set holds the non-ASCII code point `c`.
+    fn contains_wide(&self, c: u32) -> bool {
+        let after: usize = self.wide.partition_point(|&(lo, _)| lo <= c);
+        after > 0 && self.wide[after - 1].1 >= c
+    }
+}
+
 /// The set an escape stands for: `\d`, `\w`, `\s`, their negations, or an escaped ASCII
 /// punctuation character. Any other escape is outside the subset.
-fn escape(c: u8) -> Option<AsciiSet> {
+fn escape(c: u8) -> Option<CharSet> {
+    let space = || CharSet::new(SPACE, &WIDE_SPACE);
     match c {
-        b'd' => Some(DIGIT),
-        b'w' => Some(WORD),
-        b's' => Some(SPACE),
-        b'D' => Some(DIGIT.complement()),
-        b'W' => Some(WORD.complement()),
-        b'S' => Some(SPACE.complement()),
-        c if c.is_ascii_punctuation() => Some(AsciiSet::single(c)),
+        b'd' => Some(CharSet::new(DIGIT, &[])),
+        b'w' => Some(CharSet::new(WORD, &[])),
+        b's' => Some(space()),
+        b'D' => Some(CharSet::new(DIGIT, &[]).complement()),
+        b'W' => Some(CharSet::new(WORD, &[]).complement()),
+        b'S' => Some(space().complement()),
+        c if c.is_ascii_punctuation() => Some(CharSet::range(u32::from(c), u32::from(c))),
         _ => None,
     }
 }
 
 /// A byte-level reader over the pattern source.
 struct Reader<'s> {
+    source: &'s str,
     bytes: &'s [u8],
     at: usize,
 }
@@ -98,45 +195,58 @@ impl Reader<'_> {
         found
     }
 
+    /// The code point that starts with `first`, the byte just read, reading the rest of it.
+    fn code_point(&mut self, first: u8) -> Option<u32> {
+        if first.is_ascii() {
+            return Some(u32::from(first));
+        }
+        let c: char = self.source.get(self.at - 1..)?.chars().next()?;
+        self.at += c.len_utf8() - 1;
+        Some(u32::from(c))
+    }
+
     /// A bracket class, after its `[`.
-    fn class(&mut self) -> Option<AsciiSet> {
+    fn class(&mut self) -> Option<CharSet> {
         let negated: bool = self.eat(b'^');
-        let mut set: AsciiSet = AsciiSet::EMPTY;
+        let mut set: CharSet = CharSet::new(AsciiSet::EMPTY, &[]);
         // `[]` and `[^]` are the empty and the full class: outside the subset.
         if self.peek() == Some(b']') {
             return None;
         }
         loop {
-            let lo: u8 = match self.bump()? {
+            let lo: u32 = match self.bump()? {
                 b']' => break,
                 b'[' => return None,
                 b'\\' => {
                     let escaped: u8 = self.bump()?;
                     if escaped.is_ascii_punctuation() {
-                        escaped
+                        u32::from(escaped)
                     } else {
-                        set = set.union(escape(escaped)?);
+                        set.union(&escape(escaped)?);
                         continue;
                     }
                 }
-                c => c,
+                c => self.code_point(c)?,
             };
             let ranged: bool = self.peek() == Some(b'-')
                 && self.bytes.get(self.at + 1).is_some_and(|b| *b != b']');
             if ranged {
-                let hi: u8 = self.bytes[self.at + 1];
-                if hi == b'\\' || hi == b'[' || hi < lo {
+                let first: u8 = self.bytes[self.at + 1];
+                if first == b'\\' || first == b'[' {
                     return None;
                 }
                 self.at += 2;
-                set = set.union(AsciiSet::range(lo, hi));
+                let hi: u32 = self.code_point(first)?;
+                if hi < lo {
+                    return None;
+                }
+                set.union(&CharSet::range(lo, hi));
             } else {
-                set = set.union(AsciiSet::single(lo));
+                set.union(&CharSet::range(lo, lo));
             }
         }
         Some(if negated { set.complement() } else { set })
     }
-
     /// The quantifier after an atom, as `(min, max)`; `(1, 1)` when there is none.
     fn quantifier(&mut self) -> Option<(u32, u32)> {
         let bounds: (u32, u32) = match self.peek() {
@@ -179,7 +289,7 @@ const MAX_DEPTH: u32 = 32;
 /// A pattern (or part of one) in the subset, as parsed.
 #[derive(Debug)]
 enum Regex {
-    Set(AsciiSet),
+    Set(CharSet),
     Concat(Vec<Regex>),
     Alt(Vec<Regex>),
     /// `inner` repeated `min` to `max` times (`max` is `u32::MAX` for no bound).
@@ -240,11 +350,17 @@ impl Reader<'_> {
 
     /// One atom: a character set or a group.
     fn atom(&mut self, depth: u32) -> Option<Regex> {
-        let set: AsciiSet = match self.bump()? {
+        let set: CharSet = match self.bump()? {
             b'(' => {
-                // `(?=`, `(?!`, `(?<=`, `(?<!` and named groups are outside the subset.
+                // A group's name does not change what it matches; `(?=`, `(?!`, `(?<=` and
+                // `(?<!` are outside the subset.
                 if self.eat(b'?') && !self.eat(b':') {
-                    return None;
+                    if self.peek() != Some(b'<')
+                        || matches!(self.bytes.get(self.at + 1), Some(b'=' | b'!'))
+                    {
+                        return None;
+                    }
+                    self.at += self.bytes[self.at..].iter().position(|b| *b == b'>')? + 1;
                 }
                 if depth >= MAX_DEPTH {
                     return None;
@@ -252,11 +368,14 @@ impl Reader<'_> {
                 let inner: Regex = self.alternation(depth + 1)?;
                 return self.eat(b')').then_some(inner);
             }
-            b'.' => DOT,
+            b'.' => CharSet::new(DOT, &WIDE_DOT),
             b'\\' => escape(self.bump()?)?,
             b'[' => self.class()?,
             b'*' | b'+' | b'?' | b'{' | b'}' | b']' | b'^' | b'$' => return None,
-            c => AsciiSet::single(c),
+            c => {
+                let c: u32 = self.code_point(c)?;
+                CharSet::range(c, c)
+            }
         };
         Some(Regex::Set(set))
     }
@@ -294,7 +413,7 @@ fn states(mut bits: u128) -> impl Iterator<Item = usize> {
 /// (each copy of a repeated part is its own), and for each state the states that can follow it.
 #[derive(Debug, Default)]
 struct Builder {
-    sets: Vec<AsciiSet>,
+    sets: Vec<CharSet>,
     follow: Vec<u128>,
 }
 
@@ -306,7 +425,7 @@ impl Builder {
                     return None;
                 }
                 let bit: u128 = 1 << self.sets.len();
-                self.sets.push(*set);
+                self.sets.push(set.clone());
                 self.follow.push(0);
                 Some(Fragment {
                     nullable: false,
@@ -395,12 +514,21 @@ const DEAD: u8 = 1;
 const MATCHED: u8 = 2;
 
 /// A pattern in the subset the automaton decides (see the module docs), as a deterministic
-/// automaton over ASCII bytes: the Glushkov automaton determinized when the schema compiles,
-/// with a search restarting at every byte, so matching reads each byte once with one lookup.
+/// automaton over code points: the Glushkov automaton determinized when the schema compiles,
+/// with a search restarting at every code point, so matching reads each code point once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SimplePattern {
-    /// The state after reading a byte: `next[state * 128 + byte]`.
+    /// The state after reading an ASCII byte: `next[state * 128 + byte]`.
     next: Box<[u8]>,
+    /// The first code point of each interval of non-ASCII code points that no set of the
+    /// pattern tells apart, ascending from U+0080.
+    bounds: Box<[u32]>,
+    /// The input class of each interval of `bounds`.
+    wide_class: Box<[u8]>,
+    /// The state after reading a non-ASCII code point: `wide_next[state * classes + class]`.
+    wide_next: Box<[u8]>,
+    /// The number of input classes, the row length of `wide_next`.
+    classes: usize,
     /// The states in which the text read so far ends a match, one bit each.
     accepting: [u128; 2],
     /// Whether an alternative matches the empty string: then the empty text matches, and
@@ -413,8 +541,9 @@ pub(crate) struct SimplePattern {
 /// and end, at the edges of the text and anywhere else.
 struct Automaton {
     follow: Vec<u128>,
-    /// For each ASCII byte, the states whose set contains it.
-    accepts: [u128; 128],
+    /// For each input symbol (each ASCII byte, then each interval of non-ASCII code points),
+    /// the states whose set contains it.
+    accepts: Vec<u128>,
     /// The states a match can start in at the start of the text, and anywhere else (those
     /// of the alternatives without `^`).
     first_at_start: u128,
@@ -425,13 +554,19 @@ struct Automaton {
     last_anywhere: u128,
 }
 
+/// The rows of a determinized automaton: for ASCII bytes and for input classes.
+struct Rows {
+    next: Vec<u8>,
+    wide_next: Vec<u8>,
+}
+
 /// Subset construction over [`Automaton`]: each deterministic state stands for the set of
 /// automaton states the live match attempts are in.
 struct Determinizer<'a> {
     automaton: &'a Automaton,
-    /// The bytes no state tells apart share a class: each byte's class, and each class's
-    /// states (those whose set contains its bytes).
-    class_of: [u8; 128],
+    /// The symbols no state tells apart share a class: each symbol's class, and each class's
+    /// states (those whose set contains its symbols).
+    class_of: Vec<u8>,
     classes: Vec<u128>,
     sets: Vec<u128>,
     ids: IntMap<u128, u8>,
@@ -468,26 +603,38 @@ impl Determinizer<'_> {
     }
 
     /// The transitions of a state whose attempts can next be in `reachable`.
-    fn row(&mut self, reachable: u128, next: &mut Vec<u8>) -> Option<()> {
-        let mut targets: [u8; 128] = [DEAD; 128];
+    fn row(&mut self, reachable: u128, rows: &mut Rows) -> Option<()> {
+        let start: usize = rows.wide_next.len();
         for class in 0..self.classes.len() {
-            targets[class] = self.state(reachable & self.classes[class])?;
+            let target: u8 = self.state(reachable & self.classes[class])?;
+            rows.wide_next.push(target);
         }
-        next.extend(
-            self.class_of
+        let targets: &[u8] = &rows.wide_next[start..];
+        rows.next.extend(
+            self.class_of[..128]
                 .iter()
                 .map(|class| targets[usize::from(*class)]),
         );
         Some(())
     }
 
-    fn run(mut self) -> Option<(Box<[u8]>, [u128; 2])> {
+    /// A row leading every symbol to `state`.
+    fn constant_row(&self, state: u8, rows: &mut Rows) {
+        rows.next.extend(std::iter::repeat_n(state, 128));
+        rows.wide_next
+            .extend(std::iter::repeat_n(state, self.classes.len()));
+    }
+
+    fn run(mut self) -> Option<(Rows, [u128; 2])> {
         // `START`, `DEAD` and `MATCHED` take the first three ids; they stand for no set.
         self.sets = vec![0, 0, 0];
-        let mut next: Vec<u8> = Vec::with_capacity(16 * 128);
-        self.row(self.automaton.first_at_start, &mut next)?;
-        next.extend(std::iter::repeat_n(DEAD, 128));
-        next.extend(std::iter::repeat_n(MATCHED, 128));
+        let mut rows: Rows = Rows {
+            next: Vec::with_capacity(16 * 128),
+            wide_next: Vec::new(),
+        };
+        self.row(self.automaton.first_at_start, &mut rows)?;
+        self.constant_row(DEAD, &mut rows);
+        self.constant_row(MATCHED, &mut rows);
         let mut accepting: [u128; 2] = [0; 2];
         accepting[0] |= 1 << MATCHED;
         let mut id: usize = 3;
@@ -499,27 +646,25 @@ impl Determinizer<'_> {
                 .fold(self.automaton.first_anywhere, |union, state| {
                     union | self.automaton.follow[state]
                 });
-            self.row(reachable, &mut next)?;
+            self.row(reachable, &mut rows)?;
             id += 1;
         }
-        Some((next.into_boxed_slice(), accepting))
+        Some((rows, accepting))
     }
 }
 
 impl SimplePattern {
     /// The pattern, when it is in the subset this matcher decides exactly.
     pub(crate) fn parse(source: &str) -> Option<SimplePattern> {
-        if !source.is_ascii() {
-            return None;
-        }
         let mut reader: Reader<'_> = Reader {
+            source,
             bytes: source.as_bytes(),
             at: 0,
         };
         let mut builder: Builder = Builder::default();
         let mut automaton: Automaton = Automaton {
             follow: Vec::new(),
-            accepts: [0; 128],
+            accepts: Vec::new(),
             first_at_start: 0,
             first_anywhere: 0,
             last_at_end: 0,
@@ -549,22 +694,47 @@ impl SimplePattern {
                 Some(_) => return None,
             }
         }
+        // Each set's membership changes only where one of its ranges starts or ends.
+        let mut bounds: Vec<u32> = vec![WIDE_MIN];
+        for set in &builder.sets {
+            for &(lo, hi) in &set.wide {
+                bounds.push(lo);
+                if hi < WIDE_MAX {
+                    bounds.push(hi + 1);
+                }
+            }
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        automaton.accepts = Vec::with_capacity(128 + bounds.len());
+        automaton.accepts.resize(128, 0);
         for (state, set) in builder.sets.iter().enumerate() {
-            for byte in states(set.0) {
+            for byte in states(set.ascii.0) {
                 automaton.accepts[byte] |= 1 << state;
             }
         }
+        for &first in &bounds {
+            let holders: u128 = builder
+                .sets
+                .iter()
+                .enumerate()
+                .filter(|(_, set)| set.contains_wide(first))
+                .fold(0, |holders, (state, _)| holders | 1 << state);
+            automaton.accepts.push(holders);
+        }
         automaton.follow = builder.follow;
-        let mut class_of: [u8; 128] = [0; 128];
+        let mut class_of: Vec<u8> = Vec::with_capacity(automaton.accepts.len());
         let mut classes: Vec<u128> = Vec::new();
-        for (byte, states) in automaton.accepts.iter().enumerate() {
+        for states in &automaton.accepts {
             let class: usize = classes.iter().position(|c| c == states).unwrap_or_else(|| {
                 classes.push(*states);
                 classes.len() - 1
             });
-            class_of[byte] = u8::try_from(class).ok()?;
+            class_of.push(u8::try_from(class).ok()?);
         }
-        let (next, accepting): (Box<[u8]>, [u128; 2]) = Determinizer {
+        let wide_class: Box<[u8]> = class_of[128..].into();
+        let class_count: usize = classes.len();
+        let (rows, accepting): (Rows, [u128; 2]) = Determinizer {
             automaton: &automaton,
             class_of,
             classes,
@@ -574,36 +744,64 @@ impl SimplePattern {
         }
         .run()?;
         Some(SimplePattern {
-            next,
+            next: rows.next.into_boxed_slice(),
+            bounds: bounds.into_boxed_slice(),
+            wide_class,
+            wide_next: rows.wide_next.into_boxed_slice(),
+            classes: class_count,
             accepting,
             matches_empty,
             matches_all,
         })
     }
 
-    /// Whether the pattern matches somewhere in `text`, or `None` when the matcher read a
-    /// non-ASCII byte before deciding (the caller then asks the regular expression engine).
-    pub(crate) fn is_match(&self, text: &str) -> Option<bool> {
+    /// Whether the pattern matches somewhere in `text`.
+    pub(crate) fn is_match(&self, text: &str) -> bool {
         if self.matches_all {
-            return Some(true);
+            return true;
         }
         let bytes: &[u8] = text.as_bytes();
         if bytes.is_empty() {
-            return Some(self.matches_empty);
+            return self.matches_empty;
         }
         let mut state: u8 = START;
-        for byte in bytes {
+        for (at, byte) in bytes.iter().enumerate() {
             if !byte.is_ascii() {
-                return None;
+                return self.is_match_from(state, &text[at..]);
             }
             state = self.next[usize::from(state) * 128 + usize::from(*byte)];
             // No byte leads back to `START`, so this is `DEAD` or `MATCHED`.
             if state <= MATCHED {
-                return Some(state == MATCHED);
+                return state == MATCHED;
             }
         }
+        self.accepts(state)
+    }
+
+    /// [`SimplePattern::is_match`] from `state` on, once the text has a non-ASCII code point.
+    #[cold]
+    #[inline(never)]
+    fn is_match_from(&self, mut state: u8, text: &str) -> bool {
+        for c in text.chars() {
+            let row: usize = usize::from(state);
+            state = match u8::try_from(c) {
+                Ok(byte) if byte.is_ascii() => self.next[row * 128 + usize::from(byte)],
+                _ => {
+                    let interval: usize = self.bounds.partition_point(|&b| b <= u32::from(c)) - 1;
+                    self.wide_next[row * self.classes + usize::from(self.wide_class[interval])]
+                }
+            };
+            if state <= MATCHED {
+                return state == MATCHED;
+            }
+        }
+        self.accepts(state)
+    }
+
+    /// Whether `state` ends a match at the end of the text.
+    fn accepts(&self, state: u8) -> bool {
         let id: usize = usize::from(state);
-        Some((self.accepting[id / 128] >> (id % 128)) & 1 == 1)
+        (self.accepting[id / 128] >> (id % 128)) & 1 == 1
     }
 }
 
@@ -620,7 +818,7 @@ mod tests {
     }
 
     /// The automaton's answer for `pattern` (which must qualify) against `text`.
-    fn simple(pattern: &str, text: &str) -> Option<bool> {
+    fn simple(pattern: &str, text: &str) -> bool {
         SimplePattern::parse(pattern)
             .expect("test pattern qualifies")
             .is_match(text)
@@ -628,7 +826,13 @@ mod tests {
 
     #[test]
     fn qualifying_patterns_parse() {
-        let patterns: [&str; 22] = [
+        let patterns: [&str; 28] = [
+            "^é$",
+            "^[à-ÿ]+$",
+            "(?<name>a)",
+            "^(?<n>a+)+b$",
+            "^[^😀]$",
+            "^(a|aa)+b$",
             "^",
             "$",
             "^$",
@@ -662,11 +866,14 @@ mod tests {
 
     #[test]
     fn non_qualifying_patterns_are_refused() {
-        let patterns: [&str; 20] = [
+        let patterns: [&str; 22] = [
             "[ab]*a[ab]{9}",
             "^\\bword$",
             "^\\u0041$",
-            "^é$",
+            "^\\p{L}$",
+            "^[ÿ-à]$",
+            "(?<=a)",
+            "(?<n>a)\\k<n>",
             "^[]$",
             "^[^]$",
             "^a$b",
@@ -677,7 +884,6 @@ mod tests {
             "^a{x}$",
             "^a{+2}$",
             "(?=a)",
-            "(?<name>a)",
             "(a)\\1",
             "a)",
             "a{129}",
@@ -694,19 +900,10 @@ mod tests {
 
     #[test]
     fn matches_and_mismatches() {
-        let expected: [Option<bool>; 10] = [
-            Some(true),
-            Some(false),
-            Some(true),
-            Some(false),
-            Some(true),
-            Some(false),
-            Some(true),
-            Some(false),
-            Some(true),
-            Some(false),
+        let expected: [bool; 10] = [
+            true, false, true, false, true, false, true, false, true, false,
         ];
-        let actual: [Option<bool>; 10] = [
+        let actual: [bool; 10] = [
             simple("^CVE-\\d{4}-\\d{4,7}$", "CVE-2024-12345"),
             simple("^CVE-\\d{4}-\\d{4,7}$", "CVE-2024-123"),
             simple("^(when|unless)$", "unless"),
@@ -723,17 +920,28 @@ mod tests {
 
     #[test]
     fn pattern_matching_empty_string_decides_without_reading() {
-        let expected: [Option<bool>; 3] = [Some(true), Some(true), Some(false)];
-        let actual: [Option<bool>; 3] = [simple("a*", "é"), simple("^$", ""), simple("^$", "a")];
+        let expected: [bool; 3] = [true, true, false];
+        let actual: [bool; 3] = [simple("a*", "é"), simple("^$", ""), simple("^$", "a")];
         assert_eq!(expected, actual);
     }
 
     #[test]
-    fn non_ascii_text_falls_back() {
-        let expected: [Option<bool>; 3] = [None, None, Some(true)];
-        let actual: [Option<bool>; 3] = [
+    fn non_ascii_text_is_decided() {
+        let expected: [bool; 12] = [
+            true, false, true, false, true, true, false, true, false, true, false, true,
+        ];
+        let actual: [bool; 12] = [
             simple("^.+$", "é"),
+            simple("^.$", "\u{2028}"),
+            simple("^.$", "😀"),
+            simple("^..$", "😀"),
+            simple("^\\s$", "\u{3000}"),
+            simple("^\\S$", "\u{85}"),
             simple("^[a-z]+$", "abcé"),
+            simple("^[à-ÿ]+$", "éè"),
+            simple("^[^é]$", "é"),
+            simple("^[^é]$", "ê"),
+            simple("^\\W\\D$", "éé0"),
             // The match is decided before the non-ASCII byte is read.
             simple("^ab", "abé"),
         ];
@@ -742,13 +950,73 @@ mod tests {
 
     #[test]
     fn mismatch_before_non_ascii_text_is_decided() {
-        let expected: Option<bool> = Some(false);
-        let actual: Option<bool> = simple("^[0-9]+$", "xé");
+        let expected: bool = false;
+        let actual: bool = simple("^[0-9]+$", "xé");
         assert_eq!(expected, actual);
     }
 
+    /// Patterns whose loops a backtracker can enter in exponentially many ways
+    /// (ridiculousfish/regress backtracks over each), against a long string that ends in a
+    /// non-ASCII code point the pattern rejects: the automaton reads it once.
+    #[test]
+    fn ambiguous_loops_are_decided_on_long_non_ascii_text() {
+        let text: String = format!("{}é", "a".repeat(1 << 20));
+        let patterns: [&str; 10] = [
+            "^(a+)+b$",
+            "^(a*)*b$",
+            "^(a|aa)+b$",
+            "^(a|a)*b$",
+            "^(?:a|a?)+b$",
+            "^((a+)+)+b$",
+            "^(?<n>a+)+b$",
+            "^(a+)+$",
+            "(a*)*b",
+            "a*a*a*b",
+        ];
+        let expected: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, false)).collect();
+        let actual: Vec<(&str, bool)> = patterns.iter().map(|p| (*p, simple(p, &text))).collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// The sets the automaton gives `\s`, `\S`, `.`, `\W` and `\D` hold exactly the non-ASCII code
+    /// points `regress` matches them with, over every code point.
+    #[test]
+    fn escape_sets_agree_with_regress_on_every_code_point() {
+        let every: String = ('\u{80}'..=char::MAX).collect();
+        let mismatches: Vec<(&str, char)> = ["\\s", "\\S", ".", "\\W", "\\D", "[^\\s]", "[\\s\\d]"]
+            .into_iter()
+            .flat_map(|pattern: &str| {
+                let simple: SimplePattern = SimplePattern::parse(pattern).expect("qualifies");
+                let regress: regress::Regex =
+                    regress::Regex::with_flags(pattern, "u").expect("compiles");
+                let found: std::collections::HashSet<usize> =
+                    regress.find_iter(&every).map(|m| m.start()).collect();
+                every
+                    .char_indices()
+                    .filter(move |(at, c)| {
+                        found.contains(at) != simple.is_match(c.encode_utf8(&mut [0; 4]))
+                    })
+                    .map(move |(_, c)| (pattern, c))
+            })
+            .collect();
+        let expected: Vec<(&str, char)> = Vec::new();
+        assert_eq!(expected, mismatches);
+    }
+
     /// Patterns covering every construct of the subset, and near misses of it.
-    const PROPERTY_PATTERNS: [&str; 58] = [
+    const PROPERTY_PATTERNS: [&str; 70] = [
+        "^(a+)+b$",
+        "^(a|aa)+$",
+        "^(?:a|a)*b",
+        "^(?<n>[é-ê]+)+$",
+        "^[^é]+$",
+        "^.\\s.$",
+        "^\\S+é$",
+        "^[à-ÿa-c]*\\W?$",
+        "^(é|😀|\u{a0})+",
+        "😀{2}",
+        "^[^\\s\\d]$",
+        "^\\D\\W$",
         "^",
         "^/",
         "^[0-9]+\\.[0-9]+\\.[0-9]+$",
@@ -811,7 +1079,7 @@ mod tests {
 
     /// The characters generated texts are drawn from: pattern-relevant ASCII, line terminators
     /// and non-ASCII.
-    const PROPERTY_ALPHABET: &str = "ab c-_./*#$0123456789xyzABZ~!\n\r\t\u{b}]\\@é\u{a0}";
+    const PROPERTY_ALPHABET: &str = "ab c-_./*#$0123456789xyzABZ~!\n\r\t\u{b}]\\@éêÿ\u{a0}\u{85}\u{2028}\u{2029}\u{3000}\u{feff}\u{180e}😀";
 
     /// A deterministic xorshift generator, so the property test is reproducible.
     struct XorShift(u64);
@@ -844,11 +1112,9 @@ mod tests {
                 let text: String = (0..len)
                     .map(|_| alphabet[rng.below(alphabet.len())])
                     .collect();
-                if let Some(matched) = simple.is_match(&text) {
-                    let expected: bool = regress_matches(pattern, &text);
-                    if matched != expected {
-                        disagreements.push((pattern.to_string(), text, matched));
-                    }
+                let matched: bool = simple.is_match(&text);
+                if matched != regress_matches(pattern, &text) {
+                    disagreements.push((pattern.to_string(), text, matched));
                 }
             }
         }

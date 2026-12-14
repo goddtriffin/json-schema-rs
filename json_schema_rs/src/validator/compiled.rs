@@ -15,6 +15,7 @@ use super::instance::{Instance, InstanceObject, InstanceRef};
 #[cfg(feature = "linear-regex")]
 use super::linear_regex;
 use super::name_index::{NameIndex, PropertyTable};
+#[cfg(feature = "linear-regex")]
 use super::simple_pattern::SimplePattern;
 use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
@@ -410,9 +411,15 @@ pub enum RegexEngine {
 /// A compiled regular expression, in the engine it was compiled for.
 #[derive(Debug)]
 pub(crate) enum Matcher {
+    /// The ECMA-262 engine, which tries the regular-subset automaton first.
     Ecma(ecma_regex::EcmaRegex),
+    /// The linear engine, with the regular-subset automaton, which answers first when the
+    /// pattern is in its subset (its verdicts are exact and it allocates nothing).
     #[cfg(feature = "linear-regex")]
-    Linear(regex::Regex),
+    Linear {
+        simple: Option<SimplePattern>,
+        regex: regex::Regex,
+    },
 }
 
 /// A compiled regular expression and its source.
@@ -422,8 +429,6 @@ pub(crate) struct Pattern {
     /// instead of a copy.
     pub(crate) source: Arc<str>,
     pub(crate) regex: Matcher,
-    /// The greedy matcher, when the pattern is in the subset it decides exactly.
-    pub(crate) simple: Option<SimplePattern>,
 }
 
 impl PartialEq for Pattern {
@@ -439,17 +444,15 @@ impl Pattern {
     /// matching `text` would exceed the ECMA engine's memory limit for a pattern with a loop
     /// inside a loop (see [`ecma_regex::EcmaRegex`]), so no engine runs it.
     pub(crate) fn is_match(&self, text: &str) -> Option<bool> {
-        match self
-            .simple
-            .as_ref()
-            .and_then(|simple| simple.is_match(text))
-        {
-            Some(matched) => Some(matched),
-            None => match &self.regex {
-                Matcher::Ecma(regex) => regex.is_match(text),
-                #[cfg(feature = "linear-regex")]
-                Matcher::Linear(regex) => Some(regex.is_match(text)),
-            },
+        match &self.regex {
+            Matcher::Ecma(regex) => regex.is_match(text),
+            #[cfg(feature = "linear-regex")]
+            Matcher::Linear {
+                simple: Some(simple),
+                ..
+            } => Some(simple.is_match(text)),
+            #[cfg(feature = "linear-regex")]
+            Matcher::Linear { regex, .. } => Some(regex.is_match(text)),
         }
     }
 
@@ -458,7 +461,7 @@ impl Pattern {
         match &self.regex {
             Matcher::Ecma(regex) => regex.may_exceed_limit(),
             #[cfg(feature = "linear-regex")]
-            Matcher::Linear(_) => false,
+            Matcher::Linear { .. } => false,
         }
     }
 }
@@ -2851,12 +2854,15 @@ impl<'r, 'a> Compiler<'r, 'a> {
         }
         let compiled: Result<Matcher, String> = match ecma_regex::compile(pattern) {
             #[cfg(feature = "linear-regex")]
-            Ok(_) if self.regex_engine == RegexEngine::Linear => linear_regex::compile(
+            Ok(ecma) if self.regex_engine == RegexEngine::Linear => linear_regex::compile(
                 pattern,
                 self.regex_size_limit
                     .unwrap_or(linear_regex::DEFAULT_SIZE_LIMIT),
             )
-            .map(Matcher::Linear),
+            .map(|regex| Matcher::Linear {
+                simple: ecma.into_simple(),
+                regex,
+            }),
             Ok(regex) => Ok(Matcher::Ecma(regex)),
             Err(error) => Err(error.to_string()),
         };
@@ -2870,7 +2876,6 @@ impl<'r, 'a> Compiler<'r, 'a> {
                 self.patterns.push(Pattern {
                     source: Arc::from(pattern),
                     regex,
-                    simple: SimplePattern::parse(pattern),
                 });
                 self.pattern_ids.insert(pattern, id);
                 Some(id)

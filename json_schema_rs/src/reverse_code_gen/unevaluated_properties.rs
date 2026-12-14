@@ -1093,6 +1093,28 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// An ambiguous loop (`(a+)+`) against a long name ending in a non-ASCII character: the old
+    /// engine tried every way to split the a's and never finished; the automaton decides the name
+    /// does not match, so the closure keeps it.
+    #[test]
+    fn an_ambiguous_pattern_decides_a_long_non_ascii_name() {
+        let long: String = format!("{}é", "a".repeat(64));
+        let body: Value = json!({
+            "type": "object",
+            "patternProperties": {"^(a+)+b$": {}},
+            "oneOf": [{"properties": {long.clone(): {}}, "required": [long.clone()]}],
+            "unevaluatedProperties": false
+        });
+        let instances: Vec<Value> = vec![
+            json!({long.clone(): 1}),
+            json!({long.clone(): 1, "aab": 1}),
+            json!({long: 1, "x": 1}),
+            json!({"aab": 1}),
+        ];
+        let (expected, actual) = verdicts(&[TargetDialect::Draft07], &body, &instances);
+        assert_eq!(expected, actual);
+    }
+
     #[test]
     fn a_ref_to_an_anchor_keeps_the_error() {
         let expected: Result<Value, Vec<ReverseCodeGenError>> = Err(vec![

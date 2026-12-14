@@ -138,7 +138,7 @@ impl Format {
             Format::UriTemplate => is_valid_uri_template(value),
             Format::JsonPointer => is_valid_json_pointer(value.as_bytes()),
             Format::RelativeJsonPointer => is_valid_relative_json_pointer(value.as_bytes()),
-            Format::Regex => ecma_regex::compile(value).is_ok(),
+            Format::Regex => ecma_regex::is_valid(value),
             Format::Uuid => is_valid_uuid(value.as_bytes()),
         }
     }

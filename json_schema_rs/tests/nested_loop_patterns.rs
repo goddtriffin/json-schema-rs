@@ -1,7 +1,7 @@
-//! Patterns that repeat a group inside a repeated group (`(?:(?:a?b?)?c)*`), matched through
-//! `regress`: whatever the string, a match ends with the ECMA-262 verdict, never by exhausting
-//! memory. The strings either hold a non-ASCII character or the pattern a lookahead, so the match
-//! reaches `regress` rather than the ASCII automaton.
+//! Patterns that repeat a group inside a repeated group (`(?:(?:a?b?)?c)*`): whatever the string,
+//! a match ends with the ECMA-262 verdict, never by exhausting memory or time. A pattern in the
+//! regular subset is matched by the automaton; one with a lookahead or backreference reaches
+//! `regress`.
 //!
 //! A match that would need more memory than the engine's limit (64 MiB) is not run: validation
 //! fails with `PatternMemoryLimitExceeded` alone.
@@ -269,5 +269,41 @@ fn nested_loop_patterns_keep_verdicts_on_non_ascii_strings() {
         .map(|&(pattern, instance, _)| (pattern, instance, matches_pattern(pattern, instance)))
         .collect();
     let expected: Vec<(&str, &str, bool)> = cases.to_vec();
+    assert_eq!(expected, actual);
+}
+
+/// Ambiguous loops (`(a+)+`, `(a|aa)+`) over a long string ending in a non-ASCII character: the
+/// old engine tried every way to split the a's and never finished; the automaton answers in one
+/// pass, under `pattern` and `patternProperties` alike. Each pattern also gets a long string it
+/// matches, so the verdicts are the regex's, not a refusal.
+#[test]
+fn ambiguous_loops_decide_long_non_ascii_strings() {
+    let a_run: String = "a".repeat(1 << 20);
+    let miss: String = format!("{a_run}é");
+    let hit: String = format!("{a_run}é!");
+    // Under `patternProperties` a matching name is denied by `false`; the other is allowed.
+    let key_valid = |pattern: &str, name: &str| {
+        let mut object: serde_json::Map<String, Value> = serde_json::Map::new();
+        object.insert(name.to_owned(), json!(1));
+        compile(&json!({ "patternProperties": { pattern: false } }))
+            .is_valid(&Value::Object(object))
+    };
+    let patterns: [&str; 4] = ["^(a+)+é!$", "^(a*)*é!$", "^(a|aa)+é!$", "^(a|a)*é!$"];
+    let actual: Vec<(&str, bool, bool, bool, bool)> = patterns
+        .iter()
+        .map(|&pattern| {
+            (
+                pattern,
+                matches_pattern(pattern, &miss),
+                matches_pattern(pattern, &hit),
+                key_valid(pattern, &miss),
+                key_valid(pattern, &hit),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, bool, bool, bool, bool)> = patterns
+        .iter()
+        .map(|&pattern| (pattern, false, true, true, false))
+        .collect();
     assert_eq!(expected, actual);
 }
