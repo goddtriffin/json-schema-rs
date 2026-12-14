@@ -4686,7 +4686,7 @@ fn cli_validate_remove_additional_undeclared_prints_payload() {
 #[test]
 fn cli_validate_remove_additional_rejects_unknown_mode() {
     let (code, _stdout, _stderr): (i32, String, String) =
-        run_cli_validate_streams(r#"{}"#, "{}", &["--remove-additional", "all"]);
+        run_cli_validate_streams("{}", "{}", &["--remove-additional", "all"]);
     let expected: i32 = 2;
     let actual: i32 = code;
     assert_eq!(expected, actual);
