@@ -186,6 +186,43 @@ fn coerce_number_to_string() {
     assert_eq!(expected, actual);
 }
 
+/// An integral number becomes its integer text, as JavaScript's `String` (and ajv) writes it.
+#[test]
+fn coerce_integral_float_to_string_without_fraction() {
+    let instance: Value = serde_json::from_str("[2.0, -0.0, 1.5, 100.0, 7]").expect("parse");
+    let expected: (bool, Value) = (true, json!(["2", "0", "1.5", "100", "7"]));
+    let actual: (bool, Value) = run(&coerce(), r#"{"items":{"type":"string"}}"#, instance);
+    assert_eq!(expected, actual);
+}
+
+/// A string holding an integer literal becomes that integer: `"-0"` is `0`, not `-0.0`.
+#[test]
+fn coerce_negative_zero_string_to_integer_zero() {
+    let (verdict, value): (bool, Value) = run(
+        &coerce(),
+        r#"{"prefixItems":[{"type":"integer"},{"type":"number"}]}"#,
+        json!(["-0", "-0"]),
+    );
+    let expected: (bool, Vec<Option<i64>>, Vec<bool>) =
+        (true, vec![Some(0), Some(0)], vec![false, false]);
+    let actual: (bool, Vec<Option<i64>>, Vec<bool>) = (
+        verdict,
+        value
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(Value::as_i64)
+            .collect(),
+        value
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(Value::is_f64)
+            .collect(),
+    );
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn coerce_boolean_and_null_to_string() {
     let expected: (bool, Value) = (true, json!(["true", "false", ""]));
@@ -704,6 +741,39 @@ fn remove_undeclared_drops_members_no_schema_declares() {
         r#"{"properties":{"a":{}},"patternProperties":{"^x":{}}}"#,
         json!({"a": 1, "x1": 2, "y": 3}),
     );
+    assert_eq!(expected, actual);
+}
+
+/// A name `required` lists is declared: removing it would make the object invalid.
+#[test]
+fn remove_undeclared_keeps_required_members() {
+    let expected: (bool, Value) = (true, json!({"a": 1, "b": 2}));
+    let actual: (bool, Value) = run(
+        &remove_undeclared(),
+        r#"{"properties":{"a":{}},"required":["b"]}"#,
+        json!({"a": 1, "b": 2, "c": 3}),
+    );
+    assert_eq!(expected, actual);
+}
+
+/// The names `dependentRequired` (and draft 4 to 7 array `dependencies`) mention are declared.
+#[test]
+fn remove_undeclared_keeps_dependent_required_members() {
+    let expected: Vec<(bool, Value)> = vec![(true, json!({"a": 1, "b": 2, "d": 4})); 2];
+    let actual: Vec<(bool, Value)> = vec![
+        run_in(
+            &remove_undeclared(),
+            r#"{"properties":{"a":{}},"dependentRequired":{"d":["b"]}}"#,
+            SpecVersion::Draft202012,
+            json!({"a": 1, "b": 2, "c": 3, "d": 4}),
+        ),
+        run_in(
+            &remove_undeclared(),
+            r#"{"properties":{"a":{}},"dependencies":{"d":["b"]}}"#,
+            SpecVersion::Draft07,
+            json!({"a": 1, "b": 2, "c": 3, "d": 4}),
+        ),
+    ];
     assert_eq!(expected, actual);
 }
 
