@@ -479,19 +479,19 @@ async fn home_chart_numbers_match_the_results_worked_by_hand() {
     // skip some fixtures, so the means run over the 7 every tool completes. Medians in ms:
     //
     //   fixture                    jsonschemars  schemars
-    //   generated/deep-nesting        3.192        2.753
-    //   generated/large-array         3.007        2.601
-    //   generated/many-defs           6.397        5.514
-    //   generated/wide-object         7.572        8.642
-    //   massive/data-warehouse        3.527        2.963
-    //   medium/user-profile           2.829        2.652
-    //   small/config                  2.809        2.550
+    //   generated/deep-nesting        4.507        3.979
+    //   generated/large-array         3.467        3.260
+    //   generated/many-defs           7.515        5.613
+    //   generated/wide-object         9.994        9.803
+    //   massive/data-warehouse        3.827        3.362
+    //   medium/user-profile           3.570        3.110
+    //   small/config                  3.493        3.114
     //
-    // jsonschemars: product 13037.5, 7th root 3.87 ms. schemars: product 6837.0, 7th root
-    // 3.53 ms. Fastest first, so schemars leads.
+    // jsonschemars: product 56013.1, 7th root 4.77 ms. schemars: product 23236.5, 7th root
+    // 4.20 ms. Fastest first, so schemars leads.
     let expected: Vec<(String, String)> = vec![
-        ("schemars".into(), "3.53 ms".into()),
-        ("json-schema-rs".into(), "3.87 ms".into()),
+        ("schemars".into(), "4.20 ms".into()),
+        ("json-schema-rs".into(), "4.77 ms".into()),
     ];
     let rows: Vec<Vec<(String, String)>> = chart_rows(&text(get("/").await).await);
     let actual: Vec<(String, String)> = rows[2].iter().take(2).cloned().collect();
@@ -525,17 +525,17 @@ async fn home_chart_fixtures_match_the_results_worked_by_hand() {
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
 async fn home_chart_wins_match_the_results_report() {
     // The outright wins per contested fixture, as `results.md`'s Category winners table counts
-    // them: validate (valid) jsonschema-macros 8 / 13; CLI codegen jsonschemars 11 / 12; CLI
-    // reverse codegen schemars 5 / 12. The rest read off its per-fixture tables (bold cells):
-    // validate jsonschemars on generated/wide-object and large/api-catalog, jsonschema on
-    // medium/package-json, small/config and small/prettierrc; codegen typify on
-    // massive/k8s-deployment; reverse codegen jsonschemars on generated/wide-object and
-    // medium/geojson, and 5 cells without a bold winner.
+    // them: validate (valid) jsonschema-macros 12 / 13; CLI codegen jsonschemars 12 / 13; CLI
+    // reverse codegen jsonschemars and schemars 2 each / 13. The rest read off its per-fixture
+    // tables (bold cells): validate generated/wide-object has no bold winner; codegen typify on
+    // massive/k8s-deployment; reverse codegen schemars on generated/many-defs and
+    // massive/data-warehouse, jsonschemars on medium/geojson and medium/package-json, and 9
+    // cells without a bold winner.
     let expected: Vec<String> = vec![
-        "json-schema-rs is fastest on 2 of 13 fixtures; jsonschema-macros on 8, jsonschema on 3."
+        "json-schema-rs is fastest on 0 of 13 fixtures; jsonschema-macros on 12; 1 is a tie."
             .into(),
-        "json-schema-rs is fastest on 11 of 12 fixtures; typify on 1.".into(),
-        "json-schema-rs is fastest on 2 of 12 fixtures; schemars on 5; 5 are ties.".into(),
+        "json-schema-rs is fastest on 12 of 13 fixtures; typify on 1.".into(),
+        "json-schema-rs is fastest on 2 of 13 fixtures; schemars on 2; 9 are ties.".into(),
     ];
     let body: String = text(get("/").await).await;
     let actual: Vec<String> = body
