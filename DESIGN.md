@@ -4236,7 +4236,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
   draft-04 resource kept as written keeps its `integer`.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
-  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4) is converted
+  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
   convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule reads the source
   draft: keywords move only where the source defines them, siblings are wrapped only where the source
@@ -4313,8 +4313,8 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
-  (`draft_03.rs`, explicit stack) over the draft-4 JSON. The parser reads draft 3 by rewriting its forms
-  into draft 4's ([Draft 3](#draft-3)), so its tests read it back through a test-only translator into draft 4:
+  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Its tests read it back through a test-only
+  translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
   the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
   translated document must accept and reject what the model does.
 
