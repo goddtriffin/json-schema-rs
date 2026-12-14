@@ -4221,9 +4221,12 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   same-document pointer `$ref` is remapped by its deepest moved prefix, relative to the resource (`id`) it
   is in. A ref whose target is no schema of the rewritten document, or a ref to another resource whose
   pointer passes through `allOf`, `anyOf`, `oneOf` or `not`, is an error.
-- **Known gap.** A hand-written pointer `$ref` to a required property's own schema (`#/properties/a`) carries
-  that schema's `"required": true` along, so a property whose schema is that ref becomes required too. The
-  derive writes no such ref (it refers to definitions only).
+- **A `$ref` to a required property's own schema points past the mark.** Draft 3 replaces a schema holding
+  `$ref` with its target, so a ref to `#/properties/a` would carry `"required": true` along. When some ref of
+  the document ends with a marked property's pointer, that schema moves into `{"extends": [S], "required":
+  true}` and the ref to `.../extends/0`. The check reads ref pointers without resolving their resource, so it
+  may wrap a schema no ref reaches; the wrapped form is exact all the same. Rejected: hoisting an unmarked
+  copy into `definitions` (it duplicates the schema and any `id` in it).
 
 #### Drafts 0 to 2
 
@@ -4238,13 +4241,14 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | a property `required` does not name | `"optional": true` on its schema | a property is required by default ([draft-02 §5.4](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-02#section-5.4)); a `$ref` property is wrapped in `extends`, as in draft 3 |
 | `dependencies: {"a": ["b"]}` | `"requires": "b"` on `properties/a` | §5.6: a string names a property the instance must also have |
 | `dependencies: {"a": ["b", "c"]}` | `"requires": {"properties": {"b": {}, "c": {}}}` | a schema the containing instance must match; its properties are required by default |
+| `dependencies: {"a": [names]}` with a name that is no string | `UnrepresentableKeyword` naming `dependencies` | |
 | `dependencies: {"a": S}` | `"requires": S` | a ref to `#/dependencies/a` follows it to `properties/a/requires` |
 | a dependency of a name with no `properties` entry | an entry, as for a required name | `requires` lives on the property's schema |
 | `exclusiveMinimum: true`, `exclusiveMaximum: true` | `minimumCanEqual: false`, `maximumCanEqual: false` | §5.9, §5.10; written beside its bound only, as draft 4 ignores an exclusive flag with no bound |
-| `multipleOf: 10^-n` | drafts 0, 1: `maxDecimal: n`; draft 2: `divisibleBy` | read from the number's decimal text, so `0.01` is 2 places; any other divisor in drafts 0, 1: `UnrepresentableKeyword` |
+| `multipleOf: 10^-n` | drafts 0, 1: `maxDecimal: n`; draft 2: `divisibleBy` | read from the number's decimal text by value, so `0.01` is 2 places and `10e-1` is 0; any other divisor in drafts 0, 1: `UnrepresentableKeyword` |
 | `uniqueItems: true` | draft 2: kept; drafts 0, 1: `UnrepresentableKeyword` | `false` is dropped |
-| `not: {}`, `not: {"type": T}` | `disallow: ["any"]`, `disallow: T` | the metaschemas allow only type names in `disallow`; any other `not`: `UnrepresentableKeyword` |
-| `additionalItems` beside an `items` array | `additionalProperties`, where that changes nothing | in these drafts `additionalProperties` also checks a tuple's extra items (§5.3): kept when both say the same, moved when the schema is `type: "array"` alone, dropped when it is `type: "object"` alone, else `UnrepresentableKeyword` naming the one that constrains |
+| `not: {}`, `not: {"type": T}` | `disallow: ["any"]`, `disallow: T` | the metaschemas allow only type names in `disallow`; annotations beside the types (`title`, `description`, `default`, `examples`, `$comment`) are ignored; any other `not`: `UnrepresentableKeyword` |
+| `additionalItems` beside an `items` array | `additionalProperties`, where that changes nothing | in these drafts `additionalProperties` also checks a tuple's extra items (§5.3): kept when both say the same, moved when the schema is `type: "array"` alone (where draft 4's `additionalProperties` checks nothing and is dropped), dropped when it is `type: "object"` alone, else `UnrepresentableKeyword` naming the one that constrains |
 | `patternProperties` (non-empty), `minProperties`, `maxProperties` | `UnrepresentableKeyword` | these drafts lack them; an empty `patternProperties` is dropped |
 | `$ref: "#/definitions/A"` | drafts 0, 1: `#definitions.A`; draft 2: `#definitions/A` | dot- and slash-delimited fragment resolution, the hyper-schema default; a delimiter inside a name is percent-encoded; a pointer through an empty name: `UnrepresentableKeyword` |
 | a `$ref` to another document with a non-empty fragment | `UnrepresentableKeyword` | its document's fragment resolution is unknown |
@@ -4257,8 +4261,9 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   reads only the hyper-schema URIs for these drafts.
 - **The draft-2 fragment has no leading slash.** Draft 2 §6.2.1 and §6.2.2 resolve `#definitions/A` from the
   root, property name by property name. Rejected: `#/definitions/A`, which reads as an empty first name there.
-- **Known gap.** As in draft 3, a hand-written pointer `$ref` to a property's own schema carries its
-  `optional` and `requires` along.
+- **A `$ref` to a property's own schema points past `optional` and `requires`,** as in draft 3: the schema
+  moves into `{"extends": [S], "optional": true, "requires": ...}` and the ref to `#properties.a.extends.0`
+  (draft 2: `#properties/a/extends/0`).
 
 #### Errors, never approximations
 

@@ -300,6 +300,106 @@ fn ref_properties_accept_what_draft_04_does() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn a_ref_to_a_marked_property_schema_points_past_the_mark() {
+    let expected: Vec<Outcome> = [".", ".", "/"]
+        .iter()
+        .map(|delimiter: &&str| {
+            (
+                json!({"properties": {
+                    "a": {"extends": [{"type": "string"}], "optional": true},
+                    "b": {"$ref": format!("#properties{delimiter}a{delimiter}extends{delimiter}0")}
+                }}),
+                vec![],
+                true,
+            )
+        })
+        .collect();
+    let actual: Vec<Outcome> = rewritten_in_each(&json!({
+        "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+        "required": ["b"]
+    }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_ref_to_a_marked_property_schema_accepts_what_draft_04_does() {
+    let body: Value = json!({
+        "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+        "required": ["b"]
+    });
+    let instances: Vec<Value> = vec![
+        json!({}),
+        json!({"a": "x"}),
+        json!({"b": "x"}),
+        json!({"b": 1}),
+        json!({"a": 1, "b": "x"}),
+    ];
+    let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) =
+        expected_and_actual(&body, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_ref_to_a_property_schema_with_requires_points_past_it() {
+    let expected: Vec<Outcome> = [".", ".", "/"]
+        .iter()
+        .map(|delimiter: &&str| {
+            (
+                json!({"properties": {
+                    "a": {"extends": [{"type": "string"}], "optional": true, "requires": "c"},
+                    "b": {"$ref": format!("#properties{delimiter}a{delimiter}extends{delimiter}0")},
+                    "c": {"optional": true}
+                }}),
+                vec![],
+                true,
+            )
+        })
+        .collect();
+    let actual: Vec<Outcome> = rewritten_in_each(&json!({
+        "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}, "c": {}},
+        "required": ["b"],
+        "dependencies": {"a": ["c"]}
+    }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_ref_to_a_property_schema_with_requires_accepts_what_draft_04_does() {
+    let body: Value = json!({
+        "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+        "required": ["b"],
+        "dependencies": {"a": ["c"]}
+    });
+    let instances: Vec<Value> = vec![
+        json!({}),
+        json!({"b": "x"}),
+        json!({"a": "x", "b": "x"}),
+        json!({"a": "x", "b": "x", "c": 0}),
+        json!({"b": "x", "c": 0}),
+    ];
+    let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) =
+        expected_and_actual(&body, &instances);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_ref_to_a_marked_boolean_property_schema_points_past_the_mark() {
+    let expected: Vec<Value> = vec![
+        json!({"a": {"extends": [{}], "optional": true}, "b": {"$ref": "#properties.a.extends.0"}}),
+        json!({"a": {"extends": [{}], "optional": true}, "b": {"$ref": "#properties.a.extends.0"}}),
+        json!({"a": {"extends": [{}], "optional": true}, "b": {"$ref": "#properties/a/extends/0"}}),
+    ];
+    let actual: Vec<Value> = rewritten_in_each(&json!({
+        "properties": {"a": true, "b": {"$ref": "#/properties/a"}},
+        "required": ["b"]
+    }))
+    .into_iter()
+    .map(|(document, _, _): Outcome| document["properties"].clone())
+    .collect();
+    assert_eq!(expected, actual);
+}
+
 // --- `requires` ---
 
 #[test]
@@ -451,6 +551,20 @@ fn a_dependency_on_one_name_that_is_no_string_is_unrepresentable() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn a_dependency_on_several_names_with_one_no_string_is_unrepresentable() {
+    let expected: Vec<Vec<ReverseCodeGenError>> = DRAFTS
+        .iter()
+        .map(|dialect: &TargetDialect| vec![unrepresentable(*dialect, "dependencies", "")])
+        .collect();
+    let actual: Vec<Vec<ReverseCodeGenError>> =
+        rewritten_in_each(&json!({"dependencies": {"a": ["b", 1]}}))
+            .into_iter()
+            .map(|(_, errors, _): Outcome| errors)
+            .collect();
+    assert_eq!(expected, actual);
+}
+
 // --- bounds and divisors ---
 
 #[test]
@@ -555,6 +669,16 @@ fn decimal_places_reads_the_divisor_as_written() {
 }
 
 #[test]
+fn decimal_places_compares_the_divisor_by_value() {
+    let expected: Vec<Option<u64>> = vec![Some(0), Some(1), Some(1), Some(2), None, None, None];
+    let actual: Vec<Option<u64>> = ["10e-1", "100e-3", "0.10", "0.0100", "1e2", "20e-1", "0"]
+        .iter()
+        .map(|text: &&str| decimal_places(&serde_json::from_str(text).expect("number")))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn a_divisor_that_is_no_power_of_ten_is_unrepresentable_in_drafts_00_and_01() {
     let expected: Vec<Outcome> = vec![
         (
@@ -643,6 +767,20 @@ fn not_of_types_becomes_disallow() {
             .collect()
         })
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn not_of_types_with_annotations_becomes_disallow() {
+    let expected: Vec<Outcome> = vec![(json!({"disallow": ["string"]}), vec![], true); 3];
+    let actual: Vec<Outcome> = rewritten_in_each(&json!({"not": {
+        "type": "string",
+        "title": "x",
+        "description": "y",
+        "default": "z",
+        "examples": ["w"],
+        "$comment": "v"
+    }}));
     assert_eq!(expected, actual);
 }
 
@@ -798,6 +936,26 @@ fn closed_properties_beside_a_tuple_of_any_type_are_unrepresentable() {
             .into_iter()
             .map(|(_, errors, _): Outcome| errors)
             .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn closed_properties_beside_a_tuple_of_arrays_are_dropped() {
+    let expected: Vec<Outcome> = vec![(json!({"type": "array", "items": [{}]}), vec![], true); 3];
+    let actual: Vec<Outcome> = rewritten_in_each(&json!({
+        "type": "array",
+        "items": [{}],
+        "additionalProperties": false
+    }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn closed_properties_beside_a_tuple_of_arrays_accept_what_draft_04_does() {
+    let body: Value = json!({"type": "array", "items": [{}], "additionalProperties": false});
+    let instances: Vec<Value> = vec![json!([]), json!([1]), json!([1, 2]), json!({})];
+    let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) =
+        expected_and_actual(&body, &instances);
     assert_eq!(expected, actual);
 }
 

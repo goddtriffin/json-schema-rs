@@ -17,7 +17,9 @@
 //! A schema that holds `type` and also `anyOf` or `oneOf` keeps one of them in `type` and moves
 //! the others into `extends` entries (`{"type": [..]}`), as both must hold. A `$ref` draft-03
 //! replaces its schema with (§5.28), so a required property whose schema is a `$ref` becomes
-//! `{"extends": [{"$ref": ..}], "required": true}`. A required name with no `properties` entry
+//! `{"extends": [{"$ref": ..}], "required": true}`. For the same reason a required property's
+//! schema that a `$ref` names moves into `extends` too, and the ref to `extends/0`, so the ref
+//! does not carry the mark along. A required name with no `properties` entry
 //! gets one that allows what `additionalProperties` allows (a `$ref` to it), since a name in
 //! `properties` is no longer checked by `additionalProperties`.
 //!
@@ -51,8 +53,8 @@
 //! | `$ref: "#/definitions/A"` | `#definitions.A` (draft-00, -01: dot-delimited) or `#definitions/A` (draft-02: slash-delimited) |
 //!
 //! `additionalItems` becomes `additionalProperties` only where that changes nothing: both say
-//! the same, or the schema admits only arrays (then `additionalProperties` holds what
-//! `additionalItems` held), or only objects (then `additionalItems` is dropped). Drafts 00 to
+//! the same, or the schema admits only arrays (then `additionalProperties`, which checks no
+//! array in draft-04, holds what `additionalItems` held), or only objects (then `additionalItems` is dropped). Drafts 00 to
 //! 02 resolve a fragment one property name at a time, so a `$ref` to another document with a
 //! fragment, a plain name (`#a`) or a pointer through an empty name has no exact form.
 //!
@@ -118,6 +120,9 @@ const DRAFT_02_KEYWORDS: [&str; 14] = [
 /// Draft-04 keywords draft-03 has no form for.
 const UNREPRESENTABLE: [&str; 3] = ["minProperties", "maxProperties", "$schema"];
 
+/// The annotation keywords, which assert nothing.
+const ANNOTATIONS: [&str; 5] = ["title", "description", "default", "examples", "$comment"];
+
 /// The keywords whose schemas move to another position.
 const MOVED: [&str; 4] = ["allOf", "anyOf", "oneOf", "not"];
 
@@ -140,6 +145,7 @@ pub(super) fn rewrite(
             new: String::new(),
         }],
         refs: Vec::new(),
+        targets: ref_pointers(body, definitions),
         errors,
     };
     // The written metaschema's URI replaces the root's own after the rewrite; below the root a
@@ -231,6 +237,9 @@ struct Pass<'e> {
     schemas: HashSet<String>,
     resources: Vec<Resource>,
     refs: Vec<RefSite>,
+    /// The JSON Pointer of every fragment a `$ref` of the document names, relative to the
+    /// resource it is read in (see [`ref_pointers`]).
+    targets: Vec<String>,
     errors: &'e mut Vec<ReverseCodeGenError>,
 }
 
@@ -301,18 +310,29 @@ impl Pass<'_> {
             }
             self.schemas.insert(item.new.clone());
             let requires: Option<Requires> = item.requires.take();
+            // A property's mark and `requires` sit on its own schema, which these drafts
+            // substitute for a `$ref` to it: a ref to that schema would carry them along.
+            let targeted: bool = (item.marked || requires.is_some()) && self.targeted(&item.old);
             let Value::Object(object) = node else {
                 // Only a property's schema is pushed when it is not an object; these drafts
                 // read a schema object there.
                 *node = schema_object(node.clone());
                 if let Value::Object(object) = node {
+                    if targeted {
+                        let inner: Map<String, Value> = std::mem::take(object);
+                        object.insert("extends".to_string(), json!([inner]));
+                        let inner_item: Item = item.child("", "/extends/0", false);
+                        self.moved.insert(inner_item.old, inner_item.new.clone());
+                        self.schemas.insert(inner_item.new);
+                    }
                     self.finish_property(object, &item, requires, &mut stack);
                 }
                 continue;
             };
-            if (item.marked || requires.is_some()) && object.contains_key("$ref") {
+            if (item.marked || requires.is_some()) && (targeted || object.contains_key("$ref")) {
                 // These drafts replace a schema holding `$ref` with its target, so the mark and
-                // `requires` go beside it, and the `$ref` into `extends`.
+                // `requires` go beside it, and the `$ref` into `extends`. A schema a `$ref`
+                // names goes there too, so that ref finds it without the mark.
                 let inner: Map<String, Value> = std::mem::take(object);
                 object.insert("extends".to_string(), json!([inner]));
                 self.finish_property(object, &item, requires, &mut stack);
@@ -329,6 +349,16 @@ impl Pass<'_> {
             self.rewrite_object(object, &item, name, &mut stack);
             self.finish_property(object, &item, requires, &mut stack);
         }
+    }
+
+    /// Whether a `$ref` of the document may name the schema at `old` (its JSON Pointer before
+    /// the rewrite): some ref's pointer ends it. A ref is read relative to its resource, which
+    /// this does not resolve, so it may say yes for a ref into another resource; the form it
+    /// then writes is exact all the same.
+    fn targeted(&self, old: &str) -> bool {
+        self.targets
+            .iter()
+            .any(|pointer: &String| old.ends_with(pointer.as_str()))
     }
 
     /// Writes the mark and `requires` of the property whose schema `object` is (at `item`),
@@ -500,8 +530,9 @@ impl Pass<'_> {
             types_of(object).is_some_and(|types: Vec<&str>| types == [name])
         };
         let (only_arrays, only_objects): (bool, bool) = (only("array"), only("object"));
-        if only_arrays && properties_free {
-            // Every instance is an array, so `additionalProperties` checks only extra items.
+        if only_arrays {
+            // Every instance is an array: draft-04's `additionalProperties` checks nothing, and
+            // here it would check only extra items.
             object.remove("additionalProperties");
             let Some(additional_items) = additional_items.filter(|_| !items_free) else {
                 return false;
@@ -550,6 +581,10 @@ impl Pass<'_> {
                         continue;
                     }
                     Err(names) if names.is_empty() => continue,
+                    Err(names) if !names.iter().all(Value::is_string) => {
+                        self.report("dependencies", &item.new);
+                        continue;
+                    }
                     // Each name is a property the schema requires. A schema written here has no
                     // position before the rewrite, so it is given its new one.
                     Err(names) => (
@@ -900,6 +935,33 @@ impl Pass<'_> {
     }
 }
 
+/// The JSON Pointer of the fragment of every `$ref` string in `body` and `definitions`,
+/// except the empty one and plain names (neither names a property's schema). An explicit
+/// stack.
+fn ref_pointers(body: &Value, definitions: &Map<String, Value>) -> Vec<String> {
+    let mut pointers: Vec<String> = Vec::new();
+    let mut stack: Vec<&Value> = vec![body];
+    stack.extend(definitions.values());
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                if let Some(Value::String(reference)) = object.get("$ref")
+                    && let Some(pointer) = reference
+                        .split_once('#')
+                        .and_then(|(_, fragment): (&str, &str)| fragment_to_pointer(fragment))
+                    && pointer.starts_with('/')
+                {
+                    pointers.push(pointer.into_owned());
+                }
+                stack.extend(object.values());
+            }
+            Value::Array(values) => stack.extend(values),
+            _ => {}
+        }
+    }
+    pointers
+}
+
 /// Where the rewrite moved the location `old`: below the deepest moved schema holding it, or
 /// `old` itself when none did. Each prefix that ends at a token boundary is looked up,
 /// deepest first.
@@ -941,7 +1003,8 @@ fn delimited_fragment(pointer: &str, delimiter: char) -> Option<String> {
 
 /// The number of decimal places `n` of a `multipleOf` of exactly `10^-n` (`1`, `0.1`, `1e-7`),
 /// which draft-00 and -01 write as `maxDecimal: n`; `None` for any other divisor. Read from the
-/// number's decimal text, so `0.1` is one place, not the binary fraction nearest it.
+/// number's decimal text by value, so `0.1` is one place (not the binary fraction nearest it) and
+/// `10e-1` is `1`.
 fn decimal_places(divisor: &Value) -> Option<u64> {
     let Value::Number(number) = divisor else {
         return None;
@@ -952,12 +1015,16 @@ fn decimal_places(divisor: &Value) -> Option<u64> {
         None => (text.as_str(), 0),
     };
     let (whole, fraction): (&str, &str) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let fraction: &str = fraction.trim_end_matches('0');
+    // The value is `digits * 10^scale`; it is `10^-n` when its significant digits are `1`.
     let digits: String = format!("{whole}{fraction}");
-    if digits.trim_start_matches('0') != "1" {
+    let digits: &str = digits.trim_start_matches('0');
+    let significant: &str = digits.trim_end_matches('0');
+    if significant != "1" {
         return None;
     }
-    u64::try_from(i64::try_from(fraction.len()).ok()? - exponent).ok()
+    let trailing: i64 = i64::try_from(digits.len() - significant.len()).ok()?;
+    let scale: i64 = exponent - i64::try_from(fraction.len()).ok()? + trailing;
+    u64::try_from(-scale).ok()
 }
 
 /// Whether `schema` (absent, `true` or `{}`) allows every value.
@@ -973,13 +1040,16 @@ fn allows_any(schema: Option<&Value>) -> bool {
 /// types: `{}` is `["any"]`, `{"type": "string"}` is `["string"]`. `None` for any other schema.
 fn disallowed_types(schema: &Value) -> Option<Value> {
     let object: &Map<String, Value> = schema.as_object()?;
-    if object.is_empty() {
+    let mut assertions = object
+        .iter()
+        .filter(|(keyword, _): &(&String, &Value)| !ANNOTATIONS.contains(&keyword.as_str()));
+    let Some((keyword, types)) = assertions.next() else {
         return Some(json!(["any"]));
-    }
-    if object.len() != 1 {
+    };
+    if keyword != "type" || assertions.next().is_some() {
         return None;
     }
-    match object.get("type")? {
+    match types {
         Value::String(name) => Some(json!([name])),
         Value::Array(names) if !names.is_empty() && names.iter().all(Value::is_string) => {
             Some(Value::Array(names.clone()))
@@ -1510,6 +1580,53 @@ mod tests {
             "required": ["a"],
             "definitions": {"A": {}}
         }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_required_property_schema_points_past_the_mark() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"properties": {
+                "a": {"extends": [{"type": "string"}], "required": true},
+                "b": {"$ref": "#/properties/a/extends/0"}
+            }}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+            "required": ["a"]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_a_required_property_schema_accepts_what_draft_04_does() {
+        let body: Value = json!({
+            "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+            "required": ["a"]
+        });
+        let instances: Vec<Value> = vec![
+            json!({}),
+            json!({"a": "x"}),
+            json!({"b": "x"}),
+            json!({"a": "x", "b": 1}),
+        ];
+        let accepts = |mut document: Value, instance: &Value| -> bool {
+            document["$schema"] = json!("http://json-schema.org/draft-04/schema#");
+            let schema: Schema = Schema::try_from(document.to_string()).expect("schema");
+            crate::validate(&schema, instance).is_ok()
+        };
+        let expected: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| accepts(body.clone(), instance))
+            .collect();
+        let (document, _, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(body);
+        let read: Value = draft_03_reader::to_draft_04(document);
+        let actual: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| accepts(read.clone(), instance))
+            .collect();
         assert_eq!(expected, actual);
     }
 
