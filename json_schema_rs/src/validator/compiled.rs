@@ -1384,9 +1384,9 @@ impl CompiledSchemaBuilder {
             return Err(errors);
         }
         compiler.custom_definitions.clone_from(&self.keywords);
-        let mut compiled: CompiledSchema = compiler.compile()?;
-        compiled.mutations = self.mutations;
-        Ok(compiled)
+        let mut schema: CompiledSchema = compiler.compile()?;
+        schema.mutations = self.mutations;
+        Ok(schema)
     }
 }
 
