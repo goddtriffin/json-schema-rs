@@ -5242,6 +5242,27 @@ because the manifest is keyed to one revision. **Bumping the suite:** set `SUITE
 commit, run `make vendor_test_suite update_suite_xfail`, review the manifest diff (a new failure is a
 real bug: file it), and refresh `make differential`.
 
+### Competitors' test schemas
+
+`make harvest` (`json_schema_rs/tests/harvest.rs`) runs codegen on every schema the competitor code
+generators test with, read from their clones under `research/repos/` (`make research_clone`). The aim
+is that we generate from anything they do.
+
+- **Manifest, not copies.** `json_schema_rs/tests/harvest.json` lists each clone's schema directories,
+  file extension and default draft (the draft the competitor assumes without `$schema`). Vendoring
+  thousands of files under several licences was rejected; the clones track upstream, and the run reports
+  a stale entry when a refresh moves a file.
+- **What is left out.** `exclude` names files that are not schemas to generate from, each with a reason:
+  instances and templates, schemas the competitor expects to fail, refs to missing files or the network,
+  and inputs our documented decisions reject (non-ECMA regexes, numbers beyond `f64`, invalid keyword
+  values, duplicate keys).
+- **Known failures.** `xfail` names files we should accept but do not, each with its issue. A pass is
+  an error, so a fix must remove its entries.
+- **Loaded together.** Competitors' tests load a directory's schemas at once, so an absolute `$ref` to
+  another file's root `$id` is served from that file. Otherwise each file resolves on its own, through a
+  `FileRetriever` rooted at its clone.
+- **Out of `make test`.** It needs the clones, which are not in the repository.
+
 ### Known failures
 
 Every open bug has at least one regression test that asserts the **correct** behaviour, wrapped so it

@@ -510,3 +510,20 @@ fn idn_hostname_rejects_left_to_right_label_with_right_to_left_letter() {
     let actual: bool = is_valid(IDN_HOSTNAME_SCHEMA, r#""a\u05d0""#);
     assert_eq!(expected, actual);
 }
+
+// --- #777: draft 3 keyword forms are rejected ---
+
+/// Draft 3 (§5.7) marks a required property with `"required": true` on its own schema.
+#[test]
+fn draft3_boolean_required_parses() {
+    known_failure(777, || {
+        let expected: bool = true;
+        let actual: bool = Schema::new_from_str(
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"object",
+                "properties":{"a":{"type":"string","required":true}}}"#,
+            &JsonSchemaSettings::default(),
+        )
+        .is_ok();
+        assert_eq!(expected, actual);
+    });
+}

@@ -112,3 +112,8 @@ harness = false
 [[test]]
 name = "annotation_suite"
 harness = false
+
+[[test]]
+name = "harvest"
+harness = false
+required-features = ["codegen"]
