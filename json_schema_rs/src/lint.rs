@@ -7,7 +7,7 @@
 //!
 //! | Rule | Severity | Example | Why it is likely a mistake |
 //! |---|---|---|---|
-//! | `unknown-keyword` | warning | `{"minLenght": 1}` | No draft defines it, so it is ignored. |
+//! | `unknown-keyword` | warning | `{"minLenght": 1}` | No draft defines it, and it is one or two edits from a keyword, so it is likely a typo. |
 //! | `other-draft-keyword` | warning | `{"$schema": ".../draft-07/schema#", "$defs": {}}` | Another draft defines it; this one ignores it. |
 //! | `inapplicable-keyword` | warning | `{"type": "integer", "minLength": 1}` | It constrains a type that `type` excludes, so it never applies. |
 //! | `required-undeclared` | error | `{"required": ["b"], "additionalProperties": false}` | The property is required and forbidden: no object is valid. |
@@ -75,10 +75,13 @@ impl fmt::Display for Severity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum LintRule {
-    /// A key no draft (4 to 2020-12) defines as a keyword. Keys starting `x-` are extensions
-    /// by convention and are not reported.
+    /// A key no draft (4 to 2020-12) defines as a keyword, within one edit (two for keys longer
+    /// than seven characters) of a keyword of the schema's draft: a likely typo. Any other
+    /// unknown key is an extension (`nullable`, `errorMessage`, `x-*`) and is not reported.
     UnknownKeyword,
-    /// A keyword another draft defines, but not the schema's own.
+    /// A keyword another draft defines, but not the schema's own. Annotations (`examples`,
+    /// `readOnly`, `$comment`...) and a keyword a reference points into (`#/$defs/a` in draft 7)
+    /// are not reported.
     OtherDraftKeyword,
     /// A keyword that constrains only one type (`minLength` strings, `minimum` numbers,
     /// `items` arrays, `properties` objects), beside a `type` that excludes that type.
@@ -188,7 +191,7 @@ impl fmt::Display for LintFinding {
 /// 2020-12); an embedded resource with its own `$schema` is read in that draft. Where the
 /// draft is not known (an unrecognised `$schema`, which may name a custom metaschema with
 /// keywords of its own, or drafts 0 to 3), the keyword rules (`unknown-keyword`,
-/// `other-draft-keyword`, `items-array`) do not run. Only the schema positions the draft
+/// `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run. Only the schema positions the draft
 /// defines are walked: values of unknown keywords and data (`enum`, `const`, `default`) are not
 /// schemas. Other settings (`input_format` included) do not apply: the document is JSON
 /// Schema.
@@ -196,10 +199,18 @@ impl fmt::Display for LintFinding {
 pub fn lint(document: &Value, settings: &JsonSchemaSettings) -> Vec<LintFinding> {
     let (dialect, known): (Dialect, bool) = root_dialect(document, settings);
     let mut findings: Vec<LintFinding> = Vec::new();
-    for node in schema_nodes(document, JsonPointer::root(), dialect, known, settings, &[]) {
-        lint_node(&node, &mut findings);
+    let nodes: Vec<SchemaNode<'_>> =
+        schema_nodes(document, JsonPointer::root(), dialect, known, settings, &[]);
+    let targets: Vec<JsonPointer> = references_of(&nodes)
+        .iter()
+        .filter_map(|reference: &String| fragment_pointer(reference))
+        .collect();
+    for node in &nodes {
+        lint_node(node, &targets, &mut findings);
     }
-    if let Value::Object(root) = document {
+    if let Value::Object(root) = document
+        && known
+    {
         unreachable_definitions(document, root, dialect, known, settings, &mut findings);
     }
     findings.sort_by(|a: &LintFinding, b: &LintFinding| {
@@ -352,10 +363,14 @@ fn embedded(
 }
 
 /// The rules that look at one schema object.
-fn lint_node(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
-    let defined = |key: &str| node.dialect.keyword(key).is_some();
+fn lint_node(node: &SchemaNode<'_>, targets: &[JsonPointer], findings: &mut Vec<LintFinding>) {
+    // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though their dialect borrows
+    // draft 4's keyword table.
+    let defined = |key: &str| {
+        judges_keywords(node.dialect.spec_version) && node.dialect.keyword(key).is_some()
+    };
     if node.known {
-        keyword_findings(node, findings);
+        keyword_findings(node, targets, findings);
         if let Some(Value::Array(_)) = node.map.get("items")
             && node.dialect.keyword("items").and_then(|k| k.subschemas)
                 == Some(SubschemaPosition::Single)
@@ -395,14 +410,46 @@ fn lint_node(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
     inapplicable_keywords(node, findings);
 }
 
-/// `unknown-keyword` and `other-draft-keyword` for each key of `node`.
-fn keyword_findings(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
+/// Keywords that only annotate: in a draft that does not define one, it changes no verdict, and
+/// tools read it anyway, so `other-draft-keyword` does not report it.
+const ANNOTATIONS: [&str; 11] = [
+    "$comment",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "default",
+    "deprecated",
+    "description",
+    "examples",
+    "readOnly",
+    "title",
+    "writeOnly",
+];
+
+/// `unknown-keyword` and `other-draft-keyword` for each key of `node`. A key no draft defines is
+/// reported only when it is a likely typo of one of this draft's keywords: any other key is an
+/// extension (`nullable`, `discriminator`, `errorMessage`), which every draft allows. Another
+/// draft's keyword is not reported when it only annotates, or when a reference points into it
+/// (`#/$defs/a` in draft 7 resolves as a plain JSON Pointer).
+fn keyword_findings(
+    node: &SchemaNode<'_>,
+    targets: &[JsonPointer],
+    findings: &mut Vec<LintFinding>,
+) {
     for key in node.map.keys() {
         if node.dialect.keyword(key).is_some() || key.starts_with("x-") {
             continue;
         }
         let draft: &str = draft_name(node.dialect.spec_version);
         if Dialect::is_standard_keyword(key) {
+            let at: JsonPointer = node.at.push(key);
+            if ANNOTATIONS.contains(&key.as_str())
+                || targets
+                    .iter()
+                    .any(|target: &JsonPointer| target.segments().take(at.len()).eq(at.segments()))
+            {
+                continue;
+            }
             let others: Vec<&str> = [
                 SpecVersion::Draft04,
                 SpecVersion::Draft06,
@@ -429,21 +476,16 @@ fn keyword_findings(node: &SchemaNode<'_>, findings: &mut Vec<LintFinding>) {
             }
             findings.push(LintFinding {
                 rule: LintRule::OtherDraftKeyword,
-                location: node.at.push(key),
+                location: at,
                 message,
             });
-        } else {
-            let mut message: String =
-                format!("\"{key}\" is not a draft {draft} keyword, so it is ignored");
-            if let Some(near) = nearest_keyword(key, node.dialect) {
-                message.push_str("; did you mean \"");
-                message.push_str(near);
-                message.push_str("\"?");
-            }
+        } else if let Some(near) = nearest_keyword(key, node.dialect) {
             findings.push(LintFinding {
                 rule: LintRule::UnknownKeyword,
                 location: node.at.push(key),
-                message,
+                message: format!(
+                    "\"{key}\" is not a draft {draft} keyword, so it is ignored; did you mean \"{near}\"?"
+                ),
             });
         }
     }
@@ -484,14 +526,20 @@ fn replacement(key: &str, dialect: Dialect) -> Option<&'static str> {
 }
 
 /// The keyword of `dialect` closest to `key` (case ignored), when it is close enough to be a
-/// typo: within one edit for keys of up to seven characters, two for longer ones. The first in
-/// name order wins a tie.
+/// typo: within one edit for keys of up to seven characters, two for longer ones, a swap of two
+/// adjacent letters counting as one. The first in name order wins a tie. A keyword whose length
+/// differs by more than the limit cannot match and is not compared, so a long key costs no more
+/// than its length.
 fn nearest_keyword(key: &str, dialect: Dialect) -> Option<&'static str> {
-    let key: String = key.to_lowercase();
-    let limit: usize = if key.chars().count() <= 7 { 1 } else { 2 };
+    let key: Vec<char> = key.to_lowercase().chars().collect();
+    let limit: usize = if key.len() <= 7 { 1 } else { 2 };
     let mut best: Option<(usize, &'static str)> = None;
     for keyword in dialect.keywords() {
-        let distance: usize = edit_distance(&key, &keyword.name.to_lowercase());
+        let name: Vec<char> = keyword.name.to_lowercase().chars().collect();
+        if name.len().abs_diff(key.len()) > limit {
+            continue;
+        }
+        let distance: usize = edit_distance(&key, &name);
         if distance <= limit && best.is_none_or(|(d, _)| distance < d) {
             best = Some((distance, keyword.name));
         }
@@ -499,17 +547,24 @@ fn nearest_keyword(key: &str, dialect: Dialect) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
-/// The Levenshtein distance between `a` and `b`, by character.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
+/// The optimal string alignment distance between `a` and `b`: Levenshtein, plus a swap of two
+/// adjacent characters as one edit (`tpye` is one edit from `type`).
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    // Rows i - 2, i - 1 and i of the distance table.
+    let mut before: Vec<usize> = vec![0; b.len() + 1];
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     let mut current: Vec<usize> = vec![0; b.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         current[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
-            let substitution: usize = previous[j] + usize::from(ca != *cb);
-            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+            let substitution: usize = previous[j] + usize::from(ca != cb);
+            let mut distance: usize = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+            if i > 0 && j > 0 && *ca == b[j - 1] && a[i - 1] == *cb {
+                distance = distance.min(before[j - 1] + 1);
+            }
+            current[j + 1] = distance;
         }
+        std::mem::swap(&mut before, &mut previous);
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
@@ -762,11 +817,15 @@ fn references_of(nodes: &[SchemaNode<'_>]) -> Vec<String> {
     references
 }
 
+/// The JSON Pointer a reference's fragment holds, whatever the URI before `#`.
+fn fragment_pointer(reference: &str) -> Option<JsonPointer> {
+    let (_, fragment) = reference.split_once('#')?;
+    JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()
+}
+
 /// The definition a reference's fragment points through: its container key and its name.
 fn definition_of(reference: &str) -> Option<(&'static str, String)> {
-    let (_, fragment) = reference.split_once('#')?;
-    let pointer: JsonPointer =
-        JsonPointer::try_from(fragment_to_pointer(fragment)?.as_ref()).ok()?;
+    let pointer: JsonPointer = fragment_pointer(reference)?;
     let mut segments = pointer.segments();
     let key: &str = segments.next()?;
     let container: &'static str = DEFINITION_KEYS.into_iter().find(|k| *k == key)?;
@@ -865,14 +924,42 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keyword_far_from_every_keyword_has_no_suggestion() {
-        let schema = json!({"properties": {"a": {"frobnicate": true}}});
-        let expected: Vec<String> =
-            vec!["\"frobnicate\" is not a draft 2020-12 keyword, so it is ignored".to_string()];
+    fn an_unknown_key_that_is_no_typo_is_an_extension() {
+        let schema = json!({
+            "type": "object",
+            "nullable": true,
+            "discriminator": {},
+            "markdownDescription": "m",
+            "errorMessage": "e",
+            "properties": {"a": {"frobnicate": true}}
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_swap_of_two_adjacent_letters_is_one_edit() {
+        let schema = json!({"tpye": "string", "reqiured": [], "porperties": {}});
+        let expected: Vec<String> = vec![
+            "\"porperties\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"properties\"?".to_string(),
+            "\"reqiured\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"required\"?".to_string(),
+            "\"tpye\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"type\"?".to_string(),
+        ];
         let actual: Vec<String> = lint(&schema, &JsonSchemaSettings::default())
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_long_key_is_no_typo() {
+        let mut map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        map.insert("t".repeat(200_000), json!(1));
+        map.insert("typee".to_string(), json!(1));
+        let expected: Vec<(String, &str)> = pairs(&[("/typee", "unknown-keyword")]);
+        let actual: Vec<(String, &str)> = found(&serde_json::Value::Object(map));
         assert_eq!(expected, actual);
     }
 
@@ -904,9 +991,9 @@ mod tests {
             "default": {"minLenght": 1},
             "examples": [{"minLenght": 1}],
             "properties": {"minLenght": {}},
-            "frobnicate": {"minLenght": 1}
+            "maxLenght": {"minLenght": 1}
         });
-        let expected: Vec<(String, &str)> = pairs(&[("/frobnicate", "unknown-keyword")]);
+        let expected: Vec<(String, &str)> = pairs(&[("/maxLenght", "unknown-keyword")]);
         let actual: Vec<(String, &str)> = found(&schema);
         assert_eq!(expected, actual);
     }
@@ -921,6 +1008,40 @@ mod tests {
             .into_iter()
             .map(|f: LintFinding| f.message)
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn other_draft_keyword_is_not_reported_where_a_reference_points_into_it() {
+        let schema = json!({
+            "$schema": DRAFT7,
+            "properties": {
+                "a": {"$ref": "#/$defs/x"},
+                "b": {"$ref": "#/properties/c/prefixItems/0"},
+                "c": {"prefixItems": [{}]}
+            },
+            "$defs": {"x": {}},
+            "dependentSchemas": {}
+        });
+        let expected: Vec<(String, &str)> = pairs(&[("/dependentSchemas", "other-draft-keyword")]);
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn other_draft_annotations_are_not_reported() {
+        let schema = json!({
+            "$schema": DRAFT4,
+            "$comment": "c",
+            "examples": [1],
+            "readOnly": true,
+            "writeOnly": false,
+            "deprecated": true,
+            "contentMediaType": "application/json",
+            "contentEncoding": "base64"
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
         assert_eq!(expected, actual);
     }
 
@@ -969,10 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_schema_uri_turns_off_the_keyword_rules_but_not_the_others() {
+    fn an_unknown_schema_uri_turns_off_the_keyword_and_definition_rules_but_not_the_others() {
         let schema = json!({
             "$schema": "https://example.com/my-meta",
-            "myKeyword": 1,
+            "type": "array",
+            "$defs": {"unused": {}},
+            "minLenght": 1,
             "items": [{}],
             "anyOf": []
         });
@@ -983,7 +1106,15 @@ mod tests {
 
     #[test]
     fn draft_3_is_not_judged_for_keywords() {
-        let schema = json!({"$schema": "http://json-schema.org/draft-03/schema#", "extends": {}, "required": true});
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "extends": {},
+            "required": true,
+            "anyOf": [],
+            "allOf": [],
+            "enum": [1],
+            "const": 1
+        });
         let expected: Vec<(String, &str)> = Vec::new();
         let actual: Vec<(String, &str)> = found(&schema);
         assert_eq!(expected, actual);

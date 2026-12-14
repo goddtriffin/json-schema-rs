@@ -255,7 +255,7 @@ fn lint_args(command: Command) -> Command {
                 .long("output")
                 .value_name("FORMAT")
                 .value_parser(["text", "json"])
-                .help("text = one line per finding on stderr; json = a JSON array of {\"rule\", \"severity\", \"location\", \"message\"} on stdout, or with several schemas an array of {\"schema\": FILE, \"findings\": [...]} (default: text)"),
+                .help("text = one line per finding on stderr; json = a JSON array of {\"rule\", \"severity\", \"location\", \"message\"} on stdout, or with several schemas an array of {\"schema\": FILE, \"findings\": [...]}, or {\"schema\": FILE, \"error\": PROBLEM} for a schema that could not be read (default: text)"),
         )
         .args(
             jss_args()
