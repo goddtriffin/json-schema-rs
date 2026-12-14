@@ -45,10 +45,10 @@
     "go/omissis-go-jsonschema/tests/data/deeplyNested/standalone/RolloutSpecification.json": "a pattern that is not ECMA-262 (Python, Rust or RE2 syntax): the self-validating types cannot compile it",
     "go/omissis-go-jsonschema/tests/data/nameFromTitle/refExternalFile/refExternalFile.json": "the competitor resolves a $ref against the file path or document root, ignoring an enclosing $id (non-standard)",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/comments/comments.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
+    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/constructors/javadoc/javadocConstructor.json": "invalid schema: a keyword holds a value of the wrong kind (the competitor tests that it is rejected, or reads it loosely)",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/classpathRefs.json": "a $ref to a remote document that is not among the competitor's test files (needs the network or the competitor's URI mapping)",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/httpRefs.json": "a $ref to a remote document that is not among the competitor's test files (needs the network or the competitor's URI mapping)",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/recursiveEtcdTreeNode.json": "the competitor resolves a $ref against the file path or document root, ignoring an enclosing $id (non-standard)",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/type/types.json": "invalid schema: an unknown type name",
     "kotlin/pwall567-json-kotlin-schema-codegen/src/test/resources/test1/person/person.schema.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/AdditionalPropertiesAccessorPostProcessorTest/RemovalBreakingDependency.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "php/wol-soft-php-json-schema-model-generator/tests/Schema/AdditionalPropertiesTest/AdditionalProperties.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
@@ -248,6 +248,7 @@
     "typescript/bcherny-json-schema-to-typescript/test/resources/NotASchema/string.json": "not a schema: an instance, a test-case list or a value of another kind",
     "typescript/bcherny-json-schema-to-typescript/test/resources/other/ReferencingType.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "typescript/glideapps-quicktype/test/inputs/schema/ref-remote.schema": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
+    "typescript/glideapps-quicktype/test/inputs/schema/required-draft3.schema": "draft 3's boolean `required` in a file with no $schema, read as the competitor's default draft (draft 6), where it is invalid",
     "zig/travisstaloch-json-schema-gen/examples/1.json": "not a schema: an instance, a test-case list or a value of another kind",
     "zig/travisstaloch-json-schema-gen/examples/2.json": "not a schema: an instance, a test-case list or a value of another kind",
     "zig/travisstaloch-json-schema-gen/examples/5.json": "not a schema: an instance, a test-case list or a value of another kind",
@@ -256,17 +257,9 @@
     "zig/travisstaloch-json-schema-gen/examples/8.json": "not a schema: an instance, a test-case list or a value of another kind"
   },
   "xfail": {
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/constructors/allPropertiesRequiredConstructor.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/constructors/javadoc/javadocConstructor.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/constructors/requiredPropertyConstructors.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/javaName/javaNameWithRequiredProperties.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/all.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/required.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/validArray.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/parcelable/parcelable-schema.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/address.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/fragmentRefs.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/required/required.json": "https://github.com/goddtriffin/json-schema-rs/issues/777",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/collapse_root_models_parse_warning.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointer_split_name.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointers.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
@@ -287,7 +280,6 @@
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/sub/x.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/y.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "typescript/glideapps-quicktype/test/inputs/schema/required-draft3.schema": "https://github.com/goddtriffin/json-schema-rs/issues/777",
     "typescript/glideapps-quicktype/test/inputs/schema/vega-lite.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778"
   }
 }

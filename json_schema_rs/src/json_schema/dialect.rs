@@ -225,8 +225,9 @@ impl FromIterator<VocabularyKind> for VocabularySet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Dialect {
-    /// The draft whose keyword table applies. Drafts before 4 use draft 4's rules (see
-    /// [`DialectWarning::UnsupportedDraft`]); draft 5 is draft 4 with editorial changes only.
+    /// The draft whose keyword table applies. Drafts before 3 use draft 4's rules (see
+    /// [`DialectWarning::UnsupportedDraft`]); draft 3 has draft 4's flags and its own keyword
+    /// forms; draft 5 is draft 4 with editorial changes only.
     pub spec_version: SpecVersion,
     /// How `$ref` treats sibling keywords.
     pub ref_siblings: RefSiblings,
@@ -248,6 +249,7 @@ pub struct Dialect {
 /// The drafts that have their own keyword table, oldest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Draft {
+    Draft3,
     Draft4,
     Draft6,
     Draft7,
@@ -258,10 +260,10 @@ enum Draft {
 impl Draft {
     fn of(spec_version: SpecVersion) -> Draft {
         match spec_version {
+            SpecVersion::Draft03 => Draft::Draft3,
             SpecVersion::Draft00
             | SpecVersion::Draft01
             | SpecVersion::Draft02
-            | SpecVersion::Draft03
             | SpecVersion::Draft04
             | SpecVersion::Draft05 => Draft::Draft4,
             SpecVersion::Draft06 => Draft::Draft6,
@@ -308,6 +310,17 @@ const DRAFT4_KEYWORDS: &[Keyword] = &[
     kw("title"),
     kw("type"),
     kw("uniqueItems"),
+];
+
+/// Draft 3, from draft 4's table: adds its own `extends`, `disallow` (a type name, a schema, or
+/// an array of them) and `divisibleBy`, and `type`, whose array may hold schemas. Draft 4's
+/// other keywords stay: a draft-3 document that uses one (`allOf`, `definitions`) keeps its
+/// meaning (DESIGN.md, *Draft 3*).
+const DRAFT3_ADDED: &[Keyword] = &[
+    kw("divisibleBy"),
+    sub("disallow", SubschemaPosition::SingleOrArray),
+    sub("extends", SubschemaPosition::SingleOrArray),
+    sub("type", SubschemaPosition::SingleOrArray),
 ];
 
 /// Draft 6: `id` becomes `$id`; adds `const`, `contains`, `examples`, `propertyNames`.
@@ -439,6 +452,8 @@ fn derive_keywords(base: &[Keyword], removed: &[&'static str], added: &[Keyword]
 
 static DRAFT4_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(DRAFT4_KEYWORDS, &[], &[]));
+static DRAFT3_TABLE: LazyLock<Vec<Keyword>> =
+    LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, &[], DRAFT3_ADDED));
 static DRAFT6_TABLE: LazyLock<Vec<Keyword>> =
     LazyLock::new(|| derive_keywords(&DRAFT4_TABLE, DRAFT6_REMOVED, DRAFT6_ADDED));
 static DRAFT7_TABLE: LazyLock<Vec<Keyword>> =
@@ -466,12 +481,13 @@ static STANDARD_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 impl Dialect {
     /// The default rules of `spec_version`, as its specification defines them.
     ///
-    /// Drafts 00–03 have no table of their own and use draft 4's rules; draft 5 is draft 4.
+    /// Drafts 00–02 have no table of their own and use draft 4's rules; draft 3 has draft 4's
+    /// flags and its own keywords; draft 5 is draft 4.
     #[must_use]
     pub fn for_spec_version(spec_version: SpecVersion) -> Dialect {
         let (ref_siblings, integer_semantics, format_mode, exclusive_bounds) =
             match Draft::of(spec_version) {
-                Draft::Draft4 => (
+                Draft::Draft3 | Draft::Draft4 => (
                     RefSiblings::Ignored,
                     IntegerSemantics::Lexical,
                     FormatMode::Assertion,
@@ -495,9 +511,11 @@ impl Dialect {
         // 6 have no content keywords.
         let content_mode: ContentMode = match Draft::of(spec_version) {
             Draft::Draft7 => ContentMode::Assertion,
-            Draft::Draft4 | Draft::Draft6 | Draft::Draft201909 | Draft::Draft202012 => {
-                ContentMode::Annotation
-            }
+            Draft::Draft3
+            | Draft::Draft4
+            | Draft::Draft6
+            | Draft::Draft201909
+            | Draft::Draft202012 => ContentMode::Annotation,
         };
         Dialect {
             spec_version,
@@ -527,9 +545,18 @@ impl Dialect {
     #[must_use]
     pub fn id_keyword(&self) -> &'static str {
         match Draft::of(self.spec_version) {
-            Draft::Draft4 => "id",
+            Draft::Draft3 | Draft::Draft4 => "id",
             Draft::Draft6 | Draft::Draft7 | Draft::Draft201909 | Draft::Draft202012 => "$id",
         }
+    }
+
+    /// Whether draft 3's keyword forms are read: a boolean `required` on a property schema,
+    /// `"any"` and schemas in `type`, a string `dependencies` value, `extends`, `disallow` and
+    /// `divisibleBy`. Parsing rewrites them into the forms the model holds (DESIGN.md,
+    /// *Draft 3*).
+    #[must_use]
+    pub(crate) fn draft3_forms(self) -> bool {
+        Draft::of(self.spec_version) == Draft::Draft3
     }
 
     /// Whether this dialect's specification defines the format `name`. A format a draft does
@@ -561,6 +588,7 @@ impl Dialect {
     #[must_use]
     pub fn keywords(&self) -> &'static [Keyword] {
         let table: &'static LazyLock<Vec<Keyword>> = match Draft::of(self.spec_version) {
+            Draft::Draft3 => &DRAFT3_TABLE,
             Draft::Draft4 => &DRAFT4_TABLE,
             Draft::Draft6 => &DRAFT6_TABLE,
             Draft::Draft7 => &DRAFT7_TABLE,
@@ -570,8 +598,8 @@ impl Dialect {
         table.as_slice()
     }
 
-    /// Whether some draft (4 to 2020-12; drafts before 4 follow draft 4) defines the keyword
-    /// `name`.
+    /// Whether some draft from 4 to 2020-12 defines the keyword `name` (draft 3's own `extends`,
+    /// `disallow` and `divisibleBy` are not counted).
     #[must_use]
     pub(crate) fn is_standard_keyword(name: &str) -> bool {
         STANDARD_KEYWORDS.binary_search(&name).is_ok()
@@ -591,7 +619,7 @@ impl Dialect {
     #[must_use]
     pub fn vocabularies(&self) -> &'static [Vocabulary] {
         match Draft::of(self.spec_version) {
-            Draft::Draft4 | Draft::Draft6 | Draft::Draft7 => &[],
+            Draft::Draft3 | Draft::Draft4 | Draft::Draft6 | Draft::Draft7 => &[],
             Draft::Draft201909 => DRAFT201909_VOCABULARIES,
             Draft::Draft202012 => DRAFT202012_VOCABULARIES,
         }
@@ -619,7 +647,7 @@ pub enum DialectWarning {
         /// The draft used instead.
         fallback: SpecVersion,
     },
-    /// The draft has no rule set of its own (drafts 00–03); draft 4's rules are used.
+    /// The draft has no rule set of its own (drafts 00–02); draft 4's rules are used.
     UnsupportedDraft {
         /// The requested draft.
         spec_version: SpecVersion,
@@ -784,9 +812,49 @@ mod tests {
     }
 
     #[test]
-    fn draft03_uses_draft4_rules() {
+    fn draft02_uses_draft4_rules() {
         let expected: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft04));
-        let actual: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft03));
+        let actual: Vec<&'static str> = names(Dialect::for_spec_version(SpecVersion::Draft02));
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft 3 has draft 4's keywords plus its own `disallow`, `divisibleBy` and `extends`, and
+    /// draft 4's flags (`id`, boolean bounds, lexical integers, no boolean schemas).
+    #[test]
+    fn draft03_adds_its_own_keywords_to_draft4s() {
+        let draft4: Dialect = Dialect::for_spec_version(SpecVersion::Draft04);
+        let draft3: Dialect = Dialect::for_spec_version(SpecVersion::Draft03);
+        let mut keywords: Vec<&'static str> = names(draft4);
+        keywords.extend(["disallow", "divisibleBy", "extends"]);
+        keywords.sort_unstable();
+        let expected = (
+            keywords,
+            Some(SubschemaPosition::SingleOrArray),
+            "id",
+            false,
+            (
+                draft4.ref_siblings,
+                draft4.integer_semantics,
+                draft4.format_mode,
+                draft4.content_mode,
+                draft4.exclusive_bounds,
+            ),
+            (true, false),
+        );
+        let actual = (
+            names(draft3),
+            draft3.keyword("type").and_then(|k| k.subschemas),
+            draft3.id_keyword(),
+            draft3.boolean_schemas(),
+            (
+                draft3.ref_siblings,
+                draft3.integer_semantics,
+                draft3.format_mode,
+                draft3.content_mode,
+                draft3.exclusive_bounds,
+            ),
+            (draft3.draft3_forms(), draft4.draft3_forms()),
+        );
         assert_eq!(expected, actual);
     }
 

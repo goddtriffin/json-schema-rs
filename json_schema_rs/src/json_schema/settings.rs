@@ -521,7 +521,7 @@ pub(crate) fn resolve_dialect_for_uri(
     };
     if matches!(
         spec_version,
-        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02 | SpecVersion::Draft03
+        SpecVersion::Draft00 | SpecVersion::Draft01 | SpecVersion::Draft02
     ) {
         warnings.push(DialectWarning::UnsupportedDraft { spec_version });
     }
@@ -852,13 +852,25 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dialect_pre_draft4_warns_and_uses_draft4_rules() {
+    fn resolve_dialect_pre_draft3_warns_and_uses_draft4_rules() {
+        let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-02/hyper-schema#");
+        let expected: ResolvedDialect = ResolvedDialect {
+            dialect: Dialect::for_spec_version(SpecVersion::Draft02),
+            warnings: vec![DialectWarning::UnsupportedDraft {
+                spec_version: SpecVersion::Draft02,
+            }],
+        };
+        let actual: ResolvedDialect =
+            resolve_dialect(&schema, &JsonSchemaSettings::default()).expect("resolve");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn resolve_dialect_draft3_has_rules_of_its_own() {
         let schema: JsonSchema = schema_with_uri("http://json-schema.org/draft-03/schema#");
         let expected: ResolvedDialect = ResolvedDialect {
             dialect: Dialect::for_spec_version(SpecVersion::Draft03),
-            warnings: vec![DialectWarning::UnsupportedDraft {
-                spec_version: SpecVersion::Draft03,
-            }],
+            warnings: vec![],
         };
         let actual: ResolvedDialect =
             resolve_dialect(&schema, &JsonSchemaSettings::default()).expect("resolve");
