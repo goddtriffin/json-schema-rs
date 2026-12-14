@@ -4031,7 +4031,7 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
 
 ### Target dialect and document layout
 
-`ReverseCodeGenSettings` picks the target dialect (draft 3 to 2020-12, OpenAPI 3.0 / 3.1), the definitions
+`ReverseCodeGenSettings` picks the target dialect (draft 0 to 2020-12, OpenAPI 3.0 / 3.1), the definitions
 path, inlining, the `$schema` written and number formats; the default is spec-exact 2020-12.
 
 - **Build as 2020-12, convert once.** The derive, containers and hand-written impls all produce 2020-12 and
@@ -4224,8 +4224,41 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 - **Known gap.** A hand-written pointer `$ref` to a required property's own schema (`#/properties/a`) carries
   that schema's `"required": true` along, so a property whose schema is that ref becomes required too. The
   derive writes no such ref (it refers to definitions only).
-- **Drafts 0 to 2 are not targets.** They need `optional` instead of `required` and differ in more keywords;
-  each is a separate pass.
+
+#### Drafts 0 to 2
+
+- **Drafts 0 to 2 are the draft-3 pass with a different spelling.** The same pass (`draft_03.rs`) takes
+  the draft as a parameter. Draft 0 and draft 1 differ only in wording; draft 2 adds `divisibleBy` and
+  `uniqueItems` and drops `maxDecimal`. Their tests read each document back through a second test-only
+  translator (`tests/draft_00_02/mod.rs`, to draft 3, then on to draft 4): each draft's official metaschema
+  checks every golden, and the read-back document must accept and reject what the model does.
+
+| Draft 4 | Drafts 0 to 2 | Why / quirk |
+|---|---|---|
+| a property `required` does not name | `"optional": true` on its schema | a property is required by default ([draft-02 §5.4](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-02#section-5.4)); a `$ref` property is wrapped in `extends`, as in draft 3 |
+| `dependencies: {"a": ["b"]}` | `"requires": "b"` on `properties/a` | §5.6: a string names a property the instance must also have |
+| `dependencies: {"a": ["b", "c"]}` | `"requires": {"properties": {"b": {}, "c": {}}}` | a schema the containing instance must match; its properties are required by default |
+| `dependencies: {"a": S}` | `"requires": S` | a ref to `#/dependencies/a` follows it to `properties/a/requires` |
+| a dependency of a name with no `properties` entry | an entry, as for a required name | `requires` lives on the property's schema |
+| `exclusiveMinimum: true`, `exclusiveMaximum: true` | `minimumCanEqual: false`, `maximumCanEqual: false` | §5.9, §5.10; written beside its bound only, as draft 4 ignores an exclusive flag with no bound |
+| `multipleOf: 10^-n` | drafts 0, 1: `maxDecimal: n`; draft 2: `divisibleBy` | read from the number's decimal text, so `0.01` is 2 places; any other divisor in drafts 0, 1: `UnrepresentableKeyword` |
+| `uniqueItems: true` | draft 2: kept; drafts 0, 1: `UnrepresentableKeyword` | `false` is dropped |
+| `not: {}`, `not: {"type": T}` | `disallow: ["any"]`, `disallow: T` | the metaschemas allow only type names in `disallow`; any other `not`: `UnrepresentableKeyword` |
+| `additionalItems` beside an `items` array | `additionalProperties`, where that changes nothing | in these drafts `additionalProperties` also checks a tuple's extra items (§5.3): kept when both say the same, moved when the schema is `type: "array"` alone, dropped when it is `type: "object"` alone, else `UnrepresentableKeyword` naming the one that constrains |
+| `patternProperties` (non-empty), `minProperties`, `maxProperties` | `UnrepresentableKeyword` | these drafts lack them; an empty `patternProperties` is dropped |
+| `$ref: "#/definitions/A"` | drafts 0, 1: `#definitions.A`; draft 2: `#definitions/A` | dot- and slash-delimited fragment resolution, the hyper-schema default; a delimiter inside a name is percent-encoded; a pointer through an empty name: `UnrepresentableKeyword` |
+| a `$ref` to another document with a non-empty fragment | `UnrepresentableKeyword` | its document's fragment resolution is unknown |
+| `format` `ipv4` | `ip-address` | `hostname` stays (no host-name format before draft 3) |
+| `$schema` | `http://json-schema.org/draft-0N/hyper-schema#` | the hyper-schema defines `$ref` (its `full` link) and `id`; it is the URI the reader recognizes |
+| unknown keywords these drafts read (`extends`, `disallow`, `optional`, `requires`, `minimumCanEqual`, `maximumCanEqual`, `maxDecimal` in 0, 1, `divisibleBy` in 2, and the hyper-schema's `links`, `fragmentResolution`, `root`, `readonly`, `pathStart`, `mediaType`, `alternate`) | `UnrepresentableKeyword` | they would change the meaning |
+
+- **The hyper-schema URI, not the core one.** The issues proposed `draft-0N/schema#`. Rejected: the core
+  schema does not define `$ref` or `id` (only the hyper-schema's links do), and `SpecVersion::from_schema_uri`
+  reads only the hyper-schema URIs for these drafts.
+- **The draft-2 fragment has no leading slash.** Draft 2 §6.2.1 and §6.2.2 resolve `#definitions/A` from the
+  root, property name by property name. Rejected: `#/definitions/A`, which reads as an empty first name there.
+- **Known gap.** As in draft 3, a hand-written pointer `$ref` to a property's own schema carries its
+  `optional` and `requires` along.
 
 #### Errors, never approximations
 

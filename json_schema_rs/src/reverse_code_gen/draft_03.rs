@@ -1,4 +1,5 @@
-//! The draft-03 target: the finished draft-04 document, rewritten in draft-03's keywords.
+//! The draft-03 target, and drafts 00 to 02: the finished draft-04 document, rewritten in the
+//! older draft's keywords.
 //!
 //! Draft-03 (`draft-zyp-json-schema-03`) has no `allOf`, `anyOf`, `oneOf` or `not`, and spells
 //! the rest of draft-04 differently. Each schema of the draft-04 document is rewritten in place:
@@ -32,16 +33,87 @@
 //! `additionalProperties` and `patternProperties` (reported as `patternProperties`), the draft-03
 //! keywords `extends`, `disallow` and `divisibleBy` held as unknown keywords (draft-03 would read
 //! them), and a `$ref` to a location the rewrite does not hold a schema at.
+//!
+//! Drafts 00 to 02 (`draft-zyp-json-schema-00` to `-02`) are draft-03's predecessors. They are
+//! written by the same rewrite, with these differences:
+//!
+//! | draft-04 | drafts 00 to 02 |
+//! |---|---|
+//! | a property `required` does not name | `"optional": true` on its schema (§5.4); a property is required by default |
+//! | `dependencies: {"a": ["b"]}` | `"requires": "b"` on `properties/a` (§5.6) |
+//! | `dependencies: {"a": ["b", "c"]}` | `"requires": {"properties": {"b": {}, "c": {}}}` on `properties/a` |
+//! | `dependencies: {"a": S}` | `"requires": S` on `properties/a` |
+//! | `exclusiveMinimum: true`, `exclusiveMaximum: true` | `minimumCanEqual: false`, `maximumCanEqual: false` (§5.9, §5.10) |
+//! | `multipleOf: 10^-n` (`1`, `0.01`) | draft-00 and -01: `maxDecimal: n` (§5.22); draft-02: `divisibleBy` (§5.23) |
+//! | `not: {}`, `not: {"type": ..}` | `disallow` naming the types (`any` for `{}`) |
+//! | `format` `ipv4` | `ip-address` (`hostname` stays: these drafts define no host name format) |
+//! | `additionalItems` beside an `items` array | `additionalProperties`, which checks a tuple's extra items too (§5.3) |
+//! | `$ref: "#/definitions/A"` | `#definitions.A` (draft-00, -01: dot-delimited) or `#definitions/A` (draft-02: slash-delimited) |
+//!
+//! `additionalItems` becomes `additionalProperties` only where that changes nothing: both say
+//! the same, or the schema admits only arrays (then `additionalProperties` holds what
+//! `additionalItems` held), or only objects (then `additionalItems` is dropped). Drafts 00 to
+//! 02 resolve a fragment one property name at a time, so a `$ref` to another document with a
+//! fragment, a plain name (`#a`) or a pointer through an empty name has no exact form.
+//!
+//! Reported as well, as drafts 00 to 02 cannot express them: `patternProperties`, `minProperties`,
+//! `maxProperties`, a `not` holding more than types (their `disallow` names only types), a
+//! `multipleOf` that is no power of ten at most 1 (draft-00 and -01), `uniqueItems: true`
+//! (draft-00 and -01), `additionalItems` and `additionalProperties` that differ on a schema that
+//! may be an array or an object, and every keyword these drafts read held as an unknown keyword:
+//! `extends`, `disallow`, `optional`, `requires`, `minimumCanEqual`, `maximumCanEqual`,
+//! `maxDecimal` (draft-00, -01) or `divisibleBy` (draft-02), and the hyper-schema's `links`,
+//! `fragmentResolution`, `root`, `readonly`, `pathStart`, `mediaType` and `alternate` (the
+//! document's `$schema` names the hyper-schema, which defines `$ref`).
 
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::{escape_pointer_token, same_document_pointer};
-use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
+use crate::json_pointer::{
+    decode_token, fragment_to_pointer, pointer_to_fragment, push_fragment_char,
+    push_percent_encoded,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 /// Unknown keywords of a draft-04 document that draft-03 reads as keywords.
 const DRAFT_03_KEYWORDS: [&str; 3] = ["extends", "disallow", "divisibleBy"];
+
+/// Unknown keywords of a draft-04 document that draft-00 and draft-01 read as keywords.
+const DRAFT_00_KEYWORDS: [&str; 14] = [
+    "extends",
+    "disallow",
+    "optional",
+    "requires",
+    "minimumCanEqual",
+    "maximumCanEqual",
+    "maxDecimal",
+    "links",
+    "fragmentResolution",
+    "root",
+    "readonly",
+    "pathStart",
+    "mediaType",
+    "alternate",
+];
+
+/// Unknown keywords of a draft-04 document that draft-02 reads as keywords.
+const DRAFT_02_KEYWORDS: [&str; 14] = [
+    "extends",
+    "disallow",
+    "optional",
+    "requires",
+    "minimumCanEqual",
+    "maximumCanEqual",
+    "divisibleBy",
+    "links",
+    "fragmentResolution",
+    "root",
+    "readonly",
+    "pathStart",
+    "mediaType",
+    "alternate",
+];
 
 /// Draft-04 keywords draft-03 has no form for.
 const UNREPRESENTABLE: [&str; 3] = ["minProperties", "maxProperties", "$schema"];
@@ -50,14 +122,17 @@ const UNREPRESENTABLE: [&str; 3] = ["minProperties", "maxProperties", "$schema"]
 const MOVED: [&str; 4] = ["allOf", "anyOf", "oneOf", "not"];
 
 /// Rewrites the draft-04 document `body` and its `definitions` (placed later under `path`) in
-/// draft-03's keywords, reporting what draft-03 cannot express to `errors`.
+/// the keywords of `dialect` (draft-00 to draft-03), reporting what it cannot express to
+/// `errors`.
 pub(super) fn rewrite(
+    dialect: TargetDialect,
     body: &mut Value,
     definitions: &mut Map<String, Value>,
     path: &str,
     errors: &mut Vec<ReverseCodeGenError>,
 ) {
     let mut pass: Pass = Pass {
+        dialect,
         moved: HashMap::new(),
         schemas: HashSet::new(),
         resources: vec![Resource {
@@ -68,7 +143,7 @@ pub(super) fn rewrite(
         errors,
     };
     // The written metaschema's URI replaces the root's own after the rewrite; below the root a
-    // `$schema` is embedded, which draft-03 does not define.
+    // `$schema` is embedded, which these drafts do not define.
     if let Value::Object(root) = body {
         root.remove("$schema");
     }
@@ -97,6 +172,14 @@ struct Resource {
     new: String,
 }
 
+/// What a property's schema `requires` in drafts 00 to 02, from the draft-04 `dependencies`.
+struct Requires {
+    /// A property name, or a schema in draft-04's keywords that the walk then rewrites.
+    value: Value,
+    /// The JSON Pointer of the schema in the document before the rewrite.
+    old: String,
+}
+
 /// A schema to rewrite.
 struct Item {
     /// Its JSON Pointer in the walked value (a definition, or the body), after the rewrite.
@@ -107,19 +190,24 @@ struct Item {
     new: String,
     /// Index into [`Pass::resources`] of the resource it is in.
     resource: usize,
-    /// Whether its parent requires the property it is the schema of.
-    required: bool,
+    /// Whether it is the schema of a property that carries the dialect's mark: draft-03 marks
+    /// each required property (`"required": true`), drafts 00 to 02 each one not required
+    /// (`"optional": true`).
+    marked: bool,
+    /// What its property requires (drafts 00 to 02).
+    requires: Option<Requires>,
 }
 
 impl Item {
     /// The item at `old_suffix` below this one before the rewrite, `new_suffix` after.
-    fn child(&self, old_suffix: &str, new_suffix: &str, required: bool) -> Item {
+    fn child(&self, old_suffix: &str, new_suffix: &str, marked: bool) -> Item {
         Item {
             within: format!("{}{new_suffix}", self.within),
             old: format!("{}{old_suffix}", self.old),
             new: format!("{}{new_suffix}", self.new),
             resource: self.resource,
-            required,
+            marked,
+            requires: None,
         }
     }
 }
@@ -135,6 +223,8 @@ struct RefSite {
 }
 
 struct Pass<'e> {
+    /// The draft written: draft-00 to draft-03.
+    dialect: TargetDialect,
     /// The new JSON Pointer of each schema the rewrite moved, by its old one.
     moved: HashMap<String, String>,
     /// The JSON Pointer of every schema in the rewritten document.
@@ -148,10 +238,47 @@ impl Pass<'_> {
     fn report(&mut self, keyword: &str, pointer: &str) {
         self.errors
             .push(ReverseCodeGenError::UnrepresentableKeyword {
-                dialect: TargetDialect::Draft03,
+                dialect: self.dialect,
                 keyword: keyword.to_string(),
                 pointer: pointer.to_string(),
             });
+    }
+
+    /// Whether the draft written is one of drafts 00 to 02, which mark each property not
+    /// required, and read no `patternProperties`, `additionalItems` or `dependencies`.
+    fn before_03(&self) -> bool {
+        matches!(
+            self.dialect,
+            TargetDialect::Draft00 | TargetDialect::Draft01 | TargetDialect::Draft02
+        )
+    }
+
+    /// The keyword that marks a property's schema ([`Item::marked`]).
+    fn mark(&self) -> &'static str {
+        if self.before_03() {
+            "optional"
+        } else {
+            "required"
+        }
+    }
+
+    /// The unknown keywords of a draft-04 document that the draft written reads.
+    fn keywords_read(&self) -> &'static [&'static str] {
+        match self.dialect {
+            TargetDialect::Draft00 | TargetDialect::Draft01 => &DRAFT_00_KEYWORDS,
+            TargetDialect::Draft02 => &DRAFT_02_KEYWORDS,
+            _ => &DRAFT_03_KEYWORDS,
+        }
+    }
+
+    /// The character that delimits the property names of a fragment: `.` in draft-00 and -01,
+    /// `/` in draft-02; `None` for draft-03, whose fragments are JSON Pointers.
+    fn delimiter(&self) -> Option<char> {
+        match self.dialect {
+            TargetDialect::Draft00 | TargetDialect::Draft01 => Some('.'),
+            TargetDialect::Draft02 => Some('/'),
+            _ => None,
+        }
     }
 
     /// Rewrites every schema of `root` (the definition `name`, or the body), which sits at `at`
@@ -162,7 +289,8 @@ impl Pass<'_> {
             old: at.to_string(),
             new: at.to_string(),
             resource: 0,
-            required: false,
+            marked: false,
+            requires: None,
         }];
         while let Some(mut item) = stack.pop() {
             let Some(node) = root.pointer_mut(&item.within) else {
@@ -172,35 +300,68 @@ impl Pass<'_> {
                 self.moved.insert(item.old.clone(), item.new.clone());
             }
             self.schemas.insert(item.new.clone());
+            let requires: Option<Requires> = item.requires.take();
             let Value::Object(object) = node else {
-                if item.required {
-                    *node = required_schema(node);
+                // Only a property's schema is pushed when it is not an object; these drafts
+                // read a schema object there.
+                *node = schema_object(node.clone());
+                if let Value::Object(object) = node {
+                    self.finish_property(object, &item, requires, &mut stack);
                 }
                 continue;
             };
-            if item.required && object.contains_key("$ref") {
-                // Draft-03 replaces a schema holding `$ref` with its target, so `required` goes
-                // beside it, and the `$ref` into `extends`.
+            if (item.marked || requires.is_some()) && object.contains_key("$ref") {
+                // These drafts replace a schema holding `$ref` with its target, so the mark and
+                // `requires` go beside it, and the `$ref` into `extends`.
                 let inner: Map<String, Value> = std::mem::take(object);
                 object.insert("extends".to_string(), json!([inner]));
-                object.insert("required".to_string(), Value::Bool(true));
-                item = item.child("", "/extends/0", false);
-                self.moved.insert(item.old.clone(), item.new.clone());
-                self.schemas.insert(item.new.clone());
-                let Some(Value::Object(inner)) = root.pointer_mut(&item.within) else {
+                self.finish_property(object, &item, requires, &mut stack);
+                let inner_item: Item = item.child("", "/extends/0", false);
+                self.moved
+                    .insert(inner_item.old.clone(), inner_item.new.clone());
+                self.schemas.insert(inner_item.new.clone());
+                let Some(Value::Object(inner)) = root.pointer_mut(&inner_item.within) else {
                     continue;
                 };
-                self.rewrite_object(inner, &item, name, &mut stack);
+                self.rewrite_object(inner, &inner_item, name, &mut stack);
                 continue;
             }
             self.rewrite_object(object, &item, name, &mut stack);
-            if item.required {
-                object.insert("required".to_string(), Value::Bool(true));
-            }
+            self.finish_property(object, &item, requires, &mut stack);
         }
     }
 
-    /// Rewrites the schema `object` at `item` in draft-03's keywords and pushes its subschemas.
+    /// Writes the mark and `requires` of the property whose schema `object` is (at `item`),
+    /// pushing a `requires` schema to be rewritten.
+    fn finish_property(
+        &mut self,
+        object: &mut Map<String, Value>,
+        item: &Item,
+        requires: Option<Requires>,
+        stack: &mut Vec<Item>,
+    ) {
+        if item.marked {
+            object.insert(self.mark().to_string(), Value::Bool(true));
+        }
+        let Some(requires) = requires else {
+            return;
+        };
+        let schema: bool = requires.value.is_object();
+        object.insert("requires".to_string(), requires.value);
+        if schema {
+            stack.push(Item {
+                within: format!("{}/requires", item.within),
+                old: requires.old,
+                new: format!("{}/requires", item.new),
+                resource: item.resource,
+                marked: false,
+                requires: None,
+            });
+        }
+    }
+
+    /// Rewrites the schema `object` at `item` in the written draft's keywords and pushes its
+    /// subschemas.
     fn rewrite_object(
         &mut self,
         object: &mut Map<String, Value>,
@@ -208,8 +369,8 @@ impl Pass<'_> {
         name: Option<&String>,
         stack: &mut Vec<Item>,
     ) {
-        for keyword in DRAFT_03_KEYWORDS.into_iter().chain(UNREPRESENTABLE) {
-            if object.contains_key(keyword) {
+        for keyword in self.keywords_read().iter().chain(&UNREPRESENTABLE) {
+            if object.contains_key(*keyword) {
                 self.report(keyword, &item.new);
             }
         }
@@ -230,21 +391,48 @@ impl Pass<'_> {
             old: item.old.clone(),
             new: item.new.clone(),
             resource: item_resource,
-            required: item.required,
+            marked: item.marked,
+            requires: None,
         };
         if let Some(value) = object.remove("multipleOf") {
-            object.insert("divisibleBy".to_string(), value);
+            if matches!(
+                self.dialect,
+                TargetDialect::Draft00 | TargetDialect::Draft01
+            ) {
+                match decimal_places(&value) {
+                    Some(places) => {
+                        object.insert("maxDecimal".to_string(), Value::from(places));
+                    }
+                    None => self.report("multipleOf", &item.new),
+                }
+            } else {
+                object.insert("divisibleBy".to_string(), value);
+            }
         }
+        let before_03: bool = self.before_03();
         if let Some(Value::String(format)) = object.get_mut("format") {
             match format.as_str() {
                 "ipv4" => *format = "ip-address".to_string(),
-                "hostname" => *format = "host-name".to_string(),
+                // Drafts 00 to 02 define no host name format.
+                "hostname" if !before_03 => *format = "host-name".to_string(),
                 _ => {}
             }
         }
-        let required: HashSet<String> = self.required_properties(object, &item);
+        let mut additional_old: &str = "/additionalProperties";
+        let mut dependents: HashMap<String, Requires> = HashMap::new();
+        let required: HashSet<String> = if before_03 {
+            self.before_03_keywords(object, &item);
+            if self.tuple_items(object, &item) {
+                additional_old = "/additionalItems";
+            }
+            let held: HashSet<String> = self.required_properties(object, &item);
+            dependents = self.dependencies(object, &item);
+            held
+        } else {
+            self.required_properties(object, &item)
+        };
         self.combinators(object, &item, stack);
-        push_subschemas(object, &item, &required, stack);
+        self.push_subschemas(object, &item, &required, dependents, additional_old, stack);
         if let Some(Value::String(_)) = object.get("$ref") {
             self.refs.push(RefSite {
                 root: name.cloned(),
@@ -255,8 +443,157 @@ impl Pass<'_> {
         }
     }
 
-    /// Takes `object`'s `required` array and returns the names its `properties` hold, whose
-    /// schemas then say `"required": true`; a name they do not hold gets an entry here.
+    /// Rewrites, drops or reports the draft-04 keywords drafts 00 to 02 spell differently or
+    /// lack: `patternProperties`, the exclusive bounds, and `uniqueItems` (draft-00 and -01).
+    fn before_03_keywords(&mut self, object: &mut Map<String, Value>, item: &Item) {
+        match object.get("patternProperties") {
+            Some(Value::Object(patterns)) if patterns.is_empty() => {
+                object.remove("patternProperties");
+            }
+            Some(_) => self.report("patternProperties", &item.new),
+            None => {}
+        }
+        for (exclusive, bound, can_equal) in [
+            ("exclusiveMinimum", "minimum", "minimumCanEqual"),
+            ("exclusiveMaximum", "maximum", "maximumCanEqual"),
+        ] {
+            match object.remove(exclusive) {
+                None | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    if object.contains_key(bound) {
+                        object.insert(can_equal.to_string(), Value::Bool(false));
+                    }
+                }
+                Some(_) => self.report(exclusive, &item.new),
+            }
+        }
+        if matches!(
+            self.dialect,
+            TargetDialect::Draft00 | TargetDialect::Draft01
+        ) && object.remove("uniqueItems") == Some(Value::Bool(true))
+        {
+            self.report("uniqueItems", &item.new);
+        }
+    }
+
+    /// Takes `object`'s `additionalItems`, which drafts 00 to 02 lack: a tuple's extra items
+    /// are checked by `additionalProperties` there. Returns whether `additionalProperties`
+    /// now holds what `additionalItems` held.
+    fn tuple_items(&mut self, object: &mut Map<String, Value>, item: &Item) -> bool {
+        let additional_items: Option<Value> = object.remove("additionalItems");
+        if !matches!(object.get("items"), Some(Value::Array(_))) {
+            // Draft-04 reads `additionalItems` only beside an `items` array.
+            return false;
+        }
+        let items_free: bool = allows_any(additional_items.as_ref());
+        let properties_free: bool = allows_any(object.get("additionalProperties"));
+        if items_free && properties_free {
+            return false;
+        }
+        let old: String = format!("{}/additionalItems", item.old);
+        let new: String = format!("{}/additionalProperties", item.new);
+        if additional_items.as_ref() == object.get("additionalProperties") {
+            self.moved.insert(old, new);
+            return false;
+        }
+        let only = |name: &str| -> bool {
+            types_of(object).is_some_and(|types: Vec<&str>| types == [name])
+        };
+        let (only_arrays, only_objects): (bool, bool) = (only("array"), only("object"));
+        if only_arrays && properties_free {
+            // Every instance is an array, so `additionalProperties` checks only extra items.
+            object.remove("additionalProperties");
+            let Some(additional_items) = additional_items.filter(|_| !items_free) else {
+                return false;
+            };
+            if !additional_items.is_object() {
+                self.moved.insert(old, new);
+            }
+            object.insert("additionalProperties".to_string(), additional_items);
+            return true;
+        }
+        if only_objects {
+            // No instance is an array, so `additionalItems` checks nothing.
+            return false;
+        }
+        let keyword: &str = if items_free {
+            "additionalProperties"
+        } else {
+            "additionalItems"
+        };
+        self.report(keyword, &item.new);
+        false
+    }
+
+    /// Takes `object`'s `dependencies` and returns what each property `requires` in drafts 00
+    /// to 02; a name with no `properties` entry gets one here.
+    fn dependencies(
+        &mut self,
+        object: &mut Map<String, Value>,
+        item: &Item,
+    ) -> HashMap<String, Requires> {
+        let Some(dependencies) = object.remove("dependencies") else {
+            return HashMap::new();
+        };
+        let Value::Object(dependencies) = dependencies else {
+            self.report("dependencies", &item.new);
+            return HashMap::new();
+        };
+        let mut requires: HashMap<String, Requires> = HashMap::new();
+        for (name, dependency) in dependencies {
+            let escaped: String = escape_pointer_token(&name);
+            let (value, old): (Value, String) = match dependency {
+                Value::Array(names) => match <[Value; 1]>::try_from(names) {
+                    Ok([name @ Value::String(_)]) => (name, String::new()),
+                    Ok(_) => {
+                        self.report("dependencies", &item.new);
+                        continue;
+                    }
+                    Err(names) if names.is_empty() => continue,
+                    // Each name is a property the schema requires. A schema written here has no
+                    // position before the rewrite, so it is given its new one.
+                    Err(names) => (
+                        json!({"required": names}),
+                        format!("{}/properties/{escaped}/requires", item.new),
+                    ),
+                },
+                Value::Object(_) => (dependency, format!("{}/dependencies/{escaped}", item.old)),
+                _ => {
+                    self.report("dependencies", &item.new);
+                    continue;
+                }
+            };
+            requires.insert(name, Requires { value, old });
+        }
+        let held = |name: &String| -> bool {
+            object
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties: &Map<String, Value>| properties.contains_key(name))
+        };
+        let unheld: Vec<String> = requires
+            .keys()
+            .filter(|name| !held(name))
+            .cloned()
+            .collect();
+        if unheld.is_empty() {
+            return requires;
+        }
+        if let Some(entry) = self.unheld_entry(object, item) {
+            let properties: &mut Value = object
+                .entry("properties")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(properties) = properties {
+                for name in unheld {
+                    properties.insert(name, entry.clone());
+                }
+            }
+        }
+        requires
+    }
+
+    /// Takes `object`'s `required` array and returns the names its `properties` hold; a name
+    /// they do not hold gets an entry here.
     fn required_properties(
         &mut self,
         object: &mut Map<String, Value>,
@@ -269,25 +606,6 @@ impl Pass<'_> {
             self.report("required", &item.new);
             return HashSet::new();
         };
-        let additional: Option<Value> = object.get("additionalProperties").cloned();
-        let constrains: bool = match &additional {
-            None | Some(Value::Bool(true)) => false,
-            Some(Value::Object(schema)) => !schema.is_empty(),
-            Some(_) => true,
-        };
-        let patterns: bool = object
-            .get("patternProperties")
-            .and_then(Value::as_object)
-            .is_some_and(|patterns: &Map<String, Value>| !patterns.is_empty());
-        // Written at the old position, as every `$ref` is, so the ref pass moves it.
-        let resource_root: &str = &self.resources[item.resource].old;
-        let additional_ref: String = format!(
-            "#{}",
-            pointer_to_fragment(&format!(
-                "{}/additionalProperties",
-                item.old.strip_prefix(resource_root).unwrap_or(&item.old)
-            ))
-        );
         let mut held: HashSet<String> = HashSet::new();
         let mut unheld: Vec<String> = Vec::new();
         for name in names {
@@ -307,17 +625,8 @@ impl Pass<'_> {
         if unheld.is_empty() {
             return held;
         }
-        if constrains && patterns {
-            // Which of `patternProperties` and `additionalProperties` reads the name depends on
-            // the patterns; a `properties` entry would stop both.
-            self.report("patternProperties", &item.new);
+        let Some(entry) = self.unheld_entry(object, item) else {
             return held;
-        }
-        // The walk marks each entry required, and rewrites `false` and the `$ref`.
-        let entry: Value = match &additional {
-            Some(Value::Bool(false)) => Value::Bool(false),
-            _ if constrains => json!({"$ref": additional_ref}),
-            _ => json!({}),
         };
         let properties: &mut Value = object
             .entry("properties")
@@ -329,6 +638,43 @@ impl Pass<'_> {
             }
         }
         held
+    }
+
+    /// The `properties` entry of a name `object`'s `properties` do not hold: one that allows
+    /// what `additionalProperties` allows (a `$ref` to it), since a name in `properties` is no
+    /// longer checked by `additionalProperties`. `None`, reported, when `patternProperties`
+    /// may read the name instead.
+    fn unheld_entry(&mut self, object: &Map<String, Value>, item: &Item) -> Option<Value> {
+        let additional: Option<&Value> = object.get("additionalProperties");
+        let constrains: bool = !allows_any(additional);
+        let patterns: bool = object
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|patterns: &Map<String, Value>| !patterns.is_empty());
+        if constrains && patterns {
+            // Which of `patternProperties` and `additionalProperties` reads the name depends on
+            // the patterns; a `properties` entry would stop both. Drafts 00 to 02 report
+            // `patternProperties` itself.
+            if !self.before_03() {
+                self.report("patternProperties", &item.new);
+            }
+            return None;
+        }
+        // Written at the old position, as every `$ref` is, so the ref pass moves it.
+        let resource_root: &str = &self.resources[item.resource].old;
+        let additional_ref: String = format!(
+            "#{}",
+            pointer_to_fragment(&format!(
+                "{}/additionalProperties",
+                item.old.strip_prefix(resource_root).unwrap_or(&item.old)
+            ))
+        );
+        // The walk marks each entry, and rewrites `false` and the `$ref`.
+        Some(match additional {
+            Some(Value::Bool(false)) => Value::Bool(false),
+            _ if constrains => json!({"$ref": additional_ref}),
+            _ => json!({}),
+        })
     }
 
     /// Rewrites `allOf`, `anyOf`, `oneOf` and `not` as `extends`, `type` and `disallow`, and
@@ -383,11 +729,21 @@ impl Pass<'_> {
             object.insert("extends".to_string(), Value::Array(extends));
         }
         if let Some(schema) = not {
-            self.place(&schema, item.child("/not", "/disallow/0", false), stack);
-            object.insert(
-                "disallow".to_string(),
-                Value::Array(vec![schema_object(schema)]),
-            );
+            if self.before_03() {
+                // These drafts' `disallow` holds only type names.
+                match disallowed_types(&schema) {
+                    Some(types) => {
+                        object.insert("disallow".to_string(), types);
+                    }
+                    None => self.report("not", &item.new),
+                }
+            } else {
+                self.place(&schema, item.child("/not", "/disallow/0", false), stack);
+                object.insert(
+                    "disallow".to_string(),
+                    Value::Array(vec![schema_object(schema)]),
+                );
+            }
         }
     }
 
@@ -428,22 +784,91 @@ impl Pass<'_> {
         Value::Array(types)
     }
 
+    /// Pushes the subschemas of `object` that stay where they are. `required` names the
+    /// `properties` entries required, `dependents` what each property requires (drafts 00 to
+    /// 02), and `additional_old` is where the `additionalProperties` schema was before the
+    /// rewrite, below `item`.
+    fn push_subschemas(
+        &self,
+        object: &Map<String, Value>,
+        item: &Item,
+        required: &HashSet<String>,
+        mut dependents: HashMap<String, Requires>,
+        additional_old: &str,
+        stack: &mut Vec<Item>,
+    ) {
+        let before_03: bool = self.before_03();
+        for keyword in [
+            "properties",
+            "patternProperties",
+            "dependencies",
+            "definitions",
+        ] {
+            if let Some(Value::Object(entries)) = object.get(keyword) {
+                for (name, schema) in entries {
+                    let property: bool = keyword == "properties";
+                    // Draft-03 marks each required property, drafts 00 to 02 each other one.
+                    let marked: bool = property && required.contains(name) != before_03;
+                    let held: Option<Requires> = if property {
+                        dependents.remove(name)
+                    } else {
+                        None
+                    };
+                    // Drafts 00 to 02 read every property's schema as an object.
+                    if schema.is_object() || marked || held.is_some() || (property && before_03) {
+                        let at: String = format!("/{keyword}/{}", escape_pointer_token(name));
+                        let mut child: Item = item.child(&at, &at, marked);
+                        child.requires = held;
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        if let Some(Value::Object(_)) = object.get("additionalProperties") {
+            stack.push(item.child(additional_old, "/additionalProperties", false));
+        }
+        if let Some(Value::Object(_)) = object.get("additionalItems") {
+            stack.push(item.child("/additionalItems", "/additionalItems", false));
+        }
+        match object.get("items") {
+            Some(Value::Object(_)) => stack.push(item.child("/items", "/items", false)),
+            Some(Value::Array(schemas)) => {
+                for (index, schema) in schemas.iter().enumerate() {
+                    if schema.is_object() {
+                        let at: String = format!("/items/{index}");
+                        stack.push(item.child(&at, &at, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Points the `$ref` of `object` (found at `site`) at the rewritten position of its
-    /// target, or reports it when the rewrite holds no schema there.
+    /// target, in the written draft's fragment form, or reports it when the rewrite holds no
+    /// schema there or the draft has no form for it.
     fn rewrite_ref(&mut self, object: &mut Map<String, Value>, site: &RefSite) {
         let Some(Value::String(reference)) = object.get("$ref") else {
             return;
         };
         let Some(pointer) = same_document_pointer(reference) else {
-            // A ref to another resource: only its pointer could name a moved position.
-            let moved: bool = reference
+            let fragment: Option<&str> = reference
                 .split_once('#')
-                .and_then(|(_, fragment)| fragment_to_pointer(fragment))
-                .is_some_and(|pointer| {
-                    pointer.starts_with('/')
-                        && pointer.split('/').any(|token: &str| MOVED.contains(&token))
-                });
-            if moved {
+                .map(|(_, fragment): (&str, &str)| fragment);
+            let unrepresentable: bool = if self.before_03() {
+                // Drafts 00 to 02 read a fragment one property name at a time, by the
+                // fragment resolution of the document it points into.
+                fragment.is_some_and(|fragment: &str| !fragment.is_empty())
+            } else {
+                // A ref to another resource: only its pointer could name a moved position.
+                fragment
+                    .and_then(fragment_to_pointer)
+                    .is_some_and(|pointer| {
+                        pointer.starts_with('/')
+                            && pointer.split('/').any(|token: &str| MOVED.contains(&token))
+                    })
+            };
+            if unrepresentable {
                 self.report("$ref", &site.new);
             }
             return;
@@ -455,15 +880,23 @@ impl Pass<'_> {
             self.report("$ref", &site.new);
             return;
         }
-        if new == old {
+        let delimiter: Option<char> = self.delimiter();
+        if new == old && delimiter.is_none() {
             return;
         }
         let Some(relative) = new.strip_prefix(resource.new.as_str()) else {
             self.report("$ref", &site.new);
             return;
         };
-        let rewritten: String = format!("#{}", pointer_to_fragment(relative));
-        object.insert("$ref".to_string(), Value::String(rewritten));
+        let fragment: Option<String> = match delimiter {
+            None => Some(pointer_to_fragment(relative).into_owned()),
+            Some(delimiter) => delimited_fragment(relative, delimiter),
+        };
+        let Some(fragment) = fragment else {
+            self.report("$ref", &site.new);
+            return;
+        };
+        object.insert("$ref".to_string(), Value::String(format!("#{fragment}")));
     }
 }
 
@@ -481,66 +914,86 @@ fn moved_to(moved: &HashMap<String, String>, old: &str) -> String {
         .unwrap_or_else(|| old.to_string())
 }
 
-/// `schema` as a draft-03 schema object: `true` is `{}`, `false` a schema that disallows every
-/// type.
+/// The JSON Pointer `pointer` as a fragment of drafts 00 to 02: its property names, each
+/// URI-encoded with `delimiter` percent-encoded, joined by `delimiter` (draft-02 §6.2.1, §6.2.2). The
+/// root is the empty fragment. `None` for a pointer through an empty name, which these
+/// fragments cannot spell.
+fn delimited_fragment(pointer: &str, delimiter: char) -> Option<String> {
+    let mut fragment: String = String::with_capacity(pointer.len());
+    for (index, token) in pointer.split('/').skip(1).enumerate() {
+        let name: String = decode_token(token).ok()?;
+        if name.is_empty() {
+            return None;
+        }
+        if index > 0 {
+            fragment.push(delimiter);
+        }
+        for c in name.chars() {
+            if c == delimiter {
+                push_percent_encoded(c, &mut fragment);
+            } else {
+                push_fragment_char(c, &mut fragment);
+            }
+        }
+    }
+    Some(fragment)
+}
+
+/// The number of decimal places `n` of a `multipleOf` of exactly `10^-n` (`1`, `0.1`, `1e-7`),
+/// which draft-00 and -01 write as `maxDecimal: n`; `None` for any other divisor. Read from the
+/// number's decimal text, so `0.1` is one place, not the binary fraction nearest it.
+fn decimal_places(divisor: &Value) -> Option<u64> {
+    let Value::Number(number) = divisor else {
+        return None;
+    };
+    let text: String = number.to_string();
+    let (mantissa, exponent): (&str, i64) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse().ok()?),
+        None => (text.as_str(), 0),
+    };
+    let (whole, fraction): (&str, &str) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let fraction: &str = fraction.trim_end_matches('0');
+    let digits: String = format!("{whole}{fraction}");
+    if digits.trim_start_matches('0') != "1" {
+        return None;
+    }
+    u64::try_from(i64::try_from(fraction.len()).ok()? - exponent).ok()
+}
+
+/// Whether `schema` (absent, `true` or `{}`) allows every value.
+fn allows_any(schema: Option<&Value>) -> bool {
+    match schema {
+        None | Some(Value::Bool(true)) => true,
+        Some(Value::Object(object)) => object.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// The `disallow` of drafts 00 to 02 that rejects what `schema` accepts, when it names only
+/// types: `{}` is `["any"]`, `{"type": "string"}` is `["string"]`. `None` for any other schema.
+fn disallowed_types(schema: &Value) -> Option<Value> {
+    let object: &Map<String, Value> = schema.as_object()?;
+    if object.is_empty() {
+        return Some(json!(["any"]));
+    }
+    if object.len() != 1 {
+        return None;
+    }
+    match object.get("type")? {
+        Value::String(name) => Some(json!([name])),
+        Value::Array(names) if !names.is_empty() && names.iter().all(Value::is_string) => {
+            Some(Value::Array(names.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// `schema` as a schema object: `true` is `{}`, `false` a schema that disallows every type.
 fn schema_object(schema: Value) -> Value {
     match schema {
         Value::Bool(true) => json!({}),
         Value::Bool(false) => json!({"disallow": ["any"]}),
         schema => schema,
-    }
-}
-
-/// The schema `schema` (not an object) of a required property.
-fn required_schema(schema: &Value) -> Value {
-    let mut object: Value = schema_object(schema.clone());
-    if let Value::Object(map) = &mut object {
-        map.insert("required".to_string(), Value::Bool(true));
-    }
-    object
-}
-
-/// Pushes the subschemas of `object` that stay where they are; `required` names the
-/// `properties` entries to mark.
-fn push_subschemas(
-    object: &Map<String, Value>,
-    item: &Item,
-    required: &HashSet<String>,
-    stack: &mut Vec<Item>,
-) {
-    for keyword in [
-        "properties",
-        "patternProperties",
-        "dependencies",
-        "definitions",
-    ] {
-        if let Some(Value::Object(entries)) = object.get(keyword) {
-            for (name, schema) in entries {
-                let marked: bool = keyword == "properties" && required.contains(name);
-                if schema.is_object() || marked {
-                    let at: String = format!("/{keyword}/{}", escape_pointer_token(name));
-                    stack.push(item.child(&at, &at, marked));
-                }
-            }
-        }
-    }
-    for keyword in ["additionalProperties", "additionalItems"] {
-        if let Some(Value::Object(_)) = object.get(keyword) {
-            let at: String = format!("/{keyword}");
-            stack.push(item.child(&at, &at, false));
-        }
-    }
-    match object.get("items") {
-        Some(Value::Object(_)) => stack.push(item.child("/items", "/items", false)),
-        Some(Value::Array(schemas)) => {
-            for (index, schema) in schemas.iter().enumerate() {
-                if schema.is_object() {
-                    let at: String = format!("/items/{index}");
-                    stack.push(item.child(&at, &at, false));
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -775,6 +1228,15 @@ fn same_instance(a: &Value, b: &Value) -> bool {
 #[path = "../../tests/draft_03/mod.rs"]
 mod draft_03_reader;
 
+/// The drafts 00 to 02 reader the tests check each rewritten document with.
+#[cfg(test)]
+#[path = "../../tests/draft_00_02/mod.rs"]
+mod draft_00_02_reader;
+
+#[cfg(test)]
+#[path = "draft_00_02_tests.rs"]
+mod draft_00_02_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,7 +1247,13 @@ mod tests {
     /// whether the rewritten document conforms to the draft-03 metaschema.
     fn rewritten(mut body: Value) -> (Value, Vec<ReverseCodeGenError>, bool) {
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-        rewrite(&mut body, &mut Map::new(), "/definitions", &mut errors);
+        rewrite(
+            TargetDialect::Draft03,
+            &mut body,
+            &mut Map::new(),
+            "/definitions",
+            &mut errors,
+        );
         let conforms: bool = conforms(&body);
         (body, errors, conforms)
     }
@@ -1212,7 +1680,13 @@ mod tests {
         let mut definitions: Map<String, Value> =
             Map::from_iter([("A".to_string(), json!({"allOf": [{"type": "string"}]}))]);
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
-        rewrite(&mut body, &mut definitions, "/definitions", &mut errors);
+        rewrite(
+            TargetDialect::Draft03,
+            &mut body,
+            &mut definitions,
+            "/definitions",
+            &mut errors,
+        );
         let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "properties": {"a": {"$ref": "#/definitions/A/extends/0"}},
