@@ -26,11 +26,12 @@
 //! What draft-03 cannot express is reported as
 //! [`ReverseCodeGenError::UnrepresentableKeyword`]: `minProperties` and `maxProperties`, a
 //! `oneOf` whose branches may overlap (draft-03's exact form would copy every branch once per
-//! other branch), a plain-name `id` (`#a`, which draft-03 does not define), an embedded
-//! `$schema`, a required name with no `properties` entry beside both `additionalProperties` and
-//! `patternProperties`, the draft-03 keywords `extends`, `disallow` and `divisibleBy` held as
-//! unknown keywords (draft-03 would read them), and a `$ref` to a location the rewrite does not
-//! hold a schema at.
+//! other branch; a branch holding `$ref` proves no disjointness), a plain-name `id` (`#a`, which
+//! draft-03 does not define), an embedded `$schema` (the root's own is dropped: the written
+//! metaschema's URI replaces it), a required name with no `properties` entry beside both
+//! `additionalProperties` and `patternProperties` (reported as `patternProperties`), the draft-03
+//! keywords `extends`, `disallow` and `divisibleBy` held as unknown keywords (draft-03 would read
+//! them), and a `$ref` to a location the rewrite does not hold a schema at.
 
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
@@ -66,6 +67,11 @@ pub(super) fn rewrite(
         refs: Vec::new(),
         errors,
     };
+    // The written metaschema's URI replaces the root's own after the rewrite; below the root a
+    // `$schema` is embedded, which draft-03 does not define.
+    if let Value::Object(root) = body {
+        root.remove("$schema");
+    }
     pass.walk(body, None, "");
     for (name, schema) in definitions.iter_mut() {
         let at: String = format!("{path}/{}", escape_pointer_token(name));
@@ -304,7 +310,7 @@ impl Pass<'_> {
         if constrains && patterns {
             // Which of `patternProperties` and `additionalProperties` reads the name depends on
             // the patterns; a `properties` entry would stop both.
-            self.report("required", &item.new);
+            self.report("patternProperties", &item.new);
             return held;
         }
         // The walk marks each entry required, and rewrites `false` and the `$ref`.
@@ -549,16 +555,28 @@ fn pairwise_disjoint(branches: &[Value]) -> bool {
         .all(|(index, a)| branches[index + 1..].iter().all(|b: &Value| disjoint(a, b)))
 }
 
-/// A branch and the inline schemas of its `allOf`, every one of which an instance satisfies.
+/// A branch and the inline schemas of its `allOf`, every one of which an instance satisfies. A
+/// schema holding `$ref` is left out: draft-04 and draft-03 replace it with the `$ref`'s target
+/// (draft-04 core §7, draft-03 §5.28), so the keywords beside the `$ref` say nothing.
 fn conjuncts(schema: &Value) -> Vec<&Map<String, Value>> {
-    let Value::Object(object) = schema else {
+    let Some(object) = schema.as_object().filter(|object| !holds_ref(object)) else {
         return Vec::new();
     };
     let mut conjuncts: Vec<&Map<String, Value>> = vec![object];
     if let Some(Value::Array(all_of)) = object.get("allOf") {
-        conjuncts.extend(all_of.iter().filter_map(Value::as_object));
+        conjuncts.extend(
+            all_of
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|object: &&Map<String, Value>| !holds_ref(object)),
+        );
     }
     conjuncts
+}
+
+/// Whether `schema` holds `$ref`, which replaces it in draft-04 and draft-03.
+fn holds_ref(schema: &Map<String, Value>) -> bool {
+    schema.contains_key("$ref")
 }
 
 fn disjoint(a: &Value, b: &Value) -> bool {
@@ -617,6 +635,7 @@ fn property_schemas<'a>(
         .filter_map(|object: &&Map<String, Value>| object.get("properties"))
         .filter_map(|properties: &Value| properties.get(name))
         .filter_map(Value::as_object)
+        .filter(|schema: &&Map<String, Value>| !holds_ref(schema))
         .collect()
 }
 
@@ -751,15 +770,33 @@ fn same_instance(a: &Value, b: &Value) -> bool {
     true
 }
 
+/// The draft-03 reader the tests check each rewritten document with.
+#[cfg(test)]
+#[path = "../../tests/draft_03/mod.rs"]
+mod draft_03_reader;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json_schema::Schema;
+    use std::sync::OnceLock;
 
-    /// `body` (a draft-04 document with no definitions) rewritten in draft-03, and the errors.
-    fn rewritten(mut body: Value) -> (Value, Vec<ReverseCodeGenError>) {
+    /// `body` (a draft-04 document with no definitions) rewritten in draft-03, the errors, and
+    /// whether the rewritten document conforms to the draft-03 metaschema.
+    fn rewritten(mut body: Value) -> (Value, Vec<ReverseCodeGenError>, bool) {
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
         rewrite(&mut body, &mut Map::new(), "/definitions", &mut errors);
-        (body, errors)
+        let conforms: bool = conforms(&body);
+        (body, errors, conforms)
+    }
+
+    /// Whether `document` conforms to the draft-03 metaschema.
+    fn conforms(document: &Value) -> bool {
+        static METASCHEMA: OnceLock<Schema> = OnceLock::new();
+        let metaschema: &Schema = METASCHEMA.get_or_init(|| {
+            Schema::try_from(draft_03_reader::metaschema().to_string()).expect("metaschema")
+        });
+        crate::validate(metaschema, document).is_ok()
     }
 
     fn unrepresentable(keyword: &str, pointer: &str) -> ReverseCodeGenError {
@@ -772,29 +809,31 @@ mod tests {
 
     #[test]
     fn all_of_becomes_extends() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"extends": [{"type": "string"}, {"maxLength": 3}]}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"allOf": [{"type": "string"}, {"maxLength": 3}]}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn any_of_becomes_a_type_of_schemas() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"type": [{"type": "string"}, {"type": "null"}]}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_type_beside_any_of_moves_into_extends() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "extends": [{"type": "object"}],
                 "type": [
@@ -803,8 +842,9 @@ mod tests {
                 ]
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "type": "object",
             "anyOf": [{"required": ["a"]}, {"properties": {"b": {}}, "required": ["b"]}]
         }));
@@ -813,14 +853,15 @@ mod tests {
 
     #[test]
     fn any_of_beside_one_of_moves_into_extends() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "extends": [{"type": [{"type": "string"}, {"type": "number"}]}],
                 "type": [{"type": "string"}, {"type": "number"}]
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "anyOf": [{"type": "string"}, {"type": "number"}],
             "oneOf": [{"type": "string"}, {"type": "number"}]
         }));
@@ -829,11 +870,12 @@ mod tests {
 
     #[test]
     fn a_one_of_of_disjoint_types_becomes_a_type_of_schemas() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"type": [{"type": "string", "enum": ["a"]}, {"type": "object"}]}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "oneOf": [{"type": "string", "enum": ["a"]}, {"type": "object"}]
         }));
         assert_eq!(expected, actual);
@@ -854,9 +896,9 @@ mod tests {
                 "properties": {"kind": {"type": "string", "enum": [tag], "required": true}}
             })
         };
-        let expected: (Value, Vec<ReverseCodeGenError>) =
-            (json!({"type": [marked("a"), marked("b")]}), vec![]);
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) =
+            (json!({"type": [marked("a"), marked("b")]}), vec![], true);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"oneOf": [tagged("a"), tagged("b")]}));
         assert_eq!(expected, actual);
     }
@@ -904,35 +946,81 @@ mod tests {
     #[test]
     fn a_one_of_whose_branches_may_overlap_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("oneOf", "")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) =
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"oneOf": [{"type": "string"}, {"maxLength": 3}]}));
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft-04 and draft-03 replace a schema holding `$ref` with its target, so what sits beside
+    /// the `$ref` proves nothing.
+    #[test]
+    fn a_one_of_whose_branches_differ_only_beside_a_ref_is_unrepresentable() {
+        let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("oneOf", "")];
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "definitions": {"S": {"type": "string"}},
+            "oneOf": [
+                {"$ref": "#/definitions/S", "type": "string"},
+                {"$ref": "#/definitions/S", "type": "number"}
+            ]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_one_of_whose_all_of_entry_differs_only_beside_a_ref_is_unrepresentable() {
+        let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("oneOf", "")];
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "definitions": {"S": {"type": "string"}},
+            "oneOf": [
+                {"allOf": [{"$ref": "#/definitions/S", "type": "string"}]},
+                {"type": "number"}
+            ]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_one_of_whose_tags_differ_only_beside_a_ref_is_unrepresentable() {
+        let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("oneOf", "")];
+        let tagged = |tag: &str| -> Value {
+            json!({
+                "type": "object",
+                "properties": {"kind": {"$ref": "#/definitions/S", "enum": [tag]}},
+                "required": ["kind"]
+            })
+        };
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "definitions": {"S": {"type": "string"}},
+            "oneOf": [tagged("a"), tagged("b")]
+        }));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn not_becomes_disallow() {
-        let expected: (Value, Vec<ReverseCodeGenError>) =
-            (json!({"disallow": [{"type": "string"}]}), vec![]);
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) =
+            (json!({"disallow": [{"type": "string"}]}), vec![], true);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"not": {"type": "string"}}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_false_branch_disallows_any_type() {
-        let expected: (Value, Vec<ReverseCodeGenError>) =
-            (json!({"extends": [{"disallow": ["any"]}]}), vec![]);
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({"allOf": [false]}));
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) =
+            (json!({"extends": [{"disallow": ["any"]}]}), vec![], true);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({"allOf": [false]}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn required_becomes_a_boolean_on_each_property() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"properties": {"a": {"type": "string", "required": true}, "b": {}}}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "properties": {"a": {"type": "string"}, "b": {}},
             "required": ["a"]
         }));
@@ -941,14 +1029,15 @@ mod tests {
 
     #[test]
     fn a_required_ref_property_goes_into_extends_beside_required() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "properties": {"a": {"extends": [{"$ref": "#/definitions/A"}], "required": true}},
                 "definitions": {"A": {}}
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "properties": {"a": {"$ref": "#/definitions/A"}},
             "required": ["a"],
             "definitions": {"A": {}}
@@ -958,14 +1047,15 @@ mod tests {
 
     #[test]
     fn a_property_schema_with_its_own_required_keeps_both() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"properties": {"a": {
                 "properties": {"b": {"required": true}},
                 "required": true
             }}}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "properties": {"a": {"properties": {"b": {}}, "required": ["b"]}},
             "required": ["a"]
         }));
@@ -974,29 +1064,33 @@ mod tests {
 
     #[test]
     fn a_required_name_without_a_property_gets_one() {
-        let expected: (Value, Vec<ReverseCodeGenError>) =
-            (json!({"properties": {"a": {"required": true}}}), vec![]);
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({"required": ["a"]}));
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"properties": {"a": {"required": true}}}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({"required": ["a"]}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_required_name_closed_off_by_additional_properties_disallows_any_type() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "properties": {"a": {"required": true, "disallow": ["any"]}},
                 "additionalProperties": false
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"required": ["a"], "additionalProperties": false}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_required_name_under_additional_properties_refers_to_them() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "properties": {"a": {
                     "required": true,
@@ -1005,8 +1099,9 @@ mod tests {
                 "additionalProperties": {"type": "string"}
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "required": ["a"],
             "additionalProperties": {"type": "string"}
         }));
@@ -1015,8 +1110,8 @@ mod tests {
 
     #[test]
     fn a_required_name_under_patterns_and_additional_properties_is_unrepresentable() {
-        let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("required", "")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("patternProperties", "")];
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "required": ["a"],
             "patternProperties": {"^a": {}},
             "additionalProperties": false
@@ -1026,20 +1121,21 @@ mod tests {
 
     #[test]
     fn multiple_of_becomes_divisible_by() {
-        let expected: (Value, Vec<ReverseCodeGenError>) =
-            (json!({"type": "number", "divisibleBy": 1}), vec![]);
-        let actual: (Value, Vec<ReverseCodeGenError>) =
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) =
+            (json!({"type": "number", "divisibleBy": 1}), vec![], true);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"type": "number", "multipleOf": 1}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn ipv4_and_hostname_formats_take_their_draft_03_names() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"items": [{"format": "ip-address"}, {"format": "host-name"}, {"format": "uri"}]}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "items": [{"format": "ipv4"}, {"format": "hostname"}, {"format": "uri"}]
         }));
         assert_eq!(expected, actual);
@@ -1051,7 +1147,7 @@ mod tests {
             unrepresentable("minProperties", "/properties/a"),
             unrepresentable("maxProperties", "/properties/a"),
         ];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "properties": {"a": {"minProperties": 1, "maxProperties": 2}}
         }));
         assert_eq!(expected, actual);
@@ -1060,7 +1156,7 @@ mod tests {
     #[test]
     fn a_draft_03_keyword_held_as_an_unknown_keyword_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("extends", "")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) =
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"extends": {"type": "string"}}));
         assert_eq!(expected, actual);
     }
@@ -1068,21 +1164,22 @@ mod tests {
     #[test]
     fn a_plain_name_id_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("id", "/definitions/A")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) =
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"definitions": {"A": {"id": "#a"}}}));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_ref_through_a_moved_schema_names_its_new_position() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({
                 "extends": [{"type": [{"type": "string"}, {"type": "null"}]}],
                 "properties": {"a": {"$ref": "#/extends/0/type/1"}}
             }),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "allOf": [{"anyOf": [{"type": "string"}, {"type": "null"}]}],
             "properties": {"a": {"$ref": "#/allOf/0/anyOf/1"}}
         }));
@@ -1091,19 +1188,21 @@ mod tests {
 
     #[test]
     fn a_ref_in_a_resource_names_its_new_position_in_that_resource() {
-        let expected: (Value, Vec<ReverseCodeGenError>) = (
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
             json!({"definitions": {"A": {
                 "id": "https://example.com/a.json",
                 "disallow": [{"type": "string"}],
                 "properties": {"a": {"$ref": "#/disallow/0"}}
             }}}),
             vec![],
+            true,
         );
-        let actual: (Value, Vec<ReverseCodeGenError>) = rewritten(json!({"definitions": {"A": {
-            "id": "https://example.com/a.json",
-            "not": {"type": "string"},
-            "properties": {"a": {"$ref": "#/not"}}
-        }}}));
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) =
+            rewritten(json!({"definitions": {"A": {
+                "id": "https://example.com/a.json",
+                "not": {"type": "string"},
+                "properties": {"a": {"$ref": "#/not"}}
+            }}}));
         assert_eq!(expected, actual);
     }
 
@@ -1114,20 +1213,26 @@ mod tests {
             Map::from_iter([("A".to_string(), json!({"allOf": [{"type": "string"}]}))]);
         let mut errors: Vec<ReverseCodeGenError> = Vec::new();
         rewrite(&mut body, &mut definitions, "/definitions", &mut errors);
-        let expected: (Value, Value, Vec<ReverseCodeGenError>) = (
-            json!({"properties": {"a": {"$ref": "#/definitions/A/extends/0"}}}),
-            json!({"A": {"extends": [{"type": "string"}]}}),
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({
+                "properties": {"a": {"$ref": "#/definitions/A/extends/0"}},
+                "definitions": {"A": {"extends": [{"type": "string"}]}}
+            }),
             vec![],
+            true,
         );
-        let actual: (Value, Value, Vec<ReverseCodeGenError>) =
-            (body, Value::Object(definitions), errors);
+        if let Value::Object(root) = &mut body {
+            root.insert("definitions".to_string(), Value::Object(definitions));
+        }
+        let conforms: bool = conforms(&body);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = (body, errors, conforms);
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn a_ref_to_a_location_holding_no_schema_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("$ref", "/properties/a")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "x-schemas": {"s": {"type": "string"}},
             "properties": {"a": {"$ref": "#/x-schemas/s"}}
         }));
@@ -1137,15 +1242,27 @@ mod tests {
     #[test]
     fn a_ref_to_another_resource_through_a_moved_keyword_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("$ref", "")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) =
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) =
             rewritten(json!({"$ref": "https://example.com/a.json#/allOf/0"}));
+        assert_eq!(expected, actual);
+    }
+
+    /// The written metaschema's URI replaces the root's own `$schema` after the rewrite.
+    #[test]
+    fn a_root_schema_uri_is_dropped() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) =
+            (json!({"type": "string"}), vec![], true);
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "string"
+        }));
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn an_embedded_schema_uri_is_unrepresentable() {
         let expected: Vec<ReverseCodeGenError> = vec![unrepresentable("$schema", "/properties/a")];
-        let (_, actual): (Value, Vec<ReverseCodeGenError>) = rewritten(json!({
+        let (_, actual, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
             "properties": {"a": {"$schema": "http://json-schema.org/draft-04/schema#"}}
         }));
         assert_eq!(expected, actual);

@@ -4191,8 +4191,8 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
   (`draft_03.rs`, explicit stack) over the draft-4 JSON. Draft 3 has no `$schema` reader in this library
   (drafts 0 to 3 read as draft 4), so its tests read it back through a test-only translator into draft 4:
-  the draft-03 metaschema, translated, checks each document, and the translated document must accept and
-  reject what the model does.
+  the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
+  translated document must accept and reject what the model does.
 
 | Draft 4 | Draft 3 | Why / quirk |
 |---|---|---|
@@ -4202,18 +4202,20 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
 | `not` | `disallow: [S]` | |
 | `type` beside `anyOf` or `oneOf`, or both of those | the last disjunction stays in `type`; each other one is an `extends` entry `{"type": ...}` | one `type` per schema |
 | `required: [names]` | `"required": true` on each named property schema | a `$ref` property is wrapped `{"extends": [{"$ref"}], "required": true}`, since draft 3 replaces a schema holding `$ref` with its target |
-| a required name with no `properties` entry | an entry: `{"required": true}`, `{"required": true, "disallow": ["any"]}` under `additionalProperties: false`, or `{"required": true, "extends": [{"$ref": ".../additionalProperties"}]}` under a schema there | a `properties` entry takes the name from `additionalProperties`; beside `patternProperties` too: error (which one reads it depends on the patterns) |
+| a required name with no `properties` entry | an entry: `{"required": true}`, `{"required": true, "disallow": ["any"]}` under `additionalProperties: false`, or `{"required": true, "extends": [{"$ref": ".../additionalProperties"}]}` under a schema there | a `properties` entry takes the name from `additionalProperties`; beside `patternProperties` too: `UnrepresentableKeyword` naming `patternProperties` (which one reads it depends on the patterns) |
 | `multipleOf` | `divisibleBy` | |
 | `format` `ipv4`, `hostname` | `ip-address`, `host-name` | |
 | boolean schema in a moved position | `{}` / `{"disallow": ["any"]}` | |
 | `minProperties`, `maxProperties`, `$schema` below the root, a fragment-only `id` | `UnrepresentableKeyword` | draft 3 lacks them (a draft-3 `id` is a URI only) |
+| the root's own `$schema` | dropped, then the draft-3 URI written as for any target | |
 | `extends`, `disallow`, `divisibleBy` passed through as unknown keywords | `UnrepresentableKeyword` | draft 3 would read them |
 
 - **A `oneOf` is kept only when its branches are disjoint**, judged syntactically pair by pair, each branch
   with its inline `allOf` members: their `type`s do not overlap (`integer` is inside `number`), their `enum`s
   share no value or one's values are outside the other's types, one requires a property the other forbids
   (a `never` schema, or closed `additionalProperties` without it), or both require a property whose schemas
-  are disjoint leaves (a tag). The derive's tagged enums all pass; an untagged enum is an `anyOf`.
+  are disjoint leaves (a tag). A schema holding `$ref` proves nothing, as draft 4 and draft 3 ignore what
+  sits beside the `$ref`. The derive's tagged enums all pass; an untagged enum is an `anyOf`.
   Rejected: approximating an overlapping `oneOf` as `anyOf` (accepts instances the model rejects).
 - **Refs follow moved schemas.** Each schema the pass moves records its old and new pointer, and every
   same-document pointer `$ref` is remapped by its deepest moved prefix, relative to the resource (`id`) it

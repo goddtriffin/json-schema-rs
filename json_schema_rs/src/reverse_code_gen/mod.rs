@@ -11448,6 +11448,44 @@ mod tests {
     }
 
     #[test]
+    fn a_root_schema_uri_is_rewritten_in_draft_03() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> = Ok(serde_json::json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "type": "string"
+        }));
+        let schema: JsonSchema = super::schema_from_json(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}"#,
+        )
+        .expect("schema");
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft03))
+                .into_root_schema(schema)
+                .map(|generated: GeneratedSchema| generated.to_value());
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft-04 and draft-03 ignore what sits beside a `$ref`, so the `type`s there prove the
+    /// `oneOf` branches nothing.
+    #[test]
+    fn a_one_of_whose_branches_differ_only_beside_a_ref_is_unrepresentable_in_draft_03() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft03,
+                keyword: "oneOf".to_string(),
+                pointer: "/definitions/R".to_string(),
+            }]);
+        let schema: JsonSchema = super::schema_from_json(
+            r##"{"$defs":{"R":{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://e.com/r","definitions":{"S":{"type":"string"}},"oneOf":[{"$ref":"#/definitions/S","type":"string"},{"$ref":"#/definitions/S","type":"number"}]}},"$ref":"#/$defs/R"}"##,
+        )
+        .expect("schema");
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft03))
+                .into_root_schema(schema)
+                .map(|generated: GeneratedSchema| generated.to_value());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn a_keyword_missing_from_the_target_inside_a_definition_names_its_pointer() {
         let mut generator: SchemaGenerator =
             SchemaGenerator::new(settings_for(TargetDialect::Draft04));
