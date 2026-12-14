@@ -66,8 +66,9 @@ setting. Each draft's keyword table is the single answer to "does this draft def
 | `exclusive_bounds` | `BooleanModifier` | `Numeric` | `Numeric` | `Numeric` | `Numeric` |
 | vocabularies | — | — | — | metaschema's six (`format` optional) | metaschema's seven (all required) |
 
-- Drafts 00 to 03 use draft 4's rules with a `DialectWarning::UnsupportedDraft`; draft 5 is draft 4
-  (editorial changes only).
+- Draft 3 has draft 4's rules and keywords plus its own forms, rewritten at parse time into draft 4's
+  ([Draft 3](#draft-3)). Drafts 00 to 02 use draft 4's rules with a `DialectWarning::UnsupportedDraft`;
+  draft 5 is draft 4 (editorial changes only).
 - Draft 7 asserts the content keywords because its validation spec allows it and its optional suite
   expects it; 2019-09 and later must not decode by default
   ([Content](#content)).
@@ -161,7 +162,8 @@ same check for a caller holding a `Value` (python-jsonschema's `check_schema`, a
   author's own repository, already checked. Competitors differ (ajv checks by default; jsonschema, boon and
   python-jsonschema's `validate()` check, their lower-level entry points do not), so it is a setting.
 - **Not checked:** a custom metaschema (known only once the registry loads it), and drafts 0 to 3, whose
-  metaschemas are not embedded. The embedded standard metaschemas are trusted and never checked.
+  metaschemas are not embedded (a draft-3 document gets its keyword values checked by shape, as every
+  draft does). The embedded standard metaschemas are trusted and never checked.
 - Documents the registry loads are checked with the builder's settings, so a `$ref` to a nonconforming
   document is unresolvable.
 - **Each resource by its own draft.** An embedded resource of another draft (see *Embedded resources of
@@ -302,7 +304,8 @@ keywords.
 A subschema that opens a resource (an id its enclosing draft reads, not ignored as a draft 4 to 7 `$ref`
 sibling) and names a standard metaschema in `$schema` is parsed in that draft, as the registry reads it,
 unless a draft is forced. So a draft-4 resource inside a 2020-12 document gets its boolean bounds
-normalised, its counts checked lexically and its keys checked against draft 4. The id that opens it is
+normalised, its counts checked lexically and its keys checked against draft 4, and a draft-3 resource gets
+its own forms rewritten ([Draft 3](#draft-3)). The id that opens it is
 read by the *enclosing* draft. A subschema with `$schema` but no id is not a resource and stays in the
 enclosing draft.
 
@@ -318,6 +321,41 @@ goes through a `Value`, because the dialect must be known before unknown keys ar
 - **A model the parser never saw** (read straight through serde, or built in code) keeps a boolean bound in
   `extensions`; the compiler reads it there under `BooleanModifier` with the same rules, so
   `{"minimum": 100, "exclusiveMinimum": true}` rejects 100 whichever way the model was made.
+
+#### Draft 3
+
+Draft 3 (`Draft::Draft3`) has draft 4's flags and keyword table plus `extends`, `disallow` and
+`divisibleBy`, with `type` holding subschemas. Draft 4's other keywords (`allOf`, `definitions`, ...)
+stay defined in draft 3 too: a draft-3 document that uses them parses as before. Draft 3's own forms
+are rewritten once on the `Value` (`json_schema/draft3.rs`, explicit stack, pre-order) into forms the
+model holds, so the validator and codegen see draft 4:
+
+| Draft 3 ([draft-03](https://datatracker.ietf.org/doc/html/draft-zyp-json-schema-03)) | Becomes |
+|---|---|
+| `"required": true` on a property schema (§5.7) | the name joins the parent's `required` array; `false`, or a boolean elsewhere, is dropped |
+| `"any"` in `type` (§5.1) | `type` dropped |
+| a type name draft 3 does not define (§5.1: a validator may allow any value) | as `type`, any value; in `disallow`, no value |
+| `type` holding schemas | `anyOf` of one branch per entry (`{"type": name}` or the schema) |
+| a string `dependencies` value (§5.8) | a one-name array |
+| `extends` (§5.26), one schema or an array | joins `allOf` |
+| `disallow` (§5.25) | `not` of what the same value allows as `type` |
+| `divisibleBy` (§5.24) | `multipleOf` |
+
+- **A keyword already there.** When the keyword a form becomes is in the object already (`anyOf`, `not`,
+  `multipleOf`), the form joins `allOf` as a schema of its own, so both apply.
+- **Wrong shapes stay.** A value without its keyword's draft-3 shape is left as written, and the
+  [keyword-value check](#keyword-values) reports it ("a boolean or an array of strings" for `required`).
+- **When it runs.** After the keyword checks (which read the forms as written) and before the model is
+  built. Lenient parsing takes the `Value` path for a draft-3 root, or when the text names draft 3; a
+  borrowed `Value` is copied only when a draft-3 object is in it. Documents the registry loads go through
+  the same parse.
+- **What it costs.** Error and keyword locations point at the rewritten keywords (`/allOf/0`, `/anyOf/1`,
+  `/not`); serialising the model writes draft 4's forms; a JSON Pointer `$ref` into `/extends`, `/type/1`
+  or `/disallow` no longer resolves; a boolean `required` beside `$ref` is lifted anyway (as
+  python-jsonschema does). A model read straight through serde or built in code keeps draft 3's forms as
+  unknown keywords.
+- **Codegen.** `"required": true` makes a required field; `"type": "any"` is an untyped schema, so the
+  field is `serde_json::Value`.
 
 ### OpenAPI input
 
@@ -1053,8 +1091,8 @@ Spec: [2020-12 core §10.2.1.1](https://json-schema.org/draft/2020-12/draft-bhut
 - **Schema generation:** no Rust construct emits `allOf`, so an `allOf` does not survive a codegen →
   derive round trip (see [Schema generation (reverse codegen)](#schema-generation-reverse-codegen)).
 
-Draft differences: none from draft 4. Drafts 00–03 take draft 4's rules
-([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)).
+Draft differences: none from draft 4. Draft 3's `extends` joins `allOf` ([Draft 3](#draft-3)); drafts
+00–02 take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)).
 
 #### anyOf
 
@@ -1420,7 +1458,8 @@ Draft differences:
 
 | Drafts | `type` |
 |---|---|
-| 00 – 03 | Allow schema objects and `"any"` in the array. Both are parse errors: these drafts take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)). |
+| 00 – 02 | Allow schema objects and `"any"` in the array. Both are parse errors: these drafts take draft 4's rules ([Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies)). |
+| 3 | Schema objects in the array become `anyOf`; `"any"` or a name draft 3 does not define drops `type` ([Draft 3](#draft-3)). `integer` is lexical. |
 | 4 | `integer` is lexical (no fraction or exponent written). |
 | 6 – 2020-12 | `integer` is any number with a zero fractional part. |
 
@@ -1597,8 +1636,8 @@ Spec: [2020-12 validation §6.5.3](https://json-schema.org/draft/2020-12/draft-b
   ignored (see [if / then / else](#if--then--else)). A required name with no property schema gets no field;
   the key is kept with the unknown keys.
 
-Draft differences: draft 3's boolean `required` on a property is not supported (drafts 00–03 take draft
-4's rules). Draft 4's metaschema needs at least one name; from draft 6 `[]` is allowed. Both are accepted.
+Draft differences: draft 3's boolean `required` on a property joins the parent's array
+([Draft 3](#draft-3)); drafts 00–02 take draft 4's rules. Draft 4's metaschema needs at least one name; from draft 6 `[]` is allowed. Both are accepted.
 
 #### minProperties / maxProperties
 
@@ -1625,7 +1664,8 @@ Spec: [2020-12 validation §6.5.4](https://json-schema.org/draft/2020-12/draft-b
 
 Draft differences: from 2019-09. Drafts 4–7 write it as `dependencies` with an array value, which
 compiles to the same check, and is also honoured in 2019-09 and 2020-12 (see
-[dependentSchemas](#dependentschemas)).
+[dependentSchemas](#dependentschemas)); draft 3's string value names one property
+([Draft 3](#draft-3)).
 
 ### Numbers
 
@@ -1686,7 +1726,7 @@ What counts as an integer differs by draft; the dialect's `integer_semantics` re
 
 | Draft | Rule | `1.0` | Setting |
 |---|---|---|---|
-| 4 (and 00–03, which use draft 4's rules) | "a JSON number without a fraction or exponent part" | not an integer | `Lexical` |
+| 3 and 4 (and 00–02, which use draft 4's rules) | "a JSON number without a fraction or exponent part" | not an integer | `Lexical` |
 | 6 and later | any number with a zero fractional part ([draft 6 validation §6.25](https://json-schema.org/draft-06/draft-wright-json-schema-validation-01.html#rfc.section.6.25)) | integer | `Numeric` |
 
 - **`Lexical` in the default build** accepts what `serde_json` read as `u64` / `i64`. A bignum written
@@ -1775,8 +1815,8 @@ The test is exact, never an epsilon:
   strictly greater than 0"), so parsing rejects `0` and negatives in lenient and strict mode alike. A
   hand-built model that bypasses parsing still gets a defined answer: only `0` is a multiple of `0`, and
   signs are ignored.
-- **Draft differences:** drafts 2 and 3 call it `divisibleBy` (not modelled; those drafts use draft 4's
-  rules).
+- **Draft differences:** drafts 2 and 3 call it `divisibleBy`; draft 3's becomes `multipleOf` at parse
+  time ([Draft 3](#draft-3)); draft 2's is not modelled (draft 2 uses draft 4's rules).
 - **Codegen.** `multipleOf` does not change the emitted type; the generated type checks it (see
   [Self-validating types](#self-validating-types)). A constrained newtype's `#[json_schema(...)]`
   attributes carry one value: across a conjunction, the least common multiple of its values, in the same
@@ -4112,7 +4152,7 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   would disagree); reporting `integer` as unrepresentable (no integer field could target draft 4). A
   draft-04 resource kept as written keeps its `integer`.
 - **An embedded resource converts by its own `$schema`.** A subschema the parser and registry read as a
-  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4) is converted
+  resource of another draft (where `opens_embedded_resource` says so; drafts 0-5 read as draft 4, draft 3's own forms rewritten) is converted
   from that draft. 2019-09 keeps such a resource whole. Drafts 4-7 keep one in their own draft as written and
   convert one in another draft, dropping its `$schema` (it reads as the target's). Every rule reads the source
   draft: keywords move only where the source defines them, siblings are wrapped only where the source
@@ -4189,8 +4229,8 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   Errors name `Draft05`. Rejected: a draft-05 `$schema` URI (no metaschema answers it, so no validator reads
   it).
 - **Draft 3 rewrites the draft-4 document.** It runs the whole draft-4 conversion, then one pass
-  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Draft 3 has no `$schema` reader in this library
-  (drafts 0 to 3 read as draft 4), so its tests read it back through a test-only translator into draft 4:
+  (`draft_03.rs`, explicit stack) over the draft-4 JSON. Its tests read it back through a test-only
+  translator into draft 4 (the parser's own reading is in [Draft 3](#draft-3)):
   the draft-03 metaschema, translated, checks each document (every unit-test golden too), and the
   translated document must accept and reject what the model does.
 
@@ -5087,7 +5127,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   dialect overrides, strictness); `CodeGenSettings` decide what codegen writes and are
   language-agnostic, passed to every `CodeGenBackend`. The CLI's flag prefixes mirror them: `--jss-` for
   JSON Schema settings, `--cgs-` for codegen settings.
-- **`SpecVersion` has a variant for every vendored draft**, 00 through 2020-12, though drafts 00 to 03
+- **`SpecVersion` has a variant for every vendored draft**, 00 through 2020-12, though drafts 00 to 02
   run with draft 4's rules: their `$schema` is then recognised and reported as unsupported
   (`DialectWarning::UnsupportedDraft`) instead of being an unknown URI. How a draft is chosen and what
   each one changes is in [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies).

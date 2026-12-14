@@ -5,6 +5,7 @@ use super::dialect::{
     Dialect, DialectWarning, ExclusiveBounds, IntegerSemantics, RefSiblings, ResolvedDialect,
     SubschemaPosition,
 };
+use super::draft3;
 use super::error::{
     JsonSchemaParseError, JsonSchemaParseErrors, JsonSchemaParseResult, OpenApiError,
 };
@@ -1805,6 +1806,12 @@ fn parse_value_with_keywords(
             return Err(found);
         }
     }
+    // Draft 3's own forms become the forms the model holds, after the checks above read them
+    // as written. A borrowed document is copied only when it has some.
+    let mut value: Cow<'_, Value> = value;
+    if holds_draft3(&value, resolved.dialect, settings, embeds_draft4) {
+        draft3::normalize(value.to_mut(), resolved.dialect, settings);
+    }
     // Built even when the walk found problems: the keyword values the model walk finds wrong
     // are more independent problems to report alongside them.
     start_marking();
@@ -2140,10 +2147,16 @@ fn needs_draft4_normalization(dialect: Dialect) -> bool {
 /// is scanned at most three times. Draft 4's boolean bounds need no `Value`: [`check_model`]
 /// rewrites them on the model.
 fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaSettings) -> bool {
+    // Draft 3's own forms are rewritten on the `Value` (see `draft3::normalize`).
+    if dialect.draft3_forms() {
+        return true;
+    }
     let lexical_counts: bool = dialect.integer_semantics == IntegerSemantics::Lexical;
-    let embedded: bool =
-        settings.forced_spec_version.is_none() && !needs_draft4_normalization(dialect);
-    if !lexical_counts && !embedded {
+    let unforced: bool = settings.forced_spec_version.is_none();
+    let embedded: bool = unforced && !needs_draft4_normalization(dialect);
+    // A document that follows draft 4's rules can still embed a draft-3 resource.
+    let embedded3: bool = unforced && !embedded;
+    if !lexical_counts && !embedded && !embedded3 {
         return false;
     }
     let text: &str = match raw {
@@ -2157,6 +2170,7 @@ fn needs_value_pass(raw: RawSchema<'_>, dialect: Dialect, settings: &JsonSchemaS
     memmem::find(bytes, b"\\u").is_some()
         || (lexical_counts && contains_count_key(text))
         || (embedded && may_name_draft4_metaschema(bytes))
+        || (embedded3 && memmem::find(bytes, b"draft-03").is_some())
 }
 
 /// Whether raw JSON text can hold the URI of a metaschema that follows draft 4's rules
@@ -2222,6 +2236,49 @@ pub(crate) fn embedded_spec_version(
         map.get(key).and_then(Value::as_str)
     })
     .then_some(version)
+}
+
+/// Whether `root`, a document of `dialect`, has a schema object read in draft 3, whose forms
+/// [`draft3::normalize`] rewrites: its root is, or, unless a draft is forced, an embedded
+/// resource whose `$schema` names draft 3 is (`embeds_draft4`: one naming a draft that follows
+/// draft 4's rules was found already). The walk by keywords runs only after a cheap screen for
+/// a `$schema` naming draft 3.
+fn holds_draft3(
+    root: &Value,
+    dialect: Dialect,
+    settings: &JsonSchemaSettings,
+    embeds_draft4: bool,
+) -> bool {
+    dialect.draft3_forms()
+        || (settings.forced_spec_version.is_none()
+            && (embeds_draft4 || needs_draft4_normalization(dialect))
+            && has_draft3_schema_key(root)
+            && draft3::has_draft3_object(root, dialect, settings))
+}
+
+/// Whether any object under `root`, at any position, has a `$schema` naming draft 3. Iterative.
+fn has_draft3_schema_key(root: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if map
+                    .get("$schema")
+                    .and_then(Value::as_str)
+                    .and_then(SpecVersion::from_schema_uri)
+                    == Some(SpecVersion::Draft03)
+                {
+                    return true;
+                }
+                stack.extend(map.values().filter(|v| v.is_object() || v.is_array()));
+            }
+            Value::Array(items) => {
+                stack.extend(items.iter().filter(|v| v.is_object() || v.is_array()));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether `root`, a document of `dialect` whose root needs no draft-4 normalisation, embeds
@@ -6809,6 +6866,57 @@ mod tests {
             r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":{"not":{"maximum":3,"exclusiveMaximum":true}}}}"#,
             &JsonSchemaSettings::default(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-3 document's own forms are rewritten whether it is parsed from text or from a
+    /// borrowed `Value` (which is copied only then).
+    #[test]
+    fn draft3_forms_are_normalised_from_text_and_from_value() {
+        let json: &str = r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"type":["any"],"required":true,"divisibleBy":2}}}"#;
+        let expected: (String, String) = (
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"multipleOf":2}},"required":["a"]}"#.to_string(),
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"multipleOf":2}},"required":["a"]}"#.to_string(),
+        );
+        let value: serde_json::Value = serde_json::from_str(json).expect("json");
+        let from_value: JsonSchema = Schema::try_from(&value)
+            .expect("parse")
+            .into_object()
+            .expect("schema object");
+        let actual: (String, String) = (
+            reserialize(json, &JsonSchemaSettings::default()),
+            String::try_from(&from_value).expect("serialize"),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-3 resource embedded in a draft-7 document gets draft 3's forms; the draft-7 root
+    /// keeps its own reading of `required`.
+    #[test]
+    fn embedded_draft3_resource_is_normalised() {
+        let expected: &str = r#"{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"d":{"$schema":"http://json-schema.org/draft-03/schema#","$id":"http://example.com/d","properties":{"a":{}},"required":["a"]}},"required":["x"]}"#;
+        let actual: String = reserialize(
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","required":["x"],"definitions":{"d":{"$id":"http://example.com/d","$schema":"http://json-schema.org/draft-03/schema#","properties":{"a":{"type":"any","required":true}}}}}"#,
+            &JsonSchemaSettings::default(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// A draft-3 keyword value of no draft-3 shape is left as written and reported.
+    #[test]
+    fn draft3_keyword_of_wrong_shape_is_reported() {
+        let expected: Vec<String> = vec![
+            r#"invalid "disallow" value 2 at root: expected a type name or a schema (an object), or an array of them"#.to_string(),
+            r#"invalid "required" value 1 at /properties/a: expected a boolean or an array of strings"#.to_string(),
+        ];
+        let actual: Vec<String> = Schema::new_from_str(
+            r#"{"$schema":"http://json-schema.org/draft-03/schema#","disallow":2,"properties":{"a":{"required":1}}}"#,
+            &JsonSchemaSettings::default(),
+        )
+        .expect_err("rejected")
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect();
         assert_eq!(expected, actual);
     }
 

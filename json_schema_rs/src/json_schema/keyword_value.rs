@@ -30,10 +30,15 @@ pub(crate) enum ValueShape {
     BooleanBound,
     /// A type name or an array of type names (`type`).
     Types,
+    /// Draft 3's `type` and `disallow`: a type name (`"any"` too) or a schema, or an array of
+    /// them.
+    TypesOrSchemas,
     /// An array (`enum`, `examples`).
     Array,
     /// An array of strings (`required`).
     Strings,
+    /// Draft 3's `required`: a boolean (its own form) or an array of strings (draft 4's).
+    BooleanOrStrings,
     /// A schema: an object or a boolean.
     Schema,
     /// An array of schemas (`allOf`, `prefixItems`).
@@ -72,6 +77,9 @@ impl ValueShape {
             (ValueShape::Count, Value::Number(n)) => number::non_negative_integer(n).is_some(),
             (ValueShape::Types, v) => TypeSet::deserialize(v).is_ok(),
             (ValueShape::Strings, v) => strings(v),
+            (ValueShape::BooleanOrStrings, v) => v.is_boolean() || strings(v),
+            (ValueShape::TypesOrSchemas, Value::Array(items)) => items.iter().all(type_or_schema),
+            (ValueShape::TypesOrSchemas, v) => type_or_schema(v),
             (ValueShape::Schemas | ValueShape::SchemaOrSchemas, Value::Array(items)) => {
                 items.iter().all(schema)
             }
@@ -102,6 +110,10 @@ impl ValueShape {
             (ValueShape::PositiveNumber, _) => "a number strictly greater than 0",
             (ValueShape::Count, _) => "a non-negative integer",
             (ValueShape::Types, _) => "a type name or an array of type names",
+            (ValueShape::TypesOrSchemas, _) => {
+                "a type name or a schema (an object), or an array of them"
+            }
+            (ValueShape::BooleanOrStrings, _) => "a boolean or an array of strings",
             (ValueShape::Array, _) => "an array",
             (ValueShape::Strings, _) => "an array of strings",
             (ValueShape::Schema, true) => "a schema (an object or a boolean)",
@@ -126,6 +138,12 @@ impl ValueShape {
             }
         }
     }
+}
+
+/// Whether `value` is one entry of draft 3's `type` or `disallow`: a type name (draft 3 allows
+/// names it does not define, §5.1) or a schema (an object).
+fn type_or_schema(value: &Value) -> bool {
+    value.is_string() || value.is_object()
 }
 
 /// Whether a schema in the value of `keyword` (one of `dialect`'s) may be a boolean: from
@@ -186,10 +204,12 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
         "unevaluatedItems" | "unevaluatedProperties" => {
             Some((S::Schema, Owner::Vocabulary(V::Unevaluated)))
         }
+        "type" | "disallow" if dialect.draft3_forms() => validation(S::TypesOrSchemas),
         "type" => validation(S::Types),
+        "extends" => applicator(S::SchemaOrSchemas),
         "enum" => validation(S::Array),
         "const" => validation(S::Any),
-        "multipleOf" => validation(S::PositiveNumber),
+        "multipleOf" | "divisibleBy" => validation(S::PositiveNumber),
         "minimum" | "maximum" => validation(S::Number),
         "exclusiveMinimum" | "exclusiveMaximum" => validation(match dialect.exclusive_bounds {
             ExclusiveBounds::BooleanModifier => S::BooleanBound,
@@ -199,6 +219,7 @@ fn keyword_value(keyword: &Keyword, dialect: Dialect) -> Option<(ValueShape, Own
         | "minProperties" | "maxProperties" => validation(S::Count),
         "pattern" => validation(S::String),
         "uniqueItems" => validation(S::Boolean),
+        "required" if dialect.draft3_forms() => validation(S::BooleanOrStrings),
         "required" => validation(S::Strings),
         "dependentRequired" => validation(S::StringsMap),
         "title" | "description" => meta_data(S::String),
