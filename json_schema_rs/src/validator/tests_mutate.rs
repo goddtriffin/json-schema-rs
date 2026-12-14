@@ -322,8 +322,8 @@ fn coerce_through_ref_into_nested_id_resource() {
     let expected: (bool, Value) = (true, json!({"n": 5}));
     let actual: (bool, Value) = run(
         &coerce(),
-        r##"{"$id":"https://example.com/root","properties":{"n":{"$ref":"inner#/$defs/n"}},
-            "$defs":{"inner":{"$id":"inner","$defs":{"n":{"type":"integer"}}}}}"##,
+        r#"{"$id":"https://example.com/root","properties":{"n":{"$ref":"inner#/$defs/n"}},
+            "$defs":{"inner":{"$id":"inner","$defs":{"n":{"type":"integer"}}}}}"#,
         json!({"n": "5"}),
     );
     assert_eq!(expected, actual);
