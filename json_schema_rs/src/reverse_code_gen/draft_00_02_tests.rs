@@ -400,6 +400,50 @@ fn a_ref_to_a_marked_boolean_property_schema_points_past_the_mark() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn a_uri_ref_to_a_marked_property_schema_points_past_the_mark() {
+    let expected: Vec<Outcome> = vec![
+        (
+            json!({"properties": {
+                "a": {"extends": [{"id": "http://x.test/a", "type": "string"}], "optional": true},
+                "b": {"$ref": "http://x.test/a"}
+            }}),
+            vec![],
+            true,
+        );
+        3
+    ];
+    let actual: Vec<Outcome> = rewritten_in_each(&json!({
+        "properties": {
+            "a": {"id": "http://x.test/a", "type": "string"},
+            "b": {"$ref": "http://x.test/a"}
+        },
+        "required": ["b"]
+    }));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_uri_ref_to_a_marked_property_schema_accepts_what_draft_04_does() {
+    let body: Value = json!({
+        "properties": {
+            "a": {"id": "http://x.test/a", "type": "string"},
+            "b": {"$ref": "http://x.test/a"}
+        },
+        "required": ["b"]
+    });
+    let instances: Vec<Value> = vec![
+        json!({}),
+        json!({"a": "x"}),
+        json!({"b": "x"}),
+        json!({"b": 1}),
+        json!({"a": 1, "b": "x"}),
+    ];
+    let (expected, actual): (Vec<Vec<bool>>, Vec<Vec<bool>>) =
+        expected_and_actual(&body, &instances);
+    assert_eq!(expected, actual);
+}
+
 // --- `requires` ---
 
 #[test]

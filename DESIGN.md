@@ -4223,9 +4223,10 @@ Each conversion is exact. Rows follow the order of `convert_keywords` in `dialec
   pointer passes through `allOf`, `anyOf`, `oneOf` or `not`, is an error.
 - **A `$ref` to a required property's own schema points past the mark.** Draft 3 replaces a schema holding
   `$ref` with its target, so a ref to `#/properties/a` would carry `"required": true` along. When some ref of
-  the document ends with a marked property's pointer, that schema moves into `{"extends": [S], "required":
-  true}` and the ref to `.../extends/0`. The check reads ref pointers without resolving their resource, so it
-  may wrap a schema no ref reaches; the wrapped form is exact all the same. Rejected: hoisting an unmarked
+  the document ends with a marked property's pointer, or the schema has a URI `id` and some ref names a URI,
+  that schema moves into `{"extends": [S], "required": true}`: a pointer ref then names `.../extends/0`, and a
+  URI ref finds the `id`, which moved with it. The check resolves no ref against its base URI, so it may wrap
+  a schema no ref reaches; the wrapped form is exact all the same. Rejected: hoisting an unmarked
   copy into `definitions` (it duplicates the schema and any `id` in it).
 
 #### Drafts 0 to 2

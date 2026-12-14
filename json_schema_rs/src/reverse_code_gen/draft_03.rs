@@ -136,6 +136,7 @@ pub(super) fn rewrite(
     path: &str,
     errors: &mut Vec<ReverseCodeGenError>,
 ) {
+    let (targets, uri_refs): (Vec<String>, bool) = ref_targets(body, definitions);
     let mut pass: Pass = Pass {
         dialect,
         moved: HashMap::new(),
@@ -145,7 +146,8 @@ pub(super) fn rewrite(
             new: String::new(),
         }],
         refs: Vec::new(),
-        targets: ref_pointers(body, definitions),
+        targets,
+        uri_refs,
         errors,
     };
     // The written metaschema's URI replaces the root's own after the rewrite; below the root a
@@ -238,8 +240,10 @@ struct Pass<'e> {
     resources: Vec<Resource>,
     refs: Vec<RefSite>,
     /// The JSON Pointer of every fragment a `$ref` of the document names, relative to the
-    /// resource it is read in (see [`ref_pointers`]).
+    /// resource it is read in (see [`ref_targets`]).
     targets: Vec<String>,
+    /// Whether a `$ref` of the document names a URI, which may be a schema's `id`.
+    uri_refs: bool,
     errors: &'e mut Vec<ReverseCodeGenError>,
 }
 
@@ -312,7 +316,8 @@ impl Pass<'_> {
             let requires: Option<Requires> = item.requires.take();
             // A property's mark and `requires` sit on its own schema, which these drafts
             // substitute for a `$ref` to it: a ref to that schema would carry them along.
-            let targeted: bool = (item.marked || requires.is_some()) && self.targeted(&item.old);
+            let targeted: bool =
+                (item.marked || requires.is_some()) && self.targeted(&item.old, node);
             let Value::Object(object) = node else {
                 // Only a property's schema is pushed when it is not an object; these drafts
                 // read a schema object there.
@@ -351,14 +356,21 @@ impl Pass<'_> {
         }
     }
 
-    /// Whether a `$ref` of the document may name the schema at `old` (its JSON Pointer before
-    /// the rewrite): some ref's pointer ends it. A ref is read relative to its resource, which
-    /// this does not resolve, so it may say yes for a ref into another resource; the form it
-    /// then writes is exact all the same.
-    fn targeted(&self, old: &str) -> bool {
-        self.targets
-            .iter()
-            .any(|pointer: &String| old.ends_with(pointer.as_str()))
+    /// Whether a `$ref` of the document may name `schema`, at `old` (its JSON Pointer before
+    /// the rewrite): some ref's pointer ends `old`, or `schema` has a URI `id` and some ref
+    /// names a URI. Refs are not resolved against their base URIs, so this may say yes for a
+    /// schema no ref reaches; the form it then writes is exact all the same.
+    fn targeted(&self, old: &str, schema: &Value) -> bool {
+        let named: bool = self.uri_refs
+            && schema
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id: &str| !id.starts_with('#'));
+        named
+            || self
+                .targets
+                .iter()
+                .any(|pointer: &String| old.ends_with(pointer.as_str()))
     }
 
     /// Writes the mark and `requires` of the property whose schema `object` is (at `item`),
@@ -935,16 +947,20 @@ impl Pass<'_> {
     }
 }
 
-/// The JSON Pointer of the fragment of every `$ref` string in `body` and `definitions`,
-/// except the empty one and plain names (neither names a property's schema). An explicit
-/// stack.
-fn ref_pointers(body: &Value, definitions: &Map<String, Value>) -> Vec<String> {
+/// The `$ref` strings of `body` and `definitions`: the JSON Pointer of each fragment, except
+/// the empty one and plain names (neither names a property's schema), and whether any names a
+/// URI (text before its `#`), which may be a schema's `id`. An explicit stack.
+fn ref_targets(body: &Value, definitions: &Map<String, Value>) -> (Vec<String>, bool) {
     let mut pointers: Vec<String> = Vec::new();
+    let mut uris: bool = false;
     let mut stack: Vec<&Value> = vec![body];
     stack.extend(definitions.values());
     while let Some(value) = stack.pop() {
         match value {
             Value::Object(object) => {
+                if let Some(Value::String(reference)) = object.get("$ref") {
+                    uris |= !reference.starts_with('#');
+                }
                 if let Some(Value::String(reference)) = object.get("$ref")
                     && let Some(pointer) = reference
                         .split_once('#')
@@ -959,7 +975,7 @@ fn ref_pointers(body: &Value, definitions: &Map<String, Value>) -> Vec<String> {
             _ => {}
         }
     }
-    pointers
+    (pointers, uris)
 }
 
 /// Where the rewrite moved the location `old`: below the deepest moved schema holding it, or
@@ -1604,6 +1620,59 @@ mod tests {
     fn a_ref_to_a_required_property_schema_accepts_what_draft_04_does() {
         let body: Value = json!({
             "properties": {"a": {"type": "string"}, "b": {"$ref": "#/properties/a"}},
+            "required": ["a"]
+        });
+        let instances: Vec<Value> = vec![
+            json!({}),
+            json!({"a": "x"}),
+            json!({"b": "x"}),
+            json!({"a": "x", "b": 1}),
+        ];
+        let accepts = |mut document: Value, instance: &Value| -> bool {
+            document["$schema"] = json!("http://json-schema.org/draft-04/schema#");
+            let schema: Schema = Schema::try_from(document.to_string()).expect("schema");
+            crate::validate(&schema, instance).is_ok()
+        };
+        let expected: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| accepts(body.clone(), instance))
+            .collect();
+        let (document, _, _): (Value, Vec<ReverseCodeGenError>, bool) = rewritten(body);
+        let read: Value = draft_03_reader::to_draft_04(document);
+        let actual: Vec<bool> = instances
+            .iter()
+            .map(|instance: &Value| accepts(read.clone(), instance))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_uri_ref_to_a_required_property_schema_points_past_the_mark() {
+        let expected: (Value, Vec<ReverseCodeGenError>, bool) = (
+            json!({"properties": {
+                "a": {"extends": [{"id": "http://x.test/a", "type": "string"}], "required": true},
+                "b": {"$ref": "http://x.test/a"}
+            }}),
+            vec![],
+            true,
+        );
+        let actual: (Value, Vec<ReverseCodeGenError>, bool) = rewritten(json!({
+            "properties": {
+                "a": {"id": "http://x.test/a", "type": "string"},
+                "b": {"$ref": "http://x.test/a"}
+            },
+            "required": ["a"]
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_uri_ref_to_a_required_property_schema_accepts_what_draft_04_does() {
+        let body: Value = json!({
+            "properties": {
+                "a": {"id": "http://x.test/a", "type": "string"},
+                "b": {"$ref": "http://x.test/a"}
+            },
             "required": ["a"]
         });
         let instances: Vec<Value> = vec![
