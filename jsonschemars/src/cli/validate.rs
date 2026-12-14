@@ -15,8 +15,9 @@ use clap::ArgMatches;
 use json_schema_rs::RegexEngine;
 use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
-    CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat, JsonSchemaSettings, Output,
-    OutputFormat, Registry, Schema, ValidationError, ValidationResult, best_match, file_uri,
+    CoerceTypes, CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat,
+    JsonSchemaSettings, Output, OutputFormat, Registry, RemoveAdditional, Schema, ValidationError,
+    ValidationResult, best_match, file_uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 const EXIT_INVALID: i32 = 1;
 
 /// The compile options from `--regex-engine`, `--regex-size-limit`, `--max-depth`,
-/// `--max-errors` and `--output`. The regex options need the `linear-regex` feature; without
+/// `--max-errors`, `--output`, `--coerce-types`, `--remove-additional` and `--apply-defaults`. The regex options need the `linear-regex` feature; without
 /// it, using them is a no-verdict failure.
 #[cfg_attr(
     feature = "linear-regex",
@@ -44,7 +45,28 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
     let builder: CompiledSchemaBuilder = CompiledSchema::builder()
         .max_depth(matches.get_one::<usize>("max-depth").copied())
         .max_errors(matches.get_one::<NonZeroUsize>("max-errors").copied())
-        .annotations(annotations);
+        .annotations(annotations)
+        .coerce_types(
+            match matches
+                .get_one::<String>("coerce-types")
+                .map(String::as_str)
+            {
+                Some("scalars") => Some(CoerceTypes::Scalars),
+                Some("arrays") => Some(CoerceTypes::Arrays),
+                _ => None,
+            },
+        )
+        .remove_additional(
+            match matches
+                .get_one::<String>("remove-additional")
+                .map(String::as_str)
+            {
+                Some("disallowed") => Some(RemoveAdditional::Disallowed),
+                Some("undeclared") => Some(RemoveAdditional::Undeclared),
+                _ => None,
+            },
+        )
+        .apply_defaults(matches.get_flag("apply-defaults"));
     let engine: Option<&str> = matches
         .get_one::<String>("regex-engine")
         .map(String::as_str);
@@ -74,13 +96,14 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
 pub(crate) enum Report<'a> {
     /// One line per error on stderr, without the payload's values when `masked` (`--masked`),
     /// with the templates of `messages` (`--messages`), and only the most relevant error of each
-    /// payload when `best_match` (`--best-match`); with `apply_defaults` (`--apply-defaults`),
-    /// the payload with its defaults on stdout when it conforms.
+    /// payload when `best_match` (`--best-match`); with `rewrite` (`--coerce-types`,
+    /// `--remove-additional` or `--apply-defaults`), the payload as they changed it on stdout
+    /// when it conforms.
     Lines {
         masked: bool,
         messages: Option<&'a ErrorMessages>,
         best_match: bool,
-        apply_defaults: bool,
+        rewrite: bool,
     },
     /// The output format `--output` names, on stdout, leaving out conforming payloads when
     /// `errors_only` (`--errors-only`).
@@ -91,7 +114,8 @@ pub(crate) enum Report<'a> {
 }
 
 /// How `--output`, `--errors-only`, `--masked`, `--messages` (read into `messages`),
-/// `--best-match` and `--apply-defaults` ask the verdicts to be reported.
+/// `--best-match`, `--coerce-types`, `--remove-additional` and `--apply-defaults` ask the
+/// verdicts to be reported.
 pub(crate) fn report<'a>(matches: &ArgMatches, messages: Option<&'a ErrorMessages>) -> Report<'a> {
     match output_format(matches) {
         Some(format) => Report::Output {
@@ -102,7 +126,9 @@ pub(crate) fn report<'a>(matches: &ArgMatches, messages: Option<&'a ErrorMessage
             masked: matches.get_flag("masked"),
             messages,
             best_match: matches.get_flag("best-match"),
-            apply_defaults: matches.get_flag("apply-defaults"),
+            rewrite: matches.contains_id("coerce-types")
+                || matches.contains_id("remove-additional")
+                || matches.get_flag("apply-defaults"),
         },
     }
 }
@@ -191,17 +217,10 @@ pub(crate) fn run_validate(
     compile: &CompiledSchemaBuilder,
     report: Report<'_>,
 ) -> Result<(), CliFailure> {
-    if inputs.payloads.len() > 1
-        && matches!(
-            report,
-            Report::Lines {
-                apply_defaults: true,
-                ..
-            }
-        )
-    {
+    if inputs.payloads.len() > 1 && matches!(report, Report::Lines { rewrite: true, .. }) {
         return Err(no_verdict(
-            "--apply-defaults validates one payload, and prints it with its defaults".to_string(),
+            "--coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it"
+                .to_string(),
         ));
     }
     if inputs.schema.is_none() && schema_settings.input_format == InputFormat::OpenApi {
@@ -337,10 +356,9 @@ fn judge(
             Report::Output { format, .. } => {
                 Verdict::Output(compiled.evaluate(&payload.value, format))
             }
-            Report::Lines {
-                apply_defaults: true,
-                ..
-            } => Verdict::Result(compiled.validate_with_defaults(&mut payload.value)),
+            Report::Lines { rewrite: true, .. } => {
+                Verdict::Result(compiled.validate_mut(&mut payload.value))
+            }
             Report::Lines { .. } => Verdict::Result(compiled.validate(&payload.value)),
         },
     }
@@ -443,14 +461,7 @@ fn print_verdicts(
                 no_verdict_count += 1;
             }
             Verdict::Result(Ok(())) => {
-                if let (
-                    Report::Lines {
-                        apply_defaults: true,
-                        ..
-                    },
-                    Some(value),
-                ) = (report, value)
-                {
+                if let (Report::Lines { rewrite: true, .. }, Some(value)) = (report, value) {
                     print_payload(&value)?;
                 }
             }
@@ -538,7 +549,8 @@ fn print_errors(prefix: &str, errors: &[ValidationError], report: Report<'_>) {
     }
 }
 
-/// Prints the payload with its defaults (`--apply-defaults`).
+/// Prints the payload as `--coerce-types`, `--remove-additional` and `--apply-defaults`
+/// changed it.
 fn print_payload(value: &Value) -> Result<(), CliFailure> {
     let mut json: String = serde_json::to_string_pretty(value)
         .map_err(|e| no_verdict(format!("failed to serialize the payload: {e}")))?;
