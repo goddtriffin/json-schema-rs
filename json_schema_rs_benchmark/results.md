@@ -12,24 +12,24 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | blaze | 17.3.3 | C++ (native) |
 | boon | 0.6.1 | Rust (native) |
 | corvus-json-schema | 0.2.2 | Rust (native) |
-| datamodel-code-generator | 0.106.0 | Python (CPython 3.15.2) |
+| datamodel-code-generator | 0.111.0 | Python (CPython 3.15.2) |
 | fastjsonschema | 2.22.3 | Python (CPython 3.15.2) |
 | hyperfine | 2.0.0 | Rust (native); times the CLI tier |
 | json-schema-to-typescript | 16.0.0 | TypeScript (Node.js 26.13.1) |
-| jsonschema | 0.64.0 | Rust (native) |
-| jsonschema-cli | 0.64.0 | Rust (native) |
-| jsonschema-macros | 0.64.0 | Rust (native); validators generated at compile time |
+| jsonschema | 0.66.0 | Rust (native) |
+| jsonschema-cli | 0.66.0 | Rust (native) |
+| jsonschema-macros | 0.66.0 | Rust (native); validators generated at compile time |
 | jsonschema-valid | 0.5.2 | Rust (native) |
 | jsonschema_code_generator | 2.0.0 | Rust (native) |
-| jsonschemars | 0.0.6 | Rust (native) |
+| jsonschemars | 0.1.2 | Rust (native) |
 | pydantic | 2.14.4 | Python (CPython 3.15.2) with a Rust core |
 | python-jsonschema | 4.26.0 | Python (CPython 3.15.2) |
 | quicktype | 26.0.0 | TypeScript (Node.js 26.13.1) |
-| rustc | 1.100.0 | compiles every Rust tool (one profile: codegen-units = 1, lto = "thin") |
+| rustc | 1.100.0 | compiles every Rust tool (one profile: codegen-units = 1, lto = "thin", rustflags = ["-Cllvm-args=-align-all-functions=6"]) |
 | schemafy | 0.6.0 | Rust (native) |
 | schemars | 1.2.3 | Rust (native) |
 | ts-json-schema-generator | 2.10.0 | TypeScript (Node.js 26.13.1) |
-| typify | 0.10.2 | Rust (native) |
+| typify | 0.11.0 | Rust (native) |
 | valico | 4.0.0 | Rust (native) |
 | zod | 4.6.7 | TypeScript (Node.js 26.13.1) |
 
@@ -37,15 +37,15 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Tier | Operation | Metric | Winner | Outright wins / contested |
 |---|---|---|---|---|
-| in-process | codegen | time | schemafy | 9 / 12 |
+| in-process | codegen | time | schemafy | 7 / 12 |
 | in-process | codegen | peak heap | jsonschema_code_generator | 6 / 12 |
-| in-process | reverse codegen | time | schemars | 7 / 11 |
-| in-process | reverse codegen | peak heap | schemars | 5 / 11 |
-| in-process | schema compile | time | jsonschema-valid | 12 / 13 |
+| in-process | reverse codegen | time | schemars | 10 / 11 |
+| in-process | reverse codegen | peak heap | jsonschemars | 6 / 11 |
+| in-process | schema compile | time | jsonschema-valid | 11 / 13 |
 | in-process | schema compile | peak heap | jsonschema-valid | 12 / 13 |
-| in-process | validate (valid) | time | jsonschema-macros | 8 / 13 |
+| in-process | validate (valid) | time | jsonschema-macros | 12 / 13 |
 | in-process | validate (valid) | peak heap | jsonschemars | 13 / 13 |
-| in-process | validate (invalid) | time | jsonschema | 6 / 13 |
+| in-process | validate (invalid) | time | jsonschema, jsonschema-macros (tied) | 5 each / 13 |
 | in-process | validate (invalid) | peak heap | jsonschema | 5 / 13 |
 | in-process | deserialize generated types (valid) | time | (no contested cells) | 0 / 0 |
 | in-process | deserialize generated types (valid) | peak heap | (no contested cells) | 0 / 0 |
@@ -59,14 +59,14 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | in-process | generated types TryFrom (valid, no newtypes) | peak heap | (no contested cells) | 0 / 0 |
 | in-process | generated types TryFrom (invalid, no newtypes) | time | (no contested cells) | 0 / 0 |
 | in-process | generated types TryFrom (invalid, no newtypes) | peak heap | (no contested cells) | 0 / 0 |
-| CLI | codegen | time | jsonschemars | 11 / 12 |
-| CLI | codegen | peak RSS | jsonschemars | 12 / 12 |
-| CLI | reverse codegen | time | schemars | 5 / 12 |
-| CLI | reverse codegen | peak RSS | schemars | 11 / 12 |
-| CLI | validate (valid) | time | jsonschemars | 8 / 13 |
-| CLI | validate (valid) | peak RSS | jsonschemars | 8 / 13 |
-| CLI | validate (invalid) | time | jsonschemars | 9 / 13 |
-| CLI | validate (invalid) | peak RSS | jsonschemars | 7 / 13 |
+| CLI | codegen | time | jsonschemars | 12 / 13 |
+| CLI | codegen | peak RSS | jsonschemars | 13 / 13 |
+| CLI | reverse codegen | time | jsonschemars, schemars (tied) | 2 each / 13 |
+| CLI | reverse codegen | peak RSS | schemars | 11 / 13 |
+| CLI | validate (valid) | time | jsonschemars | 9 / 13 |
+| CLI | validate (valid) | peak RSS | jsonschemars | 6 / 13 |
+| CLI | validate (invalid) | time | jsonschemars | 10 / 13 |
+| CLI | validate (invalid) | peak RSS | jsonschemars | 6 / 13 |
 
 ## In-process (library calls)
 
@@ -74,127 +74,127 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | jsonschema_code_generator | jsonschemars | schemafy | typify |
 |---|---|---|---|---|
-| generated/deep-nesting | 1.143 ± 0.014 ms | 3.398 ± 0.066 ms | **727.900 ± 8.479 µs** | 21.777 ± 0.908 ms |
-| generated/large-array | 104.163 ± 1.266 µs | 327.657 ± 8.332 µs | **11.973 ± 0.254 µs** | 2.305 ± 0.045 ms |
-| generated/many-defs | 10.660 ± 0.299 ms | 31.861 ± 1.049 ms | **287.529 ± 3.912 µs** | 291.863 ± 5.599 ms |
-| generated/wide-object | 15.795 ± 0.258 ms | 31.645 ± 1.630 ms | **14.551 ± 0.506 ms** | 353.830 ± 5.144 ms |
-| large/api-catalog | 388.199 ± 10.692 µs | 1.166 ± 0.014 ms | **42.143 ± 1.178 µs** | 6.664 ± 0.193 ms |
-| large/circleci | — | 12.767 ± 0.428 ms | **3.993 ± 0.108 ms** | — |
-| massive/data-warehouse | **23.547 ± 0.814 ms** | 54.665 ± 2.319 ms | — | 664.576 ± 14.316 ms |
-| massive/k8s-deployment | — | 33.423 ± 1.706 ms | 19.809 ± 0.446 ms | **3.671 ± 0.086 ms** |
-| medium/geojson | 589.096 ± 5.666 µs | 2.065 ± 0.022 ms | **531.526 ± 4.766 µs** | 3.502 ± 0.114 ms |
-| medium/package-json | — | 107.328 ± 3.671 ms | — | — |
-| medium/user-profile | 154.841 ± 11.060 µs | 452.396 ± 4.331 µs | **60.937 ± 1.978 µs** | 3.201 ± 0.109 ms |
-| small/config | 53.495 ± 1.892 µs | 172.504 ± 2.153 µs | **33.602 ± 0.527 µs** | 1.277 ± 0.019 ms |
-| small/prettierrc | **455.194 ± 6.814 µs** | 2.163 ± 0.133 ms | 1.619 ± 0.190 ms † | — |
+| generated/deep-nesting | 1.299 ± 0.185 ms † | 3.449 ± 0.360 ms † | **747.962 ± 14.186 µs** | 26.822 ± 1.628 ms |
+| generated/large-array | 111.811 ± 4.231 µs | 339.367 ± 32.155 µs | **12.100 ± 0.527 µs** | 2.622 ± 0.061 ms |
+| generated/many-defs | 11.914 ± 1.620 ms † | 39.850 ± 14.861 ms † | **288.678 ± 4.835 µs** | 337.776 ± 12.355 ms |
+| generated/wide-object | 19.066 ± 2.427 ms † | 41.260 ± 20.333 ms † | 16.779 ± 0.661 ms | 401.126 ± 20.026 ms |
+| large/api-catalog | 407.881 ± 42.694 µs † | 1.157 ± 0.093 ms | **44.051 ± 1.307 µs** | 8.024 ± 0.314 ms |
+| large/circleci | — | 15.376 ± 0.518 ms | **4.754 ± 0.253 ms** | — |
+| massive/data-warehouse | **32.311 ± 6.436 ms †** | 62.974 ± 12.133 ms † | — | 742.267 ± 60.093 ms |
+| massive/k8s-deployment | — | 40.118 ± 0.898 ms | 25.602 ± 1.843 ms | **4.286 ± 0.186 ms** |
+| medium/geojson | 725.932 ± 386.865 µs † | 2.457 ± 0.381 ms † | 663.895 ± 68.860 µs † | 4.567 ± 0.427 ms |
+| medium/package-json | — | 113.850 ± 25.871 ms † | — | — |
+| medium/user-profile | 162.644 ± 10.868 µs | 590.311 ± 58.458 µs | **80.799 ± 10.966 µs †** | 6.337 ± 0.567 ms |
+| small/config | 66.951 ± 8.842 µs † | 166.500 ± 9.136 µs | **42.544 ± 4.530 µs †** | 1.757 ± 0.237 ms † |
+| small/prettierrc | **731.731 ± 384.932 µs †** | 2.892 ± 0.410 ms † | 3.188 ± 0.341 ms † | — |
 
 ### codegen — peak heap
 
 | Fixture | jsonschema_code_generator | jsonschemars | schemafy | typify |
 |---|---|---|---|---|
-| generated/deep-nesting | **456.87 KiB** | 1002.97 KiB | 680.02 KiB | 10.43 MiB |
-| generated/large-array | 38.49 KiB | 81.30 KiB | **19.86 KiB** | 1.24 MiB |
-| generated/many-defs | 5.97 MiB | 8.98 MiB | **25.63 KiB** | 133.66 MiB |
-| generated/wide-object | **4.60 MiB** | 9.18 MiB | 7.73 MiB | 163.36 MiB |
-| large/api-catalog | 157.41 KiB | 283.05 KiB | **31.92 KiB** | 3.63 MiB |
-| large/circleci | — | 2.98 MiB | **2.43 MiB** | — |
-| massive/data-warehouse | **9.03 MiB** | 13.17 MiB | — | 289.78 MiB |
-| massive/k8s-deployment | — | 7.63 MiB | 10.36 MiB | **2.79 MiB** |
-| medium/geojson | **225.72 KiB** | 497.16 KiB | 456.85 KiB | 1.39 MiB |
-| medium/package-json | — | 28.89 MiB | — | — |
-| medium/user-profile | 59.83 KiB | 119.67 KiB | **40.33 KiB** | 1.72 MiB |
-| small/config | **20.58 KiB** | 45.10 KiB | 29.54 KiB | 640.58 KiB |
-| small/prettierrc | **197.79 KiB** | 460.08 KiB | 995.53 KiB | — |
+| generated/deep-nesting | **454.87 KiB** | 1000.51 KiB | 680.02 KiB | 10.94 MiB |
+| generated/large-array | 38.46 KiB | 76.93 KiB | **19.86 KiB** | 1.30 MiB |
+| generated/many-defs | 5.97 MiB | 8.37 MiB | **25.63 KiB** | 139.86 MiB |
+| generated/wide-object | **4.60 MiB** | 8.67 MiB | 7.73 MiB | 170.74 MiB |
+| large/api-catalog | 157.36 KiB | 258.31 KiB | **31.92 KiB** | 3.80 MiB |
+| large/circleci | — | 3.00 MiB | **2.43 MiB** | — |
+| massive/data-warehouse | **9.02 MiB** | 12.42 MiB | — | 300.16 MiB |
+| massive/k8s-deployment | — | 7.72 MiB | 10.36 MiB | **2.79 MiB** |
+| medium/geojson | **225.63 KiB** | 474.45 KiB | 456.85 KiB | 1.39 MiB |
+| medium/package-json | — | 28.64 MiB | — | — |
+| medium/user-profile | 59.81 KiB | 110.50 KiB | **40.33 KiB** | 1.81 MiB |
+| small/config | **20.57 KiB** | 40.07 KiB | 29.54 KiB | 667.96 KiB |
+| small/prettierrc | **197.76 KiB** | 438.85 KiB | 995.53 KiB | — |
 
 ### reverse codegen — time
 
 | Fixture | jsonschemars | schemars |
 |---|---|---|
-| generated/deep-nesting | 175.889 ± 2.233 µs | **115.467 ± 0.969 µs** |
-| generated/large-array | 23.085 ± 0.206 µs | **18.336 ± 0.208 µs** |
-| generated/many-defs | 1.739 ± 0.036 ms | **1.282 ± 0.024 ms** |
-| generated/wide-object | **2.343 ± 0.074 ms** | 3.008 ± 0.067 ms |
-| large/api-catalog | 112.887 ± 1.417 µs | **67.885 ± 1.006 µs** |
-| large/circleci | 369.285 ± 6.602 µs | 376.512 ± 3.763 µs |
-| massive/data-warehouse | 246.750 ± 3.053 µs | **128.145 ± 1.812 µs** |
-| massive/k8s-deployment | **687.825 ± 9.498 µs** | 850.676 ± 28.025 µs |
-| medium/geojson | 111.660 ± 1.913 µs | — |
-| medium/package-json | 4.781 ± 0.197 ms | — |
-| medium/user-profile | 45.918 ± 0.704 µs | **23.606 ± 0.506 µs** |
-| small/config | 17.127 ± 0.140 µs | **5.889 ± 0.047 µs** |
-| small/prettierrc | **73.676 ± 1.061 µs** | 97.483 ± 0.935 µs |
+| generated/deep-nesting | 261.845 ± 5.131 µs | **118.020 ± 3.351 µs** |
+| generated/large-array | 32.965 ± 0.613 µs | **18.039 ± 0.258 µs** |
+| generated/many-defs | 2.616 ± 0.048 ms | **1.348 ± 0.041 ms** |
+| generated/wide-object | 3.431 ± 0.114 ms | **2.952 ± 0.167 ms** |
+| large/api-catalog | 95.662 ± 1.839 µs | **67.652 ± 1.873 µs** |
+| large/circleci | 518.937 ± 21.019 µs | **369.031 ± 9.626 µs** |
+| massive/data-warehouse | 219.164 ± 3.915 µs | **125.520 ± 1.709 µs** |
+| massive/k8s-deployment | 947.673 ± 46.682 µs | **861.497 ± 34.399 µs** |
+| medium/geojson | 106.244 ± 4.049 µs | — |
+| medium/package-json | 6.953 ± 0.521 ms | — |
+| medium/user-profile | 39.078 ± 1.198 µs | **23.964 ± 1.097 µs** |
+| small/config | 13.492 ± 0.329 µs | **5.730 ± 0.172 µs** |
+| small/prettierrc | 100.124 ± 1.997 µs | 97.416 ± 2.730 µs |
 
 ### reverse codegen — peak heap
 
 | Fixture | jsonschemars | schemars |
 |---|---|---|
-| generated/deep-nesting | 154.51 KiB | 150.18 KiB |
-| generated/large-array | 22.81 KiB | 23.42 KiB |
-| generated/many-defs | 1.42 MiB | **1.33 MiB** |
-| generated/wide-object | **2.63 MiB** | 2.81 MiB |
-| large/api-catalog | 137.88 KiB | **83.94 KiB** |
-| large/circleci | **320.11 KiB** | 372.01 KiB |
-| massive/data-warehouse | 437.98 KiB | **221.56 KiB** |
-| massive/k8s-deployment | 826.24 KiB | 816.47 KiB |
-| medium/geojson | 158.11 KiB | — |
-| medium/package-json | 4.05 MiB | — |
-| medium/user-profile | 60.35 KiB | **36.67 KiB** |
-| small/config | 20.98 KiB | **12.34 KiB** |
-| small/prettierrc | **84.57 KiB** | 111.35 KiB |
+| generated/deep-nesting | 157.01 KiB | **150.18 KiB** |
+| generated/large-array | 24.19 KiB | **23.42 KiB** |
+| generated/many-defs | 1.44 MiB | **1.33 MiB** |
+| generated/wide-object | **2.67 MiB** | 2.81 MiB |
+| large/api-catalog | **72.87 KiB** | 83.94 KiB |
+| large/circleci | **325.85 KiB** | 372.01 KiB |
+| massive/data-warehouse | 255.02 KiB | **221.56 KiB** |
+| massive/k8s-deployment | 840.54 KiB | 816.47 KiB |
+| medium/geojson | 83.18 KiB | — |
+| medium/package-json | 4.15 MiB | — |
+| medium/user-profile | **32.35 KiB** | 36.67 KiB |
+| small/config | **11.32 KiB** | 12.34 KiB |
+| small/prettierrc | **86.00 KiB** | 111.35 KiB |
 
 ### schema compile — time
 
 | Fixture | boon | corvus-json-schema | jsonschema | jsonschema-valid | jsonschemars | valico |
 |---|---|---|---|---|---|---|
-| generated/deep-nesting | 1.600 ± 0.023 ms | 487.541 ± 8.538 µs | 328.582 ± 1.662 µs | **117.473 ± 1.260 µs** | 207.673 ± 2.519 µs | 2.848 ± 0.154 ms |
-| generated/large-array | 82.833 ± 0.955 µs | 49.248 ± 0.916 µs | 33.271 ± 0.186 µs | **7.189 ± 0.062 µs** | 20.548 ± 0.353 µs | 67.786 ± 1.019 µs |
-| generated/many-defs | 28.413 ± 0.516 ms | 6.040 ± 0.291 ms | 4.964 ± 0.265 ms | **1.284 ± 0.023 ms** | 3.294 ± 0.102 ms | 10.478 ± 0.558 ms |
-| generated/wide-object | 41.379 ± 1.918 ms | 10.245 ± 0.322 ms | 4.550 ± 0.253 ms | **1.400 ± 0.032 ms** | 2.768 ± 0.083 ms | 6.545 ± 0.331 ms |
-| large/api-catalog | 365.005 ± 5.824 µs | 197.328 ± 5.964 µs | 165.248 ± 2.734 µs | **29.221 ± 0.422 µs** | 95.781 ± 10.318 µs † | 279.729 ± 8.562 µs |
-| large/circleci | 5.810 ± 0.142 ms | 1.972 ± 0.036 ms | 1.970 ± 0.064 ms | **462.494 ± 6.908 µs** | 1.223 ± 0.034 ms | 8.455 ± 0.358 ms |
-| massive/data-warehouse | 100.778 ± 2.774 ms | 14.848 ± 0.820 ms | 10.269 ± 0.372 ms | **2.327 ± 0.071 ms** | 5.461 ± 0.184 ms | 24.195 ± 0.365 ms |
-| massive/k8s-deployment | 14.940 ± 0.260 ms | 4.563 ± 0.173 ms | 2.916 ± 0.125 ms | **1.082 ± 0.024 ms** | 1.670 ± 0.050 ms | 17.694 ± 0.288 ms |
-| medium/geojson | 521.154 ± 7.544 µs | 336.065 ± 4.405 µs | 193.715 ± 2.626 µs | **58.044 ± 0.971 µs** | 129.203 ± 1.044 µs | 721.450 ± 20.178 µs |
-| medium/package-json | 116.046 ± 7.484 ms | 20.042 ± 0.632 ms | 14.293 ± 0.700 ms | — | 13.086 ± 0.753 ms | 42.261 ± 1.717 ms |
-| medium/user-profile | 134.080 ± 3.533 µs | 65.744 ± 0.766 µs | 62.652 ± 5.848 µs | **10.515 ± 0.270 µs** | 35.650 ± 4.219 µs † | 94.629 ± 1.524 µs |
-| small/config | 49.039 ± 0.823 µs | 18.698 ± 0.161 µs | 25.489 ± 3.014 µs † | **3.873 ± 0.049 µs** | 15.126 ± 0.270 µs | 37.030 ± 0.734 µs |
-| small/prettierrc | 406.150 ± 3.705 µs | 330.733 ± 2.675 µs | 188.542 ± 2.108 µs | **49.181 ± 0.363 µs** | 122.244 ± 1.234 µs | 426.856 ± 9.791 µs |
+| generated/deep-nesting | 3.385 ± 0.590 ms † | 677.390 ± 72.811 µs † | 516.591 ± 84.955 µs † | **160.552 ± 22.478 µs †** | 441.757 ± 100.771 µs † | 11.276 ± 2.013 ms † |
+| generated/large-array | 112.313 ± 26.667 µs † | 70.323 ± 12.382 µs † | 52.584 ± 3.612 µs | **7.997 ± 0.180 µs** | 46.425 ± 7.929 µs † | 75.249 ± 9.065 µs † |
+| generated/many-defs | 34.511 ± 3.470 ms † | 17.444 ± 2.477 ms † | 6.352 ± 0.949 ms † | **1.554 ± 0.220 ms †** | 7.062 ± 1.098 ms † | 13.770 ± 1.069 ms |
+| generated/wide-object | 46.915 ± 6.481 ms † | 21.827 ± 3.143 ms † | 6.203 ± 0.824 ms † | **1.929 ± 0.303 ms †** | 4.905 ± 0.412 ms | 12.753 ± 1.826 ms † |
+| large/api-catalog | 581.133 ± 48.111 µs | 335.400 ± 32.513 µs | 297.870 ± 17.800 µs | **34.009 ± 3.125 µs** | 198.875 ± 46.697 µs † | 377.972 ± 59.390 µs † |
+| large/circleci | 6.276 ± 0.478 ms | 4.995 ± 1.907 ms † | 2.374 ± 0.178 ms | **487.871 ± 21.680 µs** | 1.853 ± 0.152 ms | 9.205 ± 0.511 ms |
+| massive/data-warehouse | 108.020 ± 4.957 ms | 26.314 ± 13.560 ms † | 12.283 ± 0.907 ms | **2.709 ± 0.829 ms †** | 10.559 ± 1.449 ms † | 35.697 ± 2.443 ms |
+| massive/k8s-deployment | 17.143 ± 0.746 ms | 5.303 ± 4.765 ms † | 3.343 ± 0.133 ms | 2.523 ± 0.431 ms † | 2.667 ± 0.240 ms | 38.034 ± 8.919 ms † |
+| medium/geojson | 1.014 ± 0.169 ms † | 355.630 ± 89.399 µs † | 241.540 ± 91.399 µs † | **87.234 ± 15.597 µs †** | 301.281 ± 19.053 µs | 1.765 ± 0.523 ms † |
+| medium/package-json | 131.552 ± 22.790 ms † | 20.509 ± 9.735 ms † | 17.255 ± 0.658 ms | — | 15.910 ± 1.742 ms † | 40.915 ± 1.496 ms |
+| medium/user-profile | 144.893 ± 24.578 µs † | 66.553 ± 10.857 µs † | 55.661 ± 1.107 µs | **11.605 ± 0.272 µs** | 43.618 ± 1.307 µs | 108.073 ± 8.678 µs |
+| small/config | 53.237 ± 1.109 µs | 19.931 ± 0.694 µs | 24.436 ± 0.410 µs | **4.063 ± 0.030 µs** | 19.153 ± 0.312 µs | 38.171 ± 0.540 µs |
+| small/prettierrc | 448.789 ± 7.972 µs | 338.525 ± 11.965 µs | 222.301 ± 2.251 µs | **52.671 ± 0.814 µs** | 188.917 ± 9.676 µs | 457.180 ± 48.249 µs † |
 
 ### schema compile — peak heap
 
 | Fixture | boon | corvus-json-schema | jsonschema | jsonschema-valid | jsonschemars | valico |
 |---|---|---|---|---|---|---|
-| generated/deep-nesting | 636.39 KiB | 395.40 KiB | 411.40 KiB | **109.92 KiB** | 158.80 KiB | 4.78 MiB |
-| generated/large-array | 66.73 KiB | 45.69 KiB | 33.19 KiB | **13.70 KiB** | 21.40 KiB | 111.46 KiB |
-| generated/many-defs | 8.11 MiB | 5.88 MiB | 3.77 MiB | **1.95 MiB** | 2.69 MiB | 13.74 MiB |
-| generated/wide-object | 13.73 MiB | 7.77 MiB | 3.75 MiB | **1.78 MiB** | 2.74 MiB | 8.89 MiB |
-| large/api-catalog | 266.88 KiB | 164.20 KiB | 110.13 KiB | **44.69 KiB** | 72.88 KiB | 378.85 KiB |
-| large/circleci | 3.85 MiB | 2.10 MiB | 1.62 MiB | **543.09 KiB** | 916.98 KiB | 9.23 MiB |
-| massive/data-warehouse | 16.74 MiB | 12.52 MiB | 7.17 MiB | **2.89 MiB** | 4.12 MiB | 23.94 MiB |
-| massive/k8s-deployment | 7.45 MiB | 4.75 MiB | 3.10 MiB | **1.18 MiB** | 1.48 MiB | 20.68 MiB |
-| medium/geojson | 493.55 KiB | 297.91 KiB | 208.44 KiB | **86.92 KiB** | 123.58 KiB | 1.33 MiB |
-| medium/package-json | 29.53 MiB | 16.59 MiB | 9.92 MiB | — | **6.41 MiB** | 47.75 MiB |
-| medium/user-profile | 121.90 KiB | 70.78 KiB | 42.55 KiB | **17.32 KiB** | 30.41 KiB | 131.07 KiB |
-| small/config | 38.41 KiB | 21.51 KiB | 17.29 KiB | **5.52 KiB** | 13.31 KiB | 44.15 KiB |
-| small/prettierrc | 476.91 KiB | 312.14 KiB | 207.17 KiB | **80.79 KiB** | 121.89 KiB | 708.35 KiB |
+| generated/deep-nesting | 636.39 KiB | 395.40 KiB | 415.77 KiB | **109.92 KiB** | 160.68 KiB | 4.78 MiB |
+| generated/large-array | 66.73 KiB | 45.69 KiB | 34.08 KiB | **13.70 KiB** | 21.71 KiB | 111.46 KiB |
+| generated/many-defs | 8.11 MiB | 5.88 MiB | 4.00 MiB | **1.95 MiB** | 2.73 MiB | 13.74 MiB |
+| generated/wide-object | 13.73 MiB | 7.77 MiB | 3.87 MiB | **1.78 MiB** | 2.78 MiB | 8.92 MiB |
+| large/api-catalog | 266.88 KiB | 164.20 KiB | 118.05 KiB | **44.69 KiB** | 75.73 KiB | 378.85 KiB |
+| large/circleci | 3.85 MiB | 2.10 MiB | 1.64 MiB | **543.09 KiB** | 929.72 KiB | 9.23 MiB |
+| massive/data-warehouse | 16.74 MiB | 12.52 MiB | 8.24 MiB | **2.89 MiB** | 4.18 MiB | 23.94 MiB |
+| massive/k8s-deployment | 7.45 MiB | 4.75 MiB | 3.14 MiB | **1.18 MiB** | 1.50 MiB | 20.68 MiB |
+| medium/geojson | 493.55 KiB | 297.91 KiB | 211.87 KiB | **86.92 KiB** | 125.60 KiB | 1.33 MiB |
+| medium/package-json | 29.53 MiB | 16.59 MiB | 10.34 MiB | — | **6.43 MiB** | 47.75 MiB |
+| medium/user-profile | 121.90 KiB | 70.78 KiB | 43.55 KiB | **17.32 KiB** | 31.08 KiB | 131.07 KiB |
+| small/config | 38.41 KiB | 21.51 KiB | 17.84 KiB | **5.52 KiB** | 15.16 KiB | 44.06 KiB |
+| small/prettierrc | 476.91 KiB | 312.14 KiB | 221.04 KiB | **80.79 KiB** | 124.42 KiB | 708.35 KiB |
 
 ### validate (valid) — time
 
 | Fixture | boon | corvus-json-schema | jsonschema | jsonschema-macros | jsonschema-valid | jsonschemars | valico |
 |---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 12.895 ± 0.105 µs | 45.147 ± 0.395 µs | 3.233 ± 0.026 µs | **1.118 ± 0.018 µs** | 29.970 ± 0.333 µs | 3.775 ± 0.055 µs | 701.447 ± 5.286 µs |
-| generated/large-array | 46.832 ± 0.560 ms | 125.271 ± 1.530 ms | 23.096 ± 0.256 ms | **12.313 ± 0.104 ms** | 138.988 ± 1.643 ms | 25.334 ± 0.226 ms | 658.082 ± 7.564 ms |
-| generated/many-defs | 3.943 ± 0.532 ms † | 9.185 ± 0.132 ms | 1.012 ± 0.058 ms | **205.320 ± 3.825 µs** | 581.324 ± 3.600 ms | 1.202 ± 0.037 ms | 63.110 ± 1.392 ms |
-| generated/wide-object | 335.004 ± 6.111 µs | 705.624 ± 10.886 µs | 207.800 ± 3.295 µs | 1.306 ± 0.005 ms | 659.435 ± 8.930 µs | **104.317 ± 0.582 µs** | 2.010 ± 0.066 ms |
-| large/api-catalog | 1.249 ± 0.012 µs | 3.266 ± 0.049 µs | 499.724 ± 6.398 ns | 464.071 ± 2.586 ns | 44.021 ± 0.548 µs | **394.726 ± 3.082 ns** | 9.369 ± 0.111 µs |
-| large/circleci | 3.639 ± 0.030 µs | 17.228 ± 0.236 µs | 778.751 ± 6.403 ns | **337.399 ± 3.458 ns** | 333.911 ± 6.709 µs | 1.477 ± 0.011 µs | 27.862 ± 0.222 µs |
-| massive/data-warehouse | 159.806 ± 2.758 µs | 104.071 ± 2.543 ms | 29.586 ± 0.378 µs | **13.456 ± 0.089 µs** | 52.306 ± 0.490 ms | 50.917 ± 0.379 µs | 302.917 ± 7.628 ms |
-| massive/k8s-deployment | 1.159 ± 0.012 µs | 3.690 ± 0.028 µs | 343.230 ± 2.121 ns | **109.378 ± 2.945 ns** | 4.192 ± 0.121 µs | 368.496 ± 3.229 ns | 11.061 ± 0.108 µs |
-| medium/geojson | 1.509 ± 0.012 ms | 9.744 ± 0.083 ms | 79.446 ± 0.786 µs | **19.219 ± 0.180 µs** | 3.128 ± 0.050 ms | 144.871 ± 1.072 µs | 16.329 ± 0.306 ms |
-| medium/package-json | 1.282 ± 0.009 µs | 4.560 ± 0.073 µs | **260.901 ± 2.066 ns** | 366.399 ± 4.105 ns | — | 437.668 ± 5.367 ns | 8.233 ± 0.052 µs |
-| medium/user-profile | 1.877 ± 0.062 µs | 5.018 ± 0.059 µs | 608.046 ± 4.492 ns | **578.983 ± 9.432 ns** | 19.654 ± 0.266 µs | 606.892 ± 10.461 ns | 12.474 ± 0.110 µs |
-| small/config | 500.589 ± 3.113 ns | 1.289 ± 0.026 µs | **152.896 ± 1.174 ns** | 403.980 ± 2.872 ns | 13.280 ± 0.155 µs | 164.274 ± 1.992 ns | 2.548 ± 0.010 µs |
-| small/prettierrc | 1.399 ± 0.014 µs | 7.492 ± 0.115 µs | **210.901 ± 1.711 ns** | 354.268 ± 5.537 ns | 12.434 ± 0.102 µs | 452.909 ± 3.076 ns | 9.720 ± 0.179 µs |
+| generated/deep-nesting | 13.063 ± 0.920 µs | 43.426 ± 0.846 µs | 3.614 ± 0.597 µs † | **1.087 ± 0.044 µs** | 30.840 ± 3.805 µs † | 4.010 ± 0.782 µs † | 719.280 ± 25.642 µs |
+| generated/large-array | 44.300 ± 0.877 ms | 125.779 ± 4.684 ms | 22.807 ± 0.567 ms | **12.041 ± 0.431 ms** | 150.965 ± 5.014 ms | 27.253 ± 0.555 ms | 814.191 ± 152.595 ms † |
+| generated/many-defs | 5.774 ± 0.298 ms | 9.635 ± 0.271 ms | 2.747 ± 0.500 ms † | **239.875 ± 24.425 µs †** | 905.713 ± 214.664 ms † | 1.509 ± 0.219 ms † | 77.156 ± 2.500 ms |
+| generated/wide-object | 758.301 ± 244.715 µs † | 683.369 ± 13.453 µs | 239.985 ± 84.498 µs † | 348.742 ± 6.932 µs | 1.914 ± 0.916 ms † | 190.246 ± 40.137 µs † | 5.928 ± 1.939 ms † |
+| large/api-catalog | 1.465 ± 0.205 µs † | 3.352 ± 0.048 µs | 409.939 ± 12.289 ns | **166.502 ± 2.099 ns** | 48.764 ± 2.017 µs | 704.102 ± 70.867 ns † | 9.452 ± 0.317 µs |
+| large/circleci | 4.009 ± 0.262 µs | 17.892 ± 0.423 µs | 851.738 ± 41.495 ns | **323.368 ± 10.197 ns** | 396.603 ± 71.078 µs † | 1.886 ± 0.284 µs † | 33.660 ± 5.397 µs † |
+| massive/data-warehouse | 172.574 ± 16.823 µs | 112.286 ± 6.013 ms | 31.597 ± 2.916 µs | **12.429 ± 0.083 µs** | 118.149 ± 37.691 ms † | 61.143 ± 5.478 µs | 466.708 ± 67.585 ms † |
+| massive/k8s-deployment | 1.250 ± 0.079 µs | 3.778 ± 0.248 µs | 465.569 ± 44.964 ns | **106.372 ± 3.795 ns** | 4.442 ± 0.663 µs † | 531.105 ± 61.389 ns † | 11.710 ± 0.762 µs |
+| medium/geojson | 1.537 ± 0.034 ms | 9.953 ± 0.705 ms | 81.183 ± 2.280 µs | **18.277 ± 0.644 µs** | 3.183 ± 0.029 ms | 136.210 ± 28.002 µs † | 16.608 ± 0.195 ms |
+| medium/package-json | 2.159 ± 0.503 µs † | 4.566 ± 0.102 µs | 283.193 ± 47.098 ns † | **87.642 ± 0.931 ns** | — | 447.387 ± 6.477 ns | 12.211 ± 1.274 µs † |
+| medium/user-profile | 1.931 ± 0.154 µs | 5.299 ± 0.142 µs | 681.033 ± 148.068 ns † | **271.414 ± 3.756 ns** | 20.741 ± 4.226 µs † | 718.940 ± 76.645 ns † | 13.650 ± 0.892 µs |
+| small/config | 494.051 ± 7.582 ns | 1.311 ± 0.129 µs | 156.056 ± 18.474 ns † | **103.821 ± 1.121 ns** | 14.158 ± 1.915 µs † | 170.359 ± 17.945 ns † | 2.631 ± 0.022 µs |
+| small/prettierrc | 1.445 ± 0.122 µs | 8.555 ± 0.881 µs † | 224.802 ± 24.016 ns † | **65.488 ± 0.517 ns** | 21.641 ± 2.411 µs † | 585.798 ± 93.473 ns † | 9.987 ± 0.310 µs |
 
 ### validate (valid) — peak heap
 
@@ -204,33 +204,33 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | generated/large-array | 0.19 KiB | 1.49 KiB | 0.03 KiB | 0.03 KiB | 2.05 KiB | **0.00 KiB** | 39.97 MiB |
 | generated/many-defs | 0.56 KiB | 2.29 KiB | 0.03 KiB | 0.03 KiB | 10.12 KiB | **0.00 KiB** | 3.34 MiB |
 | generated/wide-object | 0.19 KiB | 1.19 KiB | 0.03 KiB | 0.03 KiB | 0.76 KiB | **0.00 KiB** | 236.71 KiB |
-| large/api-catalog | 0.19 KiB | 1.48 KiB | 0.11 KiB | 0.10 KiB | 10.42 KiB | **0.00 KiB** | 1.46 KiB |
+| large/api-catalog | 0.19 KiB | 1.48 KiB | 0.03 KiB | 0.03 KiB | 10.42 KiB | **0.00 KiB** | 1.46 KiB |
 | large/circleci | 2.58 KiB | 3.26 KiB | 0.03 KiB | 0.03 KiB | 328.27 KiB | **0.01 KiB** | 3.46 KiB |
-| massive/data-warehouse | 0.19 KiB | 1.48 KiB | 0.03 KiB | 0.11 KiB | 12.57 KiB | **0.00 KiB** | 155.87 KiB |
-| massive/k8s-deployment | 0.19 KiB | 1.59 KiB | 0.03 KiB | 0.03 KiB | 2.07 KiB | **0.00 KiB** | 1.66 KiB |
-| medium/geojson | 33.46 KiB | 64.66 KiB | 0.03 KiB | 0.10 KiB | 39.45 KiB | **0.00 KiB** | 709.04 KiB |
-| medium/package-json | 0.19 KiB | 1.23 KiB | 0.03 KiB | 0.08 KiB | — | **0.00 KiB** | 1.23 KiB |
-| medium/user-profile | 0.19 KiB | 1.23 KiB | 0.03 KiB | 0.10 KiB | 8.76 KiB | **0.00 KiB** | 1.90 KiB |
-| small/config | 0.19 KiB | 1.18 KiB | 0.03 KiB | 0.09 KiB | 10.20 KiB | **0.00 KiB** | 0.62 KiB |
-| small/prettierrc | 0.77 KiB | 1.49 KiB | 0.03 KiB | 0.08 KiB | 2.05 KiB | **0.00 KiB** | 1.62 KiB |
+| massive/data-warehouse | 0.19 KiB | 1.48 KiB | 0.03 KiB | 0.03 KiB | 12.57 KiB | **0.00 KiB** | 155.87 KiB |
+| massive/k8s-deployment | 0.19 KiB | 1.59 KiB | 0.03 KiB | 0.03 KiB | 2.07 KiB | **0.00 KiB** | 1.59 KiB |
+| medium/geojson | 33.46 KiB | 64.66 KiB | 0.03 KiB | 0.03 KiB | 39.45 KiB | **0.00 KiB** | 709.03 KiB |
+| medium/package-json | 0.19 KiB | 1.23 KiB | 0.03 KiB | 0.03 KiB | — | **0.00 KiB** | 1.23 KiB |
+| medium/user-profile | 0.19 KiB | 1.23 KiB | 0.03 KiB | 0.03 KiB | 8.76 KiB | **0.00 KiB** | 1.89 KiB |
+| small/config | 0.19 KiB | 1.18 KiB | 0.03 KiB | 0.03 KiB | 10.20 KiB | **0.00 KiB** | 0.62 KiB |
+| small/prettierrc | 0.77 KiB | 1.49 KiB | 0.03 KiB | 0.03 KiB | 2.05 KiB | **0.00 KiB** | 1.73 KiB |
 
 ### validate (invalid) — time
 
 | Fixture | boon | corvus-json-schema | jsonschema | jsonschema-macros | jsonschema-valid | jsonschemars | valico |
 |---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 13.913 ± 0.168 µs | 51.055 ± 0.355 µs | **3.801 ± 0.046 µs** | 78.962 ± 1.536 µs | 41.365 ± 0.270 µs | 6.331 ± 0.040 µs | 702.921 ± 6.014 µs |
-| generated/large-array | 46.145 ± 0.283 ms | 123.919 ± 1.676 ms | 22.801 ± 0.199 ms | **12.379 ± 0.118 ms** | 171.920 ± 3.625 ms | 25.410 ± 0.248 ms | 629.418 ± 9.197 ms |
-| generated/many-defs | 3.846 ± 0.166 ms | 9.186 ± 0.248 ms | 1.041 ± 0.075 ms | **250.079 ± 3.485 µs** | 583.993 ± 5.325 ms | 1.212 ± 0.074 ms | 63.563 ± 1.736 ms |
-| generated/wide-object | 339.167 ± 3.081 µs | 699.089 ± 4.953 µs | 204.267 ± 2.620 µs | 1.320 ± 0.015 ms | 662.288 ± 8.543 µs | **104.986 ± 0.870 µs** | 2.008 ± 0.030 ms |
-| large/api-catalog | 1.107 ± 0.008 µs | 3.321 ± 0.032 µs | **629.780 ± 4.269 ns** | 1.275 ± 0.016 µs | 33.798 ± 0.228 µs | 1.208 ± 0.009 µs | 6.017 ± 0.064 µs |
-| large/circleci | 191.958 ± 1.194 ns | 723.662 ± 25.423 ns | 159.195 ± 0.795 ns | **115.891 ± 0.588 ns** | 686.115 ± 5.869 ns | 324.020 ± 1.641 ns | 561.002 ± 8.043 ns |
-| massive/data-warehouse | 406.623 ± 9.367 µs | 587.263 ± 12.414 µs | **259.079 ± 2.981 µs** | 606.356 ± 10.347 µs | 89.631 ± 1.035 ms | 425.611 ± 10.358 µs | 1.484 ± 0.112 ms |
-| massive/k8s-deployment | 302.577 ± 1.893 ns | 804.723 ± 6.144 ns | 142.346 ± 0.945 ns | **103.989 ± 0.900 ns** | 467.790 ± 13.113 µs | 275.979 ± 2.150 ns | 1.152 ± 0.010 µs |
-| medium/geojson | 1.559 ± 0.024 ms | 9.769 ± 0.161 ms | 99.302 ± 1.127 µs | **48.776 ± 0.737 µs** | 3.229 ± 0.056 ms | 188.595 ± 1.792 µs | 16.196 ± 0.220 ms |
-| medium/package-json | 288.907 ± 1.746 ns | 1.027 ± 0.012 µs | **166.175 ± 1.798 ns** | 463.235 ± 2.726 ns | — | 307.583 ± 2.075 ns | 1.150 ± 0.007 µs |
-| medium/user-profile | 642.133 ± 5.410 ns | 2.463 ± 0.015 µs | **398.979 ± 3.920 ns** | 806.930 ± 9.471 ns | 11.523 ± 0.134 µs | 649.710 ± 5.190 ns | 3.252 ± 0.048 µs |
-| small/config | 503.477 ± 2.892 ns | 2.021 ± 0.014 µs | **329.885 ± 2.571 ns** | 712.030 ± 4.561 ns | 14.620 ± 0.277 µs | 685.977 ± 7.999 ns | 2.225 ± 0.022 µs |
-| small/prettierrc | **727.180 ± 16.160 ns** | 3.827 ± 0.105 µs | 931.313 ± 9.227 ns | 1.905 ± 0.036 µs | 7.454 ± 0.080 µs | 1.887 ± 0.011 µs | 2.534 ± 0.015 µs |
+| generated/deep-nesting | 19.175 ± 4.897 µs † | 53.377 ± 2.041 µs | **6.653 ± 0.714 µs †** | 74.052 ± 2.218 µs | 66.312 ± 6.949 µs † | 11.338 ± 0.787 µs | 1.157 ± 0.175 ms † |
+| generated/large-array | 45.675 ± 1.542 ms | 128.675 ± 1.670 ms | 24.367 ± 0.739 ms | **11.961 ± 0.236 ms** | 132.872 ± 11.730 ms | 26.964 ± 17.315 ms † | 665.399 ± 48.309 ms |
+| generated/many-defs | 3.896 ± 0.211 ms | 10.316 ± 0.486 ms | 1.033 ± 0.146 ms † | **261.642 ± 14.321 µs** | 672.208 ± 28.963 ms | 1.229 ± 0.077 ms | 79.194 ± 4.761 ms |
+| generated/wide-object | 333.843 ± 8.916 µs | 761.981 ± 34.161 µs | 146.958 ± 10.079 µs | 349.480 ± 10.418 µs | 725.509 ± 90.892 µs † | **103.992 ± 2.079 µs** | 2.067 ± 0.237 ms † |
+| large/api-catalog | 1.117 ± 0.153 µs † | 3.493 ± 0.175 µs | **621.973 ± 93.631 ns †** | 1.018 ± 0.042 µs | 35.982 ± 2.373 µs | 1.199 ± 0.076 µs | 9.927 ± 2.358 µs † |
+| large/circleci | 189.105 ± 15.378 ns | 751.456 ± 20.516 ns | 175.438 ± 7.947 ns | **108.617 ± 1.482 ns** | 921.076 ± 95.810 ns † | 351.693 ± 27.450 ns | 754.161 ± 82.531 ns † |
+| massive/data-warehouse | 471.058 ± 84.610 µs † | 620.547 ± 27.731 µs | 293.971 ± 19.916 µs | 486.768 ± 17.823 µs | 125.105 ± 18.423 ms † | 329.346 ± 61.510 µs † | 3.656 ± 0.603 ms † |
+| massive/k8s-deployment | 427.095 ± 81.353 ns † | 845.726 ± 28.876 ns | 195.627 ± 23.651 ns † | **106.776 ± 1.365 ns** | 1.695 ± 0.685 ms † | 298.448 ± 21.662 ns | 1.672 ± 0.175 µs † |
+| medium/geojson | 2.157 ± 1.127 ms † | 10.995 ± 1.395 ms † | 164.043 ± 33.251 µs † | **48.702 ± 0.776 µs** | 5.902 ± 2.906 ms † | 315.670 ± 96.951 µs † | 26.777 ± 7.064 ms † |
+| medium/package-json | 355.044 ± 49.304 ns † | 1.240 ± 0.142 µs † | **223.680 ± 26.365 ns †** | 480.437 ± 13.344 ns | — | 446.752 ± 59.724 ns † | 1.181 ± 0.109 µs |
+| medium/user-profile | 760.297 ± 102.923 ns † | 2.977 ± 0.308 µs † | **432.330 ± 71.442 ns †** | 803.653 ± 19.637 ns | 18.695 ± 3.514 µs † | 780.380 ± 98.928 ns † | 5.037 ± 0.701 µs † |
+| small/config | 643.939 ± 75.733 ns † | 2.076 ± 0.124 µs | **374.891 ± 35.775 ns** | 707.427 ± 26.075 ns | 15.245 ± 0.923 µs | 727.262 ± 110.743 ns † | 2.551 ± 0.231 µs |
+| small/prettierrc | **756.241 ± 75.801 ns †** | 3.757 ± 0.718 µs † | 1.025 ± 0.052 µs | 1.968 ± 0.027 µs | 7.593 ± 0.089 µs | 1.827 ± 0.087 µs | 2.601 ± 0.310 µs † |
 
 ### validate (invalid) — peak heap
 
@@ -240,33 +240,33 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | generated/large-array | 1.37 KiB | 2.97 KiB | **0.47 KiB** | 0.50 KiB | 2.75 KiB | 0.84 KiB | 33.72 MiB |
 | generated/many-defs | 7.77 KiB | 7.67 KiB | **0.78 KiB** | 0.97 KiB | 11.02 KiB | 2.25 KiB | 3.34 MiB |
 | generated/wide-object | 0.74 KiB | 1.64 KiB | 0.41 KiB | 0.41 KiB | 1.54 KiB | 0.76 KiB | 236.71 KiB |
-| large/api-catalog | 1.44 KiB | 3.04 KiB | **0.84 KiB** | 1.30 KiB | 11.65 KiB | 2.01 KiB | 1.23 KiB |
-| large/circleci | 0.74 KiB | 1.52 KiB | 0.41 KiB | 0.41 KiB | 1.63 KiB | 0.93 KiB | **0.32 KiB** |
-| massive/data-warehouse | 467.89 KiB | **2.40 KiB** | 115.28 KiB | 147.35 KiB | 159.80 KiB | 247.91 KiB | 129.61 KiB |
+| large/api-catalog | 1.44 KiB | 3.04 KiB | **0.84 KiB** | 1.30 KiB | 11.65 KiB | 1.83 KiB | 1.23 KiB |
+| large/circleci | 0.74 KiB | 1.52 KiB | 0.41 KiB | 0.41 KiB | 1.63 KiB | 0.88 KiB | **0.32 KiB** |
+| massive/data-warehouse | 467.89 KiB | **2.40 KiB** | 115.28 KiB | 147.35 KiB | 159.80 KiB | 160.04 KiB | 129.61 KiB |
 | massive/k8s-deployment | 0.81 KiB | 1.48 KiB | 0.49 KiB | 0.49 KiB | 1.10 MiB | 0.75 KiB | 0.66 KiB |
-| medium/geojson | 63.26 KiB | 66.13 KiB | **29.87 KiB** | 44.21 KiB | 259.72 KiB | 32.78 KiB | 622.36 KiB |
+| medium/geojson | 63.26 KiB | 66.13 KiB | **29.87 KiB** | 44.21 KiB | 259.72 KiB | 32.15 KiB | 622.36 KiB |
 | medium/package-json | 0.74 KiB | 1.52 KiB | **0.41 KiB** | 0.56 KiB | — | 0.75 KiB | 0.50 KiB |
-| medium/user-profile | 1.30 KiB | 2.52 KiB | 0.74 KiB | 1.10 KiB | 9.75 KiB | 1.48 KiB | **0.69 KiB** |
-| small/config | 1.30 KiB | 2.51 KiB | 0.73 KiB | 1.06 KiB | 11.53 KiB | 1.60 KiB | 0.71 KiB |
-| small/prettierrc | 2.38 KiB | 2.07 KiB | 2.66 KiB | 3.61 KiB | 4.50 KiB | 3.27 KiB | **1.75 KiB** |
+| medium/user-profile | 1.30 KiB | 2.52 KiB | 0.74 KiB | 1.10 KiB | 9.75 KiB | 1.47 KiB | **0.69 KiB** |
+| small/config | 1.30 KiB | 2.51 KiB | 0.73 KiB | 1.06 KiB | 11.53 KiB | 1.46 KiB | 0.71 KiB |
+| small/prettierrc | 2.38 KiB | 2.07 KiB | 2.66 KiB | 3.61 KiB | 4.50 KiB | 3.22 KiB | **1.75 KiB** |
 
 ### deserialize generated types (valid) — time
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 9.577 ± 0.086 µs |
-| generated/large-array | 35.576 ± 0.303 ms |
-| generated/many-defs | 2.304 ± 0.033 ms |
-| generated/wide-object | 1.175 ± 0.011 ms |
-| large/api-catalog | 768.140 ± 6.940 ns |
-| large/circleci | 2.559 ± 0.090 µs |
-| massive/data-warehouse | 222.965 ± 3.046 µs |
-| massive/k8s-deployment | 1.014 ± 0.009 µs |
-| medium/geojson | 824.639 ± 12.682 µs |
-| medium/package-json | 1.186 ± 0.009 µs |
-| medium/user-profile | 1.228 ± 0.009 µs |
-| small/config | 369.926 ± 2.891 ns |
-| small/prettierrc | 1.710 ± 0.014 µs |
+| generated/deep-nesting | 9.321 ± 0.105 µs |
+| generated/large-array | 36.039 ± 0.958 ms |
+| generated/many-defs | 2.308 ± 0.056 ms |
+| generated/wide-object | 1.225 ± 0.028 ms |
+| large/api-catalog | 731.907 ± 20.272 ns |
+| large/circleci | 2.663 ± 0.037 µs |
+| massive/data-warehouse | 217.797 ± 4.243 µs |
+| massive/k8s-deployment | 1.040 ± 0.025 µs |
+| medium/geojson | 763.896 ± 16.449 µs |
+| medium/package-json | 1.265 ± 0.037 µs |
+| medium/user-profile | 1.221 ± 0.027 µs |
+| small/config | 385.638 ± 12.594 ns |
+| small/prettierrc | 1.604 ± 0.020 µs |
 
 ### deserialize generated types (valid) — peak heap
 
@@ -290,19 +290,19 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 12.364 ± 2.006 µs † |
-| generated/large-array | 57.695 ± 0.728 ms |
-| generated/many-defs | 4.355 ± 0.643 ms † |
-| generated/wide-object | 1.199 ± 0.013 ms |
-| large/api-catalog | 1.353 ± 0.159 µs † |
-| large/circleci | 3.704 ± 0.435 µs † |
-| massive/data-warehouse | 178.410 ± 8.627 µs |
-| massive/k8s-deployment | 2.384 ± 0.404 µs † |
-| medium/geojson | 563.771 ± 48.913 µs |
-| medium/package-json | 1.991 ± 0.123 µs |
-| medium/user-profile | 1.779 ± 0.170 µs |
-| small/config | 505.934 ± 20.856 ns |
-| small/prettierrc | 1.023 ± 0.021 µs |
+| generated/deep-nesting | 13.224 ± 1.924 µs † |
+| generated/large-array | 58.613 ± 3.182 ms |
+| generated/many-defs | 6.075 ± 2.104 ms † |
+| generated/wide-object | 1.230 ± 0.054 ms |
+| large/api-catalog | 1.487 ± 0.170 µs † |
+| large/circleci | 4.344 ± 0.426 µs |
+| massive/data-warehouse | 204.095 ± 17.974 µs |
+| massive/k8s-deployment | 2.839 ± 0.333 µs † |
+| medium/geojson | 585.203 ± 50.038 µs |
+| medium/package-json | 2.235 ± 0.126 µs |
+| medium/user-profile | 2.056 ± 0.180 µs |
+| small/config | 512.035 ± 24.055 ns |
+| small/prettierrc | 990.335 ± 19.936 ns |
 
 ### generated types TryFrom (valid) — peak heap
 
@@ -326,19 +326,19 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 14.413 ± 1.930 µs † |
-| generated/large-array | 40.257 ± 0.760 ms |
-| generated/many-defs | 3.277 ± 0.496 ms † |
-| generated/wide-object | 219.887 ± 17.087 µs |
-| large/api-catalog | 1.615 ± 0.072 µs |
-| large/circleci | 471.638 ± 32.631 ns |
-| massive/data-warehouse | 425.025 ± 7.573 µs |
-| massive/k8s-deployment | 494.035 ± 27.878 ns |
-| medium/geojson | 408.346 ± 45.861 µs † |
-| medium/package-json | 445.745 ± 37.601 ns |
-| medium/user-profile | 918.774 ± 26.982 ns |
-| small/config | 924.954 ± 32.347 ns |
-| small/prettierrc | 1.988 ± 0.028 µs |
+| generated/deep-nesting | 15.970 ± 1.772 µs † |
+| generated/large-array | 41.455 ± 1.444 ms |
+| generated/many-defs | 4.001 ± 0.484 ms † |
+| generated/wide-object | 254.246 ± 27.784 µs † |
+| large/api-catalog | 1.839 ± 0.213 µs † |
+| large/circleci | 559.994 ± 65.088 ns † |
+| massive/data-warehouse | 324.035 ± 12.726 µs |
+| massive/k8s-deployment | 546.773 ± 68.568 ns † |
+| medium/geojson | 408.413 ± 38.685 µs |
+| medium/package-json | 482.821 ± 36.621 ns |
+| medium/user-profile | 963.802 ± 31.731 ns |
+| small/config | 898.554 ± 30.546 ns |
+| small/prettierrc | 1.972 ± 0.063 µs |
 
 ### generated types TryFrom (invalid) — peak heap
 
@@ -348,33 +348,33 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | generated/large-array | 0.84 KiB |
 | generated/many-defs | 2.25 KiB |
 | generated/wide-object | 0.76 KiB |
-| large/api-catalog | 2.01 KiB |
-| large/circleci | 0.93 KiB |
-| massive/data-warehouse | 247.91 KiB |
+| large/api-catalog | 1.83 KiB |
+| large/circleci | 0.88 KiB |
+| massive/data-warehouse | 160.04 KiB |
 | massive/k8s-deployment | 0.75 KiB |
-| medium/geojson | 54.98 KiB |
+| medium/geojson | 49.68 KiB |
 | medium/package-json | 0.75 KiB |
-| medium/user-profile | 1.48 KiB |
-| small/config | 1.60 KiB |
-| small/prettierrc | 3.27 KiB |
+| medium/user-profile | 1.47 KiB |
+| small/config | 1.46 KiB |
+| small/prettierrc | 3.22 KiB |
 
 ### deserialize generated types (valid, no newtypes) — time
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 5.749 ± 0.278 µs |
-| generated/large-array | 23.603 ± 0.289 ms |
-| generated/many-defs | 1.484 ± 0.017 ms |
-| generated/wide-object | 1.103 ± 0.010 ms |
-| large/api-catalog | 626.383 ± 5.541 ns |
-| large/circleci | 2.589 ± 0.017 µs |
-| massive/data-warehouse | 225.560 ± 2.160 µs |
-| massive/k8s-deployment | 971.446 ± 9.566 ns |
-| medium/geojson | 825.962 ± 9.288 µs |
-| medium/package-json | 1.126 ± 0.012 µs |
-| medium/user-profile | 775.289 ± 6.322 ns |
-| small/config | 210.283 ± 2.726 ns |
-| small/prettierrc | 1.721 ± 0.031 µs |
+| generated/deep-nesting | 6.120 ± 0.245 µs |
+| generated/large-array | 24.206 ± 0.680 ms |
+| generated/many-defs | 1.507 ± 0.027 ms |
+| generated/wide-object | 1.088 ± 0.030 ms |
+| large/api-catalog | 621.836 ± 23.327 ns |
+| large/circleci | 2.631 ± 0.043 µs |
+| massive/data-warehouse | 223.069 ± 3.375 µs |
+| massive/k8s-deployment | 982.726 ± 26.818 ns |
+| medium/geojson | 805.503 ± 26.698 µs |
+| medium/package-json | 1.128 ± 0.034 µs |
+| medium/user-profile | 816.503 ± 9.997 ns |
+| small/config | 215.615 ± 4.011 ns |
+| small/prettierrc | 1.718 ± 0.048 µs |
 
 ### deserialize generated types (valid, no newtypes) — peak heap
 
@@ -398,19 +398,19 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 14.253 ± 1.729 µs † |
-| generated/large-array | 56.866 ± 0.984 ms |
-| generated/many-defs | 4.229 ± 0.463 ms † |
-| generated/wide-object | 1.174 ± 0.026 ms |
-| large/api-catalog | 1.310 ± 0.151 µs † |
-| large/circleci | 3.944 ± 0.423 µs † |
-| massive/data-warehouse | 175.362 ± 10.253 µs |
-| massive/k8s-deployment | 2.501 ± 0.381 µs † |
-| medium/geojson | 564.734 ± 42.467 µs |
-| medium/package-json | 2.017 ± 0.118 µs |
-| medium/user-profile | 1.782 ± 0.192 µs † |
-| small/config | 504.671 ± 19.405 ns |
-| small/prettierrc | 1.008 ± 0.014 µs |
+| generated/deep-nesting | 15.551 ± 1.806 µs † |
+| generated/large-array | 56.111 ± 0.821 ms |
+| generated/many-defs | 4.336 ± 0.712 ms † |
+| generated/wide-object | 1.267 ± 0.051 ms |
+| large/api-catalog | 1.578 ± 0.206 µs † |
+| large/circleci | 4.457 ± 0.330 µs |
+| massive/data-warehouse | 199.451 ± 10.613 µs |
+| massive/k8s-deployment | 2.739 ± 0.349 µs † |
+| medium/geojson | 639.526 ± 87.861 µs † |
+| medium/package-json | 2.362 ± 0.385 µs † |
+| medium/user-profile | 1.832 ± 0.168 µs |
+| small/config | 521.113 ± 26.978 ns |
+| small/prettierrc | 1.013 ± 0.034 µs |
 
 ### generated types TryFrom (valid, no newtypes) — peak heap
 
@@ -434,19 +434,19 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | jsonschemars |
 |---|---|
-| generated/deep-nesting | 13.957 ± 1.544 µs † |
-| generated/large-array | 39.789 ± 0.387 ms |
-| generated/many-defs | 3.238 ± 0.579 ms † |
-| generated/wide-object | 224.412 ± 16.976 µs |
-| large/api-catalog | 1.628 ± 0.071 µs |
-| large/circleci | 442.775 ± 33.560 ns |
-| massive/data-warehouse | 425.853 ± 7.014 µs |
-| massive/k8s-deployment | 473.900 ± 24.518 ns |
-| medium/geojson | 407.906 ± 50.691 µs † |
-| medium/package-json | 469.667 ± 27.370 ns |
-| medium/user-profile | 937.809 ± 30.650 ns |
-| small/config | 904.719 ± 24.235 ns |
-| small/prettierrc | 1.971 ± 0.028 µs |
+| generated/deep-nesting | 16.297 ± 2.072 µs † |
+| generated/large-array | 39.411 ± 1.280 ms |
+| generated/many-defs | 3.237 ± 0.338 ms † |
+| generated/wide-object | 240.924 ± 18.120 µs |
+| large/api-catalog | 1.679 ± 0.066 µs |
+| large/circleci | 530.162 ± 32.728 ns |
+| massive/data-warehouse | 313.800 ± 24.748 µs |
+| massive/k8s-deployment | 556.818 ± 39.611 ns |
+| medium/geojson | 434.299 ± 40.636 µs |
+| medium/package-json | 525.995 ± 73.387 ns † |
+| medium/user-profile | 953.107 ± 44.477 ns |
+| small/config | 903.742 ± 51.962 ns |
+| small/prettierrc | 2.030 ± 0.057 µs |
 
 ### generated types TryFrom (invalid, no newtypes) — peak heap
 
@@ -456,15 +456,15 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | generated/large-array | 0.84 KiB |
 | generated/many-defs | 2.25 KiB |
 | generated/wide-object | 0.76 KiB |
-| large/api-catalog | 2.01 KiB |
-| large/circleci | 0.93 KiB |
-| massive/data-warehouse | 247.91 KiB |
+| large/api-catalog | 1.83 KiB |
+| large/circleci | 0.88 KiB |
+| massive/data-warehouse | 160.04 KiB |
 | massive/k8s-deployment | 0.75 KiB |
-| medium/geojson | 54.98 KiB |
+| medium/geojson | 49.68 KiB |
 | medium/package-json | 0.75 KiB |
-| medium/user-profile | 1.48 KiB |
-| small/config | 1.60 KiB |
-| small/prettierrc | 3.27 KiB |
+| medium/user-profile | 1.47 KiB |
+| small/config | 1.46 KiB |
+| small/prettierrc | 3.22 KiB |
 
 ## CLI (end to end)
 
@@ -472,157 +472,157 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 
 | Fixture | datamodel-code-generator | json-schema-to-typescript | jsonschemars | quicktype | typify |
 |---|---|---|---|---|---|
-| *startup* | 407.948 ± 5.989 ms | 176.348 ± 2.304 ms | 1.801 ± 0.114 ms | 440.932 ± 6.337 ms | 23.414 ± 0.624 ms |
-| generated/deep-nesting | 442.898 ± 6.882 ms | 213.888 ± 4.280 ms | **6.395 ± 0.244 ms** | 509.740 ± 6.824 ms | 68.930 ± 1.126 ms |
-| generated/large-array | 431.078 ± 15.691 ms | 190.427 ± 2.044 ms | **2.171 ± 0.070 ms** | 458.601 ± 5.604 ms | 30.280 ± 0.423 ms |
-| generated/many-defs | 995.803 ± 19.050 ms | 402.020 ± 10.300 ms | **41.674 ± 1.291 ms** | 919.373 ± 10.305 ms | 896.237 ± 7.408 ms |
-| generated/wide-object | 1.403 ± 0.025 s | 529.458 ± 8.389 ms | **41.561 ± 1.862 ms** | 967.845 ± 8.831 ms | 1.031 ± 0.006 s |
-| large/api-catalog | 452.020 ± 7.125 ms | 199.535 ± 2.650 ms | **3.243 ± 0.118 ms** | 499.711 ± 8.028 ms | 45.353 ± 1.311 ms |
-| large/circleci | 616.157 ± 7.137 ms | 302.623 ± 3.920 ms | **18.160 ± 0.683 ms** | — | — |
-| massive/data-warehouse | 2.480 ± 0.032 s | 646.654 ± 6.840 ms | **68.717 ± 3.802 ms** | 1.305 ± 0.010 s | 1.696 ± 0.012 s |
-| massive/k8s-deployment | 1.045 ± 0.013 s | 478.429 ± 9.869 ms | 42.567 ± 1.162 ms | 840.830 ± 9.892 ms | **29.815 ± 0.743 ms** |
-| medium/geojson | 489.814 ± 9.158 ms | 227.567 ± 3.456 ms | **4.323 ± 0.191 ms** | 506.912 ± 3.794 ms | 31.251 ± 0.469 ms |
-| medium/package-json | — | — | 246.849 ± 4.952 ms | — | — |
-| medium/user-profile | 434.547 ± 14.906 ms | 189.765 ± 6.961 ms | **2.385 ± 0.145 ms** | 472.736 ± 4.615 ms | 33.901 ± 0.802 ms |
-| small/config | 415.220 ± 11.103 ms | 180.450 ± 3.028 ms | **2.013 ± 0.112 ms** | 448.027 ± 5.105 ms | 27.088 ± 1.067 ms |
-| small/prettierrc | 529.605 ± 13.622 ms | 217.705 ± 2.668 ms | **4.654 ± 0.263 ms** | 523.420 ± 5.236 ms | — |
+| *startup* | 438.480 ± 11.747 ms | 182.008 ± 3.025 ms | 1.942 ± 0.290 ms † | 463.358 ± 14.792 ms | 24.119 ± 0.293 ms |
+| generated/deep-nesting | 492.835 ± 17.671 ms | 230.397 ± 7.381 ms | **6.435 ± 1.167 ms †** | 550.601 ± 14.518 ms | 78.173 ± 5.970 ms |
+| generated/large-array | 457.701 ± 11.453 ms | 204.737 ± 5.803 ms | **2.345 ± 0.258 ms †** | 478.377 ± 10.400 ms | 33.561 ± 0.950 ms |
+| generated/many-defs | 1.204 ± 0.080 s | 453.593 ± 15.375 ms | **52.753 ± 7.847 ms †** | 1.083 ± 0.330 s † | 1.117 ± 0.118 s † |
+| generated/wide-object | 1.567 ± 0.102 s | 554.008 ± 14.811 ms | **48.527 ± 4.776 ms** | 1.021 ± 0.147 s † | 1.852 ± 0.740 s † |
+| large/api-catalog | 499.216 ± 46.518 ms | 236.251 ± 9.806 ms | **3.526 ± 0.205 ms** | 548.779 ± 85.016 ms † | 46.819 ± 1.042 ms |
+| large/circleci | 1.053 ± 0.161 s † | 353.926 ± 76.661 ms † | **18.893 ± 5.351 ms †** | — | — |
+| massive/data-warehouse | 2.958 ± 0.262 s | 706.955 ± 140.909 ms † | **72.711 ± 29.191 ms †** | 1.553 ± 0.144 s | 2.111 ± 0.144 s |
+| massive/k8s-deployment | 1.201 ± 0.514 s † | 522.691 ± 19.047 ms | 88.812 ± 14.576 ms † | 1.786 ± 0.538 s † | **48.459 ± 5.107 ms †** |
+| medium/geojson | 633.803 ± 126.009 ms † | 239.122 ± 8.269 ms | **9.041 ± 2.685 ms †** | 1.146 ± 0.275 s † | 67.928 ± 28.738 ms † |
+| medium/package-json | 13.898 ± 3.748 s † | — | **268.075 ± 9.594 ms** | — | — |
+| medium/user-profile | 494.904 ± 22.867 ms | 207.479 ± 7.487 ms | **2.249 ± 0.172 ms** | 654.293 ± 142.082 ms † | 51.953 ± 16.578 ms † |
+| small/config | 451.970 ± 36.419 ms | 208.026 ± 25.818 ms † | **2.209 ± 0.351 ms †** | 473.133 ± 8.366 ms | 28.580 ± 0.483 ms |
+| small/prettierrc | 631.233 ± 50.847 ms | 243.322 ± 54.755 ms † | **4.736 ± 0.199 ms** | 570.563 ± 13.359 ms | — |
 
 ### codegen — peak RSS
 
 | Fixture | datamodel-code-generator | json-schema-to-typescript | jsonschemars | quicktype | typify |
 |---|---|---|---|---|---|
-| *startup* | 59.80 ± 0.09 MiB | 83.72 ± 0.16 MiB | 5.92 ± 0.10 MiB | 127.11 ± 0.54 MiB | 35.52 ± 0.06 MiB |
-| generated/deep-nesting | 61.91 ± 0.11 MiB | 89.51 ± 0.28 MiB | **7.48 ± 0.06 MiB** | 153.78 ± 0.50 MiB | 43.21 ± 0.08 MiB |
-| generated/large-array | 62.13 ± 0.08 MiB | 86.10 ± 0.27 MiB | **6.17 ± 0.09 MiB** | 131.39 ± 0.32 MiB | 38.66 ± 0.09 MiB |
-| generated/many-defs | 81.12 ± 0.09 MiB | 130.05 ± 1.59 MiB | **16.48 ± 0.13 MiB** | 210.41 ± 0.38 MiB | 104.29 ± 0.10 MiB |
-| generated/wide-object | 96.01 ± 0.10 MiB | 175.66 ± 3.74 MiB | **16.61 ± 0.07 MiB** | 219.09 ± 0.56 MiB | 118.71 ± 0.07 MiB |
-| large/api-catalog | 63.12 ± 0.09 MiB | 87.45 ± 0.33 MiB | **6.46 ± 0.07 MiB** | 144.00 ± 0.28 MiB | 40.27 ± 0.09 MiB |
-| large/circleci | 68.61 ± 0.07 MiB | 101.64 ± 1.88 MiB | **9.80 ± 0.12 MiB** | — | — |
-| massive/data-warehouse | 165.06 ± 0.08 MiB | 187.01 ± 4.98 MiB | **21.34 ± 0.14 MiB** | 226.21 ± 0.39 MiB | 183.85 ± 0.06 MiB |
-| massive/k8s-deployment | 84.54 ± 0.11 MiB | 134.35 ± 1.60 MiB | **14.70 ± 0.08 MiB** | 206.51 ± 0.75 MiB | 35.48 ± 0.06 MiB |
-| medium/geojson | 64.87 ± 0.08 MiB | 92.24 ± 1.00 MiB | **6.69 ± 0.12 MiB** | 144.08 ± 0.36 MiB | 38.62 ± 0.05 MiB |
-| medium/package-json | — | — | 35.41 ± 0.09 MiB | — | — |
-| medium/user-profile | 62.24 ± 0.08 MiB | 85.72 ± 0.18 MiB | **6.21 ± 0.07 MiB** | 133.46 ± 0.34 MiB | 39.04 ± 0.07 MiB |
-| small/config | 60.14 ± 0.08 MiB | 84.79 ± 0.12 MiB | **6.17 ± 0.06 MiB** | 128.66 ± 0.41 MiB | 38.50 ± 0.05 MiB |
-| small/prettierrc | 66.38 ± 0.08 MiB | 89.23 ± 0.34 MiB | **6.56 ± 0.07 MiB** | 150.21 ± 0.33 MiB | — |
+| *startup* | 61.93 ± 0.12 MiB | 83.79 ± 0.11 MiB | 6.86 ± 0.08 MiB | 127.25 ± 0.53 MiB | 35.49 ± 0.06 MiB |
+| generated/deep-nesting | 64.08 ± 0.11 MiB | 89.56 ± 0.28 MiB | **8.38 ± 0.09 MiB** | 153.77 ± 0.36 MiB | 43.48 ± 0.10 MiB |
+| generated/large-array | 63.45 ± 0.09 MiB | 85.91 ± 0.16 MiB | **6.98 ± 0.09 MiB** | 131.08 ± 0.44 MiB | 38.69 ± 0.04 MiB |
+| generated/many-defs | 83.25 ± 0.09 MiB | 130.09 ± 1.85 MiB | **16.71 ± 0.08 MiB** | 209.73 ± 0.60 MiB | 107.49 ± 0.10 MiB |
+| generated/wide-object | 98.20 ± 0.08 MiB | 177.12 ± 3.79 MiB | **16.84 ± 0.08 MiB** | 219.31 ± 2.20 MiB | 122.85 ± 0.16 MiB |
+| large/api-catalog | 64.34 ± 0.07 MiB | 87.66 ± 0.23 MiB | **7.18 ± 0.08 MiB** | 144.06 ± 0.34 MiB | 40.21 ± 0.06 MiB |
+| large/circleci | 69.76 ± 0.09 MiB | 102.49 ± 1.60 MiB | **10.64 ± 0.11 MiB** | — | — |
+| massive/data-warehouse | 166.29 ± 0.09 MiB | 184.85 ± 4.56 MiB | **21.39 ± 0.09 MiB** | 226.21 ± 0.56 MiB | 189.78 ± 0.10 MiB |
+| massive/k8s-deployment | 85.59 ± 0.16 MiB | 134.98 ± 2.47 MiB | **15.28 ± 0.08 MiB** | 206.00 ± 1.01 MiB | 35.50 ± 0.06 MiB |
+| medium/geojson | 66.15 ± 0.09 MiB | 92.14 ± 0.83 MiB | **7.52 ± 0.06 MiB** | 143.95 ± 0.35 MiB | 38.72 ± 0.11 MiB |
+| medium/package-json | 308.57 ± 0.27 MiB | — | **35.79 ± 0.11 MiB** | — | — |
+| medium/user-profile | 63.59 ± 0.07 MiB | 85.67 ± 0.15 MiB | **7.00 ± 0.08 MiB** | 133.86 ± 0.37 MiB | 39.09 ± 0.09 MiB |
+| small/config | 62.17 ± 0.06 MiB | 84.56 ± 0.26 MiB | **6.98 ± 0.07 MiB** | 128.70 ± 0.33 MiB | 38.55 ± 0.08 MiB |
+| small/prettierrc | 67.71 ± 0.25 MiB | 89.04 ± 0.45 MiB | **7.35 ± 0.10 MiB** | 150.28 ± 0.40 MiB | — |
 
 ### reverse codegen — time
 
 | Fixture | jsonschemars | pydantic | schemars | ts-json-schema-generator | zod |
 |---|---|---|---|---|---|
-| *startup* | 2.682 ± 0.199 ms | 110.578 ± 3.274 ms | 2.893 ± 0.097 ms | 1.033 ± 0.017 s | 129.839 ± 3.237 ms |
-| generated/deep-nesting | 3.192 ± 0.101 ms | 127.566 ± 2.910 ms | **2.753 ± 0.147 ms** | 1.066 ± 0.010 s | 132.747 ± 2.338 ms |
-| generated/large-array | 3.007 ± 0.179 ms | 113.289 ± 2.840 ms | **2.601 ± 0.162 ms** | 1.041 ± 0.013 s | 131.254 ± 1.786 ms |
-| generated/many-defs | 6.397 ± 0.282 ms | 385.816 ± 5.484 ms | **5.514 ± 0.278 ms** | 1.191 ± 0.013 s | 172.460 ± 2.835 ms |
-| generated/wide-object | **7.572 ± 0.304 ms** | 440.003 ± 7.008 ms | 8.642 ± 0.352 ms | 1.129 ± 0.010 s | 185.839 ± 4.450 ms |
-| large/api-catalog | 3.087 ± 0.169 ms | 151.058 ± 3.916 ms | **2.769 ± 0.132 ms** | 1.067 ± 0.013 s | — |
-| large/circleci | 3.622 ± 0.139 ms | 162.877 ± 3.813 ms | 3.512 ± 0.065 ms | — | — |
-| massive/data-warehouse | 3.527 ± 0.306 ms | 505.845 ± 8.508 ms | **2.963 ± 0.123 ms** | 1.057 ± 0.014 s | 133.632 ± 2.940 ms |
-| massive/k8s-deployment | 4.543 ± 0.254 ms | 244.815 ± 4.126 ms | 4.477 ± 0.163 ms | 1.179 ± 0.021 s | — |
-| medium/geojson | **2.954 ± 0.122 ms** | 126.985 ± 4.269 ms | — | — | — |
-| medium/package-json | 11.928 ± 0.249 ms | — | — | — | — |
-| medium/user-profile | 2.829 ± 0.140 ms | 143.764 ± 2.329 ms | 2.652 ± 0.136 ms | 1.052 ± 0.011 s | 132.045 ± 2.190 ms |
-| small/config | 2.809 ± 0.210 ms | 111.820 ± 3.789 ms | 2.550 ± 0.154 ms | 1.041 ± 0.012 s | 129.764 ± 2.773 ms |
-| small/prettierrc | 2.818 ± 0.059 ms | 133.575 ± 3.132 ms | 2.759 ± 0.087 ms | 1.070 ± 0.013 s | — |
+| *startup* | 3.187 ± 0.212 ms | 113.410 ± 4.565 ms | 2.863 ± 0.255 ms | 1.171 ± 0.307 s † | 139.880 ± 4.314 ms |
+| generated/deep-nesting | 4.507 ± 0.512 ms † | 154.244 ± 7.533 ms | 3.979 ± 0.496 ms † | 1.134 ± 0.027 s | 144.104 ± 4.548 ms |
+| generated/large-array | 3.467 ± 0.361 ms † | 138.578 ± 16.403 ms † | 3.260 ± 0.219 ms | 1.280 ± 0.156 s † | 167.581 ± 28.286 ms † |
+| generated/many-defs | 7.515 ± 0.167 ms | 396.888 ± 5.520 ms | **5.613 ± 0.170 ms** | 1.323 ± 0.201 s † | 180.742 ± 3.627 ms |
+| generated/wide-object | 9.994 ± 0.792 ms | 515.824 ± 69.399 ms † | 9.803 ± 0.475 ms | 1.176 ± 0.022 s | 211.190 ± 5.974 ms |
+| large/api-catalog | 4.169 ± 0.809 ms † | 171.745 ± 6.725 ms | 3.310 ± 0.343 ms † | 1.163 ± 0.075 s | — |
+| large/circleci | 4.646 ± 0.317 ms | 183.984 ± 10.078 ms | 4.261 ± 0.344 ms | — | — |
+| massive/data-warehouse | 3.827 ± 0.202 ms | 763.361 ± 196.029 ms † | **3.362 ± 0.197 ms** | 2.199 ± 0.341 s † | 191.255 ± 16.499 ms |
+| massive/k8s-deployment | 5.557 ± 0.251 ms | 259.299 ± 4.721 ms | 5.165 ± 0.400 ms | 1.312 ± 0.373 s † | — |
+| medium/geojson | **3.446 ± 0.184 ms** | 157.809 ± 12.362 ms | — | — | — |
+| medium/package-json | **16.310 ± 1.117 ms** | 1.522 ± 0.243 s † | — | — | — |
+| medium/user-profile | 3.570 ± 0.702 ms † | 348.695 ± 97.180 ms † | 3.110 ± 0.182 ms | 1.104 ± 0.439 s † | 289.530 ± 28.263 ms |
+| small/config | 3.493 ± 0.310 ms | 133.346 ± 6.331 ms | 3.114 ± 0.199 ms | 1.162 ± 0.016 s | 147.811 ± 2.406 ms |
+| small/prettierrc | 3.534 ± 0.134 ms | 165.887 ± 22.016 ms † | 3.490 ± 0.274 ms | 1.179 ± 0.403 s † | — |
 
 ### reverse codegen — peak RSS
 
 | Fixture | jsonschemars | pydantic | schemars | ts-json-schema-generator | zod |
 |---|---|---|---|---|---|
-| *startup* | 6.51 ± 0.10 MiB | 30.12 ± 0.04 MiB | 5.68 ± 0.07 MiB | 270.05 ± 4.14 MiB | 78.45 ± 0.37 MiB |
-| generated/deep-nesting | 7.25 ± 0.10 MiB | 30.93 ± 0.08 MiB | **5.69 ± 0.07 MiB** | 267.52 ± 3.46 MiB | 79.16 ± 0.30 MiB |
-| generated/large-array | 6.77 ± 0.06 MiB | 30.47 ± 0.05 MiB | **6.13 ± 0.08 MiB** | 269.48 ± 3.70 MiB | 78.56 ± 0.23 MiB |
-| generated/many-defs | 9.35 ± 0.10 MiB | 40.63 ± 0.08 MiB | **7.90 ± 0.07 MiB** | 279.11 ± 3.22 MiB | 103.07 ± 0.74 MiB |
-| generated/wide-object | 10.62 ± 0.11 MiB | 45.68 ± 0.08 MiB | **9.93 ± 0.07 MiB** | 271.35 ± 1.13 MiB | 98.36 ± 0.19 MiB |
-| large/api-catalog | 6.94 ± 0.07 MiB | 33.49 ± 0.06 MiB | **5.87 ± 0.09 MiB** | 268.39 ± 2.72 MiB | — |
-| large/circleci | 7.51 ± 0.07 MiB | 33.32 ± 0.09 MiB | **6.68 ± 0.10 MiB** | — | — |
-| massive/data-warehouse | 7.29 ± 0.05 MiB | 48.74 ± 0.17 MiB | **6.02 ± 0.08 MiB** | 268.56 ± 3.41 MiB | 79.00 ± 0.27 MiB |
-| massive/k8s-deployment | 8.37 ± 0.10 MiB | 36.73 ± 0.09 MiB | **7.15 ± 0.05 MiB** | 281.98 ± 2.19 MiB | — |
-| medium/geojson | **6.91 ± 0.09 MiB** | 31.08 ± 0.04 MiB | — | — | — |
-| medium/package-json | 13.93 ± 0.06 MiB | — | — | — | — |
-| medium/user-profile | 6.79 ± 0.06 MiB | 33.07 ± 0.09 MiB | **6.00 ± 0.08 MiB** | 268.41 ± 3.38 MiB | 78.59 ± 0.27 MiB |
-| small/config | 6.63 ± 0.05 MiB | 30.60 ± 0.05 MiB | **5.56 ± 0.05 MiB** | 267.91 ± 3.76 MiB | 78.50 ± 0.29 MiB |
-| small/prettierrc | 6.95 ± 0.12 MiB | 32.22 ± 0.07 MiB | **6.06 ± 0.10 MiB** | 269.39 ± 3.11 MiB | — |
+| *startup* | 7.46 ± 0.11 MiB | 30.12 ± 0.09 MiB | 5.82 ± 0.08 MiB | 265.85 ± 3.41 MiB | 78.44 ± 0.22 MiB |
+| generated/deep-nesting | 8.28 ± 0.06 MiB | 30.96 ± 0.07 MiB | **5.73 ± 0.04 MiB** | 267.85 ± 4.41 MiB | 79.24 ± 0.17 MiB |
+| generated/large-array | 7.77 ± 0.11 MiB | 30.48 ± 0.08 MiB | **6.17 ± 0.06 MiB** | 266.93 ± 3.15 MiB | 78.71 ± 0.30 MiB |
+| generated/many-defs | 10.66 ± 0.06 MiB | 40.60 ± 0.10 MiB | **8.17 ± 0.14 MiB** | 278.42 ± 3.22 MiB | 102.64 ± 0.58 MiB |
+| generated/wide-object | 11.92 ± 0.10 MiB | 45.64 ± 0.10 MiB | **10.17 ± 0.07 MiB** | 271.69 ± 4.14 MiB | 98.48 ± 0.23 MiB |
+| large/api-catalog | 7.77 ± 0.11 MiB | 33.41 ± 0.12 MiB | **6.05 ± 0.07 MiB** | 265.94 ± 3.21 MiB | — |
+| large/circleci | 8.65 ± 0.04 MiB | 33.37 ± 0.06 MiB | **6.73 ± 0.09 MiB** | — | — |
+| massive/data-warehouse | 8.05 ± 0.08 MiB | 48.77 ± 0.14 MiB | **6.05 ± 0.07 MiB** | 269.00 ± 3.17 MiB | 78.81 ± 0.28 MiB |
+| massive/k8s-deployment | 9.41 ± 0.09 MiB | 36.71 ± 0.07 MiB | **7.30 ± 0.07 MiB** | 280.68 ± 3.02 MiB | — |
+| medium/geojson | **7.80 ± 0.13 MiB** | 31.08 ± 0.05 MiB | — | — | — |
+| medium/package-json | **15.98 ± 0.09 MiB** | 97.12 ± 0.06 MiB | — | — | — |
+| medium/user-profile | 7.61 ± 0.12 MiB | 33.18 ± 0.07 MiB | **6.04 ± 0.07 MiB** | 266.79 ± 2.91 MiB | 78.63 ± 0.32 MiB |
+| small/config | 7.43 ± 0.10 MiB | 30.62 ± 0.05 MiB | **5.68 ± 0.06 MiB** | 267.74 ± 3.64 MiB | 78.55 ± 0.14 MiB |
+| small/prettierrc | 7.85 ± 0.07 MiB | 32.20 ± 0.10 MiB | **6.05 ± 0.08 MiB** | 266.76 ± 4.01 MiB | — |
 
 ### validate (valid) — time
 
 | Fixture | ajv | blaze | boon | fastjsonschema | jsonschema-cli | jsonschemars | python-jsonschema |
 |---|---|---|---|---|---|---|---|
-| *startup* | 86.151 ± 2.713 ms | 2.996 ± 0.538 ms † | 3.887 ± 0.112 ms | 28.847 ± 0.920 ms | 1.840 ± 0.242 ms † | 1.627 ± 0.072 ms | 83.890 ± 1.467 ms |
-| generated/deep-nesting | 144.418 ± 3.184 ms | 15.066 ± 1.263 ms | 6.272 ± 0.214 ms | 179.565 ± 2.587 ms | 2.350 ± 0.102 ms | **1.989 ± 0.124 ms** | 116.854 ± 5.163 ms |
-| generated/large-array | 192.101 ± 4.283 ms | 225.381 ± 13.478 ms | 148.303 ± 1.753 ms | 272.045 ± 4.125 ms | **114.321 ± 1.868 ms** | 119.240 ± 2.051 ms | 2.529 ± 0.025 s |
-| generated/many-defs | 432.223 ± 5.845 ms | 179.687 ± 7.978 ms | 49.660 ± 0.782 ms | 801.549 ± 6.988 ms | 18.054 ± 0.685 ms | 18.314 ± 0.883 ms | 833.556 ± 11.222 ms |
-| generated/wide-object | — | 92.349 ± 3.494 ms | 49.985 ± 0.648 ms | 742.544 ± 5.891 ms | 9.736 ± 0.296 ms | **7.396 ± 0.237 ms** | 619.833 ± 8.781 ms |
-| large/api-catalog | 119.326 ± 2.737 ms | 6.257 ± 0.927 ms † | 4.638 ± 0.202 ms | 53.350 ± 0.690 ms | 2.221 ± 0.067 ms | **1.784 ± 0.207 ms †** | 100.793 ± 3.122 ms |
-| large/circleci | 220.135 ± 4.868 ms | 36.432 ± 1.439 ms | 11.951 ± 0.269 ms | 661.339 ± 7.219 ms | 5.456 ± 0.277 ms | **3.685 ± 0.117 ms** | 114.928 ± 2.968 ms |
-| massive/data-warehouse | 1.124 ± 0.018 s | 451.065 ± 37.388 ms | 110.558 ± 1.715 ms | 2.622 ± 0.019 s | 17.172 ± 0.755 ms | **11.217 ± 0.488 ms** | 982.603 ± 9.556 ms |
-| massive/k8s-deployment | — | — | 22.674 ± 1.013 ms | 781.767 ± 10.505 ms | 244.612 ± 67.592 ms † | **4.629 ± 0.131 ms** | 436.468 ± 4.049 ms |
-| medium/geojson | 120.512 ± 2.513 ms | 12.520 ± 1.443 ms † | 7.396 ± 0.180 ms | 98.221 ± 1.341 ms | 3.108 ± 0.096 ms | 3.431 ± 0.622 ms † | 193.607 ± 3.280 ms |
-| medium/package-json | 1.878 ± 0.046 s | 586.308 ± 9.177 ms | 125.605 ± 2.994 ms | 1.963 ± 0.011 s | — | **16.263 ± 0.617 ms** | 104.573 ± 2.751 ms |
-| medium/user-profile | 110.113 ± 2.771 ms | 4.227 ± 0.499 ms † | 4.163 ± 0.101 ms | 36.530 ± 0.760 ms | 2.091 ± 0.157 ms | 1.805 ± 0.150 ms | 90.409 ± 2.506 ms |
-| small/config | 105.904 ± 2.192 ms | 3.348 ± 0.494 ms † | 4.050 ± 0.184 ms | 31.606 ± 0.947 ms | 1.997 ± 0.061 ms | **1.677 ± 0.068 ms** | 85.493 ± 2.201 ms |
-| small/prettierrc | 115.533 ± 2.980 ms | 7.266 ± 0.956 ms † | 4.529 ± 0.139 ms | 56.907 ± 1.332 ms | 2.060 ± 0.188 ms | 1.870 ± 0.076 ms | 87.077 ± 1.490 ms |
+| *startup* | 91.742 ± 2.772 ms | 2.973 ± 0.189 ms | 4.170 ± 0.114 ms | 28.636 ± 0.855 ms | 1.852 ± 0.210 ms † | 1.652 ± 0.072 ms | 84.193 ± 4.297 ms |
+| generated/deep-nesting | 157.985 ± 7.021 ms | 15.440 ± 1.085 ms | 6.696 ± 0.278 ms | 184.139 ± 5.730 ms | 2.667 ± 0.231 ms | 2.280 ± 0.229 ms † | 123.144 ± 5.835 ms |
+| generated/large-array | 301.786 ± 29.844 ms | 326.603 ± 26.372 ms | 209.263 ± 12.014 ms | 540.934 ± 93.992 ms † | 164.221 ± 8.875 ms | 177.896 ± 12.587 ms | 2.737 ± 0.150 s |
+| generated/many-defs | 505.864 ± 38.332 ms | 282.642 ± 55.187 ms † | 55.193 ± 2.147 ms | 879.936 ± 37.588 ms | 20.785 ± 2.091 ms † | 22.828 ± 0.741 ms | 897.628 ± 133.074 ms † |
+| generated/wide-object | — | 90.663 ± 5.133 ms | 51.526 ± 3.553 ms | 809.649 ± 119.596 ms † | 12.298 ± 1.002 ms | **9.612 ± 0.346 ms** | 667.341 ± 74.784 ms † |
+| large/api-catalog | 131.773 ± 5.810 ms | 6.828 ± 0.781 ms † | 4.787 ± 0.158 ms | 58.590 ± 12.330 ms † | 2.756 ± 0.129 ms | **2.303 ± 0.199 ms** | 143.738 ± 59.712 ms † |
+| large/circleci | 346.693 ± 45.046 ms † | 50.747 ± 5.260 ms † | 16.148 ± 3.227 ms † | 864.570 ± 98.103 ms † | 10.232 ± 3.344 ms † | 6.939 ± 0.708 ms † | 196.284 ± 18.033 ms |
+| massive/data-warehouse | 1.312 ± 0.011 s | 765.683 ± 119.166 ms † | 116.051 ± 12.931 ms † | 2.930 ± 0.316 s † | 22.201 ± 0.509 ms | **16.065 ± 0.454 ms** | 1.134 ± 0.144 s † |
+| massive/k8s-deployment | — | — | 26.269 ± 1.555 ms | 890.985 ± 155.678 ms † | 192.008 ± 29.420 ms † | **6.118 ± 0.123 ms** | 468.319 ± 16.067 ms |
+| medium/geojson | 128.676 ± 4.212 ms | 12.564 ± 0.930 ms | 7.621 ± 0.256 ms | 98.443 ± 3.676 ms | 3.425 ± 0.153 ms | **3.078 ± 0.156 ms** | 204.568 ± 12.643 ms |
+| medium/package-json | 1.864 ± 0.143 s | 598.024 ± 13.226 ms | 139.353 ± 31.554 ms † | 2.357 ± 0.657 s † | — | **21.051 ± 1.644 ms** | 119.413 ± 10.120 ms |
+| medium/user-profile | 119.738 ± 2.708 ms | 5.088 ± 0.508 ms | 4.506 ± 0.461 ms † | 55.106 ± 10.649 ms † | 2.500 ± 0.193 ms | **1.907 ± 0.190 ms** | 93.866 ± 6.210 ms |
+| small/config | 112.397 ± 1.675 ms | 3.340 ± 0.812 ms † | 4.196 ± 0.193 ms | 32.054 ± 1.043 ms | 2.244 ± 0.091 ms | **1.731 ± 0.222 ms †** | 87.491 ± 2.623 ms |
+| small/prettierrc | 225.016 ± 56.722 ms † | 7.900 ± 0.873 ms † | 4.777 ± 0.085 ms | 60.419 ± 2.218 ms | 2.623 ± 0.104 ms | **2.067 ± 0.208 ms †** | 93.901 ± 6.764 ms |
 
 ### validate (valid) — peak RSS
 
 | Fixture | ajv | blaze | boon | fastjsonschema | jsonschema-cli | jsonschemars | python-jsonschema |
 |---|---|---|---|---|---|---|---|
-| *startup* | 62.43 ± 0.15 MiB | 12.52 ± 0.13 MiB | 5.71 ± 0.10 MiB | 15.45 ± 0.07 MiB | 9.10 ± 0.36 MiB | 5.51 ± 0.09 MiB | 23.62 ± 0.09 MiB |
-| generated/deep-nesting | 72.48 ± 0.26 MiB | 19.32 ± 0.09 MiB | 6.53 ± 0.10 MiB | 74.65 ± 0.09 MiB | 9.80 ± 0.08 MiB | **5.77 ± 0.12 MiB** | 23.96 ± 0.03 MiB |
-| generated/large-array | 83.15 ± 0.22 MiB | 297.43 ± 0.11 MiB | 62.98 ± 0.14 MiB | **52.20 ± 0.06 MiB** | 72.02 ± 0.34 MiB | 67.86 ± 0.08 MiB | 58.61 ± 0.10 MiB |
-| generated/many-defs | 88.80 ± 0.60 MiB | 77.36 ± 0.10 MiB | 18.08 ± 0.11 MiB | 278.06 ± 0.07 MiB | 19.77 ± 0.33 MiB | **14.67 ± 0.10 MiB** | 26.64 ± 0.07 MiB |
-| generated/wide-object | — | 51.70 ± 0.09 MiB | 14.11 ± 0.12 MiB | 236.54 ± 0.13 MiB | 13.93 ± 0.25 MiB | **8.43 ± 0.07 MiB** | 24.94 ± 0.07 MiB |
-| large/api-catalog | 65.16 ± 0.22 MiB | 15.19 ± 0.13 MiB | 5.82 ± 0.14 MiB | 23.96 ± 0.03 MiB | 10.29 ± 0.14 MiB | 5.98 ± 0.09 MiB | 23.61 ± 0.05 MiB |
-| large/circleci | 85.35 ± 0.44 MiB | 25.94 ± 0.08 MiB | 7.97 ± 0.10 MiB | 221.02 ± 0.05 MiB | 12.05 ± 0.11 MiB | **6.86 ± 0.05 MiB** | 24.09 ± 0.06 MiB |
-| massive/data-warehouse | 155.95 ± 6.21 MiB | 265.74 ± 0.10 MiB | 21.59 ± 0.12 MiB | 808.25 ± 0.08 MiB | 18.61 ± 0.09 MiB | **10.61 ± 0.09 MiB** | 25.53 ± 0.05 MiB |
-| massive/k8s-deployment | — | — | 10.11 ± 0.10 MiB | 261.40 ± 0.06 MiB | 16.90 ± 0.16 MiB | **6.99 ± 0.09 MiB** | 24.58 ± 0.05 MiB |
-| medium/geojson | 69.45 ± 0.21 MiB | 21.63 ± 0.07 MiB | 6.66 ± 0.10 MiB | 31.92 ± 0.07 MiB | 10.44 ± 0.34 MiB | **6.36 ± 0.10 MiB** | 24.45 ± 0.07 MiB |
-| medium/package-json | 350.34 ± 1.57 MiB | 75.72 ± 0.10 MiB | 26.11 ± 0.10 MiB | 561.96 ± 0.06 MiB | — | **12.48 ± 0.09 MiB** | 26.16 ± 0.07 MiB |
-| medium/user-profile | 64.36 ± 0.24 MiB | 13.02 ± 0.08 MiB | 5.79 ± 0.14 MiB | 18.14 ± 0.04 MiB | 10.22 ± 0.29 MiB | 5.80 ± 0.10 MiB | 23.59 ± 0.05 MiB |
-| small/config | 64.23 ± 0.22 MiB | 12.83 ± 0.09 MiB | 5.71 ± 0.08 MiB | 16.32 ± 0.07 MiB | 10.20 ± 0.25 MiB | 5.81 ± 0.06 MiB | 23.59 ± 0.07 MiB |
-| small/prettierrc | 67.06 ± 0.31 MiB | 17.30 ± 0.08 MiB | 5.87 ± 0.10 MiB | 26.16 ± 0.04 MiB | 9.56 ± 0.29 MiB | 5.76 ± 0.07 MiB | 23.68 ± 0.06 MiB |
+| *startup* | 62.37 ± 0.24 MiB | 12.62 ± 0.13 MiB | 5.73 ± 0.12 MiB | 15.52 ± 0.08 MiB | 8.87 ± 0.09 MiB | 6.40 ± 0.08 MiB | 23.59 ± 0.09 MiB |
+| generated/deep-nesting | 72.57 ± 0.27 MiB | 19.52 ± 0.11 MiB | 6.52 ± 0.08 MiB | 74.66 ± 0.09 MiB | 9.37 ± 0.10 MiB | 6.65 ± 0.15 MiB | 24.01 ± 0.04 MiB |
+| generated/large-array | 83.20 ± 0.28 MiB | 297.53 ± 0.10 MiB | 62.92 ± 0.08 MiB | **52.21 ± 0.14 MiB** | 71.89 ± 0.11 MiB | 68.52 ± 0.15 MiB | 58.65 ± 0.15 MiB |
+| generated/many-defs | 88.65 ± 0.70 MiB | 77.48 ± 0.13 MiB | 18.04 ± 0.14 MiB | 278.13 ± 0.05 MiB | 19.77 ± 0.13 MiB | **15.41 ± 0.09 MiB** | 26.65 ± 0.09 MiB |
+| generated/wide-object | — | 51.73 ± 0.10 MiB | 14.18 ± 0.11 MiB | 236.50 ± 0.11 MiB | 13.62 ± 0.11 MiB | **9.38 ± 0.17 MiB** | 25.00 ± 0.09 MiB |
+| large/api-catalog | 65.31 ± 0.28 MiB | 15.29 ± 0.12 MiB | **5.96 ± 0.09 MiB** | 23.98 ± 0.04 MiB | 10.00 ± 0.11 MiB | 6.74 ± 0.11 MiB | 23.64 ± 0.05 MiB |
+| large/circleci | 85.08 ± 0.54 MiB | 26.00 ± 0.08 MiB | 8.07 ± 0.09 MiB | 220.96 ± 0.11 MiB | 11.80 ± 0.11 MiB | **7.77 ± 0.14 MiB** | 24.17 ± 0.07 MiB |
+| massive/data-warehouse | 161.87 ± 5.66 MiB | 271.77 ± 0.11 MiB | 21.66 ± 0.10 MiB | 808.25 ± 0.11 MiB | 19.23 ± 0.14 MiB | **11.59 ± 0.13 MiB** | 25.52 ± 0.07 MiB |
+| massive/k8s-deployment | — | — | 10.24 ± 0.10 MiB | 261.42 ± 0.10 MiB | 16.75 ± 0.17 MiB | **7.93 ± 0.14 MiB** | 24.57 ± 0.08 MiB |
+| medium/geojson | 69.58 ± 0.21 MiB | 21.68 ± 0.10 MiB | **6.73 ± 0.10 MiB** | 31.94 ± 0.07 MiB | 10.10 ± 0.13 MiB | 7.20 ± 0.17 MiB | 24.43 ± 0.09 MiB |
+| medium/package-json | 351.35 ± 1.66 MiB | 75.88 ± 0.07 MiB | 26.18 ± 0.12 MiB | 561.87 ± 0.15 MiB | — | **13.33 ± 0.13 MiB** | 26.20 ± 0.07 MiB |
+| medium/user-profile | 64.41 ± 0.18 MiB | 15.04 ± 0.12 MiB | **5.62 ± 0.14 MiB** | 18.15 ± 0.05 MiB | 9.95 ± 0.11 MiB | 6.81 ± 0.15 MiB | 23.64 ± 0.03 MiB |
+| small/config | 64.08 ± 0.23 MiB | 13.03 ± 0.14 MiB | **5.66 ± 0.07 MiB** | 16.40 ± 0.13 MiB | 9.95 ± 0.09 MiB | 6.71 ± 0.08 MiB | 23.63 ± 0.10 MiB |
+| small/prettierrc | 67.48 ± 0.42 MiB | 17.32 ± 0.10 MiB | **5.90 ± 0.09 MiB** | 26.22 ± 0.05 MiB | 9.24 ± 0.14 MiB | 6.63 ± 0.09 MiB | 23.73 ± 0.07 MiB |
 
 ### validate (invalid) — time
 
 | Fixture | ajv | blaze | boon | fastjsonschema | jsonschema-cli | jsonschemars | python-jsonschema |
 |---|---|---|---|---|---|---|---|
-| *startup* | 87.894 ± 2.150 ms | 3.084 ± 0.703 ms † | 3.953 ± 0.200 ms | 28.306 ± 0.527 ms | 1.652 ± 0.043 ms | 1.787 ± 0.163 ms | 83.937 ± 2.731 ms |
-| generated/deep-nesting | 144.879 ± 2.909 ms | 35.172 ± 1.403 ms | 6.404 ± 0.171 ms | 179.408 ± 2.619 ms | 2.399 ± 0.178 ms | **2.020 ± 0.042 ms** | 116.059 ± 2.590 ms |
-| generated/large-array | 194.392 ± 8.006 ms | 285.189 ± 23.813 ms | 149.602 ± 1.887 ms | 272.901 ± 4.124 ms | **114.484 ± 2.097 ms** | 119.043 ± 1.646 ms | 2.571 ± 0.027 s |
-| generated/many-defs | 432.988 ± 5.157 ms | 182.034 ± 5.473 ms | 50.447 ± 5.717 ms † | 800.507 ± 8.052 ms | 18.377 ± 0.753 ms | 17.887 ± 1.115 ms | 838.264 ± 5.448 ms |
-| generated/wide-object | — | 90.367 ± 1.771 ms | 50.252 ± 1.305 ms | 730.844 ± 7.149 ms | 9.870 ± 0.454 ms | **7.722 ± 0.592 ms** | 617.722 ± 8.822 ms |
-| large/api-catalog | 117.072 ± 1.922 ms | 6.590 ± 0.737 ms † | 4.593 ± 0.393 ms | 53.519 ± 1.124 ms | 2.367 ± 0.153 ms | **1.829 ± 0.203 ms †** | 98.143 ± 3.422 ms |
-| large/circleci | 214.880 ± 4.755 ms | 36.330 ± 1.786 ms | 11.948 ± 0.303 ms | 657.650 ± 8.263 ms | 5.207 ± 0.111 ms | **3.917 ± 0.282 ms** | 113.998 ± 3.042 ms |
-| massive/data-warehouse | 1.057 ± 0.014 s | 421.133 ± 9.971 ms | 114.002 ± 2.185 ms | 2.625 ± 0.016 s | 17.906 ± 1.220 ms | **11.064 ± 0.381 ms** | 991.187 ± 12.121 ms |
-| massive/k8s-deployment | — | — | 22.703 ± 0.665 ms | 779.552 ± 9.121 ms | 285.740 ± 126.804 ms † | **4.667 ± 0.172 ms** | 436.463 ± 5.865 ms |
-| medium/geojson | 119.789 ± 2.494 ms | 12.899 ± 1.511 ms † | 7.496 ± 0.173 ms | 69.874 ± 1.017 ms | 3.411 ± 0.212 ms | 3.153 ± 0.178 ms | 193.733 ± 4.014 ms |
-| medium/package-json | 1.847 ± 0.030 s | 580.634 ± 11.142 ms | 125.147 ± 2.328 ms | 1.960 ± 0.020 s | — | **17.068 ± 1.147 ms** | 105.593 ± 2.829 ms |
-| medium/user-profile | 111.072 ± 3.579 ms | 4.227 ± 0.115 ms | 4.176 ± 0.228 ms | 36.844 ± 1.229 ms | 2.157 ± 0.107 ms | **1.898 ± 0.075 ms** | 88.970 ± 1.885 ms |
-| small/config | 105.592 ± 1.418 ms | 3.939 ± 0.206 ms | 4.119 ± 0.125 ms | 31.044 ± 0.845 ms | 1.972 ± 0.093 ms | **1.725 ± 0.085 ms** | 86.937 ± 3.059 ms |
-| small/prettierrc | 113.900 ± 1.922 ms | 8.193 ± 1.453 ms † | 4.524 ± 0.172 ms | 56.518 ± 0.896 ms | 2.070 ± 0.089 ms | 1.938 ± 0.117 ms | 86.605 ± 2.993 ms |
+| *startup* | 92.870 ± 5.174 ms | 3.065 ± 0.583 ms † | 4.084 ± 0.116 ms | 29.136 ± 1.090 ms | 1.998 ± 0.171 ms | 1.737 ± 0.144 ms | 87.523 ± 3.947 ms |
+| generated/deep-nesting | 164.057 ± 6.973 ms | 23.598 ± 0.388 ms | 7.115 ± 0.370 ms | 276.260 ± 43.892 ms † | 2.771 ± 0.174 ms | **2.316 ± 0.164 ms** | 119.244 ± 3.603 ms |
+| generated/large-array | 297.265 ± 26.015 ms | 429.709 ± 39.117 ms | 201.170 ± 12.936 ms | 490.744 ± 159.959 ms † | 164.697 ± 11.975 ms | 155.321 ± 12.555 ms | 4.189 ± 0.528 s † |
+| generated/many-defs | 601.355 ± 307.177 ms † | 206.162 ± 48.730 ms † | 53.944 ± 4.314 ms | 853.231 ± 117.958 ms † | 21.239 ± 1.502 ms | 23.159 ± 1.251 ms | 943.206 ± 83.638 ms |
+| generated/wide-object | — | 102.831 ± 21.033 ms † | 49.786 ± 0.950 ms | 817.838 ± 45.855 ms | 11.266 ± 0.467 ms | **9.574 ± 0.395 ms** | 707.542 ± 134.186 ms † |
+| large/api-catalog | 174.133 ± 22.880 ms † | 7.139 ± 0.463 ms | 5.003 ± 0.219 ms | 84.987 ± 22.349 ms † | 2.874 ± 0.124 ms | **2.146 ± 0.104 ms** | 111.055 ± 5.090 ms |
+| large/circleci | 335.133 ± 20.682 ms | 53.052 ± 6.778 ms † | 13.459 ± 1.572 ms † | 708.547 ± 33.218 ms | 8.288 ± 1.655 ms † | 6.873 ± 1.084 ms † | 187.125 ± 18.630 ms |
+| massive/data-warehouse | 1.272 ± 0.049 s | 400.591 ± 32.869 ms | 120.049 ± 4.384 ms | 2.993 ± 0.196 s | 23.154 ± 1.338 ms | **15.677 ± 0.722 ms** | 1.122 ± 0.073 s |
+| massive/k8s-deployment | — | — | 26.261 ± 0.764 ms | 879.222 ± 66.607 ms | 191.169 ± 647.684 ms † | **6.119 ± 0.436 ms** | 488.772 ± 20.817 ms |
+| medium/geojson | 124.609 ± 4.339 ms | 12.881 ± 4.019 ms † | 7.758 ± 0.420 ms | 70.385 ± 2.459 ms | 3.712 ± 0.218 ms | **3.268 ± 0.168 ms** | 222.342 ± 10.106 ms |
+| medium/package-json | 2.020 ± 0.071 s | 594.582 ± 16.552 ms | 212.252 ± 56.236 ms † | 2.118 ± 0.303 s † | — | **42.908 ± 8.033 ms †** | 117.810 ± 11.883 ms † |
+| medium/user-profile | 118.783 ± 4.816 ms | 4.887 ± 0.954 ms † | 4.345 ± 0.293 ms | 49.955 ± 6.388 ms † | 2.526 ± 0.299 ms † | **1.930 ± 0.179 ms** | 102.932 ± 13.267 ms † |
+| small/config | 112.887 ± 2.405 ms | 3.426 ± 0.498 ms † | 4.063 ± 0.127 ms | 35.640 ± 3.332 ms | 2.337 ± 0.154 ms | **1.837 ± 0.194 ms †** | 86.732 ± 2.474 ms |
+| small/prettierrc | 124.968 ± 3.910 ms | 7.635 ± 1.236 ms † | 6.177 ± 3.743 ms † | 65.113 ± 13.120 ms † | 2.671 ± 0.221 ms | **2.158 ± 0.165 ms** | 97.124 ± 7.014 ms |
 
 ### validate (invalid) — peak RSS
 
 | Fixture | ajv | blaze | boon | fastjsonschema | jsonschema-cli | jsonschemars | python-jsonschema |
 |---|---|---|---|---|---|---|---|
-| *startup* | 62.32 ± 0.19 MiB | 13.26 ± 0.13 MiB | 5.69 ± 0.12 MiB | 15.52 ± 0.08 MiB | 9.48 ± 0.27 MiB | 5.54 ± 0.05 MiB | 23.59 ± 0.04 MiB |
-| generated/deep-nesting | 72.62 ± 0.18 MiB | 19.95 ± 0.09 MiB | 6.46 ± 0.10 MiB | 74.65 ± 0.08 MiB | 10.30 ± 0.10 MiB | **5.79 ± 0.06 MiB** | 24.05 ± 0.06 MiB |
-| generated/large-array | 83.47 ± 0.28 MiB | 360.11 ± 0.11 MiB | 62.98 ± 0.13 MiB | **52.26 ± 0.06 MiB** | 72.03 ± 0.08 MiB | 67.86 ± 0.08 MiB | 58.64 ± 0.09 MiB |
-| generated/many-defs | 89.64 ± 0.66 MiB | 78.09 ± 0.11 MiB | 18.09 ± 0.12 MiB | 278.11 ± 0.08 MiB | 20.30 ± 0.14 MiB | **14.55 ± 0.11 MiB** | 26.64 ± 0.06 MiB |
-| generated/wide-object | — | 52.08 ± 0.11 MiB | 14.07 ± 0.11 MiB | 236.59 ± 0.12 MiB | 14.44 ± 0.36 MiB | **8.55 ± 0.07 MiB** | 25.07 ± 0.08 MiB |
-| large/api-catalog | 65.17 ± 0.24 MiB | 15.78 ± 0.13 MiB | **5.87 ± 0.05 MiB** | 23.93 ± 0.07 MiB | 10.57 ± 0.31 MiB | 6.09 ± 0.11 MiB | 23.71 ± 0.03 MiB |
-| large/circleci | 85.12 ± 0.25 MiB | 26.41 ± 0.08 MiB | 8.05 ± 0.12 MiB | 221.02 ± 0.05 MiB | 12.31 ± 0.12 MiB | **6.88 ± 0.06 MiB** | 24.09 ± 0.06 MiB |
-| massive/data-warehouse | 142.61 ± 4.39 MiB | 58.36 ± 0.09 MiB | 21.27 ± 0.10 MiB | 808.23 ± 0.07 MiB | 18.87 ± 0.31 MiB | **10.45 ± 0.05 MiB** | 25.84 ± 0.05 MiB |
-| massive/k8s-deployment | — | — | 10.10 ± 0.10 MiB | 261.39 ± 0.11 MiB | 17.08 ± 0.15 MiB | **7.07 ± 0.08 MiB** | 24.59 ± 0.04 MiB |
-| medium/geojson | 69.02 ± 0.22 MiB | 24.28 ± 0.10 MiB | 6.71 ± 0.10 MiB | 31.93 ± 0.06 MiB | 10.77 ± 0.12 MiB | 6.55 ± 0.07 MiB | 24.50 ± 0.12 MiB |
-| medium/package-json | 351.05 ± 2.03 MiB | 76.30 ± 0.10 MiB | 26.09 ± 0.09 MiB | 561.97 ± 0.12 MiB | — | **12.48 ± 0.08 MiB** | 26.18 ± 0.04 MiB |
-| medium/user-profile | 64.41 ± 0.20 MiB | 13.68 ± 0.12 MiB | 5.79 ± 0.10 MiB | 18.14 ± 0.04 MiB | 10.59 ± 0.12 MiB | 5.92 ± 0.08 MiB | 23.68 ± 0.06 MiB |
-| small/config | 64.19 ± 0.24 MiB | 13.54 ± 0.09 MiB | **5.52 ± 0.09 MiB** | 16.27 ± 0.08 MiB | 10.55 ± 0.15 MiB | 5.91 ± 0.07 MiB | 23.69 ± 0.08 MiB |
-| small/prettierrc | 67.05 ± 0.19 MiB | 17.80 ± 0.09 MiB | 5.86 ± 0.06 MiB | 26.22 ± 0.06 MiB | 9.95 ± 0.39 MiB | 5.88 ± 0.09 MiB | 23.71 ± 0.04 MiB |
+| *startup* | 62.38 ± 0.22 MiB | 13.38 ± 0.11 MiB | 5.66 ± 0.11 MiB | 15.52 ± 0.07 MiB | 9.28 ± 0.11 MiB | 6.30 ± 0.14 MiB | 23.62 ± 0.05 MiB |
+| generated/deep-nesting | 72.54 ± 0.24 MiB | 20.06 ± 0.15 MiB | 6.51 ± 0.06 MiB | 74.60 ± 0.07 MiB | 9.87 ± 0.18 MiB | 6.61 ± 0.13 MiB | 24.11 ± 0.04 MiB |
+| generated/large-array | 83.18 ± 0.26 MiB | 360.22 ± 0.12 MiB | 62.96 ± 0.13 MiB | **52.23 ± 0.12 MiB** | 71.79 ± 0.13 MiB | 68.35 ± 0.18 MiB | 58.61 ± 0.09 MiB |
+| generated/many-defs | 89.57 ± 0.89 MiB | 78.14 ± 0.13 MiB | 18.04 ± 0.07 MiB | 278.12 ± 0.10 MiB | 20.11 ± 0.08 MiB | **15.48 ± 0.09 MiB** | 26.64 ± 0.06 MiB |
+| generated/wide-object | — | 52.24 ± 0.07 MiB | 14.07 ± 0.08 MiB | 236.51 ± 0.31 MiB | 13.94 ± 0.12 MiB | **9.51 ± 0.12 MiB** | 24.99 ± 0.07 MiB |
+| large/api-catalog | 65.26 ± 0.24 MiB | 15.97 ± 0.10 MiB | **5.91 ± 0.08 MiB** | 23.98 ± 0.06 MiB | 10.31 ± 0.08 MiB | 6.88 ± 0.10 MiB | 23.77 ± 0.03 MiB |
+| large/circleci | 84.91 ± 0.45 MiB | 26.54 ± 0.12 MiB | 8.05 ± 0.06 MiB | 220.96 ± 0.09 MiB | 12.05 ± 0.13 MiB | **7.66 ± 0.09 MiB** | 24.12 ± 0.09 MiB |
+| massive/data-warehouse | 142.92 ± 4.19 MiB | 50.41 ± 0.11 MiB | 21.40 ± 0.09 MiB | 808.18 ± 0.10 MiB | 19.27 ± 0.14 MiB | **11.37 ± 0.13 MiB** | 25.86 ± 0.07 MiB |
+| massive/k8s-deployment | — | — | 10.23 ± 0.10 MiB | 261.48 ± 0.12 MiB | 16.91 ± 0.23 MiB | **8.05 ± 0.18 MiB** | 24.58 ± 0.08 MiB |
+| medium/geojson | 69.12 ± 0.34 MiB | 24.39 ± 0.08 MiB | **6.73 ± 0.08 MiB** | 31.92 ± 0.07 MiB | 10.44 ± 0.11 MiB | 7.38 ± 0.13 MiB | 24.52 ± 0.07 MiB |
+| medium/package-json | 350.61 ± 2.33 MiB | 76.46 ± 0.16 MiB | 26.10 ± 0.11 MiB | 562.04 ± 0.18 MiB | — | **13.40 ± 0.14 MiB** | 26.24 ± 0.05 MiB |
+| medium/user-profile | 64.31 ± 0.25 MiB | 15.74 ± 0.09 MiB | **5.80 ± 0.14 MiB** | 18.16 ± 0.09 MiB | 10.27 ± 0.10 MiB | 6.78 ± 0.13 MiB | 23.71 ± 0.07 MiB |
+| small/config | 64.29 ± 0.19 MiB | 13.67 ± 0.09 MiB | **5.79 ± 0.08 MiB** | 16.29 ± 0.08 MiB | 10.25 ± 0.12 MiB | 6.82 ± 0.14 MiB | 23.68 ± 0.08 MiB |
+| small/prettierrc | 67.04 ± 0.24 MiB | 17.82 ± 0.09 MiB | **6.00 ± 0.10 MiB** | 26.24 ± 0.04 MiB | 9.54 ± 0.13 MiB | 6.68 ± 0.07 MiB | 23.70 ± 0.09 MiB |
 
 ## Compatibility
 
-712 of 752 attempted cells pass. Rows with at least one failure (N/A: no entry, because the tool does not offer the operation in that tier or has no case for it; neither attempted nor counted):
+714 of 752 attempted cells pass. Rows with at least one failure (N/A: no entry, because the tool does not offer the operation in that tier or has no case for it; neither attempted nor counted):
 
 | Tier | Operation | Fixture | ajv | blaze | boon | corvus-json-schema | datamodel-code-generator | fastjsonschema | json-schema-to-typescript | jsonschema | jsonschema-cli | jsonschema-macros | jsonschema-valid | jsonschema_code_generator | jsonschemars | pydantic | python-jsonschema | quicktype | schemafy | schemars | ts-json-schema-generator | typify | valico | zod |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -637,13 +637,13 @@ Two tiers, lower is better everywhere. **In-process**: every tool is linked as a
 | in-process | validate (valid) | medium/package-json | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | N/A | pass | FAIL: cannot load the fixture's resource documents | N/A | pass | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | N/A |
 | in-process | validate (invalid) | medium/package-json | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | N/A | pass | FAIL: cannot load the fixture's resource documents | N/A | pass | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | N/A |
 | CLI | codegen | large/circleci | N/A | N/A | N/A | N/A | pass | N/A | pass | N/A | N/A | N/A | N/A | N/A | pass | N/A | N/A | FAIL: exit 1: Error: Internal error: We have additional properties but want to make a class. | N/A | N/A | N/A | FAIL: exit 101: not implemented: if/then/else schemas are not supported: { | N/A | N/A |
-| CLI | codegen | medium/package-json | N/A | N/A | N/A | N/A | FAIL: cannot load the fixture's resource documents | N/A | FAIL: cannot load the fixture's resource documents | N/A | N/A | N/A | N/A | N/A | pass | N/A | N/A | FAIL: exit 1: Error: Trying to make an empty union - do you have an impossible type in your schema?. | N/A | N/A | N/A | FAIL: cannot load the fixture's resource documents | N/A | N/A |
+| CLI | codegen | medium/package-json | N/A | N/A | N/A | N/A | pass | N/A | FAIL: cannot load the fixture's resource documents | N/A | N/A | N/A | N/A | N/A | pass | N/A | N/A | FAIL: exit 1: Error: Trying to make an empty union - do you have an impossible type in your schema?. | N/A | N/A | N/A | FAIL: cannot load the fixture's resource documents | N/A | N/A |
 | CLI | codegen | small/prettierrc | N/A | N/A | N/A | N/A | pass | N/A | pass | N/A | N/A | N/A | N/A | N/A | pass | N/A | N/A | pass | N/A | N/A | N/A | FAIL: exit 1: value does not conform to the given schema | N/A | N/A |
 | CLI | reverse codegen | large/api-catalog | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | pass | N/A | N/A | FAIL: exit 2: zod_schema: error: Date cannot be represented in JSON Schema |
 | CLI | reverse codegen | large/circleci | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | FAIL: model generation failed: quicktype's TypeScript does not type-check: error TS2411: Property 'add_ssh_keys' of type 'AddSSHKeysUnion' is not assignable to 'strin | N/A | N/A | FAIL: model generation failed: Error: Internal error: We have additional properties but want to make a class. |
 | CLI | reverse codegen | massive/k8s-deployment | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | pass | N/A | N/A | FAIL: exit 2: zod_schema: error: Date cannot be represented in JSON Schema |
 | CLI | reverse codegen | medium/geojson | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | FAIL: emitted schema rejects valid instance collection.json | FAIL: emitted schema rejects valid instance collection.json | N/A | N/A | FAIL: emitted schema rejects valid instance collection.json |
-| CLI | reverse codegen | medium/package-json | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | FAIL: cannot load the fixture's resource documents | N/A | N/A | N/A | FAIL: emitted schema is not a schema our validator accepts: schema error: $ref "#/$defs/ExtensionsAnyOf" at /$defs/AvaConfigSchema/properties/extensions/anyOf/0 ("htt | FAIL: model generation failed: Error: Trying to make an empty union - do you have an impossible type in your schema?. | N/A | N/A | FAIL: model generation failed: Error: Trying to make an empty union - do you have an impossible type in your schema?. |
+| CLI | reverse codegen | medium/package-json | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | FAIL: emitted schema is not a schema our validator accepts: schema error: $ref "#/$defs/ExtensionsAnyOf" at /$defs/AvaConfigSchema/properties/extensions/anyOf/0 ("htt | FAIL: model generation failed: Error: Trying to make an empty union - do you have an impossible type in your schema?. | N/A | N/A | FAIL: model generation failed: Error: Trying to make an empty union - do you have an impossible type in your schema?. |
 | CLI | reverse codegen | small/prettierrc | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | pass | pass | N/A | N/A | N/A | pass | pass | N/A | N/A | FAIL: model generation failed: quicktype emitted no root schema (RootSchema) |
 | CLI | validate (valid) | generated/wide-object | FAIL: rejected valid instance (exit 1): RangeError: Maximum call stack size exceeded | pass | pass | N/A | N/A | pass | N/A | N/A | pass | N/A | N/A | N/A | pass | N/A | pass | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 | CLI | validate (valid) | massive/k8s-deployment | FAIL: rejected valid instance (exit 2): ajv_validate: unsupported $schema http://json-schema.org/schema# | FAIL: rejected valid instance (exit 4): error: Could not resolve the metaschema of the schema | pass | N/A | N/A | pass | N/A | N/A | pass | N/A | N/A | N/A | pass | N/A | pass | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
@@ -660,70 +660,70 @@ Our codegen's output per fixture (`jsonschemars generate rust`), against the sch
 
 | Fixture | Schema lines | Lines | × schema | KiB | × schema | Structs | Newtypes | Enums | Aliases |
 |---|---|---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 801 | 515 | 0.6× | 41.3 | 0.6× | 40 | 2 | 0 | 0 |
-| generated/large-array | 95 | 133 | 1.4× | 5.5 | 2.9× | 3 | 7 | 1 | 0 |
-| generated/many-defs | 13143 | 5914 | 0.4× | 314.1 | 1.2× | 452 | 2 | 0 | 0 |
-| generated/wide-object | 11838 | 7344 | 0.6× | 417.5 | 2.0× | 1 | 486 | 5 | 0 |
-| large/api-catalog | 304 | 375 | 1.2× | 16.8 | 2.9× | 8 | 15 | 7 | 0 |
-| large/circleci | 3077 | 1530 | 0.5× | 88.3 | 0.5× | 44 | 10 | 41 | 0 |
-| massive/data-warehouse | 24169 | 1044 | 0.0× | 290.7 | 0.6× | 5 | 13 | 7 | 0 |
-| massive/k8s-deployment | 8676 | 2647 | 0.3× | 321.7 | 0.7× | 98 | 1 | 3 | 0 |
-| medium/geojson | 531 | 337 | 0.6× | 18.3 | 1.1× | 9 | 0 | 12 | 0 |
-| medium/package-json | 23997 | 24589 | 1.0× | 2264.9 | 3.1× | 130 | 16 | 556 | 0 |
-| medium/user-profile | 118 | 170 | 1.4× | 7.3 | 3.4× | 3 | 9 | 2 | 0 |
-| small/config | 41 | 76 | 1.9× | 2.9 | 4.0× | 1 | 3 | 1 | 0 |
-| small/prettierrc | 533 | 748 | 1.4× | 33.0 | 2.5× | 4 | 0 | 14 | 0 |
+| generated/deep-nesting | 801 | 516 | 0.6× | 40.4 | 0.5× | 40 | 2 | 0 | 0 |
+| generated/large-array | 95 | 134 | 1.4× | 5.3 | 2.8× | 3 | 7 | 1 | 0 |
+| generated/many-defs | 13143 | 5915 | 0.5× | 304.4 | 1.2× | 452 | 2 | 0 | 0 |
+| generated/wide-object | 11838 | 7345 | 0.6× | 407.0 | 2.0× | 1 | 486 | 5 | 0 |
+| large/api-catalog | 304 | 376 | 1.2× | 16.3 | 2.8× | 8 | 15 | 7 | 0 |
+| large/circleci | 3077 | 1531 | 0.5× | 86.5 | 0.5× | 44 | 10 | 41 | 0 |
+| massive/data-warehouse | 24169 | 1045 | 0.0× | 290.3 | 0.6× | 5 | 13 | 7 | 0 |
+| massive/k8s-deployment | 8676 | 2648 | 0.3× | 319.6 | 0.7× | 98 | 1 | 3 | 0 |
+| medium/geojson | 531 | 338 | 0.6× | 18.1 | 1.1× | 9 | 0 | 12 | 0 |
+| medium/package-json | 23997 | 24596 | 1.0× | 2252.0 | 3.1× | 130 | 16 | 556 | 0 |
+| medium/user-profile | 118 | 171 | 1.4× | 7.1 | 3.3× | 3 | 9 | 2 | 0 |
+| small/config | 41 | 77 | 1.9× | 2.9 | 3.9× | 1 | 3 | 1 | 0 |
+| small/prettierrc | 533 | 749 | 1.4× | 32.9 | 2.5× | 4 | 0 | 14 | 0 |
 
 ### Lines (KiB) by category, default settings
 
 | Fixture | Type definitions | Serde impls | Validation impls | Inherent impls | Embedded schema | Docs | Attributes | Other |
 |---|---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 241 (7.2) | 0 (0.0) | 42 (2.7) | 0 (0.0) | 54 (25.2) | 1 (0.1) | 87 (6.0) | 90 (0.2) |
-| generated/large-array | 34 (0.8) | 0 (0.0) | 11 (0.8) | 0 (0.0) | 23 (1.7) | 1 (0.1) | 34 (2.0) | 30 (0.1) |
-| generated/many-defs | 3168 (77.9) | 0 (0.0) | 454 (28.3) | 0 (0.0) | 466 (143.3) | 1 (0.1) | 911 (63.5) | 914 (1.0) |
-| generated/wide-object | 2519 (80.0) | 0 (0.0) | 492 (39.7) | 0 (0.0) | 504 (143.9) | 1 (0.1) | 2828 (152.5) | 1000 (1.3) |
-| large/api-catalog | 118 (2.5) | 0 (0.0) | 30 (2.2) | 0 (0.0) | 42 (4.9) | 2 (0.3) | 104 (6.5) | 79 (0.4) |
-| large/circleci | 481 (12.3) | 150 (9.5) | 95 (6.7) | 13 (0.4) | 142 (36.2) | 4 (0.3) | 393 (22.3) | 252 (0.8) |
-| massive/data-warehouse | 351 (8.6) | 222 (18.7) | 25 (1.8) | 0 (0.0) | 256 (254.5) | 2 (0.3) | 120 (6.4) | 68 (0.3) |
-| massive/k8s-deployment | 664 (27.4) | 15 (0.7) | 102 (7.0) | 0 (0.0) | 118 (69.7) | 606 (95.1) | 927 (121.5) | 215 (0.3) |
-| medium/geojson | 104 (3.0) | 21 (1.6) | 21 (1.6) | 0 (0.0) | 41 (7.0) | 1 (0.1) | 80 (4.5) | 69 (0.6) |
-| medium/package-json | 6181 (262.2) | 2263 (163.4) | 695 (58.6) | 308 (9.7) | 1359 (789.0) | 4501 (321.1) | 6699 (631.5) | 2583 (29.4) |
-| medium/user-profile | 42 (0.9) | 0 (0.0) | 14 (1.0) | 0 (0.0) | 26 (2.1) | 2 (0.1) | 49 (3.0) | 37 (0.2) |
-| small/config | 17 (0.3) | 0 (0.0) | 5 (0.3) | 0 (0.0) | 17 (0.9) | 2 (0.1) | 18 (1.1) | 17 (0.1) |
-| small/prettierrc | 159 (4.0) | 16 (1.2) | 17 (1.2) | 100 (3.3) | 60 (6.4) | 112 (7.1) | 187 (9.1) | 97 (0.6) |
+| generated/deep-nesting | 241 (7.2) | 0 (0.0) | 42 (2.7) | 0 (0.0) | 54 (25.2) | 1 (0.1) | 87 (5.1) | 91 (0.2) |
+| generated/large-array | 34 (0.8) | 0 (0.0) | 11 (0.8) | 0 (0.0) | 23 (1.7) | 1 (0.1) | 34 (1.8) | 31 (0.2) |
+| generated/many-defs | 3168 (77.9) | 0 (0.0) | 454 (28.3) | 0 (0.0) | 466 (143.3) | 1 (0.1) | 911 (53.8) | 915 (1.0) |
+| generated/wide-object | 2519 (80.0) | 0 (0.0) | 492 (39.7) | 0 (0.0) | 504 (143.9) | 1 (0.1) | 2828 (142.1) | 1001 (1.3) |
+| large/api-catalog | 118 (2.5) | 0 (0.0) | 30 (2.2) | 0 (0.0) | 42 (4.9) | 2 (0.3) | 104 (6.0) | 80 (0.4) |
+| large/circleci | 481 (12.3) | 150 (9.4) | 95 (6.7) | 13 (0.4) | 142 (36.2) | 4 (0.3) | 393 (20.4) | 253 (0.8) |
+| massive/data-warehouse | 351 (8.6) | 222 (18.7) | 25 (1.8) | 0 (0.0) | 256 (254.5) | 2 (0.3) | 120 (6.0) | 69 (0.4) |
+| massive/k8s-deployment | 664 (27.4) | 15 (0.7) | 102 (7.0) | 0 (0.0) | 118 (69.7) | 606 (95.1) | 927 (119.3) | 216 (0.4) |
+| medium/geojson | 104 (3.0) | 21 (1.6) | 21 (1.6) | 0 (0.0) | 41 (7.0) | 1 (0.1) | 80 (4.2) | 70 (0.7) |
+| medium/package-json | 6181 (262.0) | 2263 (163.3) | 695 (58.6) | 308 (9.7) | 1359 (789.0) | 4501 (321.1) | 6699 (618.7) | 2590 (29.7) |
+| medium/user-profile | 42 (0.9) | 0 (0.0) | 14 (1.0) | 0 (0.0) | 26 (2.1) | 2 (0.1) | 49 (2.7) | 38 (0.2) |
+| small/config | 17 (0.3) | 0 (0.0) | 5 (0.3) | 0 (0.0) | 17 (0.9) | 2 (0.1) | 18 (1.0) | 18 (0.1) |
+| small/prettierrc | 159 (4.0) | 16 (1.2) | 17 (1.2) | 100 (3.3) | 60 (6.4) | 112 (7.1) | 187 (8.9) | 98 (0.7) |
 
 ### Size, no constrained newtypes settings
 
 | Fixture | Schema lines | Lines | × schema | KiB | × schema | Structs | Newtypes | Enums | Aliases |
 |---|---|---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 801 | 579 | 0.7× | 44.9 | 0.6× | 40 | 0 | 0 | 0 |
-| generated/large-array | 95 | 83 | 0.9× | 3.5 | 1.9× | 3 | 0 | 1 | 0 |
-| generated/many-defs | 13143 | 6800 | 0.5× | 367.6 | 1.5× | 452 | 0 | 0 | 0 |
-| generated/wide-object | 11838 | 3916 | 0.3× | 293.5 | 1.4× | 1 | 0 | 5 | 0 |
-| large/api-catalog | 304 | 266 | 0.9× | 12.5 | 2.2× | 8 | 0 | 7 | 0 |
-| large/circleci | 3077 | 1456 | 0.5× | 84.8 | 0.4× | 44 | 0 | 41 | 0 |
-| massive/data-warehouse | 24169 | 952 | 0.0× | 287.1 | 0.6× | 5 | 0 | 7 | 0 |
-| massive/k8s-deployment | 8676 | 2639 | 0.3× | 321.1 | 0.7× | 98 | 0 | 3 | 0 |
-| medium/geojson | 531 | 337 | 0.6× | 18.3 | 1.1× | 9 | 0 | 12 | 0 |
-| medium/package-json | 23997 | 24460 | 1.0× | 2256.3 | 3.1× | 130 | 0 | 556 | 0 |
-| medium/user-profile | 118 | 106 | 0.9× | 5.0 | 2.3× | 3 | 0 | 2 | 0 |
-| small/config | 41 | 54 | 1.3× | 2.2 | 3.0× | 1 | 0 | 1 | 0 |
-| small/prettierrc | 533 | 748 | 1.4× | 33.0 | 2.5× | 4 | 0 | 14 | 0 |
+| generated/deep-nesting | 801 | 580 | 0.7× | 44.1 | 0.6× | 40 | 0 | 0 | 0 |
+| generated/large-array | 95 | 84 | 0.9× | 3.5 | 1.9× | 3 | 0 | 1 | 0 |
+| generated/many-defs | 13143 | 6801 | 0.5× | 357.9 | 1.4× | 452 | 0 | 0 | 0 |
+| generated/wide-object | 11838 | 3917 | 0.3× | 293.5 | 1.4× | 1 | 0 | 5 | 0 |
+| large/api-catalog | 304 | 267 | 0.9× | 12.3 | 2.1× | 8 | 0 | 7 | 0 |
+| large/circleci | 3077 | 1457 | 0.5× | 83.1 | 0.4× | 44 | 0 | 41 | 0 |
+| massive/data-warehouse | 24169 | 953 | 0.0× | 287.0 | 0.6× | 5 | 0 | 7 | 0 |
+| massive/k8s-deployment | 8676 | 2640 | 0.3× | 319.0 | 0.7× | 98 | 0 | 3 | 0 |
+| medium/geojson | 531 | 338 | 0.6× | 18.1 | 1.1× | 9 | 0 | 12 | 0 |
+| medium/package-json | 23997 | 24467 | 1.0× | 2243.7 | 3.1× | 130 | 0 | 556 | 0 |
+| medium/user-profile | 118 | 107 | 0.9× | 4.9 | 2.3× | 3 | 0 | 2 | 0 |
+| small/config | 41 | 55 | 1.3× | 2.2 | 3.0× | 1 | 0 | 1 | 0 |
+| small/prettierrc | 533 | 749 | 1.4× | 32.9 | 2.5× | 4 | 0 | 14 | 0 |
 
 ### Lines (KiB) by category, no constrained newtypes settings
 
 | Fixture | Type definitions | Serde impls | Validation impls | Inherent impls | Embedded schema | Docs | Attributes | Other |
 |---|---|---|---|---|---|---|---|---|
-| generated/deep-nesting | 239 (6.6) | 0 (0.0) | 40 (2.5) | 0 (0.0) | 52 (25.2) | 1 (0.1) | 161 (10.5) | 86 (0.1) |
-| generated/large-array | 27 (0.6) | 0 (0.0) | 4 (0.2) | 0 (0.0) | 16 (1.4) | 1 (0.1) | 19 (1.1) | 16 (0.1) |
-| generated/many-defs | 3166 (77.4) | 0 (0.0) | 452 (28.1) | 0 (0.0) | 464 (143.2) | 1 (0.1) | 1807 (117.8) | 910 (1.0) |
-| generated/wide-object | 2033 (63.0) | 0 (0.0) | 6 (0.4) | 0 (0.0) | 18 (125.9) | 1 (0.1) | 1830 (103.8) | 28 (0.3) |
-| large/api-catalog | 103 (1.9) | 0 (0.0) | 15 (1.0) | 0 (0.0) | 27 (4.1) | 2 (0.3) | 70 (4.7) | 49 (0.4) |
-| large/circleci | 471 (11.8) | 150 (9.4) | 85 (5.9) | 13 (0.4) | 136 (35.6) | 4 (0.3) | 365 (20.7) | 232 (0.7) |
-| massive/data-warehouse | 338 (8.1) | 222 (18.7) | 12 (0.8) | 0 (0.0) | 243 (253.8) | 2 (0.3) | 93 (5.0) | 42 (0.3) |
-| massive/k8s-deployment | 663 (27.3) | 15 (0.7) | 101 (6.9) | 0 (0.0) | 117 (69.6) | 605 (94.9) | 925 (121.3) | 213 (0.3) |
-| medium/geojson | 104 (3.0) | 21 (1.6) | 21 (1.6) | 0 (0.0) | 41 (7.0) | 1 (0.1) | 80 (4.5) | 69 (0.6) |
-| medium/package-json | 6165 (258.5) | 2263 (163.8) | 679 (57.3) | 308 (9.7) | 1352 (788.4) | 4491 (320.6) | 6655 (628.8) | 2547 (29.2) |
-| medium/user-profile | 33 (0.7) | 0 (0.0) | 5 (0.3) | 0 (0.0) | 17 (1.8) | 2 (0.1) | 30 (2.0) | 19 (0.1) |
-| small/config | 14 (0.2) | 0 (0.0) | 2 (0.1) | 0 (0.0) | 14 (0.8) | 2 (0.1) | 11 (0.8) | 11 (0.1) |
-| small/prettierrc | 159 (4.0) | 16 (1.2) | 17 (1.2) | 100 (3.3) | 60 (6.4) | 112 (7.1) | 187 (9.1) | 97 (0.6) |
+| generated/deep-nesting | 239 (6.6) | 0 (0.0) | 40 (2.5) | 0 (0.0) | 52 (25.2) | 1 (0.1) | 161 (9.6) | 87 (0.2) |
+| generated/large-array | 27 (0.6) | 0 (0.0) | 4 (0.2) | 0 (0.0) | 16 (1.4) | 1 (0.1) | 19 (1.1) | 17 (0.2) |
+| generated/many-defs | 3166 (77.4) | 0 (0.0) | 452 (28.1) | 0 (0.0) | 464 (143.2) | 1 (0.1) | 1807 (108.1) | 911 (1.0) |
+| generated/wide-object | 2033 (63.0) | 0 (0.0) | 6 (0.4) | 0 (0.0) | 18 (125.9) | 1 (0.1) | 1830 (103.8) | 29 (0.3) |
+| large/api-catalog | 103 (1.9) | 0 (0.0) | 15 (1.0) | 0 (0.0) | 27 (4.1) | 2 (0.3) | 70 (4.6) | 50 (0.4) |
+| large/circleci | 471 (11.8) | 150 (9.4) | 85 (5.9) | 13 (0.4) | 136 (35.6) | 4 (0.3) | 365 (19.1) | 233 (0.8) |
+| massive/data-warehouse | 338 (8.1) | 222 (18.7) | 12 (0.8) | 0 (0.0) | 243 (253.8) | 2 (0.3) | 93 (4.9) | 43 (0.4) |
+| massive/k8s-deployment | 663 (27.3) | 15 (0.7) | 101 (6.9) | 0 (0.0) | 117 (69.6) | 605 (94.9) | 925 (119.2) | 214 (0.4) |
+| medium/geojson | 104 (3.0) | 21 (1.6) | 21 (1.6) | 0 (0.0) | 41 (7.0) | 1 (0.1) | 80 (4.2) | 70 (0.7) |
+| medium/package-json | 6165 (258.3) | 2263 (163.6) | 679 (57.3) | 308 (9.7) | 1352 (788.4) | 4491 (320.6) | 6655 (616.3) | 2554 (29.5) |
+| medium/user-profile | 33 (0.7) | 0 (0.0) | 5 (0.3) | 0 (0.0) | 17 (1.8) | 2 (0.1) | 30 (1.9) | 20 (0.2) |
+| small/config | 14 (0.2) | 0 (0.0) | 2 (0.1) | 0 (0.0) | 14 (0.8) | 2 (0.1) | 11 (0.7) | 12 (0.1) |
+| small/prettierrc | 159 (4.0) | 16 (1.2) | 17 (1.2) | 100 (3.3) | 60 (6.4) | 112 (7.1) | 187 (8.9) | 98 (0.7) |
