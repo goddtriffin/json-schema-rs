@@ -292,9 +292,12 @@ impl Source {
             Some(self.dialect.id_keyword())
         } else {
             match target {
-                TargetDialect::Draft03 | TargetDialect::Draft04 | TargetDialect::Draft05 => {
-                    Some("id")
-                }
+                TargetDialect::Draft00
+                | TargetDialect::Draft01
+                | TargetDialect::Draft02
+                | TargetDialect::Draft03
+                | TargetDialect::Draft04
+                | TargetDialect::Draft05 => Some("id"),
                 TargetDialect::Draft06 | TargetDialect::Draft07 => Some("$id"),
                 TargetDialect::Draft201909
                 | TargetDialect::Draft202012
@@ -315,7 +318,10 @@ impl Source {
     pub(super) fn as_written(self, target: TargetDialect) -> bool {
         match target {
             TargetDialect::Draft201909 => !self.model,
-            TargetDialect::Draft03
+            TargetDialect::Draft00
+            | TargetDialect::Draft01
+            | TargetDialect::Draft02
+            | TargetDialect::Draft03
             | TargetDialect::Draft04
             | TargetDialect::Draft05
             | TargetDialect::Draft06
@@ -840,7 +846,10 @@ impl<'a> Converter<'a> {
             let allowed: bool = enclosing.is_some()
                 || match target {
                     TargetDialect::Draft201909 => true,
-                    TargetDialect::Draft03
+                    TargetDialect::Draft00
+                    | TargetDialect::Draft01
+                    | TargetDialect::Draft02
+                    | TargetDialect::Draft03
                     | TargetDialect::Draft04
                     | TargetDialect::Draft05
                     | TargetDialect::Draft06

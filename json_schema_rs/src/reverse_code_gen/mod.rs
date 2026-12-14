@@ -4233,8 +4233,20 @@ fn finish_document(
         &mut anchor_errors,
     );
     errors.splice(anchor_errors_at..anchor_errors_at, anchor_errors);
-    if settings.written() == TargetDialect::Draft03 {
-        draft_03::rewrite(&mut target_json, &mut target_definitions, path, errors);
+    if matches!(
+        settings.written(),
+        TargetDialect::Draft00
+            | TargetDialect::Draft01
+            | TargetDialect::Draft02
+            | TargetDialect::Draft03
+    ) {
+        draft_03::rewrite(
+            settings.written(),
+            &mut target_json,
+            &mut target_definitions,
+            path,
+            errors,
+        );
     }
     if let (serde_json::Value::Object(root), Some(uri)) = (&mut target_json, schema_uri) {
         root.insert("$schema".to_string(), serde_json::Value::String(uri));
@@ -11439,10 +11451,16 @@ mod tests {
         let expected: Vec<ReverseCodeGenResult> = vec![
             unrepresentable(TargetDialect::Draft05),
             unrepresentable(TargetDialect::Draft03),
+            unrepresentable(TargetDialect::Draft02),
+            unrepresentable(TargetDialect::Draft01),
+            unrepresentable(TargetDialect::Draft00),
         ];
         let actual: Vec<ReverseCodeGenResult> = vec![
             error_in(TargetDialect::Draft05),
             error_in(TargetDialect::Draft03),
+            error_in(TargetDialect::Draft02),
+            error_in(TargetDialect::Draft01),
+            error_in(TargetDialect::Draft00),
         ];
         assert_eq!(expected, actual);
     }
@@ -11461,6 +11479,35 @@ mod tests {
             SchemaGenerator::new(settings_for(TargetDialect::Draft03))
                 .into_root_schema(schema)
                 .map(|generated: GeneratedSchema| generated.to_value());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_root_schema_uri_is_rewritten_in_drafts_00_to_02() {
+        let expected: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = [
+            "http://json-schema.org/draft-00/hyper-schema#",
+            "http://json-schema.org/draft-01/hyper-schema#",
+            "http://json-schema.org/draft-02/hyper-schema#",
+        ]
+        .into_iter()
+        .map(|uri: &str| Ok(serde_json::json!({"$schema": uri, "type": "string"})))
+        .collect();
+        let actual: Vec<Result<serde_json::Value, Vec<ReverseCodeGenError>>> = [
+            TargetDialect::Draft00,
+            TargetDialect::Draft01,
+            TargetDialect::Draft02,
+        ]
+        .into_iter()
+        .map(|target: TargetDialect| {
+            let schema: JsonSchema = super::schema_from_json(
+                r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}"#,
+            )
+            .expect("schema");
+            SchemaGenerator::new(settings_for(target))
+                .into_root_schema(schema)
+                .map(|generated: GeneratedSchema| generated.to_value())
+        })
+        .collect();
         assert_eq!(expected, actual);
     }
 
@@ -35724,7 +35771,10 @@ mod tests {
     /// Where [`inlined_parsed`] places the inlined standalone on `target`.
     fn inlined_pointer(target: TargetDialect) -> &'static str {
         match target {
-            TargetDialect::Draft03
+            TargetDialect::Draft00
+            | TargetDialect::Draft01
+            | TargetDialect::Draft02
+            | TargetDialect::Draft03
             | TargetDialect::Draft04
             | TargetDialect::Draft05
             | TargetDialect::Draft06
