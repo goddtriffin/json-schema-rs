@@ -188,6 +188,54 @@ One keyword table and one model serve both modes; there is no second strict stru
   [minimum, maximum, exclusiveMinimum, exclusiveMaximum](#minimum-maximum-exclusiveminimum-exclusivemaximum)),
   which lenient parsing drops.
 
+#### Schema lint
+
+`lint::lint(&Value, &JsonSchemaSettings)` reports likely mistakes that every draft silently accepts.
+It is a separate read of the document as written: parsing, compiling and validating never run it, so
+their behaviour and speed do not change, and a finding never changes a verdict.
+- **Findings** are typed: a `LintRule` with a stable kebab-case id (`unknown-keyword`), a fixed
+  `Severity`, the JSON Pointer of the keyword at fault and a one-sentence message. They are sorted by
+  location, then rule, so a document always reports the same findings in the same order.
+- **Rules** are few and high-signal: each fires only where the schema cannot mean what it says.
+  `unknown-keyword` (no draft defines it and it is within one or two edits of a keyword, case
+  ignored, an adjacent swap counting as one), `other-draft-keyword` (another draft defines it; names
+  the replacement),
+  `inapplicable-keyword` (`minLength` beside a `type` without `string`; `integer` counts as a
+  number), `required-undeclared` (a `required` name no `properties` or `patternProperties` entry
+  allows beside `additionalProperties: false`; a pattern that does not compile counts as allowing it),
+  `unreachable-definition` (a root `$defs` or `definitions` entry no reference from the root schema
+  reaches), `items-array` (an array `items` in 2020-12), `enum-with-const` and `empty-combinator`.
+- **Extensions are not mistakes.** Every draft allows unknown keywords, and real schemas carry many
+  (`nullable`, `discriminator`, `errorMessage`, `markdownDescription`, `x-*`), so `unknown-keyword`
+  reports only a likely typo of a keyword of the schema's draft. Keys too long or short to be within
+  the edit limit are not compared, so a huge key costs only its length. `other-draft-keyword` skips
+  annotation-only keywords (`examples`, `readOnly`, `$comment`), which change no verdict in any
+  draft, and a keyword a reference points into: `#/$defs/a` in draft 7 resolves as a plain JSON
+  Pointer, so that `$defs` works.
+- **Severity**: `error` where the metaschema rejects the schema or no object of the type is valid
+  (`required-undeclared`, `items-array`, `empty-combinator`); `warning` where part of the schema has no
+  effect. The CLI exits 1 on either, so lint fails a CI step by default.
+- **Draft** follows [Choosing the draft](#choosing-the-draft) and switches at an embedded resource
+  with its own `$schema`, as parsing does. Where the draft is not known (an unrecognised `$schema`, a
+  custom metaschema's own keywords, drafts 0 to 3), the keyword rules (`unknown-keyword`,
+  `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run, so a custom
+  vocabulary never reads as typos. Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, so
+  `empty-combinator` and `enum-with-const` do not run there either.
+- **Walk**: iterative, over the positions the keyword table gives subschemas, as in
+  [Strict parsing](#strict-parsing). Data (`enum`, `const`, `default`) and values of unknown keywords
+  are not schemas and are not linted.
+- **Reachability** counts a reference as reaching a definition when its fragment is a JSON Pointer
+  through it, whatever the URI before `#`, and follows references inside reached definitions. A
+  definition with an id or an anchor in it counts as reached, since another document may name it. A
+  root with no assertion of its own (only `$schema`, `$id`, annotations and definitions) is a library
+  of definitions for other documents, and none of its definitions is reported.
+- **CLI** `jsonschemars lint SCHEMA...` reads JSON, or YAML by extension, and `-` for stdin. It
+  prints `<severity>: <finding>` per line on stderr (prefixed by the file with several schemas), or
+  `--output json` on stdout, where a schema that could not be read is `{"schema", "error"}` among
+  several, and one alone prints nothing (never `[]`, which reads as no findings). Exit codes match
+  `validate`: 0 no findings, 1 findings, 2 a schema could
+  not be read (the others are still linted). Only the `--jss-` flags that pick the draft apply.
+
 #### Keyword values
 
 A keyword's value is type-checked only where the draft, and the vocabularies in force, define that

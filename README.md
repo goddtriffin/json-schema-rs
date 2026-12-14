@@ -17,7 +17,8 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 | Validator | Validates JSON against a schema on any of the five drafts, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
 | Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. |
-| CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference` and `canonicalize`. |
+| Lint | `jsonschemars lint` and `json_schema_rs::lint::lint` report likely mistakes a schema's validation silently accepts: misspelt or other-draft keywords, a `required` property `additionalProperties: false` forbids, unused definitions and more. |
+| CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference`, `canonicalize` and `lint`. |
 
 ## Install
 
@@ -281,7 +282,17 @@ jsonschemars validate --schema schema.json --payload data.json --messages messag
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
+jsonschemars lint schema.json other.yaml --output json
 ```
+
+`lint` prints one line per likely mistake and exits 1 when there is any, so it can fail a CI step:
+
+```text
+warning: /properties/name/minLenght: "minLenght" is not a draft 2020-12 keyword, so it is ignored; did you mean "minLength"? [unknown-keyword]
+error: /required/1: "age" is required, but "additionalProperties": false forbids it (no "properties" or "patternProperties" entry allows it), so no object is valid [required-undeclared]
+```
+
+The rules, each with an example: [`json_schema_rs::lint`](https://docs.rs/json-schema-rs/latest/json_schema_rs/lint/).
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).

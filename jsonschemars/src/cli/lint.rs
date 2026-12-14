@@ -1,0 +1,144 @@
+//! `jsonschemars lint`: reports likely mistakes in schema documents (the library's
+//! `json_schema_rs::lint`), without validating anything. Why: DESIGN.md, *Schema lint*.
+
+use super::CliFailure;
+use super::documents::no_verdict;
+use super::stderr::write_stderr_line;
+use super::stdout::write_stdout;
+use super::utils::{display_schema_path, is_yaml};
+use super::yaml;
+use json_schema_rs::JsonSchemaSettings;
+use json_schema_rs::lint::{LintFinding, lint};
+use json_schema_rs::skip_bom_bytes;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+/// How `lint` prints its findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LintOutput {
+    /// One line per finding on stderr: `[<path>: ]<severity>: <location>: <message> [<rule>]`.
+    Text,
+    /// A JSON array on stdout: the findings of one schema, or per schema `{"schema", "findings"}`
+    /// (`{"schema", "error"}` for one that could not be read).
+    Json,
+}
+
+/// Lints each schema in `schemas` (`-` for stdin) and prints the findings.
+///
+/// Exit code: 2 when a schema could not be read (the others are still linted), else 1 when there
+/// is any finding, else 0.
+pub(crate) fn run_lint(
+    schemas: &[PathBuf],
+    settings: &JsonSchemaSettings,
+    output: LintOutput,
+) -> Result<(), CliFailure> {
+    let several: bool = schemas.len() > 1;
+    let mut unreadable: usize = 0;
+    let mut with_findings: usize = 0;
+    let mut total: usize = 0;
+    let mut records: Vec<Value> = Vec::new();
+    for path in schemas {
+        let name: String = display_schema_path(path);
+        let document: Value = match read_schema(path) {
+            Ok(document) => document,
+            Err(problem) => {
+                unreadable += 1;
+                write_stderr_line(format_args!("error: {name}: {problem}"));
+                if several && output == LintOutput::Json {
+                    records.push(json!({"schema": name, "error": problem}));
+                }
+                continue;
+            }
+        };
+        let findings: Vec<LintFinding> = lint(&document, settings);
+        total += findings.len();
+        with_findings += usize::from(!findings.is_empty());
+        match output {
+            LintOutput::Text => {
+                let prefix: String = if several {
+                    format!("{name}: ")
+                } else {
+                    String::new()
+                };
+                for finding in &findings {
+                    write_stderr_line(format_args!("{prefix}{}: {finding}", finding.severity()));
+                }
+            }
+            LintOutput::Json => {
+                let findings: Vec<Value> = findings.iter().map(finding_json).collect();
+                records.push(if several {
+                    json!({"schema": name, "findings": findings})
+                } else {
+                    Value::Array(findings)
+                });
+            }
+        }
+    }
+    // One schema that could not be read prints nothing to stdout, as `validate` prints no
+    // output for a payload without a verdict: `[]` would read as "no findings".
+    let value: Option<Value> = match output {
+        LintOutput::Json if several => Some(Value::Array(records)),
+        LintOutput::Json => records.pop(),
+        LintOutput::Text => None,
+    };
+    if let Some(value) = value {
+        let mut text: String = serde_json::to_string_pretty(&value)
+            .map_err(|e| no_verdict(format!("failed to serialize the findings: {e}")))?;
+        text.push('\n');
+        write_stdout(&text)
+            .map_err(|e| no_verdict(format!("failed to write the findings to stdout: {e}")))?;
+    }
+    if unreadable > 0 {
+        return Err(no_verdict(format!(
+            "{unreadable} {} could not be read",
+            plural(unreadable, "schema", "schemas")
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let findings: &str = plural(total, "finding", "findings");
+    Err(CliFailure::from(if several {
+        format!(
+            "{with_findings} {} {} {total} lint {findings}",
+            plural(with_findings, "schema", "schemas"),
+            plural(with_findings, "has", "have")
+        )
+    } else {
+        format!("lint found {total} {findings}")
+    }))
+}
+
+/// One finding as JSON: `{"rule", "severity", "location", "message"}`.
+fn finding_json(finding: &LintFinding) -> Value {
+    json!({
+        "rule": finding.rule.id(),
+        "severity": finding.severity().as_str(),
+        "location": finding.location.as_str(),
+        "message": finding.message,
+    })
+}
+
+/// Reads a schema document: JSON, or YAML 1.2 when the file ends in `.yaml` or `.yml`; `-` is
+/// stdin, read as JSON.
+fn read_schema(path: &Path) -> Result<Value, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    if path.as_os_str() == "-" {
+        io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("failed to read the schema: {e}"))?;
+    } else {
+        bytes = fs::read(path).map_err(|e| format!("failed to read the schema: {e}"))?;
+        if is_yaml(path) {
+            return yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML schema: {e}"));
+        }
+    }
+    serde_json::from_slice(skip_bom_bytes(&bytes)).map_err(|e| format!("invalid JSON schema: {e}"))
+}
+
+const fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
