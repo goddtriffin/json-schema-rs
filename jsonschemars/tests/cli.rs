@@ -10429,3 +10429,173 @@ fn cli_ref_to_a_file_uri_with_an_encoded_slash_is_refused() {
     );
     assert_eq!(expected, actual);
 }
+
+/// Runs `jsonschemars lint` in `cwd`, with `stdin` as its standard input: (exit code, stdout,
+/// stderr).
+fn cli_lint_from(cwd: &Path, args: &[&str], stdin: &str) -> (i32, String, String) {
+    let output = output_with_stdin(
+        Command::new(jsonschemars_bin())
+            .current_dir(cwd)
+            .arg("lint")
+            .args(args),
+        stdin,
+    );
+    (
+        output.status.code().expect("exit code"),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A schema with one warning (a misspelt keyword) and one error (a required property that
+/// `additionalProperties: false` forbids).
+const LINT_FINDINGS: &str = r#"{
+  "type": "object",
+  "properties": {"name": {"type": "string", "minLenght": 1}},
+  "required": ["name", "age"],
+  "additionalProperties": false
+}"#;
+
+#[test]
+fn cli_lint_prints_each_finding_and_exits_1() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("schema.json"), LINT_FINDINGS).expect("write schema");
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "warning: /properties/name/minLenght: \"minLenght\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]\n\
+         error: /required/1: \"age\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid [required-undeclared]\n\
+         error: lint found 2 findings\n"
+            .to_string(),
+    );
+    let actual: (i32, String, String) = cli_lint_from(dir.path(), &["schema.json"], "");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_clean_schema_exits_0_silently() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("schema.yaml"),
+        "type: object\nproperties:\n  name:\n    type: string\n",
+    )
+    .expect("write schema");
+    let expected: (i32, String, String) = (0, String::new(), String::new());
+    let actual: (i32, String, String) = cli_lint_from(dir.path(), &["schema.yaml"], "");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_json_output_lists_rule_severity_location_and_message() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let expected: (i32, serde_json::Value, String) = (
+        1,
+        serde_json::json!([
+            {
+                "rule": "empty-combinator",
+                "severity": "error",
+                "location": "/anyOf",
+                "message": "\"anyOf\" is empty, which no draft allows; it needs at least one subschema"
+            }
+        ]),
+        "error: lint found 1 finding\n".to_string(),
+    );
+    let (code, stdout, stderr): (i32, String, String) =
+        cli_lint_from(dir.path(), &["--output", "json", "-"], r#"{"anyOf": []}"#);
+    let actual: (i32, serde_json::Value, String) = (
+        code,
+        serde_json::from_str(&stdout).expect("JSON output"),
+        stderr,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_several_schemas_name_their_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("a.json"), r#"{"enum": [1], "const": 1}"#).expect("write a");
+    fs::write(dir.path().join("b.json"), r#"{"type": "string"}"#).expect("write b");
+    fs::write(dir.path().join("c.json"), r#"{"allOf": []}"#).expect("write c");
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "a.json: warning: /enum: \"enum\" beside \"const\": \"const\" alone decides what is valid, so \"enum\" is redundant or contradicts it [enum-with-const]\n\
+         c.json: error: /allOf: \"allOf\" is empty, which no draft allows; it needs at least one subschema [empty-combinator]\n\
+         error: 2 schemas have 2 lint findings\n"
+            .to_string(),
+    );
+    let actual: (i32, String, String) =
+        cli_lint_from(dir.path(), &["a.json", "b.json", "c.json"], "");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_several_schemas_as_json() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("a.json"), r#"{"oneOf": []}"#).expect("write a");
+    fs::write(dir.path().join("b.json"), "true").expect("write b");
+    let expected: (i32, serde_json::Value) = (
+        1,
+        serde_json::json!([
+            {"schema": "a.json", "findings": [{
+                "rule": "empty-combinator",
+                "severity": "error",
+                "location": "/oneOf",
+                "message": "\"oneOf\" is empty, which no draft allows; it needs at least one subschema"
+            }]},
+            {"schema": "b.json", "findings": []}
+        ]),
+    );
+    let (code, stdout, _): (i32, String, String) =
+        cli_lint_from(dir.path(), &["--output", "json", "a.json", "b.json"], "");
+    let actual: (i32, serde_json::Value) =
+        (code, serde_json::from_str(&stdout).expect("JSON output"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_lint_unreadable_schema_exits_2_after_linting_the_rest() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("bad.json"), "{").expect("write bad");
+    fs::write(dir.path().join("ok.json"), r#"{"anyOf": []}"#).expect("write ok");
+    let (code, stdout, stderr): (i32, String, String) =
+        cli_lint_from(dir.path(), &["bad.json", "missing.json", "ok.json"], "");
+    let expected: (i32, String, Vec<bool>) = (2, String::new(), vec![true, true, true, true]);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let actual: (i32, String, Vec<bool>) = (
+        code,
+        stdout,
+        vec![
+            lines[0].starts_with("error: bad.json: invalid JSON schema: "),
+            lines[1].starts_with("error: missing.json: failed to read the schema: "),
+            lines[2].starts_with("ok.json: error: /anyOf: "),
+            lines[3] == "error: 2 schemas could not be read",
+        ],
+    );
+    assert_eq!(expected, actual, "{stderr}");
+}
+
+#[test]
+fn cli_lint_spec_version_flags_pick_the_draft() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schema: &str =
+        r#"{"$schema": "http://json-schema.org/draft-07/schema#", "prefixItems": []}"#;
+    let expected: Vec<i32> = vec![1, 0, 1, 0];
+    let actual: Vec<i32> = vec![
+        cli_lint_from(dir.path(), &["-"], schema).0,
+        cli_lint_from(
+            dir.path(),
+            &["--jss-forced-spec-version", "2020-12", "-"],
+            schema,
+        )
+        .0,
+        cli_lint_from(
+            dir.path(),
+            &["--jss-default-spec-version", "draft-07", "-"],
+            r#"{"prefixItems": []}"#,
+        )
+        .0,
+        cli_lint_from(dir.path(), &["-"], r#"{"prefixItems": []}"#).0,
+    ];
+    assert_eq!(expected, actual);
+}
