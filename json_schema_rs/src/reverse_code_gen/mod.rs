@@ -7,6 +7,7 @@ mod anchors;
 #[doc(hidden)]
 pub mod derive_support;
 mod dialect;
+mod draft_03;
 mod dynamic_anchors;
 mod error;
 mod generated;
@@ -4161,7 +4162,7 @@ fn finish_document(
 ) -> GeneratedSchema {
     let target: TargetDialect = settings.target();
     let schema_uri: Option<String> = match &settings.meta_schema {
-        MetaSchema::FollowDialect => target.schema_uri().map(str::to_string),
+        MetaSchema::FollowDialect => settings.written().schema_uri().map(str::to_string),
         MetaSchema::Omit => None,
         MetaSchema::Uri(uri) => match parse_uri(uri) {
             Ok(_) => Some(uri.clone()),
@@ -4232,6 +4233,9 @@ fn finish_document(
         &mut anchor_errors,
     );
     errors.splice(anchor_errors_at..anchor_errors_at, anchor_errors);
+    if settings.written() == TargetDialect::Draft03 {
+        draft_03::rewrite(&mut target_json, &mut target_definitions, path, errors);
+    }
     if let (serde_json::Value::Object(root), Some(uri)) = (&mut target_json, schema_uri) {
         root.insert("$schema".to_string(), serde_json::Value::String(uri));
     }
@@ -4246,6 +4250,7 @@ fn finish_document(
     if target.spec_version() == Some(SpecVersion::Draft201909) {
         recursive_refs::settle_model(&mut model, errors);
     }
+    ReverseCodeGenError::name_written_dialect(errors, target, settings.written());
     GeneratedSchema::converted(model, target_json)
 }
 
@@ -11407,6 +11412,76 @@ mod tests {
         let expected: Result<String, Vec<ReverseCodeGenError>> = Ok(r##"{"$schema":"http://json-schema.org/draft-07/schema#","allOf":[{"$ref":"#/definitions/A"}],"definitions":{"A":{"if":true,"uniqueItems":true}}}"##.to_string());
         let actual: Result<String, Vec<ReverseCodeGenError>> =
             serialized(generator.into_root_schema(reference));
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft-05 and draft-03 are converted through draft-04, yet an error names the dialect
+    /// asked for.
+    #[test]
+    fn an_error_names_draft_05_and_draft_03_though_they_are_converted_as_draft_04() {
+        let error_in = |dialect: TargetDialect| -> ReverseCodeGenResult {
+            let mut generator: SchemaGenerator = SchemaGenerator::new(settings_for(dialect));
+            let reference: JsonSchema = generator.named_subschema("a::A", "A", |_| JsonSchema {
+                extensions: BTreeMap::from([("if".to_string(), serde_json::json!(true))]),
+                ..Default::default()
+            });
+            generator
+                .into_root_schema(reference)
+                .map(GeneratedSchema::into_schema)
+        };
+        let unrepresentable = |dialect: TargetDialect| -> ReverseCodeGenResult {
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect,
+                keyword: "if".to_string(),
+                pointer: "/definitions/A".to_string(),
+            }])
+        };
+        let expected: Vec<ReverseCodeGenResult> = vec![
+            unrepresentable(TargetDialect::Draft05),
+            unrepresentable(TargetDialect::Draft03),
+        ];
+        let actual: Vec<ReverseCodeGenResult> = vec![
+            error_in(TargetDialect::Draft05),
+            error_in(TargetDialect::Draft03),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_root_schema_uri_is_rewritten_in_draft_03() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> = Ok(serde_json::json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "type": "string"
+        }));
+        let schema: JsonSchema = super::schema_from_json(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}"#,
+        )
+        .expect("schema");
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft03))
+                .into_root_schema(schema)
+                .map(|generated: GeneratedSchema| generated.to_value());
+        assert_eq!(expected, actual);
+    }
+
+    /// Draft-04 and draft-03 ignore what sits beside a `$ref`, so the `type`s there prove the
+    /// `oneOf` branches nothing.
+    #[test]
+    fn a_one_of_whose_branches_differ_only_beside_a_ref_is_unrepresentable_in_draft_03() {
+        let expected: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+                dialect: TargetDialect::Draft03,
+                keyword: "oneOf".to_string(),
+                pointer: "/definitions/R".to_string(),
+            }]);
+        let schema: JsonSchema = super::schema_from_json(
+            r##"{"$defs":{"R":{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://e.com/r","definitions":{"S":{"type":"string"}},"oneOf":[{"$ref":"#/definitions/S","type":"string"},{"$ref":"#/definitions/S","type":"number"}]}},"$ref":"#/$defs/R"}"##,
+        )
+        .expect("schema");
+        let actual: Result<serde_json::Value, Vec<ReverseCodeGenError>> =
+            SchemaGenerator::new(settings_for(TargetDialect::Draft03))
+                .into_root_schema(schema)
+                .map(|generated: GeneratedSchema| generated.to_value());
         assert_eq!(expected, actual);
     }
 
@@ -35649,9 +35724,11 @@ mod tests {
     /// Where [`inlined_parsed`] places the inlined standalone on `target`.
     fn inlined_pointer(target: TargetDialect) -> &'static str {
         match target {
-            TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
-                "/definitions/Inlined"
-            }
+            TargetDialect::Draft03
+            | TargetDialect::Draft04
+            | TargetDialect::Draft05
+            | TargetDialect::Draft06
+            | TargetDialect::Draft07 => "/definitions/Inlined",
             TargetDialect::Draft201909 | TargetDialect::Draft202012 => "/$defs/Inlined",
             TargetDialect::OpenApi30 | TargetDialect::OpenApi31 => "/components/schemas/Inlined",
         }

@@ -1210,3 +1210,80 @@ fn ids_beside_refs_from_schema_with_and_json_schema_with_are_kept_on_2020_12() {
         written_in::<HoldsIdsBesideRefs>(TargetDialect::Draft202012);
     assert_eq!(expected, actual);
 }
+
+// --- draft-05: draft-04's document under its own name ---
+
+/// What `T` writes as draft-05, and as draft-04.
+fn draft_05_and_draft_04<T: ToJsonSchema>() -> Vec<Result<Value, Vec<ReverseCodeGenError>>> {
+    vec![
+        written_in::<T>(TargetDialect::Draft05),
+        written_in::<T>(TargetDialect::Draft04),
+    ]
+}
+
+#[test]
+fn order_in_draft_05_is_order_in_draft_04() {
+    let both: Vec<Result<Value, Vec<ReverseCodeGenError>>> = draft_05_and_draft_04::<Order>();
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = both[1].clone();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = both[0].clone();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn everything_in_draft_05_is_everything_in_draft_04() {
+    let both: Vec<Result<Value, Vec<ReverseCodeGenError>>> = draft_05_and_draft_04::<Everything>();
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = both[1].clone();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = both[0].clone();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_resource_in_draft_05_is_a_resource_in_draft_04() {
+    let both: Vec<Result<Value, Vec<ReverseCodeGenError>>> = draft_05_and_draft_04::<Tree>();
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = both[1].clone();
+    let actual: Result<Value, Vec<ReverseCodeGenError>> = both[0].clone();
+    assert_eq!(expected, actual);
+}
+
+/// Draft-05 published no metaschema of its own: its documents name draft-04's.
+#[test]
+fn the_draft_05_document_names_the_draft_04_metaschema() {
+    let expected: Value = json!("http://json-schema.org/draft-04/schema#");
+    let schema: Value = written_in::<Order>(TargetDialect::Draft05).expect("draft-05 schema");
+    let actual: Value = schema["$schema"].clone();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft_05_output_conforms_to_the_draft_04_metaschema() {
+    let expected: bool = true;
+    let actual: bool = conforms(TargetDialect::Draft05);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn the_draft_05_target_json_accepts_and_rejects_as_the_model_does() {
+    let instances: Vec<Value> = vec![
+        valid_everything(),
+        everything_with("ratio", json!(0)),
+        everything_with("ratio", json!(10)),
+        everything_with("mixed", json!(0.5)),
+        everything_with("id", json!(1.5)),
+    ];
+    let expected: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| model_accepts::<Everything>(TargetDialect::Draft05, instance))
+        .collect();
+    let actual: Vec<bool> = instances
+        .iter()
+        .map(|instance: &Value| target_accepts::<Everything>(TargetDialect::Draft05, instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft_05_displays_as_draft_05() {
+    let expected: String = "draft-05".to_string();
+    let actual: String = TargetDialect::Draft05.to_string();
+    assert_eq!(expected, actual);
+}

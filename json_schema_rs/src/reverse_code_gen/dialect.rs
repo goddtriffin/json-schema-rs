@@ -292,7 +292,9 @@ impl Source {
             Some(self.dialect.id_keyword())
         } else {
             match target {
-                TargetDialect::Draft04 => Some("id"),
+                TargetDialect::Draft03 | TargetDialect::Draft04 | TargetDialect::Draft05 => {
+                    Some("id")
+                }
                 TargetDialect::Draft06 | TargetDialect::Draft07 => Some("$id"),
                 TargetDialect::Draft201909
                 | TargetDialect::Draft202012
@@ -313,9 +315,11 @@ impl Source {
     pub(super) fn as_written(self, target: TargetDialect) -> bool {
         match target {
             TargetDialect::Draft201909 => !self.model,
-            TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
-                target.spec_version() == Some(self.dialect.spec_version)
-            }
+            TargetDialect::Draft03
+            | TargetDialect::Draft04
+            | TargetDialect::Draft05
+            | TargetDialect::Draft06
+            | TargetDialect::Draft07 => target.spec_version() == Some(self.dialect.spec_version),
             TargetDialect::Draft202012 | TargetDialect::OpenApi30 | TargetDialect::OpenApi31 => {
                 false
             }
@@ -836,7 +840,11 @@ impl<'a> Converter<'a> {
             let allowed: bool = enclosing.is_some()
                 || match target {
                     TargetDialect::Draft201909 => true,
-                    TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
+                    TargetDialect::Draft03
+                    | TargetDialect::Draft04
+                    | TargetDialect::Draft05
+                    | TargetDialect::Draft06
+                    | TargetDialect::Draft07 => {
                         value.as_str().and_then(SpecVersion::from_schema_uri)
                             == target.spec_version()
                     }

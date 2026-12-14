@@ -11,8 +11,14 @@ use std::fmt;
 /// the target cannot express; it never approximates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetDialect {
+    /// JSON Schema draft-03: the draft-04 document, rewritten in draft-03's keywords (`extends`,
+    /// `disallow`, `divisibleBy`, a schema in `type`, a boolean `required` on each property).
+    Draft03,
     /// JSON Schema draft-04.
     Draft04,
+    /// JSON Schema draft-05, which only edited draft-04's text and published no metaschema of
+    /// its own: the draft-04 document, `$schema` included.
+    Draft05,
     /// JSON Schema draft-06.
     Draft06,
     /// JSON Schema draft-07.
@@ -32,7 +38,9 @@ impl TargetDialect {
     /// which has its own table.
     pub(super) fn spec_version(self) -> Option<SpecVersion> {
         match self {
-            TargetDialect::Draft04 => Some(SpecVersion::Draft04),
+            TargetDialect::Draft03 | TargetDialect::Draft04 | TargetDialect::Draft05 => {
+                Some(SpecVersion::Draft04)
+            }
             TargetDialect::Draft06 => Some(SpecVersion::Draft06),
             TargetDialect::Draft07 => Some(SpecVersion::Draft07),
             TargetDialect::Draft201909 => Some(SpecVersion::Draft201909),
@@ -46,6 +54,7 @@ impl TargetDialect {
     pub(super) fn schema_uri(self) -> Option<&'static str> {
         match self {
             TargetDialect::OpenApi30 | TargetDialect::OpenApi31 => None,
+            TargetDialect::Draft03 => Some(SpecVersion::Draft03.schema_uri()),
             _ => self.spec_version().map(SpecVersion::schema_uri),
         }
     }
@@ -53,9 +62,11 @@ impl TargetDialect {
     /// The JSON Pointer of the container the dialect keeps definitions in.
     pub(super) fn default_definitions_path(self) -> &'static str {
         match self {
-            TargetDialect::Draft04 | TargetDialect::Draft06 | TargetDialect::Draft07 => {
-                "/definitions"
-            }
+            TargetDialect::Draft03
+            | TargetDialect::Draft04
+            | TargetDialect::Draft05
+            | TargetDialect::Draft06
+            | TargetDialect::Draft07 => "/definitions",
             TargetDialect::Draft201909 | TargetDialect::Draft202012 => "/$defs",
             TargetDialect::OpenApi30 | TargetDialect::OpenApi31 => "/components/schemas",
         }
@@ -65,12 +76,23 @@ impl TargetDialect {
     pub(super) fn needs_conversion(self) -> bool {
         !matches!(self, TargetDialect::Draft202012 | TargetDialect::OpenApi31)
     }
+
+    /// The target whose conversion writes this one's document: draft-04 for draft-03 (which
+    /// then rewrites it, see [`super::draft_03`]) and draft-05; else the target itself.
+    pub(super) fn converted_as(self) -> TargetDialect {
+        match self {
+            TargetDialect::Draft03 | TargetDialect::Draft05 => TargetDialect::Draft04,
+            _ => self,
+        }
+    }
 }
 
 impl fmt::Display for TargetDialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            TargetDialect::Draft03 => "draft-03",
             TargetDialect::Draft04 => "draft-04",
+            TargetDialect::Draft05 => "draft-05",
             TargetDialect::Draft06 => "draft-06",
             TargetDialect::Draft07 => "draft-07",
             TargetDialect::Draft201909 => "2019-09",
@@ -158,8 +180,14 @@ impl ReverseCodeGenSettings {
         ReverseCodeGenSettingsBuilder::default()
     }
 
-    /// The dialect written: [`ReverseCodeGenSettings::dialect`], or 2020-12.
+    /// The dialect the generator builds and converts for: [`ReverseCodeGenSettings::written`],
+    /// or draft-04 for the targets converted through it ([`TargetDialect::converted_as`]).
     pub(super) fn target(&self) -> TargetDialect {
+        self.written().converted_as()
+    }
+
+    /// The dialect written: [`ReverseCodeGenSettings::dialect`], or 2020-12.
+    pub(super) fn written(&self) -> TargetDialect {
         self.dialect.unwrap_or(TargetDialect::Draft202012)
     }
 }
@@ -256,13 +284,17 @@ mod tests {
             "/definitions",
             "/definitions",
             "/definitions",
+            "/definitions",
+            "/definitions",
             "/$defs",
             "/$defs",
             "/components/schemas",
             "/components/schemas",
         ];
         let actual: Vec<&str> = [
+            TargetDialect::Draft03,
             TargetDialect::Draft04,
+            TargetDialect::Draft05,
             TargetDialect::Draft06,
             TargetDialect::Draft07,
             TargetDialect::Draft201909,
@@ -279,6 +311,8 @@ mod tests {
     #[test]
     fn schema_uris_follow_the_dialect_and_openapi_has_none() {
         let expected: Vec<Option<&str>> = vec![
+            Some("http://json-schema.org/draft-03/schema#"),
+            Some("http://json-schema.org/draft-04/schema#"),
             Some("http://json-schema.org/draft-04/schema#"),
             Some("http://json-schema.org/draft-06/schema#"),
             Some("http://json-schema.org/draft-07/schema#"),
@@ -288,7 +322,9 @@ mod tests {
             None,
         ];
         let actual: Vec<Option<&str>> = [
+            TargetDialect::Draft03,
             TargetDialect::Draft04,
+            TargetDialect::Draft05,
             TargetDialect::Draft06,
             TargetDialect::Draft07,
             TargetDialect::Draft201909,
@@ -305,7 +341,9 @@ mod tests {
     #[test]
     fn dialect_display_names_the_dialect() {
         let expected: Vec<String> = vec![
+            "draft-03".to_string(),
             "draft-04".to_string(),
+            "draft-05".to_string(),
             "draft-06".to_string(),
             "draft-07".to_string(),
             "2019-09".to_string(),
@@ -314,7 +352,9 @@ mod tests {
             "OpenAPI 3.1".to_string(),
         ];
         let actual: Vec<String> = [
+            TargetDialect::Draft03,
             TargetDialect::Draft04,
+            TargetDialect::Draft05,
             TargetDialect::Draft06,
             TargetDialect::Draft07,
             TargetDialect::Draft201909,
@@ -324,6 +364,26 @@ mod tests {
         ]
         .into_iter()
         .map(|dialect: TargetDialect| dialect.to_string())
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_03_and_draft_05_are_converted_as_draft_04() {
+        let expected: Vec<TargetDialect> = vec![
+            TargetDialect::Draft04,
+            TargetDialect::Draft04,
+            TargetDialect::Draft04,
+            TargetDialect::Draft07,
+        ];
+        let actual: Vec<TargetDialect> = [
+            TargetDialect::Draft03,
+            TargetDialect::Draft04,
+            TargetDialect::Draft05,
+            TargetDialect::Draft07,
+        ]
+        .into_iter()
+        .map(TargetDialect::converted_as)
         .collect();
         assert_eq!(expected, actual);
     }
