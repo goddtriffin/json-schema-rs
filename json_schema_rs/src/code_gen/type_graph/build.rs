@@ -204,6 +204,9 @@ struct Context {
     parent: Option<String>,
     /// Whether this is the root of a schema (proposes `Root`).
     is_root: bool,
+    /// The `$defs` / `definitions` key of the node's conjunction when it is that definition's
+    /// own (see [`Builder::own_definition`]); set by [`Builder::request`] for the node it builds.
+    definition: Option<String>,
 }
 
 /// Subschemas the typed model keeps raw that codegen types (`then`, `else` and the values of
@@ -766,6 +769,7 @@ impl<'r> Builder<'_, 'r> {
                 key_name: None,
                 parent: None,
                 is_root: true,
+                definition: None,
             },
         )?;
         let mut definitions: Vec<(String, TypeId)> = Vec::new();
@@ -794,6 +798,7 @@ impl<'r> Builder<'_, 'r> {
                         key_name: None,
                         parent: None,
                         is_root: false,
+                        definition: None,
                     },
                 )?;
                 definitions.push((key.clone(), id));
@@ -843,8 +848,12 @@ impl<'r> Builder<'_, 'r> {
                 self.graph.default_targets[id.index()] =
                     self.validation_target(&flat).map(|(target, _)| target);
             }
-            self.add_intrinsic_proposals(id, &flat, context.parent.as_deref());
-            self.queue.push((id, flat, request.mask, context.clone()));
+            let context: Context = Context {
+                definition: self.own_definition(&flat, context)?,
+                ..context.clone()
+            };
+            self.add_intrinsic_proposals(id, &flat, &context);
+            self.queue.push((id, flat, request.mask, context));
             id
         };
         self.add_context_proposals(id, context);
@@ -948,17 +957,50 @@ impl<'r> Builder<'_, 'r> {
         ))
     }
 
-    /// Proposals from the conjunction itself: the `$defs` key of its first schema, its title.
-    fn add_intrinsic_proposals(&mut self, id: TypeId, flat: &Flat<'r>, qualifier: Option<&str>) {
+    /// The `$defs` / `definitions` key of `flat`'s first schema when `flat` is that definition's
+    /// own conjunction: requested at the definition, or the same conjuncts as flattening the
+    /// definition alone (a pure `$ref`, an `allOf` of it and annotations). A conjunction that
+    /// adds to it (`{"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}`, a branch of
+    /// a union definition carrying its properties) is another type, named by what holds it.
+    fn own_definition(&self, flat: &Flat<'r>, context: &Context) -> CodeGenResult<Option<String>> {
+        let Some(first) = flat.conjuncts.first() else {
+            return Ok(None);
+        };
+        let Some(name) = definition_name(&first.pointer) else {
+            return Ok(None);
+        };
+        if first.skip == 0
+            && (flat.conjuncts.len() == 1
+                || (context.schema_index == self.schema_index && context.origin == first.pointer))
+        {
+            return Ok(Some(name));
+        }
+        let own: Flat<'r> = self.flatten(vec![Conjunct {
+            skip: 0,
+            ..first.clone()
+        }])?;
+        let mut own_keys: Vec<(usize, u8)> = own.conjuncts.iter().map(Conjunct::key).collect();
+        let mut keys: Vec<(usize, u8)> = flat.conjuncts.iter().map(Conjunct::key).collect();
+        own_keys.sort_unstable();
+        own_keys.dedup();
+        keys.sort_unstable();
+        keys.dedup();
+        Ok((own_keys == keys).then_some(name))
+    }
+
+    /// Proposals from the conjunction itself: its own `$defs` key ([`Self::own_definition`]),
+    /// its title.
+    fn add_intrinsic_proposals(&mut self, id: TypeId, flat: &Flat<'r>, context: &Context) {
         let Some(first) = flat.conjuncts.first() else {
             return;
         };
+        let qualifier: Option<&str> = context.parent.as_deref();
         let origin: (usize, String) = (self.schema_index, first.pointer.clone());
-        if let Some(name) = definition_name(&first.pointer) {
+        if let Some(ref name) = context.definition {
             self.graph.proposals[id.index()].push(NameProposal {
                 tier: NameTier::Definition,
                 origin: origin.clone(),
-                text: name,
+                text: name.clone(),
                 qualifier: qualifier.map(str::to_string),
             });
         }
@@ -1644,6 +1686,7 @@ impl<'r> Builder<'_, 'r> {
                             key_name: Some(format!("{base}_Parameter")),
                             parent: context.parent.clone(),
                             is_root: false,
+                            definition: None,
                         },
                     )?
                 }
@@ -1781,6 +1824,7 @@ impl<'r> Builder<'_, 'r> {
                     key_name: context.key_name.as_deref().map(singular),
                     parent: context.parent.clone(),
                     is_root: false,
+                    definition: None,
                 },
             )?
         };
@@ -1898,6 +1942,7 @@ impl<'r> Builder<'_, 'r> {
                 key_name: None,
                 parent: None,
                 is_root: false,
+                definition: None,
             },
         )?;
         object.deny_unknown = false;
@@ -2054,6 +2099,7 @@ impl<'r> Builder<'_, 'r> {
                         key_name: Some(key.clone()),
                         parent: Some(parent.clone()),
                         is_root: false,
+                        definition: None,
                     },
                 )?
             };
@@ -2090,6 +2136,7 @@ impl<'r> Builder<'_, 'r> {
                     key_name: Some(format!("{base}_Value")),
                     parent: context.parent.clone(),
                     is_root: false,
+                    definition: None,
                 },
             )?)
         } else if deny_unknown {
@@ -2197,6 +2244,7 @@ impl<'r> Builder<'_, 'r> {
                     key_name: context.key_name.clone(),
                     parent: context.parent.clone(),
                     is_root: context.is_root,
+                    definition: None,
                 },
             )?;
             if self.settings.self_validating
@@ -2229,7 +2277,7 @@ impl<'r> Builder<'_, 'r> {
             self.graph.default_targets[id.index()] =
                 self.validation_target(flat).map(|(target, _)| target);
         }
-        self.add_intrinsic_proposals(id, flat, context.parent.as_deref());
+        self.add_intrinsic_proposals(id, flat, context);
         self.add_context_proposals(id, context);
         Ok(TypeNode::Option(id))
     }
@@ -2360,6 +2408,7 @@ impl<'r> Builder<'_, 'r> {
                         key_name: Some(format!("{base_name}_Variant{i}")),
                         parent: Some(parent.clone()),
                         is_root: false,
+                        definition: None,
                     },
                 );
                 variants.push(Variant {
@@ -2392,6 +2441,7 @@ impl<'r> Builder<'_, 'r> {
                     key_name: Some(key_name),
                     parent: Some(parent.clone()),
                     is_root: false,
+                    definition: None,
                 },
             )?;
             let (tag_values, tag_default): (Vec<String>, bool) = DiscriminatorTags::of(tags, i);
@@ -2644,6 +2694,7 @@ impl<'r> Builder<'_, 'r> {
                 key_name: context.key_name.clone(),
                 parent: context.parent.clone(),
                 is_root: context.is_root,
+                definition: None,
             },
         )?;
         Ok(id)
@@ -2733,11 +2784,7 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
         .filter(|_| context.is_root)
         .map(str::to_string)
         .or_else(|| context.key_name.clone())
-        .or_else(|| {
-            flat.conjuncts
-                .first()
-                .and_then(|c| definition_name(&c.pointer))
-        })
+        .or_else(|| context.definition.clone())
         .or_else(|| {
             flat.annotation_sources()
                 .into_iter()
@@ -2749,8 +2796,10 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 /// What each union variant is named after (appended to the union's base name), in order of
 /// preference: the branch's one string (`const`, or a one-value `enum`: `ParserFlow`) unless it
 /// repeats the union's name; a property it requires that no other branch requires
-/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); else `None`,
-/// and the variant takes its position (`StepVariant1`).
+/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); a property it
+/// declares in `properties` (not as `false`) that no other branch declares or requires, the
+/// first by key (`StepRun`), unless it has a title; else `None`, and the variant takes its
+/// position (`StepVariant1`).
 fn variant_labels(
     base: &str,
     live: &[(usize, Conjunct<'_>)],
@@ -2786,6 +2835,18 @@ fn variant_labels(
     for ty in single_type.iter().flatten() {
         *typed.entry(*ty).or_insert(0) += 1;
     }
+    // How many branches name each key, declared or required: a declared key labels a branch
+    // only when no other branch names it at all.
+    let mut naming: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (at, (_, c)) in live.iter().enumerate() {
+        for key in c.schema.properties.keys().chain(required[at]) {
+            let (count, last) = naming.entry(key.as_str()).or_insert((0, usize::MAX));
+            if *last != at {
+                *count += 1;
+                *last = at;
+            }
+        }
+    }
     live.iter()
         .enumerate()
         .map(|(at, _)| {
@@ -2802,9 +2863,24 @@ fn variant_labels(
             if let Some(key) = own_required {
                 return Some(key.clone());
             }
-            single_type[at]
-                .filter(|ty| typed[ty] == 1)
-                .map(|ty| ty.as_str().to_string())
+            if let Some(ty) = single_type[at].filter(|ty| typed[ty] == 1) {
+                return Some(ty.as_str().to_string());
+            }
+            // A declared property says less than a title, which names the branch instead.
+            let schema: &JsonSchema = live[at].1.schema;
+            if schema.ref_.is_none() && non_empty(schema.title.as_deref()).is_some() {
+                return None;
+            }
+            schema
+                .properties
+                .iter()
+                .find(|(key, schema)| {
+                    // A property declared `false` is one the branch forbids.
+                    !matches!(schema, Schema::Bool(false))
+                        && key.chars().any(char::is_alphanumeric)
+                        && naming[key.as_str()].0 == 1
+                })
+                .map(|(key, _)| key.clone())
         })
         .collect()
 }
@@ -2844,11 +2920,7 @@ fn singular(key: &str) -> String {
 /// [`ModelNameSource::PropertyKeyFirst`], the `$defs` key, then the key, then `Root` for a root,
 /// then the title.
 fn parent_name(flat: &Flat<'_>, context: &Context, settings: &CodeGenSettings) -> String {
-    let definition = || {
-        flat.conjuncts
-            .first()
-            .and_then(|c| definition_name(&c.pointer))
-    };
+    let definition = || context.definition.clone();
     let title = || {
         flat.annotation_sources()
             .into_iter()

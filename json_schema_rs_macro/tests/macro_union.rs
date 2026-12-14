@@ -122,26 +122,23 @@ fn nullable_oneof_branch_reads_null_objects_and_strings() {
 
 #[test]
 fn union_in_union_with_in_place_ref_reads_each_branch_once() {
-    use schema_4::{RootAnyOf, RootVariant0AnyOf};
-    let parse = |json: &str| -> (Option<RootAnyOf>, Option<RootAnyOf>) {
+    use schema_4::{Root, RootVariant0AnyOf};
+    let parse = |json: &str| -> (Option<Root>, Option<Root>) {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         (
-            serde_json::from_str::<RootAnyOf>(json).ok(),
-            RootAnyOf::try_from(value).ok(),
+            serde_json::from_str::<Root>(json).ok(),
+            Root::try_from(value).ok(),
         )
     };
-    let string = || -> Option<RootAnyOf> {
-        Some(RootAnyOf::Variant0(RootVariant0AnyOf::String(
-            "s".to_string(),
-        )))
-    };
-    let expected: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+    let string =
+        || -> Option<Root> { Some(Root::Variant0(RootVariant0AnyOf::String("s".to_string()))) };
+    let expected: [(Option<Root>, Option<Root>); 4] = [
         (string(), string()),
-        (Some(RootAnyOf::Integer(1)), Some(RootAnyOf::Integer(1))),
+        (Some(Root::Integer(1)), Some(Root::Integer(1))),
         (None, None),
         (None, None),
     ];
-    let actual: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] =
+    let actual: [(Option<Root>, Option<Root>); 4] =
         [parse("\"s\""), parse("1"), parse("true"), parse("{}")];
     assert_eq!(expected, actual);
 }
