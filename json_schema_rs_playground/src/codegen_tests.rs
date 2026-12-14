@@ -734,3 +734,36 @@ fn json_highlighter_keeps_the_text() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn schema_with_a_bom_generates_what_it_does_without_it() {
+    let schema: &str =
+        r#"{"title": "Person", "type": "object", "properties": {"name": {"type": "string"}}}"#;
+    let expected = code(&generate(&request(
+        &[("person.json", schema)],
+        CodegenSettings::default(),
+    )));
+    let actual = code(&generate(&request(
+        &[("person.json", &format!("\u{FEFF}{schema}"))],
+        CodegenSettings::default(),
+    )));
+    assert!(expected.is_ok(), "{expected:?}");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn malformed_schema_with_a_bom_is_located_where_the_editor_shows_it() {
+    let report: CodegenReport = generate(&request(
+        &[("s.json", "\u{FEFF}{\"type\": }")],
+        CodegenSettings::default(),
+    ));
+    let expected: Vec<Option<Position>> = vec![Some(Position {
+        line: 1,
+        column: 11,
+    })];
+    let actual: Vec<Option<Position>> = problems(&report)
+        .into_iter()
+        .map(|problem: Problem| problem.at)
+        .collect();
+    assert_eq!(expected, actual);
+}

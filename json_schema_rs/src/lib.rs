@@ -78,7 +78,7 @@ pub use json_schema::{
     RegistryError, RegistryErrors, Resolved, ResolvedDialect, Retrieve, RetrieveError,
     SCHEMA_NESTING_LIMIT, Schema, SchemaRef, Scope, SpecVersion, SubschemaPosition, TypeSet,
     UnknownFormats, UnknownJsonType, UnknownRef, UnknownSchemaUri, Vocabulary, VocabularyKind,
-    VocabularySet, file_path, file_uri, resolve_dialect,
+    VocabularySet, file_path, file_uri, resolve_dialect, skip_bom, skip_bom_bytes,
 };
 pub use nullable::Nullable;
 pub use number::json_equal;

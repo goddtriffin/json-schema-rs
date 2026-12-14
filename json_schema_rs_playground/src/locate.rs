@@ -35,14 +35,16 @@ pub fn position_of_offset(text: &str, offset: usize) -> Position {
 }
 
 /// The position `serde_json` reports for a parse error (`line`, 1-based; `column`, 1-based in
-/// bytes), converted to a UTF-16 column. Line 0 (an error with no position) becomes 1:1.
+/// bytes), converted to a UTF-16 column. Line 0 (an error with no position) becomes 1:1. `text`
+/// is the editor's text: when it starts with a byte order mark, `serde_json` read the text after
+/// it, so the first line's columns move past it.
 #[must_use]
 pub fn position_of_parse_error(text: &str, line: usize, column: usize) -> Position {
     if line == 0 {
         return Position { line: 1, column: 1 };
     }
     let line_start: usize = if line == 1 {
-        0
+        bom_len(text)
     } else {
         text.match_indices('\n')
             .nth(line - 2)
@@ -50,7 +52,7 @@ pub fn position_of_parse_error(text: &str, line: usize, column: usize) -> Positi
     };
     // Column 0: nothing on the line was read, so the error is at the end of the line before
     // (a token cut short by a newline).
-    if column == 0 && line_start > 0 {
+    if column == 0 && line > 1 {
         return position_of_offset(text, line_start - 1);
     }
     let line_end: usize = text[line_start..]
@@ -75,7 +77,7 @@ pub fn locate(text: &str, pointer: &str) -> Option<Position> {
 pub fn locate_offset(text: &str, pointer: &str) -> Option<usize> {
     let segments: Vec<String> = decode_pointer(pointer)?;
     let bytes: &[u8] = text.as_bytes();
-    let mut at: usize = skip_whitespace(bytes, 0);
+    let mut at: usize = skip_whitespace(bytes, bom_len(text));
     let mut located: usize = at;
     for segment in &segments {
         match bytes.get(at)? {
@@ -118,6 +120,11 @@ fn parse_index(segment: &str) -> Option<usize> {
         return None;
     }
     segment.parse().ok()
+}
+
+/// The length of the one leading byte order mark the parse skips (`json_schema_rs::skip_bom`), or 0.
+fn bom_len(text: &str) -> usize {
+    text.len() - json_schema_rs::skip_bom(text).len()
 }
 
 fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
@@ -338,5 +345,59 @@ mod tests {
         };
         let actual: Position = position_of_parse_error(text, error.line(), error.column());
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn value_after_a_leading_bom_counts_the_bom_as_one_column() {
+        let expected: Vec<Option<Position>> = vec![
+            Some(Position { line: 1, column: 2 }),
+            Some(Position { line: 1, column: 3 }),
+            Some(Position { line: 2, column: 3 }),
+            Some(Position { line: 1, column: 7 }),
+        ];
+        let actual: Vec<Option<Position>> = vec![
+            locate("\u{FEFF}{\"a\": 1}", ""),
+            locate("\u{FEFF}{\"a\": 1}", "/a"),
+            locate("\u{FEFF}{\n  \"a\": 1}", "/a"),
+            locate("\u{FEFF} [1, 2]", "/1"),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn only_one_leading_bom_is_skipped_when_locating() {
+        let expected: Vec<Option<Position>> = vec![None, None];
+        let actual: Vec<Option<Position>> = vec![
+            locate("\u{FEFF}\u{FEFF}{\"a\": 1}", "/a"),
+            locate(" \u{FEFF}{\"a\": 1}", "/a"),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn parse_error_after_a_leading_bom_counts_the_bom_as_one_column_on_the_first_line() {
+        for body in [
+            "{\"a\": tru}",
+            "{\n  \"a\": tru\n}",
+            "\n",
+            "",
+            "[1,\n",
+            "\"é😀",
+        ] {
+            let error: serde_json::Error =
+                serde_json::from_str::<serde_json::Value>(body).expect_err("malformed");
+            let plain: Position = position_of_parse_error(body, error.line(), error.column());
+            let expected: Position = Position {
+                line: plain.line,
+                column: if plain.line == 1 {
+                    plain.column + 1
+                } else {
+                    plain.column
+                },
+            };
+            let text: String = format!("\u{FEFF}{body}");
+            let actual: Position = position_of_parse_error(&text, error.line(), error.column());
+            assert_eq!(expected, actual, "{body:?}");
+        }
     }
 }
