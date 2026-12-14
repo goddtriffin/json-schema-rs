@@ -2353,8 +2353,8 @@ changed payload when it conforms.
 
 - **`validate` and `is_valid` are untouched:** a separate method keeps their `&Value` signature, and the
   settings and `default` values sit in cold fields only `validate_mut` reads.
-- **One walk, value by value, with an explicit stack** (no recursion, so instance depth costs heap, not
-  stack). At each value it gathers every schema that applies to it in place, then: coerces it, removes
+- **One walk, value by value, with an explicit stack** of disjoint `&mut` borrows of the values (no
+  recursion and no paths, so instance depth costs heap, not stack, and reaching a value is O(1)). At each value it gathers every schema that applies to it in place, then: coerces it, removes
   members, inserts defaults, and queues its members and items with the schemas that apply to each. A
   removed member is never visited; an inserted default is never visited (so neither coerced nor filled).
 - **Only schemas that apply whatever the value holds change it:** `$ref` and `allOf` in place;
@@ -2376,8 +2376,8 @@ conversion every `type` accepts wins: `type` is a set, and its order in the docu
 
 | From → to | string | number / integer | boolean | null |
 |---|---|---|---|---|
-| string | | JSON number literal only (`"1e3"`, not `" 5"` or `"+5"`) | `"true"` / `"false"` | `""` |
-| number | its JSON text | | `1` / `0` | `0` |
+| string | | JSON number literal only (`"1e3"`, not `" 5"` or `"+5"`); an integer literal stays an integer (`"-0"` is `0`) | `"true"` / `"false"` | `""` |
+| number | its text; integral without fraction (`2.0` is `"2"`, `-0.0` is `"0"`), as JavaScript's `String` | | `1` / `0` | `0` |
 | boolean | `"true"` / `"false"` | `1` / `0` | | `false` |
 | null | `""` | `0` | `false` | |
 
@@ -2395,7 +2395,9 @@ conversion every `type` accepts wins: `type` is a set, and its order in the docu
   branch could evaluate stays, so validation reports it if the branch fails. An `additionalProperties`
   or non-`false` `unevaluatedProperties` schema, or a dynamic reference, in reach keeps every member.
 - `Undeclared` also removes the members no schema in that reach declares, when some of them declare
-  members (`properties`, `patternProperties`): a missing `additionalProperties` is read as `false`. An
+  members (`properties`, `patternProperties`): a missing `additionalProperties` is read as `false`. A
+  name `required`, `dependentRequired` or array `dependencies` mentions counts as declared: removing it
+  would turn a valid object invalid. An
   explicit `additionalProperties` schema (or `true`) keeps them, unlike ajv's `"all"`, which removes even
   those: the author wrote that they are allowed.
 - A pattern too long to match within the regex memory limit keeps the member; validation reports it.

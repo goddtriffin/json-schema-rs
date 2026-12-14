@@ -51,31 +51,17 @@ pub(crate) struct Mutations {
     pub(crate) apply_defaults: bool,
 }
 
-/// One step from a value to one of its members or items.
-#[derive(Debug, Clone)]
-enum Step {
-    Key(Box<str>),
-    Index(usize),
-}
-
-/// The value `path` leads to from `root`, if it is still there.
-fn at_mut<'v>(root: &'v mut Value, path: &[Step]) -> Option<&'v mut Value> {
-    path.iter()
-        .try_fold(root, |value, step| match (step, value) {
-            (Step::Key(key), Value::Object(object)) => object.get_mut(&**key),
-            (Step::Index(index), Value::Array(items)) => items.get_mut(*index),
-            _ => None,
-        })
-}
-
 /// The members a set of schemas may evaluate (or declare): those its `properties` name or its
 /// `patternProperties` match, or every member when one of them has an `additionalProperties`
 /// or `unevaluatedProperties` schema or a dynamic reference whose target is not known.
 #[derive(Default)]
-struct Declared {
+struct Declared<'s> {
     tables: Vec<PropertiesId>,
     patterns: Vec<RegexId>,
     every: bool,
+    /// The names `required`, `dependentRequired` and array `dependencies` mention: not
+    /// evaluated, but declared, since removing one would break the object.
+    required: Vec<&'s str>,
 }
 
 impl CompiledSchema {
@@ -145,14 +131,11 @@ impl CompiledSchema {
         if mutations.coerce_types.is_none() && mutations.remove_additional.is_none() && !defaults {
             return;
         }
-        // Each value still to visit, with the schemas that apply to it; a path nests no deeper
-        // than the instance, so the stack stays bounded by the instance.
-        let mut stack: Vec<(Vec<Step>, Vec<NodeId>)> = vec![(Vec::new(), vec![self.root])];
-        let mut children: Vec<(Step, Vec<NodeId>)> = Vec::new();
-        while let Some((path, nodes)) = stack.pop() {
-            let Some(value) = at_mut(instance, &path) else {
-                continue;
-            };
+        // Each value still to visit, with the schemas that apply to it. The stack holds
+        // disjoint borrows of the values themselves, so reaching one costs nothing however deep
+        // it sits.
+        let mut stack: Vec<(&mut Value, Vec<NodeId>)> = vec![(instance, vec![self.root])];
+        while let Some((value, nodes)) = stack.pop() {
             let closure: Vec<NodeId> = self.in_place_closure_of(&nodes);
             if let Some(mode) = mutations.coerce_types {
                 self.coerce(&closure, value, mode);
@@ -167,17 +150,25 @@ impl CompiledSchema {
                     } else {
                         Vec::new()
                     };
-                    self.member_children(&closure, object, &inserted, &mut children);
+                    for (key, member) in object.iter_mut() {
+                        if inserted.iter().any(|name| **name == **key) {
+                            continue;
+                        }
+                        let nodes: Vec<NodeId> = self.member_nodes(&closure, key);
+                        if !nodes.is_empty() {
+                            stack.push((member, nodes));
+                        }
+                    }
                 }
-                Value::Array(items) => self.item_children(&closure, items.len(), &mut children),
+                Value::Array(items) => {
+                    for (index, item) in items.iter_mut().enumerate() {
+                        let nodes: Vec<NodeId> = self.item_nodes(&closure, index);
+                        if !nodes.is_empty() {
+                            stack.push((item, nodes));
+                        }
+                    }
+                }
                 _ => {}
-            }
-            // Pushed in reverse so members are visited in order.
-            for (step, nodes) in children.drain(..).rev() {
-                let mut child_path: Vec<Step> = Vec::with_capacity(path.len() + 1);
-                child_path.extend(path.iter().cloned());
-                child_path.push(step);
-                stack.push((child_path, nodes));
             }
         }
     }
@@ -196,76 +187,52 @@ impl CompiledSchema {
         closure
     }
 
-    /// Lists in `children` each member of `object` (but those `inserted` as defaults) with the
-    /// schemas `properties`, `patternProperties` and `additionalProperties` of `closure` apply
-    /// to it.
-    fn member_children(
-        &self,
-        closure: &[NodeId],
-        object: &Map<String, Value>,
-        inserted: &[Box<str>],
-        children: &mut Vec<(Step, Vec<NodeId>)>,
-    ) {
-        for key in object.keys() {
-            if inserted.iter().any(|name| **name == **key) {
-                continue;
-            }
-            let mut nodes: Vec<NodeId> = Vec::new();
-            for node in closure {
-                for keyword in &self.node(*node).keywords {
-                    match keyword {
-                        Keyword::Properties(id) | Keyword::ClosedProperties(id) => {
-                            nodes.extend(self.property_table(*id).get(key));
-                        }
-                        Keyword::PatternProperties(patterns) => {
-                            for (regex, child) in patterns {
-                                // A key too long to match within the memory limit is left
-                                // alone; validating the instance reports the limit.
-                                if self.pattern(*regex).is_match(key) == Some(true) {
-                                    nodes.push(*child);
-                                }
+    /// The schemas `properties`, `patternProperties` and `additionalProperties` of `closure`
+    /// apply to the member `key`.
+    fn member_nodes(&self, closure: &[NodeId], key: &str) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for node in closure {
+            for keyword in &self.node(*node).keywords {
+                match keyword {
+                    Keyword::Properties(id) | Keyword::ClosedProperties(id) => {
+                        nodes.extend(self.property_table(*id).get(key));
+                    }
+                    Keyword::PatternProperties(patterns) => {
+                        for (regex, child) in patterns {
+                            // A key too long to match within the memory limit is left alone;
+                            // validating the instance reports the limit.
+                            if self.pattern(*regex).is_match(key) == Some(true) {
+                                nodes.push(*child);
                             }
                         }
-                        Keyword::AdditionalProperties { node, known }
-                            if self.is_known(known, key) == Ok(false) =>
-                        {
-                            nodes.push(*node);
-                        }
-                        _ => {}
                     }
+                    Keyword::AdditionalProperties { node, known }
+                        if self.is_known(known, key) == Ok(false) =>
+                    {
+                        nodes.push(*node);
+                    }
+                    _ => {}
                 }
             }
-            if !nodes.is_empty() {
-                children.push((Step::Key(key.as_str().into()), nodes));
-            }
         }
+        nodes
     }
 
-    /// Lists in `children` each of `len` items with the schemas `items` and `prefixItems` of
-    /// `closure` apply to it.
-    fn item_children(
-        &self,
-        closure: &[NodeId],
-        len: usize,
-        children: &mut Vec<(Step, Vec<NodeId>)>,
-    ) {
-        for index in 0..len {
-            let mut nodes: Vec<NodeId> = Vec::new();
-            for node in closure {
-                for keyword in &self.node(*node).keywords {
-                    match keyword {
-                        Keyword::Items { node, .. } => nodes.push(*node),
-                        Keyword::PrefixItems(tuple) => {
-                            nodes.extend(tuple.prefix.get(index).copied().or(tuple.rest));
-                        }
-                        _ => {}
+    /// The schemas `items` and `prefixItems` of `closure` apply to the item at `index`.
+    fn item_nodes(&self, closure: &[NodeId], index: usize) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for node in closure {
+            for keyword in &self.node(*node).keywords {
+                match keyword {
+                    Keyword::Items { node, .. } => nodes.push(*node),
+                    Keyword::PrefixItems(tuple) => {
+                        nodes.extend(tuple.prefix.get(index).copied().or(tuple.rest));
                     }
+                    _ => {}
                 }
             }
-            if !nodes.is_empty() {
-                children.push((Step::Index(index), nodes));
-            }
         }
+        nodes
     }
 
     // --- coercion ---
@@ -331,7 +298,7 @@ impl CompiledSchema {
     ) {
         // What each `unevaluatedProperties: false` may see evaluated, and, for `Undeclared`,
         // what any schema that may apply declares.
-        let mut unevaluated: Vec<Declared> = Vec::new();
+        let mut unevaluated: Vec<Declared<'_>> = Vec::new();
         for node in closure {
             for keyword in &self.node(*node).keywords {
                 if let Keyword::UnevaluatedProperties(schema) = keyword
@@ -341,7 +308,7 @@ impl CompiledSchema {
                 }
             }
         }
-        let undeclared: Option<Declared> = (mode == RemoveAdditional::Undeclared)
+        let undeclared: Option<Declared<'_>> = (mode == RemoveAdditional::Undeclared)
             .then(|| self.declared(closure))
             .filter(|declared| {
                 !declared.every && (!declared.tables.is_empty() || !declared.patterns.is_empty())
@@ -363,9 +330,9 @@ impl CompiledSchema {
                 || unevaluated
                     .iter()
                     .any(|declared| !self.declares(declared, key))
-                || undeclared
-                    .as_ref()
-                    .is_some_and(|declared| !self.declares(declared, key));
+                || undeclared.as_ref().is_some_and(|declared| {
+                    !self.declares(declared, key) && !declared.required.contains(&key.as_str())
+                });
             !removed
         });
     }
@@ -374,8 +341,8 @@ impl CompiledSchema {
     /// own keywords and those of every schema they apply to the same value, through `$ref`,
     /// `allOf`, `anyOf`, `oneOf`, `if` / `then` / `else` and `dependentSchemas` (`not`
     /// evaluates nothing it keeps).
-    fn declared(&self, start: &[NodeId]) -> Declared {
-        let mut declared: Declared = Declared::default();
+    fn declared(&self, start: &[NodeId]) -> Declared<'_> {
+        let mut declared: Declared<'_> = Declared::default();
         let mut seen: HashSet<NodeId> = HashSet::new();
         let mut stack: Vec<NodeId> = start.to_vec();
         while let Some(node) = stack.pop() {
@@ -397,6 +364,17 @@ impl CompiledSchema {
                     | Keyword::RecursiveRef { .. } => declared.every = true,
                     Keyword::UnevaluatedProperties(schema) if !self.is_false(*schema) => {
                         declared.every = true;
+                    }
+                    Keyword::Required(required) => {
+                        declared
+                            .required
+                            .extend(required.names.iter().map(|name| &**name));
+                    }
+                    Keyword::DependentRequired { dependencies, .. } => {
+                        for (name, names) in dependencies {
+                            declared.required.push(name);
+                            declared.required.extend(names.iter().map(|name| &**name));
+                        }
                     }
                     Keyword::Ref { target, .. } => stack.push(*target),
                     Keyword::AllOf(nodes) => stack.extend(nodes.iter().copied()),
@@ -424,7 +402,7 @@ impl CompiledSchema {
 
     /// Whether `declared` covers the member `key`. A pattern that cannot match `key` within
     /// the memory limit counts as covering it, so the member stays and validation reports it.
-    fn declares(&self, declared: &Declared, key: &str) -> bool {
+    fn declares(&self, declared: &Declared<'_>, key: &str) -> bool {
         declared.every
             || declared
                 .tables
@@ -493,10 +471,11 @@ fn coerce_scalar(value: &Value, accepts: &impl Fn(&Value) -> bool) -> Option<Val
     .find(|candidate| accepts(candidate))
 }
 
-/// A number as its JSON text, a boolean as `"true"` / `"false"`, `null` as `""`.
+/// A number as its text (an integral one without a fraction: `2.0` as `"2"`, `-0.0` as `"0"`,
+/// as JavaScript's `String` writes it), a boolean as `"true"` / `"false"`, `null` as `""`.
 fn to_string(value: &Value) -> Option<Value> {
     match value {
-        Value::Number(number) => Some(Value::String(number.to_string())),
+        Value::Number(number) => Some(Value::String(number_text(number))),
         Value::Bool(boolean) => Some(Value::String(boolean.to_string())),
         Value::Null => Some(Value::String(String::new())),
         _ => None,
@@ -504,17 +483,26 @@ fn to_string(value: &Value) -> Option<Value> {
 }
 
 /// A string that is a JSON number literal as that number (nothing around it: no whitespace, no
-/// `+`), a boolean as `1` / `0`, `null` as `0`.
+/// `+`; an integer literal as that integer, so `"-0"` is `0`), a boolean as `1` / `0`, `null`
+/// as `0`.
 fn to_number(value: &Value) -> Option<Value> {
     match value {
         Value::String(text) => {
             let bytes: &[u8] = text.as_bytes();
             let literal: bool = matches!(bytes.first(), Some(b'-' | b'0'..=b'9'))
                 && bytes.last().is_some_and(u8::is_ascii_digit);
-            literal
-                .then(|| serde_json::from_str::<Number>(text).ok())
-                .flatten()
-                .map(Value::Number)
+            if !literal {
+                return None;
+            }
+            let number: Number = serde_json::from_str::<Number>(text).ok()?;
+            // JSON grammar already checked: an integer literal that fits is stored as one.
+            Some(if let Ok(integer) = text.parse::<i64>() {
+                Value::from(integer)
+            } else if let Ok(integer) = text.parse::<u64>() {
+                Value::from(integer)
+            } else {
+                Value::Number(number)
+            })
         }
         Value::Bool(boolean) => Some(Value::from(u8::from(*boolean))),
         Value::Null => Some(Value::from(0)),
@@ -549,4 +537,23 @@ fn to_null(value: &Value) -> Option<Value> {
         _ => false,
     };
     empty.then_some(Value::Null)
+}
+
+/// The text of `number`, an integral non-integer number (`2.0`, `-0.0`, `1e2`) without its
+/// fraction or exponent when it fits an `i64`.
+fn number_text(number: &Number) -> String {
+    if !number.is_i64()
+        && !number.is_u64()
+        && let Some(float) = number.as_f64()
+        && float.fract() == 0.0
+        && float.abs() < 9_223_372_036_854_775_808.0
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "integral and inside the i64 range, checked above"
+        )]
+        let integer: i64 = float as i64;
+        return integer.to_string();
+    }
+    number.to_string()
 }
