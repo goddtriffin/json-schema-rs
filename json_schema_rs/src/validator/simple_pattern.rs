@@ -664,7 +664,7 @@ impl SimplePattern {
         let mut builder: Builder = Builder::default();
         let mut automaton: Automaton = Automaton {
             follow: Vec::new(),
-            accepts: vec![0; 128],
+            accepts: Vec::new(),
             first_at_start: 0,
             first_anywhere: 0,
             last_at_end: 0,
@@ -694,11 +694,6 @@ impl SimplePattern {
                 Some(_) => return None,
             }
         }
-        for (state, set) in builder.sets.iter().enumerate() {
-            for byte in states(set.ascii.0) {
-                automaton.accepts[byte] |= 1 << state;
-            }
-        }
         // Each set's membership changes only where one of its ranges starts or ends.
         let mut bounds: Vec<u32> = vec![WIDE_MIN];
         for set in &builder.sets {
@@ -711,6 +706,13 @@ impl SimplePattern {
         }
         bounds.sort_unstable();
         bounds.dedup();
+        automaton.accepts = Vec::with_capacity(128 + bounds.len());
+        automaton.accepts.resize(128, 0);
+        for (state, set) in builder.sets.iter().enumerate() {
+            for byte in states(set.ascii.0) {
+                automaton.accepts[byte] |= 1 << state;
+            }
+        }
         for &first in &bounds {
             let holders: u128 = builder
                 .sets

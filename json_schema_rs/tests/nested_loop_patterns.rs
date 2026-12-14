@@ -274,30 +274,36 @@ fn nested_loop_patterns_keep_verdicts_on_non_ascii_strings() {
 
 /// Ambiguous loops (`(a+)+`, `(a|aa)+`) over a long string ending in a non-ASCII character: the
 /// old engine tried every way to split the a's and never finished; the automaton answers in one
-/// pass, under `pattern` and `patternProperties` alike.
+/// pass, under `pattern` and `patternProperties` alike. Each pattern also gets a long string it
+/// matches, so the verdicts are the regex's, not a refusal.
 #[test]
-fn ambiguous_loops_reject_long_non_ascii_strings() {
-    let text: String = format!("{}é", "a".repeat(1 << 20));
-    let mut object: serde_json::Map<String, Value> = serde_json::Map::new();
-    object.insert(text.clone(), json!(1));
-    let patterns: [&str; 4] = ["^(a+)+b$", "^(a*)*b$", "^(a|aa)+b$", "^(a|a)*b$"];
-    let actual: Vec<(&str, bool, bool)> = patterns
+fn ambiguous_loops_decide_long_non_ascii_strings() {
+    let a_run: String = "a".repeat(1 << 20);
+    let miss: String = format!("{a_run}é");
+    let hit: String = format!("{a_run}é!");
+    // Under `patternProperties` a matching name is denied by `false`; the other is allowed.
+    let key_valid = |pattern: &str, name: &str| {
+        let mut object: serde_json::Map<String, Value> = serde_json::Map::new();
+        object.insert(name.to_owned(), json!(1));
+        compile(&json!({ "patternProperties": { pattern: false } }))
+            .is_valid(&Value::Object(object))
+    };
+    let patterns: [&str; 4] = ["^(a+)+é!$", "^(a*)*é!$", "^(a|aa)+é!$", "^(a|a)*é!$"];
+    let actual: Vec<(&str, bool, bool, bool, bool)> = patterns
         .iter()
         .map(|&pattern| {
             (
                 pattern,
-                matches_pattern(pattern, &text),
-                compile(&json!({
-                    "patternProperties": { pattern: false },
-                    "additionalProperties": false
-                }))
-                .is_valid(&Value::Object(object.clone())),
+                matches_pattern(pattern, &miss),
+                matches_pattern(pattern, &hit),
+                key_valid(pattern, &miss),
+                key_valid(pattern, &hit),
             )
         })
         .collect();
-    let expected: Vec<(&str, bool, bool)> = patterns
+    let expected: Vec<(&str, bool, bool, bool, bool)> = patterns
         .iter()
-        .map(|&pattern| (pattern, false, false))
+        .map(|&pattern| (pattern, false, true, true, false))
         .collect();
     assert_eq!(expected, actual);
 }

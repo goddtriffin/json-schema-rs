@@ -1947,8 +1947,8 @@ compile time per distinct pattern; a bitset simulation without it compiled faste
 - **Why not a step budget for the rest:** `regress` 0.12.0 has no hook to stop a match, and its matcher
   is private; a budget means vendoring it (see *Loops inside loops*). A length cap before the match
   would refuse valid strings well below any cost worth stopping.
-- **Why not widen the subset further:** each addition (`\p{…}`, case folding) must match `regress`
-  code point for code point; the subset grows when a case needs it.
+- **Why `\p{…}` and case folding are outside the subset:** each would have to match `regress` code
+  point for code point, through tables of its own.
 
 **Untrusted schemas: the linear engine** (`RegexEngine::Linear`, `linear_regex.rs`). A schema author
 can make one `regress` match take time exponential in the string (`^(a+)+$` against `aaa…b`). `Linear`
