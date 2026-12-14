@@ -5362,7 +5362,10 @@ release's runtime validator and a rejected one becomes a compatibility failure.
   download. Beyond `$ref`, a tool may fetch other documents (an unrecognised `$schema` meta-schema), so
   each CLI correctness probe runs with the network denied (`sandbox-exec` on macOS, `unshare -rn` on
   Linux); timed runs are not sandboxed, because the sandbox adds milliseconds per process. Linked
-  crates are built without HTTP resolution.
+  crates are built without HTTP resolution. A tool that can read the vendored documents in any
+  offline way gets them: datamodel-code-generator registers no extra documents, but resolves remote
+  `$ref`s from a local host/path mirror (`--http-local-ref-path`), so the driver lays the resources
+  out there under their `$id` before timing instead of failing its cells.
 - **Winners only when the data supports one** (rule in the README), so noise never crowns a tool.
 - **Hard failures rather than silent gaps.** A missing required tool aborts the run, because omitting a
   competitor would misrepresent the comparison. Every competitor must be its newest stable release, so

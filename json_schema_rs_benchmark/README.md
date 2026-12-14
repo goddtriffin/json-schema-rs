@@ -201,12 +201,16 @@ when a linked crate (`jsonschema`, `typify`, `boon`, `valico`, `jsonschema-valid
 `ajv-draft-04`, `quicktype`, `json-schema-to-typescript`, `zod`, `ts-json-schema-generator`,
 `@types/node`) or PyPI
 (`jsonschema`, `fastjsonschema`, `datamodel-code-generator`, `pydantic`) competitor's pin is behind
-the registry. A crate's version is the one the benchmark crate itself links; a competitor's own
+the registry. Both lock files are first brought in line with the committed manifests
+(`cargo update --workspace`, which only re-resolves what a manifest no longer allows), so a
+worktree's uncommitted `isolated/Cargo.lock` never reports a crate the manifest already bumped.
+A crate's version is the one the benchmark crate itself links; a competitor's own
 dependency may lock an older copy (typify's `typespace` links an older `jsonschema`), which is not
-checked. For a crate, bump the version in its `Cargo.toml` and run `cargo update -p <crate>` (with
-`--manifest-path isolated/Cargo.toml` for the isolated crates); the driver installs the matching CLI
-on the next run. For npm, `npm install --save-exact <package>@<version>` in
-`competitors/node/`; for PyPI, `uv add <package>==<version>` in `competitors/python/`.
+checked. For a crate, bump the version in its workspace's `Cargo.toml` and run
+`cargo update -p <crate>` (with `--manifest-path isolated/Cargo.toml` for the isolated crates); the
+driver installs the matching CLI on the next run. For npm, `npm install --save-exact <package>@<version>` in
+`competitors/node/`; for PyPI, `uv add <package>==<version>` in `competitors/python/` (keeping
+its extras, such as `'datamodel-code-generator[http]==<version>'`).
 
 Our own `jsonschemars` CLI, the `boon` wrapper, the `reverse_schema` wrapper and every in-process
 competitor (linked crates) are built by the driver.
@@ -289,9 +293,9 @@ excluded from the build and recorded as that tool's compat failure), datamodel-c
 the pydantic models (`--class-name Root`), and quicktype emits the zod schemas
 (`--lang typescript-zod`) and the TypeScript types for ts-json-schema-generator
 (`--lang typescript --just-types --explicit-unions`, so a root union gets a name), registering the
-fixture's resources with `-S` (datamodel-code-generator cannot take them). A generator that fails,
-or emits models without the root type (quicktype names no root that is only a map, such as the
-startup schema, and emits no root zod schema for a root union) or TypeScript that does not
+fixture's resources with `-S` (datamodel-code-generator reads them as for its codegen, below). A
+generator that fails, or emits models without the root type (quicktype names no root that is only
+a map, such as the startup schema, and emits no root zod schema for a root union) or TypeScript that does not
 type-check, is a compat failure for that tool and fixture. Before a cell is timed its emitted
 schema must be accepted by our validator and accept every valid instance of the fixture, so a
 fast-but-wrong schema is never timed. A generated-types cell is measured only when the types accept
@@ -365,8 +369,12 @@ code*), so the trend is visible in the history.
   retriever for codegen, a `jsonschema` registry, boon's `add_resource`; CLI: extra
   `jsonschemars generate` inputs, `jsonschemars validate -r`, `boon_validate -r`, Blaze's
   `--resolve`, the ajv and Python validator wrappers' `-r`, quicktype's `-S` for its codegen and
-  model generation). A tool that cannot take extra documents (typify, schemafy,
-  jsonschema_code_generator, jsonschema-valid, `jsonschema-cli`, datamodel-code-generator,
+  model generation). datamodel-code-generator takes no extra documents, but with its `[http]`
+  extra its `--http-local-ref-path <dir>` reads each http(s) `$ref` from `<dir>/<host>/<path>`
+  instead of the network, so the driver first copies every resource there under its `$id`
+  (`competitors/python/http_ref_mirror.py`, untimed), for its codegen and pydantic's model
+  generation. A tool that cannot take extra documents (typify, schemafy,
+  jsonschema_code_generator, jsonschema-valid, `jsonschema-cli`,
   json-schema-to-typescript) fails that cell with "cannot load the fixture's resource
   documents". A fixture with a `$ref` to any document it does not vendor
   (checked across the schema and its resources) is not measured at all. In-process, our codegen

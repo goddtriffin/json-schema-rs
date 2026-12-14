@@ -478,10 +478,14 @@ _latest_stable() {
 # with a warning.
 check_competitor_versions() {
     local stale=0 pair crate locked latest lock manifest
-    # The isolated crate's lock file is resolved on its first build; resolve it now if absent.
-    if [[ ! -f "${ISOLATED_LOCK}" ]]; then
-        _isolated_cargo generate-lockfile
-    fi
+    # Bring both lock files in line with the committed manifests before reading them, as the
+    # next build would: `cargo update --workspace` creates a missing lock file and re-resolves
+    # only the entries a manifest no longer allows, leaving every other pin alone.
+    # isolated/Cargo.lock is not committed, so a worktree's copy can predate a competitor bump on
+    # main; read as is, it would report the bumped crate as stale. A competitor whose newest
+    # release is outside its manifest requirement still resolves to an older one and fails below.
+    cargo update --workspace --quiet --manifest-path "${REPO_ROOT}/Cargo.toml"
+    _isolated_cargo update --workspace --quiet
     # <linked crate>:<crate linked from isolated/ ("isolated") or from the main benchmark crate
     # ("main")>
     for pair in jsonschema:main typify:main boon:main valico:main jsonschema-valid:main \
@@ -493,7 +497,7 @@ check_competitor_versions() {
             manifest="json_schema_rs_benchmark/isolated/Cargo.toml"
         else
             lock="${REPO_ROOT}/Cargo.lock"
-            manifest="json_schema_rs_benchmark/Cargo.toml"
+            manifest="Cargo.toml"
         fi
         locked="$(_locked_version "${crate}" "${lock}")"
         latest="$(_latest_stable "${crate}")"
