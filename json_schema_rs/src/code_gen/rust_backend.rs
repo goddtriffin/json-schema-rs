@@ -380,19 +380,7 @@ impl Plan {
             }
         }
         candidates.sort();
-        let wanted: Vec<(String, Home)> = candidates
-            .iter()
-            .map(|(proposal, key, home)| {
-                let base: String = match key {
-                    ItemKey::Node(id) => item_base_name(graph, *id, proposal),
-                    ItemKey::RootAlias(_) if proposal.tier == NameTier::Given => {
-                        proposal.text.clone()
-                    }
-                    ItemKey::RootAlias(_) => sanitize_struct_name(&proposal.text),
-                };
-                (base, *home)
-            })
-            .collect();
+        let wanted: Vec<(String, Home)> = base_names(graph, &candidates);
         // Two items clash when they share a module, or one is shared and the other's schema
         // uses the shared module.
         let clash = |a: Home, b: Home| -> bool {
@@ -931,20 +919,48 @@ fn root_alias_proposal(graph: &TypeGraph, schema: usize, root: TypeId) -> NamePr
         })
 }
 
+/// Each candidate's base name ([`item_base_name`]) and home, before clashes are resolved.
+fn base_names(graph: &TypeGraph, candidates: &[Candidate]) -> Vec<(String, Home)> {
+    let roots: HashSet<TypeId> = graph
+        .schemas
+        .iter()
+        .map(|roots| graph.peel(roots.root))
+        .collect();
+    candidates
+        .iter()
+        .map(|(proposal, key, home)| {
+            let base: String = match key {
+                ItemKey::Node(id) => item_base_name(graph, &roots, *id, proposal),
+                ItemKey::RootAlias(_) if proposal.tier == NameTier::Given => proposal.text.clone(),
+                ItemKey::RootAlias(_) => sanitize_struct_name(&proposal.text),
+            };
+            (base, *home)
+        })
+        .collect()
+}
+
 /// The base name of a named node from its best proposal: a union reached through a property or
-/// title gets an `AnyOf` / `OneOf` suffix; a `$defs` key is used as written, and a given root
-/// name exactly as written.
-fn item_base_name(graph: &TypeGraph, id: TypeId, proposal: &NameProposal) -> String {
+/// title gets an `AnyOf` / `OneOf` suffix, unless it is a schema's root (`Config`, `Root`); a
+/// `$defs` key is used as written, and a given root name exactly as written.
+/// `roots` holds every schema's root, past its `Option` or `Box`.
+fn item_base_name(
+    graph: &TypeGraph,
+    roots: &HashSet<TypeId>,
+    id: TypeId,
+    proposal: &NameProposal,
+) -> String {
     if proposal.tier == NameTier::Given {
         return proposal.text.clone();
     }
     let base: String = sanitize_struct_name(&proposal.text);
     match (graph.node(id), proposal.tier) {
-        (TypeNode::Union(u), tier) if tier != NameTier::Definition => match u.kind {
-            UnionKind::AnyOf => format!("{base}AnyOf"),
-            UnionKind::OneOf => format!("{base}OneOf"),
-            UnionKind::TypeArray => base,
-        },
+        (TypeNode::Union(u), tier) if tier != NameTier::Definition && !roots.contains(&id) => {
+            match u.kind {
+                UnionKind::AnyOf => format!("{base}AnyOf"),
+                UnionKind::OneOf => format!("{base}OneOf"),
+                UnionKind::TypeArray => base,
+            }
+        }
         _ => base,
     }
 }
@@ -5716,12 +5732,12 @@ pub struct RootString {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum RootOneOf {
+pub enum Root {
     String(String),
     Variant1(RootString),
 }
 
-json_schema_rs::deserialize_untagged!(RootOneOf { String(String), Variant1(RootString) });
+json_schema_rs::deserialize_untagged!(Root { String(String), Variant1(RootString) });
 
 "#;
         assert_eq!(expected, actual);
@@ -5987,7 +6003,7 @@ pub type Root = serde_json::Value;
             &discriminator_settings(crate::Discriminators::Tagged),
         )
         .unwrap();
-        let expected: &str = r#"json_schema_rs::deserialize_tagged!(RootOneOf, "kind", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
+        let expected: &str = r#"json_schema_rs::deserialize_tagged!(Root, "kind", { "Cat" => Cat(Cat), "Dog" => Dog(Dog) });"#;
         let actual: String = String::from_utf8(output.per_schema[0].clone())
             .unwrap()
             .lines()
@@ -6899,7 +6915,7 @@ use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct RootVariant0 {
+pub struct RootA {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
     #[serde(flatten)]
@@ -6907,7 +6923,7 @@ pub struct RootVariant0 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct RootVariant1 {
+pub struct RootB {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub b: Option<i64>,
     #[serde(flatten)]
@@ -6916,12 +6932,12 @@ pub struct RootVariant1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
-    Variant0(RootVariant0),
-    Variant1(RootVariant1),
+pub enum Root {
+    A(RootA),
+    B(RootB),
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf { Variant0(RootVariant0), Variant1(RootVariant1) });
+json_schema_rs::deserialize_untagged!(Root { A(RootA), B(RootB) });
 
 "#;
         assert_eq!(expected, actual);
@@ -6984,7 +7000,7 @@ use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct RootVariant0 {
+pub struct RootA {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
     #[serde(flatten)]
@@ -6992,7 +7008,7 @@ pub struct RootVariant0 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct RootVariant1 {
+pub struct RootB {
     #[serde(default, deserialize_with = "json_schema_rs::integer::deserialize", skip_serializing_if = "Option::is_none")]
     pub b: Option<i64>,
     #[serde(flatten)]
@@ -7002,12 +7018,12 @@ pub struct RootVariant1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum RootOneOf {
-    Variant0(RootVariant0),
-    Variant1(RootVariant1),
+pub enum Root {
+    A(RootA),
+    B(RootB),
 }
 
-json_schema_rs::deserialize_untagged!(RootOneOf { Variant0(RootVariant0), Variant1(RootVariant1) });
+json_schema_rs::deserialize_untagged!(Root { A(RootA), B(RootB) });
 
 "#;
         assert_eq!(expected, actual);
@@ -11408,10 +11424,10 @@ use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf {});
+json_schema_rs::deserialize_untagged!(Root {});
 
 ";
         assert_eq!(expected, actual);
@@ -11433,10 +11449,10 @@ use json_schema_rs_macro::ToJsonSchema;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum RootOneOf {
+pub enum Root {
 }
 
-json_schema_rs::deserialize_untagged!(RootOneOf {});
+json_schema_rs::deserialize_untagged!(Root {});
 
 ";
         assert_eq!(expected, actual);
@@ -11881,12 +11897,12 @@ pub struct Big {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Big(Box<Big>),
     String(String),
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf { Big(Box<Big>), String(String) });
+json_schema_rs::deserialize_untagged!(Root { Big(Box<Big>), String(String) });
 
 ";
         assert_eq!(expected, actual);
@@ -12904,11 +12920,11 @@ pub struct RootObject {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Object(RootObject),
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf { Object(RootObject) });
+json_schema_rs::deserialize_untagged!(Root { Object(RootObject) });
 
 "#;
         assert_eq!(expected, actual);
@@ -12969,11 +12985,11 @@ pub struct RootObject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum RootOneOf {
+pub enum Root {
     Object(RootObject),
 }
 
-json_schema_rs::deserialize_untagged!(RootOneOf { Object(RootObject) });
+json_schema_rs::deserialize_untagged!(Root { Object(RootObject) });
 
 "#;
         assert_eq!(expected, actual);
@@ -15815,7 +15831,7 @@ use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct ShapeVariant0 {
+pub struct ShapeR {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<f64>,
     #[serde(flatten)]
@@ -15823,7 +15839,7 @@ pub struct ShapeVariant0 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct ShapeVariant1 {
+pub struct ShapeW {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
     #[serde(flatten)]
@@ -15833,11 +15849,11 @@ pub struct ShapeVariant1 {
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 pub enum Shape {
-    Variant0(ShapeVariant0),
-    Variant1(ShapeVariant1),
+    R(ShapeR),
+    W(ShapeW),
 }
 
-json_schema_rs::deserialize_untagged!(Shape { Variant0(ShapeVariant0), Variant1(ShapeVariant1) });
+json_schema_rs::deserialize_untagged!(Shape { R(ShapeR), W(ShapeW) });
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
 pub struct Root {
@@ -15866,7 +15882,7 @@ use json_schema_rs_macro::ToJsonSchema;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct ShapeVariant0 {
+pub struct ShapeR {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r: Option<f64>,
     #[serde(flatten)]
@@ -15874,7 +15890,7 @@ pub struct ShapeVariant0 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, json_schema_rs_macro::Deserialize, ToJsonSchema)]
-pub struct ShapeVariant1 {
+pub struct ShapeW {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub w: Option<f64>,
     #[serde(flatten)]
@@ -15884,12 +15900,12 @@ pub struct ShapeVariant1 {
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum ShapeOneOf {
-    Variant0(ShapeVariant0),
-    Variant1(ShapeVariant1),
+pub enum Shape {
+    R(ShapeR),
+    W(ShapeW),
 }
 
-json_schema_rs::deserialize_untagged!(ShapeOneOf { Variant0(ShapeVariant0), Variant1(ShapeVariant1) });
+json_schema_rs::deserialize_untagged!(Shape { R(ShapeR), W(ShapeW) });
 
 "#;
         assert_eq!(expected, actual);
@@ -18148,17 +18164,17 @@ use json_schema_rs_macro::ToJsonSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Small(i64),
     Large(i64),
 }
 
-json_schema_rs::deserialize_union!(RootAnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
+json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
     0 => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Small),
     _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Large),
 });
 
-json_schema_rs::self_validating!(RootAnyOf, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18199,29 +18215,29 @@ use json_schema_rs_macro::ToJsonSchema;
 #[serde(untagged)]
 pub enum RootVariant0AnyOf {
     String(String),
-    RootAnyOf(Box<RootAnyOf>),
+    Root(Box<Root>),
 }
 
 json_schema_rs::deserialize_union!(RootVariant0AnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
     0 => <String as Deserialize>::deserialize(value).map(Self::String),
-    _ => <Box<RootAnyOf> as Deserialize>::deserialize(value).map(Self::RootAnyOf),
+    _ => <Box<Root> as Deserialize>::deserialize(value).map(Self::Root),
 }, in_place_loop);
 
 json_schema_rs::self_validating!(RootVariant0AnyOf, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Variant0(RootVariant0AnyOf),
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(RootAnyOf, TYPE_VALIDATORS, AnyOf, Some(2), [0, 3], |value| {
+json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(2), [0, 3], |value| {
     0 => <RootVariant0AnyOf as Deserialize>::deserialize(value).map(Self::Variant0),
     _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
 }, in_place_loop);
 
-json_schema_rs::self_validating!(RootAnyOf, TYPE_VALIDATORS, 2);
+json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 2);
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18275,17 +18291,17 @@ json_schema_rs::self_validating!(RootVariant0AnyOf, TYPE_VALIDATORS, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Variant0(RootVariant0AnyOf),
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(RootAnyOf, TYPE_VALIDATORS, AnyOf, Some(3), [0, 4], |value| {
+json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(3), [0, 4], |value| {
     0 => <RootVariant0AnyOf as Deserialize>::deserialize(value).map(Self::Variant0),
     _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
 });
 
-json_schema_rs::self_validating!(RootAnyOf, TYPE_VALIDATORS, 3);
+json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 3);
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18373,17 +18389,17 @@ use json_schema_rs_macro::ToJsonSchema;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
 #[json_schema(one_of)]
-pub enum RootOneOf {
+pub enum RootInner {
     String(String),
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(RootOneOf, TYPE_VALIDATORS, OneOf, Some(0), [1, 2], |value| {
+json_schema_rs::deserialize_union!(RootInner, TYPE_VALIDATORS, OneOf, Some(0), [1, 2], |value| {
     0 => <String as Deserialize>::deserialize(value).map(Self::String),
     _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
 });
 
-json_schema_rs::self_validating!(RootOneOf, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating!(RootInner, TYPE_VALIDATORS, 0);
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,
@@ -18401,7 +18417,7 @@ static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs
     ],
 );
 
-pub type Root = Option<RootOneOf>;
+pub type Root = Option<RootInner>;
 
 "##;
         assert_eq!(expected, actual);
@@ -19898,8 +19914,9 @@ pub type Root = Option<Foo>;
             item_names(&schema, &settings).1
         })
         .collect();
-        // Untitled and blank-titled branches keep their position, a branch with a label keeps
-        // it (`GeometryItems`) and a `$ref` branch keeps its definition's name, under both.
+        // Untitled and blank-titled branches are named by a property only they declare
+        // (`GeometryE`), a branch with a label keeps it (`GeometryItems`) and a `$ref` branch keeps
+        // its definition's name, under both.
         let expected: Vec<Vec<&str>> = vec![
             vec![
                 "Circle",
@@ -19910,11 +19927,11 @@ pub type Root = Option<Foo>;
                 "GeoJsonLineType",
                 "GeoJsonPoint",
                 "GeoJsonPointType",
+                "GeometryE",
+                "GeometryEType",
+                "GeometryF",
+                "GeometryFType",
                 "GeometryOneOf",
-                "GeometryVariant2",
-                "GeometryVariant2Type",
-                "GeometryVariant3",
-                "GeometryVariant3Type",
                 "Root",
                 "Shape",
                 "ShapeAnyOf",
@@ -19929,13 +19946,13 @@ pub type Root = Option<Foo>;
                 "GeoJsonLineType",
                 "GeoJsonPoint",
                 "GeoJsonPointType",
+                "GeometryE",
+                "GeometryEType",
+                "GeometryF",
+                "GeometryFType",
                 "GeometryItems",
                 "GeometryItemsType",
                 "GeometryOneOf",
-                "GeometryVariant2",
-                "GeometryVariant2Type",
-                "GeometryVariant3",
-                "GeometryVariant3Type",
                 "Root",
                 "Shape",
                 "ShapeAnyOf",
@@ -20154,7 +20171,7 @@ pub type Root = serde_json::Value;
             ("Root", vec!["Root", "RootInner"]),
             ("Root", vec!["Root", "RootInner"]),
             ("Root", vec!["Root", "RootInner"]),
-            ("Root", vec!["Root", "RootA", "RootOneOf"]),
+            ("Root", vec!["Root", "RootA", "RootInner"]),
             ("Root", vec!["Foo", "Root"]),
         ]
         .into_iter()
@@ -20200,6 +20217,344 @@ pub type Root = serde_json::Value;
                 "title": "Veg", "type": ["object", "null"], "properties": {"a": {"type": "string"}}
             }),
             &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    /// Every item name of the first schema's output and every union variant as
+    /// `Union::Variant(Type)`, sorted.
+    fn names_and_variants(value: &serde_json::Value, settings: &CodeGenSettings) -> Vec<String> {
+        let output: super::GenerateRustOutput =
+            generate_rust(&schemas_of(std::slice::from_ref(value)), settings).unwrap();
+        let text: String = String::from_utf8(output.per_schema[0].clone()).unwrap();
+        let mut out: Vec<String> = Vec::new();
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if let Some(rest) = ["pub struct ", "pub enum ", "pub type "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+            {
+                let name: String = rest
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                current = line.starts_with("pub enum ").then(|| name.clone());
+                out.push(name);
+            } else if line == "}" {
+                current = None;
+            } else if let Some(ref union) = current
+                && let Some(variant) = line.strip_prefix("    ").and_then(|v| v.strip_suffix(','))
+                && variant.ends_with(')')
+                && !variant.starts_with('#')
+            {
+                out.push(format!("{union}::{variant}"));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    // --- Union branches named by a property only they declare ---
+
+    #[test]
+    fn union_branch_is_named_after_a_property_only_it_declares() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Run(RootRun)",
+            "Root::When(RootWhen)",
+            "RootRun",
+            "RootWhen",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"run": {}}},
+                {"type": "object", "properties": {"when": {}}}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_branches_declaring_the_same_properties_keep_positions() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Variant0(RootVariant0)",
+            "Root::Variant1(RootVariant1)",
+            "RootVariant0",
+            "RootVariant1",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"run": {"type": "string"}}},
+                {"type": "object", "properties": {"run": {"type": "integer"}}}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn declared_property_label_skips_properties_another_branch_requires() {
+        // `a` is declared by the first branch only, but the second requires it.
+        let expected: Vec<String> =
+            strings(&["Root", "Root::A(RootA)", "Root::B(RootB)", "RootA", "RootB"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"anyOf": [
+                {"type": "object", "properties": {"a": {}, "b": {}}},
+                {"type": "object", "properties": {"a": {}}, "required": ["a"]}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn required_property_and_type_outrank_a_declared_property() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Key(RootKey)",
+            "Root::String(String)",
+            "RootKey",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"extra": {}, "key": {}}, "required": ["key"]},
+                {"type": "string"}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn declared_property_label_names_the_variant_under_property_key_names() {
+        let settings: CodeGenSettings = CodeGenSettings::builder()
+            .self_validating(false)
+            .constrained_newtypes(false)
+            .model_name_source(ModelNameSource::PropertyKeyFirst)
+            .build();
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "StepOneOf",
+            "StepOneOf::Run(StepRun)",
+            "StepOneOf::When(StepWhen)",
+            "StepRun",
+            "StepWhen",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"type": "object", "properties": {"step": {"title": "A step", "oneOf": [
+                {"type": "object", "properties": {"run": {}}},
+                {"type": "object", "properties": {"when": {}}}
+            ]}}}),
+            &settings,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- `allOf` results named by what holds them, not their first `$ref` ---
+
+    #[test]
+    fn all_of_result_is_named_after_its_property_not_its_first_ref() {
+        let expected: Vec<String> = strings(&["Owner", "Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}},
+                "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_result_under_definitions_is_named_after_its_property() {
+        let expected: Vec<String> = strings(&["Owner", "Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"owner": {"allOf": [{"$ref": "#/definitions/Person"}, {"required": ["id"]}]}},
+                "definitions": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_result_is_named_after_its_title() {
+        let expected: Vec<String> = strings(&["AccountOwner", "Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"title": "Account owner", "allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}},
+                "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_with_siblings_and_all_of_of_a_ref_are_named_alike() {
+        let expected: Vec<Vec<String>> = vec![
+            strings(&["Owner", "Person", "Root"]),
+            strings(&["Owner", "Person", "Root"]),
+        ];
+        let actual: Vec<Vec<String>> = [
+            serde_json::json!({"$ref": "#/$defs/Person", "required": ["id"]}),
+            serde_json::json!({"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}),
+        ]
+        .into_iter()
+        .map(|owner| {
+            names_and_variants(
+                &serde_json::json!({
+                    "type": "object",
+                    "properties": {"owner": owner},
+                    "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+                }),
+                &default_settings(),
+            )
+        })
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_of_a_ref_and_annotations_is_the_definition() {
+        let expected: Vec<String> = strings(&["Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"description": "The owner."}]}},
+                "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn pure_ref_property_is_the_definition() {
+        let expected: Vec<String> = strings(&["Person", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"owner": {"$ref": "#/$defs/Person"}},
+                "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn all_of_result_qualifies_its_children_with_its_own_name() {
+        let expected: Vec<String> =
+            strings(&["Owner", "OwnerKind", "Person", "Pet", "PetKind", "Root"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "owner": {"allOf": [
+                        {"$ref": "#/$defs/Person"},
+                        {"properties": {"kind": {"enum": ["a", "b"]}}}
+                    ]},
+                    "pet": {"type": "object", "properties": {"kind": {"enum": ["c", "d"]}}}
+                },
+                "$defs": {"Person": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_definition_branches_are_named_after_their_labels() {
+        let expected: Vec<String> = strings(&["Root", "X", "X::B(XB)", "X::C(XC)", "XB", "XC"]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {"x": {"$ref": "#/$defs/X"}},
+                "$defs": {"X": {
+                    "type": "object",
+                    "properties": {"a": {}},
+                    "oneOf": [
+                        {"properties": {"b": {"type": "string"}}, "required": ["b"]},
+                        {"properties": {"c": {"type": "integer"}}, "required": ["c"]}
+                    ]
+                }}
+            }),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    // --- Root unions take the root's name without a suffix ---
+
+    #[test]
+    fn titled_root_union_takes_the_title() {
+        let expected: Vec<String> = strings(&[
+            "Config",
+            "Config::Object(BTreeMap<String, serde_json::Value>)",
+            "Config::String(String)",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"title": "Config", "oneOf": [{"type": "object"}, {"type": "string"}]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn untitled_root_union_is_root() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Object(BTreeMap<String, serde_json::Value>)",
+            "Root::String(String)",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"anyOf": [{"type": "object"}, {"type": "string"}]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn property_union_keeps_its_suffix() {
+        let expected: Vec<String> = strings(&[
+            "ConfigOneOf",
+            "ConfigOneOf::Object(BTreeMap<String, serde_json::Value>)",
+            "ConfigOneOf::String(String)",
+            "Root",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"type": "object", "properties": {"config": {"oneOf": [{"type": "object"}, {"type": "string"}]}}}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn nullable_titled_root_union_names_the_inner_union_after_the_alias() {
+        let expected: (Vec<String>, Vec<String>) = (
+            strings(&["Config"]),
+            strings(&["Config", "ConfigInner", "ConfigObject"]),
+        );
+        let actual: (Vec<String>, Vec<String>) = item_names(
+            &serde_json::json!({"title": "Config", "oneOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}},
+                {"type": "string"},
+                {"type": "null"}
+            ]}),
+            &default_settings(),
         );
         assert_eq!(expected, actual);
     }
@@ -21571,12 +21926,12 @@ mod converted_schemas {
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Decimal(#[json_schema(with = "converted_schemas::Decimal")] rust_decimal::Decimal),
     Integer(i64),
 }
 
-json_schema_rs::deserialize_untagged!(RootAnyOf { Decimal(rust_decimal::Decimal), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
+json_schema_rs::deserialize_untagged!(Root { Decimal(rust_decimal::Decimal), Integer(i64 = with(json_schema_rs::integer::deserialize)) });
 
 "##.to_string());
         assert_eq!(expected, actual);
@@ -21602,17 +21957,17 @@ mod converted_schemas {
 
 #[derive(Debug, Clone, PartialEq, Serialize, ToJsonSchema)]
 #[serde(untagged)]
-pub enum RootAnyOf {
+pub enum Root {
     Decimal(#[json_schema(with = "converted_schemas::Decimal")] rust_decimal::Decimal),
     Integer(i64),
 }
 
-json_schema_rs::deserialize_union!(RootAnyOf, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
+json_schema_rs::deserialize_union!(Root, TYPE_VALIDATORS, AnyOf, Some(0), [1, 2], |value| {
     0 => <rust_decimal::Decimal as Deserialize>::deserialize(value).map(Self::Decimal),
     _ => json_schema_rs::integer::deserialize::<_, i64>(value).map(Self::Integer),
 });
 
-json_schema_rs::self_validating!(RootAnyOf, TYPE_VALIDATORS, 0);
+json_schema_rs::self_validating!(Root, TYPE_VALIDATORS, 0);
 
 static TYPE_VALIDATORS: json_schema_rs::TypeValidators<'static> = json_schema_rs::TypeValidators::new(
     None,

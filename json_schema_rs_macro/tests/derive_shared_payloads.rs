@@ -735,7 +735,7 @@ fn generated_types_read_a_shared_payload() {
         json!({"outer": "C", "inner": "A", "v": true}),
     ]
     .into_iter()
-    .map(|instance: Value| schema_0::RootOneOf::try_from(instance).is_ok())
+    .map(|instance: Value| schema_0::Root::try_from(instance).is_ok())
     .collect();
     assert_eq!(expected, actual);
 }
