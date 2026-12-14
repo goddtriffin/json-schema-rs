@@ -2798,7 +2798,8 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 /// repeats the union's name; a property it requires that no other branch requires
 /// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); a property it
 /// declares in `properties` (not as `false`) that no other branch declares or requires, the
-/// first by key (`StepRun`), unless it has a title; else `None`, and the variant takes its position (`StepVariant1`).
+/// first by key (`StepRun`), unless it has a title; else `None`, and the variant takes its
+/// position (`StepVariant1`).
 fn variant_labels(
     base: &str,
     live: &[(usize, Conjunct<'_>)],
