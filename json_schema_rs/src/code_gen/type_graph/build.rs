@@ -3252,7 +3252,7 @@ impl<'r> Facts<'r> {
             {
                 facts.items.push(Conjunct {
                     schema: items,
-                    scope: c.scope,
+                    scope: registry.enter(c.scope, items),
                     pointer: pointer_push(&c.pointer, "items"),
                     skip: 0,
                 });
@@ -3285,7 +3285,7 @@ impl<'r> Facts<'r> {
                         entry.deprecated = merge_deprecated(entry.deprecated, p.deprecated);
                         entry.conjuncts.push(Conjunct {
                             schema: p,
-                            scope: c.scope,
+                            scope: registry.enter(c.scope, p),
                             pointer: pointer_push(&pointer_push(&c.pointer, "properties"), key),
                             skip: 0,
                         });
@@ -3319,7 +3319,7 @@ impl<'r> Facts<'r> {
                     [] => facts.deny_unknown = true,
                     [(a, [keyword, pattern])] => facts.additional.push(Conjunct {
                         schema: a,
-                        scope: c.scope,
+                        scope: registry.enter(c.scope, a),
                         pointer: if *keyword == "additionalProperties" {
                             pointer_push(&c.pointer, keyword)
                         } else {

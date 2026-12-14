@@ -13,6 +13,8 @@ This directory holds cloned competitor repos, and research reports for JSON Sche
 3. One subagent per competitor runs the **competitor-json-schema-codegen-analysis** skill against its clone. A refresh is always a full deep re-analysis (every section re-read against the code; algorithms, data structures, and performance techniques at mechanism depth), never a metadata or changelog touch-up. Agents read code only: no fetching, building, executing, or benchmarking.
 4. Update `synthesis.md` sections affected by changed reports.
 
+`make harvest` runs our code generator on every test schema of the cloned code generators (the directories and the known failures are listed in `json_schema_rs/tests/harvest.json`; see `json_schema_rs/tests/harvest.rs`).
+
 The performance benchmark harness (shared JSON Schema fixtures, runner, and results) lives in the top-level **`json_schema_rs_benchmark/`** workspace crate, next to `json_schema_rs/`. Run it with `make benchmark`; see `json_schema_rs_benchmark/README.md`.
 
 JSON Schema specifications are **downloaded** via `make vendor_specs` (not stored in the repo). They appear under **specs/** after you run that command from the repository root. Report wording like "vendored draft 2020-12 meta-schemas" refers to this same local specs directory populated by the download script.
