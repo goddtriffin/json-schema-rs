@@ -471,6 +471,23 @@ _latest_stable() {
         | grep -o '"max_stable_version":"[^"]*"' | head -n 1 | cut -d '"' -f 4
 }
 
+# _sync_lock_files: bring both lock files in line with the committed manifests before they are
+# read, as the next build would: `cargo update --workspace` creates a missing lock file and
+# re-resolves only the entries a manifest no longer allows, leaving every other pin alone.
+# isolated/Cargo.lock is not committed, so a worktree's copy can predate a competitor bump on
+# main; read as is, it would report the bumped crate as stale. A competitor whose newest release
+# is outside its manifest requirement still resolves to an older one and fails the check. When
+# the update fails (offline, say), warn and go on with the lock files as they are.
+_sync_lock_files() {
+    if ! cargo update --workspace --quiet --manifest-path "${REPO_ROOT}/Cargo.toml"; then
+        echo "  WARNING: cargo update failed for Cargo.lock; checking its existing pins" >&2
+    fi
+    if ! _isolated_cargo update --workspace --quiet; then
+        echo "  WARNING: cargo update failed for isolated/Cargo.lock; checking its existing pins," \
+            "which may predate the manifest" >&2
+    fi
+}
+
 # check_competitor_versions: fail unless every competitor is its newest stable release, so the
 # harness never measures against a target that has already moved. Each linked crate (Cargo.lock)
 # must equal the newest stable on crates.io (the Rust competitor CLIs are then installed at that
@@ -478,14 +495,7 @@ _latest_stable() {
 # with a warning.
 check_competitor_versions() {
     local stale=0 pair crate locked latest lock manifest
-    # Bring both lock files in line with the committed manifests before reading them, as the
-    # next build would: `cargo update --workspace` creates a missing lock file and re-resolves
-    # only the entries a manifest no longer allows, leaving every other pin alone.
-    # isolated/Cargo.lock is not committed, so a worktree's copy can predate a competitor bump on
-    # main; read as is, it would report the bumped crate as stale. A competitor whose newest
-    # release is outside its manifest requirement still resolves to an older one and fails below.
-    cargo update --workspace --quiet --manifest-path "${REPO_ROOT}/Cargo.toml"
-    _isolated_cargo update --workspace --quiet
+    _sync_lock_files
     # <linked crate>:<crate linked from isolated/ ("isolated") or from the main benchmark crate
     # ("main")>
     for pair in jsonschema:main typify:main boon:main valico:main jsonschema-valid:main \

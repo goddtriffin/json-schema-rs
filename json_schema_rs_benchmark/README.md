@@ -373,7 +373,8 @@ code*), so the trend is visible in the history.
   extra its `--http-local-ref-path <dir>` reads each http(s) `$ref` from `<dir>/<host>/<path>`
   instead of the network, so the driver first copies every resource there under its `$id`
   (`competitors/python/http_ref_mirror.py`, untimed), for its codegen and pydantic's model
-  generation. A tool that cannot take extra documents (typify, schemafy,
+  generation; a resource whose `$id` is not an http(s) URL it can map is left out, so only a
+  `$ref` to it fails that cell. A tool that cannot take extra documents (typify, schemafy,
   jsonschema_code_generator, jsonschema-valid, `jsonschema-cli`,
   json-schema-to-typescript) fails that cell with "cannot load the fixture's resource
   documents". A fixture with a `$ref` to any document it does not vendor

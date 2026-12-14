@@ -398,8 +398,9 @@ _no_resources() {
 
 # _http_ref_args <dir> [resource...]: copy the resources under <dir> where
 # datamodel-code-generator's --http-local-ref-path looks for their root $id, and set
-# http_ref_args to that option (empty without resources). Fails when a resource has no http(s)
-# root $id it can map. The copy is made once, untimed, when the command line is built.
+# http_ref_args to that option (empty without resources). A resource whose root $id the tool
+# cannot map (not http(s), or a path leaving <dir>) is skipped, so only a $ref to it fails, in
+# that tool's cell. The copy is made once, untimed, when the command line is built.
 _http_ref_args() {
     local dir="$1"
     shift
