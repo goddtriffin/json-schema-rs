@@ -564,6 +564,22 @@ pub fn run() {
                         .help("Print only the one error most likely to say what is wrong with each payload, as the library's best_match picks it (the summary still counts every error)"),
                 )
                 .arg(
+                    Arg::new("coerce-types")
+                        .long("coerce-types")
+                        .value_name("MODE")
+                        .value_parser(["scalars", "arrays"])
+                        .conflicts_with("output")
+                        .help("Convert each value to a type its schema asks for before validating (\"5\" to 5, \"true\" to true, 1 to \"1\", \"\" to null; arrays also wraps a scalar into [x] and unwraps a one-item array), and print the payload as changed to stdout when it conforms. Only schemas that apply whatever the payload holds change it, not anyOf, oneOf, not or if/then/else branches"),
+                )
+                .arg(
+                    Arg::new("remove-additional")
+                        .long("remove-additional")
+                        .value_name("MODE")
+                        .value_parser(["disallowed", "undeclared"])
+                        .conflicts_with("output")
+                        .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
+                )
+                .arg(
                     Arg::new("apply-defaults")
                         .long("apply-defaults")
                         .action(clap::ArgAction::SetTrue)

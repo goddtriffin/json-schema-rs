@@ -4612,6 +4612,94 @@ fn cli_validate_apply_defaults_conflicts_with_output() {
     assert_eq!(expected, actual);
 }
 
+#[test]
+fn cli_validate_coerce_types_prints_coerced_payload() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"properties":{"page":{"type":"integer"},"debug":{"type":"boolean"}}}"#,
+        r#"{"page": "2", "debug": "false"}"#,
+        &["--coerce-types", "scalars"],
+    );
+    let expected: (i32, String, String) = (
+        0,
+        "{\n  \"debug\": false,\n  \"page\": 2\n}\n".to_string(),
+        String::new(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_coerce_types_arrays_wraps_scalar() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"properties":{"tags":{"type":"array","items":{"type":"string"}}}}"#,
+        r#"{"tags": "a"}"#,
+        &["--coerce-types", "arrays"],
+    );
+    let expected: (i32, String, String) = (
+        0,
+        "{\n  \"tags\": [\n    \"a\"\n  ]\n}\n".to_string(),
+        String::new(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_coerce_types_reports_errors_of_coerced_payload() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"type":"integer","minimum":10}"#,
+        r#""5""#,
+        &["--coerce-types", "scalars"],
+    );
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "root: value 5 is below minimum 10\nerror: validation failed with 1 error(s)\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_remove_additional_disallowed_prints_payload() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"properties":{"a":{}},"additionalProperties":false}"#,
+        r#"{"a": 1, "b": 2}"#,
+        &["--remove-additional", "disallowed"],
+    );
+    let expected: (i32, String, String) = (0, "{\n  \"a\": 1\n}\n".to_string(), String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_remove_additional_undeclared_prints_payload() {
+    let actual: (i32, String, String) = run_cli_validate_streams(
+        r#"{"properties":{"a":{}}}"#,
+        r#"{"a": 1, "b": 2}"#,
+        &["--remove-additional", "undeclared"],
+    );
+    let expected: (i32, String, String) = (0, "{\n  \"a\": 1\n}\n".to_string(), String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_remove_additional_rejects_unknown_mode() {
+    let (code, _stdout, _stderr): (i32, String, String) =
+        run_cli_validate_streams(r#"{}"#, "{}", &["--remove-additional", "all"]);
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_coerce_types_conflicts_with_output() {
+    let (code, _stdout, _stderr): (i32, String, String) = run_cli_validate_streams(
+        r#"{"maximum":10}"#,
+        "5",
+        &["--coerce-types", "scalars", "--output", "basic"],
+    );
+    let expected: i32 = 2;
+    let actual: i32 = code;
+    assert_eq!(expected, actual);
+}
+
 /// A payload larger than any OS pipe buffer, on an argument error the CLI reports before reading
 /// stdin: writing it to a pipe always fails with `BrokenPipe` once the child exits. The run must
 /// still report the conflict.
@@ -6866,7 +6954,7 @@ fn cli_validate_apply_defaults_takes_one_payload() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: --apply-defaults validates one payload, and prints it with its defaults\n"
+        "error: --coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it\n"
             .to_string(),
     );
     assert_eq!(expected, actual);

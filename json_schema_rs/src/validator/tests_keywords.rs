@@ -48,6 +48,15 @@ fn compile(schema: &JsonSchema) -> CompiledSchema {
     CompiledSchema::new(&registry).expect("compile schema")
 }
 
+/// `schema` compiled with [`CompiledSchemaBuilder::apply_defaults`] on.
+fn compile_with_defaults(schema: &JsonSchema) -> CompiledSchema {
+    let registry: Registry<'_> = Registry::new(schema).expect("build registry");
+    CompiledSchema::builder()
+        .apply_defaults(true)
+        .build(&registry)
+        .expect("compile schema")
+}
+
 /// The compile result of `schema`, without the compiled schema (which has no `PartialEq`).
 fn compile_result(schema: &JsonSchema) -> Result<(), CompileErrors> {
     let registry: Registry<'_> = Registry::new(schema).expect("build registry");
@@ -4856,13 +4865,13 @@ fn iter_errors_enum_errors_share_one_allowed_list() {
 }
 
 #[test]
-fn validate_with_defaults_enum_errors_share_one_allowed_list() {
-    let compiled: CompiledSchema = compile(&schema(
+fn validate_mut_with_defaults_enum_errors_share_one_allowed_list() {
+    let compiled: CompiledSchema = compile_with_defaults(&schema(
         r#"{"properties":{"a":{"default":1}},"additionalProperties":{"enum":["a","b"]}}"#,
     ));
     let mut instance: Value = json!({"x": 1, "y": 2, "z": 3});
     let errors: Vec<ValidationError> = compiled
-        .validate_with_defaults(&mut instance)
+        .validate_mut(&mut instance)
         .expect_err("no extra property is in the enum");
     let actual: Vec<*const String> = allowed_lists(&errors);
     let expected: Vec<*const String> = vec![actual[0]; 3];
@@ -4934,13 +4943,13 @@ fn iter_errors_const_errors_share_one_expected_string() {
 }
 
 #[test]
-fn validate_with_defaults_const_errors_share_one_expected_string() {
-    let compiled: CompiledSchema = compile(&schema(
+fn validate_mut_with_defaults_const_errors_share_one_expected_string() {
+    let compiled: CompiledSchema = compile_with_defaults(&schema(
         r#"{"properties":{"a":{"default":1}},"additionalProperties":{"const":{"k":[1,2]}}}"#,
     ));
     let mut instance: Value = json!({"x": 1, "y": 2, "z": 3});
     let errors: Vec<ValidationError> = compiled
-        .validate_with_defaults(&mut instance)
+        .validate_mut(&mut instance)
         .expect_err("no extra property equals the const");
     let actual: Vec<*const u8> = const_strings(&errors);
     let expected: Vec<*const u8> = vec![actual[0]; 3];
@@ -7481,13 +7490,13 @@ fn masked_error_keeps_instance_location() {
     assert_eq!(expected, actual);
 }
 
-// --- validate_with_defaults ---
+// --- apply_defaults ---
 
 /// Validates `instance` against `schema` with defaults applied: the verdict and the instance
 /// as it was left.
 fn with_defaults(schema: &JsonSchema, mut instance: Value) -> (bool, Value) {
-    let verdict: bool = compile(schema)
-        .validate_with_defaults(&mut instance)
+    let verdict: bool = compile_with_defaults(schema)
+        .validate_mut(&mut instance)
         .is_ok();
     (verdict, instance)
 }
@@ -7750,10 +7759,10 @@ fn defaults_report_errors_of_instance_with_defaults() {
     let mut instance: Value = json!({});
     let expected: ValidationResult =
         Err(vec![expected_string("/a", "/properties/a/type", "number")]);
-    let actual: ValidationResult = compile(&schema(
+    let actual: ValidationResult = compile_with_defaults(&schema(
         r#"{"properties":{"a":{"type":"string","default":1}}}"#,
     ))
-    .validate_with_defaults(&mut instance);
+    .validate_mut(&mut instance);
     assert_eq!(expected, actual);
 }
 
