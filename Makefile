@@ -90,8 +90,9 @@ vendor_specs: ## download and vendor all JSON Schema specs from json-schema.org 
 	./specs/download.sh
 
 .PHONY: publish_dry_run
-publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in order library, macro, CLI, listing each package's files
-	$(ADMIT) cargo publish --package json-schema-rs --package json-schema-rs-macro --package jsonschemars --dry-run
+publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in order reverse core, library, macro, CLI, listing each package's files
+	$(ADMIT) cargo publish --package json-schema-rs-reverse-core --package json-schema-rs --package json-schema-rs-macro --package jsonschemars --dry-run
+	$(ADMIT) cargo package --package json-schema-rs-reverse-core --list
 	$(ADMIT) cargo package --package json-schema-rs --list
 	$(ADMIT) cargo package --package json-schema-rs-macro --list
 	$(ADMIT) cargo package --package jsonschemars --list

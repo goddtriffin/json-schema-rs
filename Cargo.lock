@@ -2083,6 +2083,7 @@ dependencies = [
  "indexmap",
  "jiff 1.1.1",
  "json-schema-rs",
+ "json-schema-rs-reverse-core",
  "proc-macro2",
  "quote",
  "rust_decimal",
@@ -2108,6 +2109,14 @@ dependencies = [
  "syn 3.0.10",
  "toddstack-frontend-engine",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json-schema-rs-reverse-core"
+version = "0.1.2"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
 ]
 
 [[package]]

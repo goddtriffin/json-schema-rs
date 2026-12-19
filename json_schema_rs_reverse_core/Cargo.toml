@@ -1,0 +1,26 @@
+[package]
+name = "json-schema-rs-reverse-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/json-schema-rs-reverse-core"
+homepage.workspace = true
+description = "The reader behind json-schema-rs's #[derive(ToJsonSchema)]: reads a Rust type's definition and its serde and json_schema attributes into a model of the schema it has."
+license.workspace = true
+keywords = ["json-schema", "derive", "serde", "schema", "reverse"]
+categories = ["development-tools::procedural-macro-helpers", "encoding"]
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+proc-macro2.workspace = true
+syn = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+# Line and column of spans outside a compiler run, so unit tests can check where an error points.
+proc-macro2 = { workspace = true, features = ["span-locations"] }

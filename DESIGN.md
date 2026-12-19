@@ -4976,6 +4976,7 @@ shape, so `n` standalones cost linear time, not a comparison with each one inlin
 | Crate | Role |
 |---|---|
 | `json_schema_rs` | The library: model, registry, validator, codegen (the default `codegen` feature), schema generation |
+| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only) |
 | `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!` (the default `codegen` feature), `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
@@ -4993,8 +4994,8 @@ validator and the derives, not codegen. With `codegen` the macro crate depends o
 `json_schema_to_rust!` runs codegen while compiling, so Cargo builds the macro after the whole library and a
 consumer waits for both in series. Without it the macro crate does not depend on the library at all and the two
 build in parallel; the library also drops `heck` and its codegen modules. The derives need only `RenameRule`
-from the library while expanding, so the macro crate keeps its own copy (`rename_rule.rs`), and a test with
-`codegen` on checks that both give the same names. The cut is a feature, not a separate derive crate: a
+from the library while expanding, so the reverse core keeps its own copy (`rename_rule.rs`), and a test in the
+macro crate with `codegen` on checks that both give the same names. The cut is a feature, not a separate derive crate: a
 proc-macro crate cannot re-export another's macros, so a third crate would change the paths users and
 generated code write (`json_schema_rs_macro::Deserialize`). `codegen` is on by default so `cargo add` still
 gives everything. The macro crate's features that forward to the library (`uuid`, `chrono`, ...) are weak
@@ -5003,16 +5004,22 @@ output. `jsonschemars` and the playground name `codegen` on their dependency, so
 features unify. Cargo unifies features across a build, so if anything in a build enables `codegen`, the
 consumer waits for it again: that costs build time, never correctness.
 
+**`#[derive(ToJsonSchema)]` is a reader and an emitter.** `json_schema_rs_reverse_core` reads the type and its
+attributes into a `TypeModel` (every check and error, at the spans the user wrote); the macro crate emits the impls
+from it. The reader writes no tokens and the emitter reads no attribute, so other front ends (the CLI, the
+playground) can share the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
+still compiles alongside the library.
+
 **This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
 `Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
 items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
 against the library release it came from. A caret requirement would let a lockfile pair a newer macro with an
 older library and fail to compile. The library depends on none of the others, so crates.io takes them in
-dependency order: library, macro, CLI. A project that depends on both always resolves one version of each, the
-same one; a lockfile or requirement that holds the library at another version fails in resolution, with Cargo
-naming both requirements, rather than in the macro's expansion. Without `codegen` the macro crate does not
-depend on the library, so Cargo cannot enforce the pair, and the README tells such crates to require both at
-`=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
+dependency order: reverse core, library, macro, CLI. A project that depends on both always resolves one
+version of each, the same one; a lockfile or requirement that holds the library at another version fails in
+resolution, with Cargo naming both requirements, rather than in the macro's expansion. Without `codegen` the
+macro crate does not depend on the library, so Cargo cannot enforce the pair, and the README tells such crates
+to require both at `=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
 "<message>");` with its own version and a message the macro builds, since only the macro knows its version: a
 mismatch is one compile error that names the macro's version, the library version it needs and the fix (pin
 both with `=`), instead of errors about missing `#[doc(hidden)]` items. Publish order is

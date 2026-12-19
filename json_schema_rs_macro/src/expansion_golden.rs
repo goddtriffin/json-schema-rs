@@ -133,7 +133,7 @@ fn corpus() -> Vec<(String, DeriveInput)> {
 }
 
 /// The derive's output for `input`: its tokens, or its errors as `compile_error!` tokens.
-fn expansion(input: DeriveInput) -> String {
+fn expansion(input: &DeriveInput) -> String {
     expand_to_json_schema(input)
         .unwrap_or_else(|error: syn::Error| error.to_compile_error())
         .to_string()
@@ -152,7 +152,7 @@ fn expansion_golden() {
     let mut actual: String = String::from("file\ttype\tlength\tfnv1a64\n");
     for (file, input) in corpus() {
         let name: String = input.ident.to_string();
-        let text: String = expansion(input);
+        let text: String = expansion(&input);
         writeln!(
             actual,
             "{file}\t{name}\t{}\t{:016x}",
@@ -182,7 +182,7 @@ fn expansion_time() {
         let inputs: Vec<DeriveInput> = items.clone();
         let start: Instant = Instant::now();
         for input in inputs {
-            black_box(expand_to_json_schema(black_box(input)).is_ok());
+            black_box(expand_to_json_schema(black_box(&input)).is_ok());
         }
         rounds.push(start.elapsed().as_nanos());
     }
