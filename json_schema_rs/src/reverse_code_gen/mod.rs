@@ -12,6 +12,7 @@ mod dynamic_anchors;
 mod error;
 mod generated;
 mod inlined_unknown_keywords;
+pub mod kernels;
 mod recursive_refs;
 mod ref_tails;
 mod repeated_resources;
@@ -766,7 +767,7 @@ impl SchemaGenerator {
     /// name of the named type it describes, if any.
     pub(super) fn payload(
         &mut self,
-        flattened: fn(&mut SchemaGenerator) -> JsonSchema,
+        flattened: derive_support::SchemaRef<'_>,
     ) -> (JsonSchema, Option<String>) {
         // serde reads it from an owned copy of the map.
         self.named_reading(Reader::Buffered, flattened)
@@ -776,11 +777,11 @@ impl SchemaGenerator {
     /// keys earlier walks settled.
     pub(super) fn flattened_keys(
         &mut self,
-        keys: fn(&mut derive_support::KeyWalk) -> derive_support::FlattenedKeys,
+        keys: derive_support::KeysRef<'_>,
     ) -> derive_support::FlattenedKeys {
         let mut walk: derive_support::KeyWalk =
             derive_support::KeyWalk::from_settled(std::mem::take(&mut self.settled_keys));
-        let found: derive_support::FlattenedKeys = keys(&mut walk);
+        let found: derive_support::FlattenedKeys = keys.call(&mut walk);
         self.settled_keys = walk.into_settled();
         found
     }
@@ -790,10 +791,10 @@ impl SchemaGenerator {
     pub(super) fn named_reading(
         &mut self,
         reader: Reader,
-        build: fn(&mut SchemaGenerator) -> JsonSchema,
+        build: derive_support::SchemaRef<'_>,
     ) -> (JsonSchema, Option<String>) {
         self.inlined_name = None;
-        let schema: JsonSchema = self.reading(reader, build);
+        let schema: JsonSchema = self.reading(reader, |generator: &mut Self| build.call(generator));
         (schema, self.inlined_name.take())
     }
 
@@ -854,8 +855,8 @@ impl SchemaGenerator {
         body
     }
 
-    /// Returns the schema `build` gives the `from` or `try_from` type `T`: the schema of the type
-    /// serde reads it as, written in place.
+    /// Returns the schema `build` gives the `from` or `try_from` type `id` (its
+    /// [`std::any::type_name`]): the schema of the type serde reads it as, written in place.
     ///
     /// A type that holds itself with no named type on the way (`from = "Vec<Self>"`) has a
     /// definition of its own instead (preferred `$defs` key `name`), so the recursion is a `$ref`.
@@ -863,12 +864,12 @@ impl SchemaGenerator {
         clippy::needless_pass_by_value,
         reason = "a name is taken by value so a caller passes a `&str`, a `&String` or a `LazyName` alike"
     )]
-    fn forwarded_subschema<T: ?Sized>(
+    pub(super) fn forwarded_subschema(
         &mut self,
+        id: &'static str,
         name: impl DefinitionName,
-        build: fn(&mut Self) -> JsonSchema,
+        build: derive_support::SchemaRef<'_>,
     ) -> JsonSchema {
-        let id: &'static str = std::any::type_name::<T>();
         let key: (&'static str, bool) = (id, self.reader == Reader::Buffered);
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.forwarded_definitions.get(&key) {
@@ -884,7 +885,7 @@ impl SchemaGenerator {
             scope.forwarded_definitions.insert(key, index);
             return ref_schema(provisional_ref(index));
         }
-        let body: JsonSchema = build(self);
+        let body: JsonSchema = build.call(self);
         self.forwarding.values.remove(&id);
         let scope: &mut Scope = self.current_scope();
         let Some(&index) = scope.forwarded_definitions.get(&key) else {
@@ -896,12 +897,15 @@ impl SchemaGenerator {
 
     /// [`SchemaGenerator::forwarded_subschema`] where serde reads the type from its parent's own
     /// map. A type that holds itself there reads no object: serde never reaches an end.
-    fn forwarded_flattened<T: ?Sized>(&mut self, build: fn(&mut Self) -> JsonSchema) -> JsonSchema {
-        let id: &'static str = std::any::type_name::<T>();
+    pub(super) fn forwarded_flattened(
+        &mut self,
+        id: &'static str,
+        build: derive_support::SchemaRef<'_>,
+    ) -> JsonSchema {
         if !self.forwarding.flattened.insert(id) {
             return derive_support::never_schema();
         }
-        let body: JsonSchema = build(self);
+        let body: JsonSchema = build.call(self);
         self.forwarding.flattened.remove(&id);
         body
     }
@@ -943,19 +947,19 @@ impl SchemaGenerator {
     /// current resource without the identifier (see
     /// [`SchemaGenerator::buffered_resource_twin`]), unless serde reads the type alike both
     /// ways. The resource or anchor itself is built strictly as always, so its identifier is
-    /// declared once and a `$ref` to it resolves. `build` is a function so it can build the
-    /// body more than once.
+    /// declared once and a `$ref` to it resolves. `build` is `Fn` so it can build the body more
+    /// than once.
     #[doc(hidden)]
     pub fn derived_resource_subschema(
         &mut self,
         schema_id: &str,
         name: impl DefinitionName,
         id: &str,
-        build: fn(&mut Self) -> JsonSchema,
+        build: impl Fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let buffered: bool = self.reader == Reader::Buffered;
         let strict: JsonSchema =
-            self.resource_subschema(schema_id, derive_support::ByRef(&name), id, build);
+            self.resource_subschema(schema_id, derive_support::ByRef(&name), id, &build);
         if !buffered {
             return strict;
         }
@@ -987,7 +991,7 @@ impl SchemaGenerator {
         schema_id: &str,
         name: impl DefinitionName,
         partner: String,
-        build: fn(&mut Self) -> JsonSchema,
+        build: impl Fn(&mut Self) -> JsonSchema,
     ) -> JsonSchema {
         let scope: &mut Scope = self.current_scope();
         if let Some(&index) = scope.type_definitions[1].get(schema_id) {
@@ -1008,7 +1012,7 @@ impl SchemaGenerator {
         let reported: usize = self.errors.len();
         let copy = |generator: &mut Self, reader: Reader| -> JsonSchema {
             let body: JsonSchema =
-                generator.reading(reader, |generator: &mut Self| generator.build_named(build));
+                generator.reading(reader, |generator: &mut Self| generator.build_named(&build));
             JsonSchema { id: None, ..body }
         };
         let lenient: JsonSchema = copy(self, Reader::Buffered);
@@ -7104,7 +7108,7 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        nullable(T::json_schema_with(generator))
+        kernels::nullable(T::json_schema_with(generator))
     }
 
     /// serde hands a type it reads from its parent's map an object, never `null`, so this is
@@ -7116,10 +7120,7 @@ impl<T: ToJsonSchema> ToJsonSchema for Option<T> {
     fn json_schema_flattened_keys(
         visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
-        derive_support::FlattenedKeys {
-            optional: true,
-            ..T::json_schema_flattened_keys(visiting)
-        }
+        kernels::optional_keys(T::json_schema_flattened_keys(visiting))
     }
 }
 
@@ -7132,7 +7133,7 @@ impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        nullable(T::json_schema_with(generator))
+        kernels::nullable(T::json_schema_with(generator))
     }
 
     /// `Option<T>`'s: serde reads a `Nullable` as an `Option`, also under `#[serde(flatten)]`.
@@ -7147,15 +7148,6 @@ impl<T: ToJsonSchema> ToJsonSchema for crate::Nullable<T> {
     }
 }
 
-/// The schema of a sequence of `T`: an array whose every item is a `T`.
-fn array_schema<T: ToJsonSchema + ?Sized>(generator: &mut SchemaGenerator) -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::Array.into()),
-        items: Some(T::json_schema_with(generator).into()),
-        ..Default::default()
-    }
-}
-
 /// [`ToJsonSchema`] for sequences serde reads from any array of their items.
 macro_rules! sequence_schema {
     ($($sequence:ty),* $(,)?) => {
@@ -7166,7 +7158,7 @@ macro_rules! sequence_schema {
                 }
 
                 fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                    array_schema::<T>(generator)
+                    kernels::array_of(T::json_schema_with(generator))
                 }
             }
         )*
@@ -7189,15 +7181,7 @@ impl<T: ToJsonSchema, const N: usize> ToJsonSchema for [T; N] {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        let len: u64 = u64::try_from(N).unwrap_or(u64::MAX);
-        let mut schema: JsonSchema = if N == 0 {
-            type_schema(JsonType::Array)
-        } else {
-            array_schema::<T>(generator)
-        };
-        schema.min_items = Some(len);
-        schema.max_items = Some(len);
-        schema
+        kernels::fixed_array(generator, N, T::json_schema_with)
     }
 }
 
@@ -7212,8 +7196,9 @@ macro_rules! tuple_schema {
                 }
 
                 fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                    let items: &[derive_support::SchemaFn] =
-                        &[$(<$element as ToJsonSchema>::json_schema_with),+];
+                    let items: &[derive_support::SchemaRef<'static>] = &[$(
+                        derive_support::SchemaRef::Static(<$element as ToJsonSchema>::json_schema_with)
+                    ),+];
                     derive_support::tuple_schema(generator, items, items.len())
                 }
             }
@@ -7244,21 +7229,13 @@ tuple_schema!(
     ),
 );
 
-/// The schema of a set of `T`: an array of `T` with `uniqueItems`.
-fn set_schema<T: ToJsonSchema>(generator: &mut SchemaGenerator) -> JsonSchema {
-    JsonSchema {
-        unique_items: Some(true),
-        ..array_schema::<T>(generator)
-    }
-}
-
 impl<T: ToJsonSchema, S> ToJsonSchema for std::collections::HashSet<T, S> {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        set_schema::<T>(generator)
+        kernels::set_of(T::json_schema_with(generator))
     }
 }
 
@@ -7268,7 +7245,7 @@ impl<T: ToJsonSchema> ToJsonSchema for BTreeSet<T> {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        set_schema::<T>(generator)
+        kernels::set_of(T::json_schema_with(generator))
     }
 }
 
@@ -7279,7 +7256,7 @@ impl<T: ToJsonSchema, S> ToJsonSchema for indexmap::IndexSet<T, S> {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        set_schema::<T>(generator)
+        kernels::set_of(T::json_schema_with(generator))
     }
 }
 
@@ -7447,44 +7424,13 @@ integer_key!(
     usize => false,
 );
 
-/// The schema of a map from `K` to `V`: an object whose property names are the ones serde reads
-/// as a `K`, each with a `V`. A restricted name set is a `patternProperties` entry with
-/// `additionalProperties: false`, which every draft has (`propertyNames` is new in draft 6).
-fn map_schema<K: ToJsonSchemaKey, V: ToJsonSchema>(generator: &mut SchemaGenerator) -> JsonSchema {
-    let names: KeyNames = K::key_names(generator);
-    let mut schema: JsonSchema = type_schema(JsonType::Object);
-    match names {
-        KeyNames::Any => {
-            schema.additional_properties = Some(V::json_schema_with(generator).into());
-        }
-        KeyNames::Matching(pattern) => {
-            let value: Schema = V::json_schema_with(generator).into();
-            schema.extensions.insert(
-                "patternProperties".to_string(),
-                serde_json::Value::Object(serde_json::Map::from_iter([(
-                    pattern,
-                    crate::json_schema::to_value_unchecked(&value)
-                        .unwrap_or(serde_json::Value::Bool(true)),
-                )])),
-            );
-            schema.additional_properties = Some(Schema::Bool(false));
-        }
-        // `{"not": {}}` rather than `false`: under `#[serde(flatten)]`, `false` says the part
-        // takes no leftover key, while this map rejects every one.
-        KeyNames::Empty => {
-            schema.additional_properties = Some(derive_support::never_schema().into());
-        }
-    }
-    schema
-}
-
 impl<K: ToJsonSchemaKey, V: ToJsonSchema> ToJsonSchema for BTreeMap<K, V> {
     fn json_schema() -> ReverseCodeGenResult {
         root_schema_for::<Self>().map(GeneratedSchema::into_schema)
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<K, V>(generator)
+        kernels::map_of(generator, K::key_names(generator), V::json_schema_with)
     }
 }
 
@@ -7494,7 +7440,7 @@ impl<K: ToJsonSchemaKey, V: ToJsonSchema, S> ToJsonSchema for std::collections::
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<K, V>(generator)
+        kernels::map_of(generator, K::key_names(generator), V::json_schema_with)
     }
 }
 
@@ -7505,7 +7451,7 @@ impl<K: ToJsonSchemaKey, V: ToJsonSchema, S> ToJsonSchema for indexmap::IndexMap
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        map_schema::<K, V>(generator)
+        kernels::map_of(generator, K::key_names(generator), V::json_schema_with)
     }
 }
 
@@ -7581,11 +7527,11 @@ macro_rules! string_schema {
         $(
             impl ToJsonSchema for $type {
                 fn json_schema() -> ReverseCodeGenResult {
-                    Ok(type_schema(JsonType::String))
+                    Ok(kernels::string())
                 }
 
                 fn json_schema_with(_generator: &mut SchemaGenerator) -> JsonSchema {
-                    type_schema(JsonType::String)
+                    kernels::string()
                 }
             }
         )*
@@ -7707,48 +7653,15 @@ impl<T: ?Sized> ToJsonSchema for std::marker::PhantomData<T> {
 }
 
 /// The variant `name` of an externally tagged enum, holding a `T`, as the derive describes one.
-const fn newtype_variant<T: ToJsonSchema>(name: &'static str) -> derive_support::VariantSpec {
-    derive_support::VariantSpec {
+const fn newtype_variant<T: ToJsonSchema>(
+    name: &'static str,
+) -> derive_support::VariantSpec<'static> {
+    kernels::newtype_variant(
         name,
-        aliases: &[],
-        doc: &[],
-        shape: derive_support::VariantShape::Newtype {
-            schema: T::json_schema_with,
-            flattened: T::json_schema_flattened,
-            reads_absent: T::READS_ABSENT,
-        },
-        untagged: false,
-        other: false,
-    }
-}
-
-/// The schema of an externally tagged enum of `variants`, as the derive writes one, but inline:
-/// the shape serde reads under `#[serde(flatten)]` when `flattened`.
-fn external_enum_schema(
-    generator: &mut SchemaGenerator,
-    variants: &'static [derive_support::VariantSpec],
-    flattened: bool,
-) -> JsonSchema {
-    derive_support::enum_schema(
-        generator,
-        &derive_support::EnumSpec {
-            tagging: derive_support::Tagging::External,
-            variants,
-            denies: false,
-            flattened,
-        },
+        derive_support::SchemaRef::Static(T::json_schema_with),
+        derive_support::SchemaRef::Static(T::json_schema_flattened),
+        T::READS_ABSENT,
     )
-}
-
-/// The keys serde takes out of its parent's map for an externally tagged enum of the variants
-/// `names` under `#[serde(flatten)]`: the first variant name it finds.
-fn external_enum_keys(names: &'static [&'static str]) -> derive_support::FlattenedKeys {
-    derive_support::FlattenedKeys {
-        keys: names,
-        first_only: true,
-        reads_unnamed: false,
-        ..derive_support::FlattenedKeys::NONE
-    }
 }
 
 /// [`ToJsonSchema`] for a two-variant enum serde reads externally tagged, a newtype variant
@@ -7763,7 +7676,7 @@ macro_rules! either_schema {
                 }
 
                 fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                    external_enum_schema(
+                    kernels::external_enum_schema(
                         generator,
                         const {
                             &[
@@ -7776,7 +7689,7 @@ macro_rules! either_schema {
                 }
 
                 fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-                    external_enum_schema(
+                    kernels::external_enum_schema(
                         generator,
                         const {
                             &[
@@ -7791,7 +7704,7 @@ macro_rules! either_schema {
                 fn json_schema_flattened_keys(
                     _visiting: &mut derive_support::KeyWalk,
                 ) -> derive_support::FlattenedKeys {
-                    external_enum_keys(&[$first_name, $second_name])
+                    kernels::external_enum_keys(&[$first_name, $second_name])
                 }
             }
         )*
@@ -7808,19 +7721,12 @@ either_schema!(
 use either::Either;
 
 /// The variants of `Bound<T>`.
-const fn bound_variants<T: ToJsonSchema>() -> [derive_support::VariantSpec; 3] {
-    [
-        derive_support::VariantSpec {
-            name: "Unbounded",
-            aliases: &[],
-            doc: &[],
-            shape: derive_support::VariantShape::Unit,
-            untagged: false,
-            other: false,
-        },
-        newtype_variant::<T>("Included"),
-        newtype_variant::<T>("Excluded"),
-    ]
+const fn bound_variants<T: ToJsonSchema>() -> [derive_support::VariantSpec<'static>; 3] {
+    kernels::bound_variants(
+        derive_support::SchemaRef::Static(T::json_schema_with),
+        derive_support::SchemaRef::Static(T::json_schema_flattened),
+        T::READS_ABSENT,
+    )
 }
 
 /// serde reads a `Bound` externally tagged: `"Unbounded"`, `{"Included": T}` or
@@ -7831,17 +7737,17 @@ impl<T: ToJsonSchema> ToJsonSchema for std::ops::Bound<T> {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        external_enum_schema(generator, const { &bound_variants::<T>() }, false)
+        kernels::external_enum_schema(generator, const { &bound_variants::<T>() }, false)
     }
 
     fn json_schema_flattened(generator: &mut SchemaGenerator) -> JsonSchema {
-        external_enum_schema(generator, const { &bound_variants::<T>() }, true)
+        kernels::external_enum_schema(generator, const { &bound_variants::<T>() }, true)
     }
 
     fn json_schema_flattened_keys(
         _visiting: &mut derive_support::KeyWalk,
     ) -> derive_support::FlattenedKeys {
-        external_enum_keys(&["Unbounded", "Included", "Excluded"])
+        kernels::external_enum_keys(kernels::BOUND_NAMES)
     }
 }
 
@@ -7873,7 +7779,7 @@ macro_rules! range_schema {
                 }
 
                 fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-                    closed_object(vec![$(($field, T::json_schema_with(generator))),+])
+                    kernels::closed_object(vec![$(($field, T::json_schema_with(generator))),+])
                 }
             }
         )*
@@ -7896,7 +7802,7 @@ impl ToJsonSchema for std::time::SystemTime {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        closed_object(vec![
+        kernels::closed_object(vec![
             ("secs_since_epoch", u64::json_schema_with(generator)),
             ("nanos_since_epoch", u32::json_schema_with(generator)),
         ])
@@ -7908,12 +7814,12 @@ impl ToJsonSchema for std::time::SystemTime {
 #[cfg(any(unix, windows))]
 fn os_string_schema(generator: &mut SchemaGenerator) -> JsonSchema {
     #[cfg(unix)]
-    let variants: &'static [derive_support::VariantSpec] =
+    let variants: &'static [derive_support::VariantSpec<'static>] =
         const { &[newtype_variant::<Vec<u8>>("Unix")] };
     #[cfg(windows)]
-    let variants: &'static [derive_support::VariantSpec] =
+    let variants: &'static [derive_support::VariantSpec<'static>] =
         const { &[newtype_variant::<Vec<u16>>("Windows")] };
-    external_enum_schema(generator, variants, false)
+    kernels::external_enum_schema(generator, variants, false)
 }
 
 /// [`ToJsonSchema`] for the OS strings serde reads and writes (Unix and Windows only).
@@ -8056,19 +7962,10 @@ macro_rules! schema_marker {
     };
 }
 
-/// A string with `format`.
-fn formatted_string(format: &str) -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::String.into()),
-        format: Some(format.to_string()),
-        ..Default::default()
-    }
-}
-
 #[cfg(feature = "uuid")]
 impl ToJsonSchema for uuid::Uuid {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(formatted_string("uuid"))
+        Ok(kernels::uuid())
     }
 }
 
@@ -8076,14 +7973,14 @@ impl ToJsonSchema for uuid::Uuid {
 #[cfg(feature = "chrono")]
 impl<Tz: chrono::TimeZone> ToJsonSchema for chrono::DateTime<Tz> {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(formatted_string("date-time"))
+        Ok(kernels::date_time())
     }
 }
 
 #[cfg(feature = "chrono")]
 impl ToJsonSchema for chrono::NaiveDate {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(formatted_string("date"))
+        Ok(kernels::date())
     }
 }
 
@@ -8092,91 +7989,18 @@ impl ToJsonSchema for chrono::NaiveDate {
 #[cfg(feature = "chrono")]
 string_schema!(chrono::NaiveDateTime, chrono::NaiveTime);
 
-/// A pattern matching a name `chrono` parses, ignoring ASCII case: the first three letters of
-/// each name in `names`, then optionally the rest.
-#[cfg(feature = "chrono")]
-fn case_insensitive_names(names: &[&str]) -> String {
-    let letters = |text: &str| -> String {
-        let mut pattern: String = String::new();
-        for letter in text.chars() {
-            pattern.push('[');
-            pattern.push(letter.to_ascii_uppercase());
-            pattern.push(letter.to_ascii_lowercase());
-            pattern.push(']');
-        }
-        pattern
-    };
-    let branches: Vec<String> = names
-        .iter()
-        .map(|name: &&str| {
-            let (short, rest) = name.split_at(3);
-            if rest.is_empty() {
-                letters(short)
-            } else {
-                format!("{}(?:{})?", letters(short), letters(rest))
-            }
-        })
-        .collect();
-    format!("^(?:{})$", branches.join("|"))
-}
-
-/// A string `chrono` reads as one of `names`: its first three letters or the whole name, in any
-/// ASCII case (`"Mon"`, `"monday"`). It writes the name (`Weekday` short, `Month` whole).
-#[cfg(feature = "chrono")]
-fn case_insensitive_name_schema(names: &[&str]) -> JsonSchema {
-    JsonSchema {
-        type_: Some(JsonType::String.into()),
-        pattern: Some(case_insensitive_names(names)),
-        ..Default::default()
-    }
-}
-
 #[cfg(feature = "chrono")]
 impl ToJsonSchema for chrono::Weekday {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(case_insensitive_name_schema(&[
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-            "Sunday",
-        ]))
+        Ok(kernels::weekday())
     }
 }
 
 #[cfg(feature = "chrono")]
 impl ToJsonSchema for chrono::Month {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(case_insensitive_name_schema(&[
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ]))
+        Ok(kernels::month())
     }
-}
-
-/// The whole seconds of a `TimeDelta`: `chrono` holds `±i64::MAX` milliseconds, so from
-/// `-9223372036854776` (with at least 193 ms) to `9223372036854775` (with at most 807 ms).
-#[cfg(feature = "chrono")]
-fn time_delta_seconds(_generator: &mut SchemaGenerator) -> JsonSchema {
-    integer_schema_with_bounds(-9_223_372_036_854_776_i64, 9_223_372_036_854_775_i64)
-}
-
-/// The nanoseconds of a `TimeDelta`, under a second.
-#[cfg(feature = "chrono")]
-fn time_delta_nanos(_generator: &mut SchemaGenerator) -> JsonSchema {
-    integer_schema_with_bounds(0, 999_999_999)
 }
 
 /// A `TimeDelta` as `chrono` writes and reads it: `[seconds, nanoseconds]`. The schema does not
@@ -8188,7 +8012,7 @@ impl ToJsonSchema for chrono::TimeDelta {
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        derive_support::tuple_schema(generator, &[time_delta_seconds, time_delta_nanos], 2)
+        kernels::time_delta(generator)
     }
 }
 
@@ -8214,16 +8038,6 @@ string_schema!(url::Url);
 #[cfg(feature = "smol_str")]
 string_schema!(smol_str::SmolStr);
 
-/// A decimal as `rust_decimal` and `bigdecimal` write it (a string) and read it with their default
-/// features: a number or a string. The schema does not check the string's digits or the range.
-#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
-fn decimal_schema() -> JsonSchema {
-    JsonSchema {
-        type_: Some(TypeSet::from(JsonType::Number).with(JsonType::String)),
-        ..Default::default()
-    }
-}
-
 /// Under `serde_json`'s `arbitrary_precision`, a number reaches `rust_decimal` as an integer only
 /// when it fits in an `i64` or `u64`; any other number comes as a map, which `Decimal` rejects
 /// unless its own `serde-arbitrary-precision` feature is on.
@@ -8231,22 +8045,19 @@ fn decimal_schema() -> JsonSchema {
 impl ToJsonSchema for rust_decimal::Decimal {
     #[cfg(not(feature = "arbitrary-precision"))]
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(decimal_schema())
+        Ok(kernels::decimal())
     }
 
     #[cfg(feature = "arbitrary-precision")]
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            type_: Some(TypeSet::from(JsonType::Integer).with(JsonType::String)),
-            ..integer_schema_with_bounds(i64::MIN, u64::MAX)
-        })
+        Ok(kernels::arbitrary_precision_decimal())
     }
 }
 
 #[cfg(feature = "bigdecimal")]
 impl ToJsonSchema for bigdecimal::BigDecimal {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(decimal_schema())
+        Ok(kernels::decimal())
     }
 }
 
@@ -8268,28 +8079,17 @@ impl ToJsonSchema for semver::Version {
 // A version requirement (`>=1.2, <2`) has a grammar of its own that no pattern copies exactly.
 string_schema!(semver::VersionReq, semver::Comparator);
 
-/// A byte buffer as `bytes` writes it (an array of bytes) or reads it: an array of bytes, or a
-/// string, whose UTF-8 bytes it takes.
-#[cfg(feature = "bytes")]
-fn byte_buffer_schema() -> JsonSchema {
-    JsonSchema {
-        type_: Some(TypeSet::from(JsonType::Array).with(JsonType::String)),
-        items: Some(integer_schema_with_bounds(u8::MIN, u8::MAX).into()),
-        ..Default::default()
-    }
-}
-
 #[cfg(feature = "bytes")]
 impl ToJsonSchema for bytes::Bytes {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(byte_buffer_schema())
+        Ok(kernels::byte_buffer())
     }
 }
 
 #[cfg(feature = "bytes")]
 impl ToJsonSchema for bytes::BytesMut {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(byte_buffer_schema())
+        Ok(kernels::byte_buffer())
     }
 }
 
@@ -8304,7 +8104,7 @@ where
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        array_schema::<A::Item>(generator)
+        kernels::array_of(A::Item::json_schema_with(generator))
     }
 }
 
@@ -8316,10 +8116,7 @@ impl<T: ToJsonSchema, const CAP: usize> ToJsonSchema for arrayvec::ArrayVec<T, C
     }
 
     fn json_schema_with(generator: &mut SchemaGenerator) -> JsonSchema {
-        JsonSchema {
-            max_items: Some(u64::try_from(CAP).unwrap_or(u64::MAX)),
-            ..array_schema::<T>(generator)
-        }
+        kernels::bounded_array(T::json_schema_with(generator), CAP)
     }
 }
 
@@ -8329,10 +8126,7 @@ impl<T: ToJsonSchema, const CAP: usize> ToJsonSchema for arrayvec::ArrayVec<T, C
 #[cfg(feature = "arrayvec")]
 impl<const CAP: usize> ToJsonSchema for arrayvec::ArrayString<CAP> {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema {
-            max_length: Some(u64::try_from(CAP).unwrap_or(u64::MAX)),
-            ..type_schema(JsonType::String)
-        })
+        Ok(kernels::array_string(CAP))
     }
 }
 
@@ -8340,19 +8134,19 @@ impl<const CAP: usize> ToJsonSchema for arrayvec::ArrayString<CAP> {
 #[cfg(feature = "raw_value")]
 impl ToJsonSchema for serde_json::value::RawValue {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(JsonSchema::default())
+        Ok(kernels::any_value())
     }
 }
 
 impl ToJsonSchema for std::net::Ipv4Addr {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(formatted_string("ipv4"))
+        Ok(kernels::formatted_string("ipv4"))
     }
 }
 
 impl ToJsonSchema for std::net::Ipv6Addr {
     fn json_schema() -> ReverseCodeGenResult {
-        Ok(formatted_string("ipv6"))
+        Ok(kernels::formatted_string("ipv6"))
     }
 }
 
@@ -8362,8 +8156,8 @@ impl ToJsonSchema for std::net::IpAddr {
         Ok(JsonSchema {
             type_: Some(JsonType::String.into()),
             any_of: Some(vec![
-                Schema::from(formatted_string("ipv4")),
-                Schema::from(formatted_string("ipv6")),
+                Schema::from(kernels::formatted_string("ipv4")),
+                Schema::from(kernels::formatted_string("ipv6")),
             ]),
             ..Default::default()
         })
@@ -18097,8 +17891,8 @@ mod tests {
         aliases: &[],
         doc: &[],
         shape: derive_support::VariantShape::Newtype {
-            schema: fragment_id_branch,
-            flattened: fragment_id_branch,
+            schema: derive_support::SchemaRef::Static(fragment_id_branch),
+            flattened: derive_support::SchemaRef::Static(fragment_id_branch),
             reads_absent: false,
         },
         untagged: false,
@@ -18110,8 +17904,8 @@ mod tests {
         aliases: &[],
         doc: &[],
         shape: derive_support::VariantShape::Newtype {
-            schema: resource_branch,
-            flattened: resource_branch,
+            schema: derive_support::SchemaRef::Static(resource_branch),
+            flattened: derive_support::SchemaRef::Static(resource_branch),
             reads_absent: false,
         },
         untagged: false,
@@ -20072,8 +19866,8 @@ mod tests {
 
     const FLATTEN_CLOSED_BODY: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
         field: "f",
-        schema: inlined_closed_body,
-        keys: derive_support::no_keys,
+        schema: derive_support::SchemaRef::Static(inlined_closed_body),
+        keys: derive_support::KeysRef::Static(derive_support::no_keys),
     }];
 
     /// Where a derived object under test sits in the document.
@@ -20235,13 +20029,13 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 field: "f",
-                schema: inlined_closed_body,
-                keys: derive_support::no_keys,
+                schema: derive_support::SchemaRef::Static(inlined_closed_body),
+                keys: derive_support::KeysRef::Static(derive_support::no_keys),
             },
             derive_support::FlattenSpec {
                 field: "f",
-                schema: inlined_closed_body,
-                keys: derive_support::no_keys_of_an_option,
+                schema: derive_support::SchemaRef::Static(inlined_closed_body),
+                keys: derive_support::KeysRef::Static(derive_support::no_keys_of_an_option),
             },
         ];
         let mut parent: JsonSchema = derive_support::object_schema(
@@ -20327,8 +20121,8 @@ mod tests {
             aliases: &[],
             doc: &[],
             shape: derive_support::VariantShape::Newtype {
-                schema: inlined_closed_body,
-                flattened: inlined_closed_body,
+                schema: derive_support::SchemaRef::Static(inlined_closed_body),
+                flattened: derive_support::SchemaRef::Static(inlined_closed_body),
                 reads_absent: false,
             },
             untagged: false,
@@ -20473,8 +20267,8 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: inlined_non_plain_body,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static(inlined_non_plain_body),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }],
                 denies: false,
             },
@@ -20491,8 +20285,10 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: inlined_non_plain_body_with_an_anchor,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static(
+                        inlined_non_plain_body_with_an_anchor,
+                    ),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }],
                 denies: false,
             },
@@ -20509,8 +20305,8 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: inlined_plain_body_with_an_anchor,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static(inlined_plain_body_with_an_anchor),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }],
                 denies: false,
             },
@@ -20738,8 +20534,8 @@ mod tests {
             aliases: &[],
             doc: &[],
             shape: derive_support::VariantShape::Newtype {
-                schema: named_closed_object,
-                flattened: named_closed_object,
+                schema: derive_support::SchemaRef::Static(named_closed_object),
+                flattened: derive_support::SchemaRef::Static(named_closed_object),
                 reads_absent: false,
             },
             untagged: false,
@@ -20769,8 +20565,8 @@ mod tests {
             aliases: &[],
             doc: &[],
             shape: derive_support::VariantShape::Newtype {
-                schema: inlined_ref_to_a_closed_defs_entry,
-                flattened: inlined_ref_to_a_closed_defs_entry,
+                schema: derive_support::SchemaRef::Static(inlined_ref_to_a_closed_defs_entry),
+                flattened: derive_support::SchemaRef::Static(inlined_ref_to_a_closed_defs_entry),
                 reads_absent: false,
             },
             untagged: false,
@@ -20796,7 +20592,7 @@ mod tests {
     }
 
     /// An optional string field `key`.
-    const fn optional_string_field(key: &'static str) -> derive_support::FieldSpec {
+    const fn optional_string_field(key: &'static str) -> derive_support::FieldSpec<'static> {
         optional_field(key, string_field_schema)
     }
 
@@ -20804,11 +20600,11 @@ mod tests {
     const fn optional_field(
         key: &'static str,
         schema: derive_support::SchemaFn,
-    ) -> derive_support::FieldSpec {
+    ) -> derive_support::FieldSpec<'static> {
         derive_support::FieldSpec {
             key,
             aliases: &[],
-            schema,
+            schema: derive_support::SchemaRef::Static(schema),
             required: false,
             positional: derive_support::Positional {
                 stripped_option: false,
@@ -20861,8 +20657,8 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: $schema,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static($schema),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }];
                 parent_flattening(generator, FLATTENS, false)
             }
@@ -20870,8 +20666,8 @@ mod tests {
             fn $closed(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: $schema,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static($schema),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }];
                 parent_flattening(generator, FLATTENS, true)
             }
@@ -20885,8 +20681,8 @@ mod tests {
             fn $open(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: $schema,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static($schema),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }];
                 parent_flattening(generator, FLATTENS, false)
             }
@@ -21393,13 +21189,13 @@ mod tests {
         const TWICE: &[derive_support::FlattenSpec] = &[
             derive_support::FlattenSpec {
                 field: "f",
-                schema: untagged_enum_of_a_named_closed_object,
-                keys: derive_support::no_keys,
+                schema: derive_support::SchemaRef::Static(untagged_enum_of_a_named_closed_object),
+                keys: derive_support::KeysRef::Static(derive_support::no_keys),
             },
             derive_support::FlattenSpec {
                 field: "f",
-                schema: untagged_enum_of_a_named_closed_object,
-                keys: derive_support::no_keys_of_an_option,
+                schema: derive_support::SchemaRef::Static(untagged_enum_of_a_named_closed_object),
+                keys: derive_support::KeysRef::Static(derive_support::no_keys_of_an_option),
             },
         ];
         const FIELDS: &[derive_support::FieldSpec] = &[
@@ -21881,8 +21677,8 @@ mod tests {
         const Q_FIELD: &[derive_support::FieldSpec] = &[optional_string_field("q")];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             field: "f",
-            schema: named_parent_flattening_the_enum,
-            keys: derive_support::no_keys,
+            schema: derive_support::SchemaRef::Static(named_parent_flattening_the_enum),
+            keys: derive_support::KeysRef::Static(derive_support::no_keys),
         }];
         derive_support::object_schema(
             generator,
@@ -21923,8 +21719,8 @@ mod tests {
         ];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             field: "f",
-            schema: untagged_enum_of_a_named_closed_object,
-            keys: derive_support::no_keys,
+            schema: derive_support::SchemaRef::Static(untagged_enum_of_a_named_closed_object),
+            keys: derive_support::KeysRef::Static(derive_support::no_keys),
         }];
         derive_support::object_schema(
             generator,
@@ -22011,8 +21807,10 @@ mod tests {
                 fields: X_FIELD,
                 flattens: &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: untagged_enum_of_a_named_closed_object,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static(
+                        untagged_enum_of_a_named_closed_object,
+                    ),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }],
                 denies: false,
             }),
@@ -22174,8 +21972,8 @@ mod tests {
         const R_FIELD: &[derive_support::FieldSpec] = &[optional_field("r", integer_field_schema)];
         const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
             field: "f",
-            schema: untagged_enum_of_a_named_closed_object,
-            keys: derive_support::no_keys,
+            schema: derive_support::SchemaRef::Static(untagged_enum_of_a_named_closed_object),
+            keys: derive_support::KeysRef::Static(derive_support::no_keys),
         }];
         generator.resource_subschema(
             "a::RN",
@@ -22220,8 +22018,8 @@ mod tests {
                     aliases: &[],
                     doc: &[],
                     shape: derive_support::VariantShape::Newtype {
-                        schema: $schema,
-                        flattened: $schema,
+                        schema: derive_support::SchemaRef::Static($schema),
+                        flattened: derive_support::SchemaRef::Static($schema),
                         reads_absent: false,
                     },
                     untagged: false,
@@ -22422,8 +22220,10 @@ mod tests {
             aliases: &[],
             doc: &[],
             shape: derive_support::VariantShape::Newtype {
-                schema: inlined_any_of_a_ref_to_a_closed_entry,
-                flattened: inlined_any_of_a_ref_to_a_closed_entry,
+                schema: derive_support::SchemaRef::Static(inlined_any_of_a_ref_to_a_closed_entry),
+                flattened: derive_support::SchemaRef::Static(
+                    inlined_any_of_a_ref_to_a_closed_entry,
+                ),
                 reads_absent: false,
             },
             untagged: false,
@@ -25297,8 +25097,8 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: $body,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static($body),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }];
                 derive_support::object_schema(
                     generator,
@@ -25340,8 +25140,8 @@ mod tests {
                     aliases: &[],
                     doc: &[],
                     shape: derive_support::VariantShape::Newtype {
-                        schema: $body,
-                        flattened: $body,
+                        schema: derive_support::SchemaRef::Static($body),
+                        flattened: derive_support::SchemaRef::Static($body),
                         reads_absent: false,
                     },
                     untagged: false,
@@ -32835,8 +32635,8 @@ mod tests {
             fn $name(generator: &mut SchemaGenerator) -> JsonSchema {
                 const FLATTENS: &[derive_support::FlattenSpec] = &[derive_support::FlattenSpec {
                     field: "f",
-                    schema: $schema,
-                    keys: derive_support::no_keys,
+                    schema: derive_support::SchemaRef::Static($schema),
+                    keys: derive_support::KeysRef::Static(derive_support::no_keys),
                 }];
                 derive_support::object_schema(
                     generator,
@@ -33074,8 +32874,10 @@ mod tests {
             aliases: &[],
             doc: &[],
             shape: derive_support::VariantShape::Newtype {
-                schema: inlined_object_of_at_most_one_property,
-                flattened: inlined_object_of_at_most_one_property,
+                schema: derive_support::SchemaRef::Static(inlined_object_of_at_most_one_property),
+                flattened: derive_support::SchemaRef::Static(
+                    inlined_object_of_at_most_one_property,
+                ),
                 reads_absent: false,
             },
             untagged: false,

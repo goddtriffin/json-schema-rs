@@ -16,9 +16,10 @@ use quote::quote;
 use syn::visit::Visit;
 use syn::{DeriveInput, Generics, Ident, LitStr, Result as SynResult, Type, WherePredicate};
 
-/// Path of the library's run-time support for this derive (`FieldSpec`, the builders).
+/// Path of the library's run-time support for this derive (`FieldSpec`, the builders): an
+/// import of `derive_support` at the top of the expansion, so each use is short.
 fn support() -> TokenStream2 {
-    quote! { __json_schema_rs::reverse_code_gen::derive_support }
+    quote! { __jsrs_support }
 }
 
 /// The generics of the impls: `generics` with the container's `#[json_schema(bound = "...")]`
@@ -124,6 +125,7 @@ pub fn expand_to_json_schema(input: &DeriveInput) -> SynResult<TokenStream2> {
     Ok(quote! {
         const _: () = {
             use #krate as __json_schema_rs;
+            use #krate::reverse_code_gen::derive_support as __jsrs_support;
             #body
         };
     })
@@ -184,7 +186,7 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 quote! {
                     #support::tuple_schema(
                         generator,
-                        const { &[#(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*] },
+                        const { &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*] },
                         #required,
                     )
                 },
@@ -200,8 +202,7 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 None,
             ),
         };
-    let container_exprs: ContainerExprs = container_exprs(container);
-    let body: TokenStream2 = with_container(&container_exprs, &schema_expr);
+    let body: TokenStream2 = with_container(container, &schema_expr);
     named_type_impl(
         target,
         container.id.as_deref(),
@@ -212,45 +213,36 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
     )
 }
 
-/// The container's `title`, `description` (or doc comments), `comment` and `$id` as
-/// `Option<String>` expressions.
-struct ContainerExprs {
-    title: TokenStream2,
-    description: TokenStream2,
-    comment: TokenStream2,
-    id_expr: TokenStream2,
-}
-
-/// The expressions of `container`'s annotations.
-fn container_exprs(container: &Container) -> ContainerExprs {
-    let optional_string = |value: Option<&String>| -> TokenStream2 {
-        value.map_or_else(
-            || quote! { None },
-            |v| {
-                let lit = LitStr::new(v, proc_macro2::Span::call_site());
-                quote! { Some(#lit.to_string()) }
-            },
-        )
-    };
-    ContainerExprs {
-        title: optional_string(container.title.as_ref()),
-        description: description_expr(&container.description),
-        comment: optional_string(container.comment.as_ref()),
-        id_expr: optional_string(container.id.as_ref()),
-    }
-}
-
-/// The container's `Option<String>` description expression, through the library's non-generic
-/// `doc_description` (each value trimmed, joined with `\n`, leading/trailing blank lines
-/// removed; `None` when no doc text remains): `description = "..."` from the
-/// `#[json_schema(...)]` attribute, else the `///` doc comments.
-fn description_expr(description: &Description) -> TokenStream2 {
+/// The constant `ContainerSpec` expression of `container`'s annotations, or `None` when it has
+/// none.
+fn container_spec(container: &Container) -> Option<TokenStream2> {
     let support: TokenStream2 = support();
-    match description {
-        Description::Attribute(lit) => quote! { #support::doc_description(&[#lit]) },
-        Description::Docs(exprs) if exprs.is_empty() => quote! { None },
-        Description::Docs(exprs) => quote! { #support::doc_description(&[#(#exprs),*]) },
+    let optional_str = |value: Option<&String>| -> Option<TokenStream2> {
+        value.map(|v| {
+            let lit = LitStr::new(v, proc_macro2::Span::call_site());
+            quote! { Some(#lit) }
+        })
+    };
+    let title: Option<TokenStream2> = optional_str(container.title.as_ref());
+    let comment: Option<TokenStream2> = optional_str(container.comment.as_ref());
+    let id: Option<TokenStream2> = optional_str(container.id.as_ref());
+    let description: Option<TokenStream2> = match &container.description {
+        Description::Attribute(lit) => Some(quote! { &[#lit] }),
+        Description::Docs(exprs) if exprs.is_empty() => None,
+        Description::Docs(exprs) => Some(quote! { &[#(#exprs),*] }),
+    };
+    if title.is_none() && comment.is_none() && id.is_none() && description.is_none() {
+        return None;
     }
+    let fields: Vec<TokenStream2> = set_fields(vec![
+        ("title", title),
+        ("description", description),
+        ("comment", comment),
+        ("id", id),
+    ]);
+    Some(quote! {
+        #support::ContainerSpec { #(#fields)* ..#support::ContainerSpec::NONE }
+    })
 }
 
 /// A constant `FlattenedKeys` of the keys a type takes out of its parent's map (see
@@ -336,38 +328,24 @@ fn number_literal_tokens(literal: NumericLiteral) -> TokenStream2 {
     }
 }
 
-/// A constant `Option<NumberLiteral>` expression, `None` when absent.
-fn number_literal(literal: Option<NumericLiteral>) -> TokenStream2 {
-    literal.map_or_else(
-        || quote! { None },
-        |literal: NumericLiteral| {
-            let tokens: TokenStream2 = number_literal_tokens(literal);
-            quote! { Some(#tokens) }
-        },
-    )
+/// A constant `u64` expression.
+fn u64_tokens(value: u64) -> TokenStream2 {
+    let lit = proc_macro2::Literal::u64_unsuffixed(value);
+    quote! { #lit }
 }
 
-/// An `Option<serde_json::Number>` expression, `None` when absent.
-fn number_expr(literal: Option<NumericLiteral>) -> TokenStream2 {
-    let literal: TokenStream2 = number_literal(literal);
-    let support: TokenStream2 = support();
-    quote! {
-        ::core::option::Option::<#support::NumberLiteral>::and_then(
-            #literal,
-            #support::NumberLiteral::to_number,
-        )
-    }
-}
-
-/// A constant `Option<u64>` expression, `None` when absent.
-fn u64_expr(value: Option<u64>) -> TokenStream2 {
-    value.map_or_else(
-        || quote! { None },
-        |n| {
-            let lit = proc_macro2::Literal::u64_unsuffixed(n);
-            quote! { Some(#lit) }
-        },
-    )
+/// The `key: value,` field initializers of the `(key, value)` pairs that have a value, for a
+/// struct expression that takes the rest from a base.
+fn set_fields(fields: Vec<(&str, Option<TokenStream2>)>) -> Vec<TokenStream2> {
+    fields
+        .into_iter()
+        .filter_map(|(key, value)| {
+            value.map(|value: TokenStream2| {
+                let key: Ident = Ident::new(key, proc_macro2::Span::call_site());
+                quote! { #key: #value, }
+            })
+        })
+        .collect()
 }
 
 /// A constant expression of the library's `DefaultLiteral`.
@@ -396,8 +374,8 @@ fn object_spec(object: &ObjectModel) -> TokenStream2 {
             quote! {
                 #support::FlattenSpec {
                     field: #field_name,
-                    schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
-                    keys: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
+                    schema: #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
+                    keys: #support::KeysRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys),
                 }
             }
         })
@@ -449,49 +427,47 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
             Doc::Expr(expr) => quote! { #expr },
         })
         .collect();
-    let minimum: TokenStream2 = number_literal(field.minimum);
-    let maximum: TokenStream2 = number_literal(field.maximum);
-    let exclusive_minimum: TokenStream2 = number_literal(field.exclusive_minimum);
-    let exclusive_maximum: TokenStream2 = number_literal(field.exclusive_maximum);
-    let multiple_of: TokenStream2 = number_literal(field.multiple_of);
-    let min_items: TokenStream2 = u64_expr(field.min_items);
-    let max_items: TokenStream2 = u64_expr(field.max_items);
-    let min_length: TokenStream2 = u64_expr(field.min_length);
-    let max_length: TokenStream2 = u64_expr(field.max_length);
-    let unique_items: bool = field.unique_items;
-    let pattern: TokenStream2 = field
-        .pattern
-        .as_ref()
-        .map_or_else(|| quote! { None }, |lit: &LitStr| quote! { Some(#lit) });
-    let deprecated: bool = field.deprecated;
-    let default: TokenStream2 = field.default.as_ref().map_or_else(
-        || quote! { None },
-        |default: &DefaultValue| {
-            let default: TokenStream2 = default_literal(default);
-            quote! { Some(#default) }
-        },
-    );
+    let some = |value: Option<TokenStream2>| value.map(|value| quote! { Some(#value) });
+    let set: Vec<TokenStream2> = set_fields(vec![
+        (
+            "aliases",
+            (!aliases.is_empty()).then(|| quote! { &[#(#aliases),*] }),
+        ),
+        ("doc", (!doc.is_empty()).then(|| quote! { &[#(#doc),*] })),
+        ("minimum", some(field.minimum.map(number_literal_tokens))),
+        ("maximum", some(field.maximum.map(number_literal_tokens))),
+        (
+            "exclusive_minimum",
+            some(field.exclusive_minimum.map(number_literal_tokens)),
+        ),
+        (
+            "exclusive_maximum",
+            some(field.exclusive_maximum.map(number_literal_tokens)),
+        ),
+        (
+            "multiple_of",
+            some(field.multiple_of.map(number_literal_tokens)),
+        ),
+        ("min_items", some(field.min_items.map(u64_tokens))),
+        ("max_items", some(field.max_items.map(u64_tokens))),
+        ("unique_items", field.unique_items.then(|| quote! { true })),
+        ("min_length", some(field.min_length.map(u64_tokens))),
+        ("max_length", some(field.max_length.map(u64_tokens))),
+        (
+            "pattern",
+            some(field.pattern.as_ref().map(|lit: &LitStr| quote! { #lit })),
+        ),
+        ("deprecated", field.deprecated.then(|| quote! { true })),
+        ("default", some(field.default.as_ref().map(default_literal))),
+    ]);
     quote! {
         #support::FieldSpec {
             key: #key_lit,
-            aliases: &[#(#aliases),*],
-            schema: #schema_fn,
+            schema: #support::SchemaRef::Static(#schema_fn),
             required: #required,
             positional: #positional,
-            doc: &[#(#doc),*],
-            minimum: #minimum,
-            maximum: #maximum,
-            exclusive_minimum: #exclusive_minimum,
-            exclusive_maximum: #exclusive_maximum,
-            multiple_of: #multiple_of,
-            min_items: #min_items,
-            max_items: #max_items,
-            unique_items: #unique_items,
-            min_length: #min_length,
-            max_length: #max_length,
-            pattern: #pattern,
-            deprecated: #deprecated,
-            default: #default,
+            #(#set)*
+            ..#support::FieldSpec::BLANK
         }
     }
 }
@@ -505,61 +481,59 @@ fn expand_newtype_to_json_schema(
     newtype: &NewtypeModel,
 ) -> TokenStream2 {
     let ty: &Type = newtype.ty;
-    let ContainerExprs {
-        title: title_expr,
-        description: description_expr,
-        comment: comment_expr,
-        id_expr,
-    } = container_exprs(&newtype.container);
-    let min_expr: TokenStream2 = number_expr(newtype.minimum);
-    let max_expr: TokenStream2 = number_expr(newtype.maximum);
-    let exclusive_min_expr: TokenStream2 = number_expr(newtype.exclusive_minimum);
-    let exclusive_max_expr: TokenStream2 = number_expr(newtype.exclusive_maximum);
-    let multiple_of_expr: TokenStream2 = number_expr(newtype.multiple_of);
-    let min_length_expr: TokenStream2 = u64_expr(newtype.min_length);
-    let max_length_expr: TokenStream2 = u64_expr(newtype.max_length);
-    let pattern_expr: TokenStream2 = newtype.pattern.as_ref().map_or_else(
-        || quote! { None },
-        |p| {
-            let lit = LitStr::new(p, name.span());
-            quote! { Some(#lit.to_string()) }
-        },
-    );
+    let support: TokenStream2 = support();
+    let some = |value: Option<TokenStream2>| value.map(|value| quote! { Some(#value) });
+    let set: Vec<TokenStream2> = set_fields(vec![
+        ("container", container_spec(&newtype.container)),
+        ("minimum", some(newtype.minimum.map(number_literal_tokens))),
+        ("maximum", some(newtype.maximum.map(number_literal_tokens))),
+        (
+            "exclusive_minimum",
+            some(newtype.exclusive_minimum.map(number_literal_tokens)),
+        ),
+        (
+            "exclusive_maximum",
+            some(newtype.exclusive_maximum.map(number_literal_tokens)),
+        ),
+        (
+            "multiple_of",
+            some(newtype.multiple_of.map(number_literal_tokens)),
+        ),
+        ("min_length", some(newtype.min_length.map(u64_tokens))),
+        ("max_length", some(newtype.max_length.map(u64_tokens))),
+        (
+            "pattern",
+            some(newtype.pattern.as_ref().map(|p: &String| {
+                let lit = LitStr::new(p, name.span());
+                quote! { #lit }
+            })),
+        ),
+    ]);
+    let spec: TokenStream2 = quote! {
+        const { &#support::NewtypeSpec { #(#set)* ..#support::NewtypeSpec::NONE } }
+    };
     let body: TokenStream2 = quote! {
-        let mut schema: __json_schema_rs::JsonSchema =
-            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with(generator);
-        schema.id = #id_expr.or(schema.id);
-        schema.title = #title_expr.or(schema.title);
-        schema.description = #description_expr.or(schema.description);
-        schema.comment = #comment_expr.or(schema.comment);
-        schema.minimum = #min_expr.or(schema.minimum);
-        schema.maximum = #max_expr.or(schema.maximum);
-        schema.exclusive_minimum = #exclusive_min_expr.or(schema.exclusive_minimum);
-        schema.exclusive_maximum = #exclusive_max_expr.or(schema.exclusive_maximum);
-        schema.multiple_of = #multiple_of_expr.or(schema.multiple_of);
-        schema.min_length = #min_length_expr.or(schema.min_length);
-        schema.max_length = #max_length_expr.or(schema.max_length);
-        schema.pattern = #pattern_expr.or(schema.pattern);
-        schema
+        #support::newtype_schema(
+            generator,
+            #spec,
+            #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_with),
+        )
     };
     // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field, so
-    // it has the field's flattened schema. The constraints are left out: what serde reads there
-    // is an object, and they judge only strings and numbers.
+    // it has the field's flattened schema, with the annotations only.
     let flattened_body: TokenStream2 = quote! {
-        let mut schema: __json_schema_rs::JsonSchema =
-            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened(generator);
-        schema.title = #title_expr.or(schema.title);
-        schema.description = #description_expr.or(schema.description);
-        schema.comment = #comment_expr.or(schema.comment);
-        schema
+        #support::newtype_flattened(
+            generator,
+            #spec,
+            #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
+        )
     };
     // A newtype that holds itself ends the walk there.
-    let support: TokenStream2 = support();
     let flattened_keys: TokenStream2 = quote! {
-        visiting.named(
+        #support::newtype_flattened_keys(
+            visiting,
             <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-            #support::FlattenedKeys::ENDLESS,
-            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
+            #support::KeysRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys),
         )
     };
     named_type_impl(
@@ -572,25 +546,17 @@ fn expand_newtype_to_json_schema(
     )
 }
 
-/// `schema_expr` (statements ending in a `JsonSchema` expression) with the container's `$id`,
-/// `title`, `description` (or doc comments) and `comment` on top: each one set replaces what
-/// the schema has.
-fn with_container(container: &ContainerExprs, schema_expr: &TokenStream2) -> TokenStream2 {
-    let ContainerExprs {
-        title,
-        description,
-        comment,
-        id_expr,
-        ..
-    } = container;
-    quote! {
-        let schema: __json_schema_rs::JsonSchema = { #schema_expr };
-        __json_schema_rs::JsonSchema {
-            id: #id_expr.or(schema.id),
-            title: #title.or(schema.title),
-            description: #description.or(schema.description),
-            comment: #comment.or(schema.comment),
-            ..schema
+/// `schema_expr` (a `JsonSchema` expression) with the container's `$id`, `title`,
+/// `description` (or doc comments) and `comment` on top: each one set replaces what the schema
+/// has.
+fn with_container(container: &Container, schema_expr: &TokenStream2) -> TokenStream2 {
+    match container_spec(container) {
+        None => schema_expr.clone(),
+        Some(spec) => {
+            let support: TokenStream2 = support();
+            quote! {
+                #support::ContainerSpec::apply(const { &#spec }, #schema_expr)
+            }
         }
     }
 }
@@ -696,9 +662,15 @@ fn named_type_impl(
     flattened_keys: Option<&TokenStream2>,
     reads_absent: Option<&TokenStream2>,
 ) -> TokenStream2 {
+    let support: TokenStream2 = support();
     let name_expr: TokenStream2 = preferred_name(name, generics);
-    let (root_call, subschema_call): (TokenStream2, TokenStream2) =
-        generator_calls(&name_expr, id, name.span());
+    let resource_id: TokenStream2 = id.map_or_else(
+        || quote! { None },
+        |id: &str| {
+            let id_lit: LitStr = LitStr::new(id, name.span());
+            quote! { Some(#id_lit) }
+        },
+    );
     let (flattened_fn, flattened_path): (TokenStream2, TokenStream2) = match flattened_body {
         Some(flattened_body) => (
             quote! {
@@ -740,34 +712,43 @@ fn named_type_impl(
             #reads_absent
 
             fn json_schema() -> __json_schema_rs::ReverseCodeGenResult {
-                <Self as __json_schema_rs::ToJsonSchema>::json_schema_root(
-                    __json_schema_rs::SchemaGenerator::default(),
-                )
-                .map(__json_schema_rs::GeneratedSchema::into_schema)
+                #support::root_json_schema::<Self>()
             }
 
             fn json_schema_root(
                 generator: __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::GeneratedSchemaResult {
-                generator #root_call
+                #support::named_root(
+                    generator,
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_expr,
+                    #resource_id,
+                    Self::__json_schema_rs_body,
+                )
             }
 
             fn json_schema_with(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
-                #subschema_call
+                #support::named_schema(
+                    generator,
+                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                    #name_expr,
+                    #resource_id,
+                    Self::__json_schema_rs_body,
+                )
             }
 
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
-                let schema: __json_schema_rs::JsonSchema = generator.inline_named(
+                #support::named_flattened(
+                    generator,
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
                     #name_expr,
                     #flattened_path,
                     <Self as __json_schema_rs::ToJsonSchema>::json_schema_with,
-                );
-                __json_schema_rs::JsonSchema { id: None, ..schema }
+                )
             }
 
             #keys_fn
@@ -779,61 +760,15 @@ fn named_type_impl(
     }
 }
 
-/// The calls on the generator that make the document of the type with the preferred `$defs` key
-/// `name_expr`, and its schema as part of another.
-fn generator_calls(
-    name_expr: &TokenStream2,
-    id: Option<&str>,
-    span: proc_macro2::Span,
-) -> (TokenStream2, TokenStream2) {
-    if let Some(id) = id {
-        let id_lit: LitStr = LitStr::new(id, span);
-        (
-            quote! {
-                .into_resource_root_schema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    #id_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-            quote! {
-                generator.derived_resource_subschema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    #id_lit,
-                    Self::__json_schema_rs_body,
-                )
-            },
-        )
-    } else {
-        (
-            quote! {
-                .into_named_root_schema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    Self::__json_schema_rs_body,
-                )
-            },
-            quote! {
-                generator.named_subschema(
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    Self::__json_schema_rs_body,
-                )
-            },
-        )
-    }
-}
-
 /// The `json_schema_flattened_keys` method returning `flattened_keys` (statements ending in the
 /// keys, which may use `visiting`), or nothing, leaving the trait's default, for `None`.
 fn flattened_keys_fn(flattened_keys: Option<&TokenStream2>) -> TokenStream2 {
+    let support: TokenStream2 = support();
     flattened_keys.map_or_else(TokenStream2::new, |keys| {
         quote! {
             fn json_schema_flattened_keys(
-                visiting: &mut __json_schema_rs::reverse_code_gen::derive_support::KeyWalk,
-            ) -> __json_schema_rs::reverse_code_gen::derive_support::FlattenedKeys {
+                visiting: &mut #support::KeyWalk,
+            ) -> #support::FlattenedKeys {
                 let _ = &visiting;
                 #keys
             }
@@ -851,19 +786,16 @@ fn expand_enum_to_json_schema(
     spec: &EnumModel,
     keys: &EnumKeys,
 ) -> TokenStream2 {
-    let container_exprs: ContainerExprs = container_exprs(container);
     let flattened_keys: TokenStream2 = enum_flattened_keys_expr(keys);
     let body: TokenStream2 = enum_spec_body(spec, false);
     // Under `#[serde(flatten)]` an externally tagged unit variant is its key with a `null`
     // value.
-    let flattened: Option<TokenStream2> = Some(with_container(
-        &container_exprs,
-        &enum_spec_body(spec, true),
-    ));
+    let flattened: Option<TokenStream2> =
+        Some(with_container(container, &enum_spec_body(spec, true)));
     named_type_impl(
         target,
         container.id.as_deref(),
-        &with_container(&container_exprs, &body),
+        &with_container(container, &body),
         flattened.as_ref(),
         Some(&flattened_keys),
         None,
@@ -871,7 +803,7 @@ fn expand_enum_to_json_schema(
 }
 
 /// Expand `ToJsonSchema` for a value enum (all unit, externally tagged): its values
-/// ([`value_enum_body`]), and, read from a buffered copy, where serde also reads a unit variant
+/// (`value_enum_schema`), and, read from a buffered copy, where serde also reads a unit variant
 /// as its name as the key of a single-key object, the tagged form too (unless a variant has a
 /// value of its own).
 fn expand_value_enum(
@@ -882,23 +814,38 @@ fn expand_value_enum(
     keys: &EnumKeys,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
-    let container_exprs: ContainerExprs = container_exprs(container);
     let flattened_keys: TokenStream2 = enum_flattened_keys_expr(keys);
-    let values_body: TokenStream2 = value_enum_body(&container_exprs, values);
-    let body: TokenStream2 = if values
+    let container_expr: TokenStream2 = container_spec(container).map_or_else(
+        || quote! { #support::ContainerSpec::NONE },
+        |spec| quote! { #spec },
+    );
+    let mut any_explicit_value: bool = false;
+    let value_exprs: Vec<TokenStream2> = values
         .iter()
-        .any(|value: &EnumValue| matches!(value, EnumValue::Json(_)))
-    {
-        values_body
-    } else {
-        let buffered: TokenStream2 = with_container(&container_exprs, &enum_spec_body(spec, false));
-        quote! {
-            if #support::reads_buffered(generator) {
-                #buffered
-            } else {
-                #values_body
+        .map(|value: &EnumValue| match value {
+            EnumValue::Json(tokens) => {
+                any_explicit_value = true;
+                quote! { #support::EnumValue::Json(|| ::serde_json::json!(#tokens)) }
             }
-        }
+            EnumValue::Name(lit) => quote! { #support::EnumValue::Name(#lit) },
+        })
+        .collect();
+    // Read from a buffered copy, serde also reads a unit variant as its name as the key of a
+    // single-key object, so there the enum is the tagged form too, unless a variant has a value
+    // of its own.
+    let buffered: TokenStream2 = if any_explicit_value {
+        quote! { None }
+    } else {
+        let spec: TokenStream2 = enum_spec_expr(spec, false);
+        quote! { Some(#spec) }
+    };
+    let body: TokenStream2 = quote! {
+        #support::value_enum_schema(
+            generator,
+            const { &#container_expr },
+            const { &[#(#value_exprs),*] },
+            #buffered,
+        )
     };
     // Under `#[serde(flatten)]` serde reads a unit variant as its key with a `null` value.
     let flattened: TokenStream2 = enum_spec_body(spec, true);
@@ -906,7 +853,7 @@ fn expand_value_enum(
         target,
         container.id.as_deref(),
         &body,
-        Some(&with_container(&container_exprs, &flattened)),
+        Some(&with_container(container, &flattened)),
         Some(&flattened_keys),
         None,
     )
@@ -949,9 +896,9 @@ fn variant_keys(keys: &VariantKeys) -> TokenStream2 {
         VariantReads::Newtype(ty) => {
             let ty: &Type = ty;
             quote! {
-            #support::VariantReads::Newtype(
+            #support::VariantReads::Newtype(#support::KeysRef::Static(
                 <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
-            )
+            ))
             }
         }
     };
@@ -973,9 +920,9 @@ fn variant_closure(closure: &VariantClosure) -> TokenStream2 {
         VariantClosure::Newtype(ty) => {
             let ty: &Type = ty;
             quote! {
-            #support::VariantClosure::Newtype(
+            #support::VariantClosure::Newtype(#support::KeysRef::Static(
                 <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened_keys,
-            )
+            ))
             }
         }
     }
@@ -989,9 +936,16 @@ fn reads_absent_expr(reads_absent: &ReadsAbsent) -> TokenStream2 {
     }
 }
 
-/// Statements building the enum's schema through the library's `enum_schema` from a static
-/// `EnumSpec`; `flattened` selects the shape serde reads under `#[serde(flatten)]`.
+/// The enum's schema through the library's `enum_schema` from a static `EnumSpec`;
+/// `flattened` selects the shape serde reads under `#[serde(flatten)]`.
 fn enum_spec_body(spec: &EnumModel, flattened: bool) -> TokenStream2 {
+    let support: TokenStream2 = support();
+    let spec: TokenStream2 = enum_spec_expr(spec, flattened);
+    quote! { #support::enum_schema(generator, #spec) }
+}
+
+/// The constant `&EnumSpec` expression of the enum (see [`enum_spec_body`]).
+fn enum_spec_expr(spec: &EnumModel, flattened: bool) -> TokenStream2 {
     let support: TokenStream2 = support();
     let tagging: TokenStream2 = match &spec.tagging {
         Tagging::Untagged {
@@ -1012,17 +966,14 @@ fn enum_spec_body(spec: &EnumModel, flattened: bool) -> TokenStream2 {
     let specs: Vec<TokenStream2> = spec.variants.iter().map(variant_spec).collect();
     let denies: bool = spec.denies;
     quote! {
-        #support::enum_schema(
-            generator,
-            const {
-                &#support::EnumSpec {
-                    tagging: #tagging,
-                    variants: &[#(#specs),*],
-                    denies: #denies,
-                    flattened: #flattened,
-                }
-            },
-        )
+        const {
+            &#support::EnumSpec {
+                tagging: #tagging,
+                variants: &[#(#specs),*],
+                denies: #denies,
+                flattened: #flattened,
+            }
+        }
     }
 }
 
@@ -1040,8 +991,8 @@ fn variant_spec(variant: &VariantModel) -> TokenStream2 {
             let reads_absent: TokenStream2 = reads_absent_expr(reads_absent);
             quote! {
                 #support::VariantShape::Newtype {
-                    schema: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_with,
-                    flattened: <#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened,
+                    schema: #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_with),
+                    flattened: #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
                     reads_absent: #reads_absent,
                 }
             }
@@ -1050,7 +1001,7 @@ fn variant_spec(variant: &VariantModel) -> TokenStream2 {
             let items = items.iter().map(|ty: &TypeRef| -> &Type { ty });
             quote! {
             #support::VariantShape::Tuple {
-                items: &[#(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with),*],
+                items: &[#(#support::SchemaRef::Static(<#items as __json_schema_rs::ToJsonSchema>::json_schema_with)),*],
                 required: #required,
             }
             }
@@ -1076,61 +1027,6 @@ fn variant_spec(variant: &VariantModel) -> TokenStream2 {
             shape: #shape,
             untagged: #untagged,
             other: #other,
-        }
-    }
-}
-
-/// The schema of an enum of unit variants: its variants' values as `enum` (`const` for one
-/// variant).
-///
-/// A variant's value is its `#[json_schema(value = <JSON literal>)]`, else its serde name as a
-/// string. When every value is a serde name the schema also has `"type": "string"`; when any
-/// variant has `value`, the values may be of any JSON type and no `type` is emitted. An enum
-/// with no variants is `{"enum": []}`, which no instance matches.
-///
-/// The values are static data (a serde name is a string, a `value` literal a fn that builds
-/// it), turned into `enum` / `const` by one library call whatever the number of variants.
-fn value_enum_body(container: &ContainerExprs, values: &[EnumValue]) -> TokenStream2 {
-    let support: TokenStream2 = support();
-    let mut any_explicit_value: bool = false;
-    let values: Vec<TokenStream2> = values
-        .iter()
-        .map(|value: &EnumValue| match value {
-            EnumValue::Json(tokens) => {
-                any_explicit_value = true;
-                quote! { #support::EnumValue::Json(|| ::serde_json::json!(#tokens)) }
-            }
-            EnumValue::Name(lit) => quote! { #support::EnumValue::Name(#lit) },
-        })
-        .collect();
-
-    let type_expr: TokenStream2 = if any_explicit_value || values.is_empty() {
-        quote! { None }
-    } else {
-        quote! { Some(__json_schema_rs::TypeSet::from(__json_schema_rs::JsonType::String)) }
-    };
-
-    let ContainerExprs {
-        title,
-        description,
-        comment,
-        id_expr,
-    } = container;
-    quote! {
-        let _ = generator;
-        let (enum_values, const_value): (
-            ::core::option::Option<::std::vec::Vec<::serde_json::Value>>,
-            ::core::option::Option<::serde_json::Value>,
-        ) = #support::value_enum_keywords(const { &[#(#values),*] });
-        __json_schema_rs::JsonSchema {
-            id: #id_expr,
-            type_: #type_expr,
-            title: #title,
-            description: #description,
-            comment: #comment,
-            enum_values,
-            const_value,
-            ..__json_schema_rs::JsonSchema::default()
         }
     }
 }
