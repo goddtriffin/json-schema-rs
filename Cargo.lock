@@ -2115,7 +2115,9 @@ dependencies = [
 name = "json-schema-rs-reverse-core"
 version = "0.1.2"
 dependencies = [
+ "criterion",
  "proc-macro2",
+ "quote",
  "syn 3.0.10",
 ]
 
