@@ -2036,10 +2036,12 @@ name = "json-schema-rs-benchmark"
 version = "0.1.2"
 dependencies = [
  "boon",
+ "chrono",
  "clap",
  "criterion",
  "fluent-uri 0.4.1",
  "json-schema-rs",
+ "json-schema-rs-macro",
  "jsonschema 0.66.0",
  "jsonschema-valid",
  "jsonschema_code_generator",
@@ -2054,6 +2056,7 @@ dependencies = [
  "syn 3.0.10",
  "typify",
  "url",
+ "uuid",
  "valico",
 ]
 

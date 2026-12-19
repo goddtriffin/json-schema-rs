@@ -152,6 +152,10 @@ harvest: ## generate Rust from every test schema of the competitors' code genera
 benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section
 	@$(BENCHMARK_ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
 
+.PHONY: benchmark_reverse
+benchmark_reverse: ## reverse codegen A/B: the derive's schema generation and expansion time on BASE (default HEAD, an A/A control) vs the working tree
+	@$(BENCHMARK_ADMIT) ./scripts/reverse_ab.sh $(or $(BASE),HEAD)
+
 .PHONY: benchmark_smoke
 benchmark_smoke: ## benchmark correctness check, no timing; every cell of our library and CLI probed once from a debug build
 	@$(ADMIT) ./json_schema_rs_benchmark/scripts/smoke_benchmark.sh

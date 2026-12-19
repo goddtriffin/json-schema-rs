@@ -116,6 +116,8 @@
 mod codegen;
 mod derive;
 mod deserialize;
+#[cfg(test)]
+mod expansion_golden;
 mod rename_rule;
 #[cfg(feature = "codegen")]
 mod settings;
