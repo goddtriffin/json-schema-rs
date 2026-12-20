@@ -265,7 +265,7 @@ struct Config {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Config::json_schema().map_err(|errors| format!("{errors:?}"))?;
-    println!("{}", String::try_from(&schema)?);
+    println!("{:#}", schema.to_value());
     Ok(())
 }
 ```
@@ -281,14 +281,28 @@ The same schema, from the text of a Rust file, with nothing compiled. Three ways
 
 - In the browser: the [reverse codegen playground](https://www.jsonschemars.com/playground/reverse-codegen).
 - On the command line: `jsonschemars generate json-schema src/model.rs` (see [CLI](#cli)).
-- In code: `rust_to_json_schema`, with the library's `from-rust` feature.
+- In code: `rust_to_json_schema`, with the library's `from-rust` feature:
 
-```rust,ignore
-use json_schema_rs::{FromRustOptions, RustSource, rust_to_json_schema};
-
-let source = RustSource::new("#[derive(ToJsonSchema)] struct Config { port: u16 }");
-let generated = rust_to_json_schema(&source, &FromRustOptions::default())?;
+```sh
+cargo add json-schema-rs --features from-rust
 ```
+
+```rust
+use json_schema_rs::{FromRustOptions, GeneratedSchema, RustSource, rust_to_json_schema};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = "#[derive(ToJsonSchema)] struct Config { port: u16 }";
+    let options = FromRustOptions::default();
+    let schema: GeneratedSchema =
+        rust_to_json_schema(&RustSource::new(text), &options)?.into_schema()?;
+    println!("{:#}", schema.to_value());
+    Ok(())
+}
+```
+
+An error says what is wrong, why, and where in the text; `FromRust::warnings` holds what the schema may
+lack although it was generated. It keeps each distinct name it reads for the life
+of the process, so a server that reads other people's files should do it in a process it restarts.
 
 It reads one file, plus the std and third-party types the library maps. These need compiled code, so each
 is an error at its line and column, if the root type reaches it:
@@ -304,7 +318,9 @@ is an error at its line and column, if the root type reaches it:
 | A computed array length or const argument (`[u8; N * 2]`) | A literal, or a `const` set to a literal |
 | A generic root without arguments (`Page<T>`) | `type Root = Page<User>;`, or pass the root as `Page<User>` |
 
-`cfg` is read with nothing set. Nothing checks that the file compiles.
+`cfg` is read with nothing set: `#[cfg(feature = "a")]` is off and `#[cfg(not(feature = "a"))]` is on. A
+`cfg_attr` that is off and holds `serde` or `json_schema` attributes is a warning, as your own build may apply
+them. A std type outside the prelude needs its `use`, as in Rust. Nothing checks that the file compiles.
 
 ### CLI
 
@@ -333,6 +349,8 @@ error: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only c
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = help: remove `schema_with` to see the schema of the field's own type, or describe the field with `#[json_schema(...)]` attributes
 ```
+
+A warning (an inactive `cfg_attr`) has the same form, on stderr, and the exit code stays 0.
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).

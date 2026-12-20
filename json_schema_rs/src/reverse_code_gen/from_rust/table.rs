@@ -224,6 +224,64 @@ pub(super) fn std_type(path: &[&str], name: &str) -> Option<Entry> {
     }
 }
 
+/// Whether `name` is a type of the table that the std prelude brings into scope.
+pub(super) fn in_prelude(name: &str) -> bool {
+    matches!(name, "Box" | "Option" | "Result" | "String" | "Vec")
+}
+
+/// The `std` module that holds the type `name` (one of them for `Weak`), for a type of the table
+/// and what its arguments name.
+pub(super) fn std_module(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Box" => "boxed",
+        "Option" => "option",
+        "Result" => "result",
+        "String" => "string",
+        "Vec" => "vec",
+        "Rc" | "Weak" => "rc",
+        "Arc" | "Mutex" | "RwLock" => "sync",
+        "Cow" => "borrow",
+        "Cell" | "RefCell" => "cell",
+        "Reverse" => "cmp",
+        "Wrapping" | "Saturating" => "num",
+        "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList"
+        | "BinaryHeap" => "collections",
+        "Bound" | "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" => "ops",
+        "PhantomData" => "marker",
+        "RandomState" => "hash",
+        "Duration" | "SystemTime" => "time",
+        "Path" | "PathBuf" => "path",
+        "CString" | "CStr" | "OsString" | "OsStr" => "ffi",
+        "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6" => {
+            "net"
+        }
+        _ if name.starts_with("NonZero") => "num",
+        _ if name.starts_with("Atomic") => "sync::atomic",
+        _ => return None,
+    })
+}
+
+/// The path to import the type `name` of the table by, or the first one when several crates
+/// have it.
+pub(super) fn import_path(name: &str) -> Option<String> {
+    if let Some(module) = std_module(name)
+        && (name == "RandomState" || std_type(&[], name).is_some())
+    {
+        return Some(format!("std::{module}::{name}"));
+    }
+    if chrono_time_zone(name).is_some() {
+        return Some(format!("chrono::{name}"));
+    }
+    let krate: &str = CRATES
+        .into_iter()
+        .find(|krate: &&str| crate_type(krate, name).is_some())?;
+    Some(match (krate, name) {
+        ("jiff", "Date" | "Time" | "ISOWeekDate") => format!("jiff::civil::{name}"),
+        ("serde_json", "RawValue") => "serde_json::value::RawValue".to_owned(),
+        _ => format!("{krate}::{name}"),
+    })
+}
+
 /// The std atomic `name`, on the targets that have it.
 fn atomic(name: &str) -> Option<Entry> {
     #[cfg(target_has_atomic = "8")]

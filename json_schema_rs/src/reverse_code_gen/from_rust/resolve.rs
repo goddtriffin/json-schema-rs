@@ -13,6 +13,7 @@ use super::generate::{
     LObject, LReads, LReadsAbsent, LRequired, LShape, LValue, LVariant, Node, NodeId,
 };
 use super::intern;
+use super::names::{Missing, Names, Resolved, USE_LIMIT, extern_entry, is_crate, unraw};
 use super::table::{self, Entry, Generic};
 use crate::reverse_code_gen::derive_support::{
     self, AdjacentContent, FlattenedKeys, LeafVTable, NumberLiteral, Positional, Tagging,
@@ -25,23 +26,33 @@ use json_schema_rs_reverse_core::model::{
 };
 use json_schema_rs_reverse_core::reader::read_model;
 use json_schema_rs_reverse_core::source::{
-    DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile, UseEntry,
-    UseTarget,
+    DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
 };
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
 use serde_json::{Map, Number, Value};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use syn::spanned::Spanned;
 use syn::{Expr, GenericArgument, GenericParam, Lit, PathArguments, Type, TypePath};
 
-/// How many derived types deep instantiation may go, as rustc's default `recursion_limit`.
+/// How many generic types deep instantiation may go, as rustc's default `recursion_limit`.
 const INSTANTIATION_LIMIT: usize = 128;
+/// How many generic types may be instantiated (types that hold themselves with two bigger
+/// arguments double at each level).
+const INSTANTIATIONS_LIMIT: usize = 4096;
 /// How deep one written type may nest (aliases expanded).
 const NESTING_LIMIT: usize = 128;
-/// How many `use`s and globs one name may pass through.
-const USE_LIMIT: usize = 32;
+/// How many types one written type may hold (aliases expanded, which double at each level when
+/// each holds the one before twice).
+const WRITTEN_LIMIT: usize = 1 << 14;
+/// How long a type's name may be.
+const NAME_LIMIT: usize = 1 << 14;
+/// How many types the help of an unknown root lists.
+const ROOTS_SHOWN: usize = 10;
+/// The room a path gets for the names after its module path, so that most are allocated once.
+const PATH_ROOM: usize = 64;
 /// How deep a `value = ...` JSON literal may nest.
 const VALUE_LIMIT: usize = 64;
 /// The longest tuple with a `ToJsonSchema` impl.
@@ -88,25 +99,6 @@ impl Env {
             .find(|(param, _)| param == name)
             .map(|(_, arg)| *arg)
     }
-}
-
-/// What a path names.
-#[derive(Debug, Clone)]
-enum Resolved {
-    /// An item of the file (`SourceFile::items`).
-    Item(usize),
-    /// A type alias of the file.
-    Alias(usize),
-    /// A module.
-    Module(ScopeId),
-    /// A path into a crate: the crate, then the segments.
-    Extern(Vec<String>),
-    /// A primitive type.
-    Primitive(String),
-    /// An item of an item or a type (`Type::Assoc`).
-    Associated,
-    /// Nothing: `other_file` is a module whose items are in another file.
-    Missing { other_file: Option<String> },
 }
 
 /// A derived type waiting for its body to be lowered.
@@ -156,13 +148,24 @@ fn each_once(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
 pub(super) struct Lowerer<'f, 'm> {
     file: &'f SourceFile,
     module_path: &'f str,
+    /// `module_path` without `r#`, as `type_name` prints it.
+    type_path: String,
     models: &'m Models<'f>,
     /// The `cfg_attr`s a build with no cfg set leaves out.
     dropped: &'m Dropped,
     /// The types that can be the root, for the help of a root that is none of them.
     roots: &'m [RootCandidate],
+    names: Names<'f>,
     graph: Graph,
     cache: HashMap<String, NodeId>,
+    /// The nodes of the aliases without parameters that lowered without a problem.
+    aliases: HashMap<usize, NodeId>,
+    /// The node that stands in for every type that failed.
+    failed: Option<NodeId>,
+    /// The last names of the types with a hand-written `ToJsonSchema`.
+    hand_written: OnceCell<HashSet<String>>,
+    /// The bytes of each field with a `schema_with`, and that attribute, in source order.
+    schema_withs: OnceCell<Vec<(Range<usize>, Span)>>,
     queue: VecDeque<Pending>,
     /// Diagnostics a node keeps until it is used: a generic argument may be a type with no
     /// schema (a hasher, a `PhantomData` marker), which is wrong only where a schema is read.
@@ -170,11 +173,15 @@ pub(super) struct Lowerer<'f, 'm> {
     diagnostics: Vec<SourceDiagnostic>,
     /// What the schema leaves out because of `cfg`.
     warnings: Vec<SourceDiagnostic>,
-    /// The instantiation depth of the body being lowered.
+    /// How many generic types deep the body being lowered is.
     depth: usize,
+    /// How many generic types were instantiated.
+    instantiations: usize,
+    /// How many types the written type being lowered holds so far.
+    written: usize,
     /// The span every diagnostic takes, for a type parsed from an attribute's string.
     at: Option<Span>,
-    /// Whether the spans are not the file's (the root option): diagnostics go to 1:1.
+    /// Whether the spans are not the file's (the root option): diagnostics have no place.
     foreign: bool,
     /// Whether the root option is being lowered (a generic without arguments is then a
     /// [`DiagnosticKind::GenericRoot`]).
@@ -197,16 +204,24 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         Self {
             file,
             module_path,
+            type_path: module_path.replace("r#", ""),
             models,
             dropped,
             roots,
+            names: Names::new(file),
             graph: Graph::default(),
             cache: HashMap::new(),
+            aliases: HashMap::new(),
+            failed: None,
+            hand_written: OnceCell::new(),
+            schema_withs: OnceCell::new(),
             queue: VecDeque::new(),
             deferred: HashMap::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),
             depth: 0,
+            instantiations: 0,
+            written: 0,
             at: None,
             foreign: false,
             root: false,
@@ -321,7 +336,18 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     /// The node that stands in for a type that failed (the run reports diagnostics, so its
     /// schema is never built).
     fn placeholder(&mut self) -> NodeId {
-        self.leaf(LeafVTable::of::<()>())
+        if let Some(failed) = self.failed {
+            return failed;
+        }
+        // Not in the cache: a `()` in the file is a type that did not fail.
+        let id: NodeId = self.graph.nodes.len();
+        self.graph.nodes.push(Node {
+            type_name: "()".to_owned(),
+            reads_absent: false,
+            kind: Kind::Leaf(LeafVTable::of::<()>()),
+        });
+        self.failed = Some(id);
+        id
     }
 
     /// Reports a diagnostic at `span` and gives the placeholder node.
@@ -363,6 +389,29 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 Some("a type alias that names itself never ends; rustc stops there too"),
             );
         }
+        if depth == 0 {
+            self.written = 0;
+        }
+        self.written += 1;
+        if self.written > WRITTEN_LIMIT {
+            return self.report(
+                DiagnosticKind::RecursionLimit,
+                ty.span(),
+                format!(
+                    "with its aliases expanded, this type holds more than {WRITTEN_LIMIT} types"
+                ),
+                Some("make a part of it a struct"),
+            );
+        }
+        let node: NodeId = self.lower_shape(ty, env, depth);
+        if self.name_of(node).len() > NAME_LIMIT {
+            return self.name_too_long(ty.span());
+        }
+        node
+    }
+
+    /// [`lower_type`](Self::lower_type), past its limits.
+    fn lower_shape(&mut self, ty: &Type, env: &Env, depth: usize) -> NodeId {
         match ty {
             Type::Paren(inner) => self.lower_type(&inner.elem, env, depth + 1),
             Type::Group(inner) => self.lower_type(&inner.elem, env, depth + 1),
@@ -455,6 +504,16 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
     }
 
+    /// Reports a type whose name is past [`NAME_LIMIT`].
+    fn name_too_long(&mut self, span: Span) -> NodeId {
+        self.report(
+            DiagnosticKind::RecursionLimit,
+            span,
+            format!("with its arguments, this type's name is longer than {NAME_LIMIT} bytes"),
+            Some("make a part of it a struct"),
+        )
+    }
+
     /// The node of a path type.
     fn lower_path(&mut self, ty: &TypePath, env: &Env, depth: usize) -> NodeId {
         let span: Span = ty.span();
@@ -471,11 +530,16 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             );
         }
         let path: &syn::Path = &ty.path;
-        let segments: Vec<String> = path
-            .segments
-            .iter()
-            .map(|segment: &syn::PathSegment| segment.ident.to_string())
-            .collect();
+        // Most types are one name, which needs no list.
+        let one: [String; 1];
+        let many: Vec<String>;
+        let segments: &[String] = if path.segments.len() == 1 {
+            one = [unraw(&path.segments[0].ident)];
+            &one
+        } else {
+            many = path_segments(path);
+            &many
+        };
         if path.leading_colon.is_none() {
             let first: &str = &segments[0];
             let bound: Option<Arg> = env.param(first);
@@ -515,17 +579,19 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             }
         }
         let arguments: &PathArguments = &path.segments[path.segments.len() - 1].arguments;
-        if let Some(item) = self.item_by_type_name(&segments) {
+        if let Some(item) = self.item_by_type_name(segments) {
             return self.instantiate(item, arguments, env, span, depth);
         }
-        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match self.resolve(&names, path.leading_colon.is_some(), env.scope, 0) {
+        match self
+            .names
+            .resolve(segments, path.leading_colon.is_some(), env.scope)
+        {
             Resolved::Item(item) => self.instantiate(item, arguments, env, span, depth),
             Resolved::Alias(alias) => self.expand_alias(alias, arguments, env, span, depth),
             Resolved::Extern(path) => self.lower_extern(&path, arguments, env, span, depth),
             Resolved::Primitive(name) => match table::primitive(&name) {
                 Some(Entry::Type(_, Kind::Leaf(table))) => self.leaf(table),
-                _ => self.unknown(span, &segments),
+                _ => self.missing(span, segments, Missing::Unknown),
             },
             Resolved::Module(_) => self.report(
                 DiagnosticKind::UnknownType,
@@ -543,19 +609,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 ),
                 Some(TRAIT_HELP),
             ),
-            Resolved::Missing {
-                other_file: Some(module),
-            } => self.report(
-                DiagnosticKind::UnknownType,
-                span,
-                format!(
-                    "cannot find `{}`: the module `{module}` is in another file, and only this \
-                     file is read",
-                    segments.join("::")
-                ),
-                Some("paste the module's types into this file"),
-            ),
-            Resolved::Missing { other_file: None } => self.unknown(span, &segments),
+            Resolved::Missing(missing) => self.missing(span, segments, missing),
         }
     }
 
@@ -567,203 +621,72 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         id
     }
 
-    /// Reports an unknown type.
-    fn unknown(&mut self, span: Span, segments: &[String]) -> NodeId {
-        self.report(
-            DiagnosticKind::UnknownType,
-            span,
-            format!(
-                "cannot find `{}`: only this file's types and the types json-schema-rs maps are \
-                 known here",
-                segments.join("::")
+    /// Reports a path that names nothing.
+    fn missing(&mut self, span: Span, segments: &[String], missing: Missing) -> NodeId {
+        let path: String = segments.join("::");
+        let import: Option<String> = match segments {
+            [name] => table::import_path(name),
+            _ => None,
+        };
+        let message: String = match &missing {
+            Missing::TooDeep => {
+                return self.report(
+                    DiagnosticKind::RecursionLimit,
+                    span,
+                    format!("`{path}` is imported through more than {USE_LIMIT} `use`s"),
+                    Some("import it from where it is declared"),
+                );
+            }
+            Missing::OtherFile(module) => format!(
+                "cannot find `{path}`: the module `{module}` is in another file, and only this \
+                 file is read"
             ),
-            Some(UNKNOWN_HELP),
-        )
-    }
-
-    // ------------------------------------------------------------------------- resolution
-
-    /// What the path `segments` names from `scope`.
-    fn resolve(
-        &self,
-        segments: &[&str],
-        leading_colon: bool,
-        scope: ScopeId,
-        depth: usize,
-    ) -> Resolved {
-        let Some((first, rest)) = segments.split_first() else {
-            return Resolved::Missing { other_file: None };
+            Missing::Glob(glob) => format!(
+                "cannot find `{path}`: it may come from `{glob}`, whose names are not in this \
+                 file, and only this file is read"
+            ),
+            Missing::Unknown if import.is_some() => {
+                format!("cannot find `{path}`: nothing here declares or imports it")
+            }
+            Missing::Unknown => format!(
+                "cannot find `{path}`: only this file's types and the types json-schema-rs maps \
+                 are known here"
+            ),
         };
-        if depth > USE_LIMIT {
-            return Resolved::Missing { other_file: None };
-        }
-        let mut at: Resolved = if leading_colon {
-            Resolved::Extern(vec![(*first).to_owned()])
-        } else {
-            match *first {
-                "crate" => Resolved::Module(ScopeId::ROOT),
-                "self" => Resolved::Module(self.module_of(scope)),
-                "super" => match self.parent_module(self.module_of(scope)) {
-                    Some(module) => Resolved::Module(module),
-                    None => return Resolved::Missing { other_file: None },
-                },
-                name => self.lookup_lexical(scope, name, depth).unwrap_or_else(|| {
-                    if is_crate(name) || !rest.is_empty() {
-                        Resolved::Extern(vec![name.to_owned()])
-                    } else if table::primitive(name).is_some() {
-                        Resolved::Primitive(name.to_owned())
-                    } else if table::std_type(&[], name).is_some() {
-                        Resolved::Extern(vec!["std".to_owned(), name.to_owned()])
-                    } else {
-                        Resolved::Missing { other_file: None }
-                    }
-                }),
-            }
+        let help: String = match (import, missing) {
+            (Some(import), _) if self.foreign => format!("write `{import}`"),
+            (Some(import), _) => format!("add `use {import};`"),
+            (None, _) if self.foreign => self.unknown_help(),
+            (None, Missing::OtherFile(_)) => "paste the module's types into this file".to_owned(),
+            (None, Missing::Glob(_)) => "paste the type into this file".to_owned(),
+            (None, _) => self.unknown_help(),
         };
-        for segment in rest {
-            at = match at {
-                Resolved::Module(module) => match *segment {
-                    "self" => Resolved::Module(module),
-                    "super" => match self.parent_module(module) {
-                        Some(parent) => Resolved::Module(parent),
-                        None => return Resolved::Missing { other_file: None },
-                    },
-                    name => match self.lookup_in(module, name, depth) {
-                        Some(found) => found,
-                        None => {
-                            return Resolved::Missing {
-                                other_file: self.other_file(module),
-                            };
-                        }
-                    },
-                },
-                Resolved::Extern(mut path) => {
-                    path.push((*segment).to_owned());
-                    Resolved::Extern(path)
-                }
-                Resolved::Missing { .. } => return at,
-                Resolved::Item(_)
-                | Resolved::Alias(_)
-                | Resolved::Primitive(_)
-                | Resolved::Associated => Resolved::Associated,
-            };
+        self.report(DiagnosticKind::UnknownType, span, message, Some(&help))
+    }
+
+    /// The help of a type that is not known: for the root option, the types it can name.
+    fn unknown_help(&self) -> String {
+        if !self.foreign {
+            return UNKNOWN_HELP.to_owned();
         }
-        at
-    }
-
-    /// The module `module`'s name when its items are in another file.
-    fn other_file(&self, module: ScopeId) -> Option<String> {
-        let scope = self.file.scope(module);
-        match scope.kind {
-            ScopeKind::Module { inline: false } => scope.name.as_ref().map(ToString::to_string),
-            _ => None,
+        if self.roots.is_empty() {
+            return "add `#[derive(ToJsonSchema)]` to a struct or enum: no type can be the root"
+                .to_owned();
         }
-    }
-
-    /// The module or root `scope` is in (itself for one).
-    fn module_of(&self, scope: ScopeId) -> ScopeId {
-        let mut at: ScopeId = scope;
-        loop {
-            let current = self.file.scope(at);
-            match (current.kind, current.parent) {
-                (ScopeKind::Function | ScopeKind::Block, Some(parent)) => at = parent,
-                _ => return at,
-            }
-        }
-    }
-
-    /// The module around `module`.
-    fn parent_module(&self, module: ScopeId) -> Option<ScopeId> {
-        self.file
-            .scope(module)
-            .parent
-            .map(|parent: ScopeId| self.module_of(parent))
-    }
-
-    /// `name` as seen from `scope`: its own names, then those of the function bodies and
-    /// blocks around it, up to its module.
-    fn lookup_lexical(&self, scope: ScopeId, name: &str, depth: usize) -> Option<Resolved> {
-        let mut at: ScopeId = scope;
-        loop {
-            if let Some(found) = self.lookup_in(at, name, depth) {
-                return Some(found);
-            }
-            let current = self.file.scope(at);
-            match (current.kind, current.parent) {
-                (ScopeKind::Function | ScopeKind::Block, Some(parent)) => at = parent,
-                _ => return None,
-            }
-        }
-    }
-
-    /// `name` among the names declared or imported in `scope` itself.
-    fn lookup_in(&self, scope: ScopeId, name: &str, depth: usize) -> Option<Resolved> {
-        let file: &SourceFile = self.file;
-        if let Some(item) = file
-            .items
+        let shown: Vec<String> = self
+            .roots
             .iter()
-            .position(|item| item.scope == scope && item.input.ident == name)
-        {
-            return Some(Resolved::Item(item));
-        }
-        if let Some(alias) = file
-            .aliases
-            .iter()
-            .position(|alias| alias.scope == scope && alias.item.ident == name)
-        {
-            return Some(Resolved::Alias(alias));
-        }
-        if let Some(module) = file.scopes.iter().position(|child| {
-            child.parent == Some(scope)
-                && !child.removed
-                && matches!(child.kind, ScopeKind::Module { .. })
-                && child.name.as_ref().is_some_and(|child| child == name)
-        }) {
-            return file.scope_id(module).map(Resolved::Module);
-        }
-        for entry in file.uses.iter().filter(|entry| entry.scope == scope) {
-            if let UseTarget::Name {
-                name: imported,
-                rename,
-            } = &entry.target
-            {
-                let bound = rename.as_ref().unwrap_or(imported);
-                if bound == name && bound != "_" {
-                    let mut segments: Vec<String> =
-                        entry.prefix.iter().map(ToString::to_string).collect();
-                    segments.push(imported.to_string());
-                    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-                    return Some(self.resolve(
-                        &segments,
-                        entry.leading_colon,
-                        entry.scope,
-                        depth + 1,
-                    ));
-                }
-            }
-        }
-        file.uses
-            .iter()
-            .filter(|entry: &&UseEntry| {
-                entry.scope == scope && matches!(entry.target, UseTarget::Glob { .. })
+            .take(ROOTS_SHOWN)
+            .map(|root: &RootCandidate| {
+                let arguments: &str = if root.generic { "<..>" } else { "" };
+                format!("`{}{arguments}`", root.name)
             })
-            .find_map(|entry: &UseEntry| self.lookup_glob(entry, name, depth))
-    }
-
-    /// `name` through the glob import `entry`.
-    fn lookup_glob(&self, entry: &UseEntry, name: &str, depth: usize) -> Option<Resolved> {
-        let prefix: Vec<String> = entry.prefix.iter().map(ToString::to_string).collect();
-        let prefix: Vec<&str> = prefix.iter().map(String::as_str).collect();
-        match self.resolve(&prefix, entry.leading_colon, entry.scope, depth + 1) {
-            Resolved::Module(module) => self.lookup_in(module, name, depth + 1),
-            Resolved::Extern(mut path) => {
-                path.push(name.to_owned());
-                extern_entry(&path)
-                    .is_some()
-                    .then_some(Resolved::Extern(path))
-            }
-            _ => None,
-        }
+            .collect();
+        let more: String = match self.roots.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!("the root can be {}{more}", shown.join(", "))
     }
 
     // ---------------------------------------------------------------------- table types
@@ -785,6 +708,26 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 None,
             );
         }
+        if let [krate, module @ ("io" | "fmt" | "thread"), "Result"] =
+            path.iter().map(String::as_str).collect::<Vec<&str>>()[..]
+            && matches!(krate, "std" | "core" | "alloc")
+        {
+            let error: &str = match module {
+                "io" => "std::io::Error",
+                "fmt" => "std::fmt::Error",
+                _ => "Box<dyn Any + Send>",
+            };
+            return self.report(
+                DiagnosticKind::UnknownType,
+                span,
+                format!(
+                    "`{module}::Result` is a `Result` with the error `{error}`, which has no \
+                     `ToJsonSchema`"
+                ),
+                Some("write `Result<T, E>` with an error type that derives it"),
+            );
+        }
+        let help: String = self.unknown_help();
         match extern_entry(path) {
             Some(Entry::Type(name, kind)) => self.node(name.into_owned(), kind),
             Some(Entry::Generic(generic)) => {
@@ -797,7 +740,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     "`{}` is not one of the types json-schema-rs maps",
                     path.join("::")
                 ),
-                Some(UNKNOWN_HELP),
+                Some(&help),
             ),
             None => self.report(
                 DiagnosticKind::UnknownType,
@@ -808,7 +751,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     path.join("::"),
                     path[0]
                 ),
-                Some(UNKNOWN_HELP),
+                Some(&help),
             ),
         }
     }
@@ -958,6 +901,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         inner: NodeId,
         span: Span,
     ) -> NodeId {
+        if self.failed == Some(inner) {
+            return inner;
+        }
         let integer: String = self.name_of(inner).to_owned();
         let table: Option<LeafVTable> = if generic == Generic::NonZero {
             table::non_zero(&integer)
@@ -1016,7 +962,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             &self.graph.nodes[key].kind,
             Kind::Leaf(table) if table.key_names.is_some()
         );
-        if !is_key && !self.deferred.contains_key(&key) && self.name_of(key) != "()" {
+        if !is_key && !self.deferred.contains_key(&key) && self.failed != Some(key) {
             let key_name: String = self.name_of(key).to_owned();
             return self.report(
                 DiagnosticKind::UnknownType,
@@ -1041,46 +987,53 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// `, Hasher` for a hasher argument, empty for std's `RandomState` (the default, which
     /// `type_name` leaves out). Any hasher works: it never needs a schema.
-    fn hasher_suffix(&self, hasher: &GenericArgument, env: &Env) -> String {
+    fn hasher_suffix(&mut self, hasher: &GenericArgument, env: &Env) -> String {
+        let text: String = self.arg_text(hasher, env);
         if let GenericArgument::Type(Type::Path(path)) = hasher {
             let last: Option<&syn::PathSegment> = path.path.segments.last();
             if path.qself.is_none() && last.is_some_and(|last| last.ident == "RandomState") {
                 return String::new();
             }
         }
-        format!(", {}", self.arg_text(hasher, env))
+        format!(", {text}")
     }
 
     /// The type name of a `chrono::DateTime` time zone (any `TimeZone` works).
-    fn time_zone(&self, arg: &GenericArgument, env: &Env) -> String {
-        if let GenericArgument::Type(Type::Path(path)) = arg {
-            let segments: Vec<String> = path
-                .path
-                .segments
-                .iter()
-                .map(|segment: &syn::PathSegment| segment.ident.to_string())
-                .collect();
-            let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-            if let Resolved::Extern(path) =
-                self.resolve(&names, path.path.leading_colon.is_some(), env.scope, 0)
-                && path[0] == "chrono"
-                && let Some(zone) = table::chrono_time_zone(&path[path.len() - 1])
-            {
-                return zone.to_owned();
-            }
+    fn time_zone(&mut self, arg: &GenericArgument, env: &Env) -> String {
+        if let GenericArgument::Type(Type::Path(path)) = arg
+            && let Resolved::Extern(path) = self.names.resolve(
+                &path_segments(&path.path),
+                path.path.leading_colon.is_some(),
+                env.scope,
+            )
+            && path[0] == "chrono"
+            && let Some(zone) = table::chrono_time_zone(&path[path.len() - 1])
+        {
+            return zone.to_owned();
         }
         self.arg_text(arg, env)
     }
 
     /// The type name of an argument that needs no schema (a hasher, a marker): a bound
-    /// parameter's own name, else the argument as written.
-    fn arg_text(&self, arg: &GenericArgument, env: &Env) -> String {
+    /// parameter's own name, else the argument as written. Its name must still be one the file
+    /// declares or imports.
+    fn arg_text(&mut self, arg: &GenericArgument, env: &Env) -> String {
         if let GenericArgument::Type(Type::Path(path)) = arg
-            && path.qself.is_none()
-            && path.path.segments.len() == 1
-            && let Some(Arg::Type(node)) = env.param(&path.path.segments[0].ident.to_string())
+            && let Some(ident) = path.path.get_ident()
         {
-            return self.name_of(node).to_owned();
+            let name: [String; 1] = [unraw(ident)];
+            match env.param(&name[0]) {
+                Some(Arg::Type(node)) => return self.name_of(node).to_owned(),
+                Some(Arg::Const(_)) => {}
+                None if name[0] == "Self" => {}
+                None => {
+                    if self.names.resolve(&name, false, env.scope)
+                        == Resolved::Missing(Missing::Unknown)
+                    {
+                        self.missing(ident.span(), &name, Missing::Unknown);
+                    }
+                }
+            }
         }
         token_text(arg)
     }
@@ -1106,7 +1059,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 if path.qself.is_none() && path.path.get_ident().is_some() =>
             {
                 let ident = path.path.get_ident()?;
-                self.const_named(&ident.to_string(), env, ident.span())?
+                self.const_named(&unraw(ident), env, ident.span())?
             }
             _ => {
                 self.const_error(arg);
@@ -1150,7 +1103,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             }
             Expr::Path(path) if path.qself.is_none() => {
                 if let Some(ident) = path.path.get_ident() {
-                    return self.const_named(&ident.to_string(), env, ident.span());
+                    return self.const_named(&unraw(ident), env, ident.span());
                 }
             }
             _ => {}
@@ -1175,32 +1128,18 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 }
             };
         }
-        let mut at: ScopeId = env.scope;
-        loop {
-            if let Some(item) = self
-                .file
-                .consts
-                .iter()
-                .find(|item| item.scope == at && item.ident == name)
-            {
-                if item.value.is_none() {
-                    self.report(
-                        DiagnosticKind::ConstExpr,
-                        span,
-                        format!(
-                            "`{name}` is not a literal `const`, and only compiled code can \
-                             evaluate it"
-                        ),
-                        Some("write `const N: usize = 3;` with the number itself"),
-                    );
-                }
-                return item.value;
+        if let Some(item) = self.names.const_item(env.scope, name) {
+            if item.value.is_none() {
+                self.report(
+                    DiagnosticKind::ConstExpr,
+                    span,
+                    format!(
+                        "`{name}` is not a literal `const`, and only compiled code can evaluate it"
+                    ),
+                    Some("write `const N: usize = 3;` with the number itself"),
+                );
             }
-            let current = self.file.scope(at);
-            match (current.kind, current.parent) {
-                (ScopeKind::Function | ScopeKind::Block, Some(parent)) => at = parent,
-                _ => break,
-            }
+            return item.value;
         }
         self.report(
             DiagnosticKind::ConstExpr,
@@ -1241,6 +1180,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     ) -> NodeId {
         let item: &'f syn::ItemType = &self.file.aliases[alias].item;
         let scope: ScopeId = self.file.aliases[alias].scope;
+        if let Some(&node) = self.aliases.get(&alias)
+            && matches!(arguments, PathArguments::None)
+        {
+            return node;
+        }
+        let problems: usize = self.diagnostics.len();
         let Some((params, _)) = self.bind_params(
             Params {
                 generics: &item.generics,
@@ -1259,7 +1204,11 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             self_node: None,
             params,
         };
-        self.lower_type(&item.ty, &alias_env, depth + 1)
+        let node: NodeId = self.lower_type(&item.ty, &alias_env, depth + 1);
+        if item.generics.params.is_empty() && self.diagnostics.len() == problems {
+            self.aliases.insert(alias, node);
+        }
+        node
     }
 
     /// Binds `generics` to `arguments` (written in `env`), defaults filled in from `scope`;
@@ -1299,25 +1248,22 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             );
             return None;
         }
-        let mut bound: Vec<(String, Arg)> = Vec::with_capacity(params.len());
+        // The parameters bound so far, which a default may name.
+        let mut bound: Env = Env {
+            scope,
+            self_node: None,
+            params: Vec::with_capacity(params.len()),
+        };
         // Whether each argument is the parameter's default (`type_name` leaves trailing ones
         // out).
         let mut defaulted: Vec<bool> = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
-            let defaults_env: Env = Env {
-                scope,
-                self_node: None,
-                params: bound.clone(),
-            };
             let (name, arg, is_default): (String, Arg, bool) = match param {
                 GenericParam::Type(param) => {
-                    let default: Option<NodeId> =
-                        param
-                            .default
-                            .as_ref()
-                            .map(|(_, default): &(syn::Token![=], Type)| {
-                                self.lower_soft(default, &defaults_env, depth)
-                            });
+                    let default: Option<NodeId> = param
+                        .default
+                        .as_ref()
+                        .map(|(_, default)| self.lower_soft(default, &bound, depth));
                     let arg: NodeId = match (given.get(index), default) {
                         (Some(GenericArgument::Type(ty)), _) => self.lower_soft(ty, env, depth),
                         (Some(arg), _) => self.type_arg(arg, env, depth),
@@ -1327,15 +1273,11 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                             return None;
                         }
                     };
-                    (
-                        param.ident.to_string(),
-                        Arg::Type(arg),
-                        default == Some(arg),
-                    )
+                    (unraw(&param.ident), Arg::Type(arg), default == Some(arg))
                 }
                 GenericParam::Const(param) => {
                     let default: Option<u128> = match &param.default {
-                        Some((_, default)) => Some(self.eval_const(default, &defaults_env)?),
+                        Some((_, default)) => Some(self.eval_const(default, &bound)?),
                         None => None,
                     };
                     let value: u128 = match (given.get(index), default) {
@@ -1347,31 +1289,31 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                         }
                     };
                     (
-                        param.ident.to_string(),
+                        unraw(&param.ident),
                         Arg::Const(value),
                         default == Some(value),
                     )
                 }
                 GenericParam::Lifetime(_) => continue,
             };
-            bound.push((name, arg));
+            bound.params.push((name, arg));
             defaulted.push(is_default);
         }
         if generics.params.is_empty() {
-            return Some((bound, None));
+            return Some((bound.params, None));
         }
         let shown: usize = defaulted
             .iter()
             .rposition(|is_default| !is_default)
             .map_or(0, |last| last + 1);
         let mut parts: Vec<String> = vec!["'_".to_owned(); lifetimes];
-        parts.extend(bound[..shown].iter().map(|(_, arg)| match arg {
+        parts.extend(bound.params[..shown].iter().map(|(_, arg)| match arg {
             Arg::Type(node) => self.name_of(*node).to_owned(),
             Arg::Const(value) => value.to_string(),
         }));
         let rendered: Option<String> =
             (!parts.is_empty()).then(|| format!("<{}>", parts.join(", ")));
-        Some((bound, rendered))
+        Some((bound.params, rendered))
     }
 
     /// Reports a generic type written without all its arguments.
@@ -1402,12 +1344,19 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     /// Lowers a generic argument, keeping its diagnostics until a schema reads it (see
     /// `deferred`).
     fn lower_soft(&mut self, ty: &Type, env: &Env, depth: usize) -> NodeId {
+        // A parameter passed on as it is keeps what its argument kept.
+        if let Type::Path(path) = ty
+            && let Some(ident) = path.path.get_ident()
+            && let Some(Arg::Type(node)) = env.param(&unraw(ident))
+        {
+            return node;
+        }
         let mark: usize = self.diagnostics.len();
         let node: NodeId = self.lower_type(ty, env, depth + 1);
         if self.diagnostics.len() == mark {
             return node;
         }
-        let kept: Vec<SourceDiagnostic> = self.diagnostics.split_off(mark);
+        let kept: Vec<SourceDiagnostic> = each_once(self.diagnostics.split_off(mark));
         let id: NodeId = self.graph.nodes.len();
         self.graph.nodes.push(Node {
             type_name: token_text(ty),
@@ -1446,34 +1395,49 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         ) else {
             return self.placeholder();
         };
-        let path: String = self.item_path(source.scope, ident);
-        let type_name: String = format!("{path}{}", rendered.as_deref().unwrap_or(""));
+        let mut type_name: String = self.item_path(source.scope, ident);
+        let path_length: usize = type_name.len();
+        if let Some(rendered) = &rendered {
+            type_name.push_str(rendered);
+        }
         if let Some(&id) = self.cache.get(&type_name) {
             return id;
         }
-        if self.depth >= INSTANTIATION_LIMIT {
+        if type_name.len() > NAME_LIMIT {
+            return self.name_too_long(span);
+        }
+        let per_instantiation: bool = !params.is_empty();
+        self.instantiations += usize::from(per_instantiation);
+        if per_instantiation
+            && (self.depth >= INSTANTIATION_LIMIT || self.instantiations > INSTANTIATIONS_LIMIT)
+        {
             return self.report(
                 DiagnosticKind::RecursionLimit,
                 span,
-                format!("reached the recursion limit while instantiating `{type_name}`"),
+                format!(
+                    "reached the recursion limit while instantiating `{}<..>`",
+                    &type_name[..path_length]
+                ),
                 Some(
                     "a type that holds itself with a bigger argument each time (`A<T>` holding \
                      `A<Vec<T>>`) never ends; rustc stops there too",
                 ),
             );
         }
-        let per_instantiation: bool = !params.is_empty();
         let schema_id: &'static str = if per_instantiation {
             intern::str(&type_name)
         } else {
-            intern::str(&format!("{}::{ident}", self.module_only_path(source.scope)))
+            let mut id: String = self.module_only_path(source.scope);
+            id.push_str("::");
+            id.push_str(&ident.to_string());
+            intern::str(&id)
         };
         let def: usize = self.graph.defs.len();
         let node: NodeId = self.node(type_name.clone(), Kind::User(def));
         self.graph.defs.push(Def {
             schema_id,
             self_id: intern::str(&type_name),
-            keys_id: intern::str(&format!("{}<{type_name}>", table::phantom_path())),
+            keys_id: intern::str(&[table::phantom_path(), "<", &type_name, ">"].concat()),
             name: if per_instantiation {
                 derive_support::generic_name(&type_name)
             } else {
@@ -1490,7 +1454,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 self_node: Some(node),
                 params,
             },
-            depth: self.depth + 1,
+            depth: self.depth + usize::from(per_instantiation),
         });
         node
     }
@@ -1503,13 +1467,21 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             self.diagnostics.push(diagnostic);
             return self.placeholder();
         }
-        let hand_written: bool = self.file.impls.iter().any(|head| {
-            head.trait_ == ImplTrait::ToJsonSchema
-                && matches!(
-                    &*head.item.self_ty,
-                    Type::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == *ident)
-                )
-        });
+        let file: &'f SourceFile = self.file;
+        let hand_written: bool = self
+            .hand_written
+            .get_or_init(|| {
+                file.impls
+                    .iter()
+                    .filter(|head| head.trait_ == ImplTrait::ToJsonSchema)
+                    .filter_map(|head| match &*head.item.self_ty {
+                        Type::Path(path) => path.path.segments.last(),
+                        _ => None,
+                    })
+                    .map(|last: &syn::PathSegment| unraw(&last.ident))
+                    .collect()
+            })
+            .contains(&unraw(ident));
         if hand_written {
             return self.report(
                 DiagnosticKind::HandWrittenImpl,
@@ -1605,15 +1577,17 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
     }
 
-    /// `module_path::scope::Name` as `type_name` prints an item of `scope`.
+    /// `module_path::scope::Name` as `type_name` prints an item of `scope`: without `r#`, which
+    /// `module_path!()` keeps.
     fn item_path(&self, scope: ScopeId, ident: &syn::Ident) -> String {
-        let mut path: String = self.module_path.to_owned();
+        let mut path: String = String::with_capacity(self.type_path.len() + PATH_ROOM);
+        path.push_str(&self.type_path);
         for name in self.file.scope_path(scope) {
             path.push_str("::");
-            path.push_str(&name.to_string());
+            path.push_str(&unraw(name));
         }
         path.push_str("::");
-        path.push_str(&ident.to_string());
+        path.push_str(&unraw(ident));
         path
     }
 
@@ -1641,7 +1615,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             }
             at = current.parent;
         }
-        let mut path: String = self.module_path.to_owned();
+        let mut path: String = String::with_capacity(self.module_path.len() + PATH_ROOM);
+        path.push_str(self.module_path);
         for name in names.iter().rev() {
             path.push_str("::");
             path.push_str(name);
@@ -1803,15 +1778,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     /// The `#[json_schema(...)]` attribute that gives the field at `at` its `schema_with`, or
     /// `at` when no field of the file's items holds it.
     fn schema_with_attribute(&self, at: Span) -> Span {
-        let within = |outer: Span| {
-            let (outer, inner) = (outer.byte_range(), at.byte_range());
-            outer.start <= inner.start && inner.end <= outer.end
-        };
-        let fields = self
-            .file
-            .items
-            .iter()
-            .flat_map(|item| match &item.input.data {
+        let file: &'f SourceFile = self.file;
+        let attributes: &[(Range<usize>, Span)] = self.schema_withs.get_or_init(|| {
+            let fields = file.items.iter().flat_map(|item| match &item.input.data {
                 syn::Data::Struct(data) => data.fields.iter().collect::<Vec<&syn::Field>>(),
                 syn::Data::Enum(data) => data
                     .variants
@@ -1820,14 +1789,25 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                     .collect(),
                 syn::Data::Union(_) => Vec::new(),
             });
-        fields
-            .filter(|field: &&syn::Field| within(field.span()))
-            .flat_map(|field: &syn::Field| field.attrs.iter())
-            .find(|attribute: &&syn::Attribute| {
-                attribute.path().is_ident("json_schema")
-                    && token_text(&attribute.meta).contains("schema_with")
-            })
-            .map_or(at, |attribute: &syn::Attribute| attribute.span())
+            let mut found: Vec<(Range<usize>, Span)> = fields
+                .filter_map(|field: &syn::Field| {
+                    let attribute: &syn::Attribute =
+                        field.attrs.iter().find(|attribute: &&syn::Attribute| {
+                            attribute.path().is_ident("json_schema")
+                                && token_text(&attribute.meta).contains("schema_with")
+                        })?;
+                    Some((field.span().byte_range(), attribute.span()))
+                })
+                .collect();
+            found.sort_by_key(|(field, _)| field.start);
+            found
+        });
+        let at_bytes: Range<usize> = at.byte_range();
+        let after: usize = attributes.partition_point(|(field, _)| field.start <= at_bytes.start);
+        match after.checked_sub(1).map(|index: usize| &attributes[index]) {
+            Some((field, attribute)) if at_bytes.end <= field.end => *attribute,
+            _ => at,
+        }
     }
 
     /// A type parsed from an attribute's string (`from = "..."`), whose diagnostics go to `at`
@@ -2134,26 +2114,12 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 }
 
-/// The table entry of a std or third-party path (`["std", "vec", "Vec"]`).
-fn extern_entry(path: &[String]) -> Option<Entry> {
-    let (krate, rest) = path.split_first()?;
-    let (name, middle) = rest.split_last()?;
-    let middle: Vec<&str> = middle.iter().map(String::as_str).collect();
-    match krate.as_str() {
-        "std" | "core" | "alloc" => {
-            if middle == ["primitive"] {
-                return table::primitive(name);
-            }
-            table::std_type(&middle, name)
-        }
-        krate if table::CRATES.contains(&krate) => table::crate_type(krate, name),
-        _ => None,
-    }
-}
-
-/// Whether `name` is a crate the table knows.
-fn is_crate(name: &str) -> bool {
-    matches!(name, "std" | "core" | "alloc") || table::CRATES.contains(&name)
+/// The names of a path's segments, without `r#`.
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    path.segments
+        .iter()
+        .map(|segment: &syn::PathSegment| unraw(&segment.ident))
+        .collect()
 }
 
 /// The type and const arguments of a path segment (lifetimes left out).
@@ -2362,12 +2328,12 @@ fn literal_number(lit: &Lit, negative: bool) -> Option<Value> {
     }
 }
 
-/// A float literal's JSON number.
+/// A float literal's JSON number, as `serde_json` writes one of its type (`arbitrary-precision`
+/// keeps the digits of an `f32`).
 fn float_value(digits: &str, suffix: &str) -> Option<Value> {
-    let value: f64 = if suffix == "f32" {
-        f64::from(digits.parse::<f32>().ok()?)
-    } else {
-        digits.parse::<f64>().ok()?
-    };
-    Number::from_f64(value).map(Value::Number)
+    if suffix == "f32" {
+        let value: f32 = digits.parse().ok()?;
+        return value.is_finite().then(|| Value::from(value));
+    }
+    Number::from_f64(digits.parse().ok()?).map(Value::Number)
 }

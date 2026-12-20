@@ -11,15 +11,18 @@
 
 mod cfg;
 mod generate;
+mod guard;
 mod intern;
+mod names;
 mod resolve;
 mod table;
 
 use crate::reverse_code_gen::{
     GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
-    SchemaGenerator,
 };
 use cfg::Dropped;
+use generate::Graph;
+use guard::Exceeded;
 use json_schema_rs_reverse_core::depth::parse_text;
 use json_schema_rs_reverse_core::model::TypeModel;
 pub use json_schema_rs_reverse_core::source::{
@@ -161,6 +164,22 @@ fn sort_by_position(diagnostics: &mut [SourceDiagnostic]) {
 
 /// The JSON Schema of the root type of the Rust file `source`, as the derive describes it.
 ///
+/// It returns for every text: what would take too much stack, time or memory is a
+/// [`DiagnosticKind::RecursionLimit`]. A schema that nests types deeply is built on a thread
+/// of its own.
+///
+/// # Side effects
+///
+/// - Every `proc_macro2::Span` the calling thread holds loses its position (the positions of
+///   the text are kept in a thread-local map that is emptied first). A caller with its own `syn`
+///   values and `span-locations` calls this on another thread.
+/// - Each distinct key, tag, alias and type name read is kept for the life of the process. A
+///   process that reads unlimited text from others grows with it.
+///
+/// # Panics
+///
+/// Inside a procedural macro, where `proc_macro2` cannot empty that map.
+///
 /// # Errors
 ///
 /// Every problem in the file the root reaches: a syntax error, a type that
@@ -226,13 +245,50 @@ pub fn rust_to_json_schema(
     };
     graph.settle_reads_absent();
     let result: GeneratedSchemaResult =
-        graph.root(root, SchemaGenerator::new(options.settings.clone()));
+        match guard::root_document(&mut graph, root, &options.settings) {
+            Ok(result) => result,
+            Err(exceeded) => {
+                return Err(FromRustError {
+                    diagnostics: vec![limit_diagnostic(&graph, &text, exceeded)],
+                    warnings,
+                    roots,
+                });
+            }
+        };
     Ok(FromRust {
         roots,
         root: text,
         result,
         warnings,
     })
+}
+
+/// Why the schema of `root` is not built, as a problem of the whole file: a chain of types is in
+/// no one place.
+fn limit_diagnostic(graph: &Graph, root: &str, exceeded: Exceeded) -> SourceDiagnostic {
+    let (message, help): (String, &str) = match exceeded {
+        Exceeded::Nesting(id, limit) => (
+            format!(
+                "the schema of `{root}` nests types more than {limit} deep, at `{}`",
+                graph.nodes[id].type_name
+            ),
+            "take a root further down the chain, or generate this schema from compiled code",
+        ),
+        Exceeded::Copies(id) => (
+            format!(
+                "the schema of `{root}` writes the same types in place more than {} times, at `{}`",
+                guard::COPIES_LIMIT,
+                graph.nodes[id].type_name
+            ),
+            "turn `inline_subschemas` off, or use a field in place of a `#[serde(flatten)]`",
+        ),
+    };
+    SourceDiagnostic {
+        kind: DiagnosticKind::RecursionLimit,
+        message,
+        help: Some(help.to_owned()),
+        span: None,
+    }
 }
 
 /// The derived types of `file` that a path from its top level names, in source order.
@@ -392,10 +448,14 @@ pub(crate) fn item_root(
         });
     }
     graph.settle_reads_absent();
-    Ok((
-        graph.root(root, SchemaGenerator::new(settings.clone())),
-        root_name,
-    ))
+    let result: GeneratedSchemaResult =
+        guard::root_document(&mut graph, root, settings).map_err(|exceeded: Exceeded| {
+            ItemSkip {
+                kind: format!("{:?}", DiagnosticKind::RecursionLimit),
+                message: limit_diagnostic(&graph, &root_name, exceeded).message,
+            }
+        })?;
+    Ok((result, root_name))
 }
 
 /// `text`, as `type_name` prints a type, as syn reads it: `type_name` leaves out the `r#` of a

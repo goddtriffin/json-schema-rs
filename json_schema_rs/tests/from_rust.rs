@@ -384,6 +384,48 @@ mod compiled {
     use crate::support::assert_parity;
     use json_schema_rs_macro::ToJsonSchema;
 
+    #[expect(non_camel_case_types, reason = "raw identifiers are keywords")]
+    mod raw_names {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub struct r#type { a: u8 }
+            #[derive(ToJsonSchema)]
+            pub struct r#struct<T> { t: T }
+            #[derive(ToJsonSchema)]
+            pub struct Holder { a: r#struct<r#type>, b: r#type }
+        }
+
+        #[test]
+        fn raw_identifiers_are_named_as_the_derive_names_them() {
+            assert_parity::<Holder>(SOURCE, module_path!(), Some("Holder"));
+        }
+    }
+
+    mod float_values {
+        use super::{ToJsonSchema, assert_parity};
+
+        compiled_and_text! {
+            SOURCE;
+            #[derive(ToJsonSchema)]
+            pub enum Step {
+                #[json_schema(value = 0.1f32)]
+                Small,
+                #[json_schema(value = 0.1f64)]
+                Wide,
+                #[json_schema(value = 0.25)]
+                Plain,
+            }
+        }
+
+        #[test]
+        fn a_float_value_is_printed_at_its_own_width() {
+            assert_parity::<Step>(SOURCE, module_path!(), Some("Step"));
+        }
+    }
+
     mod naming {
         use super::{ToJsonSchema, assert_parity};
 
@@ -863,4 +905,179 @@ fn the_default_root_is_a_type_a_path_names() {
         #[derive(ToJsonSchema)] struct Real { b: u8 }
     ";
     assert_eq!(json!(["b"]), schema(text)["required"]);
+}
+
+// ----------------------------------------------------------------------------------- names
+
+/// `(the text at the diagnostic's bytes, message, help)` of each `kind` diagnostic, which all
+/// must be; the text is empty for one without a place.
+fn explained(text: &str, root: Option<&str>, kind: DiagnosticKind) -> Vec<[String; 3]> {
+    diagnostics_of(text, root)
+        .into_iter()
+        .map(|diagnostic: SourceDiagnostic| {
+            assert_eq!(kind, diagnostic.kind, "{diagnostic:?}");
+            [
+                diagnostic
+                    .span
+                    .map_or_else(String::new, |span: SourceSpan| text[span.bytes].to_owned()),
+                diagnostic.message,
+                diagnostic.help.unwrap_or_default(),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn names_resolve_through_any_number_of_globs() {
+    let expected: Value = schema("#[derive(ToJsonSchema)] struct Job { id: u32 }");
+    for imports in [
+        "use std::collections::*; use chrono::*;",
+        "use crate::models::*; use crate::types::*;",
+        "use super::*; use crate::types::*; use other_crate::prelude::*;",
+        "pub use m1::*; pub use m2::*; pub use m3::*; mod m1 { use super::*; } \
+         mod m2 { use super::*; } mod m3 { use super::*; }",
+    ] {
+        let actual: Value = schema(&format!(
+            "{imports} #[derive(ToJsonSchema)] struct Job {{ id: u32 }}"
+        ));
+        assert_eq!(expected, actual, "{imports}");
+    }
+}
+
+#[test]
+fn a_std_name_outside_the_prelude_needs_its_import() {
+    for (ty, name, import) in [
+        (
+            "HashMap<String, u8>",
+            "HashMap",
+            "std::collections::HashMap",
+        ),
+        ("Duration", "Duration", "std::time::Duration"),
+        ("Cell<u8>", "Cell", "std::cell::Cell"),
+        ("Rc<u8>", "Rc", "std::rc::Rc"),
+        ("PathBuf", "PathBuf", "std::path::PathBuf"),
+    ] {
+        let item: String = format!("#[derive(ToJsonSchema)] struct A {{ a: {ty} }}");
+        let expected: Vec<[String; 3]> = vec![[
+            ty.to_owned(),
+            format!("cannot find `{name}`: nothing here declares or imports it"),
+            format!("add `use {import};`"),
+        ]];
+        let actual: Vec<[String; 3]> = explained(&item, None, DiagnosticKind::UnknownType);
+        assert_eq!(expected, actual);
+        let module: &str = import.rsplit_once("::").expect("a module").0;
+        let in_full: Value = schema(&item.replace(name, import));
+        for imports in [format!("use {import};"), format!("use {module}::*;")] {
+            let imported: Value = schema(&format!("{imports} {item}"));
+            assert_eq!(in_full, imported, "{imports}");
+        }
+    }
+}
+
+#[test]
+fn a_prelude_name_needs_no_import() {
+    let expected: Value = schema(
+        "#[derive(ToJsonSchema)] struct A { a: std::option::Option<std::vec::Vec<\
+         std::boxed::Box<std::string::String>>>, b: std::result::Result<u8, u8> }",
+    );
+    let actual: Value = schema(
+        "#[derive(ToJsonSchema)] struct A { a: Option<Vec<Box<String>>>, b: Result<u8, u8> }",
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_name_a_glob_of_another_file_may_give_is_not_taken_for_std() {
+    let text: &str = "use crate::types::*; #[derive(ToJsonSchema)] struct A { timeout: Duration }";
+    let expected: Vec<[String; 3]> = vec![[
+        "Duration".to_owned(),
+        "cannot find `Duration`: it may come from `use crate::types::*`, whose names are not in this \
+         file, and only this file is read"
+            .to_owned(),
+        "add `use std::time::Duration;`".to_owned(),
+    ]];
+    let actual: Vec<[String; 3]> = explained(text, None, DiagnosticKind::UnknownType);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_unknown_root_lists_the_types_that_can_be_it() {
+    let text: &str = "#[derive(ToJsonSchema)] struct A; #[derive(ToJsonSchema)] struct B<T>(T); \
+                      mod m { #[derive(ToJsonSchema)] pub struct C; }";
+    let expected: Vec<[String; 3]> = vec![[
+        String::new(),
+        "cannot find `D`: only this file's types and the types json-schema-rs maps are known here"
+            .to_owned(),
+        "the root can be `A`, `B<..>`, `m::C`".to_owned(),
+    ]];
+    let actual: Vec<[String; 3]> = explained(text, Some("D"), DiagnosticKind::UnknownType);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn the_result_aliases_of_std_modules_are_named_as_such() {
+    for (ty, module) in [
+        ("std::io::Result<u8>", "io"),
+        ("std::fmt::Result", "fmt"),
+        ("std::thread::Result<u8>", "thread"),
+    ] {
+        let text: String = format!("#[derive(ToJsonSchema)] struct A {{ a: {ty} }}");
+        let actual: Vec<SourceDiagnostic> = diagnostics_of(&text, None);
+        assert_eq!(1, actual.len(), "{actual:?}");
+        assert_eq!(DiagnosticKind::UnknownType, actual[0].kind);
+        assert!(
+            actual[0].message.contains(&format!("{module}::Result"))
+                && !actual[0].message.contains("generic argument")
+                && actual[0].help.as_deref() != Some("rustc rejects this too"),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn a_unit_map_key_is_rejected_though_an_unknown_one_is_reported_once() {
+    let text = |key: &str| {
+        format!(
+            "use std::collections::HashMap; #[derive(ToJsonSchema)] struct A {{ a: HashMap<{key}, u8> }}"
+        )
+    };
+    let unit: Vec<SourceDiagnostic> = diagnostics_of(&text("()"), None);
+    assert_eq!(1, unit.len(), "{unit:?}");
+    assert!(unit[0].message.contains("key"), "{unit:?}");
+    let expected: Vec<(DiagnosticKind, String, usize, usize)> =
+        vec![(DiagnosticKind::UnknownType, "Nope".to_owned(), 1, 78)];
+    let actual: Vec<(DiagnosticKind, String, usize, usize)> = located(&text("Nope"), None);
+    assert_eq!(expected, actual);
+}
+
+// ---------------------------------------------------------------------------------- values
+
+#[test]
+fn line_breaks_in_docs_and_strings_are_read_as_rustc_reads_them() {
+    let text: &str = "/** first line\n second line */\n#[derive(ToJsonSchema)]\n\
+                      #[json_schema(title = r\"multi\nline\")]\nstruct A {\n  /// One\n  /// two\n  a: u8,\n}\n";
+    let expected: Value = schema(text);
+    assert_eq!("multi\nline", expected["title"]);
+    let actual: Value = schema(&text.replace('\n', "\r\n"));
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn an_escaped_carriage_return_stays() {
+    let actual: Value =
+        schema("#[derive(ToJsonSchema)] #[json_schema(title = \"a\\r\\nb\")] struct A;");
+    assert_eq!("a\r\nb", actual["title"]);
+}
+
+/// The README's `from-rust` example.
+mod readme {
+    include!("from_rust_support/readme_example.rs");
+
+    #[test]
+    fn the_readme_holds_the_example_compiled_here_and_it_runs() {
+        let readme: &str = include_str!("../../README.md");
+        let example: &str = include_str!("from_rust_support/readme_example.rs");
+        assert!(readme.contains(&format!("```rust\n{example}```")));
+        main().expect("a schema");
+    }
 }

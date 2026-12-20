@@ -216,15 +216,21 @@ fn report(request: &ReverseRequest) -> ReverseReport {
             warnings,
             ..
         }) => {
-            // A syntax error hides the item it is in, so what else is reported (no root, a type
-            // that seems unknown) may only follow from it: the syntax errors alone, until fixed.
+            // A syntax error hides the item it is in, so a name that is missing (or no root) may
+            // only follow from it: not shown until the syntax is fixed.
             let syntax: bool = diagnostics
                 .iter()
                 .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
             let shown: Vec<SourceDiagnostic> = diagnostics
                 .into_iter()
                 .filter(|diagnostic: &SourceDiagnostic| {
-                    !syntax || diagnostic.kind == DiagnosticKind::Syntax
+                    !syntax
+                        || !matches!(
+                            diagnostic.kind,
+                            DiagnosticKind::UnknownType
+                                | DiagnosticKind::NoDerive
+                                | DiagnosticKind::ConstExpr
+                        )
                 })
                 .collect();
             ReverseReport {

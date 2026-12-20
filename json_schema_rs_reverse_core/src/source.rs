@@ -17,10 +17,10 @@
 //! earlier on the thread is dead after a scan, so read positions ([`SourceFile::diagnostic`])
 //! before the next scan on the same thread.
 
-use crate::depth::{SYNTAX_NESTING_LIMIT, too_deep};
-use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
+use crate::depth::{SYNTAX_NESTING_LIMIT, surely_shallow, too_deep};
+use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 use std::cell::Cell;
-use std::fmt::Write as _;
+use std::fmt::Display;
 use std::ops::Range;
 use std::str::Utf8Error;
 use syn::parse::Parser as _;
@@ -478,7 +478,12 @@ pub fn scan(text: &str) -> SourceFile {
     let body: &str = &text[bom..];
     let mut file: SourceFile = SourceFile::new(bom, next_generation());
     match body.parse::<TokenStream>() {
-        Ok(stream) => Scanner { file: &mut file }.run(stream),
+        Ok(stream) => Scanner {
+            file: &mut file,
+            surely_shallow: surely_shallow(body),
+            carriage_returns: body.contains("\r\n"),
+        }
+        .run(stream),
         Err(error) => {
             let diagnostic: SourceDiagnostic = lex_diagnostic(body, bom, error.span());
             file.diagnostics.push(diagnostic);
@@ -673,10 +678,32 @@ pub fn derive_lists_to_json_schema(meta: &Meta) -> bool {
         }))
 }
 
+/// An item in an error message: "struct `Name`".
+struct Named {
+    /// What it is.
+    keyword: &'static str,
+    /// Its name, when it has one.
+    name: Option<Ident>,
+}
+
+impl Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.keyword)?;
+        match &self.name {
+            Some(name) => write!(f, " `{name}`"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The walk over one file's token trees.
 struct Scanner<'f> {
     /// The result being filled.
     file: &'f mut SourceFile,
+    /// Whether no item of the text needs its nesting measured.
+    surely_shallow: bool,
+    /// Whether a line of the text ends with `\r\n`.
+    carriage_returns: bool,
 }
 
 impl Scanner<'_> {
@@ -756,12 +783,17 @@ impl Scanner<'_> {
         }
     }
 
-    /// Takes the tokens `range` out of `frame` (leaving placeholders) as a stream.
-    fn take(frame: &mut Frame, range: Range<usize>) -> TokenStream {
-        frame.tokens[range]
+    /// Takes the tokens `range` out of `frame` (leaving placeholders) as a stream, with the line
+    /// ends of its literals as rustc reads them.
+    fn take(&self, frame: &mut Frame, range: Range<usize>) -> TokenStream {
+        let tokens = frame.tokens[range]
             .iter_mut()
-            .map(|token: &mut TokenTree| std::mem::replace(token, placeholder()))
-            .collect()
+            .map(|token: &mut TokenTree| std::mem::replace(token, placeholder()));
+        if self.carriage_returns {
+            tokens.map(without_carriage_returns).collect()
+        } else {
+            tokens.collect()
+        }
     }
 
     /// The span to report a syn error at: its own, or (for "unexpected end of input", which has
@@ -772,7 +804,7 @@ impl Scanner<'_> {
     }
 
     /// Records each error of `error` (a syntax error in `what`) as a diagnostic.
-    fn syntax_errors(&mut self, error: syn::Error, what: &str, last: Span) {
+    fn syntax_errors(&mut self, error: syn::Error, what: impl Display, last: Span) {
         for error in error {
             let span: Span = Self::error_span(&error, last);
             let diagnostic: SourceDiagnostic = self.file.diagnostic(
@@ -787,7 +819,16 @@ impl Scanner<'_> {
 
     /// Whether the tokens `range` of `frame` (`what`) nest few enough levels to be parsed. Reports
     /// the first one too deep.
-    fn shallow(&mut self, frame: &Frame, range: Range<usize>, what: &str, path: bool) -> bool {
+    fn shallow(
+        &mut self,
+        frame: &Frame,
+        range: Range<usize>,
+        what: impl Display,
+        path: bool,
+    ) -> bool {
+        if self.surely_shallow {
+            return true;
+        }
         let Some(span) = too_deep(&frame.tokens[range], path) else {
             return true;
         };
@@ -848,21 +889,13 @@ impl Scanner<'_> {
         cfgs
     }
 
-    /// `what` for an item named `name`: "struct `Name`".
-    fn describe(keyword: &str, name: Option<&Ident>) -> String {
-        let mut what: String = keyword.to_owned();
-        if let Some(ident) = name {
-            write!(what, " `{ident}`").expect("write to a String");
-        }
-        what
-    }
-
-    /// The identifier at `index` of `frame`, cloned (kept for an error message).
-    fn name_at(frame: &Frame, index: usize) -> Option<Ident> {
-        match frame.tokens.get(index) {
+    /// The identifier at `index` of `frame`, kept for an error message about its `keyword`.
+    fn named(keyword: &'static str, frame: &Frame, index: usize) -> Named {
+        let name: Option<Ident> = match frame.tokens.get(index) {
             Some(TokenTree::Ident(ident)) => Some(ident.clone()),
             _ => None,
-        }
+        };
+        Named { keyword, name }
     }
 
     /// The span of the last token before `end`.
@@ -875,19 +908,18 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let start: usize = attributes_start(&frame.tokens, at);
         let end: usize = item_end(&frame.tokens, at + 2, Stop::Header, true).after();
-        let keyword: &str = match &frame.tokens[at] {
+        let keyword: &'static str = match &frame.tokens[at] {
             TokenTree::Ident(ident) if ident == "enum" => "enum",
             TokenTree::Ident(ident) if ident == "union" => "union",
             _ => "struct",
         };
-        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let what: Named = Self::named(keyword, frame, at + 1);
         let last: Span = Self::last_span(frame, end);
         frame.at = end;
-        let what: String = Self::describe(keyword, name.as_ref());
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
-        let stream: TokenStream = Self::take(frame, start..end);
+        let stream: TokenStream = self.take(frame, start..end);
         match syn::parse2::<DeriveInput>(stream) {
             Ok(input) => {
                 let derives: bool = derives_to_json_schema(&input.attrs);
@@ -1020,7 +1052,7 @@ impl Scanner<'_> {
             return;
         }
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
-        let stream: TokenStream = Self::take(frame, at..end);
+        let stream: TokenStream = self.take(frame, at..end);
         match syn::parse2::<ItemUse>(stream) {
             Ok(item) => {
                 let first: usize = self.file.uses.len();
@@ -1099,14 +1131,13 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let start: usize = attributes_start(&frame.tokens, at);
         let end: usize = item_end(&frame.tokens, at + 2, Stop::Loose, false).after();
-        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let what: Named = Self::named("type alias", frame, at + 1);
         let last: Span = Self::last_span(frame, end);
         frame.at = end;
-        let what: String = Self::describe("type alias", name.as_ref());
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
-        let stream: TokenStream = Self::take(frame, start..end);
+        let stream: TokenStream = self.take(frame, start..end);
         match syn::parse2::<ItemType>(stream) {
             Ok(item) => self.file.aliases.push(TypeAlias {
                 scope: frame.scope,
@@ -1133,7 +1164,7 @@ impl Scanner<'_> {
             return;
         }
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
-        let mut stream: TokenStream = Self::take(frame, at..body);
+        let mut stream: TokenStream = self.take(frame, at..body);
         stream.extend([TokenTree::Group(Group::new(
             Delimiter::Brace,
             TokenStream::new(),
@@ -1181,6 +1212,53 @@ impl Scanner<'_> {
             value,
             cfgs,
         });
+    }
+}
+
+/// `token` with `\n` for the `\r\n` line ends of its raw strings and block doc comments, which
+/// rustc replaces before it lexes (`proc-macro2` keeps them, and `syn` reads the other literals
+/// as rustc does). The text is not replaced first, as every position would move. Called on
+/// tokens [`Scanner::shallow`] let through, so the recursion is bounded.
+fn without_carriage_returns(token: TokenTree) -> TokenTree {
+    match token {
+        TokenTree::Group(group) => {
+            let delimiter: Delimiter = group.delimiter();
+            let span: Span = group.span();
+            let stream: TokenStream = take_stream(group)
+                .into_iter()
+                .map(without_carriage_returns)
+                .collect();
+            let mut group: Group = Group::new(delimiter, stream);
+            group.set_span(span);
+            TokenTree::Group(group)
+        }
+        TokenTree::Literal(literal) => {
+            let text: String = literal.to_string();
+            let replaced: Option<Literal> = if text.contains("\r\n") {
+                // Only a raw string holds one as it is.
+                text.replace("\r\n", "\n").parse().ok()
+            } else if text.contains("\\r\\n")
+                && literal
+                    .span()
+                    .source_text()
+                    .is_some_and(|source: String| source.starts_with('/'))
+            {
+                // A doc comment, which the lexer wrote as an escaped string.
+                syn::parse_str::<syn::LitStr>(&text)
+                    .ok()
+                    .map(|doc: syn::LitStr| Literal::string(&doc.value().replace("\r\n", "\n")))
+            } else {
+                None
+            };
+            TokenTree::Literal(match replaced {
+                Some(mut replaced) => {
+                    replaced.set_span(literal.span());
+                    replaced
+                }
+                None => literal,
+            })
+        }
+        token => token,
     }
 }
 

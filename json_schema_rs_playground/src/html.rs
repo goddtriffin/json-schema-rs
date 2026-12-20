@@ -464,16 +464,7 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
              <span class=\"result__name\">Not all of the source was read</span></h2>\
              <ol class=\"errors\">",
         );
-        for warning in report.warnings.iter().take(MAX_RENDERED) {
-            render_reverse_problem(&mut out, warning);
-        }
-        out.push_str("</ol></section>");
-        not_listed(
-            &mut out,
-            report.warnings.len().saturating_sub(MAX_RENDERED),
-            "more warning",
-            "more warnings",
-        );
+        render_reverse_problems(&mut out, &report.warnings, "more warning", "more warnings");
     }
     match &report.outcome {
         ReverseOutcome::Empty => out.push_str(
@@ -490,16 +481,7 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
                  <span class=\"result__name\">No schema was generated</span></h2>\
                  <ol class=\"errors\">",
             );
-            for problem in problems.iter().take(MAX_RENDERED) {
-                render_reverse_problem(&mut out, problem);
-            }
-            out.push_str("</ol></section>");
-            not_listed(
-                &mut out,
-                problems.len().saturating_sub(MAX_RENDERED),
-                "more problem",
-                "more problems",
-            );
+            render_reverse_problems(&mut out, problems, "more problem", "more problems");
             if let Some(last) = last {
                 let _ = write!(
                     out,
@@ -512,6 +494,17 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
         }
     }
     out
+}
+
+/// The first [`MAX_RENDERED`] of `problems` to the end of their section, and how many more there
+/// are (`one` or `many`).
+#[cfg(feature = "reverse")]
+fn render_reverse_problems(out: &mut String, problems: &[ReverseProblem], one: &str, many: &str) {
+    for problem in problems.iter().take(MAX_RENDERED) {
+        render_reverse_problem(out, problem);
+    }
+    out.push_str("</ol></section>");
+    not_listed(out, problems.len().saturating_sub(MAX_RENDERED), one, many);
 }
 
 /// One problem: what and why, how to fix it, and a button that selects its span in the editor

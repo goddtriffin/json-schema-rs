@@ -410,8 +410,8 @@ fn a_problem_without_a_span_has_no_jump() {
 #[test]
 fn many_positions_are_the_ones_found_one_at_a_time() {
     let text: &str = "a\r\n\u{1F600}b\n\n// \u{e9}\u{4e2d}\nlast";
-    // Every offset, inside characters and past the end too, the last one first.
-    let offsets: Vec<usize> = (0..text.len() + 3).rev().collect();
+    // Every offset, inside characters and past the end too, the last one first, and some twice.
+    let offsets: Vec<usize> = (0..text.len() + 3).rev().chain([3, 3, 0]).collect();
     let expected: Vec<Position> = offsets
         .iter()
         .map(|offset: &usize| position_of_offset(text, *offset))
@@ -478,4 +478,26 @@ fn warnings_come_before_the_schema_and_jump_to_their_span() {
         schema.starts_with("<pre class=\"code\""),
     );
     assert_eq!(expected, actual, "{rendered}");
+}
+
+#[test]
+fn a_syntax_error_hides_only_the_names_it_may_have_hidden_itself() {
+    let source: &str = "#[derive(ToJsonSchema)]\nstruct A {\n    b: B,\n    c: C,\n}\n\
+        #[derive(ToJsonSchema)]\nstruct B { c u8 }\n\
+        #[derive(ToJsonSchema)]\nstruct C {\n    #[json_schema(minimun = 1)]\n    a: u8,\n}\n";
+    let actual: Vec<Option<Position>> = problems(&generate(&request(source)))
+        .into_iter()
+        .map(|problem: ReverseProblem| problem.at)
+        .collect();
+    let expected: Vec<Option<Position>> = vec![
+        Some(Position {
+            line: 7,
+            column: 14,
+        }),
+        Some(Position {
+            line: 10,
+            column: 19,
+        }),
+    ];
+    assert_eq!(expected, actual);
 }
