@@ -7,8 +7,9 @@ use super::stdout::write_stdout;
 use super::utils::display_schema_path;
 use clap::{Arg, ArgMatches};
 use json_schema_rs::{
-    FromRust, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenError,
-    ReverseCodeGenSettings, RustSource, SourceDiagnostic, TargetDialect, rust_to_json_schema,
+    FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenError,
+    ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
+    rust_to_json_schema,
 };
 use std::fmt::Write as _;
 use std::io::Read;
@@ -162,17 +163,17 @@ fn generate_json_schema(
         )
     })?;
     let options: FromRustOptions<'_> = FromRustOptions { root, settings };
-    let generated: FromRust =
-        rust_to_json_schema(&RustSource::new(&text), &options).map_err(|diagnostics| {
-            // A blank line after each, as rustc writes them.
-            for diagnostic in &diagnostics {
-                write_stderr_line(format_args!("{}\n", render(&name, &text, diagnostic)));
-            }
+    let generated: FromRust = rust_to_json_schema(&RustSource::new(&text), &options).map_err(
+        |error: FromRustError| {
+            write_diagnostics("warning", &name, &text, &error.warnings);
+            write_diagnostics("error", &name, &text, &error.diagnostics);
             CliFailure::from(format!(
                 "no schema written: {} in {name}",
-                count(diagnostics.len())
+                count(error.diagnostics.len())
             ))
-        })?;
+        },
+    )?;
+    write_diagnostics("warning", &name, &text, &generated.warnings);
     let schema = generated
         .result
         .map_err(|errors: Vec<ReverseCodeGenError>| {
@@ -219,8 +220,16 @@ fn end_position(valid: &[u8]) -> (usize, usize) {
     )
 }
 
+/// Writes each of `diagnostics` to stderr with a blank line after it, as rustc writes them.
+fn write_diagnostics(level: &str, name: &str, text: &str, diagnostics: &[SourceDiagnostic]) {
+    for diagnostic in diagnostics {
+        write_stderr_line(format_args!("{}\n", render(level, name, text, diagnostic)));
+    }
+}
+
 /// One diagnostic as rustc writes it: the `error: path:line:col: message` line, the source line
-/// with the span underlined, and the help.
+/// with the span underlined, and the help. Without a place in the text: the `error: path: message`
+/// line and the help. `level` is the first word.
 ///
 /// ```text
 /// error: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
@@ -229,10 +238,16 @@ fn end_position(valid: &[u8]) -> (usize, usize) {
 ///   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ///   = help: ...
 /// ```
-fn render(name: &str, text: &str, diagnostic: &SourceDiagnostic) -> String {
-    let (start, end) = (diagnostic.start, diagnostic.end);
+fn render(level: &str, name: &str, text: &str, diagnostic: &SourceDiagnostic) -> String {
+    let Some(SourceSpan { start, end, .. }) = diagnostic.span else {
+        let mut out: String = format!("{level}: {name}: {}", diagnostic.message);
+        if let Some(help) = &diagnostic.help {
+            let _ = write!(out, "\n  = help: {help}");
+        }
+        return out;
+    };
     let mut out: String = format!(
-        "error: {name}:{}:{}: {}",
+        "{level}: {name}:{}:{}: {}",
         start.line, start.column, diagnostic.message
     );
     let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -271,25 +286,30 @@ fn render(name: &str, text: &str, diagnostic: &SourceDiagnostic) -> String {
 #[cfg(test)]
 mod tests {
     use super::{end_position, render};
-    use json_schema_rs::reverse_code_gen::from_rust::SourceDiagnostic;
-    use json_schema_rs::{FromRustOptions, RustSource, rust_to_json_schema};
+    use json_schema_rs::{FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema};
 
     fn diagnostics(text: &str) -> Vec<SourceDiagnostic> {
         rust_to_json_schema(&RustSource::new(text), &FromRustOptions::default())
             .expect_err("the source has a problem")
+            .diagnostics
     }
 
     #[test]
     fn render_underlines_the_span_under_a_tab_indent() {
         let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n\tx: other::Money,\n}\n";
         let diagnostic: &SourceDiagnostic = &diagnostics(text)[0];
-        let rendered: String = render("a.rs", text, diagnostic);
+        let rendered: String = render("error", "a.rs", text, diagnostic);
         let lines: Vec<&str> = rendered.lines().collect();
         assert!(lines[0].starts_with("error: a.rs:3:"), "{rendered}");
         assert_eq!("  |", lines[1], "{rendered}");
         assert_eq!("3 |     x: other::Money,", lines[2], "{rendered}");
         let caret: &str = lines[3];
-        let column: usize = diagnostic.start.column;
+        let column: usize = diagnostic
+            .span
+            .as_ref()
+            .expect("a place in the text")
+            .start
+            .column;
         // The tab before the span is 4 wide, so the carets start 3 later than the column.
         assert_eq!(
             format!("  | {}^", " ".repeat(column - 1 + 3)),
@@ -300,6 +320,16 @@ mod tests {
             lines.iter().any(|line| line.starts_with("  = help: ")),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn render_without_a_place_in_the_text_shows_no_source_line() {
+        let text: &str = "struct A;";
+        let expected: &str = "error: a.rs: no type derives `ToJsonSchema`, so there is no root\n  \
+                              = help: add `#[derive(ToJsonSchema)]` to a struct or enum, or \
+                              `type Root = ...;`";
+        let actual: String = render("error", "a.rs", text, &diagnostics(text)[0]);
+        assert_eq!(expected, actual);
     }
 
     #[test]

@@ -438,6 +438,7 @@ impl Playground {
                     "timing": html::reverse_timing(report),
                     "code": code,
                     "file": code.map(|_| reverse::SCHEMA_FILE),
+                    "warnings": report.warnings.len(),
                     "roots": report.roots,
                     "reverse_root": root.or(request.root.as_deref()),
                     "validates": code.is_some() && request.settings.dialect.validates(),

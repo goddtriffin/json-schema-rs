@@ -435,23 +435,35 @@ pub fn reverse_timing(report: &ReverseReport) -> String {
 const SCHEMA_OPEN: &str = "<pre class=\"code\" data-shakedown-ignore=\"off-screen\" \
     data-shakedown-why=\"long schema lines scroll sideways inside the output box\"><code>";
 
-/// The output pane's contents: the highlighted schema, or why there is none. While there are
+/// The output pane's contents: the warnings, then the highlighted schema, or why there is none. While there are
 /// problems, `last` (the last schema generated) stays below them, dimmed, so the page does not
 /// jump while the visitor types.
 #[cfg(feature = "reverse")]
 #[must_use]
 pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
-    match &report.outcome {
-        ReverseOutcome::Empty => {
-            "<p class=\"note\">Paste Rust types that derive <code>ToJsonSchema</code> to see \
-             their JSON Schema.</p>"
-                .to_string()
+    let mut out: String = String::new();
+    if !report.warnings.is_empty() {
+        out.push_str(
+            "<section class=\"result result--warning\"><h2 class=\"result__head\">\
+             <span class=\"badge badge--warning\">Warning</span>\
+             <span class=\"result__name\">Not all of the source was read</span></h2>\
+             <ol class=\"errors\">",
+        );
+        for warning in &report.warnings {
+            render_reverse_problem(&mut out, warning);
         }
+        out.push_str("</ol></section>");
+    }
+    match &report.outcome {
+        ReverseOutcome::Empty => out.push_str(
+            "<p class=\"note\">Paste Rust types that derive <code>ToJsonSchema</code> to see \
+             their JSON Schema.</p>",
+        ),
         ReverseOutcome::Schema { json: text, .. } => {
-            format!("{SCHEMA_OPEN}{}</code></pre>", json(text))
+            let _ = write!(out, "{SCHEMA_OPEN}{}</code></pre>", json(text));
         }
         ReverseOutcome::Problems { problems } => {
-            let mut out: String = String::from(
+            out.push_str(
                 "<section class=\"result result--problem\"><h2 class=\"result__head\">\
                  <span class=\"badge badge--problem\">Rust</span>\
                  <span class=\"result__name\">No schema was generated</span></h2>\
@@ -469,9 +481,9 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
                     json(last)
                 );
             }
-            out
         }
     }
+    out
 }
 
 /// One problem: what and why, how to fix it, and a button that selects its span in the editor

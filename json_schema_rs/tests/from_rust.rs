@@ -9,7 +9,8 @@
 mod support;
 
 use json_schema_rs::reverse_code_gen::from_rust::{
-    DiagnosticKind, FromRust, FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema,
+    DiagnosticKind, FromRust, FromRustOptions, RustSource, SourceDiagnostic, SourceSpan,
+    rust_to_json_schema,
 };
 use json_schema_rs::{GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, TargetDialect};
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ fn diagnostics_of(text: &str, root: Option<&str>) -> Vec<SourceDiagnostic> {
     };
     match rust_to_json_schema(&RustSource::new(text), &options) {
         Ok(from_rust) => panic!("expected diagnostics, got {:?}", from_rust.result),
-        Err(diagnostics) => diagnostics,
+        Err(error) => error.diagnostics,
     }
 }
 
@@ -67,11 +68,12 @@ fn located(text: &str, root: Option<&str>) -> Vec<(DiagnosticKind, String, usize
     diagnostics_of(text, root)
         .into_iter()
         .map(|diagnostic: SourceDiagnostic| {
+            let span: SourceSpan = diagnostic.span.expect("a place in the text");
             (
                 diagnostic.kind,
-                text[diagnostic.bytes.clone()].to_owned(),
-                diagnostic.start.line,
-                diagnostic.start.column,
+                text[span.bytes].to_owned(),
+                span.start.line,
+                span.start.column,
             )
         })
         .collect()
@@ -137,8 +139,8 @@ fn roots_lists_every_derived_type_a_path_names() {
     );
     assert_eq!(from_rust.root, "A");
     let first = &from_rust.roots[0];
-    assert_eq!(&text[first.bytes.clone()], "A");
-    assert_eq!((first.start.line, first.start.column), (3, 16));
+    assert_eq!(&text[first.span.bytes.clone()], "A");
+    assert_eq!((first.span.start.line, first.span.start.column), (3, 16));
 }
 
 // ------------------------------------------------------------------------------- the root
@@ -168,10 +170,7 @@ fn root_option_that_is_not_a_type_is_a_syntax_diagnostic() {
         diagnostics_of("#[derive(ToJsonSchema)] struct A;", Some("Page<"));
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].kind, DiagnosticKind::Syntax);
-    assert_eq!(
-        (diagnostics[0].start.line, diagnostics[0].start.column),
-        (1, 1)
-    );
+    assert_eq!(diagnostics[0].span, None);
 }
 
 #[test]
@@ -345,7 +344,8 @@ fn polymorphic_recursion_is_a_recursion_limit() {
         "{diagnostics:?}"
     );
     let first: &SourceDiagnostic = diagnostics.first().expect("a diagnostic");
-    assert_eq!(&text[first.bytes.clone()], "A<Vec<T>>");
+    let span: &SourceSpan = first.span.as_ref().expect("a place in the text");
+    assert_eq!(&text[span.bytes.clone()], "A<Vec<T>>");
 }
 
 #[test]

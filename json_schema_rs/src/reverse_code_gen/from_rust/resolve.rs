@@ -237,8 +237,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         node
     }
 
-    /// A diagnostic at the start of the file (for the root option).
-    pub(super) fn report_at_start(
+    /// A diagnostic no place in the file is at fault for (the root option, a file without a root).
+    pub(super) fn report_without_place(
         &mut self,
         kind: DiagnosticKind,
         message: String,
@@ -261,9 +261,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 diagnostics.push(diagnostic);
             }
         }
-        diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
-            (diagnostic.bytes.start, diagnostic.bytes.end)
-        });
+        super::sort_by_position(&mut diagnostics);
         (self.graph, diagnostics)
     }
 
@@ -1549,7 +1547,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 Err(errors) => {
                     for error in errors {
                         let message: String = error.to_string();
-                        self.report(DiagnosticKind::Syntax, error.span(), message, None);
+                        self.report(DiagnosticKind::Attribute, error.span(), message, None);
                     }
                     None
                 }

@@ -389,6 +389,7 @@ fn a_problem_without_a_span_has_no_jump() {
                 end: None,
             }],
         },
+        warnings: Vec::new(),
         roots: Vec::new(),
         generate_ms: 0.0,
     };
@@ -400,4 +401,31 @@ fn a_problem_without_a_span_has_no_jump() {
         rendered.contains("stale"),
     );
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn warnings_come_before_the_schema_and_jump_to_their_span() {
+    let report: ReverseReport = ReverseReport {
+        outcome: ReverseOutcome::Schema {
+            json: "{}".to_string(),
+            root: "A".to_string(),
+        },
+        warnings: vec![ReverseProblem {
+            message: "not read".to_string(),
+            help: None,
+            at: Some(Position { line: 2, column: 3 }),
+            end: Some(Position { line: 2, column: 9 }),
+        }],
+        roots: vec!["A".to_string()],
+        generate_ms: 0.0,
+    };
+    let rendered: String = html::render_reverse(&report, None);
+    let (warning, schema): (&str, &str) = rendered.split_once("</section>").expect("a section");
+    let expected: (bool, bool, bool) = (true, true, true);
+    let actual: (bool, bool, bool) = (
+        warning.contains("result--warning"),
+        warning.contains("data-line=\"2\" data-col=\"3\" data-end-line=\"2\" data-end-col=\"9\""),
+        schema.starts_with("<pre class=\"code\""),
+    );
+    assert_eq!(expected, actual, "{rendered}");
 }
