@@ -4521,7 +4521,9 @@ Decisions:
 - **`ArrayString<CAP>`** limits UTF-8 bytes; `maxLength` counts characters, so the schema rejects only what
   serde rejects but takes some strings over `CAP` bytes. `ArrayString<3>` with "ééé" (6 bytes) is
   accepted by the schema and rejected by serde; a test pins it.
-- **The CLI** does no reverse codegen, so it has none of these features.
+- **The CLI** needs none of these features: `generate json-schema` reads source text, and
+  [`from_rust`](#schema-from-rust-source-from_rust) knows every one of these types whether or not its feature
+  is on.
 - **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
   type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map
   is `additionalProperties: V`. The integers read a JSON integer in their range (no `+`, no leading zero, no
@@ -5017,7 +5019,7 @@ shape, so `n` standalones cost linear time, not a comparison with each one inlin
 | Crate | Role |
 |---|---|
 | `json_schema_rs` | The library: model, registry, validator, codegen (the default `codegen` feature), schema generation |
-| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only) |
+| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only). Its `source` feature adds the scanner that finds the types in a file's text |
 | `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!` (the default `codegen` feature), `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
@@ -5047,15 +5049,16 @@ consumer waits for it again: that costs build time, never correctness.
 
 **`#[derive(ToJsonSchema)]` is a reader and an emitter.** `json_schema_rs_reverse_core` reads the type and its
 attributes into a `TypeModel` (every check and error, at the spans the user wrote); the macro crate emits the impls
-from it. The reader writes no tokens and the emitter reads no attribute, so other front ends (the CLI, the
-playground) can share the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
+from it. The reader writes no tokens and the emitter reads no attribute, so the library's
+[`from_rust`](#schema-from-rust-source-from_rust) (the CLI and the playground) shares the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
 still compiles alongside the library.
 
 **This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
 `Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
 items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
 against the library release it came from. A caret requirement would let a lockfile pair a newer macro with an
-older library and fail to compile. The library depends on none of the others, so crates.io takes them in
+older library and fail to compile. The library depends only on the reverse core (the
+optional `from-rust` feature), so crates.io takes them in
 dependency order: reverse core, library, macro, CLI. A project that depends on both always resolves one
 version of each, the same one; a lockfile or requirement that holds the library at another version fails in
 resolution, with Cargo naming both requirements, rather than in the macro's expansion. Without `codegen` the
@@ -5186,8 +5189,8 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
   documents of hundreds of kilobytes.
 - **The codegen playground is the same core and the same page machinery.** The core's app holds one tool,
-  picked by the boot (`"tool": "codegen"`), so both playgrounds share one wasm file (one download, cached
-  across both pages) and one worker, session, editor, layout and share-link format. It calls the library's
+  picked by the boot (`"tool": "codegen"`), so the validator and codegen pages share one wasm file (one download, cached
+  across both) and one worker, session, editor, layout and share-link format. It calls the library's
   own `generate_rust`, so the page shows the code the library generates, with the visitor's settings. Each
   schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
   CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
@@ -5208,10 +5211,12 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   the textarea; the location button selects it); after a syntax error only syntax errors are listed. The
   last schema generated stays below the problems, dimmed, so typing through a half-written line does not
   blank the output. The first derived type is the root unless the source names one (`type Root = ..;`) or
-  the visitor picks one; the page offers the target dialect and inlining definitions. The reader is in its
-  own wasm (the playground's `reverse` feature, `reverse-worker.ts`), so the validator and codegen pages do
-  not download `syn`. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` keeps the
-  largest example under 1 ms in the browser for about 0.2 MB more gzipped download, on that page only. Six examples cover the derive's range (a documented struct; unit, internally and
+  the visitor picks one; the page offers the target dialect and inlining definitions. The page has its
+  own wasm (`reverse-worker.ts`). The playground crate's `schema` feature holds the validator and codegen
+  tools and `reverse` holds this one; each wasm is built with one of them and the server with both. So the
+  other pages do not download `syn`, and this one does not download the validator and Rust codegen. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` keeps the
+  largest example's slowest keystrokes (p95, generating and rendering) under 1 ms for about 0.13 MB more
+  gzipped download, on that page only. Level 3 is about 20% faster again but 0.4 MB larger. Six examples cover the derive's range (a documented struct; unit, internally and
   adjacently tagged enums; `Option`, `Nullable` and serde defaults; nested and recursive types; validation
   attributes; maps, sets, `serde_json::Value` and the `chrono` and `uuid` types), each a Rust file in
   `json_schema_rs_website/reverse/` with its schemas in all seven target dialects in the JSON file beside it.
@@ -5272,7 +5277,7 @@ from `dist-workspace.toml`; `make release VERSION=x.y.z` makes the tag (`make he
   check, so `make release_generate` patches them into what dist generates (`scripts/release_generate.sh`, which fails
   if dist's text changes), `allow-dirty = ["ci"]` lets dist accept the patched file, and `make test` fails if a
   `uses:` is unpinned or `release.yml` loses a patch (`scripts/check_workflows.sh`).
-- **Publishing reruns cleanly.** `publish-crates.yml` publishes the three crates one at a time and skips any
+- **Publishing reruns cleanly.** `publish-crates.yml` publishes the four crates one at a time, in dependency order, and skips any
   version crates.io already has, so a rerun after a partial failure finishes the rest.
 - **A channel that needs a manual first version is skipped until it has one.** npm trusted publishing can be set up
   only on a package that exists, and winget-pkgs takes a new package only by hand. `publish-npm.yml` publishes

@@ -45,8 +45,8 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
 	# The playground's wasm builds (the workers' `Core`, without and with the Rust reader), which the native builds below never compile.
-	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
-	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm,reverse --target wasm32-unknown-unknown
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,schema --target wasm32-unknown-unknown
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,reverse --target wasm32-unknown-unknown
 	$(ADMIT) cargo check
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
 	$(ADMIT) cargo clippy --tests
@@ -226,14 +226,14 @@ WASM_OPT_FEATURES := --enable-bulk-memory --enable-nontrapping-float-to-int --en
 website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized: one for the validator and codegen pages, one with the Rust reader (feature `reverse`) for the reverse codegen page
 	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/script/generated/core-reverse $(WEB)/static/wasm
 	mkdir -p $(WEB)/static/wasm
-	$(MAKE) website_wasm_one FEATURES=wasm GLUE=core WASM=json_schema_rs_playground_bg.wasm OPT_LEVEL=z
-	# The Rust reader runs on every keystroke: opt-level s keeps the largest example under 1 ms
-	# (z took about 1.1 ms) for about 0.2 MB more gzipped download, on that page only.
+	$(MAKE) website_wasm_one FEATURES=wasm,schema GLUE=core WASM=json_schema_rs_playground_bg.wasm OPT_LEVEL=z
+	# The Rust reader runs on every keystroke: opt-level s keeps the largest example's slowest keystrokes
+	# (p95) under 1 ms, which z does not, for about 0.13 MB more gzipped download, on that page only.
 	$(MAKE) website_wasm_one FEATURES=wasm,reverse GLUE=core-reverse WASM=json_schema_rs_playground_reverse_bg.wasm OPT_LEVEL=s
 
 .PHONY: website_wasm_one
 website_wasm_one: # builds one wasm: FEATURES at OPT_LEVEL, its glue in generated/GLUE, the module as static/wasm/WASM
-	CARGO_PROFILE_WASM_OPT_LEVEL=$(OPT_LEVEL) $(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --features $(FEATURES) --target wasm32-unknown-unknown
+	CARGO_PROFILE_WASM_OPT_LEVEL=$(OPT_LEVEL) $(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --no-default-features --features $(FEATURES) --target wasm32-unknown-unknown
 	mkdir -p $(WEB)/static/script/generated/$(GLUE)
 	$(WASM_BINDGEN) --target web --remove-name-section --remove-producers-section \
 		--out-dir $(WEB)/static/script/generated/$(GLUE) \

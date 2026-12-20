@@ -11,6 +11,7 @@
 //! | Validate JSON | [`CompiledSchema`], or [`validate`] in one call |
 //! | Generate Rust types | [`generate_rust`], or the `json_schema_to_rust!` macro in [json-schema-rs-macro](https://docs.rs/json-schema-rs-macro) |
 //! | Generate a schema | [`ToJsonSchema`] with `#[derive(ToJsonSchema)]` from json-schema-rs-macro, or [`SchemaGenerator`] |
+//! | Generate a schema from Rust source text | `rust_to_json_schema` (the `from-rust` feature), or `jsonschemars generate json-schema` |
 //! | Command line | [jsonschemars](https://crates.io/crates/jsonschemars) |
 //!
 //! ```
@@ -84,7 +85,8 @@ pub use nullable::Nullable;
 pub use number::json_equal;
 #[cfg(feature = "from-rust")]
 pub use reverse_code_gen::from_rust::{
-    FromRust, FromRustOptions, RootCandidate, RustSource, rust_to_json_schema,
+    DiagnosticKind, FromRust, FromRustOptions, LineColumn, RootCandidate, RustSource,
+    SourceDiagnostic, rust_to_json_schema,
 };
 pub use reverse_code_gen::{
     GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema, NumberFormats,

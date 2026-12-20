@@ -1,4 +1,4 @@
-# Publishes the library, the macro and the CLI to crates.io, in that order, through trusted publishing
+# Publishes the reverse core, the library, the macro and the CLI to crates.io, in that order, through trusted publishing
 # (GitHub Actions OIDC): no long-lived token. Called by release.yml (dist's `publish-jobs`) on a tag push.
 name: Publish crates.io
 
@@ -26,7 +26,7 @@ jobs:
       # One crate at a time, in dependency order, skipping any whose version crates.io already has (its sparse
       # index lists it): a rerun after a partial failure publishes only what is missing.
       - run: |
-          for package in json-schema-rs json-schema-rs-macro jsonschemars; do
+          for package in json-schema-rs-reverse-core json-schema-rs json-schema-rs-macro jsonschemars; do
             version="$(cargo metadata --no-deps --format-version 1 \
               | jq --raw-output --arg name "$package" '.packages[] | select(.name == $name) | .version')"
             index="https://index.crates.io/${package:0:2}/${package:2:2}/${package}"

@@ -4,8 +4,8 @@
 //! The page boots it with what its editors hold: the validator's [`Request`], with
 //! `"tool": "codegen"` the codegen playground's [`CodegenRequest`], or, with `"tool": "reverse"`
 //! (the `reverse` feature), the reverse codegen playground's `ReverseRequest`. One wasm serves the
-//! validator and codegen pages; the reverse page loads its own, built with `reverse`, so the
-//! others never download the Rust source scanner.
+//! validator and codegen pages (the default `schema` feature); the reverse page loads its own, built
+//! with `reverse` alone, so no page downloads another's engine.
 //! The page sends an [`Action`] per change and watches the `report` view. Every action bumps the
 //! view's revision, so the page always hears back, even when the results did not change; an
 //! action the other page's tool would take changes nothing. A boot the core cannot read shows
@@ -15,10 +15,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use toddstack_frontend_engine::{ActionSpec, App, Ctx, FieldType, NoEffect};
 
-use crate::codegen::{CodegenReport, CodegenRequest, CodegenSettings, generate};
+use crate::codegen::CodegenSettings;
+#[cfg(feature = "schema")]
+use crate::codegen::{CodegenReport, CodegenRequest, generate};
 #[cfg(feature = "reverse")]
 use crate::reverse::{self, ReverseOutcome, ReverseReport, ReverseRequest, ReverseSettings};
-use crate::{Document, Report, Request, Settings, html, validate};
+use crate::{Document, Request, Settings, html};
+#[cfg(feature = "schema")]
+use crate::{Report, validate};
+
+#[cfg(not(any(feature = "schema", feature = "reverse")))]
+compile_error!("the playground needs a tool: the `schema` or the `reverse` feature");
 
 /// The boot's `tool` that starts the codegen playground; any other boot is the validator's.
 pub const CODEGEN_TOOL: &str = "codegen";
@@ -85,10 +92,9 @@ pub enum Action {
 /// What the worker runs: the validator or the codegen playground.
 #[derive(Debug)]
 enum Tool {
-    Validate {
-        request: Request,
-        report: Report,
-    },
+    #[cfg(feature = "schema")]
+    Validate { request: Request, report: Report },
+    #[cfg(feature = "schema")]
     Codegen {
         request: CodegenRequest,
         report: CodegenReport,
@@ -113,6 +119,7 @@ pub struct Playground {
 
 impl Playground {
     /// The validator, holding `request`.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn new(request: Request) -> Self {
         let report: Report = validate(&request);
@@ -124,6 +131,7 @@ impl Playground {
     }
 
     /// The codegen playground, holding `request`.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn codegen(request: CodegenRequest) -> Self {
         let report: CodegenReport = generate(&request);
@@ -159,20 +167,33 @@ impl Playground {
         }
     }
 
+    /// The tool an unreadable boot falls back to, holding nothing.
+    #[cfg(feature = "schema")]
+    fn empty() -> Self {
+        Self::new(Request::default())
+    }
+
+    /// The tool an unreadable boot falls back to, holding nothing.
+    #[cfg(not(feature = "schema"))]
+    fn empty() -> Self {
+        Self::reverse(ReverseRequest::default())
+    }
+
     /// A playground whose boot could not be read: it holds no documents and says why.
     #[must_use]
     pub fn unreadable(error: impl Into<String>) -> Self {
         Self {
             unreadable: Some(error.into()),
-            ..Self::new(Request::default())
+            ..Self::empty()
         }
     }
 
     /// The playground the boot facts describe, or one saying why they could not be read.
     #[must_use]
     pub fn from_boot(boot: &Value) -> Self {
+        let tool: Option<&str> = boot.get("tool").and_then(Value::as_str);
         #[cfg(feature = "reverse")]
-        if boot.get("tool").and_then(Value::as_str) == Some(REVERSE_TOOL) {
+        if tool == Some(REVERSE_TOOL) {
             return ReverseRequest::from_boot(boot).map_or_else(
                 |error: serde_json::Error| Self {
                     unreadable: Some(error.to_string()),
@@ -181,22 +202,28 @@ impl Playground {
                 Self::reverse,
             );
         }
-        if boot.get("tool").and_then(Value::as_str) == Some(CODEGEN_TOOL) {
-            return CodegenRequest::from_boot(boot).map_or_else(
-                |error: serde_json::Error| Self {
-                    unreadable: Some(error.to_string()),
-                    ..Self::codegen(CodegenRequest::default())
-                },
-                Self::codegen,
-            );
+        #[cfg(feature = "schema")]
+        {
+            if tool == Some(CODEGEN_TOOL) {
+                return CodegenRequest::from_boot(boot).map_or_else(
+                    |error: serde_json::Error| Self {
+                        unreadable: Some(error.to_string()),
+                        ..Self::codegen(CodegenRequest::default())
+                    },
+                    Self::codegen,
+                );
+            }
+            Request::deserialize(boot).map_or_else(
+                |error: serde_json::Error| Self::unreadable(error.to_string()),
+                Self::new,
+            )
         }
-        Request::deserialize(boot).map_or_else(
-            |error: serde_json::Error| Self::unreadable(error.to_string()),
-            Self::new,
-        )
+        #[cfg(not(feature = "schema"))]
+        Self::unreadable(format!("this build has no tool {tool:?}"))
     }
 
     /// The validator's report, `None` in the codegen playground.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn report(&self) -> Option<&Report> {
         if let Tool::Validate { report, .. } = &self.tool {
@@ -207,6 +234,7 @@ impl Playground {
     }
 
     /// The codegen playground's report, `None` in the validator.
+    #[cfg(feature = "schema")]
     #[must_use]
     pub fn codegen_report(&self) -> Option<&CodegenReport> {
         if let Tool::Codegen { report, .. } = &self.tool {
@@ -222,6 +250,7 @@ impl Playground {
     pub const fn reverse_report(&self) -> Option<&ReverseReport> {
         match &self.tool {
             Tool::Reverse { report, .. } => Some(report),
+            #[cfg(feature = "schema")]
             _ => None,
         }
     }
@@ -229,6 +258,7 @@ impl Playground {
     /// Applies `action` and validates (or generates) again.
     pub fn apply(&mut self, action: Action) {
         match &mut self.tool {
+            #[cfg(feature = "schema")]
             Tool::Validate { request, report } => {
                 if self.unreadable.is_some() && Self::replaces_documents(&action) {
                     self.unreadable = None;
@@ -236,6 +266,7 @@ impl Playground {
                 Self::apply_validate(request, action);
                 *report = validate(request);
             }
+            #[cfg(feature = "schema")]
             Tool::Codegen { request, report } => {
                 if self.unreadable.is_some() && matches!(action, Action::SetSchemas { .. }) {
                     self.unreadable = None;
@@ -263,6 +294,7 @@ impl Playground {
     }
 
     /// Whether `action` replaces documents an unreadable boot left out.
+    #[cfg(feature = "schema")]
     const fn replaces_documents(action: &Action) -> bool {
         matches!(
             action,
@@ -270,6 +302,7 @@ impl Playground {
         )
     }
 
+    #[cfg(feature = "schema")]
     fn apply_codegen(request: &mut CodegenRequest, action: Action) {
         match action {
             Action::EditSchema { index, text } => {
@@ -311,6 +344,7 @@ impl Playground {
         }
     }
 
+    #[cfg(feature = "schema")]
     fn apply_validate(request: &mut Request, action: Action) {
         match action {
             Action::EditSchema { index, text } => {
@@ -355,6 +389,7 @@ impl Playground {
             });
         }
         match &self.tool {
+            #[cfg(feature = "schema")]
             Tool::Validate { report, .. } => json!({
                 "revision": self.revision,
                 "html": html::render(report),
@@ -363,6 +398,7 @@ impl Playground {
                 "root": report.root,
                 "timing": html::timing(report),
             }),
+            #[cfg(feature = "schema")]
             Tool::Codegen { report, .. } => {
                 let (code, file): (Option<&str>, Option<&str>) = match &report.outcome {
                     crate::codegen::CodegenOutcome::Code { code, file, .. } => {
@@ -432,7 +468,9 @@ impl App for Playground {
 
     fn screen(&self) -> String {
         match self.tool {
+            #[cfg(feature = "schema")]
             Tool::Validate { .. } => "validate",
+            #[cfg(feature = "schema")]
             Tool::Codegen { .. } => CODEGEN_TOOL,
             #[cfg(feature = "reverse")]
             Tool::Reverse { .. } => REVERSE_TOOL,
