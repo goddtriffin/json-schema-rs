@@ -4973,18 +4973,39 @@ dialect and setting.
   `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
   reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
   keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
-- **What only a compiler sees is a diagnostic, never a guess.** Each problem is a `SourceDiagnostic`
-  with its kind, what is wrong, why in plain words, and the exact span: `Syntax`, `Encoding`,
+- **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
+  with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
+  one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,
   `UnknownType` (another file or crate), `NoDerive`, `HandWrittenImpl`, `SchemaFunction`
   (`schema_with`, reported at its attribute), `Macro`, `TraitDependent` (associated types, `dyn`, `impl`,
   function pointers), `ConstExpr` (a const length or argument other than a literal or a named literal
   const), `GenericRoot` and `RecursionLimit`. A problem is reported only when the root reaches it, and
   a generic argument's problem only when a schema reads that argument.
-- **Bounded.** Type nesting, instantiation depth (polymorphic recursion such as `A<T>` holding
-  `A<Vec<T>>`), `use` chains and const evaluation each have a limit that ends in `RecursionLimit`.
-  Instantiations are a work queue, not recursion.
+- **A bare name is one the file declares or imports, or the std prelude's.** A std or third-party type
+  needs its `use`, as in Rust: without one, or when a glob of another file may give the name, the type it
+  would be taken for may not be the one the build uses. The diagnostic names the glob, or the `use` to add.
+- **`cfg` is read with nothing set**, on every item, `use`, module, field and variant: the text alone does not
+  say what a build sets, and one fixed reading is predictable (`cfg(feature = "a")` is off, `cfg(not(..))`
+  of it on). A `cfg_attr` that is off is dropped the same way, but the schema may then differ from the
+  build's in a way nothing shows, so one that holds `serde` or `json_schema` attributes is a warning
+  (`FromRust::warnings`), and one that holds the derive of a type the root needs is the error's reason.
+- **Bounded, whatever the text.** The text is anyone's, so nothing in it may overflow the stack, hang or take
+  all memory; each bound ends in `RecursionLimit`. The scan measures every item's nesting without recursion
+  before `syn`, whose parsers recurse, sees it. Names are looked up in an index of each scope, globs are
+  followed breadth first with each module visited once, and what an import gives is kept, so a lookup costs at
+  most the file's globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
+  `A<Vec<T>>`), the types one written type expands to, and type names each have a limit; instantiations
+  are a work queue, not recursion. A type without parameters counts toward none of them.
+- **The generator's nesting is bounded here, not in the generator.** A definition's body is built inside the
+  one that first uses it, so a chain of types takes stack for each. The compiled derive does the same, on
+  types a program's author wrote. `from_rust` builds on the caller's stack up to a nesting every main thread
+  holds, and past it starts again on a thread with the stack its limit needs, so ordinary files pay for no
+  thread; WebAssembly has no threads, so there the limit is what its stack has left, and the playground links
+  a bigger stack than the default. A type written in
+  place at every use (`inline_subschemas`, `flatten`) can double at each step, so copies are counted too.
 - **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
-  distinct string, so a long session (the playground) grows only with the distinct names it has seen.
+  distinct string, so a long session (the playground) grows only with the distinct names it has seen. A
+  process that reads text from strangers without end grows with it; the function's documentation says so.
 - **The reader parses each attribute once per call.** `read_model` asks for the same `#[serde]` list and
   `#[json_schema]` attribute many times (a container's once per variant, a field's once per key it
   reads); a cache keyed by the attribute's address, emptied when the call starts and ends, holds each

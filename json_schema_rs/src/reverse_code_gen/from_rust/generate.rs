@@ -2,6 +2,7 @@
 //! [`Graph`], and [`Ty`] makes a node a [`DynType`], so the derive's specs
 //! ([`super::super::derive_support`]) describe it exactly as the compiled derive would.
 
+use super::guard::{Guard, Place};
 use crate::json_schema::JsonSchema;
 use crate::reverse_code_gen::derive_support::{
     ContainerSpec, DefaultLiteral, DynType, EnumSpec, EnumValue, FieldSpec, FlattenSpec,
@@ -26,6 +27,8 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     /// The instantiations of the file's own types, which [`Kind::User`] points at.
     pub(super) defs: Vec<Def>,
+    /// How far the schema being built has come.
+    pub(super) guard: Guard,
 }
 
 /// One type.
@@ -407,6 +410,22 @@ impl Graph {
 
     /// `json_schema_with` of node `id`.
     fn schema(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
+        let Some(entered) = self.guard.enter(id) else {
+            return JsonSchema::default();
+        };
+        let schema: JsonSchema = self.schema_within(id, generator);
+        if matches!(self.nodes[id].kind, Kind::User(_)) {
+            self.guard.built(id, Place::Used, entered, &schema);
+        }
+        if self.guard.leave() {
+            schema
+        } else {
+            JsonSchema::default()
+        }
+    }
+
+    /// [`Graph::schema`], a level further in.
+    fn schema_within(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
         match &self.nodes[id].kind {
             Kind::Leaf(table) => (table.schema)(generator),
             Kind::Direct(schema) => schema(),
@@ -455,6 +474,22 @@ impl Graph {
 
     /// `json_schema_flattened` of node `id`.
     fn flattened(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
+        let Some(entered) = self.guard.enter(id) else {
+            return JsonSchema::default();
+        };
+        let schema: JsonSchema = self.flattened_within(id, generator);
+        if matches!(self.nodes[id].kind, Kind::User(_)) {
+            self.guard.built(id, Place::Flattened, entered, &schema);
+        }
+        if self.guard.leave() {
+            schema
+        } else {
+            JsonSchema::default()
+        }
+    }
+
+    /// [`Graph::flattened`], a level further in.
+    fn flattened_within(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
         match &self.nodes[id].kind {
             Kind::Leaf(table) => (table.flattened)(generator),
             Kind::Optional(inner) | Kind::Wrapper(inner) => self.flattened(*inner, generator),
@@ -484,6 +519,20 @@ impl Graph {
 
     /// `json_schema_flattened_keys` of node `id`.
     fn keys(&self, id: NodeId, visiting: &mut KeyWalk) -> FlattenedKeys {
+        if self.guard.enter(id).is_none() {
+            return FlattenedKeys::NONE;
+        }
+        self.guard.walked(id);
+        let keys: FlattenedKeys = self.keys_within(id, visiting);
+        if self.guard.leave() {
+            keys
+        } else {
+            FlattenedKeys::NONE
+        }
+    }
+
+    /// [`Graph::keys`], a level further in.
+    fn keys_within(&self, id: NodeId, visiting: &mut KeyWalk) -> FlattenedKeys {
         match &self.nodes[id].kind {
             Kind::Leaf(table) => (table.flattened_keys)(visiting),
             Kind::Optional(inner) => kernels::optional_keys(self.keys(*inner, visiting)),
@@ -913,23 +962,22 @@ impl Graph {
     /// reads none.
     pub(super) fn settle_reads_absent(&mut self) {
         let mut settled: Vec<Option<bool>> = vec![None; self.nodes.len()];
+        let mut chain: Vec<NodeId> = Vec::new();
         for start in 0..self.nodes.len() {
-            let mut chain: Vec<NodeId> = Vec::new();
             let mut id: NodeId = start;
             let reads_absent: bool = loop {
                 if let Some(known) = settled[id] {
                     break known;
                 }
-                if chain.contains(&id) {
-                    break false;
-                }
+                // What a chain that comes back to itself reads.
+                settled[id] = Some(false);
                 chain.push(id);
                 match self.next_in_chain(id) {
                     Ok(next) => id = next,
                     Err(own) => break own,
                 }
             };
-            for id in chain {
+            for id in chain.drain(..) {
                 settled[id] = Some(reads_absent);
             }
         }

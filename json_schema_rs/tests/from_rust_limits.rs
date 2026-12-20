@@ -1,10 +1,12 @@
 //! `from_rust` on text no build would accept: it always returns, with a diagnostic that says what
 //! is wrong, however deep, odd or broken the text is.
 
+use json_schema_rs::ReverseCodeGenSettings;
 use json_schema_rs::reverse_code_gen::from_rust::{
     DiagnosticKind, FromRust, FromRustError, FromRustOptions, RustSource, SourceDiagnostic,
     rust_to_json_schema,
 };
+use std::path::PathBuf;
 
 /// The kinds and the spanned text (cut to 20 characters) of `text`'s diagnostics.
 fn problems(text: &str) -> Vec<(DiagnosticKind, String)> {
@@ -231,4 +233,278 @@ fn a_character_that_is_no_rust_token_is_a_syntax_diagnostic_at_it() {
         let actual: Vec<(DiagnosticKind, String)> = problems(text);
         assert_eq!(expected, actual, "{text}");
     }
+}
+
+// ------------------------------------------------------------------------------ many types
+
+/// `count` types `S0`, `S1`, ... of the form `item` (`$i` its number, `$n` the next one's), and
+/// the last, which holds a `u8`.
+fn chain(count: usize, item: &str) -> String {
+    let mut text: String = (0..count)
+        .map(|at: usize| {
+            let next: String = (at + 1).to_string();
+            item.replace("$i", &at.to_string()).replace("$n", &next) + "\n"
+        })
+        .collect();
+    text.push_str(&format!(
+        "#[derive(ToJsonSchema)] struct S{count} {{ a: u8 }}"
+    ));
+    text
+}
+
+/// Every way a type holds the next one of a [`chain`].
+const LINKS: [&str; 9] = [
+    "#[derive(ToJsonSchema)] struct S$i { a: S$n }",
+    "#[derive(ToJsonSchema)] struct S$i { a: Vec<Option<S$n>> }",
+    "#[derive(ToJsonSchema)] struct S$i(u8, S$n);",
+    "#[derive(ToJsonSchema)] struct S$i(S$n);",
+    "#[derive(ToJsonSchema)] #[serde(transparent)] struct S$i { a: S$n }",
+    "#[derive(ToJsonSchema)] struct S$i { b$i: u8, #[serde(flatten)] a: S$n }",
+    "#[derive(ToJsonSchema)] enum S$i { A(S$n), B }",
+    "#[derive(ToJsonSchema)] #[serde(tag = \"t\")] enum S$i { A(S$n), B }",
+    "#[derive(ToJsonSchema)] #[serde(from = \"S$n\")] struct S$i { a: u8 }",
+];
+
+/// The kinds and messages of the problems of `text` with `inline_subschemas` as given.
+fn messages(text: &str, inline_subschemas: bool) -> Vec<(DiagnosticKind, String)> {
+    let options: FromRustOptions<'_> = FromRustOptions {
+        root: None,
+        settings: ReverseCodeGenSettings {
+            inline_subschemas,
+            ..Default::default()
+        },
+    };
+    rust_to_json_schema(&RustSource::new(text), &options)
+        .err()
+        .map_or_default(|error: FromRustError| error.diagnostics)
+        .into_iter()
+        .map(|diagnostic: SourceDiagnostic| (diagnostic.kind, diagnostic.message))
+        .collect()
+}
+
+#[test]
+fn a_chain_of_types_is_generated_or_a_diagnostic_on_a_small_stack() {
+    let run = || {
+        for link in LINKS {
+            for inline_subschemas in [false, true] {
+                eprintln!("{link}, inline {inline_subschemas}");
+                let actual: Vec<(DiagnosticKind, String)> =
+                    messages(&chain(80, link), inline_subschemas);
+                assert_eq!(Vec::<(DiagnosticKind, String)>::new(), actual);
+                let long: Vec<(DiagnosticKind, String)> =
+                    messages(&chain(2_000, link), inline_subschemas);
+                assert!(
+                    long.iter()
+                        .all(|(kind, message): &(DiagnosticKind, String)| {
+                            *kind == DiagnosticKind::RecursionLimit
+                                && message.contains("nests types more than 256 deep")
+                        })
+                        && long.len() <= 1,
+                    "{long:?}"
+                );
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(run)
+        .expect("spawns")
+        .join()
+        .expect("no panic");
+}
+
+#[test]
+fn a_chain_of_200_structs_is_generated() {
+    let actual: Vec<(DiagnosticKind, String)> = messages(&chain(200, LINKS[0]), false);
+    assert_eq!(Vec::<(DiagnosticKind, String)>::new(), actual);
+}
+
+#[test]
+fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
+    for (link, inline_subschemas) in [
+        (
+            "#[derive(ToJsonSchema)] struct S$i { a: S$n, b: S$n }",
+            true,
+        ),
+        (
+            "#[derive(ToJsonSchema)] enum S$i { A(S$n), B { a: S$n } }",
+            true,
+        ),
+        (
+            "#[derive(ToJsonSchema)] #[serde(untagged)] enum S$i { A { #[serde(flatten)] a: S$n }, B { #[serde(flatten)] a: S$n } }",
+            false,
+        ),
+    ] {
+        let actual: Vec<(DiagnosticKind, String)> = messages(&chain(40, link), inline_subschemas);
+        assert_eq!(1, actual.len(), "{link}");
+        assert_eq!(DiagnosticKind::RecursionLimit, actual[0].0);
+        assert!(
+            actual[0].1.contains("writes the same types in place"),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn types_that_grow_without_end_are_a_diagnostic() {
+    let doubling_alias: String = (0..100)
+        .map(|at: usize| format!("type T{at} = (T{0}, T{0});\n", at + 1))
+        .collect::<String>()
+        + "type T100 = u8; #[derive(ToJsonSchema)] struct R { a: T0 }";
+    for text in [
+        doubling_alias.as_str(),
+        "#[derive(ToJsonSchema)] struct A<T> { a: Option<Box<A<(T, T)>>>, t: T } type Root = A<u8>;",
+        "#[derive(ToJsonSchema)] struct A<T, U> { a: Option<Box<A<U, (T, U)>>>, b: Option<Box<A<(U, T), T>>>, t: T, u: U } type Root = A<u8, u16>;",
+        "type T = Vec<T>; #[derive(ToJsonSchema)] struct R { a: T }",
+    ] {
+        let actual: Vec<(DiagnosticKind, String)> = messages(text, false);
+        assert!(
+            !actual.is_empty()
+                && actual.len() <= 200
+                && actual
+                    .iter()
+                    .all(|(kind, _): &(DiagnosticKind, String)| *kind
+                        == DiagnosticKind::RecursionLimit),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn every_unknown_type_is_reported_however_many() {
+    let count: usize = 20_000;
+    let fields: String = (0..count)
+        .map(|at: usize| format!("f{at}: Nope{at}, g{at}: Nope{at},\n"))
+        .collect();
+    let text: String = format!("#[derive(ToJsonSchema)] struct A {{ {fields} }}");
+    let actual: Vec<(DiagnosticKind, String)> = problems(&text);
+    assert_eq!(count * 2, actual.len());
+    let expected: (DiagnosticKind, String) = (DiagnosticKind::UnknownType, "Nope1".to_owned());
+    assert_eq!(expected, actual[3]);
+}
+
+// ------------------------------------------------------------------------------ broken text
+
+/// A small generator of repeatable pseudo-random numbers (xorshift).
+struct Random(u64);
+
+impl Random {
+    /// A number below `bound`.
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % bound as u64).expect("below a usize")
+    }
+
+    /// A char boundary of `text`.
+    fn boundary(&mut self, text: &str) -> usize {
+        text.floor_char_boundary(self.below(text.len() + 1))
+    }
+
+    /// `text` with one thing broken.
+    fn broken(&mut self, text: &str) -> String {
+        const ODD: [&str; 30] = [
+            "\u{ff0c}",
+            "\u{201c}",
+            "\u{1f600}",
+            "\u{0}",
+            "\u{feff}",
+            "\r",
+            "\"",
+            "'",
+            "/*",
+            "*/",
+            "r#\"",
+            "r#",
+            "\\",
+            "{",
+            "}",
+            "(",
+            ")",
+            "[",
+            "]",
+            "<",
+            ">",
+            "&",
+            "-",
+            "#",
+            "#![",
+            "!",
+            "::",
+            "$",
+            "'a",
+            "0x",
+        ];
+        const OPEN: [&str; 8] = ["Vec<", "(", "[", "{", "&", "-", "mod m {", "Option<Box<"];
+        let at: usize = self.boundary(text);
+        let (before, after): (&str, &str) = text.split_at(at);
+        match self.below(5) {
+            0 => before.to_owned(),
+            1 => format!("{before}{}{after}", ODD[self.below(ODD.len())]),
+            2 => {
+                let end: usize = self.boundary(after);
+                format!("{before}{}", &after[end..])
+            }
+            3 => {
+                let end: usize = after.floor_char_boundary(self.below(60));
+                let times: usize = 1 + self.below(300);
+                format!("{before}{}{after}", after[..end].repeat(times))
+            }
+            _ => {
+                let open: &str = OPEN[self.below(OPEN.len())];
+                format!("{before}{}{after}", open.repeat(1 + self.below(300)))
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_examples_always_return_with_diagnostics_in_the_text() {
+    let directory: PathBuf =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../json_schema_rs_website/reverse");
+    let run = move || {
+        let mut random: Random = Random(0x5eed_1234_5678_9abc);
+        for slug in [
+            "basic",
+            "enums",
+            "optional",
+            "nested",
+            "validation",
+            "collections",
+        ] {
+            let example: String =
+                std::fs::read_to_string(directory.join(format!("{slug}.rs"))).expect("reads");
+            for round in 0..150 {
+                let mut text: String = example.clone();
+                for _ in 0..=random.below(3) {
+                    text = random.broken(&text);
+                }
+                let result: std::thread::Result<Result<FromRust, FromRustError>> =
+                    std::panic::catch_unwind(|| {
+                        rust_to_json_schema(&RustSource::new(&text), &FromRustOptions::default())
+                    });
+                let Ok(result) = result else {
+                    panic!("{slug}, round {round}, panics on:\n{text}");
+                };
+                let Err(error) = result else { continue };
+                assert!(!error.diagnostics.is_empty(), "{slug}, round {round}");
+                for diagnostic in error.diagnostics.iter().chain(&error.warnings) {
+                    let Some(span) = &diagnostic.span else {
+                        continue;
+                    };
+                    assert!(
+                        text.get(span.bytes.clone()).is_some(),
+                        "{slug}, round {round}: {diagnostic:?} is not in:\n{text}"
+                    );
+                }
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(run)
+        .expect("spawns")
+        .join()
+        .expect("no panic");
 }

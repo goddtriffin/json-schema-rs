@@ -1,0 +1,191 @@
+//! Keeps building a schema within the stack and within memory.
+//!
+//! A definition's body is built inside the one that first uses it, as in the compiled derive, so
+//! a chain of types takes a stack frame group per type; and a body written in place at every use
+//! can double at each step. The derive's input is a program's author's own; a source file is
+//! anyone's, so here both end in a diagnostic.
+
+use super::generate::{Graph, NodeId};
+use crate::json_schema::JsonSchema;
+use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The nesting the caller's stack is trusted with. A level takes up to about 17 KB in an
+/// optimized build and 40 KB in a debug one, and a main thread can have 1 MB (Windows).
+const ON_THIS_STACK: usize = 32;
+
+/// The deepest nesting built at all.
+const NESTING_LIMIT: usize = 256;
+
+/// The stack a level is given where there is no thread to move to.
+const WASM_LEVEL: usize = 20 * 1024;
+
+/// The stack for [`NESTING_LIMIT`] levels, reserved only once a schema nests more than
+/// [`ON_THIS_STACK`].
+const DEEP_STACK: usize = NESTING_LIMIT * 64 * 1024;
+
+/// How many schemas may be copies of one written elsewhere (a type written in place again).
+pub(super) const COPIES_LIMIT: usize = 1 << 16;
+
+/// Why a schema was not built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exceeded {
+    /// Reaching this node takes more than this many levels.
+    Nesting(NodeId, usize),
+    /// With this node, more than [`COPIES_LIMIT`] schemas are copies.
+    Copies(NodeId),
+}
+
+/// How a node's schema is written, which its size depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Where the node is used, or as a `$ref`.
+    Used = 0,
+    /// Merged into its parent (`json_schema_flattened`).
+    Flattened = 1,
+}
+
+/// How far the schema being built has come. A [`super::generate::Ty`] is shared as the derive's
+/// specs are (they can be statics), so this is behind a lock, which only one thread ever takes.
+#[derive(Debug, Default)]
+pub(super) struct Guard(Mutex<Progress>);
+
+/// What a [`Guard`] counts. Once `exceeded` is set, the rest is not built.
+#[derive(Debug, Default)]
+struct Progress {
+    /// The levels the schema being built is in.
+    depth: usize,
+    /// The deepest it may be.
+    limit: usize,
+    /// The schemas written, copies included.
+    written: usize,
+    /// How many of `written` are copies.
+    copies: usize,
+    /// The size of each node's schema once it is built, by node and [`Place`]; 0 before.
+    sizes: Vec<usize>,
+    /// Why the schema is not built to its end.
+    exceeded: Option<Exceeded>,
+}
+
+impl Guard {
+    /// A guard that stops at `limit` levels.
+    fn new(limit: usize) -> Self {
+        Self(Mutex::new(Progress {
+            limit,
+            ..Progress::default()
+        }))
+    }
+
+    /// What is counted so far.
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Enters one level, for node `id`, and gives the count for [`Guard::built`]. `None` when
+    /// it must not be built; otherwise the caller calls [`Guard::leave`] afterwards.
+    pub(super) fn enter(&self, id: NodeId) -> Option<usize> {
+        let mut progress: MutexGuard<'_, Progress> = self.progress();
+        if progress.exceeded.is_some() {
+            return None;
+        }
+        if progress.depth >= progress.limit {
+            progress.exceeded = Some(Exceeded::Nesting(id, progress.limit));
+            return None;
+        }
+        progress.depth += 1;
+        progress.written += 1;
+        Some(progress.written)
+    }
+
+    /// Leaves a level, and says whether what it built is still wanted: not once something is
+    /// exceeded, when every level above would copy it for nothing.
+    pub(super) fn leave(&self) -> bool {
+        let mut progress: MutexGuard<'_, Progress> = self.progress();
+        progress.depth -= 1;
+        progress.exceeded.is_none()
+    }
+
+    /// Counts `schema` of node `id`, written at `place`, which [`Guard::enter`] gave `entered`.
+    pub(super) fn built(&self, id: NodeId, place: Place, entered: usize, schema: &JsonSchema) {
+        if schema.ref_.is_some() {
+            return;
+        }
+        let mut progress: MutexGuard<'_, Progress> = self.progress();
+        let at: usize = id * 2 + place as usize;
+        if progress.sizes.len() <= at {
+            progress.sizes.resize(at + 1, 0);
+        }
+        let now: usize = progress.written - entered + 1;
+        let size: usize = progress.sizes[at];
+        if size == 0 {
+            progress.sizes[at] = now;
+            return;
+        }
+        // The generator keeps a body that is the same everywhere, and copies it: one level was
+        // entered, whatever the copy holds.
+        let more: usize = size.saturating_sub(now);
+        progress.written += more;
+        progress.copy(id, more + 1);
+    }
+
+    /// Counts the keys of node `id`, which every use walks again.
+    pub(super) fn walked(&self, id: NodeId) {
+        self.progress().copy(id, 1);
+    }
+}
+
+impl Progress {
+    /// Counts `copies` more copies, at node `id`.
+    fn copy(&mut self, id: NodeId, copies: usize) {
+        self.copies += copies;
+        if self.copies > COPIES_LIMIT && self.exceeded.is_none() {
+            self.exceeded = Some(Exceeded::Copies(id));
+        }
+    }
+}
+
+/// The nesting the caller's stack holds.
+fn on_this_stack() -> usize {
+    if cfg!(target_family = "wasm") {
+        // rustc puts the stack at the bottom of the memory (`--stack-first`) and it grows down, so
+        // an address on it is what is left of it, whatever size the module was linked with.
+        let here: u8 = 0;
+        ((&raw const here).addr() / WASM_LEVEL).min(NESTING_LIMIT)
+    } else {
+        ON_THIS_STACK
+    }
+}
+
+/// The root document of node `root`, as `json_schema_root` builds it.
+///
+/// # Errors
+///
+/// What it exceeds, when it is not built to its end.
+pub(super) fn root_document(
+    graph: &mut Graph,
+    root: NodeId,
+    settings: &ReverseCodeGenSettings,
+) -> Result<GeneratedSchemaResult, Exceeded> {
+    let mut document = |limit: usize| -> Result<GeneratedSchemaResult, Exceeded> {
+        graph.guard = Guard::new(limit);
+        let result: GeneratedSchemaResult =
+            graph.root(root, SchemaGenerator::new(settings.clone()));
+        let exceeded: Option<Exceeded> = graph.guard.progress().exceeded;
+        exceeded.map_or(Ok(result), Err)
+    };
+    match document(on_this_stack()) {
+        Err(nested @ Exceeded::Nesting(..)) if !cfg!(target_family = "wasm") => {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(DEEP_STACK)
+                    .spawn_scoped(scope, || document(NESTING_LIMIT))
+                    .map_or(Err(nested), |thread| {
+                        thread
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+            })
+        }
+        built => built,
+    }
+}
