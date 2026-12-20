@@ -98,6 +98,7 @@ tempfile = "3.27.0"
 toddstack-frontend-engine = "0.1.1"
 tower = "0.5.3"
 typify = { version = "0.11.0", default-features = false }
+unicode-width = { version = "0.2.3", default-features = false, features = ["cjk"] }
 url = { version = "2.5.9", default-features = false }
 # `format: "date-time"` / `"date"` types (the `chrono` feature); no clock or time zone database.
 chrono = { version = "0.4.45", default-features = false, features = ["serde"] }

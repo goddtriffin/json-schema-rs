@@ -14,6 +14,7 @@ use json_schema_rs::{
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
+use unicode_width::UnicodeWidthStr as _;
 
 /// `--rcgs-dialect` values, paired with the dialect each selects.
 const DIALECTS: [(&str, TargetDialect); 12] = [
@@ -165,15 +166,18 @@ fn generate_json_schema(
     let options: FromRustOptions<'_> = FromRustOptions { root, settings };
     let generated: FromRust = rust_to_json_schema(&RustSource::new(&text), &options).map_err(
         |error: FromRustError| {
-            write_diagnostics("warning", &name, &text, &error.warnings);
-            write_diagnostics("error", &name, &text, &error.diagnostics);
+            let source: Source<'_> = Source::new(&name, &text, root.is_some());
+            source.write("warning", &error.warnings);
+            source.write("error", &error.diagnostics);
             CliFailure::from(format!(
                 "no schema written: {} in {name}",
                 count(error.diagnostics.len())
             ))
         },
     )?;
-    write_diagnostics("warning", &name, &text, &generated.warnings);
+    if !generated.warnings.is_empty() {
+        Source::new(&name, &text, root.is_some()).write("warning", &generated.warnings);
+    }
     let schema = generated
         .result
         .map_err(|errors: Vec<ReverseCodeGenError>| {
@@ -220,73 +224,111 @@ fn end_position(valid: &[u8]) -> (usize, usize) {
     )
 }
 
-/// Writes each of `diagnostics` to stderr with a blank line after it, as rustc writes them.
-fn write_diagnostics(level: &str, name: &str, text: &str, diagnostics: &[SourceDiagnostic]) {
-    for diagnostic in diagnostics {
-        write_stderr_line(format_args!("{}\n", render(level, name, text, diagnostic)));
-    }
+/// The longest line of source shown under a diagnostic, in bytes. A longer one (a generated file
+/// on one line) would fill the terminal once per diagnostic.
+const SHOWN_LINE: usize = 1000;
+
+/// The file diagnostics are about.
+struct Source<'t> {
+    name: &'t str,
+    /// The lines of the text, after its byte order mark.
+    lines: Vec<&'t str>,
+    /// Whether `--root` gave the root, which is then what a diagnostic without a place is about.
+    root_option: bool,
 }
 
-/// One diagnostic as rustc writes it: the `error: path:line:col: message` line, the source line
-/// with the span underlined, and the help. Without a place in the text: the `error: path: message`
-/// line and the help. `level` is the first word.
-///
-/// ```text
-/// error: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
-///   |
-/// 4 |     #[json_schema(schema_with = "money_schema")]
-///   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-///   = help: ...
-/// ```
-fn render(level: &str, name: &str, text: &str, diagnostic: &SourceDiagnostic) -> String {
-    let Some(SourceSpan { start, end, .. }) = diagnostic.span else {
-        let mut out: String = format!("{level}: {name}: {}", diagnostic.message);
-        if let Some(help) = &diagnostic.help {
-            let _ = write!(out, "\n  = help: {help}");
+impl<'t> Source<'t> {
+    fn new(name: &'t str, text: &'t str, root_option: bool) -> Self {
+        let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
+        Self {
+            name,
+            lines: text.lines().collect(),
+            root_option,
         }
-        return out;
-    };
-    let mut out: String = format!(
-        "{level}: {name}:{}:{}: {}",
-        start.line, start.column, diagnostic.message
-    );
-    let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some(source_line) = text.split('\n').nth(start.line.saturating_sub(1)) {
-        let source_line: &str = source_line.strip_suffix('\r').unwrap_or(source_line);
-        let gutter: usize = start.line.to_string().len();
-        let pad: &str = &" ".repeat(gutter);
-        let chars: Vec<char> = source_line.chars().collect();
-        let first: usize = start.column.saturating_sub(1).min(chars.len());
-        let last: usize = if end.line == start.line {
-            end.column.saturating_sub(1).clamp(first, chars.len())
-        } else {
-            chars.len()
+    }
+
+    /// Writes each of `diagnostics` to stderr with a blank line after it, as rustc writes them.
+    fn write(&self, level: &str, diagnostics: &[SourceDiagnostic]) {
+        for diagnostic in diagnostics {
+            write_stderr_line(format_args!("{}\n", self.render(level, diagnostic)));
+        }
+    }
+
+    /// One diagnostic as rustc writes it: the `error: path:line:col: message` line, the source
+    /// line with the span underlined, and the help. Without a place in the text: the
+    /// `error: path: message` line (`error: --root: message` for a root given by the option) and
+    /// the help. `level` is the first word.
+    ///
+    /// ```text
+    /// error: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
+    ///   |
+    /// 4 |     #[json_schema(schema_with = "money_schema")]
+    ///   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ///   = help: ...
+    /// ```
+    fn render(&self, level: &str, diagnostic: &SourceDiagnostic) -> String {
+        let name: &str = self.name;
+        let message: &str = &diagnostic.message;
+        let mut pad: String = " ".to_owned();
+        let mut out: String = match &diagnostic.span {
+            None if self.root_option => format!("{level}: --root: {message}"),
+            None => format!("{level}: {name}: {message}"),
+            Some(span) => {
+                let SourceSpan { start, end, .. } = span;
+                let mut out: String =
+                    format!("{level}: {name}:{}:{}: {message}", start.line, start.column);
+                let line: &str = self
+                    .lines
+                    .get(start.line.saturating_sub(1))
+                    .copied()
+                    .unwrap_or_default();
+                if line.len() <= SHOWN_LINE {
+                    pad = " ".repeat(start.line.to_string().len());
+                    let first: usize = start.column.saturating_sub(1);
+                    let last: usize = if end.line == start.line {
+                        end.column.saturating_sub(1)
+                    } else {
+                        usize::MAX
+                    };
+                    let before: String = line.chars().take(first).collect();
+                    let spanned: String = line
+                        .chars()
+                        .skip(first)
+                        .take(last.saturating_sub(first))
+                        .collect();
+                    let _ = write!(
+                        out,
+                        "\n{pad} |\n{} | {}\n{pad} | {}{}",
+                        start.line,
+                        tabs_as_spaces(line).trim_end(),
+                        " ".repeat(tabs_as_spaces(&before).width()),
+                        "^".repeat(tabs_as_spaces(&spanned).width().max(1))
+                    );
+                }
+                out
+            }
         };
-        // A tab is shown as 4 spaces, as rustc does, so the carets stay under their text.
-        let width = |c: &char| if *c == '\t' { 4 } else { 1 };
-        let indent: usize = chars[..first].iter().map(width).sum();
-        let carets: usize = chars[first..last].iter().map(width).sum::<usize>().max(1);
-        let _ = write!(
-            out,
-            "\n{pad} |\n{} | {}\n{pad} | {}{}",
-            start.line,
-            source_line.replace('\t', "    ").trim_end(),
-            " ".repeat(indent),
-            "^".repeat(carets)
-        );
         if let Some(help) = &diagnostic.help {
             let _ = write!(out, "\n{pad} = help: {help}");
         }
-    } else if let Some(help) = &diagnostic.help {
-        let _ = write!(out, "\n  = help: {help}");
+        out
     }
-    out
+}
+
+/// `text` with 4 spaces for a tab, as rustc shows one, so the carets stay under their text.
+fn tabs_as_spaces(text: &str) -> String {
+    text.replace('\t', "    ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{end_position, render};
+    use super::{SHOWN_LINE, Source, end_position};
     use json_schema_rs::{FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema};
+
+    /// The first diagnostic of `text`, rendered.
+    fn rendered(text: &str) -> String {
+        Source::new("a.rs", text, false).render("error", &diagnostics(text)[0])
+    }
 
     fn diagnostics(text: &str) -> Vec<SourceDiagnostic> {
         rust_to_json_schema(&RustSource::new(text), &FromRustOptions::default())
@@ -298,7 +340,7 @@ mod tests {
     fn render_underlines_the_span_under_a_tab_indent() {
         let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n\tx: other::Money,\n}\n";
         let diagnostic: &SourceDiagnostic = &diagnostics(text)[0];
-        let rendered: String = render("error", "a.rs", text, diagnostic);
+        let rendered: String = rendered(text);
         let lines: Vec<&str> = rendered.lines().collect();
         assert!(lines[0].starts_with("error: a.rs:3:"), "{rendered}");
         assert_eq!("  |", lines[1], "{rendered}");
@@ -328,8 +370,46 @@ mod tests {
         let expected: &str = "error: a.rs: no type derives `ToJsonSchema`, so there is no root\n  \
                               = help: add `#[derive(ToJsonSchema)]` to a struct or enum, or \
                               `type Root = ...;`";
-        let actual: String = render("error", "a.rs", text, &diagnostics(text)[0]);
+        let actual: String = rendered(text);
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn render_names_the_root_option_for_a_root_that_is_not_there() {
+        let text: &str = "#[derive(ToJsonSchema)]\nstruct A;";
+        let options: FromRustOptions<'_> = FromRustOptions {
+            root: Some("B"),
+            ..FromRustOptions::default()
+        };
+        let diagnostics: Vec<SourceDiagnostic> =
+            rust_to_json_schema(&RustSource::new(text), &options)
+                .expect_err("there is no `B`")
+                .diagnostics;
+        let expected: &str = "error: --root: cannot find `B`: only this file's types and the types \
+                              json-schema-rs maps are known here\n  = help: the root can be `A`";
+        let actual: String = Source::new("a.rs", text, true).render("error", &diagnostics[0]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn render_puts_the_carets_under_text_after_wide_characters() {
+        let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n    /* \u{6f22}\u{5b57} \u{1f980} e\u{301} */ x: Nope,\n}\n";
+        let rendered: String = rendered(text);
+        // Two CJK characters and an emoji take 2 columns each; the combining accent none.
+        let expected: String = format!("  | {}^^^^", " ".repeat(23));
+        let actual: &str = rendered.lines().nth(3).expect("carets");
+        assert_eq!(expected, actual, "{rendered}");
+    }
+
+    #[test]
+    fn render_leaves_out_a_line_too_long_to_show() {
+        let text: String = format!(
+            "#[derive(ToJsonSchema)] struct A {{ /*{}*/ x: Nope }}",
+            "-".repeat(SHOWN_LINE)
+        );
+        let actual: String = rendered(&text);
+        assert!(!actual.contains("---"), "{actual}");
+        assert!(actual.contains(" = help: "), "{actual}");
     }
 
     #[test]
