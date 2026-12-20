@@ -5,8 +5,9 @@
 //! verdict, every message placed at a line and column of the document it is about. [`html`]
 //! renders a report; the server renders the first view with it and the page's worker renders
 //! every later one, so both draw the same markup. [`codegen`] does the same for the codegen
-//! playground: schema documents in, the Rust the library generates for them out. [`app`] is the
-//! engine app the worker runs, for either page.
+//! playground: schema documents in, the Rust the library generates for them out; `reverse` (the
+//! `reverse` feature) for the reverse codegen playground: Rust source in, its JSON Schema out.
+//! [`app`] is the engine app the worker runs, for every page.
 //!
 //! Nothing here reads files or the network: a `$ref` reaches only the documents given.
 
@@ -15,6 +16,8 @@ mod clock;
 pub mod codegen;
 pub mod html;
 pub mod locate;
+#[cfg(feature = "reverse")]
+pub mod reverse;
 #[cfg(feature = "wasm")]
 mod wasm;
 
@@ -789,5 +792,7 @@ fn resolve_reference(base: &str, reference: &str) -> String {
 
 #[cfg(test)]
 mod codegen_tests;
+#[cfg(all(test, feature = "reverse"))]
+mod reverse_tests;
 #[cfg(test)]
 mod tests;

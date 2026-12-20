@@ -8,6 +8,8 @@
 use std::fmt::Write as _;
 
 use crate::codegen::{CodegenOutcome, CodegenReport};
+#[cfg(feature = "reverse")]
+use crate::reverse::{ReverseOutcome, ReverseProblem, ReverseReport};
 use crate::{ChosenBy, Error, InstanceReport, Outcome, Position, Problem, Report, SchemaOutcome};
 
 /// The most entries the results pane lists across every instance (an error, a malformed
@@ -378,6 +380,106 @@ pub fn render_codegen(report: &CodegenReport) -> String {
             out
         }
     }
+}
+
+/// One line saying how a reverse generation went, for the phone's collapsed status.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn reverse_summary(report: &ReverseReport) -> String {
+    match &report.outcome {
+        ReverseOutcome::Empty => "Paste Rust types".to_string(),
+        ReverseOutcome::Schema { root, .. } => root.clone(),
+        ReverseOutcome::Problems { problems } => {
+            format!("Rust: {}", plural(problems.len(), "problem", "problems"))
+        }
+    }
+}
+
+/// The status a reverse generation's summary stands for: `valid`, `problem` or `empty`.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub const fn reverse_status(report: &ReverseReport) -> &'static str {
+    match report.outcome {
+        ReverseOutcome::Empty => "empty",
+        ReverseOutcome::Schema { .. } => "valid",
+        ReverseOutcome::Problems { .. } => "problem",
+    }
+}
+
+/// How long it took: `Generated in 0.3 ms`.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn reverse_timing(report: &ReverseReport) -> String {
+    format!("Generated in {} ms", milliseconds(report.generate_ms))
+}
+
+/// The generated schema's opening tags; long lines (a pattern, a description) scroll sideways
+/// inside the output box.
+#[cfg(feature = "reverse")]
+const SCHEMA_OPEN: &str = "<pre class=\"code\" data-shakedown-ignore=\"off-screen\" \
+    data-shakedown-why=\"long schema lines scroll sideways inside the output box\"><code>";
+
+/// The output pane's contents: the highlighted schema, or why there is none. While there are
+/// problems, `last` (the last schema generated) stays below them, dimmed, so the page does not
+/// jump while the visitor types.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
+    match &report.outcome {
+        ReverseOutcome::Empty => {
+            "<p class=\"note\">Paste Rust types that derive <code>ToJsonSchema</code> to see \
+             their JSON Schema.</p>"
+                .to_string()
+        }
+        ReverseOutcome::Schema { json: text, .. } => {
+            format!("{SCHEMA_OPEN}{}</code></pre>", json(text))
+        }
+        ReverseOutcome::Problems { problems } => {
+            let mut out: String = String::from(
+                "<section class=\"result result--problem\"><h2 class=\"result__head\">\
+                 <span class=\"badge badge--problem\">Rust</span>\
+                 <span class=\"result__name\">No schema was generated</span></h2>\
+                 <ol class=\"errors\">",
+            );
+            for problem in problems {
+                render_reverse_problem(&mut out, problem);
+            }
+            out.push_str("</ol></section>");
+            if let Some(last) = last {
+                let _ = write!(
+                    out,
+                    "<div class=\"stale\"><p class=\"note\">The last schema generated, \
+                     before the problem:</p>{SCHEMA_OPEN}{}</code></pre></div>",
+                    json(last)
+                );
+            }
+            out
+        }
+    }
+}
+
+/// One problem: what and why, how to fix it, and a button that selects its span in the editor
+/// (`data-end-line` and `data-end-col` beside the jump's start).
+#[cfg(feature = "reverse")]
+fn render_reverse_problem(out: &mut String, problem: &ReverseProblem) {
+    let _ = write!(
+        out,
+        "<li class=\"error\"><p class=\"error__message\">{}</p>",
+        escape(&problem.message)
+    );
+    if let Some(help) = &problem.help {
+        let _ = write!(out, "<p class=\"error__help\">{}</p>", escape(help));
+    }
+    if let (Some(at), Some(end)) = (problem.at, problem.end) {
+        let _ = write!(
+            out,
+            "<p class=\"error__where\"><button type=\"button\" class=\"jump\" \
+             data-pane=\"source\" data-line=\"{}\" data-col=\"{}\" data-end-line=\"{}\" \
+             data-end-col=\"{}\">line {}, column {}</button></p>",
+            at.line, at.column, end.line, end.column, at.line, at.column
+        );
+    }
+    out.push_str("</li>");
 }
 
 /// Rust's strict keywords, `Self` among them. Contextual ones such as `union` are left plain:

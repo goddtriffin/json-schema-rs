@@ -5145,7 +5145,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
 playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
 a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`, and the reverse codegen
-examples (Rust in, schema out) are at `/playground/reverse-codegen`.
+playground (Rust in, schema out) is at `/playground/reverse-codegen`.
 
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
@@ -5198,22 +5198,32 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
   script. Share links use the same `#v1=` fragment and the same Sentry scrub, which runs on every page.
-- **Reverse codegen is shown with fixed examples, not a playground.** `#[derive(ToJsonSchema)]` runs when
-  Rust compiles, and compiling a visitor's Rust in the browser is out of reach, so the page shows six
-  examples that cover the derive's range (a documented struct; unit, internally and adjacently tagged enums;
-  `Option`, `Nullable` and serde defaults; nested and recursive types; validation attributes; maps, sets,
-  `serde_json::Value` and the `chrono` and `uuid` types). Each is a Rust file in
-  `json_schema_rs_website/reverse/`, and its schemas in all seven target dialects are in the JSON file beside
-  it, read when the server compiles. `tests/reverse_examples.rs` compiles every example with the real derive
-  and fails when a schema file differs from what `SchemaGenerator` writes for it
-  (`make update_reverse_examples` rewrites them), so the page never shows a hand-written schema; the
-  `collections` example is checked in the builds with the website's `chrono` and `uuid` features, which
-  `make test` runs. The server renders every example in every dialect, highlighted (the Rust by the codegen
-  tokenizer, the JSON by a small JSON tokenizer in the core), and the page's script only shows the picked
-  pair: no wasm, no worker. "Open in the validator" carries the shown schema over in a `#v1=` share link;
-  it is hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents.
-  The header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside
-  the GitHub and maintainer icons.
+- **The reverse codegen playground reads Rust as text.** `#[derive(ToJsonSchema)]` runs when Rust compiles,
+  and compiling a visitor's Rust in the browser is out of reach, so the page runs the library's
+  `rust_to_json_schema` (feature `from-rust`): it parses the source with `syn` and lowers the derived types
+  through the derive's own model, so it writes the schema the derive would, live on every keystroke, through
+  the same session, editor, layout and `#v1=` share links as the codegen page (boot `"tool": "reverse"`).
+  What it cannot read (a macro, a hand-written impl, a type from another crate, a syntax error) is reported,
+  each problem saying what and why with a hint, and its exact span underlined in the editor (a layer behind
+  the textarea; the location button selects it); after a syntax error only syntax errors are listed. The
+  last schema generated stays below the problems, dimmed, so typing through a half-written line does not
+  blank the output. The first derived type is the root unless the source names one (`type Root = ..;`) or
+  the visitor picks one; the page offers the target dialect and inlining definitions. The reader is in its
+  own wasm (the playground's `reverse` feature, `reverse-worker.ts`), so the validator and codegen pages do
+  not download `syn`. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` keeps the
+  largest example under 1 ms in the browser for about 0.2 MB more gzipped download, on that page only. Six examples cover the derive's range (a documented struct; unit, internally and
+  adjacently tagged enums; `Option`, `Nullable` and serde defaults; nested and recursive types; validation
+  attributes; maps, sets, `serde_json::Value` and the `chrono` and `uuid` types), each a Rust file in
+  `json_schema_rs_website/reverse/` with its schemas in all seven target dialects in the JSON file beside it.
+  `tests/reverse_examples.rs` compiles every example with the real derive and fails when a schema file
+  differs from what `SchemaGenerator` writes (`make update_reverse_examples` rewrites them), and fails when
+  the page's reader gives anything else for the unedited example, so the reader and the derive cannot drift
+  apart on what the page shows first; the `collections` example's derive check runs in the builds with the
+  website's `chrono` and `uuid` features, which `make test` runs. "Validate" carries the schema (and the
+  example's valid instance, while the example is unedited) to the validator in a `#v1=` share link; it is
+  hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents. The
+  header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside the
+  GitHub and maintainer icons.
 - **The home page sells with the real thing.** Its small playground is the validator playground's core
   behind the same session module (`lib/validator.ts`), with one schema and one instance and no settings; the
   server renders the example already validated, as on the full page. Its boxes have fixed heights, so
