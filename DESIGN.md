@@ -5263,10 +5263,12 @@ around each first touch, so a run pays for every window its code touches, not fo
 runs functions on about 2.8 MB of pages spread over the whole text, so code it never runs costs memory wherever
 it sits between code it does.
 
-- **Rarely run code is linked apart.** `jsonschemars/cold_code.ld`, passed by `jsonschemars/build.rs`, groups the
-  backtrace, YAML and schema-generation code (with `syn`) ahead of everything else. Without it, the Rust-source
-  reader and the schema generator raise every other command's peak by 15 to 17%, since rustc orders a crate's
-  functions by definition and shared generics by name, which interleaves them with the validator and codegen.
+- **Code is linked in groups by who runs it.** `jsonschemars/cold_code.ld`, passed by `jsonschemars/build.rs`, puts
+  ahead of the shared code: what most commands never run (backtraces, YAML, schema generation with `syn`), what only
+  codegen runs, what only validation runs, and what few inputs reach. Otherwise rustc orders a crate's functions by
+  definition and shared generics by name, which interleaves them all, and the Rust-source reader and the schema
+  generator raise every other command's peak by 15 to 17%. Grouping the rare code alone leaves `cargo install`
+  builds 1 to 4% higher, from the relocations and generics that code adds; the other groups win that back.
 - **A linker script in a build script**, because it reaches `cargo install` (a profile or a `.cargo/config.toml` in
   this workspace does not) and the generic functions of `syn` and the standard library (an attribute cannot).
   It only moves functions: the code in them is the same.

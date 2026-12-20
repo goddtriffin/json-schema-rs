@@ -1,5 +1,5 @@
-//! Links the Linux release binary with `cold_code.ld`, which places the code most commands never run away
-//! from the code they do (why: DESIGN.md, *CLI memory*).
+//! Links the Linux release binary with `cold_code.ld`, which groups the code by
+//! which commands run it (why: DESIGN.md, *CLI memory*).
 
 use std::env;
 use std::path::PathBuf;
