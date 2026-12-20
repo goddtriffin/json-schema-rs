@@ -14,7 +14,11 @@ mod error;
 pub mod from_rust;
 mod generated;
 mod inlined_unknown_keywords;
-pub mod kernels;
+#[cfg_attr(
+    not(feature = "from-rust"),
+    expect(dead_code, reason = "some are only for types read from source")
+)]
+pub(crate) mod kernels;
 mod recursive_refs;
 mod ref_tails;
 mod repeated_resources;

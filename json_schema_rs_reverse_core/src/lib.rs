@@ -7,6 +7,9 @@
 //! their scopes, imports and positions.
 //!
 //! It depends only on `syn` and `proc-macro2`, so the derive compiles alongside the library instead of after it.
+//!
+//! **Internal:** only json-schema-rs's own crates use it, each at this exact version. It has no stable API: any
+//! release may change or remove any item.
 
 pub mod model;
 pub mod reader;
