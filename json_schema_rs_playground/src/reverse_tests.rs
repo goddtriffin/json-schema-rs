@@ -440,7 +440,7 @@ fn problems_past_the_most_the_pane_lists_are_counted_not_drawn() {
     let expected: (usize, bool, String) = (
         html::MAX_RENDERED,
         true,
-        format!("Rust: {} problems", html::MAX_RENDERED + 2),
+        format!("{} problems", html::MAX_RENDERED + 2),
     );
     let actual: (usize, bool, String) = (
         rendered.matches("<li class=\"error\">").count(),

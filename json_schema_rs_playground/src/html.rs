@@ -411,9 +411,7 @@ pub fn reverse_summary(report: &ReverseReport) -> String {
     let outcome: String = match &report.outcome {
         ReverseOutcome::Empty => "Paste Rust types".to_string(),
         ReverseOutcome::Schema { root, .. } => root.clone(),
-        ReverseOutcome::Problems { problems } => {
-            format!("Rust: {}", plural(problems.len(), "problem", "problems"))
-        }
+        ReverseOutcome::Problems { problems } => plural(problems.len(), "problem", "problems"),
     };
     if report.warnings.is_empty() {
         return outcome;
