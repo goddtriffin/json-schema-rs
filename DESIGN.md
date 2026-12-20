@@ -5339,8 +5339,10 @@ The rule is in the [contribution guide](.claude/skills/contribution-guide/SKILL.
 - **Generated code is built and run, not only compared.** A golden string cannot show that the output
   compiles, deserializes, round-trips or rejects what it should.
   `generated_rust_build_and_deserialize_all_scenarios` (`json_schema_rs/tests/integration.rs`) writes every
-  scenario as a member of one temporary workspace, builds it once with a shared `CARGO_TARGET_DIR` (so the
-  library and macro path dependencies compile once, not per scenario), and runs each member's assertions.
+  scenario as a member of one workspace, builds it once (so the library and macro path dependencies compile
+  once, not per scenario), and runs each member's assertions. Each run deletes the previous run's sources and
+  programs when it starts, not when it ends: the last run stays open to inspection, and the disk never holds
+  two. The compiled dependencies stay, so a run does not rebuild them.
 - **The same workspace is the lint gate.** It runs clippy with the strictest lint set and rustdoc with
   `-D warnings` over the generated code; see [Lint-clean output](#lint-clean-output) for why and
   AGENTS.md (*Dependencies*) for keeping the set current.

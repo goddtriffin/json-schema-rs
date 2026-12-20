@@ -1203,16 +1203,57 @@ pub type Root = String;
     assert_eq!(expected, actual);
 }
 
-/// Stable target directory for all "generated Rust build + deserialize" integration tests.
-/// Path deps (json-schema-rs, json-schema-rs-macro) are built once and reused across scenarios.
+/// Every generated package's name starts with this, which is how [`start_generated_workspace`] finds the
+/// previous run's outputs.
+const GENERATED_PACKAGE_PREFIX: &str = "compile_test_";
+
+/// The target directory of the generated-code workspace, kept between runs so that its dependencies
+/// compile once.
 fn integration_codegen_target_dir() -> PathBuf {
-    let manifest_dir =
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by Cargo");
-    let target_dir: PathBuf = std::env::var("CARGO_TARGET_DIR").map_or_else(
-        |_| PathBuf::from(&manifest_dir).join("..").join("target"),
-        PathBuf::from,
-    );
-    target_dir.join("integration_codegen")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).with_file_name("integration_codegen")
+}
+
+/// Deletes what the previous run of the generated-code workspace left (its sources and every
+/// generated package's build outputs, whatever its scenarios were) and returns the empty directory
+/// for this run's sources. Deleting at the start, not the end, leaves the last run open to
+/// inspection. The compiled dependencies stay.
+///
+/// Hold the returned lock for as long as the outputs are in use: another test process (a second
+/// `cargo test`) waits for it before it deletes them.
+fn start_generated_workspace() -> (fs::File, PathBuf) {
+    let target_dir: PathBuf = integration_codegen_target_dir();
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    let lock: fs::File =
+        fs::File::create(target_dir.join("generated.lock")).expect("create lock file");
+    lock.lock().expect("lock the generated-code workspace");
+
+    let workspace_root: PathBuf = target_dir.join("generated");
+    for dir in [&workspace_root, &target_dir.join("doc")] {
+        if dir.exists() {
+            fs::remove_dir_all(dir).expect("delete the previous run's directory");
+        }
+    }
+    let mut dirs: Vec<PathBuf> = vec![target_dir];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let entry: fs::DirEntry = entry.expect("read dir entry");
+            let path: PathBuf = entry.path();
+            let is_dir: bool = entry.file_type().expect("file type").is_dir();
+            let name: String = entry.file_name().to_string_lossy().into_owned();
+            let is_generated: bool = name
+                .strip_prefix("lib")
+                .unwrap_or(&name)
+                .starts_with(GENERATED_PACKAGE_PREFIX);
+            match (is_generated, is_dir) {
+                (true, true) => fs::remove_dir_all(&path).expect("delete output directory"),
+                (true, false) => fs::remove_file(&path).expect("delete output file"),
+                (false, true) => dirs.push(path),
+                (false, false) => {}
+            }
+        }
+    }
+    fs::create_dir_all(&workspace_root).expect("create workspace root");
+    (lock, workspace_root)
 }
 
 /// Cargo.toml content for a temp crate that compiles generated Rust (with json-schema-rs and the
@@ -5043,8 +5084,8 @@ pub struct Root {
 fn generated_rust_build_and_deserialize_all_scenarios() {
     let default_code_gen: CodeGenSettings = CodeGenSettings::builder().build();
 
-    let workspace_root = tempfile::tempdir().expect("workspace root");
-    let scenarios_dir = workspace_root.path().join("scenarios");
+    let (_lock, workspace_root): (fs::File, PathBuf) = start_generated_workspace();
+    let scenarios_dir = workspace_root.join("scenarios");
     fs::create_dir_all(&scenarios_dir).expect("create scenarios dir");
 
     let scenario_list: Vec<&str> = SCENARIOS
@@ -5056,7 +5097,7 @@ fn generated_rust_build_and_deserialize_all_scenarios() {
         .collect();
 
     for name in &scenario_list {
-        let package_name: String = format!("compile_test_{name}");
+        let package_name: String = format!("{GENERATED_PACKAGE_PREFIX}{name}");
         write_workspace_scenario_member(&scenarios_dir, name, &package_name, &default_code_gen);
     }
 
@@ -5069,25 +5110,30 @@ fn generated_rust_build_and_deserialize_all_scenarios() {
         r#"[workspace]
 resolver = "3"
 members = [{members}]
+
+# Built and run once: no debug info or incremental state to keep.
+[profile.dev]
+debug = false
+incremental = false
 "#
     );
-    fs::write(workspace_root.path().join("Cargo.toml"), workspace_toml)
+    fs::write(workspace_root.join("Cargo.toml"), workspace_toml)
         .expect("write workspace Cargo.toml");
     // Lint the generated code as a binary crate's would be: clippy skips some lints on public
     // items (`option_option`, `wrong_self_convention`, ...) so as not to suggest breaking an
     // exported API, but generated code usually sits in a binary or a private module.
     fs::write(
-        workspace_root.path().join("clippy.toml"),
+        workspace_root.join("clippy.toml"),
         "avoid-breaking-exported-api = false\n",
     )
     .expect("write clippy.toml");
 
-    assert_cargo_build_workspace(workspace_root.path());
-    assert_cargo_clippy_strict_workspace(workspace_root.path());
+    assert_cargo_build_workspace(&workspace_root);
+    assert_cargo_clippy_strict_workspace(&workspace_root);
 
     for name in &scenario_list {
-        let package_name: String = format!("compile_test_{name}");
-        assert_cargo_run_package(workspace_root.path(), &package_name, name);
+        let package_name: String = format!("{GENERATED_PACKAGE_PREFIX}{name}");
+        assert_cargo_run_package(&workspace_root, &package_name, name);
     }
 }
 
