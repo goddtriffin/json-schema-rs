@@ -1,6 +1,7 @@
 mod documents;
 mod generate;
 mod retrieval;
+mod reverse;
 mod stderr;
 mod stdout;
 mod transform;
@@ -24,6 +25,16 @@ use transform::Transform;
 struct CliFailure {
     message: String,
     exit_code: i32,
+}
+
+impl CliFailure {
+    /// A misused command line, with clap's exit code for one (2).
+    fn usage(message: String) -> Self {
+        CliFailure {
+            message,
+            exit_code: 2,
+        }
+    }
 }
 
 impl From<String> for CliFailure {
@@ -275,21 +286,20 @@ pub fn run() {
         .about("JSON Schema tooling: generate Rust types, validate JSON, bundle and dereference schemas")
         .subcommand(
             Command::new("generate")
-                .about("Generate Rust from one or more JSON Schema files or directories")
+                .about("Generate Rust types from JSON Schema files or directories (`generate rust`), or a JSON Schema from the #[derive(ToJsonSchema)] types of a Rust file (`generate json-schema`)")
                 .arg(
                     Arg::new("lang")
                         .required(true)
                         .value_name("LANG")
-                        .help("Target language (e.g. rust)"),
+                        .help("What to generate: rust (Rust types from JSON Schema) or json-schema (a JSON Schema from Rust source)"),
                 )
                 .arg(
                     Arg::new("output")
                         .short('o')
                         .long("output")
-                        .value_name("DIR")
+                        .value_name("PATH")
                         .value_parser(utils::path_arg)
-                        .required(true)
-                        .help("Output directory; generated .rs files use sanitized paths and each dir has a mod.rs"),
+                        .help("rust: the output directory (required); generated .rs files use sanitized paths and each dir has a mod.rs. json-schema: the file to write the schema to (default: stdout)"),
                 )
                 .arg(
                     Arg::new("inputs")
@@ -297,8 +307,9 @@ pub fn run() {
                         .value_name("INPUT")
                         .value_parser(utils::path_arg)
                         .num_args(1..)
-                        .help("JSON Schema file(s), directory(ies) to search for .json, or \"-\" for stdin"),
+                        .help("rust: JSON Schema file(s), directory(ies) to search for .json, or \"-\" for stdin. json-schema: one Rust file, or \"-\" for stdin"),
                 )
+                .args(reverse::reverse_args())
                 .args(jss_args())
                 .arg(
                     Arg::new("cgs-model-name-source")
@@ -605,15 +616,44 @@ pub fn run() {
     let matches = cmd.get_matches();
 
     let result: Result<(), CliFailure> = match matches.subcommand() {
-        Some(("generate", gen_m)) => {
+        Some(("generate", gen_m)) => 'generate: {
             let lang: &str = gen_m
                 .get_one::<String>("lang")
                 .map(String::as_str)
                 .expect("required LANG");
-            let output_dir: PathBuf = gen_m
-                .get_one::<PathBuf>("output")
-                .cloned()
-                .expect("required --output");
+            if lang.eq_ignore_ascii_case("json-schema") {
+                break 'generate reverse::run_reverse(gen_m);
+            }
+            if !lang.eq_ignore_ascii_case("rust") {
+                break 'generate Err(CliFailure::from(format!(
+                    "unsupported language: {lang}; supported: rust, json-schema"
+                )));
+            }
+            let mut reverse_only: Vec<String> = gen_m
+                .ids()
+                .map(clap::Id::as_str)
+                .filter(|id| reverse::is_reverse_arg(id))
+                .filter(|id| gen_m.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+                .map(|id| format!("--{id}"))
+                .collect();
+            reverse_only.sort();
+            if !reverse_only.is_empty() {
+                break 'generate Err(CliFailure::usage(format!(
+                    "{} {} to `generate json-schema` only",
+                    reverse_only.join(", "),
+                    if reverse_only.len() == 1 {
+                        "applies"
+                    } else {
+                        "apply"
+                    }
+                )));
+            }
+            let Some(output_dir) = gen_m.get_one::<PathBuf>("output").cloned() else {
+                break 'generate Err(CliFailure::usage(
+                    "`generate rust` needs --output DIR, the directory to write the .rs files to"
+                        .to_owned(),
+                ));
+            };
             let inputs: Vec<PathBuf> = gen_m
                 .get_many::<PathBuf>("inputs")
                 .map_or_default(|it| it.cloned().collect());

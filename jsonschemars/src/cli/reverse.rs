@@ -1,0 +1,312 @@
+//! `jsonschemars generate json-schema`: the JSON Schema of a Rust file's root type, as
+//! `#[derive(ToJsonSchema)]` describes it ([`rust_to_json_schema`]).
+
+use super::CliFailure;
+use super::stderr::write_stderr_line;
+use super::stdout::write_stdout;
+use super::utils::display_schema_path;
+use clap::{Arg, ArgMatches};
+use json_schema_rs::reverse_code_gen::from_rust::SourceDiagnostic;
+use json_schema_rs::{
+    FromRust, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenError,
+    ReverseCodeGenSettings, RustSource, TargetDialect, rust_to_json_schema,
+};
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::Path;
+
+/// `--rcgs-dialect` values, paired with the dialect each selects.
+const DIALECTS: [(&str, TargetDialect); 12] = [
+    ("draft-00", TargetDialect::Draft00),
+    ("draft-01", TargetDialect::Draft01),
+    ("draft-02", TargetDialect::Draft02),
+    ("draft-03", TargetDialect::Draft03),
+    ("draft-04", TargetDialect::Draft04),
+    ("draft-05", TargetDialect::Draft05),
+    ("draft-06", TargetDialect::Draft06),
+    ("draft-07", TargetDialect::Draft07),
+    ("2019-09", TargetDialect::Draft201909),
+    ("2020-12", TargetDialect::Draft202012),
+    ("openapi-3.0", TargetDialect::OpenApi30),
+    ("openapi-3.1", TargetDialect::OpenApi31),
+];
+
+/// Whether the `generate` argument `id` belongs to `generate json-schema` only.
+pub(crate) fn is_reverse_arg(id: &str) -> bool {
+    id == "root" || id.starts_with("rcgs-")
+}
+
+/// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
+pub(crate) fn reverse_args() -> [Arg; 6] {
+    [
+        Arg::new("root")
+            .long("root")
+            .value_name("TYPE")
+            .help("json-schema: the root type, as Rust writes it in the file (`Page<User>`, `shapes::Circle`) (default: `type Root = ...;` when the file has one, else the first type deriving ToJsonSchema without generic parameters)"),
+        Arg::new("rcgs-dialect")
+            .long("rcgs-dialect")
+            .value_name("DIALECT")
+            .value_parser(DIALECTS.map(|(name, _)| name))
+            .help("Reverse Codegen Settings: the dialect to write (default: 2020-12)"),
+        Arg::new("rcgs-definitions-path")
+            .long("rcgs-definitions-path")
+            .value_name("POINTER")
+            .help("Reverse Codegen Settings: a JSON Pointer to the root's definitions; every $ref to one is written to match (default: /$defs for 2019-09 and later, /definitions for drafts 00 to 07, /components/schemas for OpenAPI)"),
+        Arg::new("rcgs-inline-subschemas")
+            .long("rcgs-inline-subschemas")
+            .action(clap::ArgAction::SetTrue)
+            .help("Reverse Codegen Settings: write each named type's schema where it is used instead of in the definitions; a type that refers back to itself, or has an $id, keeps its definition (default: off)"),
+        Arg::new("rcgs-meta-schema")
+            .long("rcgs-meta-schema")
+            .value_name("URI")
+            .help("Reverse Codegen Settings: what the root $schema says: follow-dialect (the dialect's metaschema; none for OpenAPI), omit, or an absolute URI (default: follow-dialect)"),
+        Arg::new("rcgs-number-formats")
+            .long("rcgs-number-formats")
+            .value_name("FORMATS")
+            .value_parser(["openapi", "schemars"])
+            .help("Reverse Codegen Settings: the `format` number types carry: openapi (int32, int64, float, double) or schemars (int8 .. uint64, float, double) (default: none)"),
+    ]
+}
+
+/// The Reverse Codegen Settings the `rcgs-` arguments give.
+fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
+    let mut builder = ReverseCodeGenSettings::builder();
+    if let Some(name) = matches.get_one::<String>("rcgs-dialect")
+        && let Some((_, dialect)) = DIALECTS.iter().find(|(n, _)| n == name)
+    {
+        builder = builder.dialect(*dialect);
+    }
+    if let Some(path) = matches.get_one::<String>("rcgs-definitions-path") {
+        builder = builder.definitions_path(path.as_str());
+    }
+    builder = builder.inline_subschemas(matches.get_flag("rcgs-inline-subschemas"));
+    if let Some(meta) = matches.get_one::<String>("rcgs-meta-schema") {
+        builder = builder.meta_schema(match meta.as_str() {
+            "follow-dialect" => MetaSchema::FollowDialect,
+            "omit" => MetaSchema::Omit,
+            uri => MetaSchema::Uri(uri.to_owned()),
+        });
+    }
+    match matches
+        .get_one::<String>("rcgs-number-formats")
+        .map(String::as_str)
+    {
+        Some("openapi") => builder = builder.number_formats(NumberFormats::OpenApi),
+        Some("schemars") => builder = builder.number_formats(NumberFormats::Schemars),
+        _ => {}
+    }
+    builder.build()
+}
+
+/// Runs `generate json-schema` with the `generate` command's matches.
+pub(crate) fn run_reverse(matches: &ArgMatches) -> Result<(), CliFailure> {
+    // The `generate rust` arguments mean nothing here: refuse them rather than ignore them.
+    let mut foreign: Vec<String> = matches
+        .ids()
+        .map(clap::Id::as_str)
+        .filter(|id| !matches!(*id, "lang" | "inputs" | "output") && !is_reverse_arg(id))
+        .filter(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+        .map(|id| format!("--{id}"))
+        .collect();
+    foreign.sort();
+    if !foreign.is_empty() {
+        return Err(CliFailure::usage(format!(
+            "{} {} to `generate rust` only; `generate json-schema` takes --root, --output and the --rcgs-* settings",
+            foreign.join(", "),
+            if foreign.len() == 1 {
+                "applies"
+            } else {
+                "apply"
+            }
+        )));
+    }
+    let inputs: Vec<&std::path::PathBuf> = matches
+        .get_many::<std::path::PathBuf>("inputs")
+        .map_or_default(Iterator::collect);
+    let [input] = inputs.as_slice() else {
+        return Err(CliFailure::usage(format!(
+            "`generate json-schema` reads one Rust file (or \"-\" for stdin), not {}",
+            inputs.len()
+        )));
+    };
+    let root: Option<&str> = matches.get_one::<String>("root").map(String::as_str);
+    let output: Option<&Path> = matches
+        .get_one::<std::path::PathBuf>("output")
+        .map(std::path::PathBuf::as_path);
+    generate_json_schema(input, root, output, reverse_settings(matches))
+}
+
+/// Reads `input` (`-` is stdin), builds its root's schema and writes it to `output` or stdout.
+fn generate_json_schema(
+    input: &Path,
+    root: Option<&str>,
+    output: Option<&Path>,
+    settings: ReverseCodeGenSettings,
+) -> Result<(), CliFailure> {
+    let name: String = display_schema_path(input);
+    let bytes: Vec<u8> = if input.as_os_str() == "-" {
+        let mut bytes: Vec<u8> = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        bytes
+    } else {
+        std::fs::read(input).map_err(|e| format!("failed to read {name}: {e}"))?
+    };
+    let text: String = String::from_utf8(bytes).map_err(|e| {
+        let valid: &[u8] = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+        let (line, column): (usize, usize) = end_position(valid);
+        format!(
+            "{name}:{line}:{column}: the file is not UTF-8 (byte 0x{:02X} at offset {}), and Rust source must be UTF-8",
+            e.as_bytes()[valid.len()],
+            valid.len()
+        )
+    })?;
+    let options: FromRustOptions<'_> = FromRustOptions { root, settings };
+    let generated: FromRust =
+        rust_to_json_schema(&RustSource::new(&text), &options).map_err(|diagnostics| {
+            // A blank line after each, as rustc writes them.
+            for diagnostic in &diagnostics {
+                write_stderr_line(format_args!("{}\n", render(&name, &text, diagnostic)));
+            }
+            CliFailure::from(format!(
+                "no schema written: {} in {name}",
+                count(diagnostics.len())
+            ))
+        })?;
+    let schema = generated
+        .result
+        .map_err(|errors: Vec<ReverseCodeGenError>| {
+            for error in &errors {
+                write_stderr_line(format_args!(
+                    "error: {name}: root `{}`: {error}",
+                    generated.root
+                ));
+            }
+            CliFailure::from(format!(
+                "no schema written: {} in {name}",
+                count(errors.len())
+            ))
+        })?;
+    let mut json: String = serde_json::to_string_pretty(&schema.to_value())
+        .map_err(|e| format!("failed to serialize the schema: {e}"))?;
+    json.push('\n');
+    if let Some(path) = output {
+        std::fs::write(path, json)
+            .map_err(|e| CliFailure::from(format!("failed to write {}: {e}", path.display())))
+    } else {
+        write_stdout(&json)
+            .map_err(|e| CliFailure::from(format!("failed to write the schema to stdout: {e}")))
+    }
+}
+
+/// `1 error` or `N errors`.
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 error".to_owned()
+    } else {
+        format!("{n} errors")
+    }
+}
+
+/// The 1-based line and character column just past `valid` (UTF-8 text).
+fn end_position(valid: &[u8]) -> (usize, usize) {
+    let text: &str = std::str::from_utf8(valid).unwrap_or_default();
+    let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line_start: usize = text.rfind('\n').map_or(0, |i| i + 1);
+    (
+        text.matches('\n').count() + 1,
+        text[line_start..].chars().count() + 1,
+    )
+}
+
+/// One diagnostic as rustc writes it: the `error: path:line:col: message` line, the source line
+/// with the span underlined, and the help.
+///
+/// ```text
+/// error: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
+///   |
+/// 4 |     #[json_schema(schema_with = "money_schema")]
+///   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+///   = help: ...
+/// ```
+fn render(name: &str, text: &str, diagnostic: &SourceDiagnostic) -> String {
+    let (start, end) = (diagnostic.start, diagnostic.end);
+    let mut out: String = format!(
+        "error: {name}:{}:{}: {}",
+        start.line, start.column, diagnostic.message
+    );
+    let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(source_line) = text.split('\n').nth(start.line.saturating_sub(1)) {
+        let source_line: &str = source_line.strip_suffix('\r').unwrap_or(source_line);
+        let gutter: usize = start.line.to_string().len();
+        let pad: &str = &" ".repeat(gutter);
+        let chars: Vec<char> = source_line.chars().collect();
+        let first: usize = start.column.saturating_sub(1).min(chars.len());
+        let last: usize = if end.line == start.line {
+            end.column.saturating_sub(1).clamp(first, chars.len())
+        } else {
+            chars.len()
+        };
+        // A tab is shown as 4 spaces, as rustc does, so the carets stay under their text.
+        let width = |c: &char| if *c == '\t' { 4 } else { 1 };
+        let indent: usize = chars[..first].iter().map(width).sum();
+        let carets: usize = chars[first..last].iter().map(width).sum::<usize>().max(1);
+        let _ = write!(
+            out,
+            "\n{pad} |\n{} | {}\n{pad} | {}{}",
+            start.line,
+            source_line.replace('\t', "    ").trim_end(),
+            " ".repeat(indent),
+            "^".repeat(carets)
+        );
+        if let Some(help) = &diagnostic.help {
+            let _ = write!(out, "\n{pad} = help: {help}");
+        }
+    } else if let Some(help) = &diagnostic.help {
+        let _ = write!(out, "\n  = help: {help}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{end_position, render};
+    use json_schema_rs::reverse_code_gen::from_rust::SourceDiagnostic;
+    use json_schema_rs::{FromRustOptions, RustSource, rust_to_json_schema};
+
+    fn diagnostics(text: &str) -> Vec<SourceDiagnostic> {
+        rust_to_json_schema(&RustSource::new(text), &FromRustOptions::default())
+            .expect_err("the source has a problem")
+    }
+
+    #[test]
+    fn render_underlines_the_span_under_a_tab_indent() {
+        let text: &str = "#[derive(ToJsonSchema)]\nstruct A {\n\tx: other::Money,\n}\n";
+        let diagnostic: &SourceDiagnostic = &diagnostics(text)[0];
+        let rendered: String = render("a.rs", text, diagnostic);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(lines[0].starts_with("error: a.rs:3:"), "{rendered}");
+        assert_eq!("  |", lines[1], "{rendered}");
+        assert_eq!("3 |     x: other::Money,", lines[2], "{rendered}");
+        let caret: &str = lines[3];
+        let column: usize = diagnostic.start.column;
+        // The tab before the span is 4 wide, so the carets start 3 later than the column.
+        assert_eq!(
+            format!("  | {}^", " ".repeat(column - 1 + 3)),
+            caret[..=caret.find('^').expect("carets")],
+            "{rendered}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("  = help: ")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn end_position_counts_lines_and_characters() {
+        let expected: (usize, usize) = (2, 3);
+        let actual: (usize, usize) = end_position("a\né1".as_bytes());
+        assert_eq!(expected, actual);
+    }
+}
