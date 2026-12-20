@@ -18,6 +18,7 @@ use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
@@ -841,15 +842,41 @@ fn serde_args(attrs: &[Attribute]) -> SynResult<Rc<[SerdeArg]>> {
     args
 }
 
+/// Hashes [`Parsed`]'s keys.
+type ByAddress = BuildHasherDefault<AddressHasher>;
+
+/// One multiplication per address: they are the input's own, so nobody picks them to collide.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_usize(usize::from(*byte));
+        }
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        // 2^64 over the golden ratio spreads the address over the high bits; the table reads both ends.
+        self.0 = (self.0 ^ address as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(26);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// The attributes the running [`read_model`] call has parsed, by address. The reader asks for
 /// the same attribute many times, and parsing it is most of the reader's time. Every attribute
 /// it reads is the input's own (never a temporary copy, whose address a later one could reuse).
 #[derive(Default)]
 struct Parsed {
     /// Each `#[serde(...)]` attribute list's arguments, by the list's address and length.
-    serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>>,
+    serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>, ByAddress>,
     /// Each `#[json_schema(...)]` attribute's arguments, by the attribute's address.
-    json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>>,
+    json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>, ByAddress>,
 }
 
 thread_local! {

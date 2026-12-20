@@ -17,14 +17,12 @@ use super::{
 /// `schema` widened to also accept `null`: the schema of an `Option` of it (see
 /// [`nullable`](super::nullable)).
 #[must_use]
-#[inline]
 pub fn nullable(schema: JsonSchema) -> JsonSchema {
     super::nullable(schema)
 }
 
 /// The keys an `Option` of a type with the flattened keys `keys` takes: the same, optional.
 #[must_use]
-#[inline]
 pub fn optional_keys(keys: FlattenedKeys) -> FlattenedKeys {
     FlattenedKeys {
         optional: true,
@@ -34,7 +32,6 @@ pub fn optional_keys(keys: FlattenedKeys) -> FlattenedKeys {
 
 /// The schema of a sequence (`Vec`, `VecDeque`, a slice): an array whose every item is `items`.
 #[must_use]
-#[inline]
 pub fn array_of(items: JsonSchema) -> JsonSchema {
     JsonSchema {
         type_: Some(JsonType::Array.into()),
@@ -45,7 +42,6 @@ pub fn array_of(items: JsonSchema) -> JsonSchema {
 
 /// The schema of a set: an array of `items` with `uniqueItems`.
 #[must_use]
-#[inline]
 pub fn set_of(items: JsonSchema) -> JsonSchema {
     JsonSchema {
         unique_items: Some(true),
@@ -119,7 +115,6 @@ pub fn map_of(
 /// std types it writes as a struct of a fixed set of fields (`Duration`, `SystemTime`, the
 /// ranges).
 #[must_use]
-#[inline]
 pub fn closed_object(fields: Vec<(&str, JsonSchema)>) -> JsonSchema {
     super::closed_object(fields)
 }
