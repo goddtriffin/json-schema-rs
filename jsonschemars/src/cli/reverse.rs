@@ -6,10 +6,9 @@ use super::stderr::write_stderr_line;
 use super::stdout::write_stdout;
 use super::utils::display_schema_path;
 use clap::{Arg, ArgMatches};
-use json_schema_rs::reverse_code_gen::from_rust::SourceDiagnostic;
 use json_schema_rs::{
     FromRust, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenError,
-    ReverseCodeGenSettings, RustSource, TargetDialect, rust_to_json_schema,
+    ReverseCodeGenSettings, RustSource, SourceDiagnostic, TargetDialect, rust_to_json_schema,
 };
 use std::fmt::Write as _;
 use std::io::Read;

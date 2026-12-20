@@ -1449,6 +1449,23 @@ fn assert_cargo_run_package(workspace_root: &Path, package: &str, scenario_name:
     );
 }
 
+/// Deletes the workspace members' outputs from the shared target directory and keeps their
+/// dependencies'. Every run writes the members' sources anew, so no run could reuse them.
+fn clean_workspace_members(workspace_root: &Path) {
+    let target_dir: PathBuf = integration_codegen_target_dir();
+    let clean = Command::new("cargo")
+        .args(["clean", "--workspace"])
+        .current_dir(workspace_root)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo clean --workspace");
+    assert!(
+        clean.status.success(),
+        "cargo clean --workspace failed: stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+}
+
 /// Each output directory (relative; the root is `PathBuf::new()`) mapped to the module names its
 /// `mod.rs` declares.
 fn mod_rs_content_by_dir(output_relatives: &[PathBuf]) -> BTreeMap<PathBuf, BTreeSet<String>> {
@@ -5069,6 +5086,11 @@ fn generated_rust_build_and_deserialize_all_scenarios() {
         r#"[workspace]
 resolver = "3"
 members = [{members}]
+
+# Built and run once: no debug info or incremental state to keep.
+[profile.dev]
+debug = false
+incremental = false
 "#
     );
     fs::write(workspace_root.path().join("Cargo.toml"), workspace_toml)
@@ -5089,6 +5111,7 @@ members = [{members}]
         let package_name: String = format!("compile_test_{name}");
         assert_cargo_run_package(workspace_root.path(), &package_name, name);
     }
+    clean_workspace_members(workspace_root.path());
 }
 
 #[test]

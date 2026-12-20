@@ -109,13 +109,22 @@ js-sys = "=0.3.107"
 # The website's server (toddstack).
 webserver-base = { version = "0.5.3", features = ["pages", "observability", "preset"] }
 
+# Tests and dev builds: file and line in backtraces, no variable or type information. `make test` links some 450 test
+# binaries over its feature sets; with full debug info one run wrote 139 GB to target/.
+[profile.dev]
+debug = "line-tables-only"
+
 # The playground's wasm: small over fast, and no unwinding tables.
 [profile.wasm]
 inherits = "release"
 opt-level = "z"
 panic = "abort"
 
-# The CLI binaries dist releases (dist-workspace.toml): release, optimized across crates.
+# The CLI binaries dist releases (dist-workspace.toml) and the Docker image's: release, optimized across crates as one
+# unit and without the symbol table (a panic still names its file and line). A third smaller than `lto = "thin"` alone,
+# and no slower. Not `panic = "abort"`: it would change a panic's exit code.
 [profile.dist]
 inherits = "release"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

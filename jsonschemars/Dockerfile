@@ -23,9 +23,9 @@ COPY . .
 # The release binaries' features (dist-workspace.toml's `features` for this package).
 RUN target="$(cat /target)" \
  && export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static" \
- && cargo build --locked --release --target "$target" --package jsonschemars \
+ && cargo build --locked --profile dist --target "$target" --package jsonschemars \
       --features chrono,uuid,indexmap,linear-regex \
- && cp "target/$target/release/jsonschemars" /jsonschemars
+ && cp "target/$target/dist/jsonschemars" /jsonschemars
 
 # Fail the build if the binary is not static: a dynamic one has an INTERP program header (a dynamic loader path).
 RUN readelf -l /jsonschemars > /tmp/program-headers && \

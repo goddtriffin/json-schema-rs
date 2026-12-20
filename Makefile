@@ -83,12 +83,16 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 
 # Where `make test_reverse_equivalence` logs each derived type's check.
 EQUIVALENCE_LOG := $(CURDIR)/target/equivalence
+# The macro crate's tests as `--test` flags. Selecting them by name over the whole workspace, not with `-p`, keeps
+# the features `cargo test --all-features` resolves, so this runs that build's binaries instead of linking its own.
+MACRO_TESTS := $(patsubst json_schema_rs_macro/tests/%.rs,--test %,$(wildcard json_schema_rs_macro/tests/*.rs))
 
 .PHONY: test_reverse_equivalence
 test_reverse_equivalence: ## runs the macro crate's tests with every derived root also built from its file's source (`from_rust`) and fails on any difference or any skip not in json_schema_rs_macro/tests/equivalence_skips.json (UPDATE=1 rewrites that list)
 	rm -rf $(EQUIVALENCE_LOG) && mkdir -p $(EQUIVALENCE_LOG)
-	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test -p json-schema-rs-macro --all-features
-	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) JSON_SCHEMA_RS_EQUIVALENCE_REPORT=1 $(if $(UPDATE),JSON_SCHEMA_RS_EQUIVALENCE_UPDATE=1) $(ADMIT) cargo test -p json-schema-rs-macro --all-features --test equivalence_report -- --nocapture
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test --all-features $(MACRO_TESTS)
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test --all-features --doc -- json_schema_rs_macro/
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) JSON_SCHEMA_RS_EQUIVALENCE_REPORT=1 $(if $(UPDATE),JSON_SCHEMA_RS_EQUIVALENCE_UPDATE=1) $(ADMIT) cargo test --all-features --test equivalence_report -- --nocapture
 
 .PHONY: fix
 fix: ## applies cargo fix and clippy --fix to the workspace, even with uncommitted changes

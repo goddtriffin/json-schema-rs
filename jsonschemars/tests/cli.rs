@@ -10766,7 +10766,7 @@ fn cli_generate_refuses_the_other_languages_arguments() {
         ),
         (
             &["generate", "rust", "a.json"],
-            "error: `generate rust` needs --output DIR, the directory to write the .rs files to\n",
+            "error: the following required arguments were not provided:\n  --output <PATH>\n\nUsage: jsonschemars generate --output <PATH> <LANG> <INPUT>...\n\nFor more information, try '--help'.\n",
         ),
     ];
     for (args, stderr) in cases {
