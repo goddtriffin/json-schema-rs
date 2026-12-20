@@ -4948,6 +4948,47 @@ generics and where clause.
 - **`from`/`try_from` sources are keyed by `type_name`**, not `TypeId`, so a source type with a lifetime
   (which `TypeId` cannot take, as it needs `'static`) works.
 
+### Schema from Rust source (`from_rust`)
+
+`reverse_code_gen::from_rust::rust_to_json_schema` (feature `from-rust`, off by default) builds the schema
+of a type from the text of one Rust file, without compiling it: the playground's and the CLI's reverse
+codegen. Its output equals what `#[derive(ToJsonSchema)]` gives for the same source, byte for byte, in every
+dialect and setting.
+
+- **One reader, one set of specs.** The file is scanned once (`json_schema_rs_reverse_core::source`), each
+  derived type is read by the derive's own `read_model`, and the schema is built by the same
+  `derive_support` functions the derive's expansion calls. Only the step the compiler does for the derive,
+  naming the type behind each path, is new: `from_rust` resolves the file's items, modules, `use`s,
+  aliases, generic parameters and `Self`, then a table of the types the library implements. No second
+  description of the attributes or the serde contract exists to drift.
+- **The table is the impls.** std types are described by their compiled `ToJsonSchema` impls themselves
+  (`LeafVTable`), so they cannot differ. A third-party type's crate may be left out of the build, so its
+  entry is built from the same kernels its impl uses, and a parity test compares each entry with the real
+  impl in the all-features build. A third-party type is known whether or not its feature is on, since the
+  file being read is not built with this crate's features.
+- **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
+  with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
+  `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
+  reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
+  keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
+- **What only a compiler sees is a diagnostic, never a guess.** Each problem is a `SourceDiagnostic`
+  with its kind, what is wrong, why in plain words, and the exact span: `Syntax`, `Encoding`,
+  `UnknownType` (another file or crate), `NoDerive`, `HandWrittenImpl`, `SchemaFunction`
+  (`schema_with`, reported at its attribute), `Macro`, `TraitDependent` (associated types, `dyn`, `impl`,
+  function pointers), `ConstExpr` (a const length or argument other than a literal or a named literal
+  const), `GenericRoot` and `RecursionLimit`. A problem is reported only when the root reaches it, and
+  a generic argument's problem only when a schema reads that argument.
+- **Bounded.** Type nesting, instantiation depth (polymorphic recursion such as `A<T>` holding
+  `A<Vec<T>>`), `use` chains and const evaluation each have a limit that ends in `RecursionLimit`.
+  Instantiations are a work queue, not recursion.
+- **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
+  distinct string, so a long session (the playground) grows only with the distinct names it has seen.
+- **The reader parses each attribute once per call.** `read_model` asks for the same `#[serde]` list and
+  `#[json_schema]` attribute many times (a container's once per variant, a field's once per key it
+  reads); a cache keyed by the attribute's address, emptied when the call starts and ends, holds each
+  parse. It is a pure function of the attribute, so the derive's output and errors do not change, and it
+  makes the derive's expansion faster too.
+
 ### Cost of the finishing passes
 
 Correctness outranks speed (AGENTS.md, *Priorities, in order*), and schema generation and forward codegen pay

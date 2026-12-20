@@ -271,6 +271,12 @@ impl SourceFile {
         &self.scopes[id.0]
     }
 
+    /// The id of the scope at `index` in [`scopes`](Self::scopes), if there is one.
+    #[must_use]
+    pub fn scope_id(&self, index: usize) -> Option<ScopeId> {
+        (index < self.scopes.len()).then_some(ScopeId(index))
+    }
+
     /// The names of `id` and the scopes around it, outermost first (empty for the root):
     /// `a::f` for a function `f` in module `a`.
     #[must_use]
@@ -304,6 +310,22 @@ impl SourceFile {
         false
     }
 
+    /// Where `span` (a span of this scan's tokens or of syn values parsed from them) starts and
+    /// ends, and the same range as bytes of the text. A call-site span is placed at 1:1.
+    ///
+    /// # Panics
+    ///
+    /// When another scan ran on this thread since this file's: its spans are dead then.
+    #[must_use]
+    pub fn position(&self, span: Span) -> (LineColumn, LineColumn, Range<usize>) {
+        assert_eq!(
+            GENERATION.get(),
+            self.generation,
+            "a SourceFile's positions are read after a later scan on the same thread"
+        );
+        locate(span, self.bom)
+    }
+
     /// A diagnostic at `span` (a span of this scan's tokens or of syn values parsed from them).
     /// A call-site span (no position, as syn gives "unexpected end of input") is placed at 1:1.
     ///
@@ -318,12 +340,7 @@ impl SourceFile {
         message: String,
         help: Option<String>,
     ) -> SourceDiagnostic {
-        assert_eq!(
-            GENERATION.get(),
-            self.generation,
-            "a SourceFile's positions are read after a later scan on the same thread"
-        );
-        let (start, end, bytes) = locate(span, self.bom);
+        let (start, end, bytes) = self.position(span);
         SourceDiagnostic {
             kind,
             message,

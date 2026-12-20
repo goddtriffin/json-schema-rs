@@ -1,0 +1,200 @@
+//! A JSON Schema from Rust source text, through the same specs the derive emits.
+//!
+//! [`rust_to_json_schema`] scans the text once, reads every type that derives `ToJsonSchema`
+//! with the derive's own reader, resolves each type the root reaches (the file's items, `use`s,
+//! aliases and generic parameters, then a table of std and third-party types), and builds the
+//! schema with the library's `derive_support` functions, so the schema is the one the compiled
+//! derive gives for the same source, in every dialect and setting.
+//!
+//! What only compiled code can see (a hand-written impl, a `schema_with` function, a type from
+//! another file or crate, a macro) is a [`SourceDiagnostic`] at the span that names it.
+
+mod cfg;
+mod generate;
+mod intern;
+mod resolve;
+mod table;
+
+use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
+use json_schema_rs_reverse_core::model::TypeModel;
+pub use json_schema_rs_reverse_core::source::{DiagnosticKind, LineColumn, SourceDiagnostic};
+use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, scan};
+use resolve::Lowerer;
+use std::cell::OnceCell;
+use std::ops::Range;
+
+/// Rust source text and the module it is.
+#[derive(Debug, Clone, Copy)]
+pub struct RustSource<'a> {
+    /// The text of one file.
+    pub text: &'a str,
+    /// The module path `module_path!()` gives at the file's top level (`crate` for a crate
+    /// root): it starts every type's `type_name`, which names a generic type's `$defs` entry.
+    pub module_path: &'a str,
+}
+
+impl<'a> RustSource<'a> {
+    /// The crate root `text`.
+    #[must_use]
+    pub const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            module_path: "crate",
+        }
+    }
+}
+
+/// How [`rust_to_json_schema`] picks the root and builds the schema.
+#[derive(Debug, Clone, Default)]
+pub struct FromRustOptions<'a> {
+    /// The root type, as Rust writes it in the file's top level (`Page<User>`). `None` takes
+    /// `type Root = ...;` when the file has one, else its first derived type without generic
+    /// parameters, in source order.
+    pub root: Option<&'a str>,
+    /// The generator's settings.
+    pub settings: ReverseCodeGenSettings,
+}
+
+/// A type the file derives `ToJsonSchema` for, which can be the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootCandidate {
+    /// Its path from the file's top level (`Shape`, `shapes::Circle`).
+    pub name: String,
+    /// Whether it has type or const parameters (it is then a root only with arguments).
+    pub generic: bool,
+    /// Where its name starts.
+    pub start: LineColumn,
+    /// Where its name ends (exclusive).
+    pub end: LineColumn,
+    /// The same range as byte offsets into the text.
+    pub bytes: Range<usize>,
+}
+
+/// The schema of a Rust file's root type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromRust {
+    /// Every derived type that can be the root, in source order.
+    pub roots: Vec<RootCandidate>,
+    /// The root, as written (the option, the `Root` alias's type, or a candidate's name).
+    pub root: String,
+    /// The schema, or the generator's errors, exactly as the derive's `json_schema_root`
+    /// gives them.
+    pub result: GeneratedSchemaResult,
+}
+
+/// The JSON Schema of the root type of the Rust file `source`, as the derive describes it.
+///
+/// # Errors
+///
+/// Every problem in the file the root reaches, sorted by position: a syntax error, a type that
+/// is neither in the file nor in the table, a construct only compiled code can run (see
+/// [`DiagnosticKind`]), or no type to be the root. A problem in a type the root does not reach
+/// is not reported.
+pub fn rust_to_json_schema(
+    source: &RustSource<'_>,
+    options: &FromRustOptions<'_>,
+) -> Result<FromRust, Vec<SourceDiagnostic>> {
+    let mut file: SourceFile = scan(source.text);
+    cfg::apply(&mut file);
+    let roots: Vec<RootCandidate> = root_candidates(&file);
+    let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
+        (0..file.items.len()).map(|_| OnceCell::new()).collect();
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, source.module_path, &models);
+    let (root, text): (Option<_>, String) = if let Some(root) = options.root {
+        match syn::parse_str::<syn::Type>(root) {
+            Ok(ty) => (Some(lowerer.lower_option(&ty)), root.trim().to_owned()),
+            Err(error) => {
+                lowerer.report_at_start(
+                    DiagnosticKind::Syntax,
+                    format!("the root `{root}` is not a Rust type: {error}"),
+                    Some("write a type, such as `Page<User>`".to_owned()),
+                );
+                (None, root.trim().to_owned())
+            }
+        }
+    } else if let Some(alias) = file.aliases.iter().find(|alias| {
+        alias.scope == json_schema_rs_reverse_core::source::ScopeId::ROOT
+            && alias.item.ident == "Root"
+            && alias.item.generics.params.is_empty()
+    }) {
+        let text: String = resolve::token_text(&*alias.item.ty);
+        (Some(lowerer.lower_root(&alias.item.ty)), text)
+    } else if let Some(item) = file.items.iter().position(|item| {
+        item.derives
+            && item.input.generics.type_params().next().is_none()
+            && item.input.generics.const_params().next().is_none()
+    }) {
+        (
+            Some(lowerer.lower_item(item)),
+            file.items[item].input.ident.to_string(),
+        )
+    } else {
+        lowerer.report_at_start(
+            DiagnosticKind::NoDerive,
+            "no type derives `ToJsonSchema`, so there is no root".to_owned(),
+            Some(
+                "add `#[derive(ToJsonSchema)]` to a struct or enum, or `type Root = ...;`"
+                    .to_owned(),
+            ),
+        );
+        (None, String::new())
+    };
+    let (mut graph, mut diagnostics) = lowerer.finish();
+    if !file.diagnostics.is_empty() {
+        diagnostics.extend(file.diagnostics.iter().cloned());
+        diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
+            (diagnostic.bytes.start, diagnostic.bytes.end)
+        });
+    }
+    let Some(root) = root.filter(|_| diagnostics.is_empty()) else {
+        return Err(diagnostics);
+    };
+    graph.settle_reads_absent();
+    let result: GeneratedSchemaResult =
+        graph.root(root, SchemaGenerator::new(options.settings.clone()));
+    Ok(FromRust {
+        roots,
+        root: text,
+        result,
+    })
+}
+
+/// The derived types of `file` that a path from its top level names, in source order.
+fn root_candidates(file: &SourceFile) -> Vec<RootCandidate> {
+    file.items
+        .iter()
+        .filter(|item| item.derives && nameable(file, item.scope))
+        .map(|item| {
+            let mut name: String = String::new();
+            for segment in file.scope_path(item.scope) {
+                name.push_str(&segment.to_string());
+                name.push_str("::");
+            }
+            name.push_str(&item.input.ident.to_string());
+            let (start, end, bytes) = file.position(item.input.ident.span());
+            let generics: &syn::Generics = &item.input.generics;
+            RootCandidate {
+                name,
+                generic: generics.type_params().next().is_some()
+                    || generics.const_params().next().is_some(),
+                start,
+                end,
+                bytes,
+            }
+        })
+        .collect()
+}
+
+/// Whether a path from the file's top level reaches the items of `scope`: it is the root or a
+/// module in modules (an item in a function body has no path).
+fn nameable(file: &SourceFile, scope: json_schema_rs_reverse_core::source::ScopeId) -> bool {
+    let mut at = Some(scope);
+    while let Some(id) = at {
+        let current = file.scope(id);
+        if matches!(current.kind, ScopeKind::Function | ScopeKind::Block) {
+            return false;
+        }
+        at = current.parent;
+    }
+    true
+}

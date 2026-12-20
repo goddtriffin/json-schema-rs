@@ -78,6 +78,14 @@ path = "benches/reverse_derive/main.rs"
 harness = false
 required-features = ["reverse"]
 
+# In-process criterion timing of `from_rust` on the reverse codegen page's examples, read from
+# their Rust source (head only: `cargo bench -p json-schema-rs-benchmark --features from-rust
+# --bench from_rust`).
+[[bench]]
+name = "from_rust"
+harness = false
+required-features = ["from-rust"]
+
 [lints]
 workspace = true
 
@@ -110,6 +118,13 @@ reverse = [
     "json-schema-rs/chrono",
     "json-schema-rs/uuid",
 ]
+# The `from_rust` bench: the library's run-time reverse codegen from Rust source.
+from-rust = [
+    "dep:json-schema-rs",
+    "dep:json-schema-rs-reverse-core",
+    "json-schema-rs/from-rust",
+    "json-schema-rs-reverse-core/source",
+]
 
 [dependencies]
 serde.workspace = true
@@ -133,5 +148,6 @@ self_cell = { workspace = true, optional = true }
 schemafy_lib = { workspace = true, optional = true }
 jsonschema_code_generator = { workspace = true, optional = true }
 json-schema-rs-macro = { workspace = true, optional = true }
+json-schema-rs-reverse-core = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }

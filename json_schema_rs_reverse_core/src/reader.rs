@@ -16,6 +16,9 @@ use crate::model::{
 };
 use crate::rename_rule::{RenameRule, rename_rule_from_attrs};
 use proc_macro2::TokenStream as TokenStream2;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::{
@@ -348,10 +351,19 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
-/// The arguments of one `#[json_schema(...)]` attribute.
+/// The arguments of one `#[json_schema(...)]` attribute, parsed once per [`read_model`] call
+/// (see [`PARSED`]).
 #[inline]
-fn json_schema_metas(attr: &Attribute) -> SynResult<Punctuated<Meta, Token![,]>> {
-    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+fn json_schema_metas(attr: &Attribute) -> SynResult<Rc<Punctuated<Meta, Token![,]>>> {
+    let key: usize = std::ptr::from_ref(attr) as usize;
+    if let Some(known) = PARSED.with_borrow(|parsed| parsed.json_schema.get(&key).cloned()) {
+        return known;
+    }
+    let metas: SynResult<Rc<Punctuated<Meta, Token![,]>>> = attr
+        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .map(Rc::new);
+    PARSED.with_borrow_mut(|parsed| parsed.json_schema.insert(key, metas.clone()));
+    metas
 }
 
 /// The `key` argument of the `#[json_schema(...)]` attributes in `attrs`, if present (a key
@@ -363,10 +375,10 @@ fn json_schema_arg(attrs: &[Attribute], key: &str) -> SynResult<Option<Meta>> {
             continue;
         }
         if let Some(meta) = json_schema_metas(attr)?
-            .into_iter()
-            .find(|meta: &Meta| meta.path().is_ident(key))
+            .iter()
+            .find(|meta: &&Meta| meta.path().is_ident(key))
         {
-            return Ok(Some(meta));
+            return Ok(Some(meta.clone()));
         }
     }
     Ok(None)
@@ -525,14 +537,14 @@ fn check_attrs(attrs: &[Attribute], position: Position, errors: &mut Option<Erro
         if !attr.path().is_ident("json_schema") {
             continue;
         }
-        let metas: Punctuated<Meta, Token![,]> = match json_schema_metas(attr) {
+        let metas: Rc<Punctuated<Meta, Token![,]>> = match json_schema_metas(attr) {
             Ok(metas) => metas,
             Err(error) => {
                 push_error(errors, error);
                 continue;
             }
         };
-        for meta in &metas {
+        for meta in metas.iter() {
             let Some(key) = meta.path().get_ident() else {
                 push_error(
                     errors,
@@ -708,7 +720,13 @@ fn numeric_literal(expr: &Expr, key: &str) -> SynResult<NumericLiteral> {
 /// `#[json_schema(key = N)]` on a field, exactly as written.
 #[inline]
 fn field_numeric_attr(field: &Field, key: &str) -> SynResult<Option<NumericLiteral>> {
-    json_schema_arg(&field.attrs, key)?
+    numeric_attr(&field.attrs, key)
+}
+
+/// The numeric value of `#[json_schema(key = N)]` in `attrs` (see [`field_numeric_attr`]).
+#[inline]
+fn numeric_attr(attrs: &[Attribute], key: &str) -> SynResult<Option<NumericLiteral>> {
+    json_schema_arg(attrs, key)?
         .map(|meta: Meta| number_value(&meta, key))
         .transpose()
 }
@@ -716,7 +734,13 @@ fn field_numeric_attr(field: &Field, key: &str) -> SynResult<Option<NumericLiter
 /// Extracts an integer value (u64) from `#[json_schema(key = N)]` on a field.
 #[inline]
 fn field_u64_attr(field: &Field, key: &str) -> SynResult<Option<u64>> {
-    json_schema_arg(&field.attrs, key)?
+    u64_attr(&field.attrs, key)
+}
+
+/// The integer value (u64) of `#[json_schema(key = N)]` in `attrs`.
+#[inline]
+fn u64_attr(attrs: &[Attribute], key: &str) -> SynResult<Option<u64>> {
+    json_schema_arg(attrs, key)?
         .map(|meta: Meta| count_value(&meta, key))
         .transpose()
 }
@@ -769,6 +793,7 @@ fn field_default(field: &Field) -> SynResult<Option<DefaultValue>> {
 
 /// One argument of a `#[serde(...)]` attribute: its name and, for the arguments whose string this
 /// derive reads, that string.
+#[derive(Clone)]
 struct SerdeArg {
     name: String,
     value: Option<String>,
@@ -795,8 +820,65 @@ fn serde_string(meta: &syn::meta::ParseNestedMeta, name: &str) -> SynResult<Stri
 /// Each argument whose value this derive reads takes the forms serde takes, and any other form is
 /// an error, never an argument silently without its value. The arguments whose value it does not
 /// use (`bound(...)`, `default = "f"`) are skipped in every form; serde itself validates them.
+///
+/// The reader asks for the same attributes many times (a container's for each variant, a
+/// field's for each argument it reads), so each list is parsed once per [`read_model`] call and
+/// kept in [`PARSED`].
 #[inline]
-fn serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
+fn serde_args(attrs: &[Attribute]) -> SynResult<Rc<[SerdeArg]>> {
+    if !attrs
+        .iter()
+        .any(|attr: &Attribute| attr.path().is_ident("serde"))
+    {
+        return Ok(Rc::from([]));
+    }
+    let key: (usize, usize) = (attrs.as_ptr() as usize, attrs.len());
+    if let Some(known) = PARSED.with_borrow(|parsed| parsed.serde.get(&key).cloned()) {
+        return known;
+    }
+    let args: SynResult<Rc<[SerdeArg]>> = parse_serde_args(attrs).map(Rc::from);
+    PARSED.with_borrow_mut(|parsed| parsed.serde.insert(key, args.clone()));
+    args
+}
+
+/// The attributes the running [`read_model`] call has parsed, by address. The reader asks for
+/// the same attribute many times, and parsing it is most of the reader's time. Every attribute
+/// it reads is the input's own (never a temporary copy, whose address a later one could reuse).
+#[derive(Default)]
+struct Parsed {
+    /// Each `#[serde(...)]` attribute list's arguments, by the list's address and length.
+    serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>>,
+    /// Each `#[json_schema(...)]` attribute's arguments, by the attribute's address.
+    json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>>,
+}
+
+thread_local! {
+    /// The running [`read_model`] call's [`Parsed`]. Its input is borrowed for the whole call,
+    /// so an address names one attribute (list); [`ParsedScope`] empties it when the call starts
+    /// and ends.
+    static PARSED: RefCell<Parsed> = RefCell::new(Parsed::default());
+}
+
+/// Empties [`PARSED`] when created and when dropped (also on a panic), so no entry outlives the
+/// input its address belongs to.
+struct ParsedScope;
+
+impl ParsedScope {
+    fn new() -> Self {
+        PARSED.take();
+        Self
+    }
+}
+
+impl Drop for ParsedScope {
+    fn drop(&mut self) {
+        PARSED.take();
+    }
+}
+
+/// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
+#[inline]
+fn parse_serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
     let mut args: Vec<SerdeArg> = Vec::new();
     for attr in attrs {
         if !attr.path().is_ident("serde") {
@@ -852,9 +934,9 @@ fn serde_args(attrs: &[Attribute]) -> SynResult<Vec<SerdeArg>> {
 #[inline]
 fn serde_str(attrs: &[Attribute], key: &str) -> SynResult<Option<String>> {
     Ok(serde_args(attrs)?
-        .into_iter()
+        .iter()
         .find(|arg| arg.name == key)
-        .and_then(|arg| arg.value))
+        .and_then(|arg| arg.value.clone()))
 }
 
 /// Every other name serde reads the field or variant `name` (as serde names it) by, in order, as
@@ -868,10 +950,10 @@ fn serde_aliases(
 ) -> SynResult<Vec<LitStr>> {
     let mut named: bool = false;
     let mut aliases: Vec<String> = Vec::new();
-    for arg in serde_args(attrs)? {
+    for arg in serde_args(attrs)?.iter() {
         let is_alias: bool =
             arg.name == "alias" || (arg.name == "rename" && std::mem::replace(&mut named, true));
-        if let Some(alias) = arg.value.filter(|_| is_alias)
+        if let Some(alias) = arg.value.clone().filter(|_| is_alias)
             && alias != name
             && !aliases.contains(&alias)
         {
@@ -1380,6 +1462,7 @@ pub fn one_of(names: &[&str]) -> String {
 /// `serde` attribute it cannot read, a shape serde cannot deserialize, or a union.
 #[inline]
 pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
+    let _parsed: ParsedScope = ParsedScope::new();
     check_input_attrs(input)?;
     let crate_path: syn::Path = crate_path(&input.attrs)?;
     let bound: Bound<'_> = read_bound(input)?;
@@ -1507,20 +1590,15 @@ fn read_newtype<'a>(
     container: Container<'a>,
 ) -> SynResult<NewtypeModel<'a>> {
     // The constraint attributes are the container's: read them as a field's.
-    let container_field: Field = Field {
-        attrs: attrs.to_vec(),
-        ..field.clone()
-    };
     let ty: &'a Type = &field.ty;
-    let field: &Field = &container_field;
-    let minimum: Option<NumericLiteral> = field_numeric_attr(field, "minimum")?;
-    let maximum: Option<NumericLiteral> = field_numeric_attr(field, "maximum")?;
-    let exclusive_minimum: Option<NumericLiteral> = field_numeric_attr(field, "exclusive_minimum")?;
-    let exclusive_maximum: Option<NumericLiteral> = field_numeric_attr(field, "exclusive_maximum")?;
-    let multiple_of: Option<NumericLiteral> = field_numeric_attr(field, "multiple_of")?;
-    let min_length: Option<u64> = field_min_length(field)?;
-    let max_length: Option<u64> = field_max_length(field)?;
-    let pattern: Option<String> = field_pattern(field)?;
+    let minimum: Option<NumericLiteral> = numeric_attr(attrs, "minimum")?;
+    let maximum: Option<NumericLiteral> = numeric_attr(attrs, "maximum")?;
+    let exclusive_minimum: Option<NumericLiteral> = numeric_attr(attrs, "exclusive_minimum")?;
+    let exclusive_maximum: Option<NumericLiteral> = numeric_attr(attrs, "exclusive_maximum")?;
+    let multiple_of: Option<NumericLiteral> = numeric_attr(attrs, "multiple_of")?;
+    let min_length: Option<u64> = u64_attr(attrs, "min_length")?;
+    let max_length: Option<u64> = u64_attr(attrs, "max_length")?;
+    let pattern: Option<String> = str_attr(attrs, "pattern")?.map(|lit: LitStr| lit.value());
     Ok(NewtypeModel {
         ty,
         transparent,

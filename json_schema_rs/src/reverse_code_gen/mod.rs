@@ -10,6 +10,8 @@ mod dialect;
 mod draft_03;
 mod dynamic_anchors;
 mod error;
+#[cfg(feature = "from-rust")]
+pub mod from_rust;
 mod generated;
 mod inlined_unknown_keywords;
 pub mod kernels;

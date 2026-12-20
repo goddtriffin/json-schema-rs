@@ -240,8 +240,11 @@ fn container_spec(container: &Container) -> Option<TokenStream2> {
         ("comment", comment),
         ("id", id),
     ]);
+    // With every field set, `..NONE` would be a needless struct update in the user's crate.
+    let rest: Option<TokenStream2> =
+        (fields.len() < 4).then(|| quote! { ..#support::ContainerSpec::NONE });
     Some(quote! {
-        #support::ContainerSpec { #(#fields)* ..#support::ContainerSpec::NONE }
+        #support::ContainerSpec { #(#fields)* #rest }
     })
 }
 
