@@ -419,7 +419,7 @@ fn text_that_does_not_lex_points_at_the_cause() {
             "{text}: {}",
             diagnostic.message
         );
-        assert_eq!(place(&diagnostic).start, start, "{text}");
+        assert_eq!(place(diagnostic).start, start, "{text}");
         assert!(diagnostic.help.is_some());
     }
 }

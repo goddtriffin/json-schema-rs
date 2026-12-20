@@ -707,3 +707,160 @@ fn cfg_removes_items_fields_and_variants() {
     assert!(schema["properties"].get("gone").is_none());
     assert_eq!(schema["properties"]["kept"]["type"], "integer");
 }
+
+#[test]
+fn cfg_predicates_hold_as_with_nothing_set() {
+    let text: &str = "
+        #[derive(ToJsonSchema)]
+        struct A {
+            #[cfg(true)] a: u8,
+            #[cfg(false)] b: u8,
+            #[cfg(not(false))] c: u8,
+            #[cfg(any(test, all(not(unix), true)))] d: u8,
+            #[cfg(all(true, target_os = \"linux\"))] e: u8,
+            #[cfg_attr(false, cfg(true))] f: u8,
+            #[cfg_attr(true, cfg(false))] g: u8,
+        }
+    ";
+    let expected: Value = json!(["a", "c", "d", "f"]);
+    let actual: Value = schema(text)["required"].clone();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cfg_on_modules_consts_uses_aliases_and_functions_picks_the_branch_with_nothing_set() {
+    let text: &str = "
+        #[derive(ToJsonSchema)] struct Root { t: m::T, n: [u8; N], u: U, v: V }
+        #[cfg(feature = \"a\")] mod m { #[derive(ToJsonSchema)] pub struct T { pub a: u8 } }
+        #[cfg(not(feature = \"a\"))] mod m { #[derive(ToJsonSchema)] pub struct T { pub b: String } }
+        #[cfg(feature = \"a\")] const N: usize = 1;
+        #[cfg(not(feature = \"a\"))] const N: usize = 2;
+        #[cfg(feature = \"a\")] use a::X as U;
+        #[cfg(not(feature = \"a\"))] use std::string::String as U;
+        #[cfg(feature = \"a\")] type V = u8;
+        #[cfg(not(feature = \"a\"))] type V = bool;
+    ";
+    let expected: Value = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "t": { "$ref": "#/$defs/T" },
+            "n": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+                   "minItems": 2, "maxItems": 2 },
+            "u": { "type": "string" },
+            "v": { "type": "boolean" },
+        },
+        "required": ["t", "n", "u", "v"],
+        "$defs": {
+            "T": { "type": "object", "properties": { "b": { "type": "string" } },
+                   "required": ["b"] }
+        }
+    });
+    let actual: Value = schema(text);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_module_or_function_a_cfg_removes_has_no_root() {
+    let text: &str = "
+        #[cfg(test)] mod tests { mod inner { #[derive(ToJsonSchema)] struct Fixture { a: u8 } } }
+        #[cfg(test)] fn f() { #[derive(ToJsonSchema)] struct Local { a: u8 } }
+        #[derive(ToJsonSchema)] struct Real { b: u8 }
+    ";
+    let from_rust: FromRust =
+        rust_to_json_schema(&RustSource::new(text), &FromRustOptions::default()).expect("reads");
+    let roots: Vec<&str> = from_rust
+        .roots
+        .iter()
+        .map(|root| root.name.as_str())
+        .collect();
+    assert_eq!((vec!["Real"], "Real"), (roots, from_rust.root.as_str()));
+}
+
+#[test]
+fn attributes_behind_an_inactive_cfg_attr_are_warnings_at_the_cfg_attr() {
+    let text: &str = "
+        #[derive(ToJsonSchema)]
+        struct A {
+            #[cfg_attr(feature = \"serde\", serde(rename = \"userName\", default))]
+            user_name: String,
+            #[cfg_attr(feature = \"x\", doc = \"read by rustdoc only\")]
+            b: u8,
+        }
+        struct Unreached { #[cfg_attr(test, serde(skip))] a: u8 }
+    ";
+    let from_rust: FromRust =
+        rust_to_json_schema(&RustSource::new(text), &FromRustOptions::default()).expect("reads");
+    let expected: Vec<(DiagnosticKind, &str, &str, Option<&str>)> = vec![(
+        DiagnosticKind::InactiveCfgAttr,
+        "#[cfg_attr(feature = \"serde\", serde(rename = \"userName\", default))]",
+        "this attribute applies only under `feature = \"serde\"`, and no `cfg` is set here, so \
+         the schema does not follow it",
+        Some("write what it holds without `cfg_attr` to see its effect"),
+    )];
+    let actual: Vec<(DiagnosticKind, &str, &str, Option<&str>)> = from_rust
+        .warnings
+        .iter()
+        .map(|warning: &SourceDiagnostic| {
+            let span: &SourceSpan = warning.span.as_ref().expect("a place in the text");
+            (
+                warning.kind,
+                &text[span.bytes.clone()],
+                warning.message.as_str(),
+                warning.help.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+    let schema: Value = from_rust.result.expect("generates").to_value();
+    assert_eq!(json!(["user_name", "b"]), schema["required"]);
+}
+
+#[test]
+fn a_derive_behind_an_inactive_cfg_attr_is_at_the_cfg_attr() {
+    let hidden: &str = "#[cfg_attr(feature = \"schema\", derive(Debug, ToJsonSchema))]";
+    let alone: String = format!("{hidden} struct A {{ a: u8 }}");
+    let used: String = format!("#[derive(ToJsonSchema)] struct B {{ a: A }} {alone}");
+    for text in [alone, used] {
+        let diagnostics: Vec<SourceDiagnostic> = diagnostics_of(&text, None);
+        let expected: Vec<(DiagnosticKind, &str, &str)> = vec![(
+            DiagnosticKind::InactiveCfgAttr,
+            hidden,
+            "`A` derives `ToJsonSchema` only under `feature = \"schema\"`, and no `cfg` is set \
+             here",
+        )];
+        let actual: Vec<(DiagnosticKind, &str, &str)> = diagnostics
+            .iter()
+            .map(|diagnostic: &SourceDiagnostic| {
+                let span: &SourceSpan = diagnostic.span.as_ref().expect("a place in the text");
+                (
+                    diagnostic.kind,
+                    &text[span.bytes.clone()],
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+}
+
+#[test]
+fn a_macro_in_a_function_body_declares_nothing() {
+    let text: &str = "
+        fn helper() {
+            make_types! { #[derive(ToJsonSchema)] struct Hidden { secret: u8 } }
+            macro_rules! make { () => { #[derive(ToJsonSchema)] struct Made { secret: u8 } } }
+        }
+        #[derive(ToJsonSchema)] struct Real { b: u8 }
+    ";
+    assert_eq!(json!(["b"]), schema(text)["required"]);
+}
+
+#[test]
+fn the_default_root_is_a_type_a_path_names() {
+    let text: &str = "
+        fn helper() { #[derive(ToJsonSchema)] struct Local { secret: u8 } }
+        #[derive(ToJsonSchema)] struct Real { b: u8 }
+    ";
+    assert_eq!(json!(["b"]), schema(text)["required"]);
+}

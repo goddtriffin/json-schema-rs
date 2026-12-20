@@ -7,7 +7,8 @@
 //! blocks (a module scope) and `fn` bodies (a function scope, as `std::any::type_name` prints
 //! it), and records `use` trees, `type` aliases, `impl ToJsonSchema for ..` heads and `const`s
 //! with their scopes. Function bodies, `impl` blocks and expressions are never parsed; items
-//! inside `impl` blocks, closures, nested blocks and macro calls are not seen.
+//! inside `impl` blocks, closures and macro calls are not seen. `cfg` and `cfg_attr` are recorded,
+//! not read.
 //!
 //! Positions come from `proc-macro2`'s fallback lexer with `span-locations` (this feature turns
 //! it on; the derive's own dependency edge never does). That lexer keeps every lexed text in a
@@ -16,13 +17,18 @@
 //! earlier on the thread is dead after a scan, so read positions ([`SourceFile::diagnostic`])
 //! before the next scan on the same thread.
 
+use crate::depth::{SYNTAX_NESTING_LIMIT, too_deep};
 use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::str::Utf8Error;
+use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
-use syn::{Attribute, DeriveInput, ItemImpl, ItemType, ItemUse, Lit, Path, Token, UseTree};
+use syn::{
+    Attribute, DeriveInput, ItemImpl, ItemType, ItemUse, Lit, Meta, Path, PathSegment, Token,
+    UseTree,
+};
 
 /// The byte order mark a text may start with; positions are reported as if it were absent,
 /// as editors count them, but byte ranges index the text as given.
@@ -69,7 +75,7 @@ pub enum DiagnosticKind {
     ConstExpr,
     /// A generic root type without type arguments.
     GenericRoot,
-    /// Generic instantiation nested past rustc's recursion limit.
+    /// Text, types or generic instantiation nested too deep to read.
     RecursionLimit,
     /// A `serde` or `json_schema` attribute that is valid Rust but not one the derive accepts (an
     /// unknown key, a value of the wrong type, two keys that contradict).
@@ -94,7 +100,7 @@ pub struct SourceSpan {
 
 /// A problem with the scanned text, or with what was asked of it: WHAT and WHY in `message`, how
 /// to fix it in `help`, and exactly WHERE in `span`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceDiagnostic {
     /// What kind of problem this is.
     pub kind: DiagnosticKind,
@@ -156,7 +162,7 @@ pub enum ScopeKind {
 }
 
 /// A module, a function body or the file itself.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Scope {
     /// The scope this one is in (`None` for the root).
     pub parent: Option<ScopeId>,
@@ -164,6 +170,11 @@ pub struct Scope {
     pub kind: ScopeKind,
     /// The module's or function's name (`None` for the root and blocks).
     pub name: Option<Ident>,
+    /// Its `cfg` and `cfg_attr` attributes.
+    pub cfgs: Vec<Attribute>,
+    /// Whether a `cfg` leaves it out, with everything in it. The scanner reads no `cfg`, so it is
+    /// false until the caller sets it.
+    pub removed: bool,
 }
 
 /// A `struct`, `enum` or `union`.
@@ -205,7 +216,7 @@ pub enum UseTarget {
 }
 
 /// One path of a `use` item (a `use` with braces yields one per leaf).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UseEntry {
     /// Where the `use` is.
     pub scope: ScopeId,
@@ -216,6 +227,8 @@ pub struct UseEntry {
     pub prefix: Vec<Ident>,
     /// What it imports.
     pub target: UseTarget,
+    /// The `cfg` and `cfg_attr` attributes of the `use`.
+    pub cfgs: Vec<Attribute>,
 }
 
 /// Which of the library's traits an `impl` head implements.
@@ -235,12 +248,13 @@ pub struct ImplHead {
     pub scope: ScopeId,
     /// The trait.
     pub trait_: ImplTrait,
-    /// The head, parsed with an empty body (the body is never read).
+    /// The head, parsed with an empty body (the body is never read) and no attributes but `cfg`
+    /// and `cfg_attr`.
     pub item: ItemImpl,
 }
 
 /// `const NAME: Type = value;`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConstItem {
     /// Where it is declared.
     pub scope: ScopeId,
@@ -248,6 +262,8 @@ pub struct ConstItem {
     pub ident: Ident,
     /// The value, when it is an integer literal (`3`, `3usize`, `0x10`).
     pub value: Option<u128>,
+    /// Its `cfg` and `cfg_attr` attributes.
+    pub cfgs: Vec<Attribute>,
 }
 
 /// A scanned text: its items, scopes and imports, in source order, and the problems found.
@@ -280,6 +296,8 @@ impl SourceFile {
                 parent: None,
                 kind: ScopeKind::Root,
                 name: None,
+                cfgs: Vec::new(),
+                removed: false,
             }],
             items: Vec::new(),
             aliases: Vec::new(),
@@ -613,22 +631,46 @@ fn attributes_start(tokens: &[TokenTree], keyword: usize) -> usize {
     start
 }
 
+/// Whether the `{ .. }` group at `at` is the body of a macro call (`name! { .. }`) or definition
+/// (`macro_rules! name { .. }`): its tokens are the macro's, not items of the file.
+fn is_macro_body(tokens: &[TokenTree], at: usize) -> bool {
+    let before = |count: usize| {
+        at.checked_sub(count)
+            .and_then(|index: usize| tokens.get(index))
+    };
+    is_punct(before(1), '!') || is_punct(before(2), '!') && is_ident(before(3), "macro_rules")
+}
+
+/// Whether `token` is the `[..]` of a `#[cfg(..)]` or `#[cfg_attr(..)]`.
+fn is_cfg(token: &TokenTree) -> bool {
+    let TokenTree::Group(group) = token else {
+        return false;
+    };
+    let first: Option<TokenTree> = group.stream().into_iter().next();
+    is_ident(first.as_ref(), "cfg") || is_ident(first.as_ref(), "cfg_attr")
+}
+
 /// Whether `attrs` derive `ToJsonSchema` (any path ending in it, as the derive's golden counts).
 #[must_use]
 pub fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
     attrs
         .iter()
-        .filter(|attr: &&Attribute| attr.path().is_ident("derive"))
-        .any(|attr: &Attribute| {
-            attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
-                .is_ok_and(|paths: Punctuated<Path, Token![,]>| {
-                    paths.iter().any(|path: &Path| {
-                        path.segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == "ToJsonSchema")
-                    })
-                })
-        })
+        .any(|attr: &Attribute| derive_lists_to_json_schema(&attr.meta))
+}
+
+/// Whether `meta` is a `derive` that lists `ToJsonSchema`.
+#[must_use]
+pub fn derive_lists_to_json_schema(meta: &Meta) -> bool {
+    meta.path().is_ident("derive")
+        && matches!(meta, Meta::List(list) if list
+        .parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
+        .is_ok_and(|paths: Punctuated<Path, Token![,]>| {
+            paths.iter().any(|path: &Path| {
+                path.segments
+                    .last()
+                    .is_some_and(|segment: &PathSegment| segment.ident == "ToJsonSchema")
+            })
+        }))
 }
 
 /// The walk over one file's token trees.
@@ -743,6 +785,69 @@ impl Scanner<'_> {
         }
     }
 
+    /// Whether the tokens `range` of `frame` (`what`) nest few enough levels to be parsed. Reports
+    /// the first one too deep.
+    fn shallow(&mut self, frame: &Frame, range: Range<usize>, what: &str, path: bool) -> bool {
+        let Some(span) = too_deep(&frame.tokens[range], path) else {
+            return true;
+        };
+        let diagnostic: SourceDiagnostic = self.file.diagnostic(
+            DiagnosticKind::RecursionLimit,
+            span,
+            format!(
+                "{what} is not read: it nests more than {SYNTAX_NESTING_LIMIT} levels deep here \
+                 (brackets, generic arguments and operators in a row each count)"
+            ),
+            Some("give the inner part its own name, as a struct or a `type`".to_owned()),
+        );
+        self.file.diagnostics.push(diagnostic);
+        false
+    }
+
+    /// The `cfg` and `cfg_attr` attributes of the item or block at `at` of `frame`.
+    fn cfgs(&mut self, frame: &Frame, at: usize) -> Vec<Attribute> {
+        // `async`, `unsafe`, `extern "C"` and the like stand between the attributes and `fn`.
+        let mut keyword: usize = at;
+        while let Some(before) = keyword.checked_sub(1) {
+            let qualifies: bool = match &frame.tokens[before] {
+                TokenTree::Ident(ident) => {
+                    ["async", "const", "default", "extern", "safe", "unsafe"]
+                        .iter()
+                        .any(|word: &&str| ident == word)
+                }
+                TokenTree::Literal(_) => {
+                    before > 0 && is_ident(frame.tokens.get(before - 1), "extern")
+                }
+                _ => false,
+            };
+            if !qualifies {
+                break;
+            }
+            keyword = before;
+        }
+        let mut cfgs: Vec<Attribute> = Vec::new();
+        let start: usize = attributes_start(&frame.tokens, keyword);
+        for pound in (start..keyword).step_by(2) {
+            if !is_punct(frame.tokens.get(pound), '#') {
+                break;
+            }
+            if !is_cfg(&frame.tokens[pound + 1])
+                || !self.shallow(frame, pound..pound + 2, "this attribute", false)
+            {
+                continue;
+            }
+            let tokens: TokenStream = frame.tokens[pound..pound + 2].iter().cloned().collect();
+            match Attribute::parse_outer.parse2(tokens) {
+                Ok(attributes) => cfgs.extend(attributes),
+                Err(error) => {
+                    let last: Span = frame.tokens[pound + 1].span();
+                    self.syntax_errors(error, "this attribute", last);
+                }
+            }
+        }
+        cfgs
+    }
+
     /// `what` for an item named `name`: "struct `Name`".
     fn describe(keyword: &str, name: Option<&Ident>) -> String {
         let mut what: String = keyword.to_owned();
@@ -777,8 +882,12 @@ impl Scanner<'_> {
         };
         let name: Option<Ident> = Self::name_at(frame, at + 1);
         let last: Span = Self::last_span(frame, end);
-        let stream: TokenStream = Self::take(frame, start..end);
         frame.at = end;
+        let what: String = Self::describe(keyword, name.as_ref());
+        if !self.shallow(frame, start..end, &what, false) {
+            return;
+        }
+        let stream: TokenStream = Self::take(frame, start..end);
         match syn::parse2::<DeriveInput>(stream) {
             Ok(input) => {
                 let derives: bool = derives_to_json_schema(&input.attrs);
@@ -788,14 +897,18 @@ impl Scanner<'_> {
                     derives,
                 });
             }
-            Err(error) => {
-                self.syntax_errors(error, &Self::describe(keyword, name.as_ref()), last);
-            }
+            Err(error) => self.syntax_errors(error, &what, last),
         }
     }
 
     /// Adds a scope named `name` inside `parent`.
-    fn new_scope(&mut self, parent: ScopeId, kind: ScopeKind, name: &TokenTree) -> ScopeId {
+    fn new_scope(
+        &mut self,
+        parent: ScopeId,
+        kind: ScopeKind,
+        name: &TokenTree,
+        cfgs: Vec<Attribute>,
+    ) -> ScopeId {
         let id: ScopeId = ScopeId(self.file.scopes.len());
         let TokenTree::Ident(name) = name else {
             unreachable!("scopes are named by identifiers")
@@ -804,6 +917,8 @@ impl Scanner<'_> {
             parent: Some(parent),
             kind,
             name: Some(name.clone()),
+            cfgs,
+            removed: false,
         });
         id
     }
@@ -823,7 +938,7 @@ impl Scanner<'_> {
     }
 
     /// The `{ .. }` group at `frame.at`: walked as a block scope when `frame` is a function
-    /// body or a block in one and the group is not a closure's or `async` block's body.
+    /// body or a block in one and the group is not a closure's, `async` block's or macro's body.
     fn block(&mut self, frame: &mut Frame) -> Option<Frame> {
         let at: usize = frame.at;
         frame.at += 1;
@@ -837,14 +952,18 @@ impl Scanner<'_> {
             || is_punct(previous, '|')
             || is_ident(previous, "move")
             || is_ident(previous, "async")
+            || is_macro_body(&frame.tokens, at)
         {
             return None;
         }
+        let cfgs: Vec<Attribute> = self.cfgs(frame, at);
         let id: ScopeId = ScopeId(self.file.scopes.len());
         self.file.scopes.push(Scope {
             parent: Some(frame.scope),
             kind: ScopeKind::Block,
             name: None,
+            cfgs,
+            removed: false,
         });
         Some(Self::body_frame(frame, at, id))
     }
@@ -853,10 +972,12 @@ impl Scanner<'_> {
     fn module(&mut self, frame: &mut Frame) -> Option<Frame> {
         let at: usize = frame.at;
         let inline: bool = is_brace(frame.tokens.get(at + 2));
+        let cfgs: Vec<Attribute> = self.cfgs(frame, at);
         let scope: ScopeId = self.new_scope(
             frame.scope,
             ScopeKind::Module { inline },
             &frame.tokens[at + 1],
+            cfgs,
         );
         if inline {
             frame.at = at + 3;
@@ -872,8 +993,13 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         match item_end(&frame.tokens, at + 2, Stop::Loose, true) {
             End::Brace(body) => {
-                let scope: ScopeId =
-                    self.new_scope(frame.scope, ScopeKind::Function, &frame.tokens[at + 1]);
+                let cfgs: Vec<Attribute> = self.cfgs(frame, at);
+                let scope: ScopeId = self.new_scope(
+                    frame.scope,
+                    ScopeKind::Function,
+                    &frame.tokens[at + 1],
+                    cfgs,
+                );
                 frame.at = body + 1;
                 Some(Self::body_frame(frame, body, scope))
             }
@@ -889,10 +1015,15 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let end: usize = item_end(&frame.tokens, at + 1, Stop::Loose, false).after();
         let last: Span = Self::last_span(frame, end);
-        let stream: TokenStream = Self::take(frame, at..end);
         frame.at = end;
+        if !self.shallow(frame, at..end, "this `use`", true) {
+            return;
+        }
+        let cfgs: Vec<Attribute> = self.cfgs(frame, at);
+        let stream: TokenStream = Self::take(frame, at..end);
         match syn::parse2::<ItemUse>(stream) {
             Ok(item) => {
+                let first: usize = self.file.uses.len();
                 let mut prefix: Vec<Ident> = Vec::new();
                 self.use_tree(
                     &item.tree,
@@ -900,6 +1031,11 @@ impl Scanner<'_> {
                     frame.scope,
                     item.leading_colon.is_some(),
                 );
+                if !cfgs.is_empty() {
+                    for entry in &mut self.file.uses[first..] {
+                        entry.cfgs.clone_from(&cfgs);
+                    }
+                }
             }
             Err(error) => self.syntax_errors(error, "this `use`", last),
         }
@@ -934,6 +1070,7 @@ impl Scanner<'_> {
                     target: UseTarget::Glob {
                         span: glob.star_token.span,
                     },
+                    cfgs: Vec::new(),
                 });
                 return;
             }
@@ -953,6 +1090,7 @@ impl Scanner<'_> {
                 name,
                 rename: rename.cloned(),
             },
+            cfgs: Vec::new(),
         });
     }
 
@@ -963,16 +1101,18 @@ impl Scanner<'_> {
         let end: usize = item_end(&frame.tokens, at + 2, Stop::Loose, false).after();
         let name: Option<Ident> = Self::name_at(frame, at + 1);
         let last: Span = Self::last_span(frame, end);
-        let stream: TokenStream = Self::take(frame, start..end);
         frame.at = end;
+        let what: String = Self::describe("type alias", name.as_ref());
+        if !self.shallow(frame, start..end, &what, false) {
+            return;
+        }
+        let stream: TokenStream = Self::take(frame, start..end);
         match syn::parse2::<ItemType>(stream) {
             Ok(item) => self.file.aliases.push(TypeAlias {
                 scope: frame.scope,
                 item,
             }),
-            Err(error) => {
-                self.syntax_errors(error, &Self::describe("type alias", name.as_ref()), last);
-            }
+            Err(error) => self.syntax_errors(error, &what, last),
         }
     }
 
@@ -989,17 +1129,24 @@ impl Scanner<'_> {
             return;
         };
         let last: Span = frame.tokens[body].span();
+        if !self.shallow(frame, at..body, "this `impl` header", false) {
+            return;
+        }
+        let cfgs: Vec<Attribute> = self.cfgs(frame, at);
         let mut stream: TokenStream = Self::take(frame, at..body);
         stream.extend([TokenTree::Group(Group::new(
             Delimiter::Brace,
             TokenStream::new(),
         ))]);
         match syn::parse2::<ItemImpl>(stream) {
-            Ok(item) => self.file.impls.push(ImplHead {
-                scope: frame.scope,
-                trait_,
-                item,
-            }),
+            Ok(mut item) => {
+                item.attrs = cfgs;
+                self.file.impls.push(ImplHead {
+                    scope: frame.scope,
+                    trait_,
+                    item,
+                });
+            }
             Err(error) => self.syntax_errors(error, "this `impl` header", last),
         }
     }
@@ -1026,10 +1173,13 @@ impl Scanner<'_> {
             }
             _ => None,
         };
+        let ident: Ident = ident.clone();
+        let cfgs: Vec<Attribute> = self.cfgs(frame, at);
         self.file.consts.push(ConstItem {
             scope: frame.scope,
-            ident: ident.clone(),
+            ident,
             value,
+            cfgs,
         });
     }
 }
@@ -1304,9 +1454,12 @@ fn lex_diagnostic(text: &str, bom: usize, fallback: Span) -> SourceDiagnostic {
             "add the closing `*/`".to_owned(),
         ),
         None => {
-            let bytes: Range<usize> = fallback.byte_range();
+            // The whole character the lexer stopped at: an editor selects it, and a position is
+            // read only between characters.
+            let start: usize = text.floor_char_boundary(fallback.byte_range().start);
+            let end: usize = text.ceil_char_boundary(start + 1);
             (
-                bytes.start..bytes.end.max(bytes.start + 1).min(text.len()),
+                start..end,
                 "this is not a Rust token, so the text cannot be split into items".to_owned(),
                 "fix or delete it".to_owned(),
             )

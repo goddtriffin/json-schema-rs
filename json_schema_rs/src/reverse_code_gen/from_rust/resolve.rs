@@ -6,6 +6,8 @@
 //! What only compiled code can see (a hand-written impl, a `schema_with` function, a type from
 //! another file) is a [`SourceDiagnostic`] at the span that names it.
 
+use super::RootCandidate;
+use super::cfg::{Dropped, Inactive};
 use super::generate::{
     Def, DefBody, Graph, Kind, LClosure, LContainer, LDefault, LEnum, LField, LKeys, LNewtype,
     LObject, LReads, LReadsAbsent, LRequired, LShape, LValue, LVariant, Node, NodeId,
@@ -30,7 +32,7 @@ use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
 use serde_json::{Map, Number, Value};
 use std::cell::OnceCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use syn::spanned::Spanned;
 use syn::{Expr, GenericArgument, GenericParam, Lit, PathArguments, Type, TypePath};
 
@@ -133,11 +135,32 @@ struct Params<'a> {
 /// item without parameters).
 type BoundParams = (Vec<(String, Arg)>, Option<String>);
 
+/// What [`Lowerer::finish`] gives.
+pub(super) struct Lowered {
+    pub(super) graph: Graph,
+    pub(super) diagnostics: Vec<SourceDiagnostic>,
+    pub(super) warnings: Vec<SourceDiagnostic>,
+}
+
+/// `diagnostics` without repeats, sorted by position.
+fn each_once(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
+    if diagnostics.len() > 1 {
+        let mut seen: HashSet<SourceDiagnostic> = HashSet::with_capacity(diagnostics.len());
+        diagnostics.retain(|diagnostic: &SourceDiagnostic| seen.insert(diagnostic.clone()));
+        super::sort_by_position(&mut diagnostics);
+    }
+    diagnostics
+}
+
 /// Lowers the file's types into a [`Graph`].
 pub(super) struct Lowerer<'f, 'm> {
     file: &'f SourceFile,
     module_path: &'f str,
     models: &'m Models<'f>,
+    /// The `cfg_attr`s a build with no cfg set leaves out.
+    dropped: &'m Dropped,
+    /// The types that can be the root, for the help of a root that is none of them.
+    roots: &'m [RootCandidate],
     graph: Graph,
     cache: HashMap<String, NodeId>,
     queue: VecDeque<Pending>,
@@ -145,6 +168,8 @@ pub(super) struct Lowerer<'f, 'm> {
     /// schema (a hasher, a `PhantomData` marker), which is wrong only where a schema is read.
     deferred: HashMap<NodeId, Vec<SourceDiagnostic>>,
     diagnostics: Vec<SourceDiagnostic>,
+    /// What the schema leaves out because of `cfg`.
+    warnings: Vec<SourceDiagnostic>,
     /// The instantiation depth of the body being lowered.
     depth: usize,
     /// The span every diagnostic takes, for a type parsed from an attribute's string.
@@ -162,16 +187,25 @@ pub(super) struct Lowerer<'f, 'm> {
 
 impl<'f, 'm> Lowerer<'f, 'm> {
     /// A lowerer of `file`, whose root is the module `module_path`.
-    pub(super) fn new(file: &'f SourceFile, module_path: &'f str, models: &'m Models<'f>) -> Self {
+    pub(super) fn new(
+        file: &'f SourceFile,
+        module_path: &'f str,
+        models: &'m Models<'f>,
+        dropped: &'m Dropped,
+        roots: &'m [RootCandidate],
+    ) -> Self {
         Self {
             file,
             module_path,
             models,
+            dropped,
+            roots,
             graph: Graph::default(),
             cache: HashMap::new(),
             queue: VecDeque::new(),
             deferred: HashMap::new(),
             diagnostics: Vec::new(),
+            warnings: Vec::new(),
             depth: 0,
             at: None,
             foreign: false,
@@ -249,20 +283,17 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         self.diagnostics.push(diagnostic);
     }
 
-    /// Lowers every derived type reached, and gives the graph and the diagnostics (sorted by
-    /// position, each once).
-    pub(super) fn finish(mut self) -> (Graph, Vec<SourceDiagnostic>) {
+    /// Lowers every derived type reached, and gives the graph, the diagnostics and the warnings
+    /// (each sorted by position, each once).
+    pub(super) fn finish(mut self) -> Lowered {
         while let Some(pending) = self.queue.pop_front() {
             self.lower_body(&pending);
         }
-        let mut diagnostics: Vec<SourceDiagnostic> = Vec::with_capacity(self.diagnostics.len());
-        for diagnostic in self.diagnostics {
-            if !diagnostics.contains(&diagnostic) {
-                diagnostics.push(diagnostic);
-            }
+        Lowered {
+            graph: self.graph,
+            diagnostics: each_once(self.diagnostics),
+            warnings: each_once(self.warnings),
         }
-        super::sort_by_position(&mut diagnostics);
-        (self.graph, diagnostics)
     }
 
     // ---------------------------------------------------------------- nodes and diagnostics
@@ -684,6 +715,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         }
         if let Some(module) = file.scopes.iter().position(|child| {
             child.parent == Some(scope)
+                && !child.removed
                 && matches!(child.kind, ScopeKind::Module { .. })
                 && child.name.as_ref().is_some_and(|child| child == name)
         }) {
@@ -1399,7 +1431,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let source = &file.items[item];
         let ident: &syn::Ident = &source.input.ident;
         if !source.derives {
-            return self.not_derived(ident, span);
+            return self.not_derived(item, span);
         }
         let Some((params, rendered)) = self.bind_params(
             Params {
@@ -1464,7 +1496,13 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     }
 
     /// Reports an item of the file that has no derived `ToJsonSchema`.
-    fn not_derived(&mut self, ident: &syn::Ident, span: Span) -> NodeId {
+    fn not_derived(&mut self, item: usize, span: Span) -> NodeId {
+        let ident: &'f syn::Ident = &self.file.items[item].input.ident;
+        if let Some(inactive) = self.inactive_derive(item) {
+            let diagnostic: SourceDiagnostic = self.inactive_derive_diagnostic(ident, inactive);
+            self.diagnostics.push(diagnostic);
+            return self.placeholder();
+        }
         let hand_written: bool = self.file.impls.iter().any(|head| {
             head.trait_ == ImplTrait::ToJsonSchema
                 && matches!(
@@ -1488,6 +1526,83 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             format!("`{ident}` does not derive `ToJsonSchema`"),
             Some("add `ToJsonSchema` to its `#[derive(...)]`"),
         )
+    }
+
+    /// The dropped `cfg_attr` that holds the derive of `item`.
+    fn inactive_derive(&self, item: usize) -> Option<&'m Inactive> {
+        let dropped: &'m Dropped = self.dropped;
+        dropped
+            .get(&item)?
+            .iter()
+            .find(|inactive: &&Inactive| inactive.derives)
+    }
+
+    /// The diagnostic of the type `ident`, whose derive is in `inactive`, at that attribute.
+    fn inactive_derive_diagnostic(
+        &self,
+        ident: &syn::Ident,
+        inactive: &Inactive,
+    ) -> SourceDiagnostic {
+        self.file.diagnostic(
+            DiagnosticKind::InactiveCfgAttr,
+            inactive.span,
+            format!(
+                "`{ident}` derives `ToJsonSchema` only under `{}`, and no `cfg` is set here",
+                inactive.condition
+            ),
+            Some("write the derive without `cfg_attr` to see the schema here".to_owned()),
+        )
+    }
+
+    /// Reports a file without a root: the first derive a `cfg_attr` hides, else that there is
+    /// none.
+    pub(super) fn report_no_root(&mut self) {
+        // What could not be read may be the type that derives it.
+        if !self.file.diagnostics.is_empty() {
+            return;
+        }
+        let hidden: Option<(usize, &Inactive)> = (0..self.file.items.len())
+            .find_map(|item: usize| Some((item, self.inactive_derive(item)?)));
+        if let Some((item, inactive)) = hidden {
+            let diagnostic: SourceDiagnostic =
+                self.inactive_derive_diagnostic(&self.file.items[item].input.ident, inactive);
+            self.diagnostics.push(diagnostic);
+            return;
+        }
+        let help: &str = if self.roots.is_empty() {
+            "add `#[derive(ToJsonSchema)]` to a struct or enum, or `type Root = ...;`"
+        } else {
+            "every type that derives it is generic: add `type Root = ...;` with type arguments"
+        };
+        let message: &str = if self.roots.is_empty() {
+            "no type derives `ToJsonSchema`, so there is no root"
+        } else {
+            "no type can be the root by itself"
+        };
+        self.report_without_place(
+            DiagnosticKind::NoDerive,
+            message.to_owned(),
+            Some(help.to_owned()),
+        );
+    }
+
+    /// Warns of the `cfg_attr`s on and in `item` that hold attributes its schema would follow.
+    fn warn_inactive(&mut self, item: usize) {
+        let dropped: &'m Dropped = self.dropped;
+        for inactive in dropped.get(&item).into_iter().flatten() {
+            if inactive.describes {
+                self.warnings.push(self.file.diagnostic(
+                    DiagnosticKind::InactiveCfgAttr,
+                    inactive.span,
+                    format!(
+                        "this attribute applies only under `{}`, and no `cfg` is set here, so \
+                         the schema does not follow it",
+                        inactive.condition
+                    ),
+                    Some("write what it holds without `cfg_attr` to see its effect".to_owned()),
+                ));
+            }
+        }
     }
 
     /// `module_path::scope::Name` as `type_name` prints an item of `scope`.
@@ -1541,6 +1656,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let models: &'m Models<'f> = self.models;
         let cell: &'m OnceCell<Option<TypeModel<'f>>> = &models[item];
         if cell.get().is_none() {
+            self.warn_inactive(item);
             let file: &'f SourceFile = self.file;
             let model: Option<TypeModel<'f>> = match read_model(&file.items[item].input) {
                 Ok(model) => Some(model),

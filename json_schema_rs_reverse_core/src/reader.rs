@@ -8,6 +8,7 @@
 //! reader lived in the macro: compiled here instead, the derive's expansion ran about 7% slower
 //! (`make benchmark_reverse`).
 
+use crate::depth::{check_text, parse_text};
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel, Positional,
@@ -1214,7 +1215,7 @@ pub fn crate_path(attrs: &[Attribute]) -> SynResult<syn::Path> {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
                 let value: LitStr = meta.value()?.parse()?;
-                found = Some(value.parse().map_err(|_| {
+                found = Some(parse_text::<syn::Path>(&value.value()).map_err(|_| {
                     Error::new(
                         value.span(),
                         format!("`{}` is not a Rust path", value.value()),
@@ -1280,7 +1281,7 @@ fn struct_taken_keys<'a>(
 fn forwarded_type(name: &Ident, attrs: &[Attribute]) -> SynResult<Option<Type>> {
     for key in ["from", "try_from"] {
         if let Some(path) = serde_str(attrs, key)? {
-            let ty: Type = syn::parse_str(&path).map_err(|error: Error| {
+            let ty: Type = parse_text(&path).map_err(|error: Error| {
                 Error::new_spanned(name, format!("serde({key} = \"{path}\"): {error}"))
             })?;
             return Ok(Some(ty));
@@ -1361,7 +1362,7 @@ fn serde_reads_transparent(field: &Field) -> SynResult<bool> {
 /// The type named by a field's `#[json_schema(with = "Type")]`.
 #[inline]
 fn parse_with(field: &Field, with: &str) -> SynResult<Type> {
-    syn::parse_str(with).map_err(|error: Error| {
+    parse_text(with).map_err(|error: Error| {
         Error::new_spanned(field, format!("json_schema(with = \"{with}\"): {error}"))
     })
 }
@@ -1509,8 +1510,10 @@ pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
 fn read_bound(input: &DeriveInput) -> SynResult<Bound<'_>> {
     Ok(match str_attr(&input.attrs, "bound")? {
         Some(bound) => Bound::Explicit(
-            bound
-                .parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
+            check_text(&bound.value())
+                .and_then(|()| {
+                    bound.parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)
+                })
                 .map_err(|error: Error| {
                     Error::new(
                         bound.span(),
@@ -1763,7 +1766,7 @@ fn read_field(
     let positional: Positional =
         positional_spec(field, strip_option && own_schema, container_default)?;
     let schema: SchemaOf<'_> = if let Some(path) = schema_with {
-        let path: syn::ExprPath = syn::parse_str(&path).map_err(|error: Error| {
+        let path: syn::ExprPath = parse_text(&path).map_err(|error: Error| {
             Error::new_spanned(
                 field,
                 format!("json_schema(schema_with = \"{path}\"): {error}"),
