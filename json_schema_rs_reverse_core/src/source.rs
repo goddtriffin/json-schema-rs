@@ -18,7 +18,7 @@
 //! before the next scan on the same thread.
 
 use crate::depth::{SYNTAX_NESTING_LIMIT, too_deep};
-use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -481,7 +481,11 @@ pub fn scan(text: &str) -> SourceFile {
     let body: &str = &text[bom..];
     let mut file: SourceFile = SourceFile::new(bom, next_generation());
     match body.parse::<TokenStream>() {
-        Ok(stream) => Scanner { file: &mut file }.run(stream),
+        Ok(stream) => Scanner {
+            file: &mut file,
+            carriage_returns: body.contains("\r\n"),
+        }
+        .run(stream),
         Err(error) => {
             let diagnostic: SourceDiagnostic = lex_diagnostic(body, bom, error.span());
             file.diagnostics.push(diagnostic);
@@ -674,6 +678,8 @@ fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
 struct Scanner<'f> {
     /// The result being filled.
     file: &'f mut SourceFile,
+    /// Whether a line of the text ends with `\r\n`.
+    carriage_returns: bool,
 }
 
 impl Scanner<'_> {
@@ -753,12 +759,17 @@ impl Scanner<'_> {
         }
     }
 
-    /// Takes the tokens `range` out of `frame` (leaving placeholders) as a stream.
-    fn take(frame: &mut Frame, range: Range<usize>) -> TokenStream {
-        frame.tokens[range]
+    /// Takes the tokens `range` out of `frame` (leaving placeholders) as a stream, with the line
+    /// ends of its literals as rustc reads them.
+    fn take(&self, frame: &mut Frame, range: Range<usize>) -> TokenStream {
+        let tokens = frame.tokens[range]
             .iter_mut()
-            .map(|token: &mut TokenTree| std::mem::replace(token, placeholder()))
-            .collect()
+            .map(|token: &mut TokenTree| std::mem::replace(token, placeholder()));
+        if self.carriage_returns {
+            tokens.map(without_carriage_returns).collect()
+        } else {
+            tokens.collect()
+        }
     }
 
     /// The span to report a syn error at: its own, or (for "unexpected end of input", which has
@@ -884,7 +895,7 @@ impl Scanner<'_> {
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
-        let stream: TokenStream = Self::take(frame, start..end);
+        let stream: TokenStream = self.take(frame, start..end);
         match syn::parse2::<DeriveInput>(stream) {
             Ok(input) => {
                 let derives: bool = derives_to_json_schema(&input.attrs);
@@ -1017,7 +1028,7 @@ impl Scanner<'_> {
             return;
         }
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
-        let stream: TokenStream = Self::take(frame, at..end);
+        let stream: TokenStream = self.take(frame, at..end);
         match syn::parse2::<ItemUse>(stream) {
             Ok(item) => {
                 let first: usize = self.file.uses.len();
@@ -1103,7 +1114,7 @@ impl Scanner<'_> {
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
-        let stream: TokenStream = Self::take(frame, start..end);
+        let stream: TokenStream = self.take(frame, start..end);
         match syn::parse2::<ItemType>(stream) {
             Ok(item) => self.file.aliases.push(TypeAlias {
                 scope: frame.scope,
@@ -1130,7 +1141,7 @@ impl Scanner<'_> {
             return;
         }
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
-        let mut stream: TokenStream = Self::take(frame, at..body);
+        let mut stream: TokenStream = self.take(frame, at..body);
         stream.extend([TokenTree::Group(Group::new(
             Delimiter::Brace,
             TokenStream::new(),
@@ -1178,6 +1189,53 @@ impl Scanner<'_> {
             value,
             cfgs,
         });
+    }
+}
+
+/// `token` with `\n` for the `\r\n` line ends of its raw strings and block doc comments, which
+/// rustc replaces before it lexes (`proc-macro2` keeps them, and `syn` reads the other literals
+/// as rustc does). The text is not replaced first, as every position would move. Called on
+/// tokens [`Scanner::shallow`] let through, so the recursion is bounded.
+fn without_carriage_returns(token: TokenTree) -> TokenTree {
+    match token {
+        TokenTree::Group(group) => {
+            let delimiter: Delimiter = group.delimiter();
+            let span: Span = group.span();
+            let stream: TokenStream = take_stream(group)
+                .into_iter()
+                .map(without_carriage_returns)
+                .collect();
+            let mut group: Group = Group::new(delimiter, stream);
+            group.set_span(span);
+            TokenTree::Group(group)
+        }
+        TokenTree::Literal(literal) => {
+            let text: String = literal.to_string();
+            let replaced: Option<Literal> = if text.contains("\r\n") {
+                // Only a raw string holds one as it is.
+                text.replace("\r\n", "\n").parse().ok()
+            } else if text.contains("\\r\\n")
+                && literal
+                    .span()
+                    .source_text()
+                    .is_some_and(|source: String| source.starts_with('/'))
+            {
+                // A doc comment, which the lexer wrote as an escaped string.
+                syn::parse_str::<syn::LitStr>(&text)
+                    .ok()
+                    .map(|doc: syn::LitStr| Literal::string(&doc.value().replace("\r\n", "\n")))
+            } else {
+                None
+            };
+            TokenTree::Literal(match replaced {
+                Some(mut replaced) => {
+                    replaced.set_span(literal.span());
+                    replaced
+                }
+                None => literal,
+            })
+        }
+        token => token,
     }
 }
 
