@@ -8,7 +8,7 @@
 //! reader lived in the macro: compiled here instead, the derive's expansion ran about 7% slower
 //! (`make benchmark_reverse`).
 
-use crate::depth::{check_text, parse_text};
+use crate::depth;
 use crate::model::{
     AdjacentKeys, Body, Bound, Container, DefaultValue, Description, Doc, EnumKeys, EnumModel,
     EnumValue, FieldModel, FlattenModel, NewtypeModel, NumericLiteral, ObjectModel, Positional,
@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use syn::ext::IdentExt;
+use syn::parse::Parse;
 use syn::punctuated::Punctuated;
 use syn::{
     Attribute, DeriveInput, Error, Expr, Field, Fields, Ident, Lit, LitStr, Meta,
@@ -878,6 +879,9 @@ struct Parsed {
     serde: HashMap<(usize, usize), SynResult<Rc<[SerdeArg]>>, ByAddress>,
     /// Each `#[json_schema(...)]` attribute's arguments, by the attribute's address.
     json_schema: HashMap<usize, SynResult<Rc<Punctuated<Meta, Token![,]>>>, ByAddress>,
+    /// Whether the input is anyone's text ([`read_source_model`]), so that the types and paths in
+    /// its strings are measured before they are parsed.
+    untrusted: bool,
 }
 
 thread_local! {
@@ -892,8 +896,11 @@ thread_local! {
 struct ParsedScope;
 
 impl ParsedScope {
-    fn new() -> Self {
-        PARSED.take();
+    fn new(untrusted: bool) -> Self {
+        PARSED.replace(Parsed {
+            untrusted,
+            ..Parsed::default()
+        });
         Self
     }
 }
@@ -902,6 +909,22 @@ impl Drop for ParsedScope {
     fn drop(&mut self) {
         PARSED.take();
     }
+}
+
+/// Checks that `text` (a type, path or bound in a string) is safe to parse, when the input is
+/// anyone's. A derive's is its program's own: rustc and `serde_derive` parse the same text with no
+/// limit, so the derive has none either.
+fn check_text(text: &str) -> SynResult<()> {
+    if PARSED.with_borrow(|parsed: &Parsed| parsed.untrusted) {
+        depth::check_text(text)?;
+    }
+    Ok(())
+}
+
+/// Parses `text` (a type or path in a string), after [`check_text`].
+fn parse_text<T: Parse>(text: &str) -> SynResult<T> {
+    check_text(text)?;
+    syn::parse_str(text)
 }
 
 /// The arguments of every `#[serde(...)]` attribute in `attrs`, parsed (see [`serde_args`]).
@@ -1490,7 +1513,23 @@ pub fn one_of(names: &[&str]) -> String {
 /// `serde` attribute it cannot read, a shape serde cannot deserialize, or a union.
 #[inline]
 pub fn read_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
-    let _parsed: ParsedScope = ParsedScope::new();
+    read_model_in(input, &ParsedScope::new(false))
+}
+
+/// [`read_model`] for an input scanned from source text, which anyone may have written.
+///
+/// # Errors
+///
+/// [`read_model`]'s, and a type, path or bound in a string that nests more than
+/// [`depth::SYNTAX_NESTING_LIMIT`] levels deep.
+#[cfg(feature = "source")]
+pub fn read_source_model(input: &DeriveInput) -> SynResult<TypeModel<'_>> {
+    read_model_in(input, &ParsedScope::new(true))
+}
+
+/// The model of `input`, whose attributes are parsed once in `_parsed`.
+#[inline]
+fn read_model_in<'i>(input: &'i DeriveInput, _parsed: &ParsedScope) -> SynResult<TypeModel<'i>> {
     check_input_attrs(input)?;
     let crate_path: syn::Path = crate_path(&input.attrs)?;
     let bound: Bound<'_> = read_bound(input)?;
@@ -2238,6 +2277,55 @@ mod tests {
         let actual: Vec<Option<&str>> = ["min_lenght", "minimun", "ib", "length", "zz"]
             .iter()
             .map(|written: &&str| closest_key(written, &names))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// Inputs whose attribute strings nest or repeat operators 135 times.
+    #[cfg(feature = "source")]
+    fn deep_inputs() -> Vec<syn::DeriveInput> {
+        let ty: String = format!("{}u8{}", "Vec<".repeat(135), ">".repeat(135));
+        let bound: String = format!("T: {}", vec!["Clone"; 135].join(" + "));
+        [
+            format!("#[serde(from = \"{ty}\")] struct S {{ a: u8 }}"),
+            format!("struct S {{ #[json_schema(with = \"{ty}\")] a: u8 }}"),
+            format!("#[json_schema(bound = \"{bound}\")] struct S<T> {{ a: T }}"),
+        ]
+        .iter()
+        .map(|source: &String| syn::parse_str(source).expect("derive input"))
+        .collect()
+    }
+
+    #[cfg(feature = "source")]
+    #[test]
+    fn a_derive_reads_attribute_strings_of_any_depth() {
+        let expected: Vec<bool> = vec![true; 3];
+        let read = || -> Vec<bool> {
+            deep_inputs()
+                .iter()
+                .map(|input: &syn::DeriveInput| super::read_model(input).is_ok())
+                .collect()
+        };
+        // As much stack as rustc gives a derive: a test's 2 MB is too small for an unoptimized syn.
+        let actual: Vec<bool> = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(read)
+            .expect("spawns")
+            .join()
+            .expect("no panic");
+        assert_eq!(expected, actual);
+    }
+
+    #[cfg(feature = "source")]
+    #[test]
+    fn a_source_file_reads_attribute_strings_up_to_the_nesting_limit() {
+        let expected: Vec<bool> = vec![true; 3];
+        let actual: Vec<bool> = deep_inputs()
+            .iter()
+            .map(|input: &syn::DeriveInput| {
+                super::read_source_model(input)
+                    .is_err_and(|error: syn::Error| error.to_string().contains("128 levels"))
+            })
             .collect();
         assert_eq!(expected, actual);
     }

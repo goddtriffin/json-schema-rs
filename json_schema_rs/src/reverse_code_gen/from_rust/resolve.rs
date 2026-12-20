@@ -24,7 +24,7 @@ use json_schema_rs_reverse_core::model::{
     Tagging as ModelTagging, TakenKeys, TypeModel, TypeRef, VariantClosure, VariantModel,
     VariantReads, VariantShape,
 };
-use json_schema_rs_reverse_core::reader::read_model;
+use json_schema_rs_reverse_core::reader::read_source_model;
 use json_schema_rs_reverse_core::source::{
     DiagnosticKind, ImplTrait, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
 };
@@ -1633,7 +1633,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         if cell.get().is_none() {
             self.warn_inactive(item);
             let file: &'f SourceFile = self.file;
-            let model: Option<TypeModel<'f>> = match read_model(&file.items[item].input) {
+            let model: Option<TypeModel<'f>> = match read_source_model(&file.items[item].input) {
                 Ok(model) => Some(model),
                 Err(errors) => {
                     for error in errors {
