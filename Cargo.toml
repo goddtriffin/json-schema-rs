@@ -108,6 +108,11 @@ js-sys = "=0.3.107"
 # The website's server (toddstack).
 webserver-base = { version = "0.5.3", features = ["pages", "observability", "preset"] }
 
+# Tests and dev builds: file and line in backtraces, no variable or type information, which keeps
+# `make test` (hundreds of test binaries over its feature sets) from filling target/.
+[profile.dev]
+debug = "line-tables-only"
+
 # The playground's wasm: small over fast, and no unwinding tables.
 [profile.wasm]
 inherits = "release"
