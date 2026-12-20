@@ -240,16 +240,13 @@ fn a_character_that_is_no_rust_token_is_a_syntax_diagnostic_at_it() {
 /// `count` types `S0`, `S1`, ... of the form `item` (`$i` its number, `$n` the next one's), and
 /// the last, which holds a `u8`.
 fn chain(count: usize, item: &str) -> String {
-    let mut text: String = (0..count)
+    let text: String = (0..count)
         .map(|at: usize| {
             let next: String = (at + 1).to_string();
             item.replace("$i", &at.to_string()).replace("$n", &next) + "\n"
         })
         .collect();
-    text.push_str(&format!(
-        "#[derive(ToJsonSchema)] struct S{count} {{ a: u8 }}"
-    ));
-    text
+    text + &format!("#[derive(ToJsonSchema)] struct S{count} {{ a: u8 }}")
 }
 
 /// Every way a type holds the next one of a [`chain`].
@@ -349,7 +346,8 @@ fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
 fn types_that_grow_without_end_are_a_diagnostic() {
     let doubling_alias: String = (0..100)
         .map(|at: usize| format!("type T{at} = (T{0}, T{0});\n", at + 1))
-        .collect::<String>()
+        .collect::<Vec<String>>()
+        .concat()
         + "type T100 = u8; #[derive(ToJsonSchema)] struct R { a: T0 }";
     for text in [
         doubling_alias.as_str(),
@@ -375,7 +373,8 @@ fn every_unknown_type_is_reported_however_many() {
     let count: usize = 20_000;
     let fields: String = (0..count)
         .map(|at: usize| format!("f{at}: Nope{at}, g{at}: Nope{at},\n"))
-        .collect();
+        .collect::<Vec<String>>()
+        .concat();
     let text: String = format!("#[derive(ToJsonSchema)] struct A {{ {fields} }}");
     let actual: Vec<(DiagnosticKind, String)> = problems(&text);
     assert_eq!(count * 2, actual.len());

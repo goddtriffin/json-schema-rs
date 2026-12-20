@@ -574,7 +574,8 @@ mod tests {
             .map(|n: usize| {
                 format!("pub use m{n}::*; mod m{n} {{ use super::*; pub struct S{n}; }}\n")
             })
-            .collect()
+            .collect::<Vec<String>>()
+            .concat()
     }
 
     #[test]
@@ -612,7 +613,8 @@ mod tests {
         let chain = |length: usize| -> String {
             let imports: String = (0..length)
                 .map(|n: usize| format!("mod m{n} {{ pub use super::m{}::T; }}\n", n + 1))
-                .collect();
+                .collect::<Vec<String>>()
+                .concat();
             format!("use m0::T; {imports} mod m{length} {{ pub struct T; }}")
         };
         let (short, short_work): (Resolved, usize) = looked_up(&chain(10), "T");

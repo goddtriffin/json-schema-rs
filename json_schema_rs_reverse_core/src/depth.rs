@@ -248,7 +248,7 @@ pub fn surely_shallow(text: &str) -> bool {
                 at += length;
             }
             b'\'' => match (bytes.get(at), bytes.get(at + 1)) {
-                (Some(b'\\' | 0x80..), _) | (None, _) => return false,
+                (Some(b'\\' | 0x80..) | None, _) => return false,
                 (_, Some(b'\'')) => at += 2,
                 // A lifetime: its name is the next word.
                 _ => {}
@@ -402,7 +402,7 @@ mod tests {
         let mut known: usize = 0;
         for _ in 0..20_000 {
             // A few pieces, repeated, so that levels add up.
-            let few: Vec<&str> = (0..1 + next(&mut state) % 5)
+            let few: Vec<&str> = (0..=next(&mut state) % 5)
                 .map(|_| PIECES[next(&mut state) % PIECES.len()])
                 .collect();
             let mut text: String = String::new();
