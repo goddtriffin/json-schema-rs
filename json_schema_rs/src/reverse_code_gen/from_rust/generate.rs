@@ -410,13 +410,18 @@ impl Graph {
         generator.into_root_schema(body)
     }
 
+    /// Whether node `id` is a type of the file.
+    fn of_file(&self, id: NodeId) -> bool {
+        matches!(self.nodes[id].kind, Kind::User(_))
+    }
+
     /// `json_schema_with` of node `id`.
     fn schema(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
-        let Some(entered) = self.guard.enter(id) else {
+        let Some(entered) = self.guard.enter(id, self.of_file(id)) else {
             return JsonSchema::default();
         };
         let schema: JsonSchema = self.schema_within(id, generator);
-        if matches!(self.nodes[id].kind, Kind::User(_)) {
+        if self.of_file(id) {
             self.guard
                 .built(id, Place::Used, entered, &schema, generator);
         }
@@ -477,11 +482,11 @@ impl Graph {
 
     /// `json_schema_flattened` of node `id`.
     fn flattened(&self, id: NodeId, generator: &mut SchemaGenerator) -> JsonSchema {
-        let Some(entered) = self.guard.enter(id) else {
+        let Some(entered) = self.guard.enter(id, self.of_file(id)) else {
             return JsonSchema::default();
         };
         let schema: JsonSchema = self.flattened_within(id, generator);
-        if matches!(self.nodes[id].kind, Kind::User(_)) {
+        if self.of_file(id) {
             self.guard
                 .built(id, Place::Flattened, entered, &schema, generator);
         }
@@ -523,7 +528,7 @@ impl Graph {
 
     /// `json_schema_flattened_keys` of node `id`.
     fn keys(&self, id: NodeId, visiting: &mut KeyWalk) -> FlattenedKeys {
-        if self.guard.enter(id).is_none() {
+        if self.guard.enter(id, self.of_file(id)).is_none() {
             return FlattenedKeys::NONE;
         }
         self.guard.walked(id);

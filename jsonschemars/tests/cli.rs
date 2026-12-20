@@ -10693,14 +10693,16 @@ fn cli_generate_json_schema_reports_a_diagnostic_at_its_position() {
     );
 }
 
-/// The generator's own errors (a setting that cannot apply) name the file and the root.
+/// The generator's own errors (a setting that cannot apply) name the file and the root, in the
+/// library's words, as the page shows them.
 #[test]
 fn cli_generate_json_schema_reports_generator_errors() {
     let root: PathBuf = repo_root();
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "error: json_schema_rs_website/reverse/nested.rs: root `Folder`: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\
+        "error: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\
+         \n\
          error: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\n"
             .to_owned(),
     );

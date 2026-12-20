@@ -7,9 +7,8 @@ use super::stdout::write_stdout;
 use super::utils::display_schema_path;
 use clap::{Arg, ArgMatches};
 use json_schema_rs::{
-    FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenError,
-    ReverseCodeGenSettings, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
-    rust_to_json_schema,
+    FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
+    RustSource, SourceDiagnostic, SourceSpan, TargetDialect, rust_to_json_schema,
 };
 use std::fmt::Write as _;
 use std::io::Read;
@@ -174,27 +173,22 @@ fn generate_json_schema(
     let generated: FromRust =
         rust_to_json_schema(&source, &options).map_err(|error: FromRustError| {
             shown("warning", &error.warnings);
-            shown("error", &error.diagnostics);
-            CliFailure::from(format!(
-                "no schema written: {} in {name}",
-                count(error.diagnostics.len())
-            ))
-        })?;
-    shown("warning", &generated.warnings);
-    let schema = generated
-        .result
-        .map_err(|errors: Vec<ReverseCodeGenError>| {
-            for error in &errors {
-                write_stderr_line(format_args!(
-                    "error: {name}: root `{}`: {error}",
-                    generated.root
-                ));
-            }
+            let errors: Vec<SourceDiagnostic> = error.shown().cloned().collect();
+            shown("error", &errors);
             CliFailure::from(format!(
                 "no schema written: {} in {name}",
                 count(errors.len())
             ))
         })?;
+    shown("warning", &generated.warnings);
+    let schema = generated.into_schema().map_err(|error: FromRustError| {
+        // The generator's errors name the root themselves.
+        Source::new(&name, text, false).write("error", &error.diagnostics);
+        CliFailure::from(format!(
+            "no schema written: {} in {name}",
+            count(error.diagnostics.len())
+        ))
+    })?;
     let mut json: String = serde_json::to_string_pretty(&schema.to_value())
         .map_err(|e| format!("failed to serialize the schema: {e}"))?;
     json.push('\n');

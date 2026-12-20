@@ -9,6 +9,16 @@ use syn::parse::Parse;
 /// The most levels of nesting parsed: brackets, generic arguments, and operators in a row.
 pub const SYNTAX_NESTING_LIMIT: usize = 128;
 
+/// The binary operators of one character in a row that count as one level. syn reads such a row
+/// in a loop; only the tree it builds is as deep, and dropping that takes little stack a level.
+const BINARY_PER_LEVEL: usize = 4;
+
+/// The keywords after which an operator is not binary (`as *const T`, `return -x`).
+const BEFORE_UNARY: [&str; 18] = [
+    "as", "box", "break", "const", "dyn", "else", "fn", "for", "if", "impl", "in", "let", "match",
+    "move", "mut", "ref", "return", "while",
+];
+
 /// The token before the one looked at, as far as it decides what the next one means.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Previous {
@@ -16,6 +26,8 @@ enum Previous {
     Other,
     /// An identifier, a keyword or a lifetime.
     Ident,
+    /// An identifier that is no keyword an operand follows.
+    Operand,
     /// A literal or a bracketed group: a `<` after it compares.
     Value,
     /// A `'`, so the next identifier is a lifetime's.
@@ -36,6 +48,8 @@ struct Level<I> {
     floor: usize,
     /// The operators since the last `,` or `;`: each can be one level of an expression or type.
     run: usize,
+    /// The binary operators of one character since the last `,` or `;`.
+    binary: usize,
     /// The `floor` and `run` outside each generic argument list open in this group.
     angles: Vec<(usize, usize)>,
     /// The token before.
@@ -49,6 +63,7 @@ impl<I> Level<I> {
             tokens,
             floor,
             run: 0,
+            binary: 0,
             angles: Vec::new(),
             previous: Previous::Other,
         }
@@ -64,8 +79,14 @@ impl<I> Level<I> {
             }
             TokenTree::Ident(ident) => {
                 // Keywords take an expression (`return return x`), and casts follow each other.
-                self.run += usize::from(previous == Previous::Ident || ident == "as");
-                self.previous = Previous::Ident;
+                self.run += usize::from(
+                    matches!(previous, Previous::Ident | Previous::Operand) || ident == "as",
+                );
+                self.previous = if BEFORE_UNARY.iter().any(|word: &&str| ident == word) {
+                    Previous::Ident
+                } else {
+                    Previous::Operand
+                };
             }
             TokenTree::Literal(_) => self.previous = Previous::Value,
             TokenTree::Group(_) => {
@@ -82,7 +103,18 @@ impl<I> Level<I> {
     fn punct(&mut self, punct: &Punct, previous: Previous) {
         let joint: bool = punct.spacing() == Spacing::Joint;
         match punct.as_char() {
-            ',' | ';' => self.run = 0,
+            ',' | ';' => {
+                self.run = 0;
+                self.binary = 0;
+            }
+            '+' | '-' | '*' | '/' | '%' | '^' | '|' | '&'
+                if !joint && matches!(previous, Previous::Value | Previous::Operand) =>
+            {
+                self.binary += 1;
+                if self.binary.is_multiple_of(BINARY_PER_LEVEL) {
+                    self.run += 1;
+                }
+            }
             '<' if previous == Previous::Value => {
                 self.run += 1;
                 // The second `<` of a shift is an operator too.

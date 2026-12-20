@@ -4992,6 +4992,21 @@ dialect and setting.
 - **A bare name is one the file declares or imports, or the std prelude's.** A std or third-party type
   needs its `use`, as in Rust: without one, or when a glob of another file may give the name, the type it
   would be taken for may not be the one the build uses. The diagnostic names the glob, or the `use` to add.
+- **A glob gives what a path import gives, and only what its module lets the importer see.** One table
+  (`table::homes`) says where each mapped type lives, and both a `use` path and a glob read it, so
+  `use chrono::*;` finds `DateTime` exactly when `use chrono::DateTime;` would. A glob gives a name only if
+  the importer can see it there (`pub`, `pub(crate)`, `pub(super)`, or private in an ancestor), as rustc
+  checks; path segments are not checked, as `use a::b::C` needs `b` to be visible only for rustc's own
+  error, which the build reports anyway. Rejected: a second list of what each glob gives (it drifted from
+  the path list).
+- **Globs that import each other are one group.** Scopes linked by globs form a graph; its cycles (`use
+  super::*;` in a child whose parent globs the child) are found once (Tarjan's algorithm, iterative) and
+  each cycle is looked up as one group, with its members' declarations indexed by name. A lookup that
+  meets itself through a cycle is "not found yet", never cached as missing, so the order in which names
+  are asked never changes the answer. Each name costs work in proportion to the groups and globs it may
+  pass, once per file, and a test counts that work at two sizes. Rejected: a breadth-first walk per name
+  with a work cap, which reported a "too many `use`s" that was not there, and cached a name half-looked-up
+  as missing.
 - **`cfg` is read with nothing set**, on every item, `use`, module, field and variant: the text alone does not
   say what a build sets, and one fixed reading is predictable (`cfg(feature = "a")` is off, `cfg(not(..))`
   of it on). A `cfg_attr` that is off is dropped the same way, but the schema may then differ from the
@@ -5000,9 +5015,9 @@ dialect and setting.
 - **Bounded, whatever the text.** The text is anyone's, so nothing in it may overflow the stack, hang or take
   all memory; each bound ends in `RecursionLimit`. The scan measures every item's nesting without recursion
   before `syn`, whose parsers recurse, sees it; one pass over the bytes first clears the files that surely
-  nest little, so an ordinary file does not pay for the walk of its tokens. Names are looked up in an index of each scope, globs are
-  followed breadth first with each module visited once, and what an import gives is kept, so a lookup costs at
-  most the file's globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
+  nest little, so an ordinary file does not pay for the walk of its tokens. Names are looked up in an index of each scope, globs
+  through their groups (below), and what an import gives is kept, so a lookup costs at most the file's
+  globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
   `A<Vec<T>>`), the types one written type expands to, and type names each have a limit; instantiations
   are a work queue, not recursion. A type without parameters counts toward none of them.
   The derive has none of these limits, its attribute strings (`with`, `from`, `bound`) included: its input is
@@ -5015,6 +5030,22 @@ dialect and setting.
   a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
   double at each step, and a closed type below several flattened ones has a copy for each set of keys they
   hide, so the schemas of copies are counted too, as written: a body that became a `$ref` counts as one.
+  Their bound is memory (512 MiB of schemas, `COPIES_MIB`), not a count picked by hand, so a moderate
+  schema whose shared types are each written in place many times still generates. A chain too deep
+  names the innermost type of the file at the level that crosses the limit, not a std wrapper.
+- **What a deep item needs is read; the rest by name.** An item nested past the limit that does not
+  derive `ToJsonSchema` is read only for its `cfg`, visibility, keyword and name: a type that uses it
+  gets `NoDerive`, as for any type that does not derive, and a file that does not use it is not
+  rejected for it. Binary operators (`a + b`) do not nest, so four after an operand count as one level;
+  unary ones (`- - - 1`) nest in `syn`'s parser and count one each.
+- **A chain of aliases expands innermost first.** `type A0 = A1; .. type A999 = u8;` is a chain without
+  nesting, so each plain alias is expanded once, from the end, before the one that names it; the chain
+  costs no depth. An alias cycle is still expanded level by level, to the nesting limit.
+- **One rule and one wording for both front ends.** `FromRustError::shown` keeps the diagnostics to
+  show: after a syntax error, not a missing name, a type that does not derive or a constant that is not
+  known, since the item the syntax error hides may be the one that has it. `FromRust::into_schema` words
+  the generator's errors (``the schema of `A` cannot be written: ..``, with help where there is a next
+  step). The CLI and the playground both use them, so they never disagree on what failed.
 - **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
   distinct string, so a long session (the playground) grows only with the distinct names it has seen. A
   process that reads text from strangers without end grows with it; the function's documentation says so.

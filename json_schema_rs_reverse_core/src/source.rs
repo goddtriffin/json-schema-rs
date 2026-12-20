@@ -175,6 +175,73 @@ pub struct Scope {
     /// Whether a `cfg` leaves it out, with everything in it. The scanner reads no `cfg`, so it is
     /// false until the caller sets it.
     pub removed: bool,
+    /// A module's `pub` ([`Visibility::Private`] for the root, function bodies and blocks).
+    pub vis: Visibility,
+}
+
+/// Who may name an item, a module or a `use` from outside the module it is in, as its `pub`
+/// says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// No `pub`, `pub(self)` or `pub(in self)`: its module and the modules inside it.
+    #[default]
+    Private,
+    /// `pub(super)` or `pub(in super)`: the module around its module, and the modules inside that.
+    Super,
+    /// `pub`, `pub(crate)` or any other `pub(in path)`, which is read as the whole crate.
+    Public,
+}
+
+impl Visibility {
+    /// The visibility `vis` says.
+    #[must_use]
+    pub fn of(vis: &syn::Visibility) -> Self {
+        match vis {
+            syn::Visibility::Public(_) => Self::Public,
+            syn::Visibility::Inherited => Self::Private,
+            syn::Visibility::Restricted(restricted) => {
+                if restricted.path.is_ident("self") {
+                    Self::Private
+                } else if restricted.path.is_ident("super") {
+                    Self::Super
+                } else {
+                    Self::Public
+                }
+            }
+        }
+    }
+
+    /// The visibility the tokens before the keyword at `keyword` say (`pub`, `pub(..)`).
+    fn before(tokens: &[TokenTree], keyword: usize) -> Self {
+        let restriction: Option<&Group> = match keyword.checked_sub(1).map(|at| &tokens[at]) {
+            Some(TokenTree::Group(group))
+                if group.delimiter() == Delimiter::Parenthesis
+                    && keyword >= 2
+                    && is_ident(tokens.get(keyword - 2), "pub") =>
+            {
+                Some(group)
+            }
+            Some(token) if is_ident(Some(token), "pub") => return Self::Public,
+            _ => return Self::Private,
+        };
+        let words: Vec<String> = restriction.map_or_default(|group: &Group| {
+            group
+                .stream()
+                .into_iter()
+                .map(|token| token.to_string())
+                .collect()
+        });
+        match words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<&str>>()
+            .as_slice()
+        {
+            ["self"] | ["in", "self"] => Self::Private,
+            ["super"] | ["in", "super"] => Self::Super,
+            _ => Self::Public,
+        }
+    }
 }
 
 /// A `struct`, `enum` or `union`.
@@ -229,6 +296,8 @@ pub struct UseEntry {
     pub target: UseTarget,
     /// The `cfg` and `cfg_attr` attributes of the `use`.
     pub cfgs: Vec<Attribute>,
+    /// The `use`'s `pub`, which says who may name what it imports through this module.
+    pub vis: Visibility,
 }
 
 /// Which of the library's traits an `impl` head implements.
@@ -298,6 +367,7 @@ impl SourceFile {
                 name: None,
                 cfgs: Vec::new(),
                 removed: false,
+                vis: Visibility::Private,
             }],
             items: Vec::new(),
             aliases: Vec::new(),
@@ -646,6 +716,40 @@ fn is_macro_body(tokens: &[TokenTree], at: usize) -> bool {
     is_punct(before(1), '!') || is_punct(before(2), '!') && is_ident(before(3), "macro_rules")
 }
 
+/// Whether `tokens`, groups included, hold the identifier `word`. Walks without recursion.
+fn mentions(tokens: &[TokenTree], word: &str) -> bool {
+    let mut groups: Vec<TokenStream> = Vec::new();
+    let found = |token: &TokenTree, groups: &mut Vec<TokenStream>| -> bool {
+        match token {
+            TokenTree::Ident(ident) => ident == word,
+            TokenTree::Group(group) => {
+                groups.push(group.stream());
+                false
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+        }
+    };
+    if tokens
+        .iter()
+        .any(|token: &TokenTree| found(token, &mut groups))
+    {
+        return true;
+    }
+    while let Some(stream) = groups.pop() {
+        for token in stream {
+            if found(&token, &mut groups) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The tokens of `text`, which is valid Rust.
+fn quote_free(text: &str) -> TokenStream {
+    text.parse().unwrap_or_default()
+}
+
 /// Whether `token` is the `[..]` of a `#[cfg(..)]` or `#[cfg_attr(..)]`.
 fn is_cfg(token: &TokenTree) -> bool {
     let TokenTree::Group(group) = token else {
@@ -916,6 +1020,22 @@ impl Scanner<'_> {
         let what: Named = Self::named(keyword, frame, at + 1);
         let last: Span = Self::last_span(frame, end);
         frame.at = end;
+        if !mentions(&frame.tokens[start..at], "ToJsonSchema")
+            && !self.surely_shallow
+            && too_deep(&frame.tokens[start..end], false).is_some()
+            && let Some(stream) = Self::outline(frame, start, at, keyword)
+        {
+            // A type that does not derive is read only for its name: what a derived type says
+            // about using it needs no more, and a root that never reaches it is fine.
+            if let Ok(input) = syn::parse2::<DeriveInput>(stream) {
+                self.file.items.push(SourceItem {
+                    scope: frame.scope,
+                    input,
+                    derives: false,
+                });
+            }
+            return;
+        }
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
@@ -933,6 +1053,35 @@ impl Scanner<'_> {
         }
     }
 
+    /// The `struct`, `enum` or `union` at `at` of `frame` (its attributes from `start`) with only
+    /// its `cfg` attributes, visibility and name. `None` when a `cfg` nests too deep to read.
+    fn outline(frame: &Frame, start: usize, at: usize, keyword: &str) -> Option<TokenStream> {
+        let mut tokens: Vec<TokenTree> = Vec::new();
+        let mut pound: usize = start;
+        while pound + 1 < at && is_punct(frame.tokens.get(pound), '#') {
+            if is_cfg(&frame.tokens[pound + 1]) {
+                if too_deep(&frame.tokens[pound..pound + 2], false).is_some() {
+                    return None;
+                }
+                tokens.extend(frame.tokens[pound..pound + 2].iter().cloned());
+            }
+            pound += 2;
+        }
+        tokens.extend(frame.tokens[pound..at].iter().cloned());
+        let name: &TokenTree = frame.tokens.get(at + 1)?;
+        let rest: TokenStream = match keyword {
+            "struct" => quote_free(";"),
+            _ => quote_free("{}"),
+        };
+        let mut stream: TokenStream = tokens.into_iter().collect();
+        stream.extend([
+            TokenTree::Ident(Ident::new(keyword, name.span())),
+            name.clone(),
+        ]);
+        stream.extend(rest);
+        Some(stream)
+    }
+
     /// Adds a scope named `name` inside `parent`.
     fn new_scope(
         &mut self,
@@ -940,6 +1089,7 @@ impl Scanner<'_> {
         kind: ScopeKind,
         name: &TokenTree,
         cfgs: Vec<Attribute>,
+        vis: Visibility,
     ) -> ScopeId {
         let id: ScopeId = ScopeId(self.file.scopes.len());
         let TokenTree::Ident(name) = name else {
@@ -951,6 +1101,7 @@ impl Scanner<'_> {
             name: Some(name.clone()),
             cfgs,
             removed: false,
+            vis,
         });
         id
     }
@@ -996,6 +1147,7 @@ impl Scanner<'_> {
             name: None,
             cfgs,
             removed: false,
+            vis: Visibility::Private,
         });
         Some(Self::body_frame(frame, at, id))
     }
@@ -1005,11 +1157,13 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let inline: bool = is_brace(frame.tokens.get(at + 2));
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
+        let vis: Visibility = Visibility::before(&frame.tokens, at);
         let scope: ScopeId = self.new_scope(
             frame.scope,
             ScopeKind::Module { inline },
             &frame.tokens[at + 1],
             cfgs,
+            vis,
         );
         if inline {
             frame.at = at + 3;
@@ -1031,6 +1185,7 @@ impl Scanner<'_> {
                     ScopeKind::Function,
                     &frame.tokens[at + 1],
                     cfgs,
+                    Visibility::Private,
                 );
                 frame.at = body + 1;
                 Some(Self::body_frame(frame, body, scope))
@@ -1052,6 +1207,7 @@ impl Scanner<'_> {
             return;
         }
         let cfgs: Vec<Attribute> = self.cfgs(frame, at);
+        let vis: Visibility = Visibility::before(&frame.tokens, at);
         let stream: TokenStream = self.take(frame, at..end);
         match syn::parse2::<ItemUse>(stream) {
             Ok(item) => {
@@ -1063,10 +1219,9 @@ impl Scanner<'_> {
                     frame.scope,
                     item.leading_colon.is_some(),
                 );
-                if !cfgs.is_empty() {
-                    for entry in &mut self.file.uses[first..] {
-                        entry.cfgs.clone_from(&cfgs);
-                    }
+                for entry in &mut self.file.uses[first..] {
+                    entry.cfgs.clone_from(&cfgs);
+                    entry.vis = vis;
                 }
             }
             Err(error) => self.syntax_errors(error, "this `use`", last),
@@ -1103,6 +1258,7 @@ impl Scanner<'_> {
                         span: glob.star_token.span,
                     },
                     cfgs: Vec::new(),
+                    vis: Visibility::Private,
                 });
                 return;
             }
@@ -1123,6 +1279,7 @@ impl Scanner<'_> {
                 rename: rename.cloned(),
             },
             cfgs: Vec::new(),
+            vis: Visibility::Private,
         });
     }
 

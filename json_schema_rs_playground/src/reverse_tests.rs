@@ -1,12 +1,12 @@
 use serde_json::{Value, json};
 
 use crate::app::{Action, Playground};
-use json_schema_rs::{ReverseCodeGenError, TargetDialect};
+use json_schema_rs::{FromRust, ReverseCodeGenError, TargetDialect};
 
 use crate::locate::{position_of_offset, positions_of_offsets};
 use crate::reverse::{
     ReverseDialect, ReverseOutcome, ReverseProblem, ReverseReport, ReverseRequest, ReverseSettings,
-    generate, generator_problem,
+    generate, written,
 };
 use crate::{Position, html};
 
@@ -362,24 +362,32 @@ fn the_reverse_actions_change_nothing_in_the_other_playgrounds() {
 
 #[test]
 fn a_keyword_the_dialect_cannot_write_says_so_and_how_to_go_on() {
-    let problem: ReverseProblem = generator_problem(&ReverseCodeGenError::UnrepresentableKeyword {
-        dialect: TargetDialect::Draft04,
-        keyword: "$dynamicRef".to_string(),
-        pointer: "/properties/a".to_string(),
-    });
-    let expected: ReverseProblem = ReverseProblem {
-        message: "The schema could not be written: `$dynamicRef` at \"/properties/a\" cannot be \
-                  written exactly in draft-04."
-            .to_string(),
-        help: Some(
-            "Choose a newer target dialect, or change the type so it does not need \
-             `$dynamicRef`."
-                .to_string(),
-        ),
-        at: None,
-        end: None,
+    let from_rust: FromRust = FromRust {
+        roots: Vec::new(),
+        root: "A".to_string(),
+        result: Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+            dialect: TargetDialect::Draft04,
+            keyword: "$dynamicRef".to_string(),
+            pointer: "/properties/a".to_string(),
+        }]),
+        warnings: Vec::new(),
     };
-    assert_eq!(expected, problem);
+    let expected: ReverseOutcome = ReverseOutcome::Problems {
+        problems: vec![ReverseProblem {
+            message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
+                      cannot be written exactly in draft-04"
+                .to_string(),
+            help: Some(
+                "choose a newer target dialect, or change the type so it does not need \
+                 `$dynamicRef`"
+                    .to_string(),
+            ),
+            at: None,
+            end: None,
+        }],
+    };
+    let actual: ReverseOutcome = written("", from_rust);
+    assert_eq!(expected, actual);
 }
 
 #[test]

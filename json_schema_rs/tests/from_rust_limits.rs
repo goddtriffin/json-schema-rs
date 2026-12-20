@@ -332,6 +332,58 @@ fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
     }
 }
 
+#[test]
+fn a_chain_too_deep_names_the_type_where_it_crosses_the_limit() {
+    let run = || -> Vec<(DiagnosticKind, String)> {
+        messages(
+            &chain(1_000, "#[derive(ToJsonSchema)] struct S$i(u8, S$n);"),
+            false,
+        )
+    };
+    let actual: Vec<(DiagnosticKind, String)> = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(run)
+        .expect("spawns")
+        .join()
+        .expect("no panic");
+    let expected: Vec<(DiagnosticKind, String)> = vec![(
+        DiagnosticKind::RecursionLimit,
+        "the schema of `S0` nests types more than 256 deep, at `crate::S256`".to_owned(),
+    )];
+    assert_eq!(expected, actual);
+}
+
+/// `line` of each of `0..count`, one after another.
+fn joined(count: usize, line: impl Fn(usize) -> String) -> String {
+    let mut out: String = String::new();
+    for n in 0..count {
+        out.push_str(&line(n));
+    }
+    out
+}
+
+/// `count` types that each hold a type of 30 fields of 10 optional strings, and a root that
+/// holds all of them: written in place, about 330 schemas per type.
+fn shared_meta(count: usize) -> String {
+    let strings: String = joined(10, |n: usize| format!("s{n}: Option<String>, "));
+    let leaves: String = joined(30, |n: usize| format!("m{n}: Leaf, "));
+    let types: String = joined(count, |n: usize| {
+        format!("#[derive(ToJsonSchema)] struct T{n} {{ meta: Meta, x{n}: u8 }}\n")
+    });
+    let fields: String = joined(count, |n: usize| format!("t{n}: T{n}, "));
+    format!(
+        "#[derive(ToJsonSchema)] struct Root {{ {fields} }}\n{types}\
+         #[derive(ToJsonSchema)] struct Meta {{ {leaves} }}\n\
+         #[derive(ToJsonSchema)] struct Leaf {{ {strings} }}"
+    )
+}
+
+#[test]
+fn a_type_many_types_hold_is_written_in_place_in_each() {
+    let actual: Vec<(DiagnosticKind, String)> = messages(&shared_meta(300), true);
+    assert_eq!(Vec::<(DiagnosticKind, String)>::new(), actual);
+}
+
 /// The compiled derive builds the same enums (`derive_shared_payloads.rs`): a payload two variants
 /// hold is one definition, so each type adds as much as the one before.
 #[test]
@@ -523,4 +575,68 @@ fn broken_examples_always_return_with_diagnostics_in_the_text() {
         .expect("spawns")
         .join()
         .expect("no panic");
+}
+
+#[test]
+fn a_deep_type_that_does_not_derive_is_read_by_its_name_alone() {
+    let deep: String = format!("struct Deep {{ a: {} }}\n", nested(200, "Vec<", "u8", ">"));
+    let cases: [(String, Vec<(DiagnosticKind, String)>); 2] = [
+        (
+            format!("{deep}#[derive(ToJsonSchema)] struct A {{ a: u8 }}"),
+            Vec::new(),
+        ),
+        (
+            format!("{deep}#[derive(ToJsonSchema)] struct B {{ d: Deep }}"),
+            vec![(DiagnosticKind::NoDerive, "Deep".to_owned())],
+        ),
+    ];
+    for (text, expected) in cases {
+        let actual: Vec<(DiagnosticKind, String)> = problems(&text);
+        assert_eq!(expected, actual, "{text}");
+    }
+}
+
+#[test]
+fn a_long_sum_is_not_deep_but_a_long_run_of_unary_operators_is() {
+    let sum: String = format!(
+        "#[derive(ToJsonSchema)] enum E {{ A = {}1, B }}",
+        "1 + ".repeat(140)
+    );
+    let unary: String = format!(
+        "#[derive(ToJsonSchema)] enum E {{ A = {}1, B }}",
+        "- ".repeat(200)
+    );
+    let expected: (Vec<(DiagnosticKind, String)>, bool) = (Vec::new(), true);
+    let actual: (Vec<(DiagnosticKind, String)>, bool) = (
+        problems(&sum),
+        problems(&unary)
+            .iter()
+            .any(|(kind, _): &(DiagnosticKind, String)| *kind == DiagnosticKind::RecursionLimit),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_long_chain_of_aliases_is_generated_and_an_alias_cycle_is_a_diagnostic() {
+    let run = || -> (Vec<(DiagnosticKind, String)>, bool) {
+        let chain: String = joined(1_000, |at: usize| format!("type A{at} = A{};\n", at + 1))
+            + "type A1000 = u8; #[derive(ToJsonSchema)] struct R { a: A0 }";
+        let cycle: &str = "type A = B; type B = A; #[derive(ToJsonSchema)] struct R { a: A }";
+        (
+            messages(&chain, false),
+            messages(cycle, false)
+                .iter()
+                .any(|(kind, _): &(DiagnosticKind, String)| {
+                    *kind == DiagnosticKind::RecursionLimit
+                }),
+        )
+    };
+    let expected: (Vec<(DiagnosticKind, String)>, bool) = (Vec::new(), true);
+    let actual: (Vec<(DiagnosticKind, String)>, bool) = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(run)
+        .expect("spawns")
+        .join()
+        .expect("no panic");
+    assert_eq!(expected, actual);
 }

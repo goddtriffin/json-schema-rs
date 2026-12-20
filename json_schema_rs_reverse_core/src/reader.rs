@@ -2285,7 +2285,7 @@ mod tests {
     #[cfg(feature = "source")]
     fn deep_inputs() -> Vec<syn::DeriveInput> {
         let ty: String = format!("{}u8{}", "Vec<".repeat(135), ">".repeat(135));
-        let bound: String = format!("T: {}", vec!["Clone"; 135].join(" + "));
+        let bound: String = format!("T: Into<{ty}>");
         [
             format!("#[serde(from = \"{ty}\")] struct S {{ a: u8 }}"),
             format!("struct S {{ #[json_schema(with = \"{ty}\")] a: u8 }}"),
@@ -2319,14 +2319,23 @@ mod tests {
     #[cfg(feature = "source")]
     #[test]
     fn a_source_file_reads_attribute_strings_up_to_the_nesting_limit() {
-        let expected: Vec<bool> = vec![true; 3];
-        let actual: Vec<bool> = deep_inputs()
-            .iter()
-            .map(|input: &syn::DeriveInput| {
-                super::read_source_model(input)
-                    .is_err_and(|error: syn::Error| error.to_string().contains("128 levels"))
-            })
-            .collect();
+        // A long sum of bounds does not nest, so it is read whatever its length.
+        let flat: syn::DeriveInput = syn::parse_str(&format!(
+            "#[json_schema(bound = \"T: {}\")] struct S<T> {{ a: T }}",
+            vec!["Clone"; 300].join(" + ")
+        ))
+        .expect("derive input");
+        let expected: (Vec<bool>, bool) = (vec![true; 3], true);
+        let actual: (Vec<bool>, bool) = (
+            deep_inputs()
+                .iter()
+                .map(|input: &syn::DeriveInput| {
+                    super::read_source_model(input)
+                        .is_err_and(|error: syn::Error| error.to_string().contains("128 levels"))
+                })
+                .collect(),
+            super::read_source_model(&flat).is_ok(),
+        );
         assert_eq!(expected, actual);
     }
 }

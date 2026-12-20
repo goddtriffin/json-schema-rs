@@ -116,7 +116,15 @@ impl FromRust {
                             "the schema of `{}` cannot be written: {error}",
                             self.root
                         ),
-                        help: None,
+                        help: match error {
+                            ReverseCodeGenError::UnrepresentableKeyword { keyword, .. } => {
+                                Some(format!(
+                                    "choose a newer target dialect, or change the type so it \
+                                     does not need `{keyword}`"
+                                ))
+                            }
+                            _ => None,
+                        },
                         span: None,
                     })
                     .collect(),
@@ -137,10 +145,33 @@ pub struct FromRustError {
     pub roots: Vec<RootCandidate>,
 }
 
-/// Each problem on its own line.
+impl FromRustError {
+    /// The problems to show: after a syntax error, not those that may only follow from it. A
+    /// syntax error hides the item it is in, so a name that names nothing, a type that does not
+    /// derive or a constant that is not known may be that item's.
+    pub fn shown(&self) -> impl Iterator<Item = &SourceDiagnostic> {
+        let syntax: bool = self
+            .diagnostics
+            .iter()
+            .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
+        self.diagnostics
+            .iter()
+            .filter(move |diagnostic: &&SourceDiagnostic| {
+                !syntax
+                    || !matches!(
+                        diagnostic.kind,
+                        DiagnosticKind::UnknownType
+                            | DiagnosticKind::NoDerive
+                            | DiagnosticKind::ConstExpr
+                    )
+            })
+    }
+}
+
+/// Each problem [`FromRustError::shown`] on its own line.
 impl fmt::Display for FromRustError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+        for (index, diagnostic) in self.shown().enumerate() {
             if index > 0 {
                 f.write_str("\n")?;
             }
@@ -276,8 +307,9 @@ fn limit_diagnostic(graph: &Graph, root: &str, exceeded: Exceeded) -> SourceDiag
         ),
         Exceeded::Copies(id) => (
             format!(
-                "the schema of `{root}` writes the same types in place more than {} times, at `{}`",
-                guard::COPIES_LIMIT,
+                "the schema of `{root}` writes the same types in place so often that the copies \
+                 take more than {} MiB, at `{}`",
+                guard::COPIES_MIB,
                 graph.nodes[id].type_name
             ),
             "turn `inline_subschemas` off, or use a field in place of a `#[serde(flatten)]`",

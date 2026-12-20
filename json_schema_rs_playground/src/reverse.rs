@@ -7,9 +7,8 @@
 //! and why, with the exact span it covers, so the page can mark it in the editor.
 
 use json_schema_rs::{
-    DiagnosticKind, FromRust, FromRustError, FromRustOptions, GeneratedSchema, ReverseCodeGenError,
-    ReverseCodeGenSettings, RootCandidate, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
-    rust_to_json_schema,
+    FromRust, FromRustError, FromRustOptions, GeneratedSchema, ReverseCodeGenSettings,
+    RootCandidate, RustSource, SourceDiagnostic, SourceSpan, TargetDialect, rust_to_json_schema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,33 +210,13 @@ fn report(request: &ReverseRequest) -> ReverseReport {
         result = Ok(fallback);
     }
     match result {
-        Err(FromRustError {
-            diagnostics,
-            warnings,
-            ..
-        }) => {
-            // A syntax error hides the item it is in, so a name that is missing (or no root) may
-            // only follow from it: not shown until the syntax is fixed.
-            let syntax: bool = diagnostics
-                .iter()
-                .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
-            let shown: Vec<SourceDiagnostic> = diagnostics
-                .into_iter()
-                .filter(|diagnostic: &SourceDiagnostic| {
-                    !syntax
-                        || !matches!(
-                            diagnostic.kind,
-                            DiagnosticKind::UnknownType
-                                | DiagnosticKind::NoDerive
-                                | DiagnosticKind::ConstExpr
-                        )
-                })
-                .collect();
+        Err(error) => {
+            let shown: Vec<SourceDiagnostic> = error.shown().cloned().collect();
             ReverseReport {
                 outcome: ReverseOutcome::Problems {
                     problems: spanned(&request.source, shown),
                 },
-                warnings: spanned(&request.source, warnings),
+                warnings: spanned(&request.source, error.warnings),
                 roots: Vec::new(),
                 generate_ms: 0.0,
             }
@@ -249,17 +228,9 @@ fn report(request: &ReverseRequest) -> ReverseReport {
                 .filter(|candidate: &&RootCandidate| !candidate.generic)
                 .map(|candidate: &RootCandidate| candidate.name.clone())
                 .collect();
-            let warnings: Vec<ReverseProblem> = spanned(&request.source, from_rust.warnings);
-            let outcome: ReverseOutcome = match from_rust.result {
-                Ok(schema) => ReverseOutcome::Schema {
-                    json: serde_json::to_string_pretty(&GeneratedSchema::to_value(&schema))
-                        .unwrap_or_default(),
-                    root: from_rust.root,
-                },
-                Err(errors) => ReverseOutcome::Problems {
-                    problems: errors.iter().map(generator_problem).collect(),
-                },
-            };
+            let warnings: Vec<ReverseProblem> =
+                spanned(&request.source, from_rust.warnings.clone());
+            let outcome: ReverseOutcome = written(&request.source, from_rust);
             ReverseReport {
                 outcome,
                 warnings,
@@ -270,20 +241,18 @@ fn report(request: &ReverseRequest) -> ReverseReport {
     }
 }
 
-/// An error of the generator, which read the types but could not write their schema: it has no
-/// span in the source, so it says what and why in words.
-pub(crate) fn generator_problem(error: &ReverseCodeGenError) -> ReverseProblem {
-    let help: Option<String> = match error {
-        ReverseCodeGenError::UnrepresentableKeyword { keyword, .. } => Some(format!(
-            "Choose a newer target dialect, or change the type so it does not need `{keyword}`."
-        )),
-        _ => None,
-    };
-    ReverseProblem {
-        message: format!("The schema could not be written: {error}."),
-        help,
-        at: None,
-        end: None,
+/// The schema of `from_rust`, or the generator's errors as the library words them.
+pub(crate) fn written(source: &str, from_rust: FromRust) -> ReverseOutcome {
+    let root: String = from_rust.root.clone();
+    match from_rust.into_schema() {
+        Ok(schema) => ReverseOutcome::Schema {
+            json: serde_json::to_string_pretty(&GeneratedSchema::to_value(&schema))
+                .unwrap_or_default(),
+            root,
+        },
+        Err(error) => ReverseOutcome::Problems {
+            problems: spanned(source, error.diagnostics),
+        },
     }
 }
 

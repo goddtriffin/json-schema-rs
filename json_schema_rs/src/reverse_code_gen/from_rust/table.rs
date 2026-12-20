@@ -229,57 +229,102 @@ pub(super) fn in_prelude(name: &str) -> bool {
     matches!(name, "Box" | "Option" | "Result" | "String" | "Vec")
 }
 
-/// The `std` module that holds the type `name` (one of them for `Weak`), for a type of the table
-/// and what its arguments name.
-pub(super) fn std_module(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Box" => "boxed",
-        "Option" => "option",
-        "Result" => "result",
-        "String" => "string",
-        "Vec" => "vec",
-        "Rc" | "Weak" => "rc",
-        "Arc" | "Mutex" | "RwLock" => "sync",
-        "Cow" => "borrow",
-        "Cell" | "RefCell" => "cell",
-        "Reverse" => "cmp",
-        "Wrapping" | "Saturating" => "num",
-        "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList"
-        | "BinaryHeap" => "collections",
-        "Bound" | "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" => "ops",
-        "PhantomData" => "marker",
-        "RandomState" => "hash",
-        "Duration" | "SystemTime" => "time",
-        "Path" | "PathBuf" => "path",
-        "CString" | "CStr" | "OsString" | "OsStr" => "ffi",
+/// The modules that export the type `name` of the table, as full paths, the one to import it by
+/// first. Empty for a name the table does not know. A path import (`use chrono::offset::Utc;`)
+/// is trusted as written, the file compiles; a glob (`use chrono::prelude::*;`) gives `name` only
+/// when it is one of these modules ([`glob_gives`]), and a missing name's help names the first.
+pub(super) fn homes(name: &str) -> &'static [&'static str] {
+    match name {
+        "Box" => &["std::boxed"],
+        "Option" => &["std::option"],
+        "Result" => &["std::result"],
+        "String" => &["std::string"],
+        "Vec" => &["std::vec"],
+        "Rc" => &["std::rc"],
+        "Weak" => &["std::rc", "std::sync"],
+        "Arc" | "Mutex" | "RwLock" => &["std::sync"],
+        "Cow" => &["std::borrow"],
+        "Cell" | "RefCell" => &["std::cell"],
+        "Reverse" => &["std::cmp"],
+        "Wrapping" | "Saturating" | "NonZero" => &["std::num"],
+        "HashMap" => &["std::collections", "std::collections::hash_map"],
+        "HashSet" => &["std::collections", "std::collections::hash_set"],
+        "BTreeMap" => &["std::collections", "std::collections::btree_map"],
+        "BTreeSet" => &["std::collections", "std::collections::btree_set"],
+        "VecDeque" => &["std::collections", "std::collections::vec_deque"],
+        "LinkedList" => &["std::collections", "std::collections::linked_list"],
+        "BinaryHeap" => &["std::collections", "std::collections::binary_heap"],
+        "Bound" => &["std::ops", "std::collections"],
+        "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" => &["std::ops"],
+        "PhantomData" => &["std::marker"],
+        "RandomState" => &["std::hash", "std::collections::hash_map"],
+        "Duration" => &["std::time", "chrono"],
+        "SystemTime" => &["std::time"],
+        "Path" | "PathBuf" => &["std::path"],
+        "CString" | "CStr" | "OsString" | "OsStr" => &["std::ffi"],
         "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6" => {
-            "net"
+            &["std::net"]
         }
-        _ if name.starts_with("NonZero") => "num",
-        _ if name.starts_with("Atomic") => "sync::atomic",
-        _ => return None,
-    })
+        "Nullable" => &["json_schema_rs"],
+        "Value" => &["serde_json", "serde_json::value"],
+        "RawValue" => &["serde_json::value"],
+        "Version" | "VersionReq" | "Comparator" => &["semver"],
+        "Uuid" => &["uuid"],
+        "DateTime" => &["chrono", "chrono::prelude", "jiff::civil"],
+        "NaiveDate" | "NaiveDateTime" | "NaiveTime" => {
+            &["chrono", "chrono::prelude", "chrono::naive"]
+        }
+        "Weekday" | "Month" => &["chrono", "chrono::prelude"],
+        "TimeDelta" => &["chrono"],
+        "Utc" | "FixedOffset" | "Local" => &["chrono", "chrono::prelude", "chrono::offset"],
+        "Timestamp" | "Span" | "SignedDuration" | "ZonedDateTime" => &["jiff"],
+        "Date" | "Time" | "ISOWeekDate" => &["jiff::civil"],
+        "Url" => &["url"],
+        "SmolStr" => &["smol_str"],
+        "Decimal" => &["rust_decimal", "rust_decimal::prelude"],
+        "BigDecimal" => &["bigdecimal"],
+        "Bytes" | "BytesMut" => &["bytes"],
+        "ArrayVec" | "ArrayString" => &["arrayvec"],
+        "SmallVec" => &["smallvec"],
+        "Either" => &["either"],
+        "IndexMap" => &["indexmap", "indexmap::map"],
+        "IndexSet" => &["indexmap", "indexmap::set"],
+        _ if name.starts_with("NonZero") && std_type(&[], name).is_some() => &["std::num"],
+        _ if name.starts_with("Atomic") && std_type(&[], name).is_some() => &["std::sync::atomic"],
+        _ => &[],
+    }
 }
 
-/// The path to import the type `name` of the table by, or the first one when several crates
-/// have it.
+/// The path to import the type `name` of the table by.
 pub(super) fn import_path(name: &str) -> Option<String> {
-    if let Some(module) = std_module(name)
-        && (name == "RandomState" || std_type(&[], name).is_some())
-    {
-        return Some(format!("std::{module}::{name}"));
+    homes(name)
+        .first()
+        .map(|home: &&str| format!("{home}::{name}"))
+}
+
+/// Whether the glob `path::*` (`["std", "collections"]`) gives the type `name` of the table.
+/// `core` and `alloc` are read as `std`, whose modules they share.
+pub(super) fn glob_gives(path: &[String], name: &str) -> bool {
+    let Some((krate, module)) = path.split_first() else {
+        return false;
+    };
+    let module: Vec<&str> = module.iter().map(String::as_str).collect();
+    let krate: &str = match krate.as_str() {
+        "std" | "core" | "alloc" => match module.as_slice() {
+            ["primitive"] => return primitive(name).is_some(),
+            ["prelude", ..] => return in_prelude(name),
+            // `io::Result`, `fmt::Result` and `thread::Result` are `Result`s.
+            ["io" | "fmt" | "thread"] => return name == "Result",
+            _ => "std",
+        },
+        krate => krate,
+    };
+    let mut full: String = krate.to_owned();
+    for segment in module {
+        full.push_str("::");
+        full.push_str(segment);
     }
-    if chrono_time_zone(name).is_some() {
-        return Some(format!("chrono::{name}"));
-    }
-    let krate: &str = CRATES
-        .into_iter()
-        .find(|krate: &&str| crate_type(krate, name).is_some())?;
-    Some(match (krate, name) {
-        ("jiff", "Date" | "Time" | "ISOWeekDate") => format!("jiff::civil::{name}"),
-        ("serde_json", "RawValue") => "serde_json::value::RawValue".to_owned(),
-        _ => format!("{krate}::{name}"),
-    })
+    homes(name).contains(&full.as_str())
 }
 
 /// The std atomic `name`, on the targets that have it.

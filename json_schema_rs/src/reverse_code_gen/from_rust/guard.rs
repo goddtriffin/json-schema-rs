@@ -24,15 +24,21 @@ const WASM_LEVEL: usize = 20 * 1024;
 /// [`ON_THIS_STACK`].
 const DEEP_STACK: usize = NESTING_LIMIT * 64 * 1024;
 
-/// How many schemas may be copies of one written elsewhere (a type written in place again).
-pub(super) const COPIES_LIMIT: usize = 1 << 16;
+/// The memory, in MiB, that copies of schemas written elsewhere (a type written in place again)
+/// may take. Real schemas take a few MiB; a schema that doubles at each type reaches it after a
+/// few dozen types.
+pub(super) const COPIES_MIB: usize = 512;
+
+/// How many schemas may be copies: as many as fit in [`COPIES_MIB`].
+const COPIES_LIMIT: usize = (COPIES_MIB << 20) / size_of::<JsonSchema>();
 
 /// Why a schema was not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Exceeded {
-    /// Reaching this node takes more than this many levels.
+    /// Reaching a node takes more than this many levels: the node is the innermost type of the
+    /// file the levels are in.
     Nesting(NodeId, usize),
-    /// With this node, more than [`COPIES_LIMIT`] schemas are copies.
+    /// With this node, the copies take more than [`COPIES_MIB`].
     Copies(NodeId),
 }
 
@@ -55,6 +61,8 @@ pub(super) struct Guard(Mutex<Progress>);
 struct Progress {
     /// The levels the schema being built is in.
     depth: usize,
+    /// The nodes of the file's types among those levels, with the depth each is at.
+    types: Vec<(NodeId, usize)>,
     /// The deepest it may be.
     limit: usize,
     /// The schemas written, copies included.
@@ -83,18 +91,24 @@ impl Guard {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Enters one level, for node `id`, and gives the count for [`Guard::built`]. `None` when
-    /// it must not be built; otherwise the caller calls [`Guard::leave`] afterwards.
-    pub(super) fn enter(&self, id: NodeId) -> Option<usize> {
+    /// Enters one level, for node `id` (`of_file` when it is a type of the file), and gives the
+    /// count for [`Guard::built`]. `None` when it must not be built; otherwise the caller calls
+    /// [`Guard::leave`] afterwards.
+    pub(super) fn enter(&self, id: NodeId, of_file: bool) -> Option<usize> {
         let mut progress: MutexGuard<'_, Progress> = self.progress();
         if progress.exceeded.is_some() {
             return None;
         }
         if progress.depth >= progress.limit {
-            progress.exceeded = Some(Exceeded::Nesting(id, progress.limit));
+            let at: NodeId = progress.types.last().map_or(id, |&(node, _)| node);
+            progress.exceeded = Some(Exceeded::Nesting(at, progress.limit));
             return None;
         }
         progress.depth += 1;
+        if of_file {
+            let depth: usize = progress.depth;
+            progress.types.push((id, depth));
+        }
         progress.written += 1;
         Some(progress.written)
     }
@@ -103,6 +117,13 @@ impl Guard {
     /// exceeded, when every level above would copy it for nothing.
     pub(super) fn leave(&self) -> bool {
         let mut progress: MutexGuard<'_, Progress> = self.progress();
+        if progress
+            .types
+            .last()
+            .is_some_and(|&(_, depth)| depth == progress.depth)
+        {
+            progress.types.pop();
+        }
         progress.depth -= 1;
         progress.exceeded.is_none()
     }

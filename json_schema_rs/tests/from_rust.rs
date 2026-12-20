@@ -975,6 +975,187 @@ fn a_std_name_outside_the_prelude_needs_its_import() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one line per mapped type")]
+fn a_glob_gives_every_mapped_type_its_module_exports() {
+    // (the glob's module, the type as written through it, the type in full)
+    for (module, ty, in_full) in [
+        ("chrono", "DateTime<Utc>", "chrono::DateTime<chrono::Utc>"),
+        ("chrono", "TimeDelta", "chrono::TimeDelta"),
+        ("chrono", "Duration", "chrono::Duration"),
+        ("chrono", "NaiveDate", "chrono::NaiveDate"),
+        (
+            "chrono::prelude",
+            "DateTime<Utc>",
+            "chrono::DateTime<chrono::Utc>",
+        ),
+        (
+            "chrono::prelude",
+            "DateTime<FixedOffset>",
+            "chrono::DateTime<chrono::FixedOffset>",
+        ),
+        (
+            "chrono::prelude",
+            "DateTime<Local>",
+            "chrono::DateTime<chrono::Local>",
+        ),
+        ("chrono::prelude", "NaiveDateTime", "chrono::NaiveDateTime"),
+        ("chrono::prelude", "NaiveTime", "chrono::NaiveTime"),
+        ("chrono::prelude", "Weekday", "chrono::Weekday"),
+        ("chrono::prelude", "Month", "chrono::Month"),
+        ("chrono::naive", "NaiveDate", "chrono::NaiveDate"),
+        (
+            "chrono::offset",
+            "chrono::DateTime<Utc>",
+            "chrono::DateTime<chrono::Utc>",
+        ),
+        (
+            "std::hash",
+            "std::collections::HashMap<String, u8, RandomState>",
+            "std::collections::HashMap<String, u8, std::hash::RandomState>",
+        ),
+        (
+            "std::collections::hash_map",
+            "HashMap<String, u8, RandomState>",
+            "std::collections::HashMap<String, u8, std::hash::RandomState>",
+        ),
+        (
+            "std::collections::hash_set",
+            "HashSet<u8>",
+            "std::collections::HashSet<u8>",
+        ),
+        (
+            "std::collections::btree_map",
+            "BTreeMap<String, u8>",
+            "std::collections::BTreeMap<String, u8>",
+        ),
+        (
+            "std::collections::btree_set",
+            "BTreeSet<u8>",
+            "std::collections::BTreeSet<u8>",
+        ),
+        (
+            "std::collections::vec_deque",
+            "VecDeque<u8>",
+            "std::collections::VecDeque<u8>",
+        ),
+        (
+            "std::collections::linked_list",
+            "LinkedList<u8>",
+            "std::collections::LinkedList<u8>",
+        ),
+        (
+            "std::collections::binary_heap",
+            "BinaryHeap<u8>",
+            "std::collections::BinaryHeap<u8>",
+        ),
+        ("std::collections", "Bound<u8>", "std::ops::Bound<u8>"),
+        (
+            "std::ops",
+            "RangeInclusive<u8>",
+            "std::ops::RangeInclusive<u8>",
+        ),
+        ("std::sync", "Weak<u8>", "std::sync::Weak<u8>"),
+        ("std::rc", "Weak<u8>", "std::rc::Weak<u8>"),
+        ("core::cell", "RefCell<u8>", "std::cell::RefCell<u8>"),
+        (
+            "alloc::borrow",
+            "Cow<'static, str>",
+            "std::borrow::Cow<'static, str>",
+        ),
+        (
+            "std::sync::atomic",
+            "AtomicU8",
+            "std::sync::atomic::AtomicU8",
+        ),
+        ("std::num", "NonZeroU8", "std::num::NonZeroU8"),
+        ("std::num", "NonZero<u8>", "std::num::NonZero<u8>"),
+        ("std::num", "Wrapping<u8>", "std::num::Wrapping<u8>"),
+        ("std::cmp", "Reverse<u8>", "std::cmp::Reverse<u8>"),
+        (
+            "std::marker",
+            "PhantomData<u8>",
+            "std::marker::PhantomData<u8>",
+        ),
+        ("std::net", "Ipv4Addr", "std::net::Ipv4Addr"),
+        ("std::path", "PathBuf", "std::path::PathBuf"),
+        ("std::ffi", "CString", "std::ffi::CString"),
+        ("std::time", "SystemTime", "std::time::SystemTime"),
+        (
+            "json_schema_rs",
+            "Nullable<u8>",
+            "json_schema_rs::Nullable<u8>",
+        ),
+        ("serde_json", "Value", "serde_json::Value"),
+        ("serde_json::value", "Value", "serde_json::Value"),
+        (
+            "serde_json::value",
+            "Box<RawValue>",
+            "Box<serde_json::value::RawValue>",
+        ),
+        ("semver", "VersionReq", "semver::VersionReq"),
+        ("uuid", "Uuid", "uuid::Uuid"),
+        ("jiff", "Timestamp", "jiff::Timestamp"),
+        ("jiff::civil", "Date", "jiff::civil::Date"),
+        ("jiff::civil", "DateTime", "jiff::civil::DateTime"),
+        ("url", "Url", "url::Url"),
+        ("smol_str", "SmolStr", "smol_str::SmolStr"),
+        ("rust_decimal", "Decimal", "rust_decimal::Decimal"),
+        ("rust_decimal::prelude", "Decimal", "rust_decimal::Decimal"),
+        ("bigdecimal", "BigDecimal", "bigdecimal::BigDecimal"),
+        ("bytes", "BytesMut", "bytes::BytesMut"),
+        ("arrayvec", "ArrayVec<u8, 4>", "arrayvec::ArrayVec<u8, 4>"),
+        ("arrayvec", "ArrayString<4>", "arrayvec::ArrayString<4>"),
+        (
+            "smallvec",
+            "SmallVec<[u8; 4]>",
+            "smallvec::SmallVec<[u8; 4]>",
+        ),
+        ("either", "Either<u8, String>", "either::Either<u8, String>"),
+        (
+            "indexmap",
+            "IndexMap<String, u8>",
+            "indexmap::IndexMap<String, u8>",
+        ),
+        (
+            "indexmap::map",
+            "IndexMap<String, u8>",
+            "indexmap::IndexMap<String, u8>",
+        ),
+        ("indexmap::set", "IndexSet<u8>", "indexmap::IndexSet<u8>"),
+    ] {
+        let expected: Value = schema(&format!(
+            "#[derive(ToJsonSchema)] struct A {{ a: {in_full} }}"
+        ));
+        let actual: Value = schema(&format!(
+            "use {module}::*; #[derive(ToJsonSchema)] struct A {{ a: {ty} }}"
+        ));
+        assert_eq!(expected, actual, "use {module}::*; {ty}");
+    }
+}
+
+#[test]
+fn a_glob_does_not_give_a_mapped_type_its_module_lacks() {
+    for (module, ty) in [
+        ("chrono::prelude", "TimeDelta"),
+        ("chrono::offset", "NaiveDate"),
+        ("std::collections", "RandomState"),
+        ("std::collections::hash_map", "HashSet<u8>"),
+        ("serde_json", "Box<RawValue>"),
+        ("indexmap::set", "IndexMap<String, u8>"),
+        ("jiff", "Date"),
+    ] {
+        let text: String =
+            format!("use {module}::*; #[derive(ToJsonSchema)] struct A {{ a: {ty} }}");
+        let expected: Vec<DiagnosticKind> = vec![DiagnosticKind::UnknownType];
+        let actual: Vec<DiagnosticKind> = diagnostics_of(&text, None)
+            .into_iter()
+            .map(|diagnostic: SourceDiagnostic| diagnostic.kind)
+            .collect();
+        assert_eq!(expected, actual, "{text}");
+    }
+}
+
+#[test]
 fn a_prelude_name_needs_no_import() {
     let expected: Value = schema(
         "#[derive(ToJsonSchema)] struct A { a: std::option::Option<std::vec::Vec<\
@@ -1080,4 +1261,78 @@ mod readme {
         assert!(readme.contains(&format!("```rust\n{example}```")));
         main().expect("a schema");
     }
+}
+
+/// The kinds of the diagnostics [`FromRustError::shown`] keeps, with all the kinds there are.
+fn shown_kinds(text: &str) -> (Vec<DiagnosticKind>, Vec<DiagnosticKind>) {
+    let options: FromRustOptions<'_> = FromRustOptions {
+        root: None,
+        settings: ReverseCodeGenSettings::default(),
+    };
+    match rust_to_json_schema(&RustSource::new(text), &options) {
+        Ok(from_rust) => panic!("expected diagnostics, got {:?}", from_rust.result),
+        Err(error) => (
+            error
+                .shown()
+                .map(|diagnostic: &SourceDiagnostic| diagnostic.kind)
+                .collect(),
+            error
+                .diagnostics
+                .iter()
+                .map(|diagnostic: &SourceDiagnostic| diagnostic.kind)
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn after_a_syntax_error_a_name_that_may_follow_from_it_is_not_shown() {
+    let text: &str = "#[derive(ToJsonSchema)]\nstruct A { a: Missing }\nstruct B { b: u8 = }\n";
+    let expected: (Vec<DiagnosticKind>, Vec<DiagnosticKind>) = (
+        vec![DiagnosticKind::Syntax],
+        vec![DiagnosticKind::UnknownType, DiagnosticKind::Syntax],
+    );
+    let actual: (Vec<DiagnosticKind>, Vec<DiagnosticKind>) = shown_kinds(text);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn without_a_syntax_error_every_diagnostic_is_shown() {
+    let text: &str = "#[derive(ToJsonSchema)]\nstruct A { a: Missing }\n";
+    let expected: (Vec<DiagnosticKind>, Vec<DiagnosticKind>) = (
+        vec![DiagnosticKind::UnknownType],
+        vec![DiagnosticKind::UnknownType],
+    );
+    let actual: (Vec<DiagnosticKind>, Vec<DiagnosticKind>) = shown_kinds(text);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_generator_error_names_the_root_and_how_to_go_on() {
+    let from_rust: FromRust = FromRust {
+        roots: Vec::new(),
+        root: "A".to_owned(),
+        result: Err(vec![ReverseCodeGenError::UnrepresentableKeyword {
+            dialect: TargetDialect::Draft04,
+            keyword: "$dynamicRef".to_owned(),
+            pointer: "/properties/a".to_owned(),
+        }]),
+        warnings: Vec::new(),
+    };
+    let expected: Vec<SourceDiagnostic> = vec![SourceDiagnostic {
+        kind: DiagnosticKind::Generator,
+        message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
+                  cannot be written exactly in draft-04"
+            .to_owned(),
+        help: Some(
+            "choose a newer target dialect, or change the type so it does not need `$dynamicRef`"
+                .to_owned(),
+        ),
+        span: None,
+    }];
+    let actual: Vec<SourceDiagnostic> = match from_rust.into_schema() {
+        Ok(_) => panic!("expected the generator's error"),
+        Err(error) => error.diagnostics,
+    };
+    assert_eq!(expected, actual);
 }

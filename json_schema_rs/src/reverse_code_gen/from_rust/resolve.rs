@@ -160,6 +160,9 @@ pub(super) struct Lowerer<'f, 'm> {
     cache: HashMap<String, NodeId>,
     /// The nodes of the aliases without parameters that lowered without a problem.
     aliases: HashMap<usize, NodeId>,
+    /// The aliases of the chains [`Self::expand_chain`] is expanding: a cycle of them then
+    /// expands as any other alias does, one level deeper each time, to the nesting limit.
+    chaining: HashSet<usize>,
     /// The node that stands in for every type that failed.
     failed: Option<NodeId>,
     /// The last names of the types with a hand-written `ToJsonSchema`.
@@ -212,6 +215,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             graph: Graph::default(),
             cache: HashMap::new(),
             aliases: HashMap::new(),
+            chaining: HashSet::new(),
             failed: None,
             hand_written: OnceCell::new(),
             schema_withs: OnceCell::new(),
@@ -645,10 +649,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 "cannot find `{path}`: it may come from `{glob}`, whose names are not in this \
                  file, and only this file is read"
             ),
-            Missing::Unknown if import.is_some() => {
+            Missing::Unknown | Missing::Cycle if import.is_some() => {
                 format!("cannot find `{path}`: nothing here declares or imports it")
             }
-            Missing::Unknown => format!(
+            Missing::Unknown | Missing::Cycle => format!(
                 "cannot find `{path}`: only this file's types and the types json-schema-rs maps \
                  are known here"
             ),
@@ -1185,6 +1189,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         {
             return node;
         }
+        if matches!(arguments, PathArguments::None) && item.generics.params.is_empty() {
+            self.expand_chain(alias, env, span, depth);
+        }
         let problems: usize = self.diagnostics.len();
         let Some((params, _)) = self.bind_params(
             Params {
@@ -1209,6 +1216,68 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             self.aliases.insert(alias, node);
         }
         node
+    }
+
+    /// Expands first the aliases the alias `alias` names through, as `type A = B;` does, the
+    /// innermost first: each is then known, so a chain of aliases recurses no deeper than one.
+    /// What they report is left to the expansion that reaches them.
+    fn expand_chain(&mut self, alias: usize, env: &Env, span: Span, depth: usize) {
+        if !self.chaining.insert(alias) {
+            return;
+        }
+        let mut chain: Vec<usize> = Vec::new();
+        let mut at: usize = alias;
+        while let Some(next) = self.plain_alias(at) {
+            if self.aliases.contains_key(&next) || !self.chaining.insert(next) {
+                break;
+            }
+            chain.push(next);
+            at = next;
+        }
+        let problems: usize = self.diagnostics.len();
+        for &inner in chain.iter().rev() {
+            self.expand_alias(inner, &PathArguments::None, env, span, depth);
+            if self.diagnostics.len() > problems {
+                self.diagnostics.truncate(problems);
+                break;
+            }
+        }
+        self.chaining.remove(&alias);
+        for inner in chain {
+            self.chaining.remove(&inner);
+        }
+    }
+
+    /// The alias without parameters that the alias `alias` is, when its type is a path to one.
+    fn plain_alias(&self, alias: usize) -> Option<usize> {
+        let Type::Path(TypePath {
+            qself: None, path, ..
+        }) = &*self.file.aliases[alias].item.ty
+        else {
+            return None;
+        };
+        if path
+            .segments
+            .iter()
+            .any(|segment| !matches!(segment.arguments, PathArguments::None))
+        {
+            return None;
+        }
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| unraw(&segment.ident))
+            .collect();
+        let scope: ScopeId = self.file.aliases[alias].scope;
+        match self
+            .names
+            .resolve(&segments, path.leading_colon.is_some(), scope)
+        {
+            Resolved::Alias(next) if self.file.aliases[next].item.generics.params.is_empty() => {
+                Some(next)
+            }
+            _ => None,
+        }
     }
 
     /// Binds `generics` to `arguments` (written in `env`), defaults filled in from `scope`;
