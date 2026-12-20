@@ -5272,8 +5272,10 @@ it sits between code it does.
 - **A linker script in a build script**, because it reaches `cargo install` (a profile or a `.cargo/config.toml` in
   this workspace does not) and the generic functions of `syn` and the standard library (an attribute cannot).
   It only moves functions: the code in them is the same.
-- **Optimized Linux builds only, and not with mold, gold or wild**, which do not take such a script. Anywhere
-  else the binary links as usual and only uses more memory.
+- **Optimized Linux builds only, and only where the linker takes the script.** mold and gold do not, and either can be
+  the system's `ld` with nothing in the build's settings naming it. So the build script first links an empty program
+  with the same compiler, target, linker, flags and script, and leaves the script out if that fails. Anywhere else,
+  or with `JSONSCHEMARS_NO_LINKER_SCRIPT=1`, the binary links as usual and only uses more memory.
 
 ### Release
 

@@ -56,6 +56,9 @@ features the generated code needs (`chrono`, `uuid`, ...) on `json-schema-rs`.
 prebuilt binaries for macOS, Linux (glibc and musl) and Windows, each on x86_64 and aarch64, through
 every channel below.
 
+If linking fails on Linux, set `JSONSCHEMARS_NO_LINKER_SCRIPT=1`: the build then leaves out the linker script that
+lowers the CLI's memory use.
+
 | Channel | Command |
 |---|---|
 | Shell (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.sh \| sh` |
