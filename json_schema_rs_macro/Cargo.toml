@@ -56,10 +56,10 @@ workspace = true
 [dependencies]
 json-schema-rs = { workspace = true, optional = true }
 json-schema-rs-reverse-core.workspace = true
-proc-macro2.workspace = true
-quote.workspace = true
+proc-macro2 = { workspace = true, features = ["proc-macro"] }
+quote = { workspace = true, features = ["proc-macro"] }
 serde_json = { workspace = true, optional = true }
-syn = { workspace = true, features = ["full", "visit"] }
+syn = { workspace = true, features = ["full", "proc-macro", "visit"] }
 
 # The derive tests run without `codegen` too (`make test`), but this one also expands `json_schema_to_rust!`.
 [[test]]

@@ -5256,6 +5256,23 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   camera, microphone, geolocation, payment and USB). The site keeps every default: it is never framed, and it
   uses only file reading, drag and drop, a module worker with wasm, and clipboard writes, which none restrict.
 
+### CLI memory
+
+Most of a short `jsonschemars` run's peak memory is the binary itself: Linux maps file pages in 64 KB windows
+around each first touch, so a run pays for every window its code touches, not for the code it runs. Codegen
+runs functions on about 2.8 MB of pages spread over the whole text, so code it never runs costs memory wherever
+it sits between code it does.
+
+- **Rarely run code is linked apart.** `jsonschemars/cold_code.ld`, passed by `jsonschemars/build.rs`, groups the
+  backtrace, YAML and schema-generation code (with `syn`) ahead of everything else. Without it, the Rust-source
+  reader and the schema generator raise every other command's peak by 15 to 17%, since rustc orders a crate's
+  functions by definition and shared generics by name, which interleaves them with the validator and codegen.
+- **A linker script in a build script**, because it reaches `cargo install` (a profile or a `.cargo/config.toml` in
+  this workspace does not) and the generic functions of `syn` and the standard library (an attribute cannot).
+  It only moves functions: the code in them is the same.
+- **Optimized Linux builds only, and not with mold, gold or wild**, which do not take such a script. Anywhere
+  else the binary links as usual and only uses more memory.
+
 ### Release
 
 A `v*` tag runs `.github/workflows/release.yml`, which [dist](https://github.com/axodotdev/cargo-dist) generates
