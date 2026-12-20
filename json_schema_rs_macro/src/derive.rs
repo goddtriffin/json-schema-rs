@@ -119,6 +119,8 @@ fn inferred_bounds(generics: &Generics, types: &[TypeRef]) -> Vec<WherePredicate
 /// `::json_schema_rs`), as serde does for its own `crate` attribute: every path in the
 /// expansion goes through that one import.
 pub fn expand_to_json_schema(input: &DeriveInput) -> SynResult<TokenStream2> {
+    #[cfg(feature = "source-equivalence")]
+    ITEM_TEXT.set(quote! { #input }.to_string());
     let model: TypeModel = read_model(input)?;
     let krate: &syn::Path = &model.crate_path;
     let body: TokenStream2 = expand_body(&model);
@@ -578,6 +580,7 @@ fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2
     let support: TokenStream2 = support();
     let name_expr: TokenStream2 = preferred_name(name, generics);
     let reads_absent: TokenStream2 = reads_absent_const(ty);
+    let declare: TokenStream2 = declare_site(name);
     let root: TokenStream2 = checked_root(
         name,
         quote! {
@@ -603,12 +606,14 @@ fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2
             fn json_schema_with(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
+                #declare
                 #support::forwarded_schema::<Self, #ty>(generator, #name_expr)
             }
 
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
+                #declare
                 #support::forwarded_flattened::<Self, #ty>(generator)
             }
 
@@ -638,8 +643,50 @@ fn checked_root(_name: &Ident, root: TokenStream2) -> TokenStream2 {
 /// `root` as is.
 #[cfg(feature = "source-equivalence")]
 fn checked_root(name: &Ident, root: TokenStream2) -> TokenStream2 {
-    if !proc_macro::is_available() {
+    let Some(site) = equivalence_site(name) else {
         return root;
+    };
+    let support: TokenStream2 = support();
+    quote! {
+        #support::equivalence::checked_root(
+            generator,
+            #site,
+            ::core::any::type_name::<Self>(),
+            |generator: __json_schema_rs::SchemaGenerator| #root,
+        )
+    }
+}
+
+/// Nothing: the source-equivalence check is off.
+#[cfg(not(feature = "source-equivalence"))]
+fn declare_site(_name: &Ident) -> TokenStream2 {
+    TokenStream2::new()
+}
+
+/// The statement that tells the source-equivalence check where the type `name` is declared, so
+/// the roots that reach it can read it when a macro writes it.
+#[cfg(feature = "source-equivalence")]
+fn declare_site(name: &Ident) -> TokenStream2 {
+    equivalence_site(name).map_or_else(TokenStream2::new, |site: TokenStream2| {
+        let support: TokenStream2 = support();
+        quote! {
+            #support::equivalence::declare(#site, ::core::any::type_name::<Self>());
+        }
+    })
+}
+
+#[cfg(feature = "source-equivalence")]
+thread_local! {
+    /// The text of the item being expanded ([`expand_to_json_schema`] sets it): the check needs the whole
+    /// item where the emitter has only its model.
+    static ITEM_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The `equivalence::Site` of the type `name`, an expression; `None` outside a compiler run.
+#[cfg(feature = "source-equivalence")]
+fn equivalence_site(name: &Ident) -> Option<TokenStream2> {
+    if !proc_macro::is_available() {
+        return None;
     }
     let support: TokenStream2 = support();
     let span: proc_macro::Span = name.span().unwrap();
@@ -657,20 +704,19 @@ fn checked_root(name: &Ident, root: TokenStream2) -> TokenStream2 {
     let file: LitStr = LitStr::new(&span.file(), name.span());
     let line: usize = span.line();
     let column: usize = span.column();
-    quote! {
-        #support::equivalence::checked_root(
-            generator,
-            &#support::equivalence::Site {
-                file: #file,
-                text: #text,
-                line: #line,
-                column: #column,
-                module_path: ::core::module_path!(),
-            },
-            ::core::any::type_name::<Self>(),
-            |generator: __json_schema_rs::SchemaGenerator| #root,
-        )
-    }
+    let item: LitStr = ITEM_TEXT.with_borrow(|text: &String| LitStr::new(text, name.span()));
+    // `line!()` and `column!()` give the outermost macro call the item comes from.
+    Some(quote! {
+        &#support::equivalence::Site {
+            file: #file,
+            text: #text,
+            line: #line,
+            column: #column,
+            module_path: ::core::module_path!(),
+            item: #item,
+            call: (::core::line!(), ::core::column!()),
+        }
+    })
 }
 
 /// Whether each instantiation of a type with `generics` is a type of its own to the generator:
@@ -743,6 +789,7 @@ fn named_type_impl(
         None => (quote! {}, quote! { Self::__json_schema_rs_body }),
     };
     let keys_fn: TokenStream2 = flattened_keys_fn(flattened_keys);
+    let declare: TokenStream2 = declare_site(name);
     let root: TokenStream2 = checked_root(
         name,
         quote! {
@@ -793,6 +840,7 @@ fn named_type_impl(
             fn json_schema_with(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
+                #declare
                 #support::named_schema(
                     generator,
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
@@ -805,6 +853,7 @@ fn named_type_impl(
             fn json_schema_flattened(
                 generator: &mut __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::JsonSchema {
+                #declare
                 #support::named_flattened(
                     generator,
                     <Self as __json_schema_rs::ToJsonSchema>::schema_id(),

@@ -203,15 +203,15 @@ fn nameable(file: &SourceFile, scope: json_schema_rs_reverse_core::source::Scope
 #[cfg(feature = "source-equivalence")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemSkip {
-    /// A [`DiagnosticKind`]'s name, `MacroWritten` for an item the scan does not see (one a
-    /// macro writes) or `TypeName` for a `type_name` that does not parse.
+    /// A [`DiagnosticKind`]'s name, `MacroWritten` for an item a macro writes that could
+    /// not be put back in the text or `TypeName` for a `type_name` that does not parse.
     pub(crate) kind: String,
     /// The first diagnostic's message.
     pub(crate) message: String,
 }
 
-/// The root document of the derived item whose name starts at `line`:`column` (1-based, in
-/// chars) of the file `text`, with the generic arguments of `type_name` (the item's
+/// The root document of the derived item whose name starts in `name` (a byte range) of the
+/// file `text`, with the generic arguments of `type_name` (the item's
 /// `type_name::<Self>()`), as the derive's `json_schema_root` builds it from a generator with
 /// `settings`. `module_path` is `module_path!()` at the item. Also gives the root's
 /// `type_name`, as the source path prints it.
@@ -223,21 +223,22 @@ pub(crate) struct ItemSkip {
 pub(crate) fn item_root(
     text: &str,
     module_path: &str,
-    (line, column): (usize, usize),
+    name: &Range<usize>,
     type_name: &str,
     settings: &ReverseCodeGenSettings,
 ) -> Result<(GeneratedSchemaResult, String), ItemSkip> {
     let mut file: SourceFile = scan(text);
     let at = |file: &SourceFile| {
         file.items.iter().position(|item| {
-            let (start, _, _) = file.position(item.input.ident.span());
-            start.line == line && start.column == column
+            let (_, _, bytes) = file.position(item.input.ident.span());
+            name.contains(&bytes.start)
         })
     };
     let Some(found) = at(&file) else {
         return Err(ItemSkip {
             kind: "MacroWritten".to_owned(),
-            message: "the scan finds no item here: a macro writes it".to_owned(),
+            message: "a macro writes this item, and the scan cannot read it from the macro's call"
+                .to_owned(),
         });
     };
     // The build compiled the item, so its own `cfg`s held (a `feature` the no-cfg reading
