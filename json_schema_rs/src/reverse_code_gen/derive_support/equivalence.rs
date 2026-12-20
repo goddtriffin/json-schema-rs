@@ -168,8 +168,8 @@ fn path_of(declared: Declared) -> Vec<&'static str> {
 /// range `root`'s name is in (empty when the text does not have it).
 ///
 /// Each such item goes in front of the macro call it comes from, inside the modules and
-/// functions the macro writes around it (a module gets `use super::*`, for the imports the
-/// derive does not see). Two blocks may have types of one path: `root` comes first, then the
+/// functions the macro writes around it (a module gets the imports the derive does not see:
+/// `use super::*`, and the `BTreeMap` that `json_schema_to_rust!` imports in a module it writes). Two blocks may have types of one path: `root` comes first, then the
 /// others of its call, the last built first (so the ones the derive has just built for `root`),
 /// and a path that is taken is not put in again.
 fn expanded_text(root: Declared) -> (String, Range<usize>) {
@@ -231,7 +231,9 @@ fn expanded_text(root: Declared) -> (String, Range<usize>) {
             for (kind, name) in &inner {
                 let head: String = match kind {
                     ScopeKind::Function => format!("fn {name}() {{\n"),
-                    _ => format!("mod {name} {{ use super::*;\n"),
+                    _ => {
+                        format!("mod {name} {{ use super::*; use std::collections::BTreeMap;\n")
+                    }
                 };
                 out.push_str(&head);
             }

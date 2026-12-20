@@ -6,7 +6,7 @@
 //! anyone's, so here both end in a diagnostic.
 
 use super::generate::{Graph, NodeId};
-use crate::json_schema::JsonSchema;
+use crate::json_schema::{JsonSchema, schema_count};
 use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -61,8 +61,10 @@ struct Progress {
     written: usize,
     /// How many of `written` are copies.
     copies: usize,
-    /// The size of each node's schema once it is built, by node and [`Place`]; 0 before.
-    sizes: Vec<usize>,
+    /// The generator's `twin_schemas` when it was last read.
+    twins: usize,
+    /// Whether each node's schema was built before, by node and [`Place`].
+    seen: Vec<bool>,
     /// Why the schema is not built to its end.
     exceeded: Option<Exceeded>,
 }
@@ -106,24 +108,36 @@ impl Guard {
     }
 
     /// Counts `schema` of node `id`, written at `place`, which [`Guard::enter`] gave `entered`.
-    pub(super) fn built(&self, id: NodeId, place: Place, entered: usize, schema: &JsonSchema) {
+    ///
+    /// What a copy holds is counted in `schema` itself: a type below that several others hold is a
+    /// definition by then, so however much it took to build, its copies are `$ref`s. The twins
+    /// `generator` made of such definitions while it built `schema` are copies too.
+    pub(super) fn built(
+        &self,
+        id: NodeId,
+        place: Place,
+        entered: usize,
+        schema: &JsonSchema,
+        generator: &SchemaGenerator,
+    ) {
+        let mut progress: MutexGuard<'_, Progress> = self.progress();
+        let twins: usize = generator.twin_schemas - progress.twins;
+        progress.twins = generator.twin_schemas;
+        progress.copy(id, twins);
         if schema.ref_.is_some() {
             return;
         }
-        let mut progress: MutexGuard<'_, Progress> = self.progress();
         let at: usize = id * 2 + place as usize;
-        if progress.sizes.len() <= at {
-            progress.sizes.resize(at + 1, 0);
+        if progress.seen.len() <= at {
+            progress.seen.resize(at + 1, false);
         }
-        let now: usize = progress.written - entered + 1;
-        let size: usize = progress.sizes[at];
-        if size == 0 {
-            progress.sizes[at] = now;
+        if !std::mem::replace(&mut progress.seen[at], true) {
             return;
         }
         // The generator keeps a body that is the same everywhere, and copies it: one level was
         // entered, whatever the copy holds.
-        let more: usize = size.saturating_sub(now);
+        let now: usize = progress.written - entered + 1;
+        let more: usize = schema_count(schema).saturating_sub(now);
         progress.written += more;
         progress.copy(id, more + 1);
     }

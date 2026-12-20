@@ -588,6 +588,10 @@ pub struct SchemaGenerator {
     model_anchors: HashSet<String>,
     /// How serde reads the value being built.
     reader: Reader,
+    /// How many schemas the twins ([`SchemaGenerator::flattened_twin`]) hold, which `from_rust`
+    /// bounds: types that flatten each other have a twin for each set of keys hidden from them.
+    #[cfg(feature = "from-rust")]
+    twin_schemas: usize,
 }
 
 impl SchemaGenerator {
@@ -2420,6 +2424,10 @@ impl SchemaGenerator {
 
     /// Sets the body of the definition at `index` in the current resource.
     pub(super) fn set_definition_body(&mut self, index: usize, body: JsonSchema) {
+        #[cfg(feature = "from-rust")]
+        if self.current_scope().twin_origins.contains_key(&index) {
+            self.twin_schemas += crate::json_schema::schema_count(&body);
+        }
         self.current_scope().definitions[index].body = Some(Schema::from(body));
     }
 

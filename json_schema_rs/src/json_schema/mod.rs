@@ -16,6 +16,8 @@ pub mod spec_version;
 pub mod type_set;
 
 pub use depth::SCHEMA_NESTING_LIMIT;
+#[cfg(feature = "from-rust")]
+pub(crate) use depth::schema_count;
 pub use dialect::{
     ContentMode, Dialect, DialectWarning, ExclusiveBounds, FormatMode, IntegerSemantics, Keyword,
     RefSiblings, ResolvedDialect, SubschemaPosition, UnknownFormats, Vocabulary, VocabularyKind,

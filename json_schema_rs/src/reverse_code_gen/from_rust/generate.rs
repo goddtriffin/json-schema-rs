@@ -417,7 +417,8 @@ impl Graph {
         };
         let schema: JsonSchema = self.schema_within(id, generator);
         if matches!(self.nodes[id].kind, Kind::User(_)) {
-            self.guard.built(id, Place::Used, entered, &schema);
+            self.guard
+                .built(id, Place::Used, entered, &schema, generator);
         }
         if self.guard.leave() {
             schema
@@ -481,7 +482,8 @@ impl Graph {
         };
         let schema: JsonSchema = self.flattened_within(id, generator);
         if matches!(self.nodes[id].kind, Kind::User(_)) {
-            self.guard.built(id, Place::Flattened, entered, &schema);
+            self.guard
+                .built(id, Place::Flattened, entered, &schema, generator);
         }
         if self.guard.leave() {
             schema

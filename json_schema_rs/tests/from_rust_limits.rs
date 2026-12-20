@@ -318,21 +318,11 @@ fn a_chain_of_200_structs_is_generated() {
 
 #[test]
 fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
-    for (link, inline_subschemas) in [
-        (
-            "#[derive(ToJsonSchema)] struct S$i { a: S$n, b: S$n }",
-            true,
-        ),
-        (
-            "#[derive(ToJsonSchema)] enum S$i { A(S$n), B { a: S$n } }",
-            true,
-        ),
-        (
-            "#[derive(ToJsonSchema)] #[serde(untagged)] enum S$i { A { #[serde(flatten)] a: S$n }, B { #[serde(flatten)] a: S$n } }",
-            false,
-        ),
+    for link in [
+        "#[derive(ToJsonSchema)] struct S$i { a: S$n, b: S$n }",
+        "#[derive(ToJsonSchema)] enum S$i { A(S$n), B { a: S$n } }",
     ] {
-        let actual: Vec<(DiagnosticKind, String)> = messages(&chain(40, link), inline_subschemas);
+        let actual: Vec<(DiagnosticKind, String)> = messages(&chain(40, link), true);
         assert_eq!(1, actual.len(), "{link}");
         assert_eq!(DiagnosticKind::RecursionLimit, actual[0].0);
         assert!(
@@ -340,6 +330,33 @@ fn a_schema_that_doubles_at_each_type_is_a_diagnostic() {
             "{actual:?}"
         );
     }
+}
+
+/// The compiled derive builds the same enums (`derive_shared_payloads.rs`): a payload two variants
+/// hold is one definition, so each type adds as much as the one before.
+#[test]
+fn nested_enums_that_share_payloads_are_generated() {
+    for link in [
+        "#[derive(ToJsonSchema)] #[serde(tag = \"t$i\")] enum S$i { A(Box<S$n>), B(Box<S$n>), C { c: Vec<S$i> } }",
+        "#[derive(ToJsonSchema)] #[serde(tag = \"t$i\", deny_unknown_fields)] enum S$i { A(S$n), B(S$n) }",
+        "#[derive(ToJsonSchema)] #[serde(tag = \"t\")] enum S$i { A(S$n), B(S$n) }",
+        "#[derive(ToJsonSchema)] #[serde(untagged)] enum S$i { A { #[serde(flatten)] a: S$n }, B { #[serde(flatten)] a: S$n } }",
+    ] {
+        let actual: Vec<(DiagnosticKind, String)> = messages(&chain(24, link), false);
+        assert_eq!(Vec::<(DiagnosticKind, String)>::new(), actual, "{link}");
+    }
+}
+
+/// Each type has a copy for every type above it, with a property for each tag those hide.
+#[test]
+fn a_long_chain_of_closed_flattened_enums_is_a_diagnostic() {
+    let link: &str = "#[derive(ToJsonSchema)] #[serde(tag = \"t$i\", deny_unknown_fields)] enum S$i { A(S$n), B(S$n), C { c: u8 } }";
+    let expected: Vec<DiagnosticKind> = vec![DiagnosticKind::RecursionLimit];
+    let actual: Vec<DiagnosticKind> = messages(&chain(240, link), false)
+        .into_iter()
+        .map(|(kind, _): (DiagnosticKind, String)| kind)
+        .collect();
+    assert_eq!(expected, actual);
 }
 
 #[test]

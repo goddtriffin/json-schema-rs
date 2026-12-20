@@ -395,6 +395,27 @@ fn schema_children<'v>(schema: &'v JsonSchema, out: &mut Vec<(Step<'v>, Node<'v>
     );
 }
 
+/// How many schemas `schema` holds, itself and the boolean schemas of its maps and lists
+/// included; an array or object of a keyword kept as a value counts as one too, since it can hold
+/// schemas. Iterative.
+#[cfg(feature = "from-rust")]
+pub(crate) fn schema_count(schema: &JsonSchema) -> usize {
+    let booleans =
+        |count: usize, schema: &Schema| count + usize::from(schema.as_object().is_none());
+    let mut count: usize = 0;
+    let mut open: Vec<(Step<'_>, Node<'_>)> = vec![(Step::Root, Node::Schema(schema))];
+    while let Some((_, node)) = open.pop() {
+        count += match node {
+            Node::Schema(_) | Node::Value(_) => 1,
+            Node::Schemas(map) => map.values().fold(0, booleans),
+            Node::List(list) => list.iter().fold(0, booleans),
+            Node::Values(_) | Node::Strings => 0,
+        };
+        node.children(&mut open);
+    }
+    count
+}
+
 /// Whether the containers of the schema object `schema`, at `depth`, all nest within the limit,
 /// counted as [`schema_children`] counts them. Recurses, at most [`SCHEMA_NESTING_LIMIT`] + 1
 /// levels deep: it allocates nothing, so it is the fast path of [`check_model_nesting`].

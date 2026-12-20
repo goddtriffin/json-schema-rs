@@ -5005,13 +5005,16 @@ dialect and setting.
   most the file's globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
   `A<Vec<T>>`), the types one written type expands to, and type names each have a limit; instantiations
   are a work queue, not recursion. A type without parameters counts toward none of them.
+  The derive has none of these limits, its attribute strings (`with`, `from`, `bound`) included: its input is
+  the author's own program, which rustc reads first, and a type that compiles must keep its schema.
 - **The generator's nesting is bounded here, not in the generator.** A definition's body is built inside the
   one that first uses it, so a chain of types takes stack for each. The compiled derive does the same, on
   types a program's author wrote. `from_rust` builds on the caller's stack up to a nesting every main thread
   holds, and past it starts again on a thread with the stack its limit needs, so ordinary files pay for no
   thread; WebAssembly has no threads, so there the limit is what its stack has left, and the playground links
   a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
-  double at each step, so copies are counted too.
+  double at each step, and a closed type below several flattened ones has a copy for each set of keys they
+  hide, so the schemas of copies are counted too, as written: a body that became a `$ref` counts as one.
 - **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
   distinct string, so a long session (the playground) grows only with the distinct names it has seen. A
   process that reads text from strangers without end grows with it; the function's documentation says so.

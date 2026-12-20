@@ -21,6 +21,8 @@ routes = [
   "/playground/reverse-codegen",
   # The reverse page's error state: a share link to a source with two unsupported constructs.
   "/playground/reverse-codegen#v1=XYwxCoNAEEWvMoyNAU-wkC5VWpPKEVnWSVzJzsLOmBTi3YOxS_Xh8d5fUfNSAqPDqhu5xDfXt3zVLG2YOPlTT6JWlmBwVy6wkgAAiE_soLUS5dkcqOpmzTLoL6uPGT7RJjgD4YNwv9pFTj6-_uI5R-HRgcXEzl28cUOykeD2BQ",
+  # Its warning state: a schema that does not follow a `cfg_attr`.
+  "/playground/reverse-codegen#v1=FYtJCoAwDAC_Euqlgi_wCV7VkxUJbVxAU0hTL8W_q3OdmWJSzOLJtKaaAslxkx1ilyL3fqcL69lxUsleYUwkUBzDRzX5dVtQVSw28IlANtCK-dT6X_6G8aIWepWDt8bx49g8Lw",
   "/privacy",
   "/terms",
 ]
