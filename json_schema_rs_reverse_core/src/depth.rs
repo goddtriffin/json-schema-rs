@@ -152,6 +152,160 @@ pub fn too_deep(tokens: &[TokenTree], path_segments: bool) -> Option<Span> {
     None
 }
 
+/// The brackets inside each other that [`surely_shallow`] follows.
+const FOLLOWED_BRACKETS: usize = 24;
+
+/// Whether each item of `text` surely nests at most [`SYNTAX_NESTING_LIMIT`] levels, from its
+/// bytes alone: [`too_deep`] copies every token, which would show in the time an ordinary file
+/// takes. `false` means "not known", as for text with a literal this does not follow.
+///
+/// `text` must be source the lexer took. This counts at least what [`Level::read`] does: every
+/// word and operator. A `,` or `;` forgets them only outside generic arguments, and so does the
+/// keyword of an item where one can start: no type or expression goes on there.
+#[must_use]
+pub fn surely_shallow(text: &str) -> bool {
+    let bytes: &[u8] = text.as_bytes();
+    // Each level takes at least one byte.
+    if bytes.len() <= SYNTAX_NESTING_LIMIT {
+        return true;
+    }
+    // The words and operators counted, and the generic argument lists open, in the group around
+    // the current one and in those around it.
+    let mut outer: [(usize, usize); FOLLOWED_BRACKETS] = [(0, 0); FOLLOWED_BRACKETS];
+    let mut groups: usize = 0;
+    let mut run: usize = 0;
+    let mut angles: usize = 0;
+    // The sum of `outer`'s runs, and a level for each group.
+    let mut floor: usize = 0;
+    let mut at: usize = 0;
+    // The last byte that is not of a space or a comment.
+    let mut last: u8 = b';';
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        let before: u8 = last;
+        if !byte.is_ascii_whitespace() {
+            last = byte;
+        }
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' | b'#' => continue,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9' => {
+                let start: usize = at - 1;
+                at += word_length(&bytes[at..]);
+                // Raw strings, byte strings and C strings.
+                if bytes.get(at) == Some(&b'"') {
+                    return false;
+                }
+                if angles == 0
+                    && matches!(before, b'}' | b';' | b']')
+                    && starts_item(&bytes[start..at])
+                {
+                    run = 0;
+                }
+                run += 1;
+            }
+            b',' | b';' => {
+                if angles == 0 {
+                    run = 0;
+                }
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                run += 1;
+                let Some(group) = outer.get_mut(groups) else {
+                    return false;
+                };
+                *group = (run, angles);
+                groups += 1;
+                floor += run + 1;
+                (run, angles) = (0, 0);
+            }
+            b')' | b']' | b'}' => {
+                let Some(inner) = groups.checked_sub(1) else {
+                    return false;
+                };
+                groups = inner;
+                (run, angles) = outer[groups];
+                floor -= run + 1;
+                continue;
+            }
+            b'<' => {
+                run += 1;
+                angles += 1;
+            }
+            // The end of an arrow closes nothing.
+            b'>' if at >= 2 && matches!(bytes[at - 2], b'-' | b'=') => continue,
+            b'>' => {
+                run += 1;
+                angles = angles.saturating_sub(1);
+            }
+            b'"' => {
+                // A raw string starts after a `#`.
+                let Some(length) =
+                    string_length(&bytes[at..]).filter(|_| at < 2 || bytes[at - 2] != b'#')
+                else {
+                    return false;
+                };
+                at += length;
+            }
+            b'\'' => match (bytes.get(at), bytes.get(at + 1)) {
+                (Some(b'\\' | 0x80..), _) | (None, _) => return false,
+                (_, Some(b'\'')) => at += 2,
+                // A lifetime: its name is the next word.
+                _ => {}
+            },
+            b'/' if bytes.get(at) == Some(&b'*') => return false,
+            b'/' if bytes.get(at) == Some(&b'/') => {
+                at += bytes[at..]
+                    .iter()
+                    .position(|&byte: &u8| byte == b'\n')
+                    .unwrap_or(bytes.len() - at);
+                last = before;
+                // A doc comment is the tokens `#[doc = ".."]`, two levels where it stands.
+                if floor + run + 2 > SYNTAX_NESTING_LIMIT {
+                    return false;
+                }
+                continue;
+            }
+            // Outside literals and comments, a space or a letter of some other script.
+            0x80.. => return false,
+            _ => run += 1,
+        }
+        if floor + run > SYNTAX_NESTING_LIMIT {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `word` starts an item the scanner parses. Only reserved words: `union` is also a name,
+/// which an expression can go on after.
+fn starts_item(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"pub" | b"struct" | b"enum" | b"use" | b"type" | b"impl"
+    )
+}
+
+/// The bytes of the word that `bytes` goes on with.
+fn word_length(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|&byte: &u8| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        .unwrap_or(bytes.len())
+}
+
+/// The bytes of the string literal that `bytes` goes on with, its closing quote included.
+fn string_length(bytes: &[u8]) -> Option<usize> {
+    let mut at: usize = 0;
+    loop {
+        match bytes.get(at)? {
+            b'"' => return Some(at + 1),
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+}
+
 /// Checks that `text` (a type or path in a string) is safe to parse.
 ///
 /// # Errors
@@ -179,4 +333,130 @@ pub fn check_text(text: &str) -> syn::Result<()> {
 pub fn parse_text<T: Parse>(text: &str) -> syn::Result<T> {
     check_text(text)?;
     syn::parse_str(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{surely_shallow, too_deep};
+    use proc_macro2::{TokenStream, TokenTree};
+
+    /// Pieces of Rust that open, close, repeat and hide levels.
+    const PIECES: [&str; 44] = [
+        "a",
+        "b ",
+        "as ",
+        "return ",
+        "<",
+        ">",
+        "<<",
+        ">>",
+        "->",
+        "=>",
+        "-",
+        "= >",
+        "&",
+        "*",
+        "!",
+        "::",
+        ":",
+        ",",
+        ";",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "'a ",
+        "'('",
+        "'\"'",
+        "'\\''",
+        "\"",
+        "\"(\"",
+        "\"\\\"(\"",
+        "r\"\\\"",
+        "r#\"(\"#",
+        "// ) \"\n",
+        "/// ((\n",
+        "/* ( */",
+        "1",
+        "1.0",
+        "#",
+        "?",
+        "\u{e9}",
+        "\u{2028}",
+        "b'\"'",
+    ];
+
+    /// The next number of a fixed sequence (xorshift).
+    fn next(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        usize::try_from(*state % 1_000_003).expect("fits")
+    }
+
+    #[test]
+    fn text_taken_for_shallow_is_shallow() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut known: usize = 0;
+        for _ in 0..20_000 {
+            // A few pieces, repeated, so that levels add up.
+            let few: Vec<&str> = (0..1 + next(&mut state) % 5)
+                .map(|_| PIECES[next(&mut state) % PIECES.len()])
+                .collect();
+            let mut text: String = String::new();
+            for _ in 0..next(&mut state) % 4 {
+                let from: usize = next(&mut state) % few.len();
+                text.push_str(&few[from..].concat().repeat(next(&mut state) % 90));
+            }
+            for close in [")", "]", "}"] {
+                let open: &str = match close {
+                    ")" => "(",
+                    "]" => "[",
+                    _ => "{",
+                };
+                let missing: usize = text
+                    .matches(open)
+                    .count()
+                    .saturating_sub(text.matches(close).count());
+                text.push_str(&close.repeat(missing));
+            }
+            let text: &str = text.trim();
+            let Ok(tokens) = text.parse::<TokenStream>() else {
+                continue;
+            };
+            if surely_shallow(text) {
+                known += 1;
+                let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+                assert!(too_deep(&tokens, true).is_none(), "{text}");
+            }
+        }
+        assert!(known > 1_000, "only {known} texts say anything");
+    }
+
+    #[test]
+    fn an_item_keyword_inside_a_type_does_not_start_the_count_again() {
+        let text: String = format!("type A = {}u8;", "impl Fn() -> ".repeat(200));
+        assert!(!surely_shallow(&text));
+    }
+
+    #[test]
+    fn a_name_that_can_be_a_keyword_does_not_start_the_count_again() {
+        let text: String = format!("type A = [u8; {}1];", "#[a] union + ".repeat(200));
+        assert!(!surely_shallow(&text));
+    }
+
+    #[test]
+    fn an_ordinary_file_is_known_to_be_shallow() {
+        let field: &str = "    /// What it holds, (as \"text\").\n    \
+            #[serde(default, rename = \"a(b\")]\n    \
+            pub field: Option<std::collections::HashMap<String, Vec<(u8, &'static str)>>>,\n";
+        let text: String = format!(
+            "#[derive(Debug, ToJsonSchema)]\npub struct A<'a, T: Into<u8>> {{\n{}}}\n\n",
+            field.repeat(50)
+        )
+        .repeat(50);
+        assert!(surely_shallow(&text));
+    }
 }

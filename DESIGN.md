@@ -4991,7 +4991,8 @@ dialect and setting.
   (`FromRust::warnings`), and one that holds the derive of a type the root needs is the error's reason.
 - **Bounded, whatever the text.** The text is anyone's, so nothing in it may overflow the stack, hang or take
   all memory; each bound ends in `RecursionLimit`. The scan measures every item's nesting without recursion
-  before `syn`, whose parsers recurse, sees it. Names are looked up in an index of each scope, globs are
+  before `syn`, whose parsers recurse, sees it; one pass over the bytes first clears the files that surely
+  nest little, so an ordinary file does not pay for the walk of its tokens. Names are looked up in an index of each scope, globs are
   followed breadth first with each module visited once, and what an import gives is kept, so a lookup costs at
   most the file's globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
   `A<Vec<T>>`), the types one written type expands to, and type names each have a limit; instantiations
@@ -5001,8 +5002,8 @@ dialect and setting.
   types a program's author wrote. `from_rust` builds on the caller's stack up to a nesting every main thread
   holds, and past it starts again on a thread with the stack its limit needs, so ordinary files pay for no
   thread; WebAssembly has no threads, so there the limit is what its stack has left, and the playground links
-  a bigger stack than the default. A type written in
-  place at every use (`inline_subschemas`, `flatten`) can double at each step, so copies are counted too.
+  a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
+  double at each step, so copies are counted too.
 - **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
   distinct string, so a long session (the playground) grows only with the distinct names it has seen. A
   process that reads text from strangers without end grows with it; the function's documentation says so.

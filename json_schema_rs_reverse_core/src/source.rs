@@ -17,10 +17,10 @@
 //! earlier on the thread is dead after a scan, so read positions ([`SourceFile::diagnostic`])
 //! before the next scan on the same thread.
 
-use crate::depth::{SYNTAX_NESTING_LIMIT, too_deep};
+use crate::depth::{SYNTAX_NESTING_LIMIT, surely_shallow, too_deep};
 use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 use std::cell::Cell;
-use std::fmt::Write as _;
+use std::fmt::Display;
 use std::ops::Range;
 use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
@@ -483,6 +483,7 @@ pub fn scan(text: &str) -> SourceFile {
     match body.parse::<TokenStream>() {
         Ok(stream) => Scanner {
             file: &mut file,
+            surely_shallow: surely_shallow(body),
             carriage_returns: body.contains("\r\n"),
         }
         .run(stream),
@@ -674,10 +675,30 @@ fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
         })
 }
 
+/// An item in an error message: "struct `Name`".
+struct Named {
+    /// What it is.
+    keyword: &'static str,
+    /// Its name, when it has one.
+    name: Option<Ident>,
+}
+
+impl Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.keyword)?;
+        match &self.name {
+            Some(name) => write!(f, " `{name}`"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The walk over one file's token trees.
 struct Scanner<'f> {
     /// The result being filled.
     file: &'f mut SourceFile,
+    /// Whether no item of the text needs its nesting measured.
+    surely_shallow: bool,
     /// Whether a line of the text ends with `\r\n`.
     carriage_returns: bool,
 }
@@ -780,7 +801,7 @@ impl Scanner<'_> {
     }
 
     /// Records each error of `error` (a syntax error in `what`) as a diagnostic.
-    fn syntax_errors(&mut self, error: syn::Error, what: &str, last: Span) {
+    fn syntax_errors(&mut self, error: syn::Error, what: impl Display, last: Span) {
         for error in error {
             let span: Span = Self::error_span(&error, last);
             let diagnostic: SourceDiagnostic = self.file.diagnostic(
@@ -795,7 +816,16 @@ impl Scanner<'_> {
 
     /// Whether the tokens `range` of `frame` (`what`) nest few enough levels to be parsed. Reports
     /// the first one too deep.
-    fn shallow(&mut self, frame: &Frame, range: Range<usize>, what: &str, path: bool) -> bool {
+    fn shallow(
+        &mut self,
+        frame: &Frame,
+        range: Range<usize>,
+        what: impl Display,
+        path: bool,
+    ) -> bool {
+        if self.surely_shallow {
+            return true;
+        }
         let Some(span) = too_deep(&frame.tokens[range], path) else {
             return true;
         };
@@ -856,21 +886,13 @@ impl Scanner<'_> {
         cfgs
     }
 
-    /// `what` for an item named `name`: "struct `Name`".
-    fn describe(keyword: &str, name: Option<&Ident>) -> String {
-        let mut what: String = keyword.to_owned();
-        if let Some(ident) = name {
-            write!(what, " `{ident}`").expect("write to a String");
-        }
-        what
-    }
-
-    /// The identifier at `index` of `frame`, cloned (kept for an error message).
-    fn name_at(frame: &Frame, index: usize) -> Option<Ident> {
-        match frame.tokens.get(index) {
+    /// The identifier at `index` of `frame`, kept for an error message about its `keyword`.
+    fn named(keyword: &'static str, frame: &Frame, index: usize) -> Named {
+        let name: Option<Ident> = match frame.tokens.get(index) {
             Some(TokenTree::Ident(ident)) => Some(ident.clone()),
             _ => None,
-        }
+        };
+        Named { keyword, name }
     }
 
     /// The span of the last token before `end`.
@@ -883,15 +905,14 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let start: usize = attributes_start(&frame.tokens, at);
         let end: usize = item_end(&frame.tokens, at + 2, Stop::Header, true).after();
-        let keyword: &str = match &frame.tokens[at] {
+        let keyword: &'static str = match &frame.tokens[at] {
             TokenTree::Ident(ident) if ident == "enum" => "enum",
             TokenTree::Ident(ident) if ident == "union" => "union",
             _ => "struct",
         };
-        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let what: Named = Self::named(keyword, frame, at + 1);
         let last: Span = Self::last_span(frame, end);
         frame.at = end;
-        let what: String = Self::describe(keyword, name.as_ref());
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }
@@ -1107,10 +1128,9 @@ impl Scanner<'_> {
         let at: usize = frame.at;
         let start: usize = attributes_start(&frame.tokens, at);
         let end: usize = item_end(&frame.tokens, at + 2, Stop::Loose, false).after();
-        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let what: Named = Self::named("type alias", frame, at + 1);
         let last: Span = Self::last_span(frame, end);
         frame.at = end;
-        let what: String = Self::describe("type alias", name.as_ref());
         if !self.shallow(frame, start..end, &what, false) {
             return;
         }

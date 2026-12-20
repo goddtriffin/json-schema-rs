@@ -51,6 +51,8 @@ const WRITTEN_LIMIT: usize = 1 << 14;
 const NAME_LIMIT: usize = 1 << 14;
 /// How many types the help of an unknown root lists.
 const ROOTS_SHOWN: usize = 10;
+/// The room a path gets for the names after its module path, so that most are allocated once.
+const PATH_ROOM: usize = 64;
 /// How deep a `value = ...` JSON literal may nest.
 const VALUE_LIMIT: usize = 64;
 /// The longest tuple with a `ToJsonSchema` impl.
@@ -146,6 +148,8 @@ fn each_once(mut diagnostics: Vec<SourceDiagnostic>) -> Vec<SourceDiagnostic> {
 pub(super) struct Lowerer<'f, 'm> {
     file: &'f SourceFile,
     module_path: &'f str,
+    /// `module_path` without `r#`, as `type_name` prints it.
+    type_path: String,
     models: &'m Models<'f>,
     /// The `cfg_attr`s a build with no cfg set leaves out.
     dropped: &'m Dropped,
@@ -200,6 +204,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         Self {
             file,
             module_path,
+            type_path: module_path.replace("r#", ""),
             models,
             dropped,
             roots,
@@ -1390,8 +1395,11 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         ) else {
             return self.placeholder();
         };
-        let path: String = self.item_path(source.scope, ident);
-        let type_name: String = format!("{path}{}", rendered.as_deref().unwrap_or(""));
+        let mut type_name: String = self.item_path(source.scope, ident);
+        let path_length: usize = type_name.len();
+        if let Some(rendered) = &rendered {
+            type_name.push_str(rendered);
+        }
         if let Some(&id) = self.cache.get(&type_name) {
             return id;
         }
@@ -1406,7 +1414,10 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             return self.report(
                 DiagnosticKind::RecursionLimit,
                 span,
-                format!("reached the recursion limit while instantiating `{path}<..>`"),
+                format!(
+                    "reached the recursion limit while instantiating `{}<..>`",
+                    &type_name[..path_length]
+                ),
                 Some(
                     "a type that holds itself with a bigger argument each time (`A<T>` holding \
                      `A<Vec<T>>`) never ends; rustc stops there too",
@@ -1416,14 +1427,17 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let schema_id: &'static str = if per_instantiation {
             intern::str(&type_name)
         } else {
-            intern::str(&format!("{}::{ident}", self.module_only_path(source.scope)))
+            let mut id: String = self.module_only_path(source.scope);
+            id.push_str("::");
+            id.push_str(&ident.to_string());
+            intern::str(&id)
         };
         let def: usize = self.graph.defs.len();
         let node: NodeId = self.node(type_name.clone(), Kind::User(def));
         self.graph.defs.push(Def {
             schema_id,
             self_id: intern::str(&type_name),
-            keys_id: intern::str(&format!("{}<{type_name}>", table::phantom_path())),
+            keys_id: intern::str(&[table::phantom_path(), "<", &type_name, ">"].concat()),
             name: if per_instantiation {
                 derive_support::generic_name(&type_name)
             } else {
@@ -1566,7 +1580,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     /// `module_path::scope::Name` as `type_name` prints an item of `scope`: without `r#`, which
     /// `module_path!()` keeps.
     fn item_path(&self, scope: ScopeId, ident: &syn::Ident) -> String {
-        let mut path: String = self.module_path.replace("r#", "");
+        let mut path: String = String::with_capacity(self.type_path.len() + PATH_ROOM);
+        path.push_str(&self.type_path);
         for name in self.file.scope_path(scope) {
             path.push_str("::");
             path.push_str(&unraw(name));
@@ -1600,7 +1615,8 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             }
             at = current.parent;
         }
-        let mut path: String = self.module_path.to_owned();
+        let mut path: String = String::with_capacity(self.module_path.len() + PATH_ROOM);
+        path.push_str(self.module_path);
         for name in names.iter().rev() {
             path.push_str("::");
             path.push_str(name);
