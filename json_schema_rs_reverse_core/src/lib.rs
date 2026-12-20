@@ -8,6 +8,7 @@
 //!
 //! It depends only on `syn` and `proc-macro2`, so the derive compiles alongside the library instead of after it.
 
+pub mod depth;
 pub mod model;
 pub mod reader;
 pub mod rename_rule;

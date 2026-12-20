@@ -19,12 +19,14 @@ use crate::reverse_code_gen::{
     GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
     SchemaGenerator,
 };
+use cfg::Dropped;
+use json_schema_rs_reverse_core::depth::parse_text;
 use json_schema_rs_reverse_core::model::TypeModel;
 pub use json_schema_rs_reverse_core::source::{
     DiagnosticKind, LineColumn, SourceDiagnostic, SourceSpan,
 };
 use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, scan};
-use resolve::Lowerer;
+use resolve::{Lowered, Lowerer};
 use std::cell::OnceCell;
 use std::fmt;
 
@@ -161,13 +163,14 @@ pub fn rust_to_json_schema(
     options: &FromRustOptions<'_>,
 ) -> Result<FromRust, FromRustError> {
     let mut file: SourceFile = scan(source.text);
-    cfg::apply(&mut file);
+    let dropped: Dropped = cfg::apply(&mut file);
     let roots: Vec<RootCandidate> = root_candidates(&file);
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
-    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, source.module_path, &models);
+    let mut lowerer: Lowerer<'_, '_> =
+        Lowerer::new(&file, source.module_path, &models, &dropped, &roots);
     let (root, text): (Option<_>, String) = if let Some(root) = options.root {
-        match syn::parse_str::<syn::Type>(root) {
+        match parse_text::<syn::Type>(root) {
             Ok(ty) => (Some(lowerer.lower_option(&ty)), root.trim().to_owned()),
             Err(error) => {
                 lowerer.report_without_place(
@@ -186,26 +189,21 @@ pub fn rust_to_json_schema(
         let text: String = resolve::token_text(&*alias.item.ty);
         (Some(lowerer.lower_root(&alias.item.ty)), text)
     } else if let Some(item) = file.items.iter().position(|item| {
-        item.derives
-            && item.input.generics.type_params().next().is_none()
-            && item.input.generics.const_params().next().is_none()
+        item.derives && !is_generic(&item.input.generics) && nameable(&file, item.scope)
     }) {
         (
             Some(lowerer.lower_item(item)),
             file.items[item].input.ident.to_string(),
         )
     } else {
-        lowerer.report_without_place(
-            DiagnosticKind::NoDerive,
-            "no type derives `ToJsonSchema`, so there is no root".to_owned(),
-            Some(
-                "add `#[derive(ToJsonSchema)]` to a struct or enum, or `type Root = ...;`"
-                    .to_owned(),
-            ),
-        );
+        lowerer.report_no_root();
         (None, String::new())
     };
-    let (mut graph, mut diagnostics) = lowerer.finish();
+    let Lowered {
+        mut graph,
+        mut diagnostics,
+        warnings,
+    } = lowerer.finish();
     if !file.diagnostics.is_empty() {
         diagnostics.extend(file.diagnostics.iter().cloned());
         sort_by_position(&mut diagnostics);
@@ -213,7 +211,7 @@ pub fn rust_to_json_schema(
     let Some(root) = root.filter(|_| diagnostics.is_empty()) else {
         return Err(FromRustError {
             diagnostics,
-            warnings: Vec::new(),
+            warnings,
             roots,
         });
     };
@@ -224,7 +222,7 @@ pub fn rust_to_json_schema(
         roots,
         root: text,
         result,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -240,15 +238,18 @@ fn root_candidates(file: &SourceFile) -> Vec<RootCandidate> {
                 name.push_str("::");
             }
             name.push_str(&item.input.ident.to_string());
-            let generics: &syn::Generics = &item.input.generics;
             Some(RootCandidate {
                 name,
-                generic: generics.type_params().next().is_some()
-                    || generics.const_params().next().is_some(),
+                generic: is_generic(&item.input.generics),
                 span: file.position(item.input.ident.span())?,
             })
         })
         .collect()
+}
+
+/// Whether `generics` has a type or const parameter.
+fn is_generic(generics: &syn::Generics) -> bool {
+    generics.type_params().next().is_some() || generics.const_params().next().is_some()
 }
 
 /// Whether a path from the file's top level reaches the items of `scope`: it is the root or a
@@ -306,13 +307,32 @@ pub(crate) fn item_root(
             message: "the scan finds no item here: a macro writes it".to_owned(),
         });
     };
-    // The build compiled the item, so its own `cfg`s held (a `feature` the no-cfg reading
-    // takes as false); its fields' and the other items' are read as `from_rust` reads them.
-    file.items[found]
-        .input
-        .attrs
-        .retain(|attribute: &syn::Attribute| !attribute.path().is_ident("cfg"));
-    cfg::apply(&mut file);
+    // The build compiled the item, so its own `cfg`s and those of what it is in held (a
+    // `feature` the no-cfg reading takes as false), wherever else the same ones are written;
+    // the others are read as `from_rust` reads them.
+    let cfgs_of = |attributes: &[syn::Attribute]| -> Vec<String> {
+        attributes
+            .iter()
+            .filter(|attribute: &&syn::Attribute| attribute.path().is_ident("cfg"))
+            .map(resolve::token_text)
+            .collect()
+    };
+    let mut held: Vec<String> = cfgs_of(&file.items[found].input.attrs);
+    let mut around = Some(file.items[found].scope);
+    while let Some(id) = around {
+        let scope = file.scope(id);
+        held.extend(cfgs_of(&scope.cfgs));
+        around = scope.parent;
+    }
+    if !held.is_empty() {
+        let others = file.items.iter_mut().map(|item| &mut item.input.attrs);
+        for attributes in others.chain(file.scopes.iter_mut().map(|scope| &mut scope.cfgs)) {
+            attributes.retain(|attribute: &syn::Attribute| {
+                !held.contains(&resolve::token_text(attribute))
+            });
+        }
+    }
+    let dropped: Dropped = cfg::apply(&mut file);
     let item: usize = at(&file).expect("an item without a `cfg` stays");
     // `module_path!()` at the item, less the modules the file declares around it.
     let modules: usize = {
@@ -330,7 +350,7 @@ pub(crate) fn item_root(
     let mut segments: Vec<&str> = module_path.split("::").collect();
     segments.truncate(segments.len().saturating_sub(modules).max(1));
     let file_module: String = segments.join("::");
-    let arguments: syn::PathArguments = match syn::parse_str::<syn::Type>(type_name) {
+    let arguments: syn::PathArguments = match parse_type_name(type_name) {
         Ok(syn::Type::Path(path)) => path
             .path
             .segments
@@ -345,10 +365,14 @@ pub(crate) fn item_root(
     };
     let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
         (0..file.items.len()).map(|_| OnceCell::new()).collect();
-    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, &file_module, &models);
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, &file_module, &models, &dropped, &[]);
     let root = lowerer.lower_item_as(item, &arguments);
     let root_name: String = lowerer.type_name_of(root).to_owned();
-    let (mut graph, mut diagnostics) = lowerer.finish();
+    let Lowered {
+        mut graph,
+        mut diagnostics,
+        ..
+    } = lowerer.finish();
     diagnostics.extend(file.diagnostics.iter().cloned());
     sort_by_position(&mut diagnostics);
     if let Some(first) = diagnostics.first() {
@@ -362,4 +386,25 @@ pub(crate) fn item_root(
         graph.root(root, SchemaGenerator::new(settings.clone())),
         root_name,
     ))
+}
+
+/// `text`, as `type_name` prints a type, as syn reads it: `type_name` leaves out the `r#` of a
+/// raw identifier (`module::type`).
+#[cfg(feature = "source-equivalence")]
+fn parse_type_name(text: &str) -> syn::Result<syn::Type> {
+    let mut source: String = String::with_capacity(text.len());
+    let mut rest: &str = text;
+    while let Some(at) = rest.find("::") {
+        let (before, after) = rest.split_at(at + 2);
+        source.push_str(before);
+        let end: usize = after
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(after.len());
+        if end > 0 && syn::parse_str::<syn::Ident>(&after[..end]).is_err() {
+            source.push_str("r#");
+        }
+        rest = after;
+    }
+    source.push_str(rest);
+    parse_text(&source)
 }
