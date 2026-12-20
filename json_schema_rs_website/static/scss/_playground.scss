@@ -352,7 +352,8 @@ body:has(.pg) {
   background: var(--invalid-bg);
 }
 
-.summary--problem {
+.summary--problem,
+.summary--warning {
   color: var(--problem);
   background: var(--problem-bg);
 }
@@ -777,6 +778,11 @@ body:has(.pg) {
 .error__help::before {
   content: "help: ";
   color: var(--muted);
+}
+
+// What was not read, set apart from the schema below it.
+.result--warning {
+  border-bottom: 1px solid var(--border);
 }
 
 // The last schema generated, dimmed under the problems that stopped the next one.

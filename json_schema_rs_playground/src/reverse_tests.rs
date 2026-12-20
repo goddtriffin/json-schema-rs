@@ -468,9 +468,11 @@ fn warnings_come_before_the_schema_and_jump_to_their_span() {
     };
     let rendered: String = html::render_reverse(&report, None);
     let (warning, schema): (&str, &str) = rendered.split_once("</section>").expect("a section");
-    let expected: (String, bool, bool, bool) = ("A, 1 warning".to_string(), true, true, true);
-    let actual: (String, bool, bool, bool) = (
+    let expected: (String, &str, bool, bool, bool) =
+        ("A, 1 warning".to_string(), "warning", true, true, true);
+    let actual: (String, &str, bool, bool, bool) = (
         html::reverse_summary(&report),
+        html::reverse_status(&report),
         warning.contains("result--warning"),
         warning.contains("data-line=\"2\" data-col=\"3\" data-end-line=\"2\" data-end-col=\"9\""),
         schema.starts_with("<pre class=\"code\""),

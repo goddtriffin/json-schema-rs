@@ -424,12 +424,14 @@ pub fn reverse_summary(report: &ReverseReport) -> String {
     )
 }
 
-/// The status a reverse generation's summary stands for: `valid`, `problem` or `empty`.
+/// The status a reverse generation's summary stands for: `valid`, `warning` (a schema, with
+/// warnings), `problem` or `empty`.
 #[cfg(feature = "reverse")]
 #[must_use]
 pub const fn reverse_status(report: &ReverseReport) -> &'static str {
     match report.outcome {
         ReverseOutcome::Empty => "empty",
+        ReverseOutcome::Schema { .. } if !report.warnings.is_empty() => "warning",
         ReverseOutcome::Schema { .. } => "valid",
         ReverseOutcome::Problems { .. } => "problem",
     }
@@ -503,8 +505,7 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
                     out,
                     "<section class=\"stale\"><h2 class=\"stale__head\">\
                      <span class=\"badge badge--stale\">Out of date</span>\
-                     <span>From your Rust before this problem, not from the code in the editor\
-                     </span></h2>{SCHEMA_OPEN}{}</code></pre></section>",
+                     <span>Schema from before this problem</span></h2>{SCHEMA_OPEN}{}</code></pre></section>",
                     json(last)
                 );
             }
