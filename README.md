@@ -281,6 +281,23 @@ jsonschemars validate --schema schema.json --payload data.json --messages messag
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
+jsonschemars generate json-schema src/model.rs --root Order -o schema.json
+```
+
+`generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
+compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
+parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
+`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`). It reads only that one file,
+plus the std and third-party types the library maps. What only compiled code can run (a hand-written impl,
+`schema_with`, a type from another file or crate, a macro) is an error at its line and column, the way
+rustc shows one:
+
+```text
+error: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only compiled code can run
+  |
+3 |     #[json_schema(schema_with = "price")]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: remove `schema_with` to see the schema of the field's own type, or describe the field with `#[json_schema(...)]` attributes
 ```
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
