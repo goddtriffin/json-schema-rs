@@ -16,6 +16,7 @@ use crate::reverse_code_gen::from_rust::{ItemSkip, item_root};
 use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
 use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, SourceItem, SourceSpan, scan};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ops::Range;
@@ -24,6 +25,9 @@ use std::sync::Mutex;
 
 /// The directory the checks are logged in.
 const LOG_ENV: &str = "JSON_SCHEMA_RS_EQUIVALENCE_LOG";
+
+/// The kinds and names of nested modules and functions, outermost first.
+type Scopes = Vec<(ScopeKind, &'static str)>;
 
 /// Where a derived type is declared, as the derive sees it.
 #[derive(Debug, Clone, Copy)]
@@ -214,7 +218,7 @@ fn expanded_text(root: Declared) -> (String, Range<usize>) {
         out.push_str(&text[copied..at]);
         copied = at;
         let Some(scope) = scope else { continue };
-        let mut by_scope: Vec<(Vec<(ScopeKind, &str)>, Vec<Declared>)> = Vec::new();
+        let mut by_scope: Vec<(Scopes, Vec<Declared>)> = Vec::new();
         for item in items {
             if let Some(inner) = scopes_from_macro(item, &scope) {
                 match by_scope.iter_mut().find(|(known, _)| *known == inner) {
@@ -282,7 +286,7 @@ fn call_scopes(text: &str, calls: impl Iterator<Item = usize>) -> Vec<Option<Vec
     let mut count: usize = 0;
     for at in calls {
         marked.push_str(&text[copied..at]);
-        marked.push_str(&format!("struct {MARKER}{count}; "));
+        let _ = write!(marked, "struct {MARKER}{count}; ");
         copied = at;
         count += 1;
     }
@@ -290,11 +294,11 @@ fn call_scopes(text: &str, calls: impl Iterator<Item = usize>) -> Vec<Option<Vec
     let file: SourceFile = scan(&marked);
     (0..count)
         .map(|index: usize| {
-            let marker: String = format!("{MARKER}{index}");
+            let name: String = format!("{MARKER}{index}");
             let item: &SourceItem = file
                 .items
                 .iter()
-                .find(|item: &&SourceItem| item.input.ident == marker)?;
+                .find(|item: &&SourceItem| item.input.ident == name)?;
             Some(
                 file.scope_path(item.scope)
                     .into_iter()
@@ -308,10 +312,7 @@ fn call_scopes(text: &str, calls: impl Iterator<Item = usize>) -> Vec<Option<Vec
 /// The modules and functions between the macro call, which is in the scopes `around` of its
 /// file, and the item `declared` it writes. `None` when the text cannot have them (an item in a
 /// closure, or in a file other than a crate's root, whose own module is not known here).
-fn scopes_from_macro(
-    declared: Declared,
-    around: &[String],
-) -> Option<Vec<(ScopeKind, &'static str)>> {
+fn scopes_from_macro(declared: Declared, around: &[String]) -> Option<Scopes> {
     let is_crate_root: bool = Path::new(declared.site.file)
         .parent()
         .is_some_and(|directory: &Path| directory.ends_with("tests"));
