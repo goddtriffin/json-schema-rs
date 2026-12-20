@@ -70,10 +70,29 @@ pub enum DiagnosticKind {
     GenericRoot,
     /// Generic instantiation nested past rustc's recursion limit.
     RecursionLimit,
+    /// A `serde` or `json_schema` attribute that is valid Rust but not one the derive accepts (an
+    /// unknown key, a value of the wrong type, two keys that contradict).
+    Attribute,
+    /// A `cfg_attr` whose condition does not hold with nothing set, so what it holds is not read.
+    InactiveCfgAttr,
+    /// The generator could not write the schema of a readable type (a keyword the target dialect
+    /// does not have, two types with one `$id`).
+    Generator,
 }
 
-/// A problem with the scanned text: WHAT and WHY in `message`, how to fix it in `help`, and
-/// exactly WHERE (`start`..`end`, and the same range as bytes of the text).
+/// A range of the scanned text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceSpan {
+    /// Where it starts.
+    pub start: LineColumn,
+    /// Where it ends (exclusive).
+    pub end: LineColumn,
+    /// The same range as byte offsets into the scanned text (a byte order mark included).
+    pub bytes: Range<usize>,
+}
+
+/// A problem with the scanned text, or with what was asked of it: WHAT and WHY in `message`, how
+/// to fix it in `help`, and exactly WHERE in `span`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceDiagnostic {
     /// What kind of problem this is.
@@ -82,12 +101,23 @@ pub struct SourceDiagnostic {
     pub message: String,
     /// How to fix it, when there is something to say.
     pub help: Option<String>,
-    /// Where the problem starts.
-    pub start: LineColumn,
-    /// Where the problem ends (exclusive).
-    pub end: LineColumn,
-    /// The same range as byte offsets into the scanned text (a byte order mark included).
-    pub bytes: Range<usize>,
+    /// Where the problem is. `None` when no place in the text is at fault: the requested root, or
+    /// something the text lacks.
+    pub span: Option<SourceSpan>,
+}
+
+/// `line:column: message (help)`, without the position when there is none.
+impl std::fmt::Display for SourceDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(SourceSpan { start, .. }) = &self.span {
+            write!(f, "{}:{}: ", start.line, start.column)?;
+        }
+        f.write_str(&self.message)?;
+        if let Some(help) = &self.help {
+            write!(f, " ({help})")?;
+        }
+        Ok(())
+    }
 }
 
 /// The index of a [`Scope`] in [`SourceFile::scopes`].
@@ -311,23 +341,23 @@ impl SourceFile {
     }
 
     /// Where `span` (a span of this scan's tokens or of syn values parsed from them) starts and
-    /// ends, and the same range as bytes of the text. A call-site span is placed at 1:1.
+    /// ends. `None` for a call-site span, which is no place in the text.
     ///
     /// # Panics
     ///
     /// When another scan ran on this thread since this file's: its spans are dead then.
     #[must_use]
-    pub fn position(&self, span: Span) -> (LineColumn, LineColumn, Range<usize>) {
+    pub fn position(&self, span: Span) -> Option<SourceSpan> {
         assert_eq!(
             GENERATION.get(),
             self.generation,
             "a SourceFile's positions are read after a later scan on the same thread"
         );
-        locate(span, self.bom)
+        (!is_call_site(span)).then(|| locate(span, self.bom))
     }
 
     /// A diagnostic at `span` (a span of this scan's tokens or of syn values parsed from them).
-    /// A call-site span (no position, as syn gives "unexpected end of input") is placed at 1:1.
+    /// A call-site span gives a diagnostic without a position.
     ///
     /// # Panics
     ///
@@ -340,35 +370,32 @@ impl SourceFile {
         message: String,
         help: Option<String>,
     ) -> SourceDiagnostic {
-        let (start, end, bytes) = self.position(span);
         SourceDiagnostic {
             kind,
             message,
             help,
-            start,
-            end,
-            bytes,
+            span: self.position(span),
         }
     }
 }
 
-/// The positions and byte range of `span`, in a text that started with `bom` bytes of byte
+/// The place of `span`, in a text that started with `bom` bytes of byte
 /// order mark (stripped before lexing).
-fn locate(span: Span, bom: usize) -> (LineColumn, LineColumn, Range<usize>) {
+fn locate(span: Span, bom: usize) -> SourceSpan {
     let bytes: Range<usize> = span.byte_range();
     let start: proc_macro2::LineColumn = span.start();
     let end: proc_macro2::LineColumn = span.end();
-    (
-        LineColumn {
+    SourceSpan {
+        start: LineColumn {
             line: start.line.max(1),
             column: start.column + 1,
         },
-        LineColumn {
+        end: LineColumn {
             line: end.line.max(1),
             column: end.column + 1,
         },
-        bytes.start + bom..bytes.end + bom,
-    )
+        bytes: bytes.start + bom..bytes.end + bom,
+    }
 }
 
 /// Whether `span` is the call site (syn's span for "unexpected end of input"), not a token.
@@ -402,12 +429,14 @@ pub fn scan_bytes(bytes: &[u8]) -> SourceFile {
                     bytes[at]
                 ),
                 help: Some("save the file as UTF-8".to_owned()),
-                start,
-                end: LineColumn {
-                    line: start.line,
-                    column: start.column + 1,
-                },
-                bytes: at..at + len,
+                span: Some(SourceSpan {
+                    start,
+                    end: LineColumn {
+                        line: start.line,
+                        column: start.column + 1,
+                    },
+                    bytes: at..at + len,
+                }),
             });
             file
         }
@@ -1292,9 +1321,11 @@ fn lex_diagnostic(text: &str, bom: usize, fallback: Span) -> SourceDiagnostic {
         kind: DiagnosticKind::Syntax,
         message,
         help: Some(help),
-        start: position_at(text, range.start),
-        end: position_at(text, range.end),
-        bytes: range.start + bom..range.end + bom,
+        span: Some(SourceSpan {
+            start: position_at(text, range.start),
+            end: position_at(text, range.end),
+            bytes: range.start + bom..range.end + bom,
+        }),
     }
 }
 

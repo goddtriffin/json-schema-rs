@@ -85,8 +85,8 @@ pub use nullable::Nullable;
 pub use number::json_equal;
 #[cfg(feature = "from-rust")]
 pub use reverse_code_gen::from_rust::{
-    DiagnosticKind, FromRust, FromRustOptions, LineColumn, RootCandidate, RustSource,
-    SourceDiagnostic, rust_to_json_schema,
+    DiagnosticKind, FromRust, FromRustError, FromRustOptions, LineColumn, RootCandidate,
+    RustSource, SourceDiagnostic, SourceSpan, rust_to_json_schema,
 };
 pub use reverse_code_gen::{
     GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema, NumberFormats,

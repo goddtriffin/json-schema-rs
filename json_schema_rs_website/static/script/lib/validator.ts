@@ -43,6 +43,8 @@ export interface ReportView {
   roots?: string[];
   reverse_root?: string | null;
   validates?: boolean;
+  /** How many warnings the reverse playground's `html` lists. */
+  warnings?: number;
 }
 
 export type Action =

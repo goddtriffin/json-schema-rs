@@ -14,7 +14,7 @@
 
 use crate::reverse_code_gen::from_rust::{ItemSkip, item_root};
 use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
-use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, SourceItem, scan};
+use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, SourceItem, SourceSpan, scan};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -252,9 +252,9 @@ fn name_positions(text: &str) -> HashSet<(usize, usize)> {
     let file: SourceFile = scan(text);
     file.items
         .iter()
-        .map(|item: &SourceItem| {
-            let (start, _, _) = file.position(item.input.ident.span());
-            (start.line, start.column)
+        .filter_map(|item: &SourceItem| {
+            let SourceSpan { start, .. } = file.position(item.input.ident.span())?;
+            Some((start.line, start.column))
         })
         .collect()
 }

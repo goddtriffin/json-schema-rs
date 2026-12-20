@@ -204,8 +204,8 @@ function draw(view: ReportView): void {
   timing.textContent = view.timing;
   drawRoots(view.roots ?? [], view.reverse_root ?? null);
   setOutput(typeof view.file === "string", view.validates === true);
-  // An edit clears the editor's underlines, so problems are marked again even when they are the same.
-  if (!same || view.status === "problem") drawSpans();
+  // An edit clears the editor's underlines, so what is marked is marked again even when it is the same.
+  if (!same || view.status === "problem" || (view.warnings ?? 0) > 0) drawSpans();
   resetLink();
 }
 

@@ -407,7 +407,8 @@ body:has(.pg) {
   background: var(--invalid-bg);
 }
 
-.badge--problem {
+.badge--problem,
+.badge--warning {
   color: var(--problem);
   background: var(--problem-bg);
 }

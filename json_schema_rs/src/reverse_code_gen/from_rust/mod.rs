@@ -15,13 +15,18 @@ mod intern;
 mod resolve;
 mod table;
 
-use crate::reverse_code_gen::{GeneratedSchemaResult, ReverseCodeGenSettings, SchemaGenerator};
+use crate::reverse_code_gen::{
+    GeneratedSchema, GeneratedSchemaResult, ReverseCodeGenError, ReverseCodeGenSettings,
+    SchemaGenerator,
+};
 use json_schema_rs_reverse_core::model::TypeModel;
-pub use json_schema_rs_reverse_core::source::{DiagnosticKind, LineColumn, SourceDiagnostic};
+pub use json_schema_rs_reverse_core::source::{
+    DiagnosticKind, LineColumn, SourceDiagnostic, SourceSpan,
+};
 use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, scan};
 use resolve::Lowerer;
 use std::cell::OnceCell;
-use std::ops::Range;
+use std::fmt;
 
 /// Rust source text and the module it is.
 #[derive(Debug, Clone, Copy)]
@@ -62,12 +67,8 @@ pub struct RootCandidate {
     pub name: String,
     /// Whether it has type or const parameters (it is then a root only with arguments).
     pub generic: bool,
-    /// Where its name starts.
-    pub start: LineColumn,
-    /// Where its name ends (exclusive).
-    pub end: LineColumn,
-    /// The same range as byte offsets into the text.
-    pub bytes: Range<usize>,
+    /// Where its name is.
+    pub span: SourceSpan,
 }
 
 /// The schema of a Rust file's root type.
@@ -80,20 +81,85 @@ pub struct FromRust {
     /// The schema, or the generator's errors, exactly as the derive's `json_schema_root`
     /// gives them.
     pub result: GeneratedSchemaResult,
+    /// What the schema may lack although it was generated, sorted by position.
+    pub warnings: Vec<SourceDiagnostic>,
+}
+
+impl FromRust {
+    /// The schema alone, for `?`.
+    ///
+    /// # Errors
+    ///
+    /// The generator's errors, each as a [`DiagnosticKind::Generator`] diagnostic.
+    pub fn into_schema(self) -> Result<GeneratedSchema, FromRustError> {
+        self.result
+            .map_err(|errors: Vec<ReverseCodeGenError>| FromRustError {
+                diagnostics: errors
+                    .iter()
+                    .map(|error: &ReverseCodeGenError| SourceDiagnostic {
+                        kind: DiagnosticKind::Generator,
+                        message: format!(
+                            "the schema of `{}` cannot be written: {error}",
+                            self.root
+                        ),
+                        help: None,
+                        span: None,
+                    })
+                    .collect(),
+                warnings: self.warnings,
+                roots: self.roots,
+            })
+    }
+}
+
+/// Why a Rust file has no schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromRustError {
+    /// Every problem, at least one: those without a place in the text first, then by position.
+    pub diagnostics: Vec<SourceDiagnostic>,
+    /// What is no error by itself but may explain one, sorted by position.
+    pub warnings: Vec<SourceDiagnostic>,
+    /// Every derived type that can be the root, in source order.
+    pub roots: Vec<RootCandidate>,
+}
+
+/// Each problem on its own line.
+impl fmt::Display for FromRustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+            if index > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{diagnostic}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for FromRustError {}
+
+/// Sorts `diagnostics`: those without a place in the text first, then by position.
+fn sort_by_position(diagnostics: &mut [SourceDiagnostic]) {
+    diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
+        diagnostic
+            .span
+            .as_ref()
+            .map(|span: &SourceSpan| (span.bytes.start, span.bytes.end))
+    });
 }
 
 /// The JSON Schema of the root type of the Rust file `source`, as the derive describes it.
 ///
 /// # Errors
 ///
-/// Every problem in the file the root reaches, sorted by position: a syntax error, a type that
+/// Every problem in the file the root reaches: a syntax error, a type that
 /// is neither in the file nor in the table, a construct only compiled code can run (see
 /// [`DiagnosticKind`]), or no type to be the root. A problem in a type the root does not reach
 /// is not reported.
 pub fn rust_to_json_schema(
     source: &RustSource<'_>,
     options: &FromRustOptions<'_>,
-) -> Result<FromRust, Vec<SourceDiagnostic>> {
+) -> Result<FromRust, FromRustError> {
     let mut file: SourceFile = scan(source.text);
     cfg::apply(&mut file);
     let roots: Vec<RootCandidate> = root_candidates(&file);
@@ -104,7 +170,7 @@ pub fn rust_to_json_schema(
         match syn::parse_str::<syn::Type>(root) {
             Ok(ty) => (Some(lowerer.lower_option(&ty)), root.trim().to_owned()),
             Err(error) => {
-                lowerer.report_at_start(
+                lowerer.report_without_place(
                     DiagnosticKind::Syntax,
                     format!("the root `{root}` is not a Rust type: {error}"),
                     Some("write a type, such as `Page<User>`".to_owned()),
@@ -129,7 +195,7 @@ pub fn rust_to_json_schema(
             file.items[item].input.ident.to_string(),
         )
     } else {
-        lowerer.report_at_start(
+        lowerer.report_without_place(
             DiagnosticKind::NoDerive,
             "no type derives `ToJsonSchema`, so there is no root".to_owned(),
             Some(
@@ -142,12 +208,14 @@ pub fn rust_to_json_schema(
     let (mut graph, mut diagnostics) = lowerer.finish();
     if !file.diagnostics.is_empty() {
         diagnostics.extend(file.diagnostics.iter().cloned());
-        diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
-            (diagnostic.bytes.start, diagnostic.bytes.end)
-        });
+        sort_by_position(&mut diagnostics);
     }
     let Some(root) = root.filter(|_| diagnostics.is_empty()) else {
-        return Err(diagnostics);
+        return Err(FromRustError {
+            diagnostics,
+            warnings: Vec::new(),
+            roots,
+        });
     };
     graph.settle_reads_absent();
     let result: GeneratedSchemaResult =
@@ -156,6 +224,7 @@ pub fn rust_to_json_schema(
         roots,
         root: text,
         result,
+        warnings: Vec::new(),
     })
 }
 
@@ -164,23 +233,20 @@ fn root_candidates(file: &SourceFile) -> Vec<RootCandidate> {
     file.items
         .iter()
         .filter(|item| item.derives && nameable(file, item.scope))
-        .map(|item| {
+        .filter_map(|item| {
             let mut name: String = String::new();
             for segment in file.scope_path(item.scope) {
                 name.push_str(&segment.to_string());
                 name.push_str("::");
             }
             name.push_str(&item.input.ident.to_string());
-            let (start, end, bytes) = file.position(item.input.ident.span());
             let generics: &syn::Generics = &item.input.generics;
-            RootCandidate {
+            Some(RootCandidate {
                 name,
                 generic: generics.type_params().next().is_some()
                     || generics.const_params().next().is_some(),
-                start,
-                end,
-                bytes,
-            }
+                span: file.position(item.input.ident.span())?,
+            })
         })
         .collect()
 }
@@ -223,15 +289,15 @@ pub(crate) struct ItemSkip {
 pub(crate) fn item_root(
     text: &str,
     module_path: &str,
-    name: &Range<usize>,
+    name: &std::ops::Range<usize>,
     type_name: &str,
     settings: &ReverseCodeGenSettings,
 ) -> Result<(GeneratedSchemaResult, String), ItemSkip> {
     let mut file: SourceFile = scan(text);
     let at = |file: &SourceFile| {
         file.items.iter().position(|item| {
-            let (_, _, bytes) = file.position(item.input.ident.span());
-            name.contains(&bytes.start)
+            file.position(item.input.ident.span())
+                .is_some_and(|span: SourceSpan| name.contains(&span.bytes.start))
         })
     };
     let Some(found) = at(&file) else {
@@ -285,9 +351,7 @@ pub(crate) fn item_root(
     let root_name: String = lowerer.type_name_of(root).to_owned();
     let (mut graph, mut diagnostics) = lowerer.finish();
     diagnostics.extend(file.diagnostics.iter().cloned());
-    diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
-        (diagnostic.bytes.start, diagnostic.bytes.end)
-    });
+    sort_by_position(&mut diagnostics);
     if let Some(first) = diagnostics.first() {
         return Err(ItemSkip {
             kind: format!("{:?}", first.kind),

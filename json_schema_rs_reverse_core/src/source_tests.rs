@@ -1,10 +1,15 @@
 use super::{
     DiagnosticKind, ImplTrait, LineColumn, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
-    UseEntry, UseTarget, scan, scan_bytes,
+    SourceSpan, UseEntry, UseTarget, scan, scan_bytes,
 };
 use quote::ToTokens as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Where `diagnostic` is.
+fn place(diagnostic: &SourceDiagnostic) -> &SourceSpan {
+    diagnostic.span.as_ref().expect("a place in the text")
+}
 
 /// The scope path of the item named `name`, joined with `::` ("" for the root).
 fn path_of(file: &SourceFile, name: &str) -> String {
@@ -268,7 +273,7 @@ struct Fine { b: u8 }
             (
                 diagnostic.kind,
                 diagnostic.message.clone(),
-                diagnostic.start,
+                place(diagnostic).start,
             )
         })
         .collect();
@@ -313,31 +318,31 @@ fn positions_after_a_byte_order_mark_crlf_and_multi_byte_characters() {
     let diagnostic: &SourceDiagnostic = &file.diagnostics[0];
     // `b` is the 30th character of line 2 (the BOM is not counted).
     assert_eq!(
-        diagnostic.start,
+        place(diagnostic).start,
         LineColumn {
             line: 2,
             column: 30
         }
     );
     assert_eq!(
-        diagnostic.end,
+        place(diagnostic).end,
         LineColumn {
             line: 2,
             column: 31
         }
     );
-    assert_eq!(&text[diagnostic.bytes.clone()], "b");
+    assert_eq!(&text[place(diagnostic).bytes.clone()], "b");
     // The same text without the BOM and with LF: the same lines and columns.
     let plain: &str = "// first\n/* é 🎉 */ struct Bad { a: u8 b: u8 }\nstruct Fine;\n";
     let file: SourceFile = scan(plain);
     assert_eq!(
-        file.diagnostics[0].start,
+        place(&file.diagnostics[0]).start,
         LineColumn {
             line: 2,
             column: 30
         }
     );
-    assert_eq!(&plain[file.diagnostics[0].bytes.clone()], "b");
+    assert_eq!(&plain[place(&file.diagnostics[0]).bytes.clone()], "b");
 }
 
 #[test]
@@ -352,20 +357,20 @@ fn diagnostics_from_spans_of_parsed_items() {
         None,
     );
     assert_eq!(
-        diagnostic.start,
+        place(&diagnostic).start,
         LineColumn {
             line: 2,
             column: 12
         }
     );
     assert_eq!(
-        diagnostic.end,
+        place(&diagnostic).end,
         LineColumn {
             line: 2,
             column: 19
         }
     );
-    assert_eq!(&text[diagnostic.bytes], "Ünïcode");
+    assert_eq!(&text[place(&diagnostic).bytes.clone()], "Ünïcode");
 }
 
 #[test]
@@ -414,7 +419,7 @@ fn text_that_does_not_lex_points_at_the_cause() {
             "{text}: {}",
             diagnostic.message
         );
-        assert_eq!(diagnostic.start, start, "{text}");
+        assert_eq!(place(&diagnostic).start, start, "{text}");
         assert!(diagnostic.help.is_some());
     }
 }
@@ -425,8 +430,11 @@ fn bytes_that_are_not_utf8() {
     assert!(file.items.is_empty());
     assert_eq!(file.diagnostics.len(), 1);
     assert_eq!(file.diagnostics[0].kind, DiagnosticKind::Encoding);
-    assert_eq!(file.diagnostics[0].start, LineColumn { line: 2, column: 8 });
-    assert_eq!(file.diagnostics[0].bytes, 17..18);
+    assert_eq!(
+        place(&file.diagnostics[0]).start,
+        LineColumn { line: 2, column: 8 }
+    );
+    assert_eq!(place(&file.diagnostics[0]).bytes, 17..18);
     let file: SourceFile = scan_bytes(b"\xef\xbb\xbfstruct A;");
     assert_eq!(file.items.len(), 1);
 }

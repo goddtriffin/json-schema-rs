@@ -6,10 +6,10 @@
 //! macro, a type from another crate, a hand-written impl) is a [`ReverseProblem`] that says what
 //! and why, with the exact span it covers, so the page can mark it in the editor.
 
-use json_schema_rs::reverse_code_gen::from_rust::{DiagnosticKind, SourceDiagnostic};
 use json_schema_rs::{
-    FromRust, FromRustOptions, GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings,
-    RootCandidate, RustSource, TargetDialect, rust_to_json_schema,
+    DiagnosticKind, FromRust, FromRustError, FromRustOptions, GeneratedSchema, ReverseCodeGenError,
+    ReverseCodeGenSettings, RootCandidate, RustSource, SourceDiagnostic, SourceSpan, TargetDialect,
+    rust_to_json_schema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,7 +130,7 @@ impl ReverseRequest {
     }
 }
 
-/// One thing that kept the schema from being generated: what and why, how to fix it, and the
+/// One thing that kept the schema from being generated, or a warning beside it: what and why, how to fix it, and the
 /// span of the source it covers, when it covers one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReverseProblem {
@@ -162,6 +162,8 @@ pub enum ReverseOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReverseReport {
     pub outcome: ReverseOutcome,
+    /// What the schema may lack although it was generated.
+    pub warnings: Vec<ReverseProblem>,
     /// The types that can be the root (derived, without generic parameters), in source order;
     /// empty when the source could not be read.
     pub roots: Vec<String>,
@@ -173,15 +175,12 @@ pub struct ReverseReport {
 #[must_use]
 pub fn generate(request: &ReverseRequest) -> ReverseReport {
     let started: clock::Instant = clock::Instant::now();
-    let (outcome, roots): (ReverseOutcome, Vec<String>) = outcome(request);
-    ReverseReport {
-        outcome,
-        roots,
-        generate_ms: started.elapsed_ms(),
-    }
+    let mut report: ReverseReport = report(request);
+    report.generate_ms = started.elapsed_ms();
+    report
 }
 
-fn run(request: &ReverseRequest, root: Option<&str>) -> Result<FromRust, Vec<SourceDiagnostic>> {
+fn run(request: &ReverseRequest, root: Option<&str>) -> Result<FromRust, FromRustError> {
     let options: FromRustOptions<'_> = FromRustOptions {
         root,
         settings: request.settings.library(),
@@ -189,24 +188,34 @@ fn run(request: &ReverseRequest, root: Option<&str>) -> Result<FromRust, Vec<Sou
     rust_to_json_schema(&RustSource::new(&request.source), &options)
 }
 
-fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
+/// The report of `request`, not timed yet.
+fn report(request: &ReverseRequest) -> ReverseReport {
     if request.source.trim().is_empty() {
-        return (ReverseOutcome::Empty, Vec::new());
+        return ReverseReport {
+            outcome: ReverseOutcome::Empty,
+            warnings: Vec::new(),
+            roots: Vec::new(),
+            generate_ms: 0.0,
+        };
     }
-    let mut result: Result<FromRust, Vec<SourceDiagnostic>> = run(request, request.root.as_deref());
+    let mut result: Result<FromRust, FromRustError> = run(request, request.root.as_deref());
     // A chosen root the visitor has since renamed or deleted: the file's own root instead, so an
     // edit never strands the page on a type that is gone.
-    if let (Err(_), Some(chosen)) = (&result, &request.root)
-        && let Ok(fallback) = run(request, None)
-        && !fallback
+    if let (Err(error), Some(chosen)) = (&result, &request.root)
+        && !error
             .roots
             .iter()
             .any(|candidate: &RootCandidate| &candidate.name == chosen)
+        && let Ok(fallback) = run(request, None)
     {
         result = Ok(fallback);
     }
     match result {
-        Err(diagnostics) => {
+        Err(FromRustError {
+            diagnostics,
+            warnings,
+            ..
+        }) => {
             // A syntax error hides the item it is in, so what else is reported (no root, a type
             // that seems unknown) may only follow from it: the syntax errors alone, until fixed.
             let syntax: bool = diagnostics
@@ -218,12 +227,14 @@ fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
                     !syntax || diagnostic.kind == DiagnosticKind::Syntax
                 })
                 .collect();
-            (
-                ReverseOutcome::Problems {
-                    problems: problems(&request.source, shown),
+            ReverseReport {
+                outcome: ReverseOutcome::Problems {
+                    problems: spanned(&request.source, shown),
                 },
-                Vec::new(),
-            )
+                warnings: spanned(&request.source, warnings),
+                roots: Vec::new(),
+                generate_ms: 0.0,
+            }
         }
         Ok(from_rust) => {
             let roots: Vec<String> = from_rust
@@ -232,6 +243,7 @@ fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
                 .filter(|candidate: &&RootCandidate| !candidate.generic)
                 .map(|candidate: &RootCandidate| candidate.name.clone())
                 .collect();
+            let warnings: Vec<ReverseProblem> = spanned(&request.source, from_rust.warnings);
             let outcome: ReverseOutcome = match from_rust.result {
                 Ok(schema) => ReverseOutcome::Schema {
                     json: serde_json::to_string_pretty(&GeneratedSchema::to_value(&schema))
@@ -242,7 +254,12 @@ fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
                     problems: errors.iter().map(generator_problem).collect(),
                 },
             };
-            (outcome, roots)
+            ReverseReport {
+                outcome,
+                warnings,
+                roots,
+                generate_ms: 0.0,
+            }
         }
     }
 }
@@ -266,22 +283,26 @@ pub(crate) fn generator_problem(error: &ReverseCodeGenError) -> ReverseProblem {
 
 /// The diagnostics as the page shows them: each span in the editor's units (1-based lines, UTF-16
 /// columns).
-fn problems(source: &str, diagnostics: Vec<SourceDiagnostic>) -> Vec<ReverseProblem> {
+fn spanned(source: &str, diagnostics: Vec<SourceDiagnostic>) -> Vec<ReverseProblem> {
     let offsets: Vec<usize> = diagnostics
         .iter()
-        .flat_map(|diagnostic: &SourceDiagnostic| [diagnostic.bytes.start, diagnostic.bytes.end])
+        .filter_map(|diagnostic: &SourceDiagnostic| diagnostic.span.as_ref())
+        .flat_map(|span: &SourceSpan| [span.bytes.start, span.bytes.end])
         .collect();
-    let positions: Vec<Position> = locate::positions_of_offsets(source, &offsets);
+    let mut positions: std::vec::IntoIter<Position> =
+        locate::positions_of_offsets(source, &offsets).into_iter();
     diagnostics
         .into_iter()
-        .zip(positions.chunks_exact(2))
-        .map(
-            |(diagnostic, span): (SourceDiagnostic, &[Position])| ReverseProblem {
+        .map(|diagnostic: SourceDiagnostic| {
+            // Two positions per span, in the order the offsets were taken.
+            let mut next = || diagnostic.span.as_ref().and_then(|_| positions.next());
+            let (at, end): (Option<Position>, Option<Position>) = (next(), next());
+            ReverseProblem {
                 message: diagnostic.message,
                 help: diagnostic.help,
-                at: Some(span[0]),
-                end: Some(span[1]),
-            },
-        )
+                at,
+                end,
+            }
+        })
         .collect()
 }
