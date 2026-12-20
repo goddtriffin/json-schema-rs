@@ -54,8 +54,16 @@ function exampleOption(slug: string): HTMLOptionElement | undefined {
 /** The page's own copy of what the core holds, to boot it and to share. */
 let state: ReverseRequest = { tool: "reverse", source: editor.getText(), root: null, settings: settings() };
 
-/** The generated schema; null while there is none. */
-let output: string | null = results.querySelector("pre.code")?.textContent ?? null;
+/** Whether the pane shows the schema of the Rust in the editor. */
+let generated: boolean = results.querySelector("pre.code") !== null;
+
+/**
+ * The generated schema as text; null while there is none. Read from the pane when it is needed
+ * (copy, download, "Validate"): the core sends each schema once, as the HTML the pane shows.
+ */
+function output(): string | null {
+  return generated ? results.querySelector("pre.code")?.textContent ?? null : null;
+}
 
 /** Shown above the output until the first change (why a shared link did not open). */
 let notice: string | null = null;
@@ -86,33 +94,69 @@ function send(action: Action): void {
 
 // ---- Drawing. ----
 
-function setOutput(next: string | null, validates: boolean): void {
-  output = next;
-  copyButton.disabled = next === null;
-  downloadButton.disabled = next === null;
-  void link(validates && next !== null);
+function setOutput(shown: boolean, validates: boolean): void {
+  generated = shown;
+  copyButton.disabled = !shown;
+  downloadButton.disabled = !shown;
+  validateLink.hidden = !(validates && shown);
 }
 
-/** Point "Validate" at a share link holding the schema (and the example's instance while unedited). */
-let linking: number = 0;
-async function link(shown: boolean): Promise<void> {
-  const ticket: number = ++linking;
-  validateLink.hidden = !shown;
-  validateLink.href = VALIDATE_PATH;
-  if (!shown || output === null) return;
+/** "Validate"'s target while it is being built or ready; null when what it holds has changed. */
+let linked: Promise<string> | null = null;
+/** Whether the link's `href` is the target built last. */
+let linkReady: boolean = false;
+
+/** The share link that opens the schema (and the example's instance while unedited) in the validator. */
+async function validateUrl(): Promise<string> {
   const example: HTMLOptionElement | undefined = exampleOption(exampleSelect.value);
   const instance: string = example !== undefined && example.dataset.source === state.source
     ? example.dataset.instance ?? "{}"
     : "{}";
   const request: Request = {
-    schemas: [{ name: "schema.json", text: output }],
+    schemas: [{ name: "schema.json", text: output() ?? "" }],
     root: null,
     instances: [{ name: "instance.json", text: instance }],
     settings: { dialect: "auto", force_dialect: false, formats: "draft" },
   };
-  const fragment: string | null = await encodeFragment(request);
-  if (ticket === linking && fragment !== null) validateLink.href = VALIDATE_PATH + fragment;
+  return VALIDATE_PATH + (await encodeFragment(request) ?? "");
 }
+
+/**
+ * Point "Validate" at its share link. Compressing the whole schema is too slow for every
+ * keystroke, so it waits until the visitor reaches for the link.
+ */
+function prepareLink(): Promise<string> {
+  if (linked !== null) return linked;
+  const building: Promise<string> = validateUrl();
+  linked = building;
+  void building.then((url: string): void => {
+    if (linked !== building) return;
+    validateLink.href = url;
+    linkReady = true;
+  });
+  return building;
+}
+
+/** The schema or its example changed: the link is out of date, and rebuilt at once only if it is in use. */
+function resetLink(): void {
+  linked = null;
+  linkReady = false;
+  validateLink.href = VALIDATE_PATH;
+  if (!validateLink.hidden && validateLink.matches(":hover, :focus")) void prepareLink();
+}
+
+for (const reached of ["pointerenter", "pointerdown", "focus"]) {
+  validateLink.addEventListener(reached, (): void => void prepareLink());
+}
+// A click that came before the link was built (a fast tap, a screen reader) waits for it.
+validateLink.addEventListener("click", async (event: MouseEvent): Promise<void> => {
+  if (linkReady) return;
+  event.preventDefault();
+  const tab: boolean = event.ctrlKey || event.metaKey || event.shiftKey;
+  const url: string = await prepareLink();
+  if (tab) open(url, "_blank", "noopener");
+  else location.assign(url);
+});
 
 /** The types the visitor can pick as the root; the menu shows only when there is a choice. */
 function drawRoots(roots: readonly string[], chosen: string | null): void {
@@ -147,31 +191,44 @@ function drawSpans(): void {
   editor.setSpans(spans);
 }
 
+/** What the pane shows: the core's HTML and the notice above it; null when it shows neither. */
+let drawn: { html: string; notice: string | null } | null = null;
+
 function draw(view: ReportView): void {
-  results.innerHTML = view.html;
+  // Many edits (a comment, whitespace, a type the root does not reach) leave the output as it is.
+  const same: boolean = drawn?.html === view.html && drawn.notice === notice;
+  if (!same) drawPane(view.html);
+  summary.textContent = view.summary;
+  summary.className = `summary summary--${view.status}`;
+  root.dataset.status = view.status;
+  timing.textContent = view.timing;
+  drawRoots(view.roots ?? [], view.reverse_root ?? null);
+  setOutput(typeof view.file === "string", view.validates === true);
+  // An edit clears the editor's underlines, so problems are marked again even when they are the same.
+  if (!same || view.status === "problem") drawSpans();
+  resetLink();
+}
+
+function drawPane(html: string): void {
+  drawn = { html, notice };
+  results.innerHTML = html;
   if (notice) {
     const note: HTMLParagraphElement = document.createElement("p");
     note.className = "note";
     note.textContent = notice;
     results.prepend(note);
   }
-  summary.textContent = view.summary;
-  summary.className = `summary summary--${view.status}`;
-  root.dataset.status = view.status;
-  timing.textContent = view.timing;
-  drawRoots(view.roots ?? [], view.reverse_root ?? null);
-  setOutput(view.code ?? null, view.validates === true);
-  drawSpans();
 }
 
 /** Output replaced by one problem: why the core could not answer. */
 function showProblem(line: string, title: string, detail: string): void {
+  drawn = null;
   results.replaceChildren(problemSection(title, detail));
   summary.textContent = line;
   summary.className = "summary summary--problem";
   root.dataset.status = "problem";
   timing.textContent = "";
-  setOutput(null, false);
+  setOutput(false, false);
   drawSpans();
 }
 
@@ -239,9 +296,10 @@ function report(label: string): void {
 }
 
 copyButton.addEventListener("click", async (): Promise<void> => {
-  if (output === null) return;
+  const schema: string | null = output();
+  if (schema === null) return;
   try {
-    await navigator.clipboard.writeText(output);
+    await navigator.clipboard.writeText(schema);
     report("Copied");
   } catch {
     report("Copy blocked");
@@ -249,8 +307,9 @@ copyButton.addEventListener("click", async (): Promise<void> => {
 });
 
 downloadButton.addEventListener("click", (): void => {
-  if (output === null) return;
-  const url: string = URL.createObjectURL(new Blob([output], { type: "application/json;charset=utf-8" }));
+  const schema: string | null = output();
+  if (schema === null) return;
+  const url: string = URL.createObjectURL(new Blob([schema], { type: "application/json;charset=utf-8" }));
   const anchor: HTMLAnchorElement = document.createElement("a");
   anchor.href = url;
   anchor.download = downloadButton.dataset.file ?? "schema.json";
@@ -313,5 +372,5 @@ addEventListener("hashchange", (): void => {
   });
 });
 
-setOutput(output, !validateLink.hidden);
+setOutput(generated, !validateLink.hidden);
 void start();

@@ -423,12 +423,12 @@ impl Playground {
                 report,
                 last,
             } => {
-                let (code, root): (Option<&str>, Option<&str>) = match &report.outcome {
-                    ReverseOutcome::Schema { json, root } => {
-                        (Some(json.as_str()), Some(root.as_str()))
-                    }
-                    _ => (None, None),
+                let root: Option<&str> = match &report.outcome {
+                    ReverseOutcome::Schema { root, .. } => Some(root.as_str()),
+                    _ => None,
                 };
+                // The schema is in `html` alone, not a second time as text: the page reads it back
+                // from there when the visitor copies or downloads it, so every keystroke sends less.
                 json!({
                     "revision": self.revision,
                     "html": html::render_reverse(report, last.as_deref()),
@@ -436,11 +436,10 @@ impl Playground {
                     "status": html::reverse_status(report),
                     "root": null,
                     "timing": html::reverse_timing(report),
-                    "code": code,
-                    "file": code.map(|_| reverse::SCHEMA_FILE),
+                    "file": root.map(|_| reverse::SCHEMA_FILE),
                     "roots": report.roots,
                     "reverse_root": root.or(request.root.as_deref()),
-                    "validates": code.is_some() && request.settings.dialect.validates(),
+                    "validates": root.is_some() && request.settings.dialect.validates(),
                 })
             }
         }

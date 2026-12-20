@@ -212,14 +212,18 @@ fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
             let syntax: bool = diagnostics
                 .iter()
                 .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
-            let problems: Vec<ReverseProblem> = diagnostics
-                .iter()
-                .filter(|diagnostic: &&SourceDiagnostic| {
+            let shown: Vec<SourceDiagnostic> = diagnostics
+                .into_iter()
+                .filter(|diagnostic: &SourceDiagnostic| {
                     !syntax || diagnostic.kind == DiagnosticKind::Syntax
                 })
-                .map(|diagnostic: &SourceDiagnostic| problem(&request.source, diagnostic))
                 .collect();
-            (ReverseOutcome::Problems { problems }, Vec::new())
+            (
+                ReverseOutcome::Problems {
+                    problems: problems(&request.source, shown),
+                },
+                Vec::new(),
+            )
         }
         Ok(from_rust) => {
             let roots: Vec<String> = from_rust
@@ -260,13 +264,24 @@ pub(crate) fn generator_problem(error: &ReverseCodeGenError) -> ReverseProblem {
     }
 }
 
-/// A diagnostic as the page shows it: its span in the editor's units (1-based lines, UTF-16
+/// The diagnostics as the page shows them: each span in the editor's units (1-based lines, UTF-16
 /// columns).
-fn problem(source: &str, diagnostic: &SourceDiagnostic) -> ReverseProblem {
-    ReverseProblem {
-        message: diagnostic.message.clone(),
-        help: diagnostic.help.clone(),
-        at: Some(locate::position_of_offset(source, diagnostic.bytes.start)),
-        end: Some(locate::position_of_offset(source, diagnostic.bytes.end)),
-    }
+fn problems(source: &str, diagnostics: Vec<SourceDiagnostic>) -> Vec<ReverseProblem> {
+    let offsets: Vec<usize> = diagnostics
+        .iter()
+        .flat_map(|diagnostic: &SourceDiagnostic| [diagnostic.bytes.start, diagnostic.bytes.end])
+        .collect();
+    let positions: Vec<Position> = locate::positions_of_offsets(source, &offsets);
+    diagnostics
+        .into_iter()
+        .zip(positions.chunks_exact(2))
+        .map(
+            |(diagnostic, span): (SourceDiagnostic, &[Position])| ReverseProblem {
+                message: diagnostic.message,
+                help: diagnostic.help,
+                at: Some(span[0]),
+                end: Some(span[1]),
+            },
+        )
+        .collect()
 }

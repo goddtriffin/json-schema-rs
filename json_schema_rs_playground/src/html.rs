@@ -12,9 +12,10 @@ use crate::codegen::{CodegenOutcome, CodegenReport};
 use crate::reverse::{ReverseOutcome, ReverseProblem, ReverseReport};
 use crate::{ChosenBy, Error, InstanceReport, Outcome, Position, Problem, Report, SchemaOutcome};
 
-/// The most entries the results pane lists across every instance (an error, a malformed
-/// instance's problem or a valid instance's line each count one). A folder of thousands of
-/// invalid instances still draws quickly; the summary counts them all.
+/// The most entries the results pane lists: across every instance (an error, a malformed
+/// instance's problem or a valid instance's line each count one), or of the Rust source's
+/// problems. A folder of thousands of invalid instances still draws quickly; the summary counts
+/// them all.
 pub const MAX_RENDERED: usize = 1000;
 
 /// Text escaped for HTML content and double-quoted attribute values.
@@ -197,11 +198,16 @@ pub fn render(report: &Report) -> String {
 
 /// The line saying `count` instances were left out of the pane.
 fn more_instances(out: &mut String, count: usize) {
+    not_listed(out, count, "more instance", "more instances");
+}
+
+/// The line saying `count` entries were left out of the pane.
+fn not_listed(out: &mut String, count: usize, one: &str, many: &str) {
     if count > 0 {
         let _ = write!(
             out,
             "<p class=\"note\">{} not listed; the summary counts every one.</p>",
-            plural(count, "more instance", "more instances")
+            plural(count, one, many)
         );
     }
 }
@@ -457,15 +463,23 @@ pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
                  <span class=\"result__name\">No schema was generated</span></h2>\
                  <ol class=\"errors\">",
             );
-            for problem in problems {
+            for problem in problems.iter().take(MAX_RENDERED) {
                 render_reverse_problem(&mut out, problem);
             }
             out.push_str("</ol></section>");
+            not_listed(
+                &mut out,
+                problems.len().saturating_sub(MAX_RENDERED),
+                "more problem",
+                "more problems",
+            );
             if let Some(last) = last {
                 let _ = write!(
                     out,
-                    "<div class=\"stale\"><p class=\"note\">The last schema generated, \
-                     before the problem:</p>{SCHEMA_OPEN}{}</code></pre></div>",
+                    "<section class=\"stale\"><h2 class=\"stale__head\">\
+                     <span class=\"badge badge--stale\">Out of date</span>\
+                     <span>From your Rust before this problem, not from the code in the editor\
+                     </span></h2>{SCHEMA_OPEN}{}</code></pre></section>",
                     json(last)
                 );
             }

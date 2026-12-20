@@ -189,6 +189,8 @@ export function createEditor(host: HTMLElement): Editor {
       );
     },
     setSpans(next: readonly Span[]): void {
+      // Without spans the layer is invisible, so it need not follow the text.
+      if (next.length === 0 && spans.length === 0) return;
       spans = next;
       drawSpans();
     },

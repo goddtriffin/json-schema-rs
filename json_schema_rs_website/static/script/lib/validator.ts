@@ -33,7 +33,10 @@ export interface ReportView {
   status: string;
   root: RootChoice | null;
   timing: string;
-  /** The codegen playground's generated Rust (to copy) and the file name to download it under. */
+  /**
+   * The codegen playground's generated Rust (to copy) and the file name to download it under. The reverse
+   * playground's schema is only in `html`; its `file` is null while there is none.
+   */
   code?: string | null;
   file?: string | null;
   /** The reverse playground's types that can be the root, the one generated, and whether its schema opens in the validator. */

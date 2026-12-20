@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::app::{Action, Playground};
 use json_schema_rs::{ReverseCodeGenError, TargetDialect};
 
+use crate::locate::{position_of_offset, positions_of_offsets};
 use crate::reverse::{
     ReverseDialect, ReverseOutcome, ReverseProblem, ReverseReport, ReverseRequest, ReverseSettings,
     generate, generator_problem,
@@ -278,8 +279,8 @@ fn while_there_are_problems_the_last_schema_stays_dimmed_and_nothing_is_copied()
         (json!("problem"), Value::Null, true, true, true);
     let actual: (Value, Value, bool, bool, bool) = (
         view["status"].clone(),
-        view["code"].clone(),
-        rendered.contains("<div class=\"stale\">"),
+        view["file"].clone(),
+        rendered.contains("Out of date"),
         rendered.contains("data-end-line=\""),
         rendered.contains("&quot;Person&quot;") || rendered.contains("A person."),
     );
@@ -317,11 +318,14 @@ fn settings_change_the_dialect_and_openapi_does_not_open_in_the_validator() {
         },
     });
     let view: Value = playground.report_view();
-    let code: Value = serde_json::from_str(view["code"].as_str().unwrap_or_default())
-        .expect("the schema is JSON");
-    let expected: (Value, bool) = (json!(false), false);
-    let actual: (Value, bool) = (view["validates"].clone(), code.get("$schema").is_some());
-    assert_eq!(expected, actual, "{code}");
+    let rendered: &str = view["html"].as_str().unwrap_or_default();
+    let expected: (Value, Value, bool) = (json!(false), json!("schema.json"), false);
+    let actual: (Value, Value, bool) = (
+        view["validates"].clone(),
+        view["file"].clone(),
+        rendered.contains("$schema"),
+    );
+    assert_eq!(expected, actual, "{rendered}");
 }
 
 #[test]
@@ -398,6 +402,48 @@ fn a_problem_without_a_span_has_no_jump() {
         rendered.contains("<p class=\"error__help\">h</p>"),
         rendered.contains("class=\"jump\""),
         rendered.contains("stale"),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn many_positions_are_the_ones_found_one_at_a_time() {
+    let text: &str = "a\r\n\u{1F600}b\n\n// \u{e9}\u{4e2d}\nlast";
+    // Every offset, inside characters and past the end too, the last one first.
+    let offsets: Vec<usize> = (0..text.len() + 3).rev().collect();
+    let expected: Vec<Position> = offsets
+        .iter()
+        .map(|offset: &usize| position_of_offset(text, *offset))
+        .collect();
+    let actual: Vec<Position> = positions_of_offsets(text, &offsets);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn problems_past_the_most_the_pane_lists_are_counted_not_drawn() {
+    let problem: ReverseProblem = ReverseProblem {
+        message: "m".to_string(),
+        help: None,
+        at: None,
+        end: None,
+    };
+    let report: ReverseReport = ReverseReport {
+        outcome: ReverseOutcome::Problems {
+            problems: vec![problem; html::MAX_RENDERED + 2],
+        },
+        roots: Vec::new(),
+        generate_ms: 0.0,
+    };
+    let rendered: String = html::render_reverse(&report, None);
+    let expected: (usize, bool, String) = (
+        html::MAX_RENDERED,
+        true,
+        format!("Rust: {} problems", html::MAX_RENDERED + 2),
+    );
+    let actual: (usize, bool, String) = (
+        rendered.matches("<li class=\"error\">").count(),
+        rendered.contains("2 more problems not listed; the summary counts every one."),
+        html::reverse_summary(&report),
     );
     assert_eq!(expected, actual);
 }

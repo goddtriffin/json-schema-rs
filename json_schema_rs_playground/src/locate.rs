@@ -20,17 +20,66 @@ pub struct Position {
 /// The position of the byte at `offset` (clamped to `text`, and down to a character boundary).
 #[must_use]
 pub fn position_of_offset(text: &str, offset: usize) -> Position {
-    let mut offset: usize = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
+    let mut cursor: Cursor = Cursor::START;
+    cursor.move_to(text, offset);
+    cursor.position()
+}
+
+/// The position of the byte at each of `offsets` (as [`position_of_offset`] gives it), in their
+/// order. The text is read once, however many there are.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn positions_of_offsets(text: &str, offsets: &[usize]) -> Vec<Position> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|index: &usize| offsets[*index]);
+    let mut positions: Vec<Position> = vec![Position { line: 1, column: 1 }; offsets.len()];
+    let mut cursor: Cursor = Cursor::START;
+    for index in order {
+        cursor.move_to(text, offsets[index]);
+        positions[index] = cursor.position();
     }
-    let before: &str = &text[..offset];
-    let line_start: usize = before.rfind('\n').map_or(0, |newline: usize| newline + 1);
-    let line: usize = before.bytes().filter(|byte: &u8| *byte == b'\n').count() + 1;
-    let column: usize = before[line_start..].encode_utf16().count() + 1;
-    Position {
-        line: saturate(line),
-        column: saturate(column),
+    positions
+}
+
+/// A place in a text that only moves forward, so finding many positions reads the text once.
+struct Cursor {
+    /// The byte it is at.
+    offset: usize,
+    /// 1-based.
+    line: usize,
+    /// 1-based, in UTF-16 code units.
+    column: usize,
+}
+
+impl Cursor {
+    const START: Self = Self {
+        offset: 0,
+        line: 1,
+        column: 1,
+    };
+
+    /// Moves to the byte at `offset` of `text` (clamped to it, and down to a character boundary),
+    /// which is not before the last one.
+    fn move_to(&mut self, text: &str, offset: usize) {
+        let mut offset: usize = offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let passed: &str = &text[self.offset..offset];
+        let last_line: &str = passed.rfind('\n').map_or(passed, |newline: usize| {
+            self.line += passed.bytes().filter(|byte: &u8| *byte == b'\n').count();
+            self.column = 1;
+            &passed[newline + 1..]
+        });
+        self.column += last_line.encode_utf16().count();
+        self.offset = offset;
+    }
+
+    fn position(&self) -> Position {
+        Position {
+            line: saturate(self.line),
+            column: saturate(self.column),
+        }
     }
 }
 

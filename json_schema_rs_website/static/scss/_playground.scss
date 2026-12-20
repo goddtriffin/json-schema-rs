@@ -783,9 +783,21 @@ body:has(.pg) {
   border-top: 1px solid var(--border);
 }
 
-.stale .note {
+.stale__head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
   margin: 0;
-  padding: 10px 12px 0;
+  padding: 10px 12px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.badge--stale {
+  flex: none;
+  color: var(--problem);
+  background: var(--problem-bg);
 }
 
 .stale .code {
