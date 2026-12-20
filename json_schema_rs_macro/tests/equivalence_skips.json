@@ -1,0 +1,1670 @@
+[
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_boxed_alias_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_boxed_nullable_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_boxed_number_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_boxed_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_boxed_option_with_a_schema_function_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_cell_of_a_number_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_cell_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_cow_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_boxed_option_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_default_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_nullable_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_option_is_required_and_nullable::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_option_skipped_when_none_is_required_and_nullable::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_deserialize_with_required_option_is_required_and_nullable::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_from_number_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_from_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_hand_written_number_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_hand_written_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_mutex_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_newtype_of_an_option_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_nullable_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_ref_cell_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_rw_lock_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_transparent_box_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_transparent_newtype_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_transparent_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_twice_boxed_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_unit_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_unit_struct_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_value_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_value_with_the_schema_of_an_option_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_with_boxed_option_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_with_option_is_required_and_nullable::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "an_alias_of_an_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "an_untagged_option_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "boxed_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "field_default::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "field_deserialize_with::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "from_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "hand_written::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "newtype_struct_of_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "number::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option_alias::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option_of_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "skipped_number::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "skipped_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "transparent_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "unit_type::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "variant_deserialize_with::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "with_schema_of_a_number::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "with_schema_of_an_option::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Broken` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsBrokenBothWays"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Both` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsUnitNestBothWays"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`RefersByUri` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsUriRef"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Broken` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "TagsHoldsBroken"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_16::Link15"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_4::Link2"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_4::Link3"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "counted_3::Alpha"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "counted_6::Alpha"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "CarriesNewtype"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "CarriesNewtypeOfNewtype"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "CarriesResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "CarriesTransparent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::From`: the crate `optional_map` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "FlattensFromOptionMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "FlattensNewtype"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "FlattensNewtypeOfNewtype"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "FlattensResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "FlattensTransparent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_enum_whose_payload_is_a_newtype_denies_the_keys_the_payload_denies::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_alias_of_an_option_leaves_the_key_to_a_tag::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_alias_of_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_boxed_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_enum_payload_that_flattens_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_enum_payload_that_is_a_newtype_over_an_option_judges_the_key_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_enum_variant_that_flattens_an_option_judges_its_own_key_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_enum_variant_that_flattens_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_newtype_over_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_flattens_a_struct_after_an_option_judges_its_key_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_flattens_a_struct_with_an_option_judges_its_key_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_flattens_an_alias_of_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_flattens_an_option_judges_its_own_key_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_flattens_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_struct_that_must_read_the_key_judges_it_too::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "a_later_transparent_struct_over_an_option_leaves_the_key_to_the_first::Pair"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::ClosedFlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensClosedKThenKThenMaybeKAndJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensFlatteningKThenKOrJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensKOrJThenKAndJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensKThenK"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensWrappers"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::FlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nullable::TaggedFlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::ClosedFlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensClosedKThenKThenMaybeKAndJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensFlatteningKThenKOrJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensKOrJThenKAndJ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensKThenK"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensWrappers"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::FlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_nullable.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "option::TaggedFlattensZ"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "AliasBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "AliasBesideOneKeyAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FirstKBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatteningKBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenName` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "NameBesideHandWritten"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "NameBesideOneOrTwoKeysAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "OptionalNameBesideAnyKeysAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "cross_aliases::CrossAliasesBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"any_schema\"` calls a Rust function, which only compiled code can run",
+    "type": "Custom"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Opaque` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "TraitDependent",
+    "reason": "`S::Repr` is an associated type, which depends on trait resolution, which needs the compiler",
+    "type": "Projected"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Meta"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Annotated"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Documented"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Internal"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Optional"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Renamed"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "fragments::Values"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Annotated"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Documented"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Internal"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Optional"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Renamed"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "nested::Values"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Annotated"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Documented"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Internal"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Optional"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Renamed"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_macro_fragments.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "written::Values"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Even"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Folder`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "FlattensFolder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `OnlyNull`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "FlattensOnlyNull"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Folder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Tree`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Forest"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Read`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Json"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Tree`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Land"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Tree`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "MaybeNull"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Node"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Node`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "NodeSource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "NullA"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "OnlyNull"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "OptionalTree"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Tree`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Overridden"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Read"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Seen"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "SelfTree"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Folder`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Tagged"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Tree"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Tree`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "TwoTrees"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "Wrapped"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Wrapped`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "Wrapper"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "A0"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Even"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Folder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsFromMy"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsLeaf"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Tagged` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsTagged"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`PassesGenerator` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Linked"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Node"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Other` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Odd"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Tree"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "types_with_the_same_name_are_told_apart::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "types_with_the_same_name_are_told_apart::Item"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "camel_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "camel_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "kebab_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "kebab_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "lowercase::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "lowercase::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "pascal_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "pascal_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "screaming_kebab_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "screaming_kebab_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "screaming_snake_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "screaming_snake_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "snake_case::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "snake_case::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "uppercase::Fields"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_rename_all_matches_serde.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "uppercase::Variants"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Holder` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HeldTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "InDocumentAndDerivedResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "OnItsOwnAndHeld"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "WithImpostor"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_serde_attributes.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"described\"` calls a Rust function, which only compiled code can run",
+    "type": "Overrides"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "closed::L04"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "closed::L24"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "open::L04"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "open::L24"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "shared_tag::L02"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "shared_tag::L04"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_payloads.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "shared_tag::L24"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Aliased"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "BoundedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "BoundedTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "CodeDocumentedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "DocumentedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "DocumentedTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlattenedAndField"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlattenedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "InTypeAndList"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Two"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_target_dialect.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenWrappedAddress` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsHandWrittenWrappedAddress"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_target_dialect.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"address_with_schema_with_id\"` calls a Rust function, which only compiled code can run",
+    "type": "HoldsIdsBesideRefs"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "Macro",
+    "reason": "`include_str!` in a doc attribute is not expanded here: only string literals and `concat!` of literals are read",
+    "type": "DocConcat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`AnnotatedText` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatAnnotatedText"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenResource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatHandWrittenResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenResource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsHandWrittenResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_array_property.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_conversions.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "invoice::schema_0::Invoice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_defs_ref.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_deny_unknown_fields_attr.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "every::schema_0::Closed"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_deny_unknown_fields_attr.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "every::schema_0::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_min_items_max_items.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_min_length_max_length.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_nested_object.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Address"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_nested_object.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_recursive.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Node"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_recursive.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_1::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_union.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::PetAnyOf"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_union.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_1::ShapeOneOf"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_union.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_2::Amount"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_unique_items.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Root"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_wide_integer_enum.rs",
+    "kind": "MacroWritten",
+    "reason": "the scan finds no item here: a macro writes it",
+    "type": "schema_0::Tag"
+  }
+]

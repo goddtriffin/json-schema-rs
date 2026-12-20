@@ -79,6 +79,16 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	$(ADMIT) cargo test --all-features
 	$(ADMIT) cargo test -p json-schema-rs-macro --no-default-features --lib $(DERIVE_TESTS)
+	$(MAKE) test_reverse_equivalence
+
+# Where `make test_reverse_equivalence` logs each derived type's check.
+EQUIVALENCE_LOG := $(CURDIR)/target/equivalence
+
+.PHONY: test_reverse_equivalence
+test_reverse_equivalence: ## runs the macro crate's tests with every derived root also built from its file's source (`from_rust`) and fails on any difference or any skip not in json_schema_rs_macro/tests/equivalence_skips.json (UPDATE=1 rewrites that list)
+	rm -rf $(EQUIVALENCE_LOG) && mkdir -p $(EQUIVALENCE_LOG)
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test -p json-schema-rs-macro --all-features
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) JSON_SCHEMA_RS_EQUIVALENCE_REPORT=1 $(if $(UPDATE),JSON_SCHEMA_RS_EQUIVALENCE_UPDATE=1) $(ADMIT) cargo test -p json-schema-rs-macro --all-features --test equivalence_report -- --nocapture
 
 .PHONY: fix
 fix: ## applies cargo fix and clippy --fix to the workspace, even with uncommitted changes

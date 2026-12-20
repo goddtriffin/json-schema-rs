@@ -198,3 +198,104 @@ fn nameable(file: &SourceFile, scope: json_schema_rs_reverse_core::source::Scope
     }
     true
 }
+
+/// Why [`item_root`] has no schema for an item.
+#[cfg(feature = "source-equivalence")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemSkip {
+    /// A [`DiagnosticKind`]'s name, `MacroWritten` for an item the scan does not see (one a
+    /// macro writes) or `TypeName` for a `type_name` that does not parse.
+    pub(crate) kind: String,
+    /// The first diagnostic's message.
+    pub(crate) message: String,
+}
+
+/// The root document of the derived item whose name starts at `line`:`column` (1-based, in
+/// chars) of the file `text`, with the generic arguments of `type_name` (the item's
+/// `type_name::<Self>()`), as the derive's `json_schema_root` builds it from a generator with
+/// `settings`. `module_path` is `module_path!()` at the item. Also gives the root's
+/// `type_name`, as the source path prints it.
+///
+/// # Errors
+///
+/// Why the source path cannot build it: the first diagnostic, or an item not in the scan.
+#[cfg(feature = "source-equivalence")]
+pub(crate) fn item_root(
+    text: &str,
+    module_path: &str,
+    (line, column): (usize, usize),
+    type_name: &str,
+    settings: &ReverseCodeGenSettings,
+) -> Result<(GeneratedSchemaResult, String), ItemSkip> {
+    let mut file: SourceFile = scan(text);
+    let at = |file: &SourceFile| {
+        file.items.iter().position(|item| {
+            let (start, _, _) = file.position(item.input.ident.span());
+            start.line == line && start.column == column
+        })
+    };
+    let Some(found) = at(&file) else {
+        return Err(ItemSkip {
+            kind: "MacroWritten".to_owned(),
+            message: "the scan finds no item here: a macro writes it".to_owned(),
+        });
+    };
+    // The build compiled the item, so its own `cfg`s held (a `feature` the no-cfg reading
+    // takes as false); its fields' and the other items' are read as `from_rust` reads them.
+    file.items[found]
+        .input
+        .attrs
+        .retain(|attribute: &syn::Attribute| !attribute.path().is_ident("cfg"));
+    cfg::apply(&mut file);
+    let item: usize = at(&file).expect("an item without a `cfg` stays");
+    // `module_path!()` at the item, less the modules the file declares around it.
+    let modules: usize = {
+        let mut count: usize = 0;
+        let mut at = Some(file.items[item].scope);
+        while let Some(id) = at {
+            let scope = file.scope(id);
+            if matches!(scope.kind, ScopeKind::Module { .. }) {
+                count += 1;
+            }
+            at = scope.parent;
+        }
+        count
+    };
+    let mut segments: Vec<&str> = module_path.split("::").collect();
+    segments.truncate(segments.len().saturating_sub(modules).max(1));
+    let file_module: String = segments.join("::");
+    let arguments: syn::PathArguments = match syn::parse_str::<syn::Type>(type_name) {
+        Ok(syn::Type::Path(path)) => path
+            .path
+            .segments
+            .last()
+            .map_or(syn::PathArguments::None, |last| last.arguments.clone()),
+        _ => {
+            return Err(ItemSkip {
+                kind: "TypeName".to_owned(),
+                message: format!("`{type_name}` does not parse as a path type"),
+            });
+        }
+    };
+    let models: Vec<OnceCell<Option<TypeModel<'_>>>> =
+        (0..file.items.len()).map(|_| OnceCell::new()).collect();
+    let mut lowerer: Lowerer<'_, '_> = Lowerer::new(&file, &file_module, &models);
+    let root = lowerer.lower_item_as(item, &arguments);
+    let root_name: String = lowerer.type_name_of(root).to_owned();
+    let (mut graph, mut diagnostics) = lowerer.finish();
+    diagnostics.extend(file.diagnostics.iter().cloned());
+    diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {
+        (diagnostic.bytes.start, diagnostic.bytes.end)
+    });
+    if let Some(first) = diagnostics.first() {
+        return Err(ItemSkip {
+            kind: format!("{:?}", first.kind),
+            message: first.message.clone(),
+        });
+    }
+    graph.settle_reads_absent();
+    Ok((
+        graph.root(root, SchemaGenerator::new(settings.clone())),
+        root_name,
+    ))
+}

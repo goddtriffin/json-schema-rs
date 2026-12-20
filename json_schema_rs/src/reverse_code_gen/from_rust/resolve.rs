@@ -154,6 +154,10 @@ pub(super) struct Lowerer<'f, 'm> {
     /// Whether the root option is being lowered (a generic without arguments is then a
     /// [`DiagnosticKind::GenericRoot`]).
     root: bool,
+    /// Whether paths are written as [`std::any::type_name`] prints them (the file's items by
+    /// their full path, a function's items under the function's name), for the
+    /// source-equivalence check, whose root's arguments come from `type_name::<Self>()`.
+    type_names: bool,
 }
 
 impl<'f, 'm> Lowerer<'f, 'm> {
@@ -172,6 +176,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             at: None,
             foreign: false,
             root: false,
+            type_names: false,
         }
     }
 
@@ -196,6 +201,32 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         let node: NodeId = self.instantiate(item, &PathArguments::None, &env, span, 0);
         self.root = false;
         node
+    }
+
+    /// The derived item `item` of the file as the root, with `arguments` written as
+    /// [`std::any::type_name`] prints them (spans not the file's).
+    #[cfg(feature = "source-equivalence")]
+    pub(super) fn lower_item_as(&mut self, item: usize, arguments: &PathArguments) -> NodeId {
+        let source = &self.file.items[item];
+        let env: Env = Env {
+            scope: source.scope,
+            self_node: None,
+            params: Vec::new(),
+        };
+        self.root = true;
+        self.foreign = true;
+        self.type_names = true;
+        let node: NodeId = self.instantiate(item, arguments, &env, Span::call_site(), 0);
+        self.type_names = false;
+        self.foreign = false;
+        self.root = false;
+        node
+    }
+
+    /// The `type_name` of node `id`.
+    #[cfg(feature = "source-equivalence")]
+    pub(super) fn type_name_of(&self, id: NodeId) -> &str {
+        self.name_of(id)
     }
 
     /// The root type given as an option, whose spans are not the file's.
@@ -455,6 +486,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
             }
         }
         let arguments: &PathArguments = &path.segments[path.segments.len() - 1].arguments;
+        if let Some(item) = self.item_by_type_name(&segments) {
+            return self.instantiate(item, arguments, env, span, depth);
+        }
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         match self.resolve(&names, path.leading_colon.is_some(), env.scope, 0) {
             Resolved::Item(item) => self.instantiate(item, arguments, env, span, depth),
@@ -1468,6 +1502,19 @@ impl<'f, 'm> Lowerer<'f, 'm> {
         path.push_str("::");
         path.push_str(&ident.to_string());
         path
+    }
+
+    /// In the `type_name` mode (`lower_item_as`), the item of the file whose full path, as
+    /// [`std::any::type_name`] prints it, is `segments`.
+    fn item_by_type_name(&self, segments: &[String]) -> Option<usize> {
+        if !self.type_names {
+            return None;
+        }
+        let path: String = segments.join("::");
+        self.file
+            .items
+            .iter()
+            .position(|item| self.item_path(item.scope, &item.input.ident) == path)
     }
 
     /// `module_path!()` in `scope`: the modules only (a function adds no segment).
