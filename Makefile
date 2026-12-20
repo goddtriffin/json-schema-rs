@@ -272,8 +272,21 @@ website_js: # bundles the TypeScript entry points into bin, then hashes them
 	cd $(WEB) && deno run --allow-read --allow-write --allow-env --allow-net --allow-run @todd/webserver-base/bundle
 	cd $(WEB)/bin && WSB_ENVIRONMENT=local ./$(WEB_BIN) gen-static-scripts
 
+.PHONY: website_tools
+website_tools: # fails with what to install when a tool `make website` needs is not on PATH
+	@missing=""; \
+	for tool in $(firstword $(SASS)) deno $(WASM_BINDGEN) $(WASM_OPT); do \
+		command -v "$$tool" > /dev/null || missing="$$missing $$tool"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "The website needs these on PATH:$$missing" >&2; \
+		echo "  npx: Node.js, https://nodejs.org   deno: https://deno.com" >&2; \
+		echo "  wasm-bindgen: cargo install wasm-bindgen-cli, at Cargo.lock's version   wasm-opt: https://github.com/WebAssembly/binaryen" >&2; \
+		exit 1; \
+	fi
+
 .PHONY: website
-website: ## builds the website into json_schema_rs_website/bin (the server, its wasm, styles, scripts and hashed assets)
+website: website_tools ## builds the website into json_schema_rs_website/bin (the server, its wasm, styles, scripts and hashed assets)
 	$(MAKE) website_wasm
 	$(ADMIT) cargo build -p json-schema-rs-website --bin $(WEB_BIN)
 	$(MAKE) website_static website_css
