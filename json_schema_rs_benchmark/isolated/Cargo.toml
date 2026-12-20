@@ -31,6 +31,10 @@ publish = false
 [workspace]
 resolver = "3"
 
+# Its own workspace, so the root's dev profile does not reach it: same line-tables-only debug info.
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace.package]
 version = "0.1.1"
 edition = "2024"

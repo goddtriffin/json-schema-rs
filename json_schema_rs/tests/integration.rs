@@ -1223,8 +1223,13 @@ fn integration_codegen_target_dir() -> PathBuf {
 fn start_generated_workspace() -> (fs::File, PathBuf) {
     let target_dir: PathBuf = integration_codegen_target_dir();
     fs::create_dir_all(&target_dir).expect("create target dir");
-    let lock: fs::File =
-        fs::File::create(target_dir.join("generated.lock")).expect("create lock file");
+    // Not `File::create`: that truncates the file while another process may hold the lock.
+    let lock: fs::File = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target_dir.join("generated.lock"))
+        .expect("create lock file");
     lock.lock().expect("lock the generated-code workspace");
 
     let workspace_root: PathBuf = target_dir.join("generated");

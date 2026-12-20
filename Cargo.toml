@@ -108,8 +108,8 @@ js-sys = "=0.3.107"
 # The website's server (toddstack).
 webserver-base = { version = "0.5.3", features = ["pages", "observability", "preset"] }
 
-# Tests and dev builds: file and line in backtraces, no variable or type information, which made one
-# `make test` (some 450 test binaries over its feature sets) write about 140 GB to target/.
+# Tests and dev builds: file and line in backtraces, no variable or type information, which keeps
+# `make test` (hundreds of test binaries over its feature sets) from filling target/.
 [profile.dev]
 debug = "line-tables-only"
 
