@@ -117,8 +117,9 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `from_rust_parity`: the derive whose schemas `from_rust` must equal (without `codegen`, so the
-# macro does not build this crate a second time).
-json-schema-rs-macro = { workspace = true, default-features = false }
+# macro does not build this crate a second time). By path alone, with no version, so publishing drops it:
+# the macro depends on this crate, so neither could be published before the other.
+json-schema-rs-macro = { path = "../json_schema_rs_macro", default-features = false }
 libtest-mimic.workspace = true
 syn.workspace = true
 tempfile.workspace = true

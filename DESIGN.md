@@ -4521,7 +4521,9 @@ Decisions:
 - **`ArrayString<CAP>`** limits UTF-8 bytes; `maxLength` counts characters, so the schema rejects only what
   serde rejects but takes some strings over `CAP` bytes. `ArrayString<3>` with "ééé" (6 bytes) is
   accepted by the schema and rejected by serde; a test pins it.
-- **The CLI** does no reverse codegen, so it has none of these features.
+- **The CLI** needs none of these features: `generate json-schema` reads source text, and
+  [`from_rust`](#schema-from-rust-source-from_rust) knows every one of these types whether or not its feature
+  is on.
 - **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
   type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map
   is `additionalProperties: V`. The integers read a JSON integer in their range (no `+`, no leading zero, no
@@ -5017,7 +5019,7 @@ shape, so `n` standalones cost linear time, not a comparison with each one inlin
 | Crate | Role |
 |---|---|
 | `json_schema_rs` | The library: model, registry, validator, codegen (the default `codegen` feature), schema generation |
-| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only) |
+| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only). Its `source` feature adds the scanner that finds the types in a file's text |
 | `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!` (the default `codegen` feature), `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
@@ -5047,15 +5049,16 @@ consumer waits for it again: that costs build time, never correctness.
 
 **`#[derive(ToJsonSchema)]` is a reader and an emitter.** `json_schema_rs_reverse_core` reads the type and its
 attributes into a `TypeModel` (every check and error, at the spans the user wrote); the macro crate emits the impls
-from it. The reader writes no tokens and the emitter reads no attribute, so other front ends (the CLI, the
-playground) can share the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
+from it. The reader writes no tokens and the emitter reads no attribute, so the library's
+[`from_rust`](#schema-from-rust-source-from_rust) (the CLI and the playground) shares the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
 still compiles alongside the library.
 
 **This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
 `Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
 items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
 against the library release it came from. A caret requirement would let a lockfile pair a newer macro with an
-older library and fail to compile. The library depends on none of the others, so crates.io takes them in
+older library and fail to compile. The library depends only on the reverse core (the
+optional `from-rust` feature), so crates.io takes them in
 dependency order: reverse core, library, macro, CLI. A project that depends on both always resolves one
 version of each, the same one; a lockfile or requirement that holds the library at another version fails in
 resolution, with Cargo naming both requirements, rather than in the macro's expansion. Without `codegen` the
@@ -5145,7 +5148,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
 playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
 a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`, and the reverse codegen
-examples (Rust in, schema out) are at `/playground/reverse-codegen`.
+playground (Rust in, schema out) is at `/playground/reverse-codegen`.
 
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
@@ -5186,8 +5189,8 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
   documents of hundreds of kilobytes.
 - **The codegen playground is the same core and the same page machinery.** The core's app holds one tool,
-  picked by the boot (`"tool": "codegen"`), so both playgrounds share one wasm file (one download, cached
-  across both pages) and one worker, session, editor, layout and share-link format. It calls the library's
+  picked by the boot (`"tool": "codegen"`), so the validator and codegen pages share one wasm file (one download, cached
+  across both) and one worker, session, editor, layout and share-link format. It calls the library's
   own `generate_rust`, so the page shows the code the library generates, with the visitor's settings. Each
   schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
   CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
@@ -5198,22 +5201,34 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
   script. Share links use the same `#v1=` fragment and the same Sentry scrub, which runs on every page.
-- **Reverse codegen is shown with fixed examples, not a playground.** `#[derive(ToJsonSchema)]` runs when
-  Rust compiles, and compiling a visitor's Rust in the browser is out of reach, so the page shows six
-  examples that cover the derive's range (a documented struct; unit, internally and adjacently tagged enums;
-  `Option`, `Nullable` and serde defaults; nested and recursive types; validation attributes; maps, sets,
-  `serde_json::Value` and the `chrono` and `uuid` types). Each is a Rust file in
-  `json_schema_rs_website/reverse/`, and its schemas in all seven target dialects are in the JSON file beside
-  it, read when the server compiles. `tests/reverse_examples.rs` compiles every example with the real derive
-  and fails when a schema file differs from what `SchemaGenerator` writes for it
-  (`make update_reverse_examples` rewrites them), so the page never shows a hand-written schema; the
-  `collections` example is checked in the builds with the website's `chrono` and `uuid` features, which
-  `make test` runs. The server renders every example in every dialect, highlighted (the Rust by the codegen
-  tokenizer, the JSON by a small JSON tokenizer in the core), and the page's script only shows the picked
-  pair: no wasm, no worker. "Open in the validator" carries the shown schema over in a `#v1=` share link;
-  it is hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents.
-  The header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside
-  the GitHub and maintainer icons.
+- **The reverse codegen playground reads Rust as text.** `#[derive(ToJsonSchema)]` runs when Rust compiles,
+  and compiling a visitor's Rust in the browser is out of reach, so the page runs the library's
+  `rust_to_json_schema` (feature `from-rust`): it parses the source with `syn` and lowers the derived types
+  through the derive's own model, so it writes the schema the derive would, live on every keystroke, through
+  the same session, editor, layout and `#v1=` share links as the codegen page (boot `"tool": "reverse"`).
+  What it cannot read (a macro, a hand-written impl, a type from another crate, a syntax error) is reported,
+  each problem saying what and why with a hint, and its exact span underlined in the editor (a layer behind
+  the textarea; the location button selects it); after a syntax error only syntax errors are listed. The
+  last schema generated stays below the problems, dimmed, so typing through a half-written line does not
+  blank the output. The first derived type is the root unless the source names one (`type Root = ..;`) or
+  the visitor picks one; the page offers the target dialect and inlining definitions. The page has its
+  own wasm (`reverse-worker.ts`). The playground crate's `schema` feature holds the validator and codegen
+  tools and `reverse` holds this one; each wasm is built with one of them and the server with both. So the
+  other pages do not download `syn`, and this one does not download the validator and Rust codegen. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` takes about
+  a fifth less time than `z` (the largest example's p95 is about 1 ms in the browser) for about 0.13 MB more
+  gzipped download, on that page only. Level 3 is about 20% faster again but 0.4 MB larger. Six examples cover the derive's range (a documented struct; unit, internally and
+  adjacently tagged enums; `Option`, `Nullable` and serde defaults; nested and recursive types; validation
+  attributes; maps, sets, `serde_json::Value` and the `chrono` and `uuid` types), each a Rust file in
+  `json_schema_rs_website/reverse/` with its schemas in all seven target dialects in the JSON file beside it.
+  `tests/reverse_examples.rs` compiles every example with the real derive and fails when a schema file
+  differs from what `SchemaGenerator` writes (`make update_reverse_examples` rewrites them), and fails when
+  the page's reader gives anything else for the unedited example, so the reader and the derive cannot drift
+  apart on what the page shows first; the `collections` example's derive check runs in the builds with the
+  website's `chrono` and `uuid` features, which `make test` runs. "Validate" carries the schema (and the
+  example's valid instance, while the example is unedited) to the validator in a `#v1=` share link; it is
+  hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents. The
+  header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside the
+  GitHub and maintainer icons.
 - **The home page sells with the real thing.** Its small playground is the validator playground's core
   behind the same session module (`lib/validator.ts`), with one schema and one instance and no settings; the
   server renders the example already validated, as on the full page. Its boxes have fixed heights, so
@@ -5262,7 +5277,7 @@ from `dist-workspace.toml`; `make release VERSION=x.y.z` makes the tag (`make he
   check, so `make release_generate` patches them into what dist generates (`scripts/release_generate.sh`, which fails
   if dist's text changes), `allow-dirty = ["ci"]` lets dist accept the patched file, and `make test` fails if a
   `uses:` is unpinned or `release.yml` loses a patch (`scripts/check_workflows.sh`).
-- **Publishing reruns cleanly.** `publish-crates.yml` publishes the three crates one at a time and skips any
+- **Publishing reruns cleanly.** `publish-crates.yml` publishes the four crates one at a time, in dependency order, and skips any
   version crates.io already has, so a rerun after a partial failure finishes the rest.
 - **A channel that needs a manual first version is skipped until it has one.** npm trusted publishing can be set up
   only on a package that exists, and winget-pkgs takes a new package only by hand. `publish-npm.yml` publishes

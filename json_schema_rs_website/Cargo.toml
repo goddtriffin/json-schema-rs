@@ -29,7 +29,7 @@ uuid = ["json-schema-rs/uuid"]
 
 [dependencies]
 json-schema-rs.workspace = true
-json-schema-rs-playground.workspace = true
+json-schema-rs-playground = { workspace = true, features = ["reverse"] }
 serde.workspace = true
 serde_json.workspace = true
 webserver-base.workspace = true

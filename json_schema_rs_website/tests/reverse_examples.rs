@@ -1,7 +1,8 @@
 //! The reverse codegen page's schemas are what `#[derive(ToJsonSchema)]` writes: each example in
 //! `reverse/` is compiled here with the real derive, and its schema file must match the derive's
 //! output in every dialect. `JSON_SCHEMA_RS_WEBSITE_EXAMPLES_UPDATE=1`
-//! (`make update_reverse_examples`) rewrites the files instead.
+//! (`make update_reverse_examples`) rewrites the files instead. The playground's core, which reads
+//! the same examples as text on the page, must give the same schemas.
 //!
 //! The `collections` example needs the `chrono` and `uuid` features; builds without them skip it.
 
@@ -11,6 +12,9 @@ use std::path::PathBuf;
 use json_schema_rs::{
     GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, Schema, SchemaGenerator,
     ToJsonSchema, ValidateError, validate,
+};
+use json_schema_rs_playground::reverse::{
+    self, ReverseDialect, ReverseOutcome, ReverseRequest, ReverseSettings,
 };
 use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, GENERATED_BY, Generated, SchemaFile};
 use serde::de::DeserializeOwned;
@@ -209,6 +213,60 @@ fn every_instance_validates_against_each_dialects_schema() {
                 validate(&schema, &value).map_err(|error: ValidateError| format!("{error:?}"));
             expected.push((label.clone(), Ok(())));
             actual.push((label, result));
+        }
+    }
+    assert_eq!(expected, actual);
+}
+
+/// What the playground's core (the page's live reader) generates from one example's source in
+/// one dialect: its schema, or its problems' messages.
+fn read_by_the_playground(source: &str, dialect: ReverseDialect) -> Generated {
+    let request: ReverseRequest = ReverseRequest {
+        source: source.to_string(),
+        root: None,
+        settings: ReverseSettings {
+            dialect,
+            ..ReverseSettings::default()
+        },
+    };
+    match reverse::generate(&request).outcome {
+        ReverseOutcome::Schema { json, .. } => {
+            Generated::Schema(serde_json::from_str(&json).expect("the core prints JSON"))
+        }
+        ReverseOutcome::Problems { problems } => Generated::Errors(
+            problems
+                .into_iter()
+                .map(|problem| problem.message)
+                .collect(),
+        ),
+        ReverseOutcome::Empty => Generated::Errors(vec!["empty".to_string()]),
+    }
+}
+
+#[test]
+fn the_playground_reads_every_example_to_its_committed_schemas() {
+    // Every example, the `collections` one too: the reader knows chrono's and uuid's types by
+    // name, so it needs neither feature. A dialect the derive cannot write reports problems.
+    let mut expected: Vec<(String, Generated)> = Vec::new();
+    let mut actual: Vec<(String, Generated)> = Vec::new();
+    for example in &EXAMPLES {
+        let file: SchemaFile =
+            serde_json::from_str(example.schemas).expect("parses the schema file");
+        for dialect in ReverseDialect::ALL {
+            let label: String = dialect.target().to_string();
+            let read: Generated = read_by_the_playground(example.source, dialect);
+            let committed: Generated = match file.dialects.get(&label) {
+                Some(Generated::Schema(schema)) => Generated::Schema(schema.clone()),
+                // The committed errors are the derive's wording; the core's differ, so only
+                // their presence is compared.
+                Some(Generated::Errors(_)) => match &read {
+                    Generated::Errors(messages) => Generated::Errors(messages.clone()),
+                    Generated::Schema(_) => Generated::Errors(vec!["errors".to_string()]),
+                },
+                None => panic!("reverse/{}.json has no {label}", example.slug),
+            };
+            expected.push((format!("{} {label}", example.slug), committed));
+            actual.push((format!("{} {label}", example.slug), read));
         }
     }
     assert_eq!(expected, actual);

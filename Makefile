@@ -44,8 +44,9 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
-	# The playground's wasm build (the worker's `Core`), which the native builds below never compile.
-	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
+	# The playground's wasm builds (the workers' `Core`, without and with the Rust reader), which the native builds below never compile.
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,schema --target wasm32-unknown-unknown
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,reverse --target wasm32-unknown-unknown
 	$(ADMIT) cargo check
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
 	$(ADMIT) cargo clippy --tests
@@ -226,17 +227,25 @@ WEB_LOCAL_DSN := https://public@sentry.invalid/1
 WASM_OPT_FEATURES := --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue
 
 .PHONY: website_wasm
-website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized
-	$(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
-	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/wasm
-	mkdir -p $(WEB)/static/script/generated/core $(WEB)/static/wasm
+website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized: one for the validator and codegen pages, one with the Rust reader (feature `reverse`) for the reverse codegen page
+	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/script/generated/core-reverse $(WEB)/static/wasm
+	mkdir -p $(WEB)/static/wasm
+	$(MAKE) website_wasm_one FEATURES=wasm,schema GLUE=core WASM=json_schema_rs_playground_bg.wasm OPT_LEVEL=z
+	# The Rust reader runs on every keystroke: opt-level s takes about a fifth less time than z
+	# (the largest example's p95 is about 1 ms) for about 0.13 MB more gzipped download, on that page only.
+	$(MAKE) website_wasm_one FEATURES=wasm,reverse GLUE=core-reverse WASM=json_schema_rs_playground_reverse_bg.wasm OPT_LEVEL=s
+
+.PHONY: website_wasm_one
+website_wasm_one: # builds one wasm: FEATURES at OPT_LEVEL, its glue in generated/GLUE, the module as static/wasm/WASM
+	CARGO_PROFILE_WASM_OPT_LEVEL=$(OPT_LEVEL) $(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --no-default-features --features $(FEATURES) --target wasm32-unknown-unknown
+	mkdir -p $(WEB)/static/script/generated/$(GLUE)
 	$(WASM_BINDGEN) --target web --remove-name-section --remove-producers-section \
-		--out-dir $(WEB)/static/script/generated/core \
+		--out-dir $(WEB)/static/script/generated/$(GLUE) \
 		target/wasm32-unknown-unknown/wasm/json_schema_rs_playground.wasm
 	$(WASM_OPT) -Oz $(WASM_OPT_FEATURES) \
-		-o $(WEB)/static/wasm/json_schema_rs_playground_bg.wasm \
-		$(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
-	rm $(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
+		-o $(WEB)/static/wasm/$(WASM) \
+		$(WEB)/static/script/generated/$(GLUE)/json_schema_rs_playground_bg.wasm
+	rm $(WEB)/static/script/generated/$(GLUE)/json_schema_rs_playground_bg.wasm
 
 .PHONY: website_static
 website_static: # copies the templates, images and wasm into bin

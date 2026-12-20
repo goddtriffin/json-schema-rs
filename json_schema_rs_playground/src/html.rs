@@ -8,6 +8,8 @@
 use std::fmt::Write as _;
 
 use crate::codegen::{CodegenOutcome, CodegenReport};
+#[cfg(feature = "reverse")]
+use crate::reverse::{ReverseOutcome, ReverseProblem, ReverseReport};
 use crate::{ChosenBy, Error, InstanceReport, Outcome, Position, Problem, Report, SchemaOutcome};
 
 /// The most entries the results pane lists across every instance (an error, a malformed
@@ -19,17 +21,33 @@ pub const MAX_RENDERED: usize = 1000;
 #[must_use]
 pub fn escape(text: &str) -> String {
     let mut out: String = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(character),
+    push_escaped(&mut out, text);
+    out
+}
+
+/// Appends `text` to `out`, escaped as [`escape`] does: the runs between escapes are copied whole.
+fn push_escaped(out: &mut String, text: &str) {
+    let mut copied: usize = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        if let Some(escaped) = escaped(byte) {
+            out.push_str(&text[copied..at]);
+            out.push_str(escaped);
+            copied = at + 1;
         }
     }
-    out
+    out.push_str(&text[copied..]);
+}
+
+/// What an ASCII character HTML reserves is written as.
+const fn escaped(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'&' => Some("&amp;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        b'"' => Some("&quot;"),
+        b'\'' => Some("&#39;"),
+        _ => None,
+    }
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -380,6 +398,106 @@ pub fn render_codegen(report: &CodegenReport) -> String {
     }
 }
 
+/// One line saying how a reverse generation went, for the phone's collapsed status.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn reverse_summary(report: &ReverseReport) -> String {
+    match &report.outcome {
+        ReverseOutcome::Empty => "Paste Rust types".to_string(),
+        ReverseOutcome::Schema { root, .. } => root.clone(),
+        ReverseOutcome::Problems { problems } => {
+            format!("Rust: {}", plural(problems.len(), "problem", "problems"))
+        }
+    }
+}
+
+/// The status a reverse generation's summary stands for: `valid`, `problem` or `empty`.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub const fn reverse_status(report: &ReverseReport) -> &'static str {
+    match report.outcome {
+        ReverseOutcome::Empty => "empty",
+        ReverseOutcome::Schema { .. } => "valid",
+        ReverseOutcome::Problems { .. } => "problem",
+    }
+}
+
+/// How long it took: `Generated in 0.3 ms`.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn reverse_timing(report: &ReverseReport) -> String {
+    format!("Generated in {} ms", milliseconds(report.generate_ms))
+}
+
+/// The generated schema's opening tags; long lines (a pattern, a description) scroll sideways
+/// inside the output box.
+#[cfg(feature = "reverse")]
+const SCHEMA_OPEN: &str = "<pre class=\"code\" data-shakedown-ignore=\"off-screen\" \
+    data-shakedown-why=\"long schema lines scroll sideways inside the output box\"><code>";
+
+/// The output pane's contents: the highlighted schema, or why there is none. While there are
+/// problems, `last` (the last schema generated) stays below them, dimmed, so the page does not
+/// jump while the visitor types.
+#[cfg(feature = "reverse")]
+#[must_use]
+pub fn render_reverse(report: &ReverseReport, last: Option<&str>) -> String {
+    match &report.outcome {
+        ReverseOutcome::Empty => {
+            "<p class=\"note\">Paste Rust types that derive <code>ToJsonSchema</code> to see \
+             their JSON Schema.</p>"
+                .to_string()
+        }
+        ReverseOutcome::Schema { json: text, .. } => {
+            format!("{SCHEMA_OPEN}{}</code></pre>", json(text))
+        }
+        ReverseOutcome::Problems { problems } => {
+            let mut out: String = String::from(
+                "<section class=\"result result--problem\"><h2 class=\"result__head\">\
+                 <span class=\"badge badge--problem\">Rust</span>\
+                 <span class=\"result__name\">No schema was generated</span></h2>\
+                 <ol class=\"errors\">",
+            );
+            for problem in problems {
+                render_reverse_problem(&mut out, problem);
+            }
+            out.push_str("</ol></section>");
+            if let Some(last) = last {
+                let _ = write!(
+                    out,
+                    "<div class=\"stale\"><p class=\"note\">The last schema generated, \
+                     before the problem:</p>{SCHEMA_OPEN}{}</code></pre></div>",
+                    json(last)
+                );
+            }
+            out
+        }
+    }
+}
+
+/// One problem: what and why, how to fix it, and a button that selects its span in the editor
+/// (`data-end-line` and `data-end-col` beside the jump's start).
+#[cfg(feature = "reverse")]
+fn render_reverse_problem(out: &mut String, problem: &ReverseProblem) {
+    let _ = write!(
+        out,
+        "<li class=\"error\"><p class=\"error__message\">{}</p>",
+        escape(&problem.message)
+    );
+    if let Some(help) = &problem.help {
+        let _ = write!(out, "<p class=\"error__help\">{}</p>", escape(help));
+    }
+    if let (Some(at), Some(end)) = (problem.at, problem.end) {
+        let _ = write!(
+            out,
+            "<p class=\"error__where\"><button type=\"button\" class=\"jump\" \
+             data-pane=\"source\" data-line=\"{}\" data-col=\"{}\" data-end-line=\"{}\" \
+             data-end-col=\"{}\">line {}, column {}</button></p>",
+            at.line, at.column, end.line, end.column, at.line, at.column
+        );
+    }
+    out.push_str("</li>");
+}
+
 /// Rust's strict keywords, `Self` among them. Contextual ones such as `union` are left plain:
 /// they are ordinary identifiers everywhere else.
 const KEYWORDS: [&str; 38] = [
@@ -405,10 +523,10 @@ pub fn rust(code: &str) -> String {
         let next: Option<char> = chars.get(at + 1).copied();
         if character == '/' && next == Some('/') {
             let end: usize = line_end(&chars, at);
-            span(&mut out, "tok-c", &chars[at..end]);
+            span_chars(&mut out, "tok-c", &chars[at..end]);
             at = end;
         } else if let Some(end) = string_end(&chars, at).or_else(|| char_end(&chars, at)) {
-            span(&mut out, "tok-s", &chars[at..end]);
+            span_chars(&mut out, "tok-s", &chars[at..end]);
             at = end;
         } else if attribute == 0
             && character == '#'
@@ -416,7 +534,7 @@ pub fn rust(code: &str) -> String {
         {
             out.push_str("<span class=\"tok-a\">");
             let open: usize = if next == Some('!') { at + 3 } else { at + 2 };
-            push_escaped(&mut out, &chars[at..open]);
+            push_escaped_chars(&mut out, &chars[at..open]);
             attribute = 1;
             at = open;
         } else if attribute > 0 && (character == '[' || character == ']') {
@@ -445,20 +563,20 @@ pub fn rust(code: &str) -> String {
                 None
             };
             match class {
-                Some(class) => span(&mut out, class, &chars[at..end]),
-                None => push_escaped(&mut out, &chars[at..end]),
+                Some(class) => span_chars(&mut out, class, &chars[at..end]),
+                None => push_escaped_chars(&mut out, &chars[at..end]),
             }
             at = end;
         } else if character.is_ascii_digit() {
             let end: usize = word_end(&chars, at);
             if attribute > 0 {
-                push_escaped(&mut out, &chars[at..end]);
+                push_escaped_chars(&mut out, &chars[at..end]);
             } else {
-                span(&mut out, "tok-n", &chars[at..end]);
+                span_chars(&mut out, "tok-n", &chars[at..end]);
             }
             at = end;
         } else {
-            push_escaped(&mut out, &chars[at..=at]);
+            push_escaped_chars(&mut out, &chars[at..=at]);
             at += 1;
         }
     }
@@ -569,70 +687,80 @@ fn char_end(chars: &[char], from: usize) -> Option<usize> {
 /// JSON; punctuation and anything it does not know are left plain.
 #[must_use]
 pub fn json(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: String = String::with_capacity(text.len() * 2);
+    let bytes: &[u8] = text.as_bytes();
+    let mut out: String = String::with_capacity(text.len() * 3);
     let mut at: usize = 0;
-    while at < chars.len() {
-        let character: char = chars[at];
-        if character == '"' {
-            let end: usize = json_string_end(&chars, at);
-            let key: bool = chars[end..]
-                .iter()
-                .find(|c: &&char| !c.is_whitespace())
-                .is_some_and(|c: &char| *c == ':');
-            span(
-                &mut out,
-                if key { "tok-p" } else { "tok-s" },
-                &chars[at..end],
-            );
-            at = end;
-        } else if character == '-' || character.is_ascii_digit() {
-            let mut end: usize = at + 1;
-            while chars.get(end).is_some_and(|c: &char| {
+    while let Some(&byte) = bytes.get(at) {
+        let (end, class): (usize, Option<&str>) = if byte == b'"' {
+            let end: usize = json_string_end(bytes, at);
+            let key: bool = text[end..].trim_start().starts_with(':');
+            (end, Some(if key { "tok-p" } else { "tok-s" }))
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let end: usize = end_of_run(text, at, |c: char| {
                 c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')
-            }) {
-                end += 1;
-            }
-            span(&mut out, "tok-n", &chars[at..end]);
-            at = end;
-        } else if character.is_ascii_alphabetic() {
-            let end: usize = word_end(&chars, at);
-            let word: String = chars[at..end].iter().collect();
-            if matches!(word.as_str(), "true" | "false" | "null") {
-                span(&mut out, "tok-k", &chars[at..end]);
-            } else {
-                push_escaped(&mut out, &chars[at..end]);
-            }
-            at = end;
+            });
+            (end, Some("tok-n"))
+        } else if byte.is_ascii_alphabetic() {
+            let end: usize = end_of_run(text, at, |c: char| c.is_alphanumeric() || c == '_');
+            let literal: bool = matches!(&text[at..end], "true" | "false" | "null");
+            (end, literal.then_some("tok-k"))
         } else {
-            push_escaped(&mut out, &chars[at..=at]);
-            at += 1;
+            // Punctuation and white space, up to the next token.
+            let end: usize = end_of_run(text, at, |c: char| {
+                !(c == '"' || c == '-' || c.is_ascii_alphanumeric())
+            });
+            (end, None)
+        };
+        if let Some(class) = class {
+            open_span(&mut out, class);
+            push_escaped(&mut out, &text[at..end]);
+            out.push_str("</span>");
+        } else {
+            push_escaped(&mut out, &text[at..end]);
         }
+        at = end;
     }
     out
 }
 
+/// Where the characters `keep` takes end, from `at` on.
+fn end_of_run(text: &str, at: usize, keep: impl Fn(char) -> bool) -> usize {
+    text[at..]
+        .find(|c: char| !keep(c))
+        .map_or(text.len(), |offset: usize| at + offset)
+}
+
 /// The index just past the JSON string opening at `at`, or the text's end when it never closes.
-fn json_string_end(chars: &[char], at: usize) -> usize {
+fn json_string_end(bytes: &[u8], at: usize) -> usize {
     let mut end: usize = at + 1;
-    while let Some(c) = chars.get(end) {
+    while let Some(byte) = bytes.get(end) {
         end += 1;
-        match c {
-            '\\' => end += 1,
-            '"' => return end,
+        match byte {
+            b'\\' => end += 1,
+            b'"' => return end,
             _ => {}
         }
     }
-    chars.len()
+    bytes.len()
 }
 
-fn span(out: &mut String, class: &str, text: &[char]) {
-    let _ = write!(out, "<span class=\"{class}\">");
-    push_escaped(out, text);
+fn open_span(out: &mut String, class: &str) {
+    out.push_str("<span class=\"");
+    out.push_str(class);
+    out.push_str("\">");
+}
+
+fn span_chars(out: &mut String, class: &str, text: &[char]) {
+    open_span(out, class);
+    push_escaped_chars(out, text);
     out.push_str("</span>");
 }
 
-fn push_escaped(out: &mut String, text: &[char]) {
-    let text: String = text.iter().collect();
-    out.push_str(&escape(&text));
+fn push_escaped_chars(out: &mut String, text: &[char]) {
+    for character in text {
+        match u8::try_from(*character).ok().and_then(escaped) {
+            Some(escaped) => out.push_str(escaped),
+            None => out.push(*character),
+        }
+    }
 }

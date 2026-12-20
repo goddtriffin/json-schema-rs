@@ -1,0 +1,272 @@
+//! The reverse codegen playground's core: Rust source in, the JSON Schema
+//! `#[derive(ToJsonSchema)]` writes for its root type out, through the library's own
+//! [`rust_to_json_schema`].
+//!
+//! The source is read as text, never compiled: what the library cannot read without compiling (a
+//! macro, a type from another crate, a hand-written impl) is a [`ReverseProblem`] that says what
+//! and why, with the exact span it covers, so the page can mark it in the editor.
+
+use json_schema_rs::reverse_code_gen::from_rust::{DiagnosticKind, SourceDiagnostic};
+use json_schema_rs::{
+    FromRust, FromRustOptions, GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings,
+    RootCandidate, RustSource, TargetDialect, rust_to_json_schema,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Position, clock, locate};
+
+/// The name the download is saved under.
+pub const SCHEMA_FILE: &str = "schema.json";
+
+/// The target dialects the page offers, by the value its selector sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReverseDialect {
+    #[default]
+    #[serde(rename = "2020-12")]
+    Draft202012,
+    #[serde(rename = "2019-09")]
+    Draft201909,
+    #[serde(rename = "draft-07")]
+    Draft07,
+    #[serde(rename = "draft-06")]
+    Draft06,
+    #[serde(rename = "draft-04")]
+    Draft04,
+    #[serde(rename = "openapi-3.1")]
+    OpenApi31,
+    #[serde(rename = "openapi-3.0")]
+    OpenApi30,
+}
+
+impl ReverseDialect {
+    /// Every dialect, in selector order; the first is the library's default.
+    pub const ALL: [Self; 7] = [
+        Self::Draft202012,
+        Self::Draft201909,
+        Self::Draft07,
+        Self::Draft06,
+        Self::Draft04,
+        Self::OpenApi31,
+        Self::OpenApi30,
+    ];
+
+    /// The library's dialect.
+    #[must_use]
+    pub const fn target(self) -> TargetDialect {
+        match self {
+            Self::Draft202012 => TargetDialect::Draft202012,
+            Self::Draft201909 => TargetDialect::Draft201909,
+            Self::Draft07 => TargetDialect::Draft07,
+            Self::Draft06 => TargetDialect::Draft06,
+            Self::Draft04 => TargetDialect::Draft04,
+            Self::OpenApi31 => TargetDialect::OpenApi31,
+            Self::OpenApi30 => TargetDialect::OpenApi30,
+        }
+    }
+
+    /// The value the page's selector sends.
+    #[must_use]
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::Draft202012 => "2020-12",
+            Self::Draft201909 => "2019-09",
+            Self::Draft07 => "draft-07",
+            Self::Draft06 => "draft-06",
+            Self::Draft04 => "draft-04",
+            Self::OpenApi31 => "openapi-3.1",
+            Self::OpenApi30 => "openapi-3.0",
+        }
+    }
+
+    /// Whether the output is a JSON Schema the validator can check instances against (an
+    /// `OpenAPI` Schema Object is not one on its own).
+    #[must_use]
+    pub const fn validates(self) -> bool {
+        !matches!(self, Self::OpenApi31 | Self::OpenApi30)
+    }
+}
+
+/// The settings the page offers; every other setting keeps the library's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverseSettings {
+    /// The dialect to write.
+    pub dialect: ReverseDialect,
+    /// Write each named type where it is used instead of in the definitions.
+    pub inline_subschemas: bool,
+}
+
+impl ReverseSettings {
+    #[must_use]
+    pub fn library(self) -> ReverseCodeGenSettings {
+        ReverseCodeGenSettings::builder()
+            .dialect(self.dialect.target())
+            .inline_subschemas(self.inline_subschemas)
+            .build()
+    }
+}
+
+/// Everything one generation reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverseRequest {
+    /// The Rust source: one file's text.
+    pub source: String,
+    /// The root type the visitor chose; `None` takes the file's `type Root = ...;`, else its
+    /// first derived type without generic parameters.
+    pub root: Option<String>,
+    pub settings: ReverseSettings,
+}
+
+impl ReverseRequest {
+    /// The request a boot describes, when it is one for the reverse playground.
+    ///
+    /// # Errors
+    ///
+    /// When the boot's fields are not a request's (fields it lacks get their defaults).
+    pub fn from_boot(boot: &Value) -> Result<Self, serde_json::Error> {
+        Self::deserialize(boot)
+    }
+}
+
+/// One thing that kept the schema from being generated: what and why, how to fix it, and the
+/// span of the source it covers, when it covers one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseProblem {
+    pub message: String,
+    pub help: Option<String>,
+    /// Where the span starts (1-based line, UTF-16 column, as the editor counts).
+    pub at: Option<Position>,
+    /// Where it ends (exclusive).
+    pub end: Option<Position>,
+}
+
+/// What a generation gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReverseOutcome {
+    /// No source to read.
+    Empty,
+    Schema {
+        /// The schema, pretty-printed as the committed example files are.
+        json: String,
+        /// The root type, as written.
+        root: String,
+    },
+    /// Why no schema was generated.
+    Problems { problems: Vec<ReverseProblem> },
+}
+
+/// The result of [`generate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReverseReport {
+    pub outcome: ReverseOutcome,
+    /// The types that can be the root (derived, without generic parameters), in source order;
+    /// empty when the source could not be read.
+    pub roots: Vec<String>,
+    /// Reading the source and generating, in milliseconds.
+    pub generate_ms: f64,
+}
+
+/// Generates the schema of `request`'s root type.
+#[must_use]
+pub fn generate(request: &ReverseRequest) -> ReverseReport {
+    let started: clock::Instant = clock::Instant::now();
+    let (outcome, roots): (ReverseOutcome, Vec<String>) = outcome(request);
+    ReverseReport {
+        outcome,
+        roots,
+        generate_ms: started.elapsed_ms(),
+    }
+}
+
+fn run(request: &ReverseRequest, root: Option<&str>) -> Result<FromRust, Vec<SourceDiagnostic>> {
+    let options: FromRustOptions<'_> = FromRustOptions {
+        root,
+        settings: request.settings.library(),
+    };
+    rust_to_json_schema(&RustSource::new(&request.source), &options)
+}
+
+fn outcome(request: &ReverseRequest) -> (ReverseOutcome, Vec<String>) {
+    if request.source.trim().is_empty() {
+        return (ReverseOutcome::Empty, Vec::new());
+    }
+    let mut result: Result<FromRust, Vec<SourceDiagnostic>> = run(request, request.root.as_deref());
+    // A chosen root the visitor has since renamed or deleted: the file's own root instead, so an
+    // edit never strands the page on a type that is gone.
+    if let (Err(_), Some(chosen)) = (&result, &request.root)
+        && let Ok(fallback) = run(request, None)
+        && !fallback
+            .roots
+            .iter()
+            .any(|candidate: &RootCandidate| &candidate.name == chosen)
+    {
+        result = Ok(fallback);
+    }
+    match result {
+        Err(diagnostics) => {
+            // A syntax error hides the item it is in, so what else is reported (no root, a type
+            // that seems unknown) may only follow from it: the syntax errors alone, until fixed.
+            let syntax: bool = diagnostics
+                .iter()
+                .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
+            let problems: Vec<ReverseProblem> = diagnostics
+                .iter()
+                .filter(|diagnostic: &&SourceDiagnostic| {
+                    !syntax || diagnostic.kind == DiagnosticKind::Syntax
+                })
+                .map(|diagnostic: &SourceDiagnostic| problem(&request.source, diagnostic))
+                .collect();
+            (ReverseOutcome::Problems { problems }, Vec::new())
+        }
+        Ok(from_rust) => {
+            let roots: Vec<String> = from_rust
+                .roots
+                .iter()
+                .filter(|candidate: &&RootCandidate| !candidate.generic)
+                .map(|candidate: &RootCandidate| candidate.name.clone())
+                .collect();
+            let outcome: ReverseOutcome = match from_rust.result {
+                Ok(schema) => ReverseOutcome::Schema {
+                    json: serde_json::to_string_pretty(&GeneratedSchema::to_value(&schema))
+                        .unwrap_or_default(),
+                    root: from_rust.root,
+                },
+                Err(errors) => ReverseOutcome::Problems {
+                    problems: errors.iter().map(generator_problem).collect(),
+                },
+            };
+            (outcome, roots)
+        }
+    }
+}
+
+/// An error of the generator, which read the types but could not write their schema: it has no
+/// span in the source, so it says what and why in words.
+pub(crate) fn generator_problem(error: &ReverseCodeGenError) -> ReverseProblem {
+    let help: Option<String> = match error {
+        ReverseCodeGenError::UnrepresentableKeyword { keyword, .. } => Some(format!(
+            "Choose a newer target dialect, or change the type so it does not need `{keyword}`."
+        )),
+        _ => None,
+    };
+    ReverseProblem {
+        message: format!("The schema could not be written: {error}."),
+        help,
+        at: None,
+        end: None,
+    }
+}
+
+/// A diagnostic as the page shows it: its span in the editor's units (1-based lines, UTF-16
+/// columns).
+fn problem(source: &str, diagnostic: &SourceDiagnostic) -> ReverseProblem {
+    ReverseProblem {
+        message: diagnostic.message.clone(),
+        help: diagnostic.help.clone(),
+        at: Some(locate::position_of_offset(source, diagnostic.bytes.start)),
+        end: Some(locate::position_of_offset(source, diagnostic.bytes.end)),
+    }
+}
