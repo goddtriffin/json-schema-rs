@@ -227,8 +227,8 @@ website_wasm: ## builds the playground's core to wasm with its JavaScript bindin
 	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/script/generated/core-reverse $(WEB)/static/wasm
 	mkdir -p $(WEB)/static/wasm
 	$(MAKE) website_wasm_one FEATURES=wasm,schema GLUE=core WASM=json_schema_rs_playground_bg.wasm OPT_LEVEL=z
-	# The Rust reader runs on every keystroke: opt-level s keeps the largest example's slowest keystrokes
-	# (p95) under 1 ms, which z does not, for about 0.13 MB more gzipped download, on that page only.
+	# The Rust reader runs on every keystroke: opt-level s takes about a fifth less time than z
+	# (the largest example's p95 is about 1 ms) for about 0.13 MB more gzipped download, on that page only.
 	$(MAKE) website_wasm_one FEATURES=wasm,reverse GLUE=core-reverse WASM=json_schema_rs_playground_reverse_bg.wasm OPT_LEVEL=s
 
 .PHONY: website_wasm_one

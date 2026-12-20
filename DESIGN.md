@@ -5214,8 +5214,8 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   the visitor picks one; the page offers the target dialect and inlining definitions. The page has its
   own wasm (`reverse-worker.ts`). The playground crate's `schema` feature holds the validator and codegen
   tools and `reverse` holds this one; each wasm is built with one of them and the server with both. So the
-  other pages do not download `syn`, and this one does not download the validator and Rust codegen. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` keeps the
-  largest example's slowest keystrokes (p95, generating and rendering) under 1 ms for about 0.13 MB more
+  other pages do not download `syn`, and this one does not download the validator and Rust codegen. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` takes about
+  a fifth less time than `z` (the largest example's p95 is about 1 ms in the browser) for about 0.13 MB more
   gzipped download, on that page only. Level 3 is about 20% faster again but 0.4 MB larger. Six examples cover the derive's range (a documented struct; unit, internally and
   adjacently tagged enums; `Option`, `Nullable` and serde defaults; nested and recursive types; validation
   attributes; maps, sets, `serde_json::Value` and the `chrono` and `uuid` types), each a Rust file in
