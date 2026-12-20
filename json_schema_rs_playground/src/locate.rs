@@ -34,6 +34,42 @@ pub fn position_of_offset(text: &str, offset: usize) -> Position {
     }
 }
 
+/// The positions of the bytes at `offsets` (each as [`position_of_offset`] gives it), in one walk
+/// over `text` however many there are.
+#[must_use]
+pub fn positions_of_offsets(text: &str, offsets: &[usize]) -> Vec<Position> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_by_key(|&index: &usize| offsets[index]);
+    let mut positions: Vec<Position> = vec![Position { line: 1, column: 1 }; offsets.len()];
+    let mut order: std::iter::Peekable<std::vec::IntoIter<usize>> = order.into_iter().peekable();
+    let (mut line, mut column): (usize, usize) = (1, 1);
+    for (start, character) in text.char_indices() {
+        // Those before the next character are at this one.
+        let next: usize = start + character.len_utf8();
+        while let Some(index) = order.next_if(|&index: &usize| offsets[index] < next) {
+            positions[index] = Position {
+                line: saturate(line),
+                column: saturate(column),
+            };
+        }
+        if order.peek().is_none() {
+            break;
+        }
+        if character == '\n' {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += character.len_utf16();
+        }
+    }
+    for index in order {
+        positions[index] = Position {
+            line: saturate(line),
+            column: saturate(column),
+        };
+    }
+    positions
+}
+
 /// The position `serde_json` reports for a parse error (`line`, 1-based; `column`, 1-based in
 /// bytes), converted to a UTF-16 column. Line 0 (an error with no position) becomes 1:1. `text`
 /// is the editor's text: when it starts with a byte order mark, `serde_json` read the text after
@@ -248,10 +284,24 @@ fn saturate(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Position, locate, position_of_offset, position_of_parse_error};
+    use super::{
+        Position, locate, position_of_offset, position_of_parse_error, positions_of_offsets,
+    };
 
     const DOCUMENT: &str =
         "{\n  \"a\": {\n    \"b/c\": [10, {\"d\": \"}]\"}, 30]\n  },\n  \"é\": 1\n}";
+
+    #[test]
+    fn many_offsets_are_located_as_each_is_alone() {
+        let text: &str = "a\r\n\u{e9}\u{1f600}b\n\nend";
+        let offsets: Vec<usize> = (0..=text.len() + 2).rev().chain([3, 3, 0]).collect();
+        let expected: Vec<Position> = offsets
+            .iter()
+            .map(|&offset: &usize| position_of_offset(text, offset))
+            .collect();
+        let actual: Vec<Position> = positions_of_offsets(text, &offsets);
+        assert_eq!(expected, actual);
+    }
 
     #[test]
     fn root_is_located_at_its_first_character() {

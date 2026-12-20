@@ -429,3 +429,44 @@ fn warnings_come_before_the_schema_and_jump_to_their_span() {
     );
     assert_eq!(expected, actual, "{rendered}");
 }
+
+#[test]
+fn a_syntax_error_hides_only_the_names_it_may_have_hidden_itself() {
+    let source: &str = "#[derive(ToJsonSchema)]\nstruct A {\n    b: B,\n    c: C,\n}\n\
+        #[derive(ToJsonSchema)]\nstruct B { c u8 }\n\
+        #[derive(ToJsonSchema)]\nstruct C {\n    #[json_schema(minimun = 1)]\n    a: u8,\n}\n";
+    let actual: Vec<Option<Position>> = problems(&generate(&request(source)))
+        .into_iter()
+        .map(|problem: ReverseProblem| problem.at)
+        .collect();
+    let expected: Vec<Option<Position>> = vec![
+        Some(Position {
+            line: 7,
+            column: 14,
+        }),
+        Some(Position {
+            line: 10,
+            column: 19,
+        }),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn problems_past_the_limit_are_counted_not_listed() {
+    let count: usize = html::MAX_RENDERED + 5;
+    let fields: Vec<String> = (0..count)
+        .map(|at: usize| format!("f{at}: Nope{at}"))
+        .collect();
+    let source: String = format!(
+        "#[derive(ToJsonSchema)] struct A {{ {} }}",
+        fields.join(", ")
+    );
+    let page: String = html::render_reverse(&generate(&request(&source)), None);
+    let expected: (usize, bool) = (html::MAX_RENDERED, true);
+    let actual: (usize, bool) = (
+        page.matches("cannot find").count(),
+        page.contains("5 more not listed."),
+    );
+    assert_eq!(expected, actual);
+}

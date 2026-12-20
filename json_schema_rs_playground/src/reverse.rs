@@ -216,18 +216,24 @@ fn report(request: &ReverseRequest) -> ReverseReport {
             warnings,
             ..
         }) => {
-            // A syntax error hides the item it is in, so what else is reported (no root, a type
-            // that seems unknown) may only follow from it: the syntax errors alone, until fixed.
+            // A syntax error hides the item it is in, so a name that is missing (or no root) may
+            // only follow from it: not shown until the syntax is fixed.
             let syntax: bool = diagnostics
                 .iter()
                 .any(|diagnostic: &SourceDiagnostic| diagnostic.kind == DiagnosticKind::Syntax);
-            let problems: Vec<ReverseProblem> = diagnostics
-                .iter()
-                .filter(|diagnostic: &&SourceDiagnostic| {
-                    !syntax || diagnostic.kind == DiagnosticKind::Syntax
+            let shown: Vec<SourceDiagnostic> = diagnostics
+                .into_iter()
+                .filter(|diagnostic: &SourceDiagnostic| {
+                    !syntax
+                        || !matches!(
+                            diagnostic.kind,
+                            DiagnosticKind::UnknownType
+                                | DiagnosticKind::NoDerive
+                                | DiagnosticKind::ConstExpr
+                        )
                 })
-                .map(|diagnostic: &SourceDiagnostic| problem(&request.source, diagnostic))
                 .collect();
+            let problems: Vec<ReverseProblem> = spanned(&request.source, &shown);
             ReverseReport {
                 outcome: ReverseOutcome::Problems { problems },
                 warnings: spanned(&request.source, &warnings),
@@ -280,22 +286,26 @@ pub(crate) fn generator_problem(error: &ReverseCodeGenError) -> ReverseProblem {
     }
 }
 
-/// `diagnostics` as the page shows them.
+/// `diagnostics` as the page shows them: their spans in the editor's units (1-based lines,
+/// UTF-16 columns).
 fn spanned(source: &str, diagnostics: &[SourceDiagnostic]) -> Vec<ReverseProblem> {
+    let offsets: Vec<usize> = diagnostics
+        .iter()
+        .filter_map(|diagnostic: &SourceDiagnostic| diagnostic.span.as_ref())
+        .flat_map(|span: &SourceSpan| [span.bytes.start, span.bytes.end])
+        .collect();
+    let mut positions: std::vec::IntoIter<Position> =
+        locate::positions_of_offsets(source, &offsets).into_iter();
     diagnostics
         .iter()
-        .map(|diagnostic: &SourceDiagnostic| problem(source, diagnostic))
+        .map(|diagnostic: &SourceDiagnostic| {
+            let spanned: bool = diagnostic.span.is_some();
+            ReverseProblem {
+                message: diagnostic.message.clone(),
+                help: diagnostic.help.clone(),
+                at: spanned.then(|| positions.next()).flatten(),
+                end: spanned.then(|| positions.next()).flatten(),
+            }
+        })
         .collect()
-}
-
-/// A diagnostic as the page shows it: its span in the editor's units (1-based lines, UTF-16
-/// columns).
-fn problem(source: &str, diagnostic: &SourceDiagnostic) -> ReverseProblem {
-    let span: Option<&SourceSpan> = diagnostic.span.as_ref();
-    ReverseProblem {
-        message: diagnostic.message.clone(),
-        help: diagnostic.help.clone(),
-        at: span.map(|span: &SourceSpan| locate::position_of_offset(source, span.bytes.start)),
-        end: span.map(|span: &SourceSpan| locate::position_of_offset(source, span.bytes.end)),
-    }
 }
