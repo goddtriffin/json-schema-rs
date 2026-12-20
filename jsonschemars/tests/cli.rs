@@ -10725,7 +10725,7 @@ fn cli_generate_json_schema_reports_bytes_that_are_not_utf8() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "error: model.rs:2:8: the file is not UTF-8 (byte 0xFF at offset 17), and Rust source must be UTF-8\n"
+        "error: model.rs:2:8: the text is not UTF-8: byte 0xff here is not part of a UTF-8 character, and Rust source must be UTF-8\n"
             .to_owned(),
     );
     let actual: (i32, String, String) = cli_reverse(dir.path(), &["model.rs"], None);

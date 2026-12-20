@@ -2,7 +2,8 @@
 //!
 //! With the `source-equivalence` feature every derived `json_schema_root` in the macro's tests
 //! also builds its document from the text of the file that declares the type, through the
-//! library's `from_rust`, and logs the outcome (`derive_support::equivalence`). This test reads
+//! library's `from_rust` (a type a `macro_rules!` body writes, from the tokens the derive got, put
+//! at the macro's call), and logs the outcome (`derive_support::equivalence`). This test reads
 //! that log (the directory `JSON_SCHEMA_RS_EQUIVALENCE_LOG`) after the suite ran and fails on:
 //!
 //! - a **mismatch**: the two documents differ (fix the shared code, never list it);

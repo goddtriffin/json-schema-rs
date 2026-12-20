@@ -23,7 +23,7 @@ use json_schema_rs_reverse_core::model::TypeModel;
 pub use json_schema_rs_reverse_core::source::{
     DiagnosticKind, LineColumn, SourceDiagnostic, SourceSpan,
 };
-use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, scan};
+use json_schema_rs_reverse_core::source::{ScopeKind, SourceFile, decode, scan};
 use resolve::Lowerer;
 use std::cell::OnceCell;
 use std::fmt;
@@ -46,6 +46,15 @@ impl<'a> RustSource<'a> {
             text,
             module_path: "crate",
         }
+    }
+
+    /// The crate root `bytes`, a file's contents.
+    ///
+    /// # Errors
+    ///
+    /// The [`DiagnosticKind::Encoding`] diagnostic at the first byte that is not UTF-8.
+    pub fn from_utf8(bytes: &'a [u8]) -> Result<Self, SourceDiagnostic> {
+        decode(bytes).map(Self::new)
     }
 }
 

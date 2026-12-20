@@ -146,8 +146,12 @@ fn expand_body(model: &TypeModel) -> TokenStream2 {
                 container,
                 values,
                 spec,
+                tagged_when_buffered,
                 keys,
-            } => return expand_value_enum(target, container, values, spec, keys),
+            } => {
+                let buffered: Option<&EnumModel> = tagged_when_buffered.then_some(spec);
+                return expand_value_enum(target, container, values, (spec, buffered), keys);
+            }
             Body::Enum {
                 container,
                 spec,
@@ -915,14 +919,12 @@ fn expand_enum_to_json_schema(
 }
 
 /// Expand `ToJsonSchema` for a value enum (all unit, externally tagged): its values
-/// (`value_enum_schema`), and, read from a buffered copy, where serde also reads a unit variant
-/// as its name as the key of a single-key object, the tagged form too (unless a variant has a
-/// value of its own).
+/// (`value_enum_schema`), and read from a buffered copy the tagged form `buffered`, if any.
 fn expand_value_enum(
     target: (&Ident, &Generics),
     container: &Container,
     values: &[EnumValue],
-    spec: &EnumModel,
+    (spec, buffered): (&EnumModel, Option<&EnumModel>),
     keys: &EnumKeys,
 ) -> TokenStream2 {
     let support: TokenStream2 = support();
@@ -931,26 +933,22 @@ fn expand_value_enum(
         || quote! { #support::ContainerSpec::NONE },
         |spec| quote! { #spec },
     );
-    let mut any_explicit_value: bool = false;
     let value_exprs: Vec<TokenStream2> = values
         .iter()
         .map(|value: &EnumValue| match value {
             EnumValue::Json(tokens) => {
-                any_explicit_value = true;
                 quote! { #support::EnumValue::Json(|| ::serde_json::json!(#tokens)) }
             }
             EnumValue::Name(lit) => quote! { #support::EnumValue::Name(#lit) },
         })
         .collect();
-    // Read from a buffered copy, serde also reads a unit variant as its name as the key of a
-    // single-key object, so there the enum is the tagged form too, unless a variant has a value
-    // of its own.
-    let buffered: TokenStream2 = if any_explicit_value {
-        quote! { None }
-    } else {
-        let spec: TokenStream2 = enum_spec_expr(spec, false);
-        quote! { Some(#spec) }
-    };
+    let buffered: TokenStream2 = buffered.map_or_else(
+        || quote! { None },
+        |spec: &EnumModel| {
+            let spec: TokenStream2 = enum_spec_expr(spec, false);
+            quote! { Some(#spec) }
+        },
+    );
     let body: TokenStream2 = quote! {
         #support::value_enum_schema(
             generator,

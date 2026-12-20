@@ -64,9 +64,13 @@ pub enum Body<'a> {
         container: Container<'a>,
         /// The variants' values.
         values: Vec<EnumValue>,
-        /// The enum as tagged variants (externally tagged): read from a buffered copy, and under
-        /// `#[serde(flatten)]`.
+        /// The enum as tagged variants (externally tagged): under `#[serde(flatten)]`, and read
+        /// from a buffered copy if `tagged_when_buffered`.
         spec: EnumModel<'a>,
+        /// Whether the enum read from a buffered copy is `spec`: serde reads a unit variant's
+        /// name there as the key of a single-key object too. Not when a variant has a value of
+        /// its own.
+        tagged_when_buffered: bool,
         /// The keys serde takes under `#[serde(flatten)]`.
         keys: EnumKeys<'a>,
     },

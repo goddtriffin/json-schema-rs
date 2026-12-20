@@ -1872,8 +1872,9 @@ fn read_enum<'a>(
     }
     if value_enum {
         let values: Vec<EnumValue> = read_enum_values(&variants, rule)?;
-        // Read from a buffered copy, and under `#[serde(flatten)]`, serde reads a unit variant
-        // as its key.
+        let tagged_when_buffered: bool = values
+            .iter()
+            .all(|value: &EnumValue| matches!(value, EnumValue::Name(_)));
         let spec: EnumModel = read_enum_spec(
             name,
             &variants,
@@ -1885,6 +1886,7 @@ fn read_enum<'a>(
             container,
             values,
             spec,
+            tagged_when_buffered,
             keys,
         });
     }

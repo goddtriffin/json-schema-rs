@@ -1614,6 +1614,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 container,
                 values,
                 spec,
+                tagged_when_buffered,
                 keys,
             } => {
                 let container: LContainer = self.container(container);
@@ -1629,6 +1630,7 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                         container,
                         values,
                         spec,
+                        tagged_when_buffered: *tagged_when_buffered,
                         keys,
                     },
                     id,

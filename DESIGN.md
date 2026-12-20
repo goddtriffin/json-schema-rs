@@ -4963,6 +4963,12 @@ dialect and setting.
   naming the type behind each path, is new: `from_rust` resolves the file's items, modules, `use`s,
   aliases, generic parameters and `Self`, then a table of the types the library implements. No second
   description of the attributes or the serde contract exists to drift.
+  The two front ends each map a body kind to the `derive_support` function that builds it: the derive
+  emits the call, so a program links only the functions its own types use, and `from_rust` makes it. Every
+  rule about which shape applies (a value enum's tagged form, say) is in the shared model.
+  `make test_reverse_equivalence` guards that mapping: it also builds every root the macro's tests derive
+  from its file's text, and any difference fails. A type that a `macro_rules!` body writes is checked from
+  the tokens the derive received, put at the macro's call.
 - **The table is the impls.** std types are described by their compiled `ToJsonSchema` impls themselves
   (`LeafVTable`), so they cannot differ. A third-party type's crate may be left out of the build, so its
   entry is built from the same kernels its impl uses, and a parity test compares each entry with the real
@@ -5208,9 +5214,12 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   the same session, editor, layout and `#v1=` share links as the codegen page (boot `"tool": "reverse"`).
   What it cannot read (a macro, a hand-written impl, a type from another crate, a syntax error) is reported,
   each problem saying what and why with a hint, and its exact span underlined in the editor (a layer behind
-  the textarea; the location button selects it); after a syntax error only syntax errors are listed. The
-  last schema generated stays below the problems, dimmed, so typing through a half-written line does not
-  blank the output. The first derived type is the root unless the source names one (`type Root = ..;`) or
+  the textarea; the location button selects it); after a syntax error only syntax errors are listed, and
+  past a cap a count stands for the rest. A problem that is in no place of the source (no type derives
+  `ToJsonSchema`) has no location button. The last schema generated stays below the problems, dimmed and
+  labelled as the earlier source's, so typing through a half-written line does not blank the output. The
+  worker sends a schema to the page once, and the page builds the share link when it is asked for, so
+  neither costs a keystroke. The first derived type is the root unless the source names one (`type Root = ..;`) or
   the visitor picks one; the page offers the target dialect and inlining definitions. The page has its
   own wasm (`reverse-worker.ts`). The playground crate's `schema` feature holds the validator and codegen
   tools and `reverse` holds this one; each wasm is built with one of them and the server with both. So the

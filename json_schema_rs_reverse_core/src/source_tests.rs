@@ -1,6 +1,6 @@
 use super::{
     DiagnosticKind, ImplTrait, LineColumn, ScopeId, ScopeKind, SourceDiagnostic, SourceFile,
-    SourceSpan, UseEntry, UseTarget, scan, scan_bytes,
+    SourceSpan, UseEntry, UseTarget, decode, scan,
 };
 use quote::ToTokens as _;
 use std::collections::BTreeMap;
@@ -425,18 +425,26 @@ fn text_that_does_not_lex_points_at_the_cause() {
 }
 
 #[test]
-fn bytes_that_are_not_utf8() {
-    let file: SourceFile = scan_bytes(b"struct A;\nstruct \xff;");
-    assert!(file.items.is_empty());
-    assert_eq!(file.diagnostics.len(), 1);
-    assert_eq!(file.diagnostics[0].kind, DiagnosticKind::Encoding);
-    assert_eq!(
-        place(&file.diagnostics[0]).start,
-        LineColumn { line: 2, column: 8 }
+fn bytes_that_are_not_utf8_are_a_diagnostic_at_the_first_one() {
+    let expected: (DiagnosticKind, SourceSpan) = (
+        DiagnosticKind::Encoding,
+        SourceSpan {
+            start: LineColumn { line: 2, column: 8 },
+            end: LineColumn { line: 2, column: 9 },
+            bytes: 20..21,
+        },
     );
-    assert_eq!(place(&file.diagnostics[0]).bytes, 17..18);
-    let file: SourceFile = scan_bytes(b"\xef\xbb\xbfstruct A;");
-    assert_eq!(file.items.len(), 1);
+    let error: SourceDiagnostic =
+        decode(b"\xef\xbb\xbfstruct A;\nstruct \xff;").expect_err("0xff is never UTF-8");
+    let actual: (DiagnosticKind, SourceSpan) = (error.kind, place(&error).clone());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn utf8_bytes_are_their_text() {
+    let expected: Result<&str, SourceDiagnostic> = Ok("struct \u{c9};");
+    let actual: Result<&str, SourceDiagnostic> = decode("struct \u{c9};".as_bytes());
+    assert_eq!(expected, actual);
 }
 
 #[test]

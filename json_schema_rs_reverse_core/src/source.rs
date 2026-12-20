@@ -20,6 +20,7 @@ use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, To
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::str::Utf8Error;
 use syn::punctuated::Punctuated;
 use syn::{Attribute, DeriveInput, ItemImpl, ItemType, ItemUse, Lit, Path, Token, UseTree};
 
@@ -403,44 +404,37 @@ fn is_call_site(span: Span) -> bool {
     span.byte_range() == (0..0)
 }
 
-/// Scans Rust source bytes: [`scan`] after checking they are UTF-8. Bytes that are not give
-/// one [`DiagnosticKind::Encoding`] diagnostic and no items.
-#[must_use]
-pub fn scan_bytes(bytes: &[u8]) -> SourceFile {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => scan(text),
-        Err(error) => {
-            let at: usize = error.valid_up_to();
-            let len: usize = error.error_len().unwrap_or(bytes.len() - at);
-            // The prefix is valid UTF-8 by the error's own word.
-            let before: &str = std::str::from_utf8(&bytes[..at]).unwrap_or_default();
-            let bom: usize = if before.starts_with(BYTE_ORDER_MARK) {
-                BYTE_ORDER_MARK.len()
-            } else {
-                0
-            };
-            let start: LineColumn = position_at(&before[bom..], at - bom);
-            let mut file: SourceFile = SourceFile::new(bom, next_generation());
-            file.diagnostics.push(SourceDiagnostic {
-                kind: DiagnosticKind::Encoding,
-                message: format!(
-                    "the text is not UTF-8: byte 0x{:02x} here is not part of a UTF-8 \
-                     character, and Rust source must be UTF-8",
-                    bytes[at]
-                ),
-                help: Some("save the file as UTF-8".to_owned()),
-                span: Some(SourceSpan {
-                    start,
-                    end: LineColumn {
-                        line: start.line,
-                        column: start.column + 1,
-                    },
-                    bytes: at..at + len,
-                }),
-            });
-            file
+/// `bytes` as the text to [`scan`].
+///
+/// # Errors
+///
+/// The [`DiagnosticKind::Encoding`] diagnostic at the first byte that is not UTF-8.
+pub fn decode(bytes: &[u8]) -> Result<&str, SourceDiagnostic> {
+    std::str::from_utf8(bytes).map_err(|error: Utf8Error| {
+        let at: usize = error.valid_up_to();
+        let len: usize = error.error_len().unwrap_or(bytes.len() - at);
+        // The prefix is valid UTF-8 by the error's own word.
+        let before: &str = std::str::from_utf8(&bytes[..at]).unwrap_or_default();
+        let before: &str = before.strip_prefix(BYTE_ORDER_MARK).unwrap_or(before);
+        let start: LineColumn = position_at(before, before.len());
+        SourceDiagnostic {
+            kind: DiagnosticKind::Encoding,
+            message: format!(
+                "the text is not UTF-8: byte 0x{:02x} here is not part of a UTF-8 character, and \
+                 Rust source must be UTF-8",
+                bytes[at]
+            ),
+            help: Some("save the file as UTF-8".to_owned()),
+            span: Some(SourceSpan {
+                start,
+                end: LineColumn {
+                    line: start.line,
+                    column: start.column + 1,
+                },
+                bytes: at..at + len,
+            }),
         }
-    }
+    })
 }
 
 /// Starts a new scan on this thread: kills the spans of the earlier ones (see the module doc).
@@ -620,7 +614,8 @@ fn attributes_start(tokens: &[TokenTree], keyword: usize) -> usize {
 }
 
 /// Whether `attrs` derive `ToJsonSchema` (any path ending in it, as the derive's golden counts).
-fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
+#[must_use]
+pub fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
     attrs
         .iter()
         .filter(|attr: &&Attribute| attr.path().is_ident("derive"))

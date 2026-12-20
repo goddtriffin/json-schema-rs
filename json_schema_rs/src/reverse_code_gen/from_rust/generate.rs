@@ -145,6 +145,8 @@ pub(super) enum DefBody {
         values: Vec<LValue>,
         /// The enum as `enum_schema` reads it.
         spec: LEnum,
+        /// Whether the enum read from a buffered copy is `spec`.
+        tagged_when_buffered: bool,
         /// The keys it takes from a parent's map.
         keys: LKeys,
     },
@@ -699,6 +701,7 @@ impl Graph {
                 container,
                 values,
                 spec,
+                tagged_when_buffered,
                 ..
             } => {
                 let values: Vec<EnumValue<'_>> = values
@@ -708,16 +711,13 @@ impl Graph {
                         LValue::Json(value) => EnumValue::Value(value),
                     })
                     .collect();
-                let explicit: bool = values
-                    .iter()
-                    .any(|value: &EnumValue<'_>| !matches!(value, EnumValue::Name(_)));
                 with_container(container, |container: &ContainerSpec<'_>| {
-                    if explicit {
-                        value_enum_schema(generator, container, &values, None)
-                    } else {
+                    if *tagged_when_buffered {
                         self.with_enum(spec, false, |spec: &EnumSpec<'_>| {
                             value_enum_schema(generator, container, &values, Some(spec))
                         })
+                    } else {
+                        value_enum_schema(generator, container, &values, None)
                     }
                 })
             }

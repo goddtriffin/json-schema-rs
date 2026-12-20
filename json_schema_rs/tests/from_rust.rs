@@ -191,7 +191,7 @@ fn syntax_diagnostic_is_at_the_error() {
     assert_eq!(located[0].2, 3);
 }
 
-// `DiagnosticKind::Encoding` comes only from bytes (`scan_bytes`, tested in the reverse core):
+// `DiagnosticKind::Encoding` comes only from bytes (`RustSource::from_utf8`, tested in the reverse core):
 // `rust_to_json_schema` takes text, which is UTF-8 already.
 
 #[test]

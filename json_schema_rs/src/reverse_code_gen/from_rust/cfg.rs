@@ -6,9 +6,9 @@
 //! nothing is set, combined by `not`, `all` and `any`. A predicate this cannot read is taken as
 //! true, so the item stays and any problem in it is still reported.
 
-use json_schema_rs_reverse_core::source::SourceFile;
+use json_schema_rs_reverse_core::source::{SourceFile, derives_to_json_schema};
 use syn::punctuated::Punctuated;
-use syn::{Attribute, Data, DeriveInput, Fields, Meta, Path, Token};
+use syn::{Attribute, Data, DeriveInput, Fields, Meta, Token};
 
 /// Applies `cfg` and `cfg_attr` to the file's items, aliases and impls.
 pub(super) fn apply(file: &mut SourceFile) {
@@ -148,23 +148,6 @@ fn holds_within(predicate: &Meta, depth: usize) -> bool {
     } else {
         true
     }
-}
-
-/// Whether `attrs` derive `ToJsonSchema` (any path ending in it).
-pub(super) fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .filter(|attr: &&Attribute| attr.path().is_ident("derive"))
-        .any(|attr: &Attribute| {
-            attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
-                .is_ok_and(|paths| {
-                    paths.iter().any(|path: &Path| {
-                        path.segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == "ToJsonSchema")
-                    })
-                })
-        })
 }
 
 #[cfg(test)]

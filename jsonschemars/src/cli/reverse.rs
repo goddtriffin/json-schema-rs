@@ -153,27 +153,28 @@ fn generate_json_schema(
     } else {
         std::fs::read(input).map_err(|e| format!("failed to read {name}: {e}"))?
     };
-    let text: String = String::from_utf8(bytes).map_err(|e| {
-        let valid: &[u8] = &e.as_bytes()[..e.utf8_error().valid_up_to()];
-        let (line, column): (usize, usize) = end_position(valid);
-        format!(
-            "{name}:{line}:{column}: the file is not UTF-8 (byte 0x{:02X} at offset {}), and Rust source must be UTF-8",
-            e.as_bytes()[valid.len()],
-            valid.len()
-        )
-    })?;
+    let source: RustSource<'_> = RustSource::from_utf8(&bytes).map_err(
+        |SourceDiagnostic { message, span, .. }: SourceDiagnostic| {
+            span.map_or_else(
+                || format!("{name}: {message}"),
+                |SourceSpan { start, .. }: SourceSpan| {
+                    format!("{name}:{}:{}: {message}", start.line, start.column)
+                },
+            )
+        },
+    )?;
+    let text: &str = source.text;
     let options: FromRustOptions<'_> = FromRustOptions { root, settings };
-    let generated: FromRust = rust_to_json_schema(&RustSource::new(&text), &options).map_err(
-        |error: FromRustError| {
-            write_diagnostics("warning", &name, &text, &error.warnings);
-            write_diagnostics("error", &name, &text, &error.diagnostics);
+    let generated: FromRust =
+        rust_to_json_schema(&source, &options).map_err(|error: FromRustError| {
+            write_diagnostics("warning", &name, text, &error.warnings);
+            write_diagnostics("error", &name, text, &error.diagnostics);
             CliFailure::from(format!(
                 "no schema written: {} in {name}",
                 count(error.diagnostics.len())
             ))
-        },
-    )?;
-    write_diagnostics("warning", &name, &text, &generated.warnings);
+        })?;
+    write_diagnostics("warning", &name, text, &generated.warnings);
     let schema = generated
         .result
         .map_err(|errors: Vec<ReverseCodeGenError>| {
@@ -207,17 +208,6 @@ fn count(n: usize) -> String {
     } else {
         format!("{n} errors")
     }
-}
-
-/// The 1-based line and character column just past `valid` (UTF-8 text).
-fn end_position(valid: &[u8]) -> (usize, usize) {
-    let text: &str = std::str::from_utf8(valid).unwrap_or_default();
-    let text: &str = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let line_start: usize = text.rfind('\n').map_or(0, |i| i + 1);
-    (
-        text.matches('\n').count() + 1,
-        text[line_start..].chars().count() + 1,
-    )
 }
 
 /// Writes each of `diagnostics` to stderr with a blank line after it, as rustc writes them.
@@ -285,7 +275,7 @@ fn render(level: &str, name: &str, text: &str, diagnostic: &SourceDiagnostic) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{end_position, render};
+    use super::render;
     use json_schema_rs::{FromRustOptions, RustSource, SourceDiagnostic, rust_to_json_schema};
 
     fn diagnostics(text: &str) -> Vec<SourceDiagnostic> {
@@ -329,13 +319,6 @@ mod tests {
                               = help: add `#[derive(ToJsonSchema)]` to a struct or enum, or \
                               `type Root = ...;`";
         let actual: String = render("error", "a.rs", text, &diagnostics(text)[0]);
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
-    fn end_position_counts_lines_and_characters() {
-        let expected: (usize, usize) = (2, 3);
-        let actual: (usize, usize) = end_position("a\né1".as_bytes());
         assert_eq!(expected, actual);
     }
 }
