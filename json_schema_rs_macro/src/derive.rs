@@ -578,6 +578,12 @@ fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2
     let support: TokenStream2 = support();
     let name_expr: TokenStream2 = preferred_name(name, generics);
     let reads_absent: TokenStream2 = reads_absent_const(ty);
+    let root: TokenStream2 = checked_root(
+        name,
+        quote! {
+            <#ty as __json_schema_rs::ToJsonSchema>::json_schema_root(generator)
+        },
+    );
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         #[allow(deprecated)]
@@ -591,7 +597,7 @@ fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2
             fn json_schema_root(
                 generator: __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::GeneratedSchemaResult {
-                <#ty as __json_schema_rs::ToJsonSchema>::json_schema_root(generator)
+                #root
             }
 
             fn json_schema_with(
@@ -616,6 +622,54 @@ fn forwarding_impl(name: &Ident, generics: &Generics, ty: &Type) -> TokenStream2
                 <#ty as __json_schema_rs::ToJsonSchema>::schema_id()
             }
         }
+    }
+}
+
+/// `root`, the body of `json_schema_root` (an expression of its `generator`), as is: the
+/// source-equivalence check is off.
+#[cfg(not(feature = "source-equivalence"))]
+fn checked_root(_name: &Ident, root: TokenStream2) -> TokenStream2 {
+    root
+}
+
+/// `root`, the body of `json_schema_root` (an expression of its `generator`), checked against
+/// the document `from_rust` builds from the text of the file that declares `name`
+/// (`derive_support::equivalence`). Outside a compiler run (the macro's unit tests) it is
+/// `root` as is.
+#[cfg(feature = "source-equivalence")]
+fn checked_root(name: &Ident, root: TokenStream2) -> TokenStream2 {
+    if !proc_macro::is_available() {
+        return root;
+    }
+    let support: TokenStream2 = support();
+    let span: proc_macro::Span = name.span().unwrap();
+    let text: TokenStream2 = span
+        .local_file()
+        .and_then(|path: std::path::PathBuf| std::path::absolute(path).ok())
+        .filter(|path: &std::path::PathBuf| path.is_file())
+        .map_or_else(
+            || quote! { "" },
+            |path: std::path::PathBuf| {
+                let path: LitStr = LitStr::new(&path.to_string_lossy(), name.span());
+                quote! { ::core::include_str!(#path) }
+            },
+        );
+    let file: LitStr = LitStr::new(&span.file(), name.span());
+    let line: usize = span.line();
+    let column: usize = span.column();
+    quote! {
+        #support::equivalence::checked_root(
+            generator,
+            &#support::equivalence::Site {
+                file: #file,
+                text: #text,
+                line: #line,
+                column: #column,
+                module_path: ::core::module_path!(),
+            },
+            ::core::any::type_name::<Self>(),
+            |generator: __json_schema_rs::SchemaGenerator| #root,
+        )
     }
 }
 
@@ -689,6 +743,18 @@ fn named_type_impl(
         None => (quote! {}, quote! { Self::__json_schema_rs_body }),
     };
     let keys_fn: TokenStream2 = flattened_keys_fn(flattened_keys);
+    let root: TokenStream2 = checked_root(
+        name,
+        quote! {
+            #support::named_root(
+                generator,
+                <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
+                #name_expr,
+                #resource_id,
+                Self::__json_schema_rs_body,
+            )
+        },
+    );
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let schema_id: TokenStream2 = if per_instantiation(generics) {
         quote! { ::core::any::type_name::<Self>() }
@@ -721,13 +787,7 @@ fn named_type_impl(
             fn json_schema_root(
                 generator: __json_schema_rs::SchemaGenerator,
             ) -> __json_schema_rs::GeneratedSchemaResult {
-                #support::named_root(
-                    generator,
-                    <Self as __json_schema_rs::ToJsonSchema>::schema_id(),
-                    #name_expr,
-                    #resource_id,
-                    Self::__json_schema_rs_body,
-                )
+                #root
             }
 
             fn json_schema_with(

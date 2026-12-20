@@ -45,6 +45,10 @@ rust_decimal = ["json-schema-rs?/rust_decimal"]
 smallvec = ["json-schema-rs?/smallvec"]
 smol_str = ["json-schema-rs?/smol_str"]
 url = ["json-schema-rs?/url"]
+# Test-only (`make test_reverse_equivalence`): every derived `json_schema_root` also builds its document from the
+# text of the file that declares the type, through the library's `from_rust`, and panics unless the two are equal
+# (`derive_support::equivalence`). Turns on the library dependency and its feature of the same name.
+source-equivalence = ["json-schema-rs/source-equivalence"]
 
 [lints]
 workspace = true

@@ -5,6 +5,9 @@
 //! non-generic builders here, so the code it generates for a type is the same size whatever
 //! the type's width: a struct with 800 fields compiles one call, not 800 inlined blocks.
 
+#[cfg(feature = "source-equivalence")]
+pub mod equivalence;
+
 use super::anchors::Tables;
 use super::{
     HiddenKeys, KeyNames, Reader, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator,

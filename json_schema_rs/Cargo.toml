@@ -70,6 +70,9 @@ url = ["dep:url"]
 # `ToJsonSchema` derive emits (the reverse playground and `jsonschemars generate json-schema`).
 # Off by default: it adds `syn` and the derive's reader.
 from-rust = ["dep:json-schema-rs-reverse-core", "dep:syn", "dep:proc-macro2", "dep:quote"]
+# Test-only: `derive_support::equivalence`, which the `ToJsonSchema` derive calls under the macro
+# crate's `source-equivalence` feature to check every derived root against `from_rust`.
+source-equivalence = ["from-rust"]
 
 [dependencies]
 arrayvec = { workspace = true, optional = true }
