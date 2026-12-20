@@ -1,0 +1,1286 @@
+//! The source scanner (feature `source`): Rust source text, split into the items the run-time
+//! reverse path needs, without a compiler.
+//!
+//! [`scan`] lexes the text once into token trees and walks them. Every `struct`, `enum` and
+//! `union` is parsed on its own as a [`DeriveInput`], the same input the derive gets, so a syntax
+//! error in one item leaves the others readable. The walk descends into inline `mod name { .. }`
+//! blocks (a module scope) and `fn` bodies (a function scope, as `std::any::type_name` prints
+//! it), and records `use` trees, `type` aliases, `impl ToJsonSchema for ..` heads and `const`s
+//! with their scopes. Function bodies, `impl` blocks and expressions are never parsed; items
+//! inside `impl` blocks, closures, nested blocks and macro calls are not seen.
+//!
+//! Positions come from `proc-macro2`'s fallback lexer with `span-locations` (this feature turns
+//! it on; the derive's own dependency edge never does). That lexer keeps every lexed text in a
+//! thread-local map, so [`scan`] first calls `proc_macro2::extra::invalidate_current_thread_spans`:
+//! the map holds one text however often the page re-scans. The cost is that every span lexed
+//! earlier on the thread is dead after a scan, so read positions ([`SourceFile::diagnostic`])
+//! before the next scan on the same thread.
+
+use proc_macro2::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
+use std::cell::Cell;
+use std::fmt::Write as _;
+use std::ops::Range;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, DeriveInput, ItemImpl, ItemType, ItemUse, Lit, Path, Token, UseTree};
+
+/// The byte order mark a text may start with; positions are reported as if it were absent,
+/// as editors count them, but byte ranges index the text as given.
+const BYTE_ORDER_MARK: &str = "\u{feff}";
+
+thread_local! {
+    /// How many scans ran on this thread: a [`SourceFile`] whose spans a later scan killed
+    /// refuses to turn them into positions.
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A place in the scanned text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineColumn {
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column, in characters (Unicode scalar values), as rustc prints it. A byte order
+    /// mark is not counted.
+    pub column: usize,
+}
+
+/// What a [`SourceDiagnostic`] is about. The scanner reports [`Syntax`](Self::Syntax) and
+/// [`Encoding`](Self::Encoding); the other kinds are what the run-time path cannot do with a
+/// readable file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagnosticKind {
+    /// The text is not valid Rust syntax (the lexer's or syn's error).
+    Syntax,
+    /// The bytes are not UTF-8.
+    Encoding,
+    /// A type that is neither in the file nor in the built-in table.
+    UnknownType,
+    /// A type in the file that does not derive `ToJsonSchema`.
+    NoDerive,
+    /// A type with a hand-written `impl ToJsonSchema`.
+    HandWrittenImpl,
+    /// `#[json_schema(schema_with = "path")]`: a Rust function computes the schema.
+    SchemaFunction,
+    /// A macro that would have to be expanded.
+    Macro,
+    /// A type that depends on trait resolution (`T::Item`, `dyn Trait`, ...).
+    TraitDependent,
+    /// An array length or const argument that is not a literal.
+    ConstExpr,
+    /// A generic root type without type arguments.
+    GenericRoot,
+    /// Generic instantiation nested past rustc's recursion limit.
+    RecursionLimit,
+}
+
+/// A problem with the scanned text: WHAT and WHY in `message`, how to fix it in `help`, and
+/// exactly WHERE (`start`..`end`, and the same range as bytes of the text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDiagnostic {
+    /// What kind of problem this is.
+    pub kind: DiagnosticKind,
+    /// What is wrong and why, in plain words.
+    pub message: String,
+    /// How to fix it, when there is something to say.
+    pub help: Option<String>,
+    /// Where the problem starts.
+    pub start: LineColumn,
+    /// Where the problem ends (exclusive).
+    pub end: LineColumn,
+    /// The same range as byte offsets into the scanned text (a byte order mark included).
+    pub bytes: Range<usize>,
+}
+
+/// The index of a [`Scope`] in [`SourceFile::scopes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ScopeId(usize);
+
+impl ScopeId {
+    /// The file itself (the crate root, or the module the text is said to be).
+    pub const ROOT: Self = Self(0);
+
+    /// The index into [`SourceFile::scopes`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// What opens a [`Scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeKind {
+    /// The file itself.
+    Root,
+    /// `mod name { .. }`, or `mod name;` (whose items are in another file: `inline` is false).
+    Module {
+        /// Whether the module's items are in this text.
+        inline: bool,
+    },
+    /// The body of `fn name`: items in it are named `path::name::Item` by `type_name`, and see
+    /// the items of the scopes around it.
+    Function,
+    /// A `{ .. }` block inside a function body (`let x = { .. };`, an `if` branch): it adds no
+    /// segment to `type_name`, but its items shadow the function's and are seen only inside it.
+    /// Closure and `async` blocks are not walked (`type_name` adds `{{closure}}` for them).
+    Block,
+}
+
+/// A module, a function body or the file itself.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    /// The scope this one is in (`None` for the root).
+    pub parent: Option<ScopeId>,
+    /// What opens it.
+    pub kind: ScopeKind,
+    /// The module's or function's name (`None` for the root and blocks).
+    pub name: Option<Ident>,
+}
+
+/// A `struct`, `enum` or `union`.
+#[derive(Clone)]
+pub struct SourceItem {
+    /// Where it is declared.
+    pub scope: ScopeId,
+    /// The item, as the derive would get it.
+    pub input: DeriveInput,
+    /// Whether it derives `ToJsonSchema` (any path ending in `ToJsonSchema`).
+    pub derives: bool,
+}
+
+/// `type Name<..> = Type;`.
+#[derive(Clone)]
+pub struct TypeAlias {
+    /// Where it is declared.
+    pub scope: ScopeId,
+    /// The alias.
+    pub item: ItemType,
+}
+
+/// What one `use` path brings into scope.
+#[derive(Debug, Clone)]
+pub enum UseTarget {
+    /// `prefix::name` or `prefix::name as rename` (`prefix::{self}` names the prefix's last
+    /// segment).
+    Name {
+        /// The imported name.
+        name: Ident,
+        /// The name it is used by in the scope, when renamed (`_` included).
+        rename: Option<Ident>,
+    },
+    /// `prefix::*`.
+    Glob {
+        /// The `*`.
+        span: Span,
+    },
+}
+
+/// One path of a `use` item (a `use` with braces yields one per leaf).
+#[derive(Debug, Clone)]
+pub struct UseEntry {
+    /// Where the `use` is.
+    pub scope: ScopeId,
+    /// Whether the path starts with `::`.
+    pub leading_colon: bool,
+    /// The segments before the imported name or glob, as written (`crate`, `self`, `super`
+    /// included).
+    pub prefix: Vec<Ident>,
+    /// What it imports.
+    pub target: UseTarget,
+}
+
+/// Which of the library's traits an `impl` head implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImplTrait {
+    /// `ToJsonSchema`.
+    ToJsonSchema,
+    /// `ToJsonSchemaKey`.
+    ToJsonSchemaKey,
+}
+
+/// `impl<..> ToJsonSchema for Type { .. }` (or `ToJsonSchemaKey`): a hand-written impl, which
+/// only compiled code can run.
+#[derive(Clone)]
+pub struct ImplHead {
+    /// Where it is.
+    pub scope: ScopeId,
+    /// The trait.
+    pub trait_: ImplTrait,
+    /// The head, parsed with an empty body (the body is never read).
+    pub item: ItemImpl,
+}
+
+/// `const NAME: Type = value;`.
+#[derive(Debug, Clone)]
+pub struct ConstItem {
+    /// Where it is declared.
+    pub scope: ScopeId,
+    /// Its name.
+    pub ident: Ident,
+    /// The value, when it is an integer literal (`3`, `3usize`, `0x10`).
+    pub value: Option<u128>,
+}
+
+/// A scanned text: its items, scopes and imports, in source order, and the problems found.
+pub struct SourceFile {
+    /// Every scope; [`ScopeId::ROOT`] first.
+    pub scopes: Vec<Scope>,
+    /// Every `struct`, `enum` and `union` that parsed, derived or not.
+    pub items: Vec<SourceItem>,
+    /// Every `type` alias.
+    pub aliases: Vec<TypeAlias>,
+    /// Every `use` path.
+    pub uses: Vec<UseEntry>,
+    /// Every `impl ToJsonSchema` / `impl ToJsonSchemaKey` head.
+    pub impls: Vec<ImplHead>,
+    /// Every `const` item.
+    pub consts: Vec<ConstItem>,
+    /// Syntax and encoding problems. An item with a syntax error is left out of `items`.
+    pub diagnostics: Vec<SourceDiagnostic>,
+    /// Length of the byte order mark the text started with (0 or 3).
+    bom: usize,
+    /// The scan that made this file (see [`GENERATION`]).
+    generation: u64,
+}
+
+impl SourceFile {
+    /// An empty scan result for a text starting with `bom` bytes of byte order mark.
+    fn new(bom: usize, generation: u64) -> Self {
+        Self {
+            scopes: vec![Scope {
+                parent: None,
+                kind: ScopeKind::Root,
+                name: None,
+            }],
+            items: Vec::new(),
+            aliases: Vec::new(),
+            uses: Vec::new(),
+            impls: Vec::new(),
+            consts: Vec::new(),
+            diagnostics: Vec::new(),
+            bom,
+            generation,
+        }
+    }
+
+    /// The scope `id`.
+    ///
+    /// # Panics
+    ///
+    /// When `id` is not one of this file's scopes.
+    #[must_use]
+    pub fn scope(&self, id: ScopeId) -> &Scope {
+        &self.scopes[id.0]
+    }
+
+    /// The names of `id` and the scopes around it, outermost first (empty for the root):
+    /// `a::f` for a function `f` in module `a`.
+    #[must_use]
+    pub fn scope_path(&self, id: ScopeId) -> Vec<&Ident> {
+        let mut path: Vec<&Ident> = Vec::new();
+        let mut at: Option<ScopeId> = Some(id);
+        while let Some(scope) = at.map(|id: ScopeId| &self.scopes[id.0]) {
+            path.extend(scope.name.as_ref());
+            at = scope.parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Whether an item declared in `item_scope` can be named without a path from `scope`:
+    /// it is `scope`, or a scope a function body in it sees (a function sees the items of the
+    /// scopes around it, up to the first module).
+    #[must_use]
+    pub fn is_visible_from(&self, item_scope: ScopeId, scope: ScopeId) -> bool {
+        let mut at: Option<ScopeId> = Some(scope);
+        while let Some(id) = at {
+            if id == item_scope {
+                return true;
+            }
+            let current: &Scope = &self.scopes[id.0];
+            at = match current.kind {
+                ScopeKind::Function | ScopeKind::Block => current.parent,
+                ScopeKind::Root | ScopeKind::Module { .. } => None,
+            };
+        }
+        false
+    }
+
+    /// A diagnostic at `span` (a span of this scan's tokens or of syn values parsed from them).
+    /// A call-site span (no position, as syn gives "unexpected end of input") is placed at 1:1.
+    ///
+    /// # Panics
+    ///
+    /// When another scan ran on this thread since this file's: its spans are dead then.
+    #[must_use]
+    pub fn diagnostic(
+        &self,
+        kind: DiagnosticKind,
+        span: Span,
+        message: String,
+        help: Option<String>,
+    ) -> SourceDiagnostic {
+        assert_eq!(
+            GENERATION.get(),
+            self.generation,
+            "a SourceFile's positions are read after a later scan on the same thread"
+        );
+        let (start, end, bytes) = locate(span, self.bom);
+        SourceDiagnostic {
+            kind,
+            message,
+            help,
+            start,
+            end,
+            bytes,
+        }
+    }
+}
+
+/// The positions and byte range of `span`, in a text that started with `bom` bytes of byte
+/// order mark (stripped before lexing).
+fn locate(span: Span, bom: usize) -> (LineColumn, LineColumn, Range<usize>) {
+    let bytes: Range<usize> = span.byte_range();
+    let start: proc_macro2::LineColumn = span.start();
+    let end: proc_macro2::LineColumn = span.end();
+    (
+        LineColumn {
+            line: start.line.max(1),
+            column: start.column + 1,
+        },
+        LineColumn {
+            line: end.line.max(1),
+            column: end.column + 1,
+        },
+        bytes.start + bom..bytes.end + bom,
+    )
+}
+
+/// Whether `span` is the call site (syn's span for "unexpected end of input"), not a token.
+fn is_call_site(span: Span) -> bool {
+    span.byte_range() == (0..0)
+}
+
+/// Scans Rust source bytes: [`scan`] after checking they are UTF-8. Bytes that are not give
+/// one [`DiagnosticKind::Encoding`] diagnostic and no items.
+#[must_use]
+pub fn scan_bytes(bytes: &[u8]) -> SourceFile {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => scan(text),
+        Err(error) => {
+            let at: usize = error.valid_up_to();
+            let len: usize = error.error_len().unwrap_or(bytes.len() - at);
+            // The prefix is valid UTF-8 by the error's own word.
+            let before: &str = std::str::from_utf8(&bytes[..at]).unwrap_or_default();
+            let bom: usize = if before.starts_with(BYTE_ORDER_MARK) {
+                BYTE_ORDER_MARK.len()
+            } else {
+                0
+            };
+            let start: LineColumn = position_at(&before[bom..], at - bom);
+            let mut file: SourceFile = SourceFile::new(bom, next_generation());
+            file.diagnostics.push(SourceDiagnostic {
+                kind: DiagnosticKind::Encoding,
+                message: format!(
+                    "the text is not UTF-8: byte 0x{:02x} here is not part of a UTF-8 \
+                     character, and Rust source must be UTF-8",
+                    bytes[at]
+                ),
+                help: Some("save the file as UTF-8".to_owned()),
+                start,
+                end: LineColumn {
+                    line: start.line,
+                    column: start.column + 1,
+                },
+                bytes: at..at + len,
+            });
+            file
+        }
+    }
+}
+
+/// Starts a new scan on this thread: kills the spans of the earlier ones (see the module doc).
+fn next_generation() -> u64 {
+    proc_macro2::extra::invalidate_current_thread_spans();
+    let generation: u64 = GENERATION.get() + 1;
+    GENERATION.set(generation);
+    generation
+}
+
+/// Scans Rust source text (a leading byte order mark is skipped) into its items, scopes,
+/// imports and problems. Never fails: an unreadable item is a diagnostic, and text that does
+/// not lex (an unclosed `{`, an unterminated string) is one diagnostic and no items.
+///
+/// Every span lexed earlier on this thread is dead afterwards (see the module doc).
+#[must_use]
+pub fn scan(text: &str) -> SourceFile {
+    let bom: usize = if text.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len()
+    } else {
+        0
+    };
+    let body: &str = &text[bom..];
+    let mut file: SourceFile = SourceFile::new(bom, next_generation());
+    match body.parse::<TokenStream>() {
+        Ok(stream) => Scanner { file: &mut file }.run(stream),
+        Err(error) => {
+            let diagnostic: SourceDiagnostic = lex_diagnostic(body, bom, error.span());
+            file.diagnostics.push(diagnostic);
+        }
+    }
+    file
+}
+
+/// One level of token trees being walked.
+struct Frame {
+    /// The scope the tokens are in.
+    scope: ScopeId,
+    /// The tokens; consumed items are replaced by [`placeholder`]s.
+    tokens: Vec<TokenTree>,
+    /// The next token to look at.
+    at: usize,
+}
+
+/// A token left where an item was taken out: a `;`, which no lookback walks past.
+fn placeholder() -> TokenTree {
+    TokenTree::Punct(Punct::new(';', Spacing::Alone))
+}
+
+/// How the walk ends the tokens of an item.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// Also at `fn`, `impl`, `use`, `type` and `const`: the item is a `struct`, `enum` or
+    /// `union` head, which none of them can appear in outside brackets.
+    Header,
+    /// Only at a token that can start no part of a type, signature or expression (an `fn` head
+    /// can return `impl Trait + use<'a>` or `*const T`, a `const` can hold an `fn` type).
+    Loose,
+}
+
+/// Where an item's tokens end.
+#[derive(Clone, Copy)]
+enum End {
+    /// At this `;` (inclusive).
+    Semicolon(usize),
+    /// At this `{ .. }` group (inclusive).
+    Brace(usize),
+    /// Before this token: another item starts there, or the tokens ran out.
+    Cut(usize),
+}
+
+impl End {
+    /// The exclusive end index.
+    const fn after(self) -> usize {
+        match self {
+            Self::Semicolon(at) | Self::Brace(at) => at + 1,
+            Self::Cut(at) => at,
+        }
+    }
+}
+
+/// Whether `token` is the identifier `word`.
+fn is_ident(token: Option<&TokenTree>, word: &str) -> bool {
+    matches!(token, Some(TokenTree::Ident(ident)) if ident == word)
+}
+
+/// Whether `token` is the punctuation `ch`.
+fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
+    matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ch)
+}
+
+/// Whether `token` is a `{ .. }` group.
+fn is_brace(token: Option<&TokenTree>) -> bool {
+    matches!(token, Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace)
+}
+
+/// Whether `token` starts another item, so the item before it is cut short there (a lifetime's
+/// name, as in `'static`, is checked by the caller).
+fn starts_item(token: &TokenTree, stop: Stop) -> bool {
+    match token {
+        TokenTree::Ident(ident) => {
+            ["struct", "enum", "mod", "trait", "pub", "static", "let"]
+                .iter()
+                .any(|word: &&str| ident == word)
+                || matches!(stop, Stop::Header)
+                    && ["fn", "impl", "use", "type", "const"]
+                        .iter()
+                        .any(|word: &&str| ident == word)
+        }
+        TokenTree::Punct(punct) => punct.as_char() == '#',
+        TokenTree::Group(_) | TokenTree::Literal(_) => false,
+    }
+}
+
+/// The end of the item whose tokens continue at `from`: the first `;`, or `{ .. }` when it is the
+/// item's body (`body`; a `use` group or a `const` value's struct literal is not), outside angle
+/// brackets, or the start of another item. Angle brackets are tracked for heads only: in a
+/// `const` value `<` compares, and a `use` or `type` has no `;` inside them.
+fn item_end(tokens: &[TokenTree], from: usize, stop: Stop, body: bool) -> End {
+    let track_angles: bool = body;
+    let mut depth: usize = 0;
+    let mut previous_joint: Option<char> = None;
+    for (index, token) in tokens.iter().enumerate().skip(from) {
+        let mut joint: Option<char> = None;
+        match token {
+            TokenTree::Punct(punct) => {
+                let ch: char = punct.as_char();
+                match ch {
+                    ';' if depth == 0 => return End::Semicolon(index),
+                    '<' if track_angles => depth += 1,
+                    // `->` and `=>` are not closing brackets.
+                    '>' if track_angles && !matches!(previous_joint, Some('-' | '=')) => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                if punct.spacing() == Spacing::Joint {
+                    joint = Some(ch);
+                }
+            }
+            TokenTree::Group(group)
+                if body && depth == 0 && group.delimiter() == Delimiter::Brace =>
+            {
+                return End::Brace(index);
+            }
+            _ => {}
+        }
+        let lifetime: bool = previous_joint == Some('\'');
+        if depth == 0 && !lifetime && starts_item(token, stop) {
+            return End::Cut(index);
+        }
+        previous_joint = joint;
+    }
+    End::Cut(tokens.len())
+}
+
+/// Where the outer attributes and visibility before the keyword at `keyword` start.
+fn attributes_start(tokens: &[TokenTree], keyword: usize) -> usize {
+    let mut start: usize = keyword;
+    // `pub`, `pub(crate)`, `pub(in path)`.
+    if start >= 2
+        && matches!(&tokens[start - 1], TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis)
+        && is_ident(tokens.get(start - 2), "pub")
+    {
+        start -= 2;
+    } else if start >= 1 && is_ident(tokens.get(start - 1), "pub") {
+        start -= 1;
+    }
+    // `#[..]`, doc comments included (inner `#![..]` has a `!` between and stops the walk).
+    while start >= 2
+        && matches!(&tokens[start - 1], TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket)
+        && is_punct(tokens.get(start - 2), '#')
+    {
+        start -= 2;
+    }
+    start
+}
+
+/// Whether `attrs` derive `ToJsonSchema` (any path ending in it, as the derive's golden counts).
+fn derives_to_json_schema(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .filter(|attr: &&Attribute| attr.path().is_ident("derive"))
+        .any(|attr: &Attribute| {
+            attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
+                .is_ok_and(|paths: Punctuated<Path, Token![,]>| {
+                    paths.iter().any(|path: &Path| {
+                        path.segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "ToJsonSchema")
+                    })
+                })
+        })
+}
+
+/// The walk over one file's token trees.
+struct Scanner<'f> {
+    /// The result being filled.
+    file: &'f mut SourceFile,
+}
+
+impl Scanner<'_> {
+    /// Walks `stream` (the whole file) depth first, in source order, with an explicit stack so
+    /// deeply nested modules and functions cannot overflow the call stack.
+    fn run(&mut self, stream: TokenStream) {
+        let mut stack: Vec<Frame> = vec![Frame {
+            scope: ScopeId::ROOT,
+            tokens: stream.into_iter().collect(),
+            at: 0,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            if frame.at >= frame.tokens.len() {
+                stack.pop();
+                continue;
+            }
+            if let Some(child) = self.step(frame) {
+                stack.push(child);
+            }
+        }
+    }
+
+    /// Looks at the token at `frame.at`: records the item it starts, if any, and moves past it.
+    /// Returns the frame of a module or function body to walk next.
+    fn step(&mut self, frame: &mut Frame) -> Option<Frame> {
+        let at: usize = frame.at;
+        let keyword: &Ident = match &frame.tokens[at] {
+            TokenTree::Ident(keyword) => keyword,
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                return self.block(frame);
+            }
+            _ => {
+                frame.at += 1;
+                return None;
+            }
+        };
+        let next: Option<&TokenTree> = frame.tokens.get(at + 1);
+        let named: bool = matches!(next, Some(TokenTree::Ident(_)));
+        if (keyword == "struct" || keyword == "enum") && named
+            || keyword == "union"
+                && named
+                && matches!(
+                    frame.tokens.get(at + 2),
+                    Some(TokenTree::Punct(punct)) if punct.as_char() == '<'
+                )
+            || keyword == "union" && named && is_brace(frame.tokens.get(at + 2))
+            || keyword == "union" && named && is_ident(frame.tokens.get(at + 2), "where")
+        {
+            self.data_item(frame);
+            None
+        } else if keyword == "mod" && named {
+            self.module(frame)
+        } else if keyword == "fn" && named {
+            self.function(frame)
+        } else if keyword == "use" {
+            self.use_item(frame);
+            None
+        } else if keyword == "type" && named {
+            self.alias(frame);
+            None
+        } else if keyword == "impl" {
+            self.impl_head(frame);
+            None
+        } else if keyword == "const"
+            && named
+            && !["fn", "unsafe", "async", "extern"]
+                .iter()
+                .any(|word: &&str| is_ident(next, word))
+            // `*const T` and `&raw const place` are types and expressions, not items.
+            && !(at > 0 && (is_punct(frame.tokens.get(at - 1), '*') || is_ident(frame.tokens.get(at - 1), "raw")))
+        {
+            self.const_item(frame);
+            None
+        } else {
+            frame.at += 1;
+            None
+        }
+    }
+
+    /// Takes the tokens `range` out of `frame` (leaving placeholders) as a stream.
+    fn take(frame: &mut Frame, range: Range<usize>) -> TokenStream {
+        frame.tokens[range]
+            .iter_mut()
+            .map(|token: &mut TokenTree| std::mem::replace(token, placeholder()))
+            .collect()
+    }
+
+    /// The span to report a syn error at: its own, or (for "unexpected end of input", which has
+    /// none) the item's last token.
+    fn error_span(error: &syn::Error, last: Span) -> Span {
+        let span: Span = error.span();
+        if is_call_site(span) { last } else { span }
+    }
+
+    /// Records each error of `error` (a syntax error in `what`) as a diagnostic.
+    fn syntax_errors(&mut self, error: syn::Error, what: &str, last: Span) {
+        for error in error {
+            let span: Span = Self::error_span(&error, last);
+            let diagnostic: SourceDiagnostic = self.file.diagnostic(
+                DiagnosticKind::Syntax,
+                span,
+                format!("{what} is not valid Rust syntax: {error}"),
+                Some("fix the syntax here; the file's other items are still read".to_owned()),
+            );
+            self.file.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// `what` for an item named `name`: "struct `Name`".
+    fn describe(keyword: &str, name: Option<&Ident>) -> String {
+        let mut what: String = keyword.to_owned();
+        if let Some(ident) = name {
+            write!(what, " `{ident}`").expect("write to a String");
+        }
+        what
+    }
+
+    /// The identifier at `index` of `frame`, cloned (kept for an error message).
+    fn name_at(frame: &Frame, index: usize) -> Option<Ident> {
+        match frame.tokens.get(index) {
+            Some(TokenTree::Ident(ident)) => Some(ident.clone()),
+            _ => None,
+        }
+    }
+
+    /// The span of the last token before `end`.
+    fn last_span(frame: &Frame, end: usize) -> Span {
+        frame.tokens[end.saturating_sub(1).max(frame.at)].span()
+    }
+
+    /// A `struct`, `enum` or `union` at `frame.at`.
+    fn data_item(&mut self, frame: &mut Frame) {
+        let at: usize = frame.at;
+        let start: usize = attributes_start(&frame.tokens, at);
+        let end: usize = item_end(&frame.tokens, at + 2, Stop::Header, true).after();
+        let keyword: &str = match &frame.tokens[at] {
+            TokenTree::Ident(ident) if ident == "enum" => "enum",
+            TokenTree::Ident(ident) if ident == "union" => "union",
+            _ => "struct",
+        };
+        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let last: Span = Self::last_span(frame, end);
+        let stream: TokenStream = Self::take(frame, start..end);
+        frame.at = end;
+        match syn::parse2::<DeriveInput>(stream) {
+            Ok(input) => {
+                let derives: bool = derives_to_json_schema(&input.attrs);
+                self.file.items.push(SourceItem {
+                    scope: frame.scope,
+                    input,
+                    derives,
+                });
+            }
+            Err(error) => {
+                self.syntax_errors(error, &Self::describe(keyword, name.as_ref()), last);
+            }
+        }
+    }
+
+    /// Adds a scope named `name` inside `parent`.
+    fn new_scope(&mut self, parent: ScopeId, kind: ScopeKind, name: &TokenTree) -> ScopeId {
+        let id: ScopeId = ScopeId(self.file.scopes.len());
+        let TokenTree::Ident(name) = name else {
+            unreachable!("scopes are named by identifiers")
+        };
+        self.file.scopes.push(Scope {
+            parent: Some(parent),
+            kind,
+            name: Some(name.clone()),
+        });
+        id
+    }
+
+    /// A frame walking the `{ .. }` group at `index` of `frame` (taken out of it), in `scope`.
+    fn body_frame(frame: &mut Frame, index: usize, scope: ScopeId) -> Frame {
+        let TokenTree::Group(group) = std::mem::replace(&mut frame.tokens[index], placeholder())
+        else {
+            unreachable!("a body is a group")
+        };
+        let stream: TokenStream = take_stream(group);
+        Frame {
+            scope,
+            tokens: stream.into_iter().collect(),
+            at: 0,
+        }
+    }
+
+    /// The `{ .. }` group at `frame.at`: walked as a block scope when `frame` is a function
+    /// body or a block in one and the group is not a closure's or `async` block's body.
+    fn block(&mut self, frame: &mut Frame) -> Option<Frame> {
+        let at: usize = frame.at;
+        frame.at += 1;
+        let in_function: bool = matches!(
+            self.file.scopes[frame.scope.0].kind,
+            ScopeKind::Function | ScopeKind::Block
+        );
+        let previous: Option<&TokenTree> =
+            at.checked_sub(1).and_then(|index| frame.tokens.get(index));
+        if !in_function
+            || is_punct(previous, '|')
+            || is_ident(previous, "move")
+            || is_ident(previous, "async")
+        {
+            return None;
+        }
+        let id: ScopeId = ScopeId(self.file.scopes.len());
+        self.file.scopes.push(Scope {
+            parent: Some(frame.scope),
+            kind: ScopeKind::Block,
+            name: None,
+        });
+        Some(Self::body_frame(frame, at, id))
+    }
+
+    /// `mod name { .. }` or `mod name;` at `frame.at`.
+    fn module(&mut self, frame: &mut Frame) -> Option<Frame> {
+        let at: usize = frame.at;
+        let inline: bool = is_brace(frame.tokens.get(at + 2));
+        let scope: ScopeId = self.new_scope(
+            frame.scope,
+            ScopeKind::Module { inline },
+            &frame.tokens[at + 1],
+        );
+        if inline {
+            frame.at = at + 3;
+            Some(Self::body_frame(frame, at + 2, scope))
+        } else {
+            frame.at = at + 2;
+            None
+        }
+    }
+
+    /// `fn name ..` at `frame.at`: its body, if it has one, is walked as a function scope.
+    fn function(&mut self, frame: &mut Frame) -> Option<Frame> {
+        let at: usize = frame.at;
+        match item_end(&frame.tokens, at + 2, Stop::Loose, true) {
+            End::Brace(body) => {
+                let scope: ScopeId =
+                    self.new_scope(frame.scope, ScopeKind::Function, &frame.tokens[at + 1]);
+                frame.at = body + 1;
+                Some(Self::body_frame(frame, body, scope))
+            }
+            end @ (End::Semicolon(_) | End::Cut(_)) => {
+                frame.at = end.after();
+                None
+            }
+        }
+    }
+
+    /// `use ..;` at `frame.at`.
+    fn use_item(&mut self, frame: &mut Frame) {
+        let at: usize = frame.at;
+        let end: usize = item_end(&frame.tokens, at + 1, Stop::Loose, false).after();
+        let last: Span = Self::last_span(frame, end);
+        let stream: TokenStream = Self::take(frame, at..end);
+        frame.at = end;
+        match syn::parse2::<ItemUse>(stream) {
+            Ok(item) => {
+                let mut prefix: Vec<Ident> = Vec::new();
+                self.use_tree(
+                    &item.tree,
+                    &mut prefix,
+                    frame.scope,
+                    item.leading_colon.is_some(),
+                );
+            }
+            Err(error) => self.syntax_errors(error, "this `use`", last),
+        }
+    }
+
+    /// Records the leaves of `tree` under `prefix`.
+    fn use_tree(
+        &mut self,
+        tree: &UseTree,
+        prefix: &mut Vec<Ident>,
+        scope: ScopeId,
+        leading_colon: bool,
+    ) {
+        let (name, rename): (&Ident, Option<&Ident>) = match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.clone());
+                self.use_tree(&path.tree, prefix, scope, leading_colon);
+                prefix.pop();
+                return;
+            }
+            UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.use_tree(tree, prefix, scope, leading_colon);
+                }
+                return;
+            }
+            UseTree::Glob(glob) => {
+                self.file.uses.push(UseEntry {
+                    scope,
+                    leading_colon,
+                    prefix: prefix.clone(),
+                    target: UseTarget::Glob {
+                        span: glob.star_token.span,
+                    },
+                });
+                return;
+            }
+            UseTree::Name(name) => (&name.ident, None),
+            UseTree::Rename(rename) => (&rename.ident, Some(&rename.rename)),
+        };
+        // `prefix::{self}` imports the prefix's last segment.
+        let (name, prefix): (Ident, &[Ident]) = match prefix.split_last() {
+            Some((last, before)) if name == "self" => (last.clone(), before),
+            _ => (name.clone(), prefix.as_slice()),
+        };
+        self.file.uses.push(UseEntry {
+            scope,
+            leading_colon,
+            prefix: prefix.to_vec(),
+            target: UseTarget::Name {
+                name,
+                rename: rename.cloned(),
+            },
+        });
+    }
+
+    /// `type Name = ..;` at `frame.at`.
+    fn alias(&mut self, frame: &mut Frame) {
+        let at: usize = frame.at;
+        let start: usize = attributes_start(&frame.tokens, at);
+        let end: usize = item_end(&frame.tokens, at + 2, Stop::Loose, false).after();
+        let name: Option<Ident> = Self::name_at(frame, at + 1);
+        let last: Span = Self::last_span(frame, end);
+        let stream: TokenStream = Self::take(frame, start..end);
+        frame.at = end;
+        match syn::parse2::<ItemType>(stream) {
+            Ok(item) => self.file.aliases.push(TypeAlias {
+                scope: frame.scope,
+                item,
+            }),
+            Err(error) => {
+                self.syntax_errors(error, &Self::describe("type alias", name.as_ref()), last);
+            }
+        }
+    }
+
+    /// `impl ..` at `frame.at`: the head is parsed (with an empty body) when it implements
+    /// `ToJsonSchema` or `ToJsonSchemaKey`; the body is skipped.
+    fn impl_head(&mut self, frame: &mut Frame) {
+        let at: usize = frame.at;
+        let end: End = item_end(&frame.tokens, at + 1, Stop::Loose, true);
+        frame.at = end.after();
+        let End::Brace(body) = end else {
+            return;
+        };
+        let Some(trait_) = impl_trait(&frame.tokens[at + 1..body]) else {
+            return;
+        };
+        let last: Span = frame.tokens[body].span();
+        let mut stream: TokenStream = Self::take(frame, at..body);
+        stream.extend([TokenTree::Group(Group::new(
+            Delimiter::Brace,
+            TokenStream::new(),
+        ))]);
+        match syn::parse2::<ItemImpl>(stream) {
+            Ok(item) => self.file.impls.push(ImplHead {
+                scope: frame.scope,
+                trait_,
+                item,
+            }),
+            Err(error) => self.syntax_errors(error, "this `impl` header", last),
+        }
+    }
+
+    /// `const NAME: Type = value;` at `frame.at`.
+    fn const_item(&mut self, frame: &mut Frame) {
+        let at: usize = frame.at;
+        let end: End = item_end(&frame.tokens, at + 2, Stop::Loose, false);
+        frame.at = end.after();
+        let End::Semicolon(semicolon) = end else {
+            return;
+        };
+        let TokenTree::Ident(ident) = &frame.tokens[at + 1] else {
+            return;
+        };
+        let value: Option<u128> = match &frame.tokens[at + 2..semicolon] {
+            [.., TokenTree::Punct(equals), TokenTree::Literal(literal)]
+                if equals.as_char() == '=' =>
+            {
+                match Lit::new(literal.clone()) {
+                    Lit::Int(int) => int.base10_parse::<u128>().ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.file.consts.push(ConstItem {
+            scope: frame.scope,
+            ident: ident.clone(),
+            value,
+        });
+    }
+}
+
+/// The stream of `group`, owned: the group is dropped first so iterating the stream moves its
+/// tokens instead of cloning them.
+fn take_stream(group: Group) -> TokenStream {
+    let stream: TokenStream = group.stream();
+    drop(group);
+    stream
+}
+
+/// Which library trait the `impl` head `tokens` (between `impl` and its body) implements: the
+/// identifier before the first `for` outside angle brackets.
+fn impl_trait(tokens: &[TokenTree]) -> Option<ImplTrait> {
+    let mut depth: usize = 0;
+    let mut previous: Option<&TokenTree> = None;
+    for token in tokens {
+        match token {
+            TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
+            TokenTree::Punct(punct) if punct.as_char() == '>' => {
+                if !matches!(previous, Some(TokenTree::Punct(p)) if p.as_char() == '-' && p.spacing() == Spacing::Joint)
+                {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            TokenTree::Ident(ident) if depth == 0 && ident == "for" => {
+                return match previous {
+                    Some(TokenTree::Ident(name)) if name == "ToJsonSchema" => {
+                        Some(ImplTrait::ToJsonSchema)
+                    }
+                    Some(TokenTree::Ident(name)) if name == "ToJsonSchemaKey" => {
+                        Some(ImplTrait::ToJsonSchemaKey)
+                    }
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        previous = Some(token);
+    }
+    None
+}
+
+/// The position of byte `offset` of `text`.
+fn position_at(text: &str, offset: usize) -> LineColumn {
+    let before: &str = &text[..offset.min(text.len())];
+    let line_start: usize = before.rfind('\n').map_or(0, |newline: usize| newline + 1);
+    LineColumn {
+        line: before.bytes().filter(|byte: &u8| *byte == b'\n').count() + 1,
+        column: before[line_start..].chars().count() + 1,
+    }
+}
+
+/// Why a text does not lex, found by a second, simple pass that only runs on the error path.
+enum LexProblem {
+    /// The opening delimiter at this byte is never closed.
+    Unclosed(usize),
+    /// The closing delimiter at this byte closes nothing.
+    Unopened(usize),
+    /// The closing delimiter at `close` does not match the opening one at `open`.
+    Mismatched {
+        /// The opening delimiter's byte.
+        open: usize,
+        /// The closing delimiter's byte.
+        close: usize,
+    },
+    /// The string literal starting at this byte is never closed.
+    UnterminatedString(usize),
+    /// The block comment starting at this byte is never closed.
+    UnterminatedComment(usize),
+}
+
+/// The end of the block comment opening at `start` (`/*`, nested ones counted), or `None`.
+fn block_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut at: usize = start;
+    while at + 1 < bytes.len() {
+        match (bytes[at], bytes[at + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                at += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// The end of the quoted string whose opening `"` is at `quote`, with `hashes` `#`s after the
+/// closing quote for a raw string (`None` hashes: escapes apply), or `None`.
+fn string_end(bytes: &[u8], quote: usize, raw: Option<usize>) -> Option<usize> {
+    let mut at: usize = quote + 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if raw.is_none() => at += 2,
+            b'"' => {
+                let hashes: usize = raw.unwrap_or(0);
+                if bytes[at + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|byte: &&u8| **byte == b'#')
+                    .count()
+                    == hashes
+                {
+                    return Some(at + 1 + hashes);
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Finds why `text` does not lex: an unbalanced delimiter, an unterminated string or comment.
+fn lex_problem(text: &str) -> Option<LexProblem> {
+    let bytes: &[u8] = text.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        let byte: u8 = bytes[at];
+        match byte {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at = bytes[at..]
+                    .iter()
+                    .position(|byte: &u8| *byte == b'\n')
+                    .map_or(bytes.len(), |newline: usize| at + newline);
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => match block_comment_end(bytes, at) {
+                Some(end) => at = end,
+                None => return Some(LexProblem::UnterminatedComment(at)),
+            },
+            b'"' => match string_end(bytes, at, None) {
+                Some(end) => at = end,
+                None => return Some(LexProblem::UnterminatedString(at)),
+            },
+            b'\'' => {
+                // A char literal (`'a'`, `'\n'`, `'é'`) or a lifetime (`'a`).
+                let rest: &str = &text[at + 1..];
+                let mut chars = rest.char_indices();
+                at += match chars.next() {
+                    // `'\''`, `'\n'`, `'\u{41}'`: the escaped character is skipped.
+                    Some((_, '\\')) => rest
+                        .get(2..)
+                        .and_then(|escaped: &str| escaped.find('\''))
+                        .map_or(1, |close: usize| close + 4),
+                    Some((_, ch)) if rest[ch.len_utf8()..].starts_with('\'') => ch.len_utf8() + 2,
+                    _ => 1,
+                };
+            }
+            b'(' | b'[' | b'{' => {
+                open.push(at);
+                at += 1;
+            }
+            b')' | b']' | b'}' => {
+                let Some(opened) = open.pop() else {
+                    return Some(LexProblem::Unopened(at));
+                };
+                let expected: u8 = match bytes[opened] {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                if byte != expected {
+                    return Some(LexProblem::Mismatched {
+                        open: opened,
+                        close: at,
+                    });
+                }
+                at += 1;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let word_end: usize = bytes[at..]
+                    .iter()
+                    .position(|byte: &u8| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+                    .map_or(bytes.len(), |end: usize| at + end);
+                let word: &[u8] = &bytes[at..word_end];
+                let hashes: usize = bytes[word_end..]
+                    .iter()
+                    .take_while(|byte: &&u8| **byte == b'#')
+                    .count();
+                at = if matches!(word, b"r" | b"br" | b"cr")
+                    && bytes.get(word_end + hashes) == Some(&b'"')
+                {
+                    match string_end(bytes, word_end + hashes, Some(hashes)) {
+                        Some(end) => end,
+                        None => return Some(LexProblem::UnterminatedString(at)),
+                    }
+                } else {
+                    word_end
+                };
+            }
+            _ => at += 1,
+        }
+    }
+    open.pop().map(LexProblem::Unclosed)
+}
+
+/// The diagnostic for a text that does not lex, `fallback` being where the lexer stopped.
+fn lex_diagnostic(text: &str, bom: usize, fallback: Span) -> SourceDiagnostic {
+    let closing = |open: u8| -> char {
+        match open {
+            b'(' => ')',
+            b'[' => ']',
+            _ => '}',
+        }
+    };
+    let (range, message, help): (Range<usize>, String, String) = match lex_problem(text) {
+        Some(LexProblem::Unclosed(at)) => {
+            let open: char = char::from(text.as_bytes()[at]);
+            (
+                at..at + 1,
+                format!(
+                    "`{open}` is never closed: every `{open}` needs a matching `{}`, so no item \
+                     in the text can be read",
+                    closing(text.as_bytes()[at])
+                ),
+                format!(
+                    "add the missing `{}`, or delete this `{open}`",
+                    closing(text.as_bytes()[at])
+                ),
+            )
+        }
+        Some(LexProblem::Unopened(at)) => {
+            let close: char = char::from(text.as_bytes()[at]);
+            (
+                at..at + 1,
+                format!(
+                    "`{close}` closes nothing: there is no open bracket for it, so no item in \
+                     the text can be read"
+                ),
+                format!("delete this `{close}`, or add the bracket it should close"),
+            )
+        }
+        Some(LexProblem::Mismatched { open, close }) => {
+            let opener: char = char::from(text.as_bytes()[open]);
+            let closer: char = char::from(text.as_bytes()[close]);
+            let open_at: LineColumn = position_at(text, open);
+            (
+                close..close + 1,
+                format!(
+                    "`{closer}` closes the `{opener}` at line {}, column {}: brackets must close \
+                     in the order they open, so no item in the text can be read",
+                    open_at.line, open_at.column
+                ),
+                format!(
+                    "close the `{opener}` with `{}` first",
+                    closing(text.as_bytes()[open])
+                ),
+            )
+        }
+        Some(LexProblem::UnterminatedString(at)) => (
+            at..at + 1,
+            "this string literal is never closed, so the rest of the text is read as part of it \
+             and no item can be read"
+                .to_owned(),
+            "add the closing `\"`".to_owned(),
+        ),
+        Some(LexProblem::UnterminatedComment(at)) => (
+            at..at + 2,
+            "this block comment is never closed, so the rest of the text is read as part of it \
+             and no item can be read"
+                .to_owned(),
+            "add the closing `*/`".to_owned(),
+        ),
+        None => {
+            let bytes: Range<usize> = fallback.byte_range();
+            (
+                bytes.start..bytes.end.max(bytes.start + 1).min(text.len()),
+                "this is not a Rust token, so the text cannot be split into items".to_owned(),
+                "fix or delete it".to_owned(),
+            )
+        }
+    };
+    SourceDiagnostic {
+        kind: DiagnosticKind::Syntax,
+        message,
+        help: Some(help),
+        start: position_at(text, range.start),
+        end: position_at(text, range.end),
+        bytes: range.start + bom..range.end + bom,
+    }
+}
+
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod tests;

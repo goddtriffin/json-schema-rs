@@ -17,6 +17,12 @@ exclude.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `source`: scans Rust source text into its items, scopes and imports, with line and column
+# positions (proc-macro2's `span-locations`, enabled only here: the derive's dependency on this
+# crate never turns it on).
+source = ["proc-macro2/span-locations"]
+
 [dependencies]
 proc-macro2.workspace = true
 syn = { workspace = true, features = ["full"] }
@@ -24,3 +30,14 @@ syn = { workspace = true, features = ["full"] }
 [dev-dependencies]
 # Line and column of spans outside a compiler run, so unit tests can check where an error points.
 proc-macro2 = { workspace = true, features = ["span-locations"] }
+# The scanner's bench.
+criterion.workspace = true
+# The scanner's tests print parsed types.
+quote.workspace = true
+
+# Scans the reverse codegen page's examples (`make` does not run it: `cargo bench -p
+# json-schema-rs-reverse-core --features source`).
+[[bench]]
+name = "scan"
+harness = false
+required-features = ["source"]
