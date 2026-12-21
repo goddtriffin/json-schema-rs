@@ -4,7 +4,8 @@
 # json_schema_rs/src/diagnostics.txt, the ledger of every diagnostic code ever assigned, dropped or
 # changed a line of the base ledger (origin/main's by default): every base code must still be there
 # with the same name, and its lifecycle may only move forward (active, then deprecated, then removed).
-# New codes may be added anywhere. Skips when the base has no ledger.
+# New codes may be added anywhere. Skips when origin/main has no ledger; fails when there is no
+# origin/main (fetch it first).
 #
 # Usage: check_diagnostics_ledger.sh [BASE_LEDGER_FILE]
 
@@ -16,9 +17,16 @@ ledger="json_schema_rs/src/diagnostics.txt"
 
 if [[ $# -gt 0 ]]; then
   base="$(cat "$1")"
-elif ! base="$(git show "origin/main:${ledger}" 2>/dev/null)"; then
-  echo "check_diagnostics_ledger: origin/main has no ${ledger}; skipping"
-  exit 0
+else
+  if ! git rev-parse --verify -q origin/main >/dev/null; then
+    echo "error: check_diagnostics_ledger: no origin/main to compare with; fetch origin/main first" >&2
+    exit 1
+  fi
+  if ! git cat-file -e "origin/main:${ledger}" 2>/dev/null; then
+    echo "check_diagnostics_ledger: origin/main has no ${ledger}; skipping"
+    exit 0
+  fi
+  base="$(git show "origin/main:${ledger}")"
 fi
 
 awk '
@@ -29,7 +37,11 @@ awk '
     return -1
   }
   /^#/ || NF == 0 { next }
-  FNR == NR { base_name[$1] = $2; base_lifecycle[$1] = $3; order[++n] = $1; next }
+  FNR == NR {
+    if ($1 in base_name) { print "error: " $1 " appears twice in the base ledger" > "/dev/stderr"; bad = 1 }
+    if (rank($3) < 0) { print "error: " $1 " has an unknown lifecycle \"" $3 "\" in the base ledger" > "/dev/stderr"; bad = 1 }
+    base_name[$1] = $2; base_lifecycle[$1] = $3; order[++n] = $1; next
+  }
   {
     if ($1 in name) { print "error: " $1 " appears twice in the ledger" > "/dev/stderr"; bad = 1 }
     name[$1] = $2; lifecycle[$1] = $3

@@ -87,7 +87,8 @@ pub enum DiagnosticKind {
     /// The generator could not write the schema of a readable type (a keyword the target dialect
     /// does not have, two types with one `$id`): `code` is the generator error's diagnostic code
     /// as a number, its area times 1000 plus its number in the area (`5005` is `JSRS05005`), so
-    /// the kind stays small.
+    /// the kind stays small. A number that names no generator code reads as
+    /// `JSRS05004` `invalid-generated-schema`.
     Generator {
         /// The generator error's diagnostic code as a number (`5005` is `JSRS05005`).
         code: u16,

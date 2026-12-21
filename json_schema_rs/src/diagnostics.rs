@@ -224,6 +224,26 @@ pub fn find(code_or_name: &str) -> Option<&'static Diagnostic> {
     })
 }
 
+/// `code`'s five digits as a number: `JSRS05005` is 5005.
+#[cfg(feature = "from-rust")]
+pub(crate) fn code_number(code: &str) -> u16 {
+    code.bytes()
+        .skip("JSRS".len())
+        .fold(0, |number: u16, digit: u8| {
+            number
+                .wrapping_mul(10)
+                .wrapping_add(u16::from(digit.wrapping_sub(b'0')))
+        })
+}
+
+/// The entry whose code's five digits are `number` (5005 is `JSRS05005`).
+#[cfg(feature = "from-rust")]
+pub(crate) fn find_number(number: u16) -> Option<&'static Diagnostic> {
+    ALL.iter()
+        .copied()
+        .find(|diagnostic: &&Diagnostic| code_number(diagnostic.code) == number)
+}
+
 /// Declares each entry as a constant and lists them all in [`ALL`], in code order.
 macro_rules! registry {
     ($($ident:ident: $code:literal, $name:literal, $severity:ident, $lifecycle:ident, $summary:literal;)*) => {

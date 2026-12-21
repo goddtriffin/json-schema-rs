@@ -803,6 +803,16 @@ impl crate::diagnostics::HasDiagnostic for ValidateError {
             ),
         }
     }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            ValidateError::Schema(error) => error.problems(),
+            ValidateError::Instance(errors) => errors
+                .iter()
+                .flat_map(crate::diagnostics::HasDiagnostic::problems)
+                .collect(),
+        }
+    }
 }
 
 impl crate::diagnostics::HasDiagnostic for SchemaError {

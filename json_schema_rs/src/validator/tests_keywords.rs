@@ -8199,6 +8199,89 @@ fn false_root_is_false_schema() {
 }
 
 #[test]
+fn false_property_schema_reached_through_ref_is_properties() {
+    let actual: Vec<&str> = false_schema_names(
+        r##"{"$defs":{"a":{"properties":{"x":false}}},"$ref":"#/$defs/a"}"##,
+        SpecVersion::Draft202012,
+        &json!({"x": 1}),
+    );
+    assert_eq!(vec!["properties"], actual);
+}
+
+#[test]
+fn false_items_under_a_definition_named_like_a_keyword_is_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r##"{"$defs":{"properties":{"items":false}},"$ref":"#/$defs/properties"}"##,
+        SpecVersion::Draft202012,
+        &json!([1]),
+    );
+    assert_eq!(vec!["items"], actual);
+}
+
+#[test]
+fn false_schema_of_a_property_with_escaped_characters_is_properties() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"properties":{"a~b/items":false}}"#,
+        SpecVersion::Draft202012,
+        &json!({"a~b/items": 1}),
+    );
+    assert_eq!(vec!["properties"], actual);
+}
+
+#[test]
+fn validate_error_problems_give_each_instance_error_its_own_code() {
+    use crate::diagnostics::HasDiagnostic as _;
+    let schema: JsonSchema = schema(
+        r#"{"properties":{"a":{"type":"string"},"b":false},"required":["c"],"minProperties":5}"#,
+    );
+    let error: ValidateError =
+        validate(&schema, &json!({"a": 1, "b": 2})).expect_err("the instance is invalid");
+    let mut actual: Vec<(&str, String)> = error
+        .problems()
+        .into_iter()
+        .map(|(diagnostic, message)| (diagnostic.name, message))
+        .collect();
+    actual.sort();
+    let ValidateError::Instance(errors) = &error else {
+        panic!("an instance error");
+    };
+    let mut expected: Vec<(&str, String)> = errors
+        .iter()
+        .map(|error: &ValidationError| (error.diagnostic().name, error.to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(expected, actual);
+    let mut names: Vec<&str> = actual.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    assert_eq!(
+        vec!["min-properties", "properties", "required", "type"],
+        names
+    );
+}
+
+#[test]
+fn validate_error_problems_flatten_a_wrapped_schema_error() {
+    use crate::diagnostics::HasDiagnostic as _;
+    let schema: JsonSchema = unchecked(r#"{"minProperties":"x","maxLength":"y"}"#);
+    let error: ValidateError = validate(&schema, &json!({})).expect_err("the schema is unusable");
+    let ValidateError::Schema(inner) = &error else {
+        panic!("a schema error");
+    };
+    let expected: Vec<(&str, String)> = inner
+        .problems()
+        .into_iter()
+        .map(|(diagnostic, message)| (diagnostic.code, message))
+        .collect();
+    let actual: Vec<(&str, String)> = error
+        .problems()
+        .into_iter()
+        .map(|(diagnostic, message)| (diagnostic.code, message))
+        .collect();
+    assert_eq!(expected, actual);
+    assert_eq!(2, actual.len());
+}
+
+#[test]
 fn false_subschema_under_all_of_is_false_schema() {
     let actual: Vec<&str> =
         false_schema_names(r#"{"allOf":[false]}"#, SpecVersion::Draft202012, &json!(1));
