@@ -1709,6 +1709,10 @@ fn cli_generate_unsupported_language_exit_nonzero_and_stderr() {
         stderr.contains("unsupported"),
         "stderr should mention unsupported language: {stderr}"
     );
+    assert!(
+        stderr.contains("supported: rust, json-schema"),
+        "stderr should list the supported languages: {stderr}"
+    );
 }
 
 #[test]
@@ -10428,4 +10432,357 @@ fn cli_ref_to_a_file_uri_with_an_encoded_slash_is_refused() {
         ),
     );
     assert_eq!(expected, actual);
+}
+
+// --- CLI: generate json-schema ---
+
+/// The website's reverse examples, relative to the repository root.
+const REVERSE_EXAMPLES: [&str; 6] = [
+    "basic",
+    "collections",
+    "enums",
+    "nested",
+    "optional",
+    "validation",
+];
+
+/// The repository root (this crate's parent).
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate sits in the repository")
+        .to_path_buf()
+}
+
+/// Runs `jsonschemars generate json-schema` with `args` in `dir`: exit code, stdout, stderr.
+fn cli_reverse(dir: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
+    let mut command: Command = Command::new(jsonschemars_bin());
+    command
+        .current_dir(dir)
+        .args(["generate", "json-schema"])
+        .args(args);
+    let output: std::process::Output = match stdin {
+        Some(text) => output_with_stdin(&mut command, text),
+        None => command.output().expect("run jsonschemars"),
+    };
+    (
+        output.status.code().expect("exit code"),
+        String::from_utf8(output.stdout).expect("utf-8 stdout"),
+        String::from_utf8(output.stderr).expect("utf-8 stderr"),
+    )
+}
+
+/// `--rcgs-dialect`'s name for a dialect key of the examples' schema files.
+fn rcgs_dialect(key: &str) -> String {
+    key.to_ascii_lowercase().replace(' ', "-")
+}
+
+/// Each example's committed schema, in every dialect its file holds, is what the binary prints
+/// for the example's Rust file.
+#[test]
+fn cli_generate_json_schema_prints_each_website_examples_committed_schema() {
+    let root: PathBuf = repo_root();
+    for example in REVERSE_EXAMPLES {
+        let committed: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                root.join(format!("json_schema_rs_website/reverse/{example}.json")),
+            )
+            .expect("reads the schema file"),
+        )
+        .expect("parses the schema file");
+        let dialects = committed["dialects"]
+            .as_object()
+            .expect("a dialects object");
+        assert_eq!(7, dialects.len(), "{example}");
+        let source: String = format!("json_schema_rs_website/reverse/{example}.rs");
+        for (key, generated) in dialects {
+            let dialect: String = rcgs_dialect(key);
+            let schema: String =
+                serde_json::to_string_pretty(&generated["schema"]).expect("serializes") + "\n";
+            let expected: (i32, String, String) = (0, schema, String::new());
+            let actual: (i32, String, String) =
+                cli_reverse(&root, &[&source, "--rcgs-dialect", &dialect], None);
+            assert_eq!(expected, actual, "{example} {key}");
+        }
+    }
+}
+
+/// With no `--rcgs-dialect`, the schema is the 2020-12 one (the plan's "done when").
+#[test]
+fn cli_generate_json_schema_defaults_to_2020_12() {
+    let root: PathBuf = repo_root();
+    let committed: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join("json_schema_rs_website/reverse/enums.json"))
+            .expect("reads the schema file"),
+    )
+    .expect("parses the schema file");
+    let schema: String = serde_json::to_string_pretty(&committed["dialects"]["2020-12"]["schema"])
+        .expect("serializes")
+        + "\n";
+    let expected: (i32, String, String) = (0, schema, String::new());
+    let actual: (i32, String, String) =
+        cli_reverse(&root, &["json_schema_rs_website/reverse/enums.rs"], None);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_json_schema_reads_stdin() {
+    let root: PathBuf = repo_root();
+    let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/basic.rs"))
+        .expect("reads the example");
+    let expected: (i32, String, String) =
+        cli_reverse(&root, &["json_schema_rs_website/reverse/basic.rs"], None);
+    let actual: (i32, String, String) = cli_reverse(&root, &["-"], Some(&text));
+    assert_eq!(expected, actual);
+    assert_eq!(0, actual.0, "{actual:?}");
+}
+
+/// Two derived types: the first is the root unless `--root` names another, generic ones too.
+#[test]
+fn cli_generate_json_schema_root_picks_the_type() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    let text: &str = "#[derive(ToJsonSchema)]\nstruct A(u8);\n\n\
+                      #[derive(ToJsonSchema)]\nstruct B(bool);\n\n\
+                      #[derive(ToJsonSchema)]\nstruct Page<T>(Vec<T>);\n";
+    let schema = |body: &str| -> String {
+        format!(
+            "{{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n{body}\n}}\n"
+        )
+    };
+    let cases: [(&[&str], String); 3] = [
+        (
+            &["-"],
+            schema("  \"maximum\": 255,\n  \"minimum\": 0,\n  \"type\": \"integer\""),
+        ),
+        (&["-", "--root", "B"], schema("  \"type\": \"boolean\"")),
+        (
+            &["-", "--root", "Page<bool>"],
+            schema("  \"items\": {\n    \"type\": \"boolean\"\n  },\n  \"type\": \"array\""),
+        ),
+    ];
+    for (args, stdout) in cases {
+        let expected: (i32, String, String) = (0, stdout, String::new());
+        let actual: (i32, String, String) = cli_reverse(dir.path(), args, Some(text));
+        assert_eq!(expected, actual, "{args:?}");
+    }
+}
+
+#[test]
+fn cli_generate_json_schema_writes_output_file() {
+    let root: PathBuf = repo_root();
+    let out: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    let path: PathBuf = out.path().join("schema.json");
+    let (_, schema, _): (i32, String, String) =
+        cli_reverse(&root, &["json_schema_rs_website/reverse/nested.rs"], None);
+    let actual: (i32, String, String) = cli_reverse(
+        &root,
+        &[
+            "json_schema_rs_website/reverse/nested.rs",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ],
+        None,
+    );
+    assert_eq!((0, String::new(), String::new()), actual);
+    assert_eq!(schema, fs::read_to_string(&path).expect("reads the schema"));
+}
+
+/// Every `--rcgs-*` setting reaches the generator: the output equals the library's with the
+/// same settings.
+#[test]
+fn cli_generate_json_schema_settings_match_the_library() {
+    use json_schema_rs::{
+        FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings, RustSource,
+        TargetDialect, rust_to_json_schema,
+    };
+    let root: PathBuf = repo_root();
+    let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
+        .expect("reads the example");
+    let cases: [(&[&str], ReverseCodeGenSettings); 4] = [
+        (
+            &["--rcgs-inline-subschemas"],
+            ReverseCodeGenSettings::builder()
+                .inline_subschemas(true)
+                .build(),
+        ),
+        (
+            &["--rcgs-dialect", "openapi-3.0"],
+            ReverseCodeGenSettings::builder()
+                .dialect(TargetDialect::OpenApi30)
+                .build(),
+        ),
+        (
+            &[
+                "--rcgs-meta-schema",
+                "omit",
+                "--rcgs-number-formats",
+                "schemars",
+            ],
+            ReverseCodeGenSettings::builder()
+                .meta_schema(MetaSchema::Omit)
+                .number_formats(NumberFormats::Schemars)
+                .build(),
+        ),
+        (
+            &[
+                "--rcgs-meta-schema",
+                "https://example.com/meta",
+                "--rcgs-number-formats",
+                "openapi",
+                "--rcgs-dialect",
+                "draft-07",
+                "--rcgs-definitions-path",
+                "/definitions/models",
+            ],
+            ReverseCodeGenSettings::builder()
+                .meta_schema(MetaSchema::Uri("https://example.com/meta".to_owned()))
+                .number_formats(NumberFormats::OpenApi)
+                .dialect(TargetDialect::Draft07)
+                .definitions_path("/definitions/models")
+                .build(),
+        ),
+    ];
+    for (args, settings) in cases {
+        let options: FromRustOptions<'_> = FromRustOptions {
+            root: None,
+            settings,
+        };
+        let generated = rust_to_json_schema(&RustSource::new(&text), &options)
+            .expect("the example reads")
+            .result
+            .expect("the example generates");
+        let schema: String =
+            serde_json::to_string_pretty(&generated.to_value()).expect("serializes") + "\n";
+        let expected: (i32, String, String) = (0, schema, String::new());
+        let mut all: Vec<&str> = vec!["-"];
+        all.extend_from_slice(args);
+        let actual: (i32, String, String) = cli_reverse(&root, &all, Some(&text));
+        assert_eq!(expected, actual, "{args:?}");
+    }
+}
+
+/// A construct only compiled code can run is an `error: path:line:col:` line, the source line
+/// underlined, and the help; nothing is written to stdout.
+#[test]
+fn cli_generate_json_schema_reports_a_diagnostic_at_its_position() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("model.rs"),
+        "#[derive(ToJsonSchema)]\nstruct Order {\n    #[json_schema(schema_with = \"price\")]\n    price: u64,\n}\n",
+    )
+    .expect("write source");
+    let (code, stdout, stderr): (i32, String, String) =
+        cli_reverse(dir.path(), &["model.rs"], None);
+    assert_eq!((1, String::new()), (code, stdout), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(
+        lines[0].starts_with("error: model.rs:3:5: ") && lines[0].contains("schema_with"),
+        "{stderr}"
+    );
+    let expected: Vec<&str> = vec![
+        "  |",
+        "3 |     #[json_schema(schema_with = \"price\")]",
+        "  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+    ];
+    assert_eq!(expected, lines[1..4].to_vec(), "{stderr}");
+    assert!(lines[4].starts_with("  = help: "), "{stderr}");
+    assert_eq!(
+        Some(&"error: no schema written: 1 error in model.rs"),
+        lines.last(),
+        "{stderr}"
+    );
+}
+
+/// The generator's own errors (a setting that cannot apply) name the file and the root, in the
+/// library's words, as the page shows them.
+#[test]
+fn cli_generate_json_schema_reports_generator_errors() {
+    let root: PathBuf = repo_root();
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "error: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\
+         \n\
+         error: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\n"
+            .to_owned(),
+    );
+    let actual: (i32, String, String) = cli_reverse(
+        &root,
+        &[
+            "json_schema_rs_website/reverse/nested.rs",
+            "--rcgs-dialect",
+            "openapi-3.0",
+            "--rcgs-definitions-path",
+            "/definitions",
+        ],
+        None,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_json_schema_reports_bytes_that_are_not_utf8() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("model.rs"), b"struct A;\nstruct \xFF;\n").expect("write source");
+    let expected: (i32, String, String) = (
+        1,
+        String::new(),
+        "error: model.rs:2:8: the text is not UTF-8: byte 0xff here is not part of a UTF-8 character, and Rust source must be UTF-8\n"
+            .to_owned(),
+    );
+    let actual: (i32, String, String) = cli_reverse(dir.path(), &["model.rs"], None);
+    assert_eq!(expected, actual);
+}
+
+/// Each command refuses the other's arguments instead of ignoring them.
+#[test]
+fn cli_generate_refuses_the_other_languages_arguments() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("a.rs"), "").expect("write source");
+    fs::write(dir.path().join("a.json"), "{}").expect("write schema");
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["generate", "json-schema", "a.rs", "--cgs-builders"],
+            "error: --cgs-builders applies to `generate rust` only; `generate json-schema` takes --root, --output and the --rcgs-* settings\n",
+        ),
+        (
+            &["generate", "json-schema", "a.rs", "a.rs"],
+            "error: `generate json-schema` reads one Rust file (or \"-\" for stdin), not 2\n",
+        ),
+        (
+            &["generate", "rust", "-o", "out", "a.json", "--root", "A"],
+            "error: --root applies to `generate json-schema` only\n",
+        ),
+        (
+            &[
+                "generate",
+                "rust",
+                "-o",
+                "out",
+                "a.json",
+                "--rcgs-inline-subschemas",
+                "--rcgs-dialect",
+                "draft-07",
+            ],
+            "error: --rcgs-dialect, --rcgs-inline-subschemas apply to `generate json-schema` only\n",
+        ),
+        (
+            &["generate", "rust", "a.json"],
+            "error: the following required arguments were not provided:\n  --output <PATH>\n\nUsage: jsonschemars generate --output <PATH> <LANG> <INPUT>...\n\nFor more information, try '--help'.\n",
+        ),
+    ];
+    for (args, stderr) in cases {
+        let output: std::process::Output = Command::new(jsonschemars_bin())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("run jsonschemars");
+        let expected: (Option<i32>, String) = (Some(2), stderr.to_owned());
+        let actual: (Option<i32>, String) = (
+            output.status.code(),
+            String::from_utf8(output.stderr).expect("utf-8 stderr"),
+        );
+        assert_eq!(expected, actual, "{args:?}");
+    }
+    assert!(!dir.path().join("out").exists());
 }

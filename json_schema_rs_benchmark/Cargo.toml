@@ -70,6 +70,22 @@ name = "cross_tool"
 harness = false
 required-features = ["tools"]
 
+# In-process criterion timing of reverse codegen through `#[derive(ToJsonSchema)]`: the reverse
+# codegen page's examples and stress models (`scripts/reverse_ab.sh`, `make benchmark_reverse`).
+[[bench]]
+name = "reverse_derive"
+path = "benches/reverse_derive/main.rs"
+harness = false
+required-features = ["reverse"]
+
+# In-process criterion timing of `from_rust` on the reverse codegen page's examples, read from
+# their Rust source (head only: `cargo bench -p json-schema-rs-benchmark --features from-rust
+# --bench from_rust`).
+[[bench]]
+name = "from_rust"
+harness = false
+required-features = ["from-rust"]
+
 [lints]
 workspace = true
 
@@ -91,6 +107,23 @@ tools = [
     "dep:self_cell",
     "dep:schemafy_lib",
     "dep:jsonschema_code_generator",
+]
+# The `reverse_derive` bench: the derive and the library with the types the reverse codegen page's
+# examples use. Off by default, so no other build of this crate unifies these features.
+reverse = [
+    "dep:json-schema-rs",
+    "dep:json-schema-rs-macro",
+    "dep:chrono",
+    "dep:uuid",
+    "json-schema-rs/chrono",
+    "json-schema-rs/uuid",
+]
+# The `from_rust` bench: the library's run-time reverse codegen from Rust source.
+from-rust = [
+    "dep:json-schema-rs",
+    "dep:json-schema-rs-reverse-core",
+    "json-schema-rs/from-rust",
+    "json-schema-rs-reverse-core/source",
 ]
 
 [dependencies]
@@ -114,3 +147,7 @@ jsonschema-valid = { workspace = true, optional = true }
 self_cell = { workspace = true, optional = true }
 schemafy_lib = { workspace = true, optional = true }
 jsonschema_code_generator = { workspace = true, optional = true }
+json-schema-rs-macro = { workspace = true, optional = true }
+json-schema-rs-reverse-core = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }

@@ -20,6 +20,7 @@ body:has(.pg) {
 }
 
 .toolbar {
+  position: relative;
   flex: none;
   display: flex;
   align-items: center;
@@ -43,10 +44,6 @@ body:has(.pg) {
   font-variant-numeric: tabular-nums;
 }
 
-.settings {
-  position: relative;
-}
-
 .settings > summary {
   list-style: none;
 }
@@ -55,12 +52,17 @@ body:has(.pg) {
   display: none;
 }
 
+// Opens under the toolbar's left edge, wherever its button sits, so it stays on screen.
 .settings__panel {
   position: absolute;
   z-index: 20;
   top: calc(100% + 6px);
-  left: 0;
+  left: 12px;
   width: min(320px, calc(100vw - 24px));
+  // The page itself never scrolls, so on a short screen the panel does: 104px is the header and toolbar above it.
+  max-height: calc(100vh - 104px);
+  max-height: calc(100dvh - 104px);
+  overflow-y: auto;
   padding: 12px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -350,7 +352,8 @@ body:has(.pg) {
   background: var(--invalid-bg);
 }
 
-.summary--problem {
+.summary--problem,
+.summary--warning {
   color: var(--problem);
   background: var(--problem-bg);
 }
@@ -405,7 +408,8 @@ body:has(.pg) {
   background: var(--invalid-bg);
 }
 
-.badge--problem {
+.badge--problem,
+.badge--warning {
   color: var(--problem);
   background: var(--problem-bg);
 }
@@ -698,43 +702,8 @@ body:has(.pg) {
   }
 }
 
-// ---- The reverse codegen examples: Rust on the left, the derive's schema on the right, both read-only. ----
-
-.pg--reverse #source-box {
-  flex: 1 1 0;
-}
-
-.pg--reverse .inputs .box__head {
-  container-type: inline-size;
-}
-
-@container (max-width: 520px) {
-  .pg--reverse .inputs .output-action:not(.is-flashing) .output-action__label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
-
-.pg--reverse .output-action svg {
-  flex: none;
-}
-
-// The About panel opens under the toolbar's left edge, wherever its button sits, so it stays on screen.
-.pg--reverse .toolbar {
-  position: relative;
-}
-
-.pg--reverse .settings {
-  position: static;
-}
-
-.pg--reverse .settings__panel {
-  left: 12px;
-}
+// ---- The reverse codegen playground: Rust in, the derive's schema out. It is the codegen page's
+// layout (`pg--codegen`), with the example picker in the toolbar and the problems' spans underlined.
 
 .pg--reverse .toolbar__field {
   min-width: 0;
@@ -742,28 +711,10 @@ body:has(.pg) {
 
 .pg--reverse #example {
   min-width: 0;
-}
-
-.example__blurb {
-  margin: 0;
-  padding: 10px 12px 0;
-  max-width: 60ch;
-  white-space: normal;
-}
-
-.pg--reverse .result {
-  padding: 10px 12px 0;
-}
-
-.toolbar__short {
-  display: none;
+  max-width: 100%;
 }
 
 @media (max-width: 600px) {
-  .toolbar__long {
-    display: none;
-  }
-
   // The example's title gets a row of its own, so neither select is cut off.
   .pg--reverse .toolbar {
     flex-wrap: wrap;
@@ -776,49 +727,93 @@ body:has(.pg) {
   .pg--reverse #example {
     width: 100%;
   }
-
-  .toolbar__short {
-    display: inline;
-  }
 }
 
-// Maximized, the Rust box fills the playground (its pane is named "schema" for the layout script).
-.pg--reverse[data-max="schema"] #source-box {
+.pg--reverse .output-action[hidden] {
+  display: none;
+}
+
+// The editor's spans: the same text behind the textarea, invisible, with each problem's span marked.
+// The textarea is transparent over it, so the marks show through and the text stays selectable.
+.editor__field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
   display: flex;
-  flex: 1 1 0;
+  background: var(--surface);
 }
 
-// Held upright, the Rust comes first, as tall as its code up to a share of the screen, and the schema
-// it generates fills the rest below it: the page reads top to bottom, and neither pane is an input to
-// keep tall. Pure CSS, so nothing moves once the page has loaded.
-@media (orientation: portrait) {
-  .pg--reverse .inputs {
-    flex: 0 1 auto;
-    max-height: 55%;
-  }
-
-  .pg--reverse #source-box {
-    flex: 0 1 auto;
-  }
-
-  .pg--reverse[data-max] .inputs {
-    flex: 1 1 0;
-    max-height: none;
-  }
-
-  .pg--reverse .output {
-    order: 0;
-    flex: 1 1 0;
-    max-height: none;
-    border-bottom: 0;
-    border-top: 1px solid var(--border);
-  }
+.editor__field .editor__text {
+  position: relative;
+  background: transparent;
 }
 
-.reverse__note {
-  flex: none;
+.editor__spans {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
   margin: 0;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border);
+  padding: 8px 10px;
+  color: transparent;
+  white-space: pre;
+  tab-size: 2;
+  pointer-events: none;
+}
+
+.editor__span {
+  color: transparent;
+  background: var(--invalid-bg);
+  border-radius: 2px;
+  text-decoration: underline wavy var(--invalid);
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
+}
+
+// A problem's hint: what to write instead.
+.error__help {
+  margin: 2px 0 0;
   font-size: 13px;
+}
+
+.error__help::before {
+  content: "help: ";
+  color: var(--muted);
+}
+
+// What was not read, set apart from the schema below it.
+.result--warning {
+  border-bottom: 1px solid var(--border);
+}
+
+// The last schema generated, dimmed under the problems that stopped the next one.
+.stale {
+  border-top: 1px solid var(--border);
+}
+
+.stale__head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  margin: 0;
+  padding: 10px 12px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.badge--stale {
+  flex: none;
+  color: var(--problem);
+  background: var(--problem-bg);
+}
+
+// Fainter than a current schema, with every color still at 4.5:1 in light and dark.
+.stale .code {
+  opacity: 0.85;
+}
+
+.pg--reverse .results--code > .result,
+.pg--reverse .results--code > .note {
+  margin: 0;
+  padding: 10px 12px;
 }

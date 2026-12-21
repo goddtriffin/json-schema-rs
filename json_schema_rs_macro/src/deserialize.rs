@@ -228,7 +228,7 @@ pub fn expand_deserialize(input: &DeriveInput) -> SynResult<TokenStream2> {
     if let Some(errors) = errors {
         return Err(errors);
     }
-    let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
+    let krate: syn::Path = json_schema_rs_reverse_core::reader::crate_path(&input.attrs)?;
     let expecting: String = format!(
         "struct {}",
         container.rename.unwrap_or_else(|| name.to_string())
@@ -302,7 +302,7 @@ fn expand_string_enum(
     if let Some(errors) = errors {
         return Err(errors);
     }
-    let krate: syn::Path = crate::derive::crate_path(&input.attrs)?;
+    let krate: syn::Path = json_schema_rs_reverse_core::reader::crate_path(&input.attrs)?;
     let expecting: String = format!(
         "enum {}",
         container.rename.unwrap_or_else(|| name.to_string())

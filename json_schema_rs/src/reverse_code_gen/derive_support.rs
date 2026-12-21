@@ -5,11 +5,15 @@
 //! non-generic builders here, so the code it generates for a type is the same size whatever
 //! the type's width: a struct with 800 fields compiles one call, not 800 inlined blocks.
 
+#[cfg(feature = "source-equivalence")]
+pub mod equivalence;
+
 use super::anchors::Tables;
 use super::{
-    HiddenKeys, Reader, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator, TargetDialect,
-    ToJsonSchema, TwinKey, declares_identifier, escape_pointer_token, parse_provisional_ref,
-    pointer_to_fragment, provisional_ref, raw_declares_identifier, resource_uri,
+    HiddenKeys, KeyNames, Reader, ReverseCodeGenError, ReverseCodeGenResult, SchemaGenerator,
+    TargetDialect, ToJsonSchema, ToJsonSchemaKey, TwinKey, declares_identifier,
+    escape_pointer_token, parse_provisional_ref, pointer_to_fragment, provisional_ref,
+    raw_declares_identifier, resource_uri,
 };
 use crate::json_schema::{JsonSchema, JsonType, Schema, SpecVersion, SubschemaPosition, TypeSet};
 use crate::validator::ecma_regex;
@@ -51,6 +55,176 @@ impl<F: Fn() -> String> DefinitionName for LazyName<F> {
 
 /// A type's `ToJsonSchema::json_schema_with`, as a fn pointer.
 pub type SchemaFn = fn(&mut SchemaGenerator) -> JsonSchema;
+
+/// A type's `ToJsonSchema::json_schema_flattened_keys`, as a fn pointer.
+pub type KeysFn = fn(&mut KeyWalk) -> FlattenedKeys;
+
+/// A type known only at run time, as the generator sees it: the object-safe mirror of
+/// [`ToJsonSchema`], so the same specs describe a compiled type (through its fn pointers) and a
+/// type read from source text (through this). `Sync`, so a spec that holds one can be a `static`.
+pub trait DynType: Sync {
+    /// [`ToJsonSchema::READS_ABSENT`].
+    fn reads_absent(&self) -> bool;
+
+    /// [`ToJsonSchema::json_schema_with`].
+    fn schema(&self, generator: &mut SchemaGenerator) -> JsonSchema;
+
+    /// [`ToJsonSchema::json_schema_flattened`].
+    fn flattened(&self, generator: &mut SchemaGenerator) -> JsonSchema;
+
+    /// [`ToJsonSchema::json_schema_flattened_keys`].
+    fn flattened_keys(&self, visiting: &mut KeyWalk) -> FlattenedKeys;
+
+    /// [`ToJsonSchemaKey::key_names`], `None` for a type serde does not read as a map key.
+    fn key_names(&self, generator: &SchemaGenerator) -> Option<KeyNames>;
+
+    /// The type's name as [`std::any::type_name`] prints it (`app::Page<app::User>`), which
+    /// [`generic_name`] turns into a `$defs` key.
+    fn type_name(&self) -> &str;
+}
+
+/// Where a spec gets a schema from: a compiled type's fn pointer, or a [`DynType`].
+#[derive(Clone, Copy)]
+pub enum SchemaRef<'a> {
+    /// A compiled function (`ToJsonSchema::json_schema_with` or `json_schema_flattened`, or a
+    /// field's `#[json_schema(schema_with = ...)]`).
+    Static(SchemaFn),
+    /// [`DynType::schema`] of the type.
+    Dyn(&'a dyn DynType),
+    /// [`DynType::flattened`] of the type.
+    DynFlattened(&'a dyn DynType),
+}
+
+impl SchemaRef<'_> {
+    /// The schema.
+    #[inline]
+    pub fn call(self, generator: &mut SchemaGenerator) -> JsonSchema {
+        match self {
+            SchemaRef::Static(schema) => schema(generator),
+            SchemaRef::Dyn(ty) => ty.schema(generator),
+            SchemaRef::DynFlattened(ty) => ty.flattened(generator),
+        }
+    }
+}
+
+impl std::fmt::Debug for SchemaRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SchemaRef::Static(schema) => f.debug_tuple("Static").field(schema).finish(),
+            SchemaRef::Dyn(ty) => f.debug_tuple("Dyn").field(&ty.type_name()).finish(),
+            SchemaRef::DynFlattened(ty) => f
+                .debug_tuple("DynFlattened")
+                .field(&ty.type_name())
+                .finish(),
+        }
+    }
+}
+
+/// Where a spec gets a type's flattened keys from: a compiled type's fn pointer, or a
+/// [`DynType`].
+#[derive(Clone, Copy)]
+pub enum KeysRef<'a> {
+    /// `ToJsonSchema::json_schema_flattened_keys`.
+    Static(KeysFn),
+    /// [`DynType::flattened_keys`].
+    Dyn(&'a dyn DynType),
+}
+
+impl KeysRef<'_> {
+    /// The keys.
+    #[inline]
+    pub fn call(self, visiting: &mut KeyWalk) -> FlattenedKeys {
+        match self {
+            KeysRef::Static(keys) => keys(visiting),
+            KeysRef::Dyn(ty) => ty.flattened_keys(visiting),
+        }
+    }
+}
+
+impl std::fmt::Debug for KeysRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeysRef::Static(keys) => f.debug_tuple("Static").field(keys).finish(),
+            KeysRef::Dyn(ty) => f.debug_tuple("Dyn").field(&ty.type_name()).finish(),
+        }
+    }
+}
+
+/// A compiled type's [`ToJsonSchema`] items as fn pointers, a [`DynType`] for a run-time type
+/// graph that holds a compiled type (`u8`, `String`, `uuid::Uuid`).
+#[derive(Clone, Copy)]
+pub struct LeafVTable {
+    /// [`std::any::type_name`] of the type.
+    pub type_name: fn() -> &'static str,
+    /// [`ToJsonSchema::READS_ABSENT`].
+    pub reads_absent: bool,
+    /// [`ToJsonSchema::json_schema_with`].
+    pub schema: SchemaFn,
+    /// [`ToJsonSchema::json_schema_flattened`].
+    pub flattened: SchemaFn,
+    /// [`ToJsonSchema::json_schema_flattened_keys`].
+    pub flattened_keys: KeysFn,
+    /// [`ToJsonSchemaKey::key_names`], when the type is a map key.
+    pub key_names: Option<fn(&SchemaGenerator) -> KeyNames>,
+}
+
+impl LeafVTable {
+    /// The table of `T`.
+    #[must_use]
+    pub const fn of<T: ToJsonSchema + ?Sized>() -> LeafVTable {
+        LeafVTable {
+            type_name: std::any::type_name::<T>,
+            reads_absent: T::READS_ABSENT,
+            schema: T::json_schema_with,
+            flattened: T::json_schema_flattened,
+            flattened_keys: T::json_schema_flattened_keys,
+            key_names: None,
+        }
+    }
+
+    /// The table of `T`, a map key type too.
+    #[must_use]
+    pub const fn of_key<T: ToJsonSchema + ToJsonSchemaKey + ?Sized>() -> LeafVTable {
+        LeafVTable {
+            key_names: Some(T::key_names),
+            ..LeafVTable::of::<T>()
+        }
+    }
+}
+
+impl std::fmt::Debug for LeafVTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeafVTable")
+            .field("type_name", &(self.type_name)())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DynType for LeafVTable {
+    fn reads_absent(&self) -> bool {
+        self.reads_absent
+    }
+
+    fn schema(&self, generator: &mut SchemaGenerator) -> JsonSchema {
+        (self.schema)(generator)
+    }
+
+    fn flattened(&self, generator: &mut SchemaGenerator) -> JsonSchema {
+        (self.flattened)(generator)
+    }
+
+    fn flattened_keys(&self, visiting: &mut KeyWalk) -> FlattenedKeys {
+        (self.flattened_keys)(visiting)
+    }
+
+    fn key_names(&self, generator: &SchemaGenerator) -> Option<KeyNames> {
+        self.key_names.map(|names| names(generator))
+    }
+
+    fn type_name(&self) -> &str {
+        (self.type_name)()
+    }
+}
 
 thread_local! {
     /// The `json_schema` functions [`standalone_schema`] is inside of, outermost first.
@@ -153,14 +327,43 @@ pub fn forwarded_schema<T: ?Sized, S: ToJsonSchema>(
     generator: &mut SchemaGenerator,
     name: impl DefinitionName,
 ) -> JsonSchema {
-    generator.forwarded_subschema::<T>(name, S::json_schema_with)
+    forwarded_schema_by_id(
+        generator,
+        std::any::type_name::<T>(),
+        name,
+        SchemaRef::Static(S::json_schema_with),
+    )
+}
+
+/// [`forwarded_schema`] of the type whose [`std::any::type_name`] is `id`, read as `schema`.
+pub fn forwarded_schema_by_id(
+    generator: &mut SchemaGenerator,
+    id: &'static str,
+    name: impl DefinitionName,
+    schema: SchemaRef<'_>,
+) -> JsonSchema {
+    generator.forwarded_subschema(id, name, schema)
 }
 
 /// The `json_schema_flattened` of the type `T` that serde reads as `S`.
 pub fn forwarded_flattened<T: ?Sized, S: ToJsonSchema>(
     generator: &mut SchemaGenerator,
 ) -> JsonSchema {
-    generator.forwarded_flattened::<T>(S::json_schema_flattened)
+    forwarded_flattened_by_id(
+        generator,
+        std::any::type_name::<T>(),
+        SchemaRef::Static(S::json_schema_flattened),
+    )
+}
+
+/// [`forwarded_flattened`] of the type whose [`std::any::type_name`] is `id`, read as
+/// `flattened` (the flattened schema of the type serde reads it as).
+pub fn forwarded_flattened_by_id(
+    generator: &mut SchemaGenerator,
+    id: &'static str,
+    flattened: SchemaRef<'_>,
+) -> JsonSchema {
+    generator.forwarded_flattened(id, flattened)
 }
 
 /// The keys of named types that are the same wherever a [`KeyWalk`] meets them, by
@@ -256,7 +459,21 @@ const FORWARDED: &str = "from";
 /// type ends its own.
 pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(visiting: &mut KeyWalk) -> FlattenedKeys {
     // `PhantomData` keeps the name apart from the `schema_id` of a named type.
-    let entry: [&'static str; 2] = [FORWARDED, std::any::type_name::<PhantomData<T>>()];
+    forwarded_flattened_keys_by_id(
+        visiting,
+        std::any::type_name::<PhantomData<T>>(),
+        KeysRef::Static(S::json_schema_flattened_keys),
+    )
+}
+
+/// [`forwarded_flattened_keys`] of the type `id` (the [`std::any::type_name`] of
+/// `PhantomData<T>`, which no `schema_id` equals), whose read type's keys are `keys`.
+pub fn forwarded_flattened_keys_by_id(
+    visiting: &mut KeyWalk,
+    id: &'static str,
+    keys: KeysRef<'_>,
+) -> FlattenedKeys {
+    let entry: [&'static str; 2] = [FORWARDED, id];
     let holds_itself: bool = visiting
         .path
         .rchunks_exact(entry.len())
@@ -267,7 +484,7 @@ pub fn forwarded_flattened_keys<T, S: ToJsonSchema>(visiting: &mut KeyWalk) -> F
     }
     let depth: usize = visiting.path.len();
     visiting.path.extend(entry);
-    let keys: FlattenedKeys = S::json_schema_flattened_keys(visiting);
+    let keys: FlattenedKeys = keys.call(visiting);
     visiting.path.truncate(depth);
     keys
 }
@@ -297,16 +514,16 @@ impl NumberLiteral {
 
 /// The literal of a field's `#[json_schema(default = ...)]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum DefaultLiteral {
+pub enum DefaultLiteral<'a> {
     /// A string literal.
-    String(&'static str),
+    String(&'a str),
     /// A boolean literal.
     Bool(bool),
     /// An integer or float literal.
     Number(NumberLiteral),
 }
 
-impl DefaultLiteral {
+impl DefaultLiteral<'_> {
     /// The literal as a JSON value; `None` for a float that is not finite.
     #[must_use]
     pub fn to_value(self) -> Option<serde_json::Value> {
@@ -335,13 +552,13 @@ pub struct Positional {
 /// Each attribute that is present replaces the corresponding keyword of the type's schema;
 /// an absent one keeps it.
 #[derive(Debug, Clone, Copy)]
-pub struct FieldSpec {
+pub struct FieldSpec<'a> {
     /// The JSON property key (`#[serde(rename)]` or the field name).
     pub key: &'static str,
     /// The field's `#[serde(alias = "...")]` keys, which serde reads as `key`.
-    pub aliases: &'static [&'static str],
+    pub aliases: &'a [&'static str],
     /// The schema of the field's type (one `Option` stripped for an optional field).
-    pub schema: SchemaFn,
+    pub schema: SchemaRef<'a>,
     /// Whether the field is required: its key is in `required`, or, for an aliased field,
     /// exactly one of its names is present.
     pub required: bool,
@@ -349,7 +566,7 @@ pub struct FieldSpec {
     /// from (see [`positional_schema`]).
     pub positional: Positional,
     /// The field's `///` doc lines, as written (see [`doc_description`]).
-    pub doc: &'static [&'static str],
+    pub doc: &'a [&'a str],
     /// `#[json_schema(minimum = N)]`.
     pub minimum: Option<NumberLiteral>,
     /// `#[json_schema(maximum = N)]`.
@@ -371,28 +588,62 @@ pub struct FieldSpec {
     /// `#[json_schema(max_length = N)]`.
     pub max_length: Option<u64>,
     /// `#[json_schema(pattern = "...")]`.
-    pub pattern: Option<&'static str>,
+    pub pattern: Option<&'a str>,
     /// `#[json_schema(deprecated)]` (or `deprecated = true`): sets `deprecated: true`.
     pub deprecated: bool,
     /// `#[json_schema(default = ...)]`: replaces the type's `default` (a non-finite float
     /// literal removes it).
-    pub default: Option<DefaultLiteral>,
+    pub default: Option<DefaultLiteral<'a>>,
+}
+
+impl FieldSpec<'_> {
+    /// A field with no attribute: the base a spec takes the attributes it does not set from
+    /// (its `key`, `schema`, `required` and `positional` are placeholders each spec sets).
+    pub const BLANK: FieldSpec<'static> = FieldSpec {
+        key: "",
+        aliases: &[],
+        schema: SchemaRef::Static(empty_schema),
+        required: false,
+        positional: Positional {
+            stripped_option: false,
+            serde_default: false,
+        },
+        doc: &[],
+        minimum: None,
+        maximum: None,
+        exclusive_minimum: None,
+        exclusive_maximum: None,
+        multiple_of: None,
+        min_items: None,
+        max_items: None,
+        unique_items: false,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+        deprecated: false,
+        default: None,
+    };
+}
+
+/// The schema `{}`: [`FieldSpec::BLANK`]'s placeholder.
+fn empty_schema(_generator: &mut SchemaGenerator) -> JsonSchema {
+    JsonSchema::default()
 }
 
 /// The `properties` and `required` of a derived struct, from its fields in declaration order.
 ///
-/// Each field's schema is `(field.schema)(generator)` with the field's attributes applied on
+/// Each field's schema is `field.schema`'s with the field's attributes applied on
 /// top, under its key and each of its aliases. `required` lists the keys of the required fields
 /// without aliases in field order, and is `None` when there are none; what an aliased field's
 /// names require is a separate constraint.
 pub fn object_properties(
     generator: &mut SchemaGenerator,
-    fields: &[FieldSpec],
+    fields: &[FieldSpec<'_>],
 ) -> (BTreeMap<String, Schema>, Option<Vec<String>>) {
     let mut properties: BTreeMap<String, Schema> = BTreeMap::new();
     let mut required: Vec<String> = Vec::new();
     for field in fields {
-        let mut schema: JsonSchema = (field.schema)(generator);
+        let mut schema: JsonSchema = field.schema.call(generator);
         schema.description = doc_description(field.doc).or(schema.description);
         schema.minimum = field
             .minimum
@@ -439,7 +690,7 @@ pub fn object_properties(
 /// What an aliased field's names require of the object: serde reads the field from any one of
 /// them and rejects a second as a duplicate, so a required field's names are a `oneOf` of
 /// single-key `required` sets, and an optional field's are `not` any two together.
-fn alias_constraints(fields: &[FieldSpec]) -> Vec<Schema> {
+fn alias_constraints(fields: &[FieldSpec<'_>]) -> Vec<Schema> {
     let required_one = |key: &str| -> Schema {
         Schema::from(JsonSchema {
             required: Some(vec![key.to_string()]),
@@ -491,20 +742,23 @@ pub fn doc_description(lines: &[&str]) -> Option<String> {
 
 /// The value of one variant of a derived value enum.
 #[derive(Debug, Clone, Copy)]
-pub enum EnumValue {
+pub enum EnumValue<'a> {
     /// The variant's serde name, as a string.
-    Name(&'static str),
-    /// The variant's `#[json_schema(value = <JSON literal>)]`.
+    Name(&'a str),
+    /// The variant's `#[json_schema(value = <JSON literal>)]`, built by a function.
     Json(fn() -> serde_json::Value),
+    /// The variant's `#[json_schema(value = <JSON literal>)]`, built already.
+    Value(&'a serde_json::Value),
 }
 
-impl EnumValue {
+impl EnumValue<'_> {
     /// The variant's JSON value.
     #[must_use]
     pub fn to_value(self) -> serde_json::Value {
         match self {
             EnumValue::Name(name) => serde_json::Value::String(name.to_string()),
             EnumValue::Json(value) => value(),
+            EnumValue::Value(value) => value.clone(),
         }
     }
 }
@@ -513,7 +767,7 @@ impl EnumValue {
 /// every variant's value in order (`[]` for no variants).
 #[must_use]
 pub fn value_enum_keywords(
-    values: &[EnumValue],
+    values: &[EnumValue<'_>],
 ) -> (Option<Vec<serde_json::Value>>, Option<serde_json::Value>) {
     if let [value] = values {
         (None, Some(value.to_value()))
@@ -679,7 +933,7 @@ fn first_only_within(
 pub fn object_flattened_keys(
     visiting: &mut KeyWalk,
     id: &'static str,
-    spec: &ObjectSpec,
+    spec: &ObjectSpec<'_>,
 ) -> FlattenedKeys {
     visiting.named(id, FlattenedKeys::NONE, |visiting: &mut KeyWalk| {
         FlattenedKeys {
@@ -702,11 +956,11 @@ pub fn object_flattened_keys(
 /// less those an earlier `Option` may name too: the object's schema for such a key is the
 /// `Option`'s. What an `Option` that takes no key of its own names is unknown, so no key after it
 /// is strict.
-fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec) -> FlattenedKeys {
+fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec<'_>) -> FlattenedKeys {
     let mut taken: BTreeSet<&'static str> = spec
         .fields
         .iter()
-        .flat_map(|field: &FieldSpec| {
+        .flat_map(|field: &FieldSpec<'_>| {
             std::iter::once(field.key).chain(field.aliases.iter().copied())
         })
         .collect();
@@ -718,7 +972,7 @@ fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec) -> FlattenedKeys {
     // The keys an `Option` so far may name, `None` when they are unknown.
     let mut skipped: Option<BTreeSet<&'static str>> = Some(BTreeSet::new());
     for flatten in spec.flattens {
-        let keys: FlattenedKeys = (flatten.keys)(visiting);
+        let keys: FlattenedKeys = flatten.keys.call(visiting);
         within.reads_unnamed |= keys.reads_unnamed;
         if !keys.optional {
             within
@@ -748,37 +1002,37 @@ fn object_nested(visiting: &mut KeyWalk, spec: &ObjectSpec) -> FlattenedKeys {
 /// A variant of a derived enum that serde reads from a buffered copy of the map (an internally
 /// tagged variant, or an untagged one), and may hold [`FlattenedKeys::nested`] enums.
 #[derive(Debug, Clone, Copy)]
-pub struct VariantKeys {
+pub struct VariantKeys<'a> {
     /// The variant's Rust name, the first step of the path to each enum (`V.e`).
-    pub variant: &'static str,
+    pub variant: &'a str,
     /// The internal tag, which serde takes out of the copy before the variant reads it, or
     /// `None` for an untagged variant, which reads the copy whole.
     pub tag: Option<&'static str>,
     /// What the variant reads.
-    pub reads: VariantReads,
+    pub reads: VariantReads<'a>,
 }
 
 /// What a [`VariantKeys`] variant reads from the buffered map.
 #[derive(Debug, Clone, Copy)]
-pub enum VariantReads {
+pub enum VariantReads<'a> {
     /// A struct variant with flattened fields: the object it reads.
-    Struct(ObjectSpec),
+    Struct(ObjectSpec<'a>),
     /// A newtype variant: its type's `ToJsonSchema::json_schema_flattened_keys`. Only the
     /// type's nested enums count: serde reads the payload from the copy as a value, where an
     /// externally tagged enum needs a map of exactly one key, so order never matters to it.
-    Newtype(fn(&mut KeyWalk) -> FlattenedKeys),
+    Newtype(KeysRef<'a>),
 }
 
 /// Whether a variant of a derived enum that serde reads from a buffered copy of the map rejects
 /// the keys it does not read (see [`enum_flattened_keys`]).
 #[derive(Debug, Clone, Copy)]
-pub enum VariantClosure {
+pub enum VariantClosure<'a> {
     /// Known from the enum: a struct variant of a `#[serde(deny_unknown_fields)]` enum rejects
     /// them, a unit or tuple variant never does.
     Fixed(bool),
     /// A newtype variant: whether its payload type denies them
     /// ([`FlattenedKeys::denies`] of its `ToJsonSchema::json_schema_flattened_keys`).
-    Newtype(fn(&mut KeyWalk) -> FlattenedKeys),
+    Newtype(KeysRef<'a>),
 }
 
 /// The keys serde takes out of its parent's map when it reads, under `#[serde(flatten)]`, the
@@ -794,8 +1048,8 @@ pub enum VariantClosure {
 pub fn enum_flattened_keys(
     visiting: &mut KeyWalk,
     id: &'static str,
-    variants: &[VariantKeys],
-    closures: &[VariantClosure],
+    variants: &[VariantKeys<'_>],
+    closures: &[VariantClosure<'_>],
 ) -> FlattenedKeys {
     visiting.named(id, FlattenedKeys::NONE, |visiting: &mut KeyWalk| {
         enum_nested(visiting, variants, closures)
@@ -805,8 +1059,8 @@ pub fn enum_flattened_keys(
 /// The keys [`enum_flattened_keys`] gives the enum with `variants` and `closures`.
 fn enum_nested(
     visiting: &mut KeyWalk,
-    variants: &[VariantKeys],
-    closures: &[VariantClosure],
+    variants: &[VariantKeys<'_>],
+    closures: &[VariantClosure<'_>],
 ) -> FlattenedKeys {
     let mut nested: Vec<FirstOnlyKeys> = Vec::new();
     let mut lenient: bool = false;
@@ -819,7 +1073,7 @@ fn enum_nested(
         let inner: FlattenedKeys = match variant.reads {
             VariantReads::Struct(spec) => object_nested(visiting, &spec),
             VariantReads::Newtype(keys) => {
-                let keys: FlattenedKeys = keys(visiting);
+                let keys: FlattenedKeys = keys.call(visiting);
                 payloads_deny &= keys.denies;
                 keys
             }
@@ -846,7 +1100,7 @@ fn enum_nested(
         && payloads_deny
         && closures
             .iter()
-            .all(|closure: &VariantClosure| !matches!(closure, VariantClosure::Fixed(false)));
+            .all(|closure: &VariantClosure<'_>| !matches!(closure, VariantClosure::Fixed(false)));
     FlattenedKeys {
         nested,
         denies: closed,
@@ -860,25 +1114,25 @@ fn enum_nested(
 
 /// One `#[serde(flatten)]` field of a derived struct or struct variant.
 #[derive(Debug, Clone, Copy)]
-pub struct FlattenSpec {
+pub struct FlattenSpec<'a> {
     /// The field's Rust name, for errors.
-    pub field: &'static str,
+    pub field: &'a str,
     /// The field type's `ToJsonSchema::json_schema_flattened`.
-    pub schema: SchemaFn,
+    pub schema: SchemaRef<'a>,
     /// The field type's `ToJsonSchema::json_schema_flattened_keys`: the keys serde takes out
     /// of the parent's map when it reads the field, and whether it is an `Option`.
-    pub keys: fn(&mut KeyWalk) -> FlattenedKeys,
+    pub keys: KeysRef<'a>,
 }
 
 /// The object a derived struct (or struct variant) deserializes from.
 #[derive(Debug, Clone, Copy)]
-pub struct ObjectSpec {
+pub struct ObjectSpec<'a> {
     /// The Rust name of the struct (`Name`) or struct variant (`Enum::Variant`), for errors.
-    pub name: &'static str,
+    pub name: &'a str,
     /// The named fields, in declaration order.
-    pub fields: &'static [FieldSpec],
+    pub fields: &'a [FieldSpec<'a>],
     /// The `#[serde(flatten)]` fields, in declaration order.
-    pub flattens: &'static [FlattenSpec],
+    pub flattens: &'a [FlattenSpec<'a>],
     /// `#[serde(deny_unknown_fields)]`: serde rejects the keys no field reads, as it ignores them
     /// otherwise. Beside a flattened field it rejects every key left once the flattened fields
     /// have read, and a map or a type that reads the map whole takes none, so only the object's
@@ -961,7 +1215,7 @@ fn part_hidden_keys(
 /// from an owned copy when it flattens nothing (`deserialize_struct`), and from a borrowed one
 /// when it does (`deserialize_map`); it reads each flattened field from the buffered entries
 /// ([`Reader::FlatMap`]).
-pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
+pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) -> JsonSchema {
     let own: Reader = match generator.reader() {
         Reader::FlatMap if spec.flattens.is_empty() => Reader::Buffered,
         Reader::FlatMap => Reader::Strict,
@@ -975,17 +1229,20 @@ pub fn object_schema(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> Json
 /// The keys serde takes out of the map as it reads each of `flattens`, so later flattened fields
 /// never see them; a merged schema's properties alone do not say which they are (a struct that
 /// flattens takes none of its own).
-fn taken_by_each(generator: &mut SchemaGenerator, flattens: &[FlattenSpec]) -> Vec<FlattenedKeys> {
+fn taken_by_each(
+    generator: &mut SchemaGenerator,
+    flattens: &[FlattenSpec<'_>],
+) -> Vec<FlattenedKeys> {
     flattens
         .iter()
-        .map(|flatten: &FlattenSpec| generator.flattened_keys(flatten.keys))
+        .map(|flatten: &FlattenSpec<'_>| generator.flattened_keys(flatten.keys))
         .collect()
 }
 
 /// The flattened view of `flatten`'s schema, and the name of the named type it describes, if any.
 fn flattened_read(
     generator: &mut SchemaGenerator,
-    flatten: &FlattenSpec,
+    flatten: &FlattenSpec<'_>,
 ) -> (JsonSchema, Option<String>) {
     let (inner, name): (JsonSchema, Option<String>) =
         generator.named_reading(Reader::FlatMap, flatten.schema);
@@ -1012,7 +1269,7 @@ fn shared_part(
     clippy::too_many_lines,
     reason = "one pass over the flattened fields, whose state each later field reads"
 )]
-fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec) -> JsonSchema {
+fn object_schema_read(generator: &mut SchemaGenerator, spec: &ObjectSpec<'_>) -> JsonSchema {
     let (mut properties, required) = object_properties(generator, spec.fields);
     let mut taken: BTreeSet<String> = properties.keys().cloned().collect();
     let mut required: Vec<String> = required.unwrap_or_default();
@@ -3238,15 +3495,15 @@ pub enum Tagging {
 
 /// The fields of one derived enum variant.
 #[derive(Debug, Clone, Copy)]
-pub enum VariantShape {
+pub enum VariantShape<'a> {
     /// No fields.
     Unit,
     /// One unnamed field.
     Newtype {
         /// Its type's `json_schema_with`.
-        schema: SchemaFn,
+        schema: SchemaRef<'a>,
         /// Its type's `json_schema_flattened`: the object an internal tag merges into.
-        flattened: SchemaFn,
+        flattened: SchemaRef<'a>,
         /// Whether serde reads the variant adjacently tagged without its content key: it reads
         /// an absent content as the field's type through its own deserializer
         /// ([`ToJsonSchema::READS_ABSENT`](super::ToJsonSchema::READS_ABSENT): an `Option`, a
@@ -3265,25 +3522,25 @@ pub enum VariantShape {
     /// none, of at least `required` elements (see [`tuple_schema`]).
     Tuple {
         /// The schema of each field serde reads, in order.
-        items: &'static [SchemaFn],
+        items: &'a [SchemaRef<'a>],
         /// One past the last field serde reads that has no `#[serde(default)]`.
         required: usize,
     },
     /// Named fields.
-    Struct(ObjectSpec),
+    Struct(ObjectSpec<'a>),
 }
 
 /// One variant of a derived enum.
 #[derive(Debug, Clone, Copy)]
-pub struct VariantSpec {
+pub struct VariantSpec<'a> {
     /// The serde name (the tag value).
     pub name: &'static str,
     /// The variant's `#[serde(alias = "...")]` names, which serde reads as `name`.
-    pub aliases: &'static [&'static str],
+    pub aliases: &'a [&'static str],
     /// The variant's `///` doc lines (see [`doc_description`]).
-    pub doc: &'static [&'static str],
+    pub doc: &'a [&'a str],
     /// The variant's fields.
-    pub shape: VariantShape,
+    pub shape: VariantShape<'a>,
     /// `#[serde(untagged)]` on the variant: tried after the tagged ones, as its bare payload.
     pub untagged: bool,
     /// `#[serde(other)]`: the unit variant every unknown tag deserializes to.
@@ -3292,11 +3549,11 @@ pub struct VariantSpec {
 
 /// A derived enum (other than an externally tagged one of unit variants, a value enum).
 #[derive(Debug, Clone, Copy)]
-pub struct EnumSpec {
+pub struct EnumSpec<'a> {
     /// The tagging of every variant without `#[serde(untagged)]`.
     pub tagging: Tagging,
     /// The variants serde deserializes, in declaration order.
-    pub variants: &'static [VariantSpec],
+    pub variants: &'a [VariantSpec<'a>],
     /// `#[serde(deny_unknown_fields)]`: a struct variant, and an adjacently tagged object, rejects
     /// the keys it does not read, as serde ignores them otherwise.
     pub denies: bool,
@@ -3319,7 +3576,7 @@ pub struct EnumSpec {
 /// serde reads the variants of an enum it reads under `#[serde(flatten)]` from an owned copy,
 /// an internally tagged variant's fields always (it buffers the map to find the tag), and an
 /// untagged variant from a borrowed copy, whatever reads the enum.
-pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec) -> JsonSchema {
+pub fn enum_schema(generator: &mut SchemaGenerator, spec: &EnumSpec<'_>) -> JsonSchema {
     let reader: Reader = match generator.reader() {
         Reader::FlatMap => Reader::Buffered,
         reader => reader,
@@ -3476,7 +3733,7 @@ fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonS
             type_: Some(JsonType::Null.into()),
             ..JsonSchema::default()
         },
-        VariantShape::Newtype { schema, .. } => schema(generator),
+        VariantShape::Newtype { schema, .. } => schema.call(generator),
         VariantShape::Tuple { items, required } => tuple_schema(generator, items, required),
         VariantShape::Struct(object) => object_schema(generator, &object),
     }
@@ -3488,12 +3745,12 @@ fn payload_schema(generator: &mut SchemaGenerator, shape: VariantShape) -> JsonS
 /// past the last field without a default.
 pub fn tuple_schema(
     generator: &mut SchemaGenerator,
-    items: &[SchemaFn],
+    items: &[SchemaRef<'_>],
     required: usize,
 ) -> JsonSchema {
     let items: Vec<JsonSchema> = items
         .iter()
-        .map(|item: &SchemaFn| item(generator))
+        .map(|item: &SchemaRef<'_>| item.call(generator))
         .collect();
     sequence_schema(items, required)
 }
@@ -3882,6 +4139,226 @@ pub fn reads_buffered(generator: &SchemaGenerator) -> bool {
     generator.reader() == Reader::Buffered
 }
 
+/// A named type's annotations: `#[json_schema(title, description, comment, id)]` and its `///`
+/// doc lines.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContainerSpec<'a> {
+    /// `#[json_schema(title = "...")]`.
+    pub title: Option<&'a str>,
+    /// The `description` lines (see [`doc_description`]): the `#[json_schema(description)]`
+    /// attribute as one line, else the doc lines.
+    pub description: &'a [&'a str],
+    /// `#[json_schema(comment = "...")]` (`$comment`).
+    pub comment: Option<&'a str>,
+    /// `#[json_schema(id = "...")]` (`$id`).
+    pub id: Option<&'a str>,
+}
+
+impl ContainerSpec<'_> {
+    /// No annotation.
+    pub const NONE: ContainerSpec<'static> = ContainerSpec {
+        title: None,
+        description: &[],
+        comment: None,
+        id: None,
+    };
+
+    /// `schema` with these annotations on top: each one set replaces what the schema has.
+    #[must_use]
+    pub fn apply(&self, schema: JsonSchema) -> JsonSchema {
+        JsonSchema {
+            id: self.id.map(str::to_string).or(schema.id),
+            title: self.title.map(str::to_string).or(schema.title),
+            description: doc_description(self.description).or(schema.description),
+            comment: self.comment.map(str::to_string).or(schema.comment),
+            ..schema
+        }
+    }
+}
+
+/// A newtype (`struct Name(T);`) or `#[serde(transparent)]` struct: its annotations and the
+/// constraint keywords it puts on its field's schema.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewtypeSpec<'a> {
+    /// The annotations.
+    pub container: ContainerSpec<'a>,
+    /// `#[json_schema(minimum = ...)]`.
+    pub minimum: Option<NumberLiteral>,
+    /// `#[json_schema(maximum = ...)]`.
+    pub maximum: Option<NumberLiteral>,
+    /// `#[json_schema(exclusive_minimum = ...)]`.
+    pub exclusive_minimum: Option<NumberLiteral>,
+    /// `#[json_schema(exclusive_maximum = ...)]`.
+    pub exclusive_maximum: Option<NumberLiteral>,
+    /// `#[json_schema(multiple_of = ...)]`.
+    pub multiple_of: Option<NumberLiteral>,
+    /// `#[json_schema(min_length = ...)]`.
+    pub min_length: Option<u64>,
+    /// `#[json_schema(max_length = ...)]`.
+    pub max_length: Option<u64>,
+    /// `#[json_schema(pattern = "...")]`.
+    pub pattern: Option<&'a str>,
+}
+
+impl NewtypeSpec<'_> {
+    /// No annotation and no constraint: the base a spec takes what it does not set from.
+    pub const NONE: NewtypeSpec<'static> = NewtypeSpec {
+        container: ContainerSpec::NONE,
+        minimum: None,
+        maximum: None,
+        exclusive_minimum: None,
+        exclusive_maximum: None,
+        multiple_of: None,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+    };
+}
+
+/// The schema of a newtype: its field's schema `field` with the newtype's constraint keywords
+/// and annotations on top, each one set replacing what the field's schema has.
+pub fn newtype_schema(
+    generator: &mut SchemaGenerator,
+    spec: &NewtypeSpec<'_>,
+    field: SchemaRef<'_>,
+) -> JsonSchema {
+    let schema: JsonSchema = spec.container.apply(field.call(generator));
+    let number = |literal: Option<NumberLiteral>| literal.and_then(NumberLiteral::to_number);
+    JsonSchema {
+        minimum: number(spec.minimum).or(schema.minimum),
+        maximum: number(spec.maximum).or(schema.maximum),
+        exclusive_minimum: number(spec.exclusive_minimum).or(schema.exclusive_minimum),
+        exclusive_maximum: number(spec.exclusive_maximum).or(schema.exclusive_maximum),
+        multiple_of: number(spec.multiple_of).or(schema.multiple_of),
+        min_length: spec.min_length.or(schema.min_length),
+        max_length: spec.max_length.or(schema.max_length),
+        pattern: spec.pattern.map(str::to_string).or(schema.pattern),
+        ..schema
+    }
+}
+
+/// The schema serde reads a newtype as under `#[serde(flatten)]`: its field's flattened schema
+/// `flattened` with the newtype's `title`, `description` and `comment`. The constraints are
+/// left out: what serde reads there is an object, and they judge only strings and numbers.
+pub fn newtype_flattened(
+    generator: &mut SchemaGenerator,
+    spec: &NewtypeSpec<'_>,
+    flattened: SchemaRef<'_>,
+) -> JsonSchema {
+    ContainerSpec {
+        id: None,
+        ..spec.container
+    }
+    .apply(flattened.call(generator))
+}
+
+/// The keys serde takes out of its parent's map for the newtype `id` whose field's flattened
+/// keys are `keys`: the field's, and a newtype that holds itself ends the walk there.
+pub fn newtype_flattened_keys(
+    visiting: &mut KeyWalk,
+    id: &'static str,
+    keys: KeysRef<'_>,
+) -> FlattenedKeys {
+    visiting.named(id, FlattenedKeys::ENDLESS, |visiting: &mut KeyWalk| {
+        keys.call(visiting)
+    })
+}
+
+/// The schema of a value enum (all unit, externally tagged) with the annotations `container`:
+/// its variants' `values` as `enum` (`const` for one), with `"type": "string"` when every value
+/// is a serde name and there is one at least. `buffered`, when given, is the enum as
+/// [`enum_schema`] describes it, which it is where serde reads it from a buffered copy
+/// ([`reads_buffered`]): there serde also reads a unit variant from a single-key object.
+pub fn value_enum_schema(
+    generator: &mut SchemaGenerator,
+    container: &ContainerSpec<'_>,
+    values: &[EnumValue<'_>],
+    buffered: Option<&EnumSpec<'_>>,
+) -> JsonSchema {
+    if let Some(spec) = buffered
+        && reads_buffered(generator)
+    {
+        return container.apply(enum_schema(generator, spec));
+    }
+    let (enum_values, const_value): (Option<Vec<serde_json::Value>>, Option<serde_json::Value>) =
+        value_enum_keywords(values);
+    let names_only: bool = !values.is_empty()
+        && values
+            .iter()
+            .all(|value: &EnumValue<'_>| matches!(value, EnumValue::Name(_)));
+    JsonSchema {
+        id: container.id.map(str::to_string),
+        type_: names_only.then(|| TypeSet::from(JsonType::String)),
+        title: container.title.map(str::to_string),
+        description: doc_description(container.description),
+        comment: container.comment.map(str::to_string),
+        enum_values,
+        const_value,
+        ..JsonSchema::default()
+    }
+}
+
+/// The root document of a type: its `json_schema_root` from a default generator.
+///
+/// # Errors
+///
+/// The type's errors (see [`ToJsonSchema::json_schema`]).
+#[inline]
+pub fn root_json_schema<T: ToJsonSchema + ?Sized>() -> ReverseCodeGenResult {
+    super::root_schema_for::<T>().map(super::GeneratedSchema::into_schema)
+}
+
+/// The root document of the named type `schema_id` (preferred `$defs` key `name`, `$id`
+/// `resource_id` when it is a schema resource), whose body `body` builds.
+///
+/// # Errors
+///
+/// The errors `generator` finds (see [`SchemaGenerator::into_named_root_schema`]).
+#[inline]
+pub fn named_root(
+    generator: SchemaGenerator,
+    schema_id: &str,
+    name: impl DefinitionName,
+    resource_id: Option<&str>,
+    body: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> super::GeneratedSchemaResult {
+    match resource_id {
+        Some(id) => generator.into_resource_root_schema(schema_id, name, id, body),
+        None => generator.into_named_root_schema(schema_id, name, body),
+    }
+}
+
+/// The schema of the named type [`named_root`] describes as part of another: a `$ref` to its
+/// definition.
+#[inline]
+pub fn named_schema(
+    generator: &mut SchemaGenerator,
+    schema_id: &str,
+    name: impl DefinitionName,
+    resource_id: Option<&str>,
+    body: impl Fn(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    match resource_id {
+        Some(id) => generator.derived_resource_subschema(schema_id, name, id, body),
+        None => generator.named_subschema(schema_id, name, body),
+    }
+}
+
+/// The schema serde reads the named type `schema_id` as under `#[serde(flatten)]`: `flattened`
+/// written in place, without `$id` (see [`SchemaGenerator::inline_named`]; `with` is the type's
+/// `json_schema_with`).
+#[inline]
+pub fn named_flattened(
+    generator: &mut SchemaGenerator,
+    schema_id: &str,
+    name: impl DefinitionName,
+    flattened: impl FnOnce(&mut SchemaGenerator) -> JsonSchema,
+    with: impl FnOnce(&mut SchemaGenerator) -> JsonSchema,
+) -> JsonSchema {
+    let schema: JsonSchema = generator.inline_named(schema_id, name, flattened, with);
+    JsonSchema { id: None, ..schema }
+}
+
 /// An adjacently tagged variant's branch: `{tag: name, content: payload}`, the content
 /// absent or `null` for a unit variant, absent or the payload for a newtype variant whose field
 /// reads an absent value, and no other key when the enum denies unknown keys.
@@ -3926,8 +4403,8 @@ fn adjacent_branch(
 mod tests {
     use super::{
         DefaultLiteral, EnumValue, FieldSpec, FirstOnlyKeys, FlattenSpec, FlattenedKeys, KeyWalk,
-        NumberLiteral, ObjectSpec, Positional, VariantClosure, VariantKeys, VariantReads,
-        VariantShape, any_variant_key, buffered_external_payload, doc_description,
+        KeysRef, NumberLiteral, ObjectSpec, Positional, SchemaRef, VariantClosure, VariantKeys,
+        VariantReads, VariantShape, any_variant_key, buffered_external_payload, doc_description,
         enum_flattened_keys, generic_name, is_presence_check, keys_matching, no_keys,
         no_keys_of_an_option, object_flattened_keys, object_properties, object_schema,
         positional_schema, unit_schema, unit_struct_schema, value_enum_keywords,
@@ -4086,7 +4563,7 @@ mod tests {
     const PLAIN: FieldSpec = FieldSpec {
         key: "k",
         aliases: &[],
-        schema: base_schema,
+        schema: SchemaRef::Static(base_schema),
         required: false,
         positional: Positional {
             stripped_option: false,
@@ -4400,8 +4877,8 @@ mod tests {
         let expected: JsonSchema = open_object(&mut SchemaGenerator::default());
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
-            schema: closed_object,
-            keys: no_keys,
+            schema: SchemaRef::Static(closed_object),
+            keys: KeysRef::Static(no_keys),
         }]);
         assert_eq!(expected, actual);
     }
@@ -4411,8 +4888,8 @@ mod tests {
         let expected: JsonSchema = open_object(&mut SchemaGenerator::default());
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
-            schema: open_object,
-            keys: no_keys,
+            schema: SchemaRef::Static(open_object),
+            keys: KeysRef::Static(no_keys),
         }]);
         assert_eq!(expected, actual);
     }
@@ -4431,8 +4908,8 @@ mod tests {
         };
         let actual: JsonSchema = flattened(&[FlattenSpec {
             field: "f",
-            schema: closed_object,
-            keys: no_keys_of_an_option,
+            schema: SchemaRef::Static(closed_object),
+            keys: KeysRef::Static(no_keys_of_an_option),
         }]);
         assert_eq!(expected, actual);
     }
@@ -4453,13 +4930,13 @@ mod tests {
         let actual: JsonSchema = flattened(&[
             FlattenSpec {
                 field: "f",
-                schema: string_map,
-                keys: no_keys,
+                schema: SchemaRef::Static(string_map),
+                keys: KeysRef::Static(no_keys),
             },
             FlattenSpec {
                 field: "f",
-                schema: integer_map,
-                keys: no_keys,
+                schema: SchemaRef::Static(integer_map),
+                keys: KeysRef::Static(no_keys),
             },
         ]);
         assert_eq!(expected, actual);
@@ -4530,8 +5007,8 @@ mod tests {
 
     const FIRST_OF_A_OR_B: &[FlattenSpec] = &[FlattenSpec {
         field: "f",
-        schema: a_or_b,
-        keys: first_of_a_or_b,
+        schema: SchemaRef::Static(a_or_b),
+        keys: KeysRef::Static(first_of_a_or_b),
     }];
 
     /// A closed object holding only `key`, of type string, described by `description`.
@@ -4730,13 +5207,13 @@ mod tests {
         const FLATTENS: &[FlattenSpec] = &[
             FlattenSpec {
                 field: "f",
-                schema: a_or_b,
-                keys: first_of_a_or_b,
+                schema: SchemaRef::Static(a_or_b),
+                keys: KeysRef::Static(first_of_a_or_b),
             },
             FlattenSpec {
                 field: "f",
-                schema: closed_object,
-                keys: no_keys,
+                schema: SchemaRef::Static(closed_object),
+                keys: KeysRef::Static(no_keys),
             },
         ];
         let expected: Vec<crate::reverse_code_gen::ReverseCodeGenError> = vec![
@@ -4761,8 +5238,8 @@ mod tests {
 
     const FIRST_OF_A_OR_B_AS_E: &[FlattenSpec] = &[FlattenSpec {
         field: "e",
-        schema: a_or_b,
-        keys: first_of_a_or_b,
+        schema: SchemaRef::Static(a_or_b),
+        keys: KeysRef::Static(first_of_a_or_b),
     }];
 
     /// The keys of [`P_SPEC`].
@@ -4776,8 +5253,8 @@ mod tests {
         fields: &[],
         flattens: &[FlattenSpec {
             field: "p",
-            schema: a_or_b,
-            keys: p_keys,
+            schema: SchemaRef::Static(a_or_b),
+            keys: KeysRef::Static(p_keys),
         }],
         denies: false,
     };
@@ -4789,13 +5266,13 @@ mod tests {
         flattens: &[
             FlattenSpec {
                 field: "next",
-                schema: a_or_b,
-                keys: optional_c_keys,
+                schema: SchemaRef::Static(a_or_b),
+                keys: KeysRef::Static(optional_c_keys),
             },
             FlattenSpec {
                 field: "e",
-                schema: a_or_b,
-                keys: first_of_a_or_b,
+                schema: SchemaRef::Static(a_or_b),
+                keys: KeysRef::Static(first_of_a_or_b),
             },
         ],
         denies: false,
@@ -4866,13 +5343,13 @@ mod tests {
         const FLATTENS: &[FlattenSpec] = &[
             FlattenSpec {
                 field: "q",
-                schema: a_or_b,
-                keys: q_keys,
+                schema: SchemaRef::Static(a_or_b),
+                keys: KeysRef::Static(q_keys),
             },
             FlattenSpec {
                 field: "f",
-                schema: closed_object,
-                keys: no_keys,
+                schema: SchemaRef::Static(closed_object),
+                keys: KeysRef::Static(no_keys),
             },
         ];
         fn q_keys(visiting: &mut KeyWalk) -> FlattenedKeys {
@@ -4902,7 +5379,7 @@ mod tests {
         VariantKeys {
             variant: "N",
             tag: None,
-            reads: VariantReads::Newtype(p_keys),
+            reads: VariantReads::Newtype(KeysRef::Static(p_keys)),
         },
         VariantKeys {
             variant: "W",
@@ -4912,7 +5389,7 @@ mod tests {
         VariantKeys {
             variant: "R",
             tag: None,
-            reads: VariantReads::Newtype(e_keys),
+            reads: VariantReads::Newtype(KeysRef::Static(e_keys)),
         },
     ];
 
@@ -4952,9 +5429,9 @@ mod tests {
         const VARIANTS: &[VariantKeys] = &[VariantKeys {
             variant: "A",
             tag: None,
-            reads: VariantReads::Newtype(counted),
+            reads: VariantReads::Newtype(KeysRef::Static(counted)),
         }];
-        let closures: [VariantClosure; 1] = [VariantClosure::Newtype(counted)];
+        let closures: [VariantClosure; 1] = [VariantClosure::Newtype(KeysRef::Static(counted))];
         let keys: FlattenedKeys =
             enum_flattened_keys(&mut KeyWalk::default(), "E", VARIANTS, &closures);
         let expected: (bool, usize) = (true, 1);
@@ -4969,7 +5446,7 @@ mod tests {
         const VARIANTS: &[VariantKeys] = &[VariantKeys {
             variant: "N",
             tag: None,
-            reads: VariantReads::Newtype(first_of_a_or_b),
+            reads: VariantReads::Newtype(KeysRef::Static(first_of_a_or_b)),
         }];
         let expected: FlattenedKeys = FlattenedKeys::NONE;
         let actual: FlattenedKeys =
@@ -4984,10 +5461,10 @@ mod tests {
     };
 
     /// An integer field `key`, with no attributes.
-    const fn integer_field(key: &'static str) -> FieldSpec {
+    const fn integer_field(key: &'static str) -> FieldSpec<'static> {
         FieldSpec {
             key,
-            schema: integer_schema,
+            schema: SchemaRef::Static(integer_schema),
             ..PLAIN
         }
     }
@@ -5132,8 +5609,8 @@ mod tests {
         let actual: JsonSchema = buffered_external_payload(
             expected.clone(),
             VariantShape::Newtype {
-                schema: integer_schema,
-                flattened: integer_schema,
+                schema: SchemaRef::Static(integer_schema),
+                flattened: SchemaRef::Static(integer_schema),
                 reads_absent: false,
             },
             TargetDialect::Draft202012,

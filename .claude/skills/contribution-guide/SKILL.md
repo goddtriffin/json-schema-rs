@@ -12,7 +12,7 @@ This skill is **how to contribute**: the implementation workflow and resources. 
 The json-schema-rs crate provides **three tools**:
 
 1. **JSON Schema → Rust struct** (codegen): generate Rust types from a JSON Schema.
-2. **Rust struct → JSON Schema** (reverse codegen): generate a JSON Schema from Rust types.
+2. **Rust struct → JSON Schema** (reverse codegen): generate a JSON Schema from Rust types, either compiled (`#[derive(ToJsonSchema)]`) or read as text (`from_rust`: the CLI's `generate json-schema` and the playground). Both use one reader, `json_schema_rs_reverse_core`, and one set of `derive_support` functions; see DESIGN.md, *Schema from Rust source*.
 3. **JSON Schema validator**: two inputs—JSON Schema definition and JSON instance—output validation result.
 
 **For every feature we develop, update, or fix, implement it for each of these three tools** where the feature applies (some features may apply to only one or two tools).
@@ -62,7 +62,7 @@ Follow these steps for **every** new JSON Schema feature and for **every** updat
 2. **DESIGN.md:** Record the decisions, the draft differences that shape the code, and any divergence from the spec, each linked to its spec section.
 3. **Dialect and settings:** If spec versions handle the feature differently, put the difference in the **`Dialect`** (`json_schema/dialect.rs`): a keyword in each draft's keyword table (with its subschema position), and a behaviour as a flag with each draft's default in `Dialect::for_spec_version`. Code reads `schema.dialect()`; never branch on `SpecVersion`. When the flag gets its first consumer, add its per-flag override to `JsonSchemaSettings` (an `Option`, `None` = follow the draft; an enum when the setting is a choice of modes) and apply it in `resolve_dialect`. A shape difference the model cannot hold (draft 4's boolean `exclusiveMinimum`) is normalised once at parse time; one it can hold stays as written, and its readers follow the dialect (draft-4 `id`, read through the id keyword). See DESIGN.md, *Drafts, dialects and vocabularies*.
 4. **Default = latest spec:** With no `$schema` and no settings, the dialect is Draft 2020-12 (the latest we support); `JsonSchemaSettings::default()` pins nothing and follows each document's `$schema`.
-5. **All tools:** Implement or update the feature for **every applicable tool**: JSON Schema → Rust codegen (and all frontends: library golden, CLI, generated Rust build + deserialize, macro), and the **validator**. Add tests for each.
+5. **All tools:** Implement or update the feature for **every applicable tool**: JSON Schema → Rust codegen (and all frontends: library golden, CLI, generated Rust build + deserialize, macro), and the **validator**. Add tests for each. A derive attribute or a newly mapped type goes in the shared reader or the kernels, so `from_rust` gets it too; a new third-party type also needs its entry in `from_rust/table.rs`. `make test_reverse_equivalence` checks that both paths give the same schema.
 
 **Checklist** (copy when starting a new feature or verification):
 

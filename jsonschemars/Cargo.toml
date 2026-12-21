@@ -9,7 +9,7 @@ repository.workspace = true
 # A binary crate has no docs.rs page; its documentation is the README's CLI section.
 documentation = "https://github.com/goddtriffin/json-schema-rs#cli"
 homepage.workspace = true
-description = "Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema, and bundle, dereference or canonicalize schemas."
+description = "Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema or a schema from Rust source, and bundle, dereference or canonicalize schemas."
 license.workspace = true
 keywords = ["json-schema", "jsonschema", "validator", "codegen", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -36,12 +36,15 @@ arbitrary-precision = ["json-schema-rs/arbitrary-precision"]
 
 [dependencies]
 clap.workspace = true
-# `generate rust` runs the library's codegen (a default feature, named so it stays on).
-json-schema-rs = { workspace = true, features = ["codegen"] }
+# `generate rust` runs the library's codegen (a default feature, named so it stays on);
+# `generate json-schema` runs `from-rust`.
+json-schema-rs = { workspace = true, features = ["codegen", "from-rust"] }
 reqwest = { workspace = true, optional = true, features = ["blocking"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
+# The carets under a diagnostic line up with wide characters (CJK, emoji).
+unicode-width.workspace = true
 
 [dev-dependencies]
 syn = { workspace = true, features = ["full"] }

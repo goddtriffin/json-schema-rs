@@ -4521,7 +4521,9 @@ Decisions:
 - **`ArrayString<CAP>`** limits UTF-8 bytes; `maxLength` counts characters, so the schema rejects only what
   serde rejects but takes some strings over `CAP` bytes. `ArrayString<3>` with "ééé" (6 bytes) is
   accepted by the schema and rejected by serde; a test pins it.
-- **The CLI** does no reverse codegen, so it has none of these features.
+- **The CLI** needs none of these features: `generate json-schema` reads source text, and
+  [`from_rust`](#schema-from-rust-source-from_rust) knows every one of these types whether or not its feature
+  is on.
 - **Map keys** come from the `ToJsonSchemaKey` trait, which says which property names serde reads as the key
   type (`KeyNames`). `String`, `Box<str>`, `Cow<str>`, `Rc<str>` and `Arc<str>` read any name, so the map
   is `additionalProperties: V`. The integers read a JSON integer in their range (no `+`, no leading zero, no
@@ -4948,6 +4950,111 @@ generics and where clause.
 - **`from`/`try_from` sources are keyed by `type_name`**, not `TypeId`, so a source type with a lifetime
   (which `TypeId` cannot take, as it needs `'static`) works.
 
+### Schema from Rust source (`from_rust`)
+
+`reverse_code_gen::from_rust::rust_to_json_schema` (feature `from-rust`, off by default) builds the schema
+of a type from the text of one Rust file, without compiling it: the playground's and the CLI's reverse
+codegen. Its output equals what `#[derive(ToJsonSchema)]` gives for the same source, byte for byte, in every
+dialect and setting.
+
+- **One reader, one set of specs.** The file is scanned once (`json_schema_rs_reverse_core::source`), each
+  derived type is read by the derive's own `read_model`, and the schema is built by the same
+  `derive_support` functions the derive's expansion calls. Only the step the compiler does for the derive,
+  naming the type behind each path, is new: `from_rust` resolves the file's items, modules, `use`s,
+  aliases, generic parameters and `Self`, then a table of the types the library implements. No second
+  description of the attributes or the serde contract exists to drift.
+  The two front ends each map a body kind to the `derive_support` function that builds it: the derive emits
+  the call, so a program links only the functions its own types use, and `from_rust` makes it. One shared
+  dispatch over a body enum costs the derive more (4% more `cargo check` instructions and 1.3% more
+  expansion on the benchmark's models, and a larger binary), so the mapping stays in both. Every rule about
+  which shape applies (a value enum's tagged form, say) is in the shared model. `make
+  test_reverse_equivalence` guards that mapping: it also builds every root the macro's tests derive from its
+  file's text, and any difference fails. A type that a `macro_rules!` body writes is checked from the tokens
+  the derive received, put at the macro's call.
+- **The table is the impls.** std types are described by their compiled `ToJsonSchema` impls themselves
+  (`LeafVTable`), so they cannot differ. A third-party type's crate may be left out of the build, so its
+  entry is built from the same kernels its impl uses, and a parity test compares each entry with the real
+  impl in the all-features build. A third-party type is known whether or not its feature is on, since the
+  file being read is not built with this crate's features.
+- **Identity as the compiler would print it.** A type's `schema_id` is the derive's: `module_path::Name`,
+  with `RustSource::module_path` standing in for `module_path!()`, and for a generic type the
+  `type_name` the instantiation would have (defaulted trailing arguments left out, lifetimes `'_`, a
+  reference's lifetime dropped). Arguments that never reach a schema (a hasher, a `PhantomData` marker)
+  keep their written text: only `generic_name`, which cuts every path to its last segment, reads it.
+- **What only a compiler sees is a diagnostic, not a guess.** Each problem is a `SourceDiagnostic`
+  with its kind, what is wrong, why in plain words, and the exact span (none for a problem that is in no
+  one place: the root option, or a limit a chain of types crosses): `Syntax`, `Encoding`,
+  `UnknownType` (another file or crate), `NoDerive`, `HandWrittenImpl`, `SchemaFunction`
+  (`schema_with`, reported at its attribute), `Macro`, `TraitDependent` (associated types, `dyn`, `impl`,
+  function pointers), `ConstExpr` (a const length or argument other than a literal or a named literal
+  const), `GenericRoot` and `RecursionLimit`. A problem is reported only when the root reaches it, and
+  a generic argument's problem only when a schema reads that argument.
+- **A bare name is one the file declares or imports, or the std prelude's.** A std or third-party type
+  needs its `use`, as in Rust: without one, or when a glob of another file may give the name, the type it
+  would be taken for may not be the one the build uses. The diagnostic names the glob, or the `use` to add.
+- **A glob gives what a path import gives, and only what its module lets the importer see.** One table
+  (`table::homes`) says where each mapped type lives, and both a `use` path and a glob read it, so
+  `use chrono::*;` finds `DateTime` exactly when `use chrono::DateTime;` would. A glob gives a name only if
+  the importer can see it there (`pub`, `pub(crate)`, `pub(super)`, or private in an ancestor), as rustc
+  checks; path segments are not checked, as `use a::b::C` needs `b` to be visible only for rustc's own
+  error, which the build reports anyway. Rejected: a second list of what each glob gives (it drifted from
+  the path list).
+- **Globs that import each other are one group.** Scopes linked by globs form a graph; its cycles (`use
+  super::*;` in a child whose parent globs the child) are found once (Tarjan's algorithm, iterative) and
+  each cycle is looked up as one group, with its members' declarations indexed by name. A lookup that
+  meets itself through a cycle is "not found yet", never cached as missing, so the order in which names
+  are asked never changes the answer. Each name costs work in proportion to the groups and globs it may
+  pass, once per file, and a test counts that work at two sizes. Rejected: a breadth-first walk per name
+  with a work cap, which reported a "too many `use`s" that was not there, and cached a name half-looked-up
+  as missing.
+- **`cfg` is read with nothing set**, on every item, `use`, module, field and variant: the text alone does not
+  say what a build sets, and one fixed reading is predictable (`cfg(feature = "a")` is off, `cfg(not(..))`
+  of it on). A `cfg_attr` that is off is dropped the same way, but the schema may then differ from the
+  build's in a way nothing shows, so one that holds `serde` or `json_schema` attributes is a warning
+  (`FromRust::warnings`), and one that holds the derive of a type the root needs is the error's reason.
+- **Bounded, whatever the text.** The text is anyone's, so nothing in it may overflow the stack, hang or take
+  all memory; each bound ends in `RecursionLimit`. The scan measures every item's nesting without recursion
+  before `syn`, whose parsers recurse, sees it; one pass over the bytes first clears the files that surely
+  nest little, so an ordinary file does not pay for the walk of its tokens. Names are looked up in an index of each scope, globs
+  through their groups (below), and what an import gives is kept, so a lookup costs at most the file's
+  globs. Aliases, generic instantiations (polymorphic recursion such as `A<T>` holding
+  `A<Vec<T>>`), the types one written type expands to, and type names each have a limit; instantiations
+  are a work queue, not recursion. A type without parameters counts toward none of them.
+  The derive has none of these limits, its attribute strings (`with`, `from`, `bound`) included: its input is
+  the author's own program, which rustc reads first, and a type that compiles must keep its schema.
+- **The generator's nesting is bounded here, not in the generator.** A definition's body is built inside the
+  one that first uses it, so a chain of types takes stack for each. The compiled derive does the same, on
+  types a program's author wrote. `from_rust` builds on the caller's stack up to a nesting every main thread
+  holds, and past it starts again on a thread with the stack its limit needs, so ordinary files pay for no
+  thread; WebAssembly has no threads, so there the limit is what its stack has left, and the playground links
+  a bigger stack than the default. A type written in place at every use (`inline_subschemas`, `flatten`) can
+  double at each step, and a closed type below several flattened ones has a copy for each set of keys they
+  hide, so the schemas of copies are counted too, as written: a body that became a `$ref` counts as one.
+  Their bound is memory (512 MiB of schemas, `COPIES_MIB`), not a count picked by hand, so a moderate
+  schema whose shared types are each written in place many times still generates. A chain too deep
+  names the innermost type of the file at the level that crosses the limit, not a std wrapper.
+- **What a deep item needs is read; the rest by name.** An item nested past the limit that does not
+  derive `ToJsonSchema` is read only for its `cfg`, visibility, keyword and name: a type that uses it
+  gets `NoDerive`, as for any type that does not derive, and a file that does not use it is not
+  rejected for it. Binary operators (`a + b`) do not nest, so four after an operand count as one level;
+  unary ones (`- - - 1`) nest in `syn`'s parser and count one each.
+- **A chain of aliases expands innermost first.** `type A0 = A1; .. type A999 = u8;` is a chain without
+  nesting, so each plain alias is expanded once, from the end, before the one that names it; the chain
+  costs no depth. An alias cycle is still expanded level by level, to the nesting limit.
+- **One rule and one wording for both front ends.** `FromRustError::shown` keeps the diagnostics to
+  show: after a syntax error, not a missing name, a type that does not derive or a constant that is not
+  known, since the item the syntax error hides may be the one that has it. `FromRust::into_schema` words
+  the generator's errors (``the schema of `A` cannot be written: ..``, with help where there is a next
+  step). The CLI and the playground both use them, so they never disagree on what failed.
+- **Strings the specs need as `&'static str`** (keys, aliases, tags, ids) are interned: one leak per
+  distinct string, so a long session (the playground) grows only with the distinct names it has seen. A
+  process that reads text from strangers without end grows with it; the function's documentation says so.
+- **The reader parses each attribute once per call.** `read_model` asks for the same `#[serde]` list and
+  `#[json_schema]` attribute many times (a container's once per variant, a field's once per key it
+  reads); a cache keyed by the attribute's address, emptied when the call starts and ends, holds each
+  parse. It is a pure function of the attribute, so the derive's output and errors do not change, and it
+  makes the derive's expansion faster too.
+
 ### Cost of the finishing passes
 
 Correctness outranks speed (AGENTS.md, *Priorities, in order*), and schema generation and forward codegen pay
@@ -4976,6 +5083,7 @@ shape, so `n` standalones cost linear time, not a comparison with each one inlin
 | Crate | Role |
 |---|---|
 | `json_schema_rs` | The library: model, registry, validator, codegen (the default `codegen` feature), schema generation |
+| `json_schema_rs_reverse_core` | The derive's reader: a Rust type and its `serde` / `json_schema` attributes read into a model of its schema (`syn` and `proc-macro2` only). Its `source` feature adds the scanner that finds the types in a file's text |
 | `json_schema_rs_macro` | Proc macros: `json_schema_to_rust!` (the default `codegen` feature), `#[derive(ToJsonSchema)]` and the `Deserialize` derive generated code uses |
 | `jsonschemars` | The CLI |
 | `json_schema_rs_benchmark`, `json_schema_rs_differential` | Harnesses, not published ([Testing](#testing)) |
@@ -4993,8 +5101,8 @@ validator and the derives, not codegen. With `codegen` the macro crate depends o
 `json_schema_to_rust!` runs codegen while compiling, so Cargo builds the macro after the whole library and a
 consumer waits for both in series. Without it the macro crate does not depend on the library at all and the two
 build in parallel; the library also drops `heck` and its codegen modules. The derives need only `RenameRule`
-from the library while expanding, so the macro crate keeps its own copy (`rename_rule.rs`), and a test with
-`codegen` on checks that both give the same names. The cut is a feature, not a separate derive crate: a
+from the library while expanding, so the reverse core keeps its own copy (`rename_rule.rs`), and a test in the
+macro crate with `codegen` on checks that both give the same names. The cut is a feature, not a separate derive crate: a
 proc-macro crate cannot re-export another's macros, so a third crate would change the paths users and
 generated code write (`json_schema_rs_macro::Deserialize`). `codegen` is on by default so `cargo add` still
 gives everything. The macro crate's features that forward to the library (`uuid`, `chrono`, ...) are weak
@@ -5003,16 +5111,23 @@ output. `jsonschemars` and the playground name `codegen` on their dependency, so
 features unify. Cargo unifies features across a build, so if anything in a build enables `codegen`, the
 consumer waits for it again: that costs build time, never correctness.
 
+**`#[derive(ToJsonSchema)]` is a reader and an emitter.** `json_schema_rs_reverse_core` reads the type and its
+attributes into a `TypeModel` (every check and error, at the spans the user wrote); the macro crate emits the impls
+from it. The reader writes no tokens and the emitter reads no attribute, so the library's
+[`from_rust`](#schema-from-rust-source-from_rust) (the CLI and the playground) shares the reader without the macro. It depends only on `syn` and `proc-macro2`, so the derive
+still compiles alongside the library.
+
 **This workspace's crates require each other at the exact version** (`version = "=x.y.z"` in the root
 `Cargo.toml`), as `serde` requires `serde_derive`. The macros' expansions name the library's `#[doc(hidden)]`
 items (`derive_support` struct literals among them), which change in patch releases, so a macro compiles only
 against the library release it came from. A caret requirement would let a lockfile pair a newer macro with an
-older library and fail to compile. The library depends on none of the others, so crates.io takes them in
-dependency order: library, macro, CLI. A project that depends on both always resolves one version of each, the
-same one; a lockfile or requirement that holds the library at another version fails in resolution, with Cargo
-naming both requirements, rather than in the macro's expansion. Without `codegen` the macro crate does not
-depend on the library, so Cargo cannot enforce the pair, and the README tells such crates to require both at
-`=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
+older library and fail to compile. The library depends only on the reverse core (the
+optional `from-rust` feature), so crates.io takes them in
+dependency order: reverse core, library, macro, CLI. A project that depends on both always resolves one
+version of each, the same one; a lockfile or requirement that holds the library at another version fails in
+resolution, with Cargo naming both requirements, rather than in the macro's expansion. Without `codegen` the
+macro crate does not depend on the library, so Cargo cannot enforce the pair, and the README tells such crates
+to require both at `=x.y.z`. Each derive therefore appends `const _: () = json_schema_rs::__check_macro_version("x.y.z",
 "<message>");` with its own version and a message the macro builds, since only the macro knows its version: a
 mismatch is one compile error that names the macro's version, the library version it needs and the fix (pin
 both with `=`), instead of errors about missing `#[doc(hidden)]` items. Publish order is
@@ -5097,7 +5212,7 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the
 playground's core. The validator playground is at `/playground/validate`; `/playground` redirects there with
 a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`, and the reverse codegen
-examples (Rust in, schema out) are at `/playground/reverse-codegen`.
+playground (Rust in, schema out) is at `/playground/reverse-codegen`.
 
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
@@ -5138,8 +5253,8 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   or waits at load), and at typical schema sizes it types as fast as CodeMirror 6, which wins only on
   documents of hundreds of kilobytes.
 - **The codegen playground is the same core and the same page machinery.** The core's app holds one tool,
-  picked by the boot (`"tool": "codegen"`), so both playgrounds share one wasm file (one download, cached
-  across both pages) and one worker, session, editor, layout and share-link format. It calls the library's
+  picked by the boot (`"tool": "codegen"`), so the validator and codegen pages share one wasm file (one download, cached
+  across both) and one worker, session, editor, layout and share-link format. It calls the library's
   own `generate_rust`, so the page shows the code the library generates, with the visitor's settings. Each
   schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
   CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
@@ -5150,22 +5265,37 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
   script. Share links use the same `#v1=` fragment and the same Sentry scrub, which runs on every page.
-- **Reverse codegen is shown with fixed examples, not a playground.** `#[derive(ToJsonSchema)]` runs when
-  Rust compiles, and compiling a visitor's Rust in the browser is out of reach, so the page shows six
-  examples that cover the derive's range (a documented struct; unit, internally and adjacently tagged enums;
-  `Option`, `Nullable` and serde defaults; nested and recursive types; validation attributes; maps, sets,
-  `serde_json::Value` and the `chrono` and `uuid` types). Each is a Rust file in
-  `json_schema_rs_website/reverse/`, and its schemas in all seven target dialects are in the JSON file beside
-  it, read when the server compiles. `tests/reverse_examples.rs` compiles every example with the real derive
-  and fails when a schema file differs from what `SchemaGenerator` writes for it
-  (`make update_reverse_examples` rewrites them), so the page never shows a hand-written schema; the
-  `collections` example is checked in the builds with the website's `chrono` and `uuid` features, which
-  `make test` runs. The server renders every example in every dialect, highlighted (the Rust by the codegen
-  tokenizer, the JSON by a small JSON tokenizer in the core), and the page's script only shows the picked
-  pair: no wasm, no worker. "Open in the validator" carries the shown schema over in a `#v1=` share link;
-  it is hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents.
-  The header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside
-  the GitHub and maintainer icons.
+- **The reverse codegen playground reads Rust as text.** `#[derive(ToJsonSchema)]` runs when Rust compiles,
+  and compiling a visitor's Rust in the browser is out of reach, so the page runs the library's
+  `rust_to_json_schema` (feature `from-rust`): it parses the source with `syn` and lowers the derived types
+  through the derive's own model, so it writes the schema the derive would, live on every keystroke, through
+  the same session, editor, layout and `#v1=` share links as the codegen page (boot `"tool": "reverse"`).
+  What it cannot read (a macro, a hand-written impl, a type from another crate, a syntax error) is reported,
+  each problem saying what and why with a hint, and its exact span underlined in the editor (a layer behind
+  the textarea; the location button selects it); after a syntax error only syntax errors are listed, and
+  past a cap a count stands for the rest. A problem that is in no place of the source (no type derives
+  `ToJsonSchema`) has no location button. The last schema generated stays below the problems, dimmed and
+  labelled as the earlier source's, so typing through a half-written line does not blank the output. The
+  worker sends a schema to the page once, and the page builds the share link when it is asked for, so
+  neither costs a keystroke. The first derived type is the root unless the source names one (`type Root = ..;`) or
+  the visitor picks one; the page offers the target dialect and inlining definitions. The page has its
+  own wasm (`reverse-worker.ts`). The playground crate's `schema` feature holds the validator and codegen
+  tools and `reverse` holds this one; each wasm is built with one of them and the server with both. So the
+  other pages do not download `syn`, and this one does not download the validator and Rust codegen. It is built at opt-level `s`, not `z`: it runs on every keystroke, and `s` takes about
+  a fifth less time than `z` (the largest example's p95 is about 1 ms in the browser) for about 0.13 MB more
+  gzipped download, on that page only. Level 3 is about 20% faster again but 0.4 MB larger. Six examples cover the derive's range (a documented struct; unit, internally and
+  adjacently tagged enums; `Option`, `Nullable` and serde defaults; nested and recursive types; validation
+  attributes; maps, sets, `serde_json::Value` and the `chrono` and `uuid` types), each a Rust file in
+  `json_schema_rs_website/reverse/` with its schemas in all seven target dialects in the JSON file beside it.
+  `tests/reverse_examples.rs` compiles every example with the real derive and fails when a schema file
+  differs from what `SchemaGenerator` writes (`make update_reverse_examples` rewrites them), and fails when
+  the page's reader gives anything else for the unedited example, so the reader and the derive cannot drift
+  apart on what the page shows first; the `collections` example's derive check runs in the builds with the
+  website's `chrono` and `uuid` features, which `make test` runs. "Validate" carries the schema (and the
+  example's valid instance, while the example is unedited) to the validator in a `#v1=` share link; it is
+  hidden for the `OpenAPI` dialects, whose schema objects the validator does not take as documents. The
+  header names the page "Reverse codegen", shortened to "Reverse" on phones so three tabs fit beside the
+  GitHub and maintainer icons.
 - **The home page sells with the real thing.** Its small playground is the validator playground's core
   behind the same session module (`lib/validator.ts`), with one schema and one instance and no settings; the
   server renders the example already validated, as on the full page. Its boxes have fixed heights, so
@@ -5193,6 +5323,27 @@ examples (Rust in, schema out) are at `/playground/reverse-codegen`.
   camera, microphone, geolocation, payment and USB). The site keeps every default: it is never framed, and it
   uses only file reading, drag and drop, a module worker with wasm, and clipboard writes, which none restrict.
 
+### CLI memory
+
+Most of a short `jsonschemars` run's peak memory is the binary itself: Linux maps file pages in 64 KB windows
+around each first touch, so a run pays for every window its code touches, not for the code it runs. Codegen
+runs functions on about 2.8 MB of pages spread over the whole text, so code it never runs costs memory wherever
+it sits between code it does.
+
+- **Code is linked in groups by who runs it.** `jsonschemars/cold_code.ld`, passed by `jsonschemars/build.rs`, puts
+  ahead of the shared code: what most commands never run (backtraces, YAML, schema generation with `syn`), what only
+  codegen runs, what only validation runs, and what few inputs reach. Otherwise rustc orders a crate's functions by
+  definition and shared generics by name, which interleaves them all, and the Rust-source reader and the schema
+  generator raise every other command's peak by 15 to 17%. Grouping the rare code alone leaves `cargo install`
+  builds 1 to 4% higher, from the relocations and generics that code adds; the other groups win that back.
+- **A linker script in a build script**, because it reaches `cargo install` (a profile or a `.cargo/config.toml` in
+  this workspace does not) and the generic functions of `syn` and the standard library (an attribute cannot).
+  It only moves functions: the code in them is the same.
+- **Optimized Linux builds only, and only where the linker takes the script.** mold and gold do not, and either can be
+  the system's `ld` with nothing in the build's settings naming it. So the build script first links an empty program
+  with the same compiler, target, linker, flags and script, and leaves the script out if that fails. Anywhere else,
+  or with `JSONSCHEMARS_NO_LINKER_SCRIPT=1`, the binary links as usual and only uses more memory.
+
 ### Release
 
 A `v*` tag runs `.github/workflows/release.yml`, which [dist](https://github.com/axodotdev/cargo-dist) generates
@@ -5214,7 +5365,7 @@ from `dist-workspace.toml`; `make release VERSION=x.y.z` makes the tag (`make he
   check, so `make release_generate` patches them into what dist generates (`scripts/release_generate.sh`, which fails
   if dist's text changes), `allow-dirty = ["ci"]` lets dist accept the patched file, and `make test` fails if a
   `uses:` is unpinned or `release.yml` loses a patch (`scripts/check_workflows.sh`).
-- **Publishing reruns cleanly.** `publish-crates.yml` publishes the three crates one at a time and skips any
+- **Publishing reruns cleanly.** `publish-crates.yml` publishes the four crates one at a time, in dependency order, and skips any
   version crates.io already has, so a rerun after a partial failure finishes the rest.
 - **A channel that needs a manual first version is skipped until it has one.** npm trusted publishing can be set up
   only on a package that exists, and winget-pkgs takes a new package only by hand. `publish-npm.yml` publishes

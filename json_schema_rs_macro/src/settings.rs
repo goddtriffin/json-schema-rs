@@ -1,6 +1,5 @@
 //! The settings arguments of `json_schema_to_rust!`. Their syntax: the crate docs.
 
-use crate::derive::one_of;
 use json_schema_rs::{
     CodeGenSettings, ContentMode, CrateSpec, DedupeMode, Discriminators, ExclusiveBounds,
     FormatMode, FormatTypes, InputFormat, IntegerSemantics, JsonSchemaSettings, MapType,
@@ -8,6 +7,7 @@ use json_schema_rs::{
     SpecVersion, TypeConversion, TypePatch, UniqueItemsType, UnknownCrates, UnknownFormats,
     UnknownProperties, UnknownSchemaUri, Visibility,
 };
+use json_schema_rs_reverse_core::reader::one_of;
 use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};

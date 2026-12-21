@@ -18,8 +18,15 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [features]
+default = ["schema"]
+# The playgrounds that take schema documents: the validator and codegen. Without it the app holds only
+# the reverse playground, so the reverse page's wasm leaves out the validator and the code generator.
+schema = []
 # The wasm-bindgen `Core` class the page's module worker loads (`export_wasm_core!`).
 wasm = ["toddstack-frontend-engine/wasm", "dep:wasm-bindgen", "dep:js-sys"]
+# The reverse codegen playground (Rust source in, JSON Schema out): the source scanner and syn,
+# built into its own wasm so the validator and codegen pages do not download them.
+reverse = ["json-schema-rs/from-rust"]
 
 [dependencies]
 # The playground generates Rust from the schema (a default feature, named so it stays on).

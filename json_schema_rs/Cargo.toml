@@ -66,6 +66,13 @@ rust_decimal = ["dep:rust_decimal"]
 smallvec = ["dep:smallvec"]
 smol_str = ["dep:smol_str"]
 url = ["dep:url"]
+# `reverse_code_gen::from_rust`: a JSON Schema from Rust source text, through the specs the
+# `ToJsonSchema` derive emits (the reverse playground and `jsonschemars generate json-schema`).
+# Off by default: it adds `syn` and the derive's reader.
+from-rust = ["dep:json-schema-rs-reverse-core", "dep:syn", "dep:proc-macro2", "dep:quote"]
+# Internal, with no stability: for this repository's tests only. `derive_support::equivalence`, which the `ToJsonSchema` derive calls under the macro
+# crate's `source-equivalence` feature to check every derived root against `from_rust`.
+source-equivalence = ["from-rust"]
 
 [dependencies]
 arrayvec = { workspace = true, optional = true }
@@ -78,11 +85,17 @@ fluent-uri.workspace = true
 heck = { workspace = true, optional = true }
 indexmap = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
+# `from-rust`: the derive's reader and the source scanner, with line and column positions.
+json-schema-rs-reverse-core = { workspace = true, optional = true, features = ["source"] }
 log.workspace = true
 # SIMD substring search for the draft-4 parse prefilter (already in the tree via serde_json).
 memchr.workspace = true
 # Big-integer mantissas for exact decimal arithmetic under `arbitrary-precision`.
 num-bigint = { workspace = true, optional = true }
+# `from-rust`: spans of the scanned source (`span-locations` comes with reverse-core's `source`).
+proc-macro2 = { workspace = true, optional = true }
+# `from-rust`: the written text of a type, for messages and the root's name.
+quote = { workspace = true, optional = true }
 # The tables `\p{…}` needs (`\d`, `\w`, `\s` are written out, and no case folding is used)
 # and the lazy DFA; the rest of `regex`'s defaults would double its size in the binary.
 regex = { workspace = true, optional = true, features = ["std", "unicode-bool", "unicode-gencat", "unicode-script", "perf-dfa"] }
@@ -97,10 +110,16 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 smallvec = { workspace = true, optional = true }
 smol_str = { workspace = true, optional = true }
+# `from-rust`: the types and attributes of the scanned source.
+syn = { workspace = true, optional = true, features = ["full"] }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `from_rust_parity`: the derive whose schemas `from_rust` must equal (without `codegen`, so the
+# macro does not build this crate a second time). By path alone, with no version, so publishing drops it:
+# the macro depends on this crate, so neither could be published before the other.
+json-schema-rs-macro = { path = "../json_schema_rs_macro", default-features = false }
 libtest-mimic.workspace = true
 syn.workspace = true
 tempfile.workspace = true
@@ -112,6 +131,18 @@ harness = false
 [[test]]
 name = "annotation_suite"
 harness = false
+
+[[test]]
+name = "from_rust"
+required-features = ["from-rust"]
+
+[[test]]
+name = "from_rust_limits"
+required-features = ["from-rust"]
+
+[[test]]
+name = "from_rust_parity"
+required-features = ["from-rust"]
 
 [[test]]
 name = "harvest"

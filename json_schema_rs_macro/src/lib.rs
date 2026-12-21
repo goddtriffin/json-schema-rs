@@ -116,14 +116,17 @@
 mod codegen;
 mod derive;
 mod deserialize;
+#[cfg(test)]
+mod expansion_golden;
 mod rename_rule;
 #[cfg(feature = "codegen")]
 mod settings;
 
 #[cfg(feature = "codegen")]
 use codegen::json_schema_to_rust_impl;
-use derive::{crate_path, expand_to_json_schema};
+use derive::expand_to_json_schema;
 use deserialize::expand_deserialize;
+use json_schema_rs_reverse_core::reader::crate_path;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -152,7 +155,7 @@ struct TransparentTypeThatHoldsItself;
 pub fn derive_to_json_schema(input: TokenStream) -> TokenStream {
     let input: DeriveInput = syn::parse_macro_input!(input as DeriveInput);
     let check: SynResult<TokenStream2> = version_check(&input);
-    match expand_to_json_schema(input).and_then(|stream| {
+    match expand_to_json_schema(&input).and_then(|stream| {
         let check: TokenStream2 = check?;
         Ok(quote! { #stream #check })
     }) {

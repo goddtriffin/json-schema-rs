@@ -1,0 +1,43 @@
+[package]
+name = "json-schema-rs-reverse-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/json-schema-rs-reverse-core"
+homepage.workspace = true
+description = "Internal to json-schema-rs, with no stable API: the reader behind json-schema-rs's #[derive(ToJsonSchema)]: reads a Rust type's definition and its serde and json_schema attributes into a model of the schema it has."
+license.workspace = true
+keywords = ["json-schema", "derive", "serde", "schema", "reverse"]
+categories = ["development-tools::procedural-macro-helpers", "encoding"]
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# `source`: scans Rust source text into its items, scopes and imports, with line and column
+# positions (proc-macro2's `span-locations`, enabled only here: the derive's dependency on this
+# crate never turns it on).
+source = ["proc-macro2/span-locations"]
+
+[dependencies]
+proc-macro2.workspace = true
+syn = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+# Line and column of spans outside a compiler run, so unit tests can check where an error points.
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+# The scanner's bench.
+criterion.workspace = true
+# The scanner's tests print parsed types.
+quote.workspace = true
+
+# Scans the reverse codegen page's examples (`make` does not run it: `cargo bench -p
+# json-schema-rs-reverse-core --features source`).
+[[bench]]
+name = "scan"
+harness = false
+required-features = ["source"]

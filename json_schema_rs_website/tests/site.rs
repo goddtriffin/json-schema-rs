@@ -1267,7 +1267,7 @@ async fn reverse_header_tab_is_current_only_on_its_page() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn home_and_codegen_link_the_reverse_examples() {
+async fn home_and_codegen_link_the_reverse_playground() {
     let link: String = format!("href=\"{REVERSE_PATH}\"");
     let expected: (bool, bool, bool) = (true, true, true);
     let home: String = text(get("/").await).await;
@@ -1284,12 +1284,25 @@ async fn home_and_codegen_link_the_reverse_examples() {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn reverse_loads_its_script_and_no_wasm() {
+async fn reverse_loads_its_script() {
+    let expected: bool = true;
+    let actual: bool = text(get(REVERSE_PATH).await)
+        .await
+        .contains("/static/script/reverse.");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_names_its_own_hashed_worker_and_wasm() {
+    // The Rust reader is in its own wasm, so the validator and codegen pages never download it.
     let body: String = text(get(REVERSE_PATH).await).await;
-    let expected: (bool, bool) = (true, false);
-    let actual: (bool, bool) = (
-        body.contains("/static/script/reverse."),
-        body.contains(".wasm"),
+    let expected: (bool, bool, bool) = (true, true, false);
+    let actual: (bool, bool, bool) = (
+        body.contains("data-worker=\"/static/script/reverse-worker."),
+        body.contains("data-wasm=\"/static/wasm/json_schema_rs_playground_reverse_bg."),
+        text(get(CODEGEN_PATH).await)
+            .await
+            .contains("json_schema_rs_playground_reverse_bg"),
     );
     assert_eq!(expected, actual);
 }
@@ -1334,68 +1347,79 @@ fn code_texts(body: &str) -> Vec<String> {
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn reverse_shows_each_example_source_and_its_committed_schemas() {
-    let body: String = text(get(REVERSE_PATH).await).await;
-    let mut expected: Vec<String> = Vec::new();
-    for example in EXAMPLES {
-        expected.push(example.source.trim_end().to_string());
-    }
-    for example in EXAMPLES {
-        let file: SchemaFile = serde_json::from_str(example.schemas).expect("parses");
-        for dialect in DIALECTS {
-            if let Some(Generated::Schema(schema)) = file.dialects.get(&dialect.to_string()) {
-                expected.push(serde_json::to_string_pretty(schema).expect("serializes"));
-            }
+async fn reverse_first_paint_shows_the_first_example_generated() {
+    // The page's core gives the committed schema for the unedited example, in the default dialect.
+    let file: SchemaFile = serde_json::from_str(EXAMPLES[0].schemas).expect("parses");
+    let expected: Vec<String> = match file.dialects.get(&DIALECTS[0].to_string()) {
+        Some(Generated::Schema(schema)) => {
+            vec![serde_json::to_string_pretty(schema).expect("serializes")]
         }
-    }
-    let actual: Vec<String> = code_texts(&body);
+        other => panic!("the first example generates a schema, not {other:?}"),
+    };
+    let actual: Vec<String> = code_texts(&text(get(REVERSE_PATH).await).await);
     assert_eq!(expected, actual);
 }
 
 #[webserver_base::tokio::test(crate = "webserver_base::tokio")]
-async fn reverse_first_paint_shows_only_the_first_example_in_the_default_dialect() {
+async fn reverse_first_paint_shows_the_timing() {
+    let expected: bool = true;
+    let actual: bool = text(get(REVERSE_PATH).await)
+        .await
+        .contains("Generated in ");
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_first_paint_keeps_the_source_byte_for_byte() {
+    let source: &str = EXAMPLES[0].source;
     let body: String = text(get(REVERSE_PATH).await).await;
-    let first: &str = EXAMPLES[0].slug;
-    let default: String = DIALECTS[0].to_string();
-    // Each pane's opening tag's attributes, from its `data-example` on, without the example's
-    // instance (`data-instance`, for the validator link).
-    let panes = |class: &str| -> Vec<String> {
-        body.split(&format!("<div class=\"{class}\" "))
-            .skip(1)
-            .filter_map(|rest: &str| {
-                rest.split_once('>').map(|(attributes, _)| {
-                    match attributes.split_once(" data-instance=\"") {
-                        Some((before, rest)) => {
-                            let after: &str = rest.split_once('"').map_or("", |(_, after)| after);
-                            format!("{before}{after}")
-                        }
-                        None => attributes.to_string(),
-                    }
-                })
-            })
-            .collect()
-    };
-    let shown = |attributes: &Vec<String>| -> Vec<String> {
-        attributes
-            .iter()
-            .filter(|a: &&String| !a.ends_with(" hidden"))
-            .cloned()
-            .collect()
-    };
-    let expected: (usize, Vec<String>, usize, Vec<String>) = (
-        EXAMPLES.len(),
-        vec![format!("data-example=\"{first}\"")],
-        EXAMPLES.len() * DIALECTS.len(),
-        vec![format!(
-            "data-example=\"{first}\" data-dialect=\"{default}\""
-        )],
+    let expected: (String, String) = (source.to_string(), gutter(source));
+    let actual: (String, String) = (
+        element_text(&body, "aria-label=\"Rust source\">", "</textarea>"),
+        element_text(&body, "<div class=\"editor__numbers\">", "</div>"),
     );
-    let (examples, schemas): (Vec<String>, Vec<String>) = (panes("example"), panes("schema"));
-    let actual: (usize, Vec<String>, usize, Vec<String>) = (
-        examples.len(),
-        shown(&examples),
-        schemas.len(),
-        shown(&schemas),
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_example_picker_offers_every_example_with_its_source_first_selected() {
+    let body: String = text(get(REVERSE_PATH).await).await;
+    let expected: Vec<(String, bool, bool)> = EXAMPLES
+        .iter()
+        .enumerate()
+        .map(|(index, example)| (example.slug.to_string(), index == 0, true))
+        .collect();
+    let actual: Vec<(String, bool, bool)> = EXAMPLES
+        .iter()
+        .map(|example| {
+            let open: String = format!("<option value=\"{}\"", example.slug);
+            let tag: String = body
+                .split_once(&open)
+                .and_then(|(_, rest): (&str, &str)| rest.split_once('>'))
+                .map_or(String::new(), |(attributes, _)| attributes.to_string());
+            (
+                example.slug.to_string(),
+                tag.starts_with(" selected"),
+                tag.contains(" data-source=\"") && tag.contains(" data-instance=\""),
+            )
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn reverse_settings_start_at_the_library_defaults() {
+    // The page reads these rendered states as a shared link's defaults (`readReverseRequest`).
+    let library: json_schema_rs_playground::reverse::ReverseSettings =
+        json_schema_rs_playground::reverse::ReverseSettings::default();
+    let body: String = text(get(REVERSE_PATH).await).await;
+    let expected: (bool, bool) = (library.inline_subschemas, true);
+    let actual: (bool, bool) = (
+        body.contains("id=\"inline-subschemas\" checked"),
+        body.contains(&format!(
+            "<option value=\"{}\" selected>",
+            library.dialect.value()
+        )),
     );
     assert_eq!(expected, actual);
 }

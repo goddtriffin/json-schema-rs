@@ -4,7 +4,10 @@ import {
   type CodegenSettings,
   readCodegenRequest,
   readRequest,
+  readReverseRequest,
   type Request,
+  type ReverseRequest,
+  type ReverseSettings,
 } from "./request.ts";
 
 const CHOICES: Choices = {
@@ -137,4 +140,31 @@ Deno.test("a codegen request drops what the page never sends", (): void => {
     schemas: [{ name: "s.json", text: "{}" }],
     settings: RENDERED,
   });
+});
+
+const REVERSE_DIALECTS: string[] = ["2020-12", "2019-09", "draft-07", "openapi-3.0"];
+const REVERSE_RENDERED: ReverseSettings = { dialect: "2020-12", inline_subschemas: false };
+
+Deno.test("a reverse request the page made is read unchanged", (): void => {
+  const request: ReverseRequest = {
+    tool: "reverse",
+    source: "#[derive(ToJsonSchema)]\nstruct A { b: u8 }",
+    root: "A",
+    settings: { dialect: "openapi-3.0", inline_subschemas: true },
+  };
+  assertEquals(readReverseRequest(request, REVERSE_DIALECTS, REVERSE_RENDERED), request);
+});
+
+Deno.test("a reverse request's unreadable settings and root become the page's own", (): void => {
+  const read: ReverseRequest | null = readReverseRequest(
+    { source: "", root: 7, settings: { dialect: "draft-99", inline_subschemas: "yes" } },
+    REVERSE_DIALECTS,
+    REVERSE_RENDERED,
+  );
+  assertEquals(read, { tool: "reverse", source: "", root: null, settings: REVERSE_RENDERED });
+});
+
+Deno.test("a reverse request without Rust is not read", (): void => {
+  assertEquals(readReverseRequest({ settings: {} }, REVERSE_DIALECTS, REVERSE_RENDERED), null);
+  assertEquals(readReverseRequest("struct A;", REVERSE_DIALECTS, REVERSE_RENDERED), null);
 });

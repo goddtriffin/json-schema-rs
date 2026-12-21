@@ -178,6 +178,16 @@ The first quick run builds the base side's dependencies from scratch into
 of extraction, so cargo rebuilds the base's crates: with the commit's own time, a base moved to an
 older commit would look built already and the run would measure the other base.
 
+### Reverse codegen mode (`make benchmark_reverse BASE=<commit>`)
+
+Compares the working tree with `BASE` (default `HEAD`, a control that should show no change) on what
+quick mode does not time in detail: schema generation for the reverse codegen page's examples and the
+stress models, in three dialects, and the derive's expansion time. `BASE` must have
+`scripts/reverse_ab.sh`. The script's header documents the method and its knobs.
+
+`cargo bench -p json-schema-rs-benchmark --no-default-features --features from-rust --bench from_rust`
+times the source path (`rust_to_json_schema`) on the same examples.
+
 ### Full mode (`make benchmark_full`)
 
 The external tools must be installed first, or the run aborts up front with install hints (a

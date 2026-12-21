@@ -45,7 +45,7 @@ pub const VALIDATE_PATH: &str = "/playground/validate";
 /// Where the codegen playground (schema in, Rust out) lives.
 pub const CODEGEN_PATH: &str = "/playground/codegen";
 
-/// Where the reverse codegen examples (Rust in, schema out) live.
+/// Where the reverse codegen playground (Rust in, schema out) lives.
 pub const REVERSE_PATH: &str = "/playground/reverse-codegen";
 
 /// The Content-Security-Policy every HTML page is served with. Scripts run only from this
@@ -244,7 +244,7 @@ impl HomePage {
 }
 
 /// The editor gutter's text for `text`: its line numbers, one per line, as `editor.ts` writes them.
-fn line_numbers(text: &str) -> String {
+pub(crate) fn line_numbers(text: &str) -> String {
     let count: usize = text.bytes().filter(|byte: &u8| *byte == b'\n').count() + 1;
     let mut out: String = (1..=count)
         .map(|line: usize| line.to_string())
@@ -310,10 +310,11 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
             CodegenPage::new(&codegen::example()),
         )
         .static_page(
-            PageTemplateData::new("reverse", "Reverse codegen examples", REVERSE_PATH)
+            PageTemplateData::new("reverse", "Reverse codegen playground", REVERSE_PATH)
                 .with_description(
-                    "Rust types and the JSON Schemas #[derive(ToJsonSchema)] generates for them, \
-                     in drafts 4, 6, 7, 2019-09 and 2020-12 and OpenAPI 3.0 and 3.1.",
+                    "Generate a JSON Schema from Rust types in your browser: the schema \
+                     #[derive(ToJsonSchema)] writes, in drafts 4, 6, 7, 2019-09 and 2020-12 and \
+                     OpenAPI 3.0 and 3.1, generated on your device as you type.",
                 )
                 .extend_scripts(["static/script/reverse.js"]),
             reverse::ReversePage::new(),

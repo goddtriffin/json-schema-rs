@@ -14,7 +14,18 @@ sweep = ["desktop", "tablet", "phone", "phone-land"]
 themes = ["light", "dark"]
 
 [sweep]
-routes = ["/", "/playground/validate", "/playground/codegen", "/playground/reverse-codegen", "/privacy", "/terms"]
+routes = [
+  "/",
+  "/playground/validate",
+  "/playground/codegen",
+  "/playground/reverse-codegen",
+  # The reverse page's error state: a share link to a source with two unsupported constructs.
+  "/playground/reverse-codegen#v1=XYwxCoNAEEWvMoyNAU-wkC5VWpPKEVnWSVzJzsLOmBTi3YOxS_Xh8d5fUfNSAqPDqhu5xDfXt3zVLG2YOPlTT6JWlmBwVy6wkgAAiE_soLUS5dkcqOpmzTLoL6uPGT7RJjgD4YNwv9pFTj6-_uI5R-HRgcXEzl28cUOykeD2BQ",
+  # Its warning state: a schema that does not follow a `cfg_attr`.
+  "/playground/reverse-codegen#v1=FYtJCoAwDAC_Euqlgi_wCV7VkxUJbVxAU0hTL8W_q3OdmWJSzOLJtKaaAslxkx1ilyL3fqcL69lxUsleYUwkUBzDRzX5dVtQVSw28IlANtCK-dT6X_6G8aIWepWDt8bx49g8Lw",
+  "/privacy",
+  "/terms",
+]
 
 [smoke]
 up = "make website_smoke_up WEB_PORT={port}"
@@ -35,7 +46,7 @@ routes = [
 checks = [
   { path = "/playground/validate", contains = "Validator playground", content_type = "text/html" },
   { path = "/playground/codegen", contains = "Codegen playground", content_type = "text/html" },
-  { path = "/playground/reverse-codegen", contains = "Reverse codegen examples", content_type = "text/html" },
+  { path = "/playground/reverse-codegen", contains = "Reverse codegen playground", content_type = "text/html" },
   { path = "/api/v1/health" },
 ]
 # Security headers and the CSP are asserted by json_schema_rs_website/tests/site.rs.

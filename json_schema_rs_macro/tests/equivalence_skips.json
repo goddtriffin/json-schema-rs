@@ -1,0 +1,650 @@
+[
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"option_schema\"` calls a Rust function, which only compiled code can run",
+    "type": "a_boxed_option_with_a_schema_function_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenNumber` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "a_hand_written_number_is_required::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_absent_fields.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWritten` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "a_hand_written_option_is_optional::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_adjacent_tagging.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWritten` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "hand_written::Adjacent"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Broken` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsBrokenBothWays"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Both` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsUnitNestBothWays"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`RefersByUri` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsUriRef"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_buffered_units.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Broken` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "TagsHoldsBroken"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_16::Link15"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_4::Link2"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "chain_4::Link3"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "counted_3::Alpha"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_each_other.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "counted_6::Alpha"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "FlattensFromOptionMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_external::Inner`: the crate `optional_external` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_external_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_flattening::Inner`: the crate `optional_flattening` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_flattening_struct_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_internal::Inner`: the crate `optional_internal` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_internal_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: only this file's types and the types json-schema-rs maps are known here",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_map::Inner`: the crate `optional_map` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_map_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_struct::Inner`: the crate `optional_struct` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_struct_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::AfterReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::BeforeReader"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::BesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Denies"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::DeniesBesideMap"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::InVariant"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Nested"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_fallbacks.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `optional_untagged::Inner`: the crate `optional_untagged` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "a_flattened_type_read_as_an_optional_untagged_enum_has_the_schema_of_the_option::Open"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "AliasBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "AliasBesideOneKeyAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FirstKBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatteningKBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenName` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "NameBesideHandWritten"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "NameBesideOneOrTwoKeysAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "OptionalNameBesideAnyKeysAsFloat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_flatten_parent_keys.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Counted` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "cross_aliases::CrossAliasesBesideOneKey"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"any_schema\"` calls a Rust function, which only compiled code can run",
+    "type": "Custom"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Opaque` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_generics.rs",
+    "kind": "TraitDependent",
+    "reason": "`S::Repr` is an associated type, which depends on trait resolution, which needs the compiler",
+    "type": "Projected"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_from.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"tree_schema\"` calls a Rust function, which only compiled code can run",
+    "type": "Overridden"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "A0"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Even"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Folder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsFromMy"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsLeaf"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Tagged` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsTagged"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`PassesGenerator` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Linked"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Node"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Other` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Odd"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Tree"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "types_with_the_same_name_are_told_apart::Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_recursive_wrappers.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`My` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "types_with_the_same_name_are_told_apart::Item"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Holder` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HeldTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "InDocumentAndDerivedResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "OnItsOwnAndHeld"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_repeated_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "WithImpostor"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_serde_attributes.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"described\"` calls a Rust function, which only compiled code can run",
+    "type": "Overrides"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Aliased"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "BoundedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "BoundedTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Code` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "CodeDocumentedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "DocumentedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "DocumentedTwice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlattenedAndField"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlattenedOnce"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "InTypeAndList"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_shared_resource.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`Resource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "Two"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_target_dialect.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenWrappedAddress` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsHandWrittenWrappedAddress"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_target_dialect.rs",
+    "kind": "SchemaFunction",
+    "reason": "`schema_with = \"address_with_schema_with_id\"` calls a Rust function, which only compiled code can run",
+    "type": "HoldsIdsBesideRefs"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "Macro",
+    "reason": "`include_str!` in a doc attribute is not expanded here: only string literals and `concat!` of literals are read",
+    "type": "DocConcat"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`AnnotatedText` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatAnnotatedText"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenResource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "FlatHandWrittenResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_to_json_schema.rs",
+    "kind": "HandWrittenImpl",
+    "reason": "`HandWrittenResource` has a hand-written `ToJsonSchema`, which only compiled code can run",
+    "type": "HoldsHandWrittenResource"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/macro_conversions.rs",
+    "kind": "UnknownType",
+    "reason": "cannot find `converted_schemas::Decimal`: the crate `converted_schemas` is not read here, and only this file's types and the types json-schema-rs maps are known",
+    "type": "invoice::schema_0::Invoice"
+  }
+]

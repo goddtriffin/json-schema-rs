@@ -30,10 +30,10 @@ BENCHMARK_ISOLATED := json_schema_rs_benchmark/isolated/Cargo.toml
 
 # Every feature except `arbitrary-precision`, which changes how every number is parsed and
 # compared (exact beyond 64 bits). `make test` runs the workspace in both builds.
-FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex,json-schema-rs-website/chrono,json-schema-rs-website/uuid,json-schema-rs/arrayvec,json-schema-rs-macro/arrayvec,json-schema-rs/bigdecimal,json-schema-rs-macro/bigdecimal,json-schema-rs/bytes,json-schema-rs-macro/bytes,json-schema-rs/either,json-schema-rs-macro/either,json-schema-rs/jiff,json-schema-rs-macro/jiff,json-schema-rs/raw_value,json-schema-rs-macro/raw_value,json-schema-rs/rust_decimal,json-schema-rs-macro/rust_decimal,json-schema-rs/smallvec,json-schema-rs-macro/smallvec,json-schema-rs/smol_str,json-schema-rs-macro/smol_str,json-schema-rs/url,json-schema-rs-macro/url
+FEATURES_WITHOUT_ARBITRARY_PRECISION := json-schema-rs/uuid,json-schema-rs/chrono,json-schema-rs-macro/chrono,jsonschemars/chrono,json-schema-rs/http,json-schema-rs/indexmap,json-schema-rs-macro/uuid,json-schema-rs-macro/indexmap,jsonschemars/uuid,jsonschemars/http,jsonschemars/indexmap,json-schema-rs/linear-regex,jsonschemars/linear-regex,json-schema-rs-website/chrono,json-schema-rs-website/uuid,json-schema-rs/arrayvec,json-schema-rs-macro/arrayvec,json-schema-rs/bigdecimal,json-schema-rs-macro/bigdecimal,json-schema-rs/bytes,json-schema-rs-macro/bytes,json-schema-rs/either,json-schema-rs-macro/either,json-schema-rs/jiff,json-schema-rs-macro/jiff,json-schema-rs/raw_value,json-schema-rs-macro/raw_value,json-schema-rs/rust_decimal,json-schema-rs-macro/rust_decimal,json-schema-rs/smallvec,json-schema-rs-macro/smallvec,json-schema-rs/smol_str,json-schema-rs-macro/smol_str,json-schema-rs/url,json-schema-rs-macro/url,json-schema-rs/from-rust
 # Every feature of the library, and of the macro crate, but `codegen` (with `--no-default-features`). One crate per
 # build: with both selected, `json-schema-rs/uuid` would also turn on the macro crate's optional library dependency.
-LIBRARY_FEATURES_WITHOUT_CODEGEN := uuid,chrono,http,async,indexmap,linear-regex,arbitrary-precision,arrayvec,bigdecimal,bytes,either,jiff,raw_value,rust_decimal,smallvec,smol_str,url
+LIBRARY_FEATURES_WITHOUT_CODEGEN := uuid,chrono,http,async,indexmap,linear-regex,arbitrary-precision,arrayvec,bigdecimal,bytes,either,jiff,raw_value,rust_decimal,smallvec,smol_str,url,from-rust
 MACRO_FEATURES_WITHOUT_CODEGEN := uuid,chrono,indexmap,arbitrary-precision,arrayvec,bigdecimal,bytes,either,jiff,raw_value,rust_decimal,smallvec,smol_str,url
 # The macro crate's derive tests that need no `json_schema_to_rust!`, as `--test` flags.
 DERIVE_TESTS := $(patsubst json_schema_rs_macro/tests/%.rs,--test %,$(filter-out %/derive_shared_payloads.rs,$(wildcard json_schema_rs_macro/tests/derive_*.rs)))
@@ -44,8 +44,9 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/
-	# The playground's wasm build (the worker's `Core`), which the native builds below never compile.
-	$(ADMIT) cargo clippy -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
+	# The playground's wasm builds (the workers' `Core`, without and with the Rust reader), which the native builds below never compile.
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,schema --target wasm32-unknown-unknown
+	$(ADMIT) cargo clippy -p json-schema-rs-playground --no-default-features --features wasm,reverse --target wasm32-unknown-unknown
 	$(ADMIT) cargo check
 	# Every crate's tests with default features alone, where feature-gated tests drop out.
 	$(ADMIT) cargo clippy --tests
@@ -79,6 +80,20 @@ test: website ## builds the website, checks formatting, runs clippy and the test
 	$(ADMIT) cargo test --features $(FEATURES_WITHOUT_ARBITRARY_PRECISION)
 	$(ADMIT) cargo test --all-features
 	$(ADMIT) cargo test -p json-schema-rs-macro --no-default-features --lib $(DERIVE_TESTS)
+	$(MAKE) test_reverse_equivalence
+
+# Where `make test_reverse_equivalence` logs each derived type's check.
+EQUIVALENCE_LOG := $(CURDIR)/target/equivalence
+# The macro crate's tests as `--test` flags. Selecting them by name over the whole workspace, not with `-p`, keeps
+# the features `cargo test --all-features` resolves, so this runs that build's binaries instead of linking its own.
+MACRO_TESTS := $(patsubst json_schema_rs_macro/tests/%.rs,--test %,$(wildcard json_schema_rs_macro/tests/*.rs))
+
+.PHONY: test_reverse_equivalence
+test_reverse_equivalence: ## runs the macro crate's tests with every derived root also built from its file's source (`from_rust`) and fails on any difference or any skip not in json_schema_rs_macro/tests/equivalence_skips.json (UPDATE=1 rewrites that list)
+	rm -rf $(EQUIVALENCE_LOG) && mkdir -p $(EQUIVALENCE_LOG)
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test --all-features $(MACRO_TESTS)
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) $(ADMIT) cargo test --all-features --doc -- json_schema_rs_macro/
+	JSON_SCHEMA_RS_EQUIVALENCE_LOG=$(EQUIVALENCE_LOG) JSON_SCHEMA_RS_EQUIVALENCE_REPORT=1 $(if $(UPDATE),JSON_SCHEMA_RS_EQUIVALENCE_UPDATE=1) $(ADMIT) cargo test --all-features --test equivalence_report -- --nocapture
 
 .PHONY: fix
 fix: ## applies cargo fix and clippy --fix to the workspace, even with uncommitted changes
@@ -90,8 +105,9 @@ vendor_specs: ## download and vendor all JSON Schema specs from json-schema.org 
 	./specs/download.sh
 
 .PHONY: publish_dry_run
-publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in order library, macro, CLI, listing each package's files
-	$(ADMIT) cargo publish --package json-schema-rs --package json-schema-rs-macro --package jsonschemars --dry-run
+publish_dry_run: ## dry run of publishing the workspace crates to crates.io, in order reverse core, library, macro, CLI, listing each package's files
+	$(ADMIT) cargo publish --package json-schema-rs-reverse-core --package json-schema-rs --package json-schema-rs-macro --package jsonschemars --dry-run
+	$(ADMIT) cargo package --package json-schema-rs-reverse-core --list
 	$(ADMIT) cargo package --package json-schema-rs --list
 	$(ADMIT) cargo package --package json-schema-rs-macro --list
 	$(ADMIT) cargo package --package jsonschemars --list
@@ -152,6 +168,10 @@ harvest: ## generate Rust from every test schema of the competitors' code genera
 benchmark: ## quick benchmark for every PR that can change performance or generated output; our library and CLI on main vs the working tree in one session; prints the PR's Performance section
 	@$(BENCHMARK_ADMIT) ./json_schema_rs_benchmark/scripts/quick_benchmark.sh
 
+.PHONY: benchmark_reverse
+benchmark_reverse: ## reverse codegen A/B: the derive's schema generation and expansion time on BASE (default HEAD, an A/A control) vs the working tree
+	@$(BENCHMARK_ADMIT) ./scripts/reverse_ab.sh $(or $(BASE),HEAD)
+
 .PHONY: benchmark_smoke
 benchmark_smoke: ## benchmark correctness check, no timing; every cell of our library and CLI probed once from a debug build
 	@$(ADMIT) ./json_schema_rs_benchmark/scripts/smoke_benchmark.sh
@@ -207,17 +227,25 @@ WEB_LOCAL_DSN := https://public@sentry.invalid/1
 WASM_OPT_FEATURES := --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue
 
 .PHONY: website_wasm
-website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized
-	$(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --features wasm --target wasm32-unknown-unknown
-	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/wasm
-	mkdir -p $(WEB)/static/script/generated/core $(WEB)/static/wasm
+website_wasm: ## builds the playground's core to wasm with its JavaScript bindings, size-optimized: one for the validator and codegen pages, one with the Rust reader (feature `reverse`) for the reverse codegen page
+	rm -rf $(WEB)/static/script/generated/core $(WEB)/static/script/generated/core-reverse $(WEB)/static/wasm
+	mkdir -p $(WEB)/static/wasm
+	$(MAKE) website_wasm_one FEATURES=wasm,schema GLUE=core WASM=json_schema_rs_playground_bg.wasm OPT_LEVEL=z
+	# The Rust reader runs on every keystroke: opt-level s takes about a fifth less time than z
+	# (the largest example's p95 is about 1 ms) for about 0.13 MB more gzipped download, on that page only.
+	$(MAKE) website_wasm_one FEATURES=wasm,reverse GLUE=core-reverse WASM=json_schema_rs_playground_reverse_bg.wasm OPT_LEVEL=s
+
+.PHONY: website_wasm_one
+website_wasm_one: # builds one wasm: FEATURES at OPT_LEVEL, its glue in generated/GLUE, the module as static/wasm/WASM
+	CARGO_PROFILE_WASM_OPT_LEVEL=$(OPT_LEVEL) $(ADMIT) cargo build --profile wasm -p json-schema-rs-playground --no-default-features --features $(FEATURES) --target wasm32-unknown-unknown
+	mkdir -p $(WEB)/static/script/generated/$(GLUE)
 	$(WASM_BINDGEN) --target web --remove-name-section --remove-producers-section \
-		--out-dir $(WEB)/static/script/generated/core \
+		--out-dir $(WEB)/static/script/generated/$(GLUE) \
 		target/wasm32-unknown-unknown/wasm/json_schema_rs_playground.wasm
 	$(WASM_OPT) -Oz $(WASM_OPT_FEATURES) \
-		-o $(WEB)/static/wasm/json_schema_rs_playground_bg.wasm \
-		$(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
-	rm $(WEB)/static/script/generated/core/json_schema_rs_playground_bg.wasm
+		-o $(WEB)/static/wasm/$(WASM) \
+		$(WEB)/static/script/generated/$(GLUE)/json_schema_rs_playground_bg.wasm
+	rm $(WEB)/static/script/generated/$(GLUE)/json_schema_rs_playground_bg.wasm
 
 .PHONY: website_static
 website_static: # copies the templates, images and wasm into bin
@@ -244,8 +272,21 @@ website_js: # bundles the TypeScript entry points into bin, then hashes them
 	cd $(WEB) && deno run --allow-read --allow-write --allow-env --allow-net --allow-run @todd/webserver-base/bundle
 	cd $(WEB)/bin && WSB_ENVIRONMENT=local ./$(WEB_BIN) gen-static-scripts
 
+.PHONY: website_tools
+website_tools: # fails with what to install when a tool `make website` needs is not on PATH
+	@missing=""; \
+	for tool in $(firstword $(SASS)) deno $(WASM_BINDGEN) $(WASM_OPT); do \
+		command -v "$$tool" > /dev/null || missing="$$missing $$tool"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "The website needs these on PATH:$$missing" >&2; \
+		echo "  npx: Node.js, https://nodejs.org   deno: https://deno.com" >&2; \
+		echo "  wasm-bindgen: cargo install wasm-bindgen-cli, at Cargo.lock's version   wasm-opt: https://github.com/WebAssembly/binaryen" >&2; \
+		exit 1; \
+	fi
+
 .PHONY: website
-website: ## builds the website into json_schema_rs_website/bin (the server, its wasm, styles, scripts and hashed assets)
+website: website_tools ## builds the website into json_schema_rs_website/bin (the server, its wasm, styles, scripts and hashed assets)
 	$(MAKE) website_wasm
 	$(ADMIT) cargo build -p json-schema-rs-website --bin $(WEB_BIN)
 	$(MAKE) website_static website_css

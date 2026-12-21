@@ -80,6 +80,11 @@ Backwards compatibility is **not** a priority and **never** a justification (req
      repository tracks the latest Bowtie and test suite: when either changes how it works,
      adapt our readers and bump the suite (DESIGN.md, *Official JSON Schema Test Suite*),
      never pin an old release.
+   - **`make test_reverse_equivalence`**: run it on PRs that change the derive, its reader
+     (`json_schema_rs_reverse_core/`), `derive_support` or `from_rust`. It builds every derived
+     root of the macro crate's tests from source text too, and fails on any difference.
+   - **`make benchmark_reverse BASE=<commit>`**: run it on the same PRs when speed could change:
+     schema generation and derive expansion time, against that commit.
    - **`make benchmark_full`**: every tool, ours and the competitors', and it refreshes the
      committed `json_schema_rs_benchmark/results.{json,md}`. It takes about an hour: run it
      only right before a release or when the maintainer asks.

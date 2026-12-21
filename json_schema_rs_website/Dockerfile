@@ -80,6 +80,7 @@ FROM tools AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY json_schema_rs json_schema_rs
 COPY json_schema_rs_macro json_schema_rs_macro
+COPY json_schema_rs_reverse_core json_schema_rs_reverse_core
 COPY jsonschemars jsonschemars
 COPY json_schema_rs_benchmark json_schema_rs_benchmark
 COPY json_schema_rs_differential json_schema_rs_differential

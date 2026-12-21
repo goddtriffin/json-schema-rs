@@ -27,7 +27,9 @@ pub(crate) fn run_generate(
     retrieval: &RefRetrieval,
 ) -> Result<(), String> {
     if !lang.eq_ignore_ascii_case("rust") {
-        return Err(format!("unsupported language: {lang}; supported: rust"));
+        return Err(format!(
+            "unsupported language: {lang}; supported: rust, json-schema"
+        ));
     }
     if inputs.is_empty() {
         return Err(

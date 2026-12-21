@@ -50,6 +50,9 @@ edition = "2024"
 
 [workspace]
 
+[profile.dev]
+debug = false
+
 [dependencies]
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"

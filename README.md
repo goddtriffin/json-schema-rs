@@ -16,7 +16,7 @@ Priorities, in order: **1** spec compliance, **2** speed, **3** memory, **4** ge
 |---|---|
 | Validator | Validates JSON against a schema on any of the five drafts, following each document's `$schema` (2020-12 when absent). Reports every error, the standard output formats (flag, basic, detailed, verbose) and annotations. |
 | Codegen | Generates Rust types from a schema: a library call, the `jsonschemars generate` CLI, or the `json_schema_to_rust!` macro. Generated types are **self-validating**: they check the whole schema, not just its shape. |
-| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. |
+| Schema generation | `#[derive(ToJsonSchema)]` emits a schema from a Rust type, for drafts 4 to 2020-12 or OpenAPI 3.0 and 3.1. Also [from Rust source text](#generate-a-schema-from-rust-source), with nothing compiled. |
 | CLI | `jsonschemars`: `generate`, `validate`, `bundle`, `dereference` and `canonicalize`. |
 
 ## Install
@@ -56,6 +56,9 @@ features the generated code needs (`chrono`, `uuid`, ...) on `json-schema-rs`.
 prebuilt binaries for macOS, Linux (glibc and musl) and Windows, each on x86_64 and aarch64, through
 every channel below.
 
+If linking fails on Linux, set `JSONSCHEMARS_NO_LINKER_SCRIPT=1`: the build then leaves out the linker script that
+lowers the CLI's memory use.
+
 | Channel | Command |
 |---|---|
 | Shell (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/goddtriffin/json-schema-rs/releases/latest/download/jsonschemars-installer.sh \| sh` |
@@ -93,6 +96,7 @@ Every feature but `codegen` is off by default.
 | `arbitrary-precision` | lib, macro, CLI | Exact numbers beyond 64 bits. Turns on `serde_json/arbitrary_precision`, which changes number handling for every crate in your dependency graph, so it is off by default ([why](DESIGN.md#arbitrary-precision)). |
 | `http` | lib, CLI | Retrieves `http:` and `https:` documents a `$ref` names (`HttpRetriever`). |
 | `linear-regex` | lib, CLI | `RegexEngine::Linear`: linear-time `pattern` matching for untrusted schemas. |
+| `from-rust` | lib | `rust_to_json_schema`: [a schema from Rust source text](#generate-a-schema-from-rust-source), without compiling it. The CLI has it built in. |
 | `async` | lib | `RegistryBuilder::async_retriever` and `build_async`: fetches referenced documents concurrently. |
 
 ## Usage
@@ -261,7 +265,7 @@ struct Config {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Config::json_schema().map_err(|errors| format!("{errors:?}"))?;
-    println!("{}", String::try_from(&schema)?);
+    println!("{:#}", schema.to_value());
     Ok(())
 }
 ```
@@ -270,6 +274,53 @@ It prints a 2020-12 schema that follows the serde attributes: `hostName` with it
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
 It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
+
+### Generate a schema from Rust source
+
+The same schema, from the text of a Rust file, with nothing compiled. Three ways:
+
+- In the browser: the [reverse codegen playground](https://www.jsonschemars.com/playground/reverse-codegen).
+- On the command line: `jsonschemars generate json-schema src/model.rs` (see [CLI](#cli)).
+- In code: `rust_to_json_schema`, with the library's `from-rust` feature:
+
+```sh
+cargo add json-schema-rs --features from-rust
+```
+
+```rust
+use json_schema_rs::{FromRustOptions, GeneratedSchema, RustSource, rust_to_json_schema};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = "#[derive(ToJsonSchema)] struct Config { port: u16 }";
+    let options = FromRustOptions::default();
+    let schema: GeneratedSchema =
+        rust_to_json_schema(&RustSource::new(text), &options)?.into_schema()?;
+    println!("{:#}", schema.to_value());
+    Ok(())
+}
+```
+
+An error says what is wrong, why, and where in the text; `FromRust::warnings` holds what the schema may
+lack although it was generated. It keeps each distinct name it reads for the life
+of the process, so a server that reads other people's files should do it in a process it restarts.
+
+It reads one file, plus the std and third-party types the library maps. These need compiled code, so each
+is an error at its line and column, if the root type reaches it:
+
+| Not supported | Instead |
+|---|---|
+| `#[json_schema(schema_with = "...")]` | Describe the field with `#[json_schema(...)]` attributes |
+| A hand-written `impl ToJsonSchema` | Derive it |
+| A type from another file or crate | Put the type in the file |
+| A type a macro writes, `include_str!` and `env!` in attributes | Write it out |
+| A variant's `#[json_schema(value = ...)]` holding a Rust expression | A JSON literal |
+| Associated types (`T::Item`), `dyn`, `impl Trait`, function pointers | Name the concrete type |
+| A computed array length or const argument (`[u8; N * 2]`) | A literal, or a `const` set to a literal |
+| A generic root without arguments (`Page<T>`) | `type Root = Page<User>;`, or pass the root as `Page<User>` |
+
+`cfg` is read with nothing set: `#[cfg(feature = "a")]` is off and `#[cfg(not(feature = "a"))]` is on. A
+`cfg_attr` that is off and holds `serde` or `json_schema` attributes is a warning, as your own build may apply
+them. A std type outside the prelude needs its `use`, as in Rust. Nothing checks that the file compiles.
 
 ### CLI
 
@@ -281,7 +332,25 @@ jsonschemars validate --schema schema.json --payload data.json --messages messag
 jsonschemars bundle schema.json --resource defs.json -o bundled.json
 jsonschemars dereference schema.json -o dereferenced.json
 jsonschemars canonicalize schema.json
+jsonschemars generate json-schema src/model.rs --root Order -o schema.json
 ```
+
+`generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
+compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
+parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
+`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`). What
+[only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
+way rustc shows one:
+
+```text
+error: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only compiled code can run
+  |
+3 |     #[json_schema(schema_with = "price")]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: remove `schema_with` to see the schema of the field's own type, or describe the field with `#[json_schema(...)]` attributes
+```
+
+A warning (an inactive `cfg_attr`) has the same form, on stderr, and the exit code stays 0.
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).

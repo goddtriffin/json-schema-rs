@@ -112,3 +112,45 @@ export function readCodegenRequest(
     },
   };
 }
+
+/** The reverse codegen playground's settings (the `json_schema_rs_playground::reverse::ReverseSettings` JSON). */
+export interface ReverseSettings {
+  dialect: string;
+  inline_subschemas: boolean;
+}
+
+/** What the reverse codegen playground's core generates from; `tool` boots the core as reverse codegen. */
+export interface ReverseRequest {
+  tool: "reverse";
+  source: string;
+  /** The root type the visitor chose; null takes the file's own. */
+  root: string | null;
+  settings: ReverseSettings;
+}
+
+/**
+ * `value` as a reverse codegen request, or null when it holds no Rust source. A dialect the page
+ * does not offer, or a setting that is not a boolean, becomes its entry in `defaults` (the page's
+ * server-rendered settings); a root that is not a string is the file's own.
+ */
+export function readReverseRequest(
+  value: unknown,
+  dialects: readonly string[],
+  defaults: ReverseSettings,
+): ReverseRequest | null {
+  if (typeof value !== "object" || value === null) return null;
+  const request: Partial<ReverseRequest> = value as Partial<ReverseRequest>;
+  if (typeof request.source !== "string") return null;
+  const settings: Partial<ReverseSettings> = typeof request.settings === "object" && request.settings !== null
+    ? request.settings
+    : {};
+  return {
+    tool: "reverse",
+    source: request.source,
+    root: typeof request.root === "string" ? request.root : null,
+    settings: {
+      dialect: oneOf(settings.dialect, dialects, defaults.dialect),
+      inline_subschemas: flag(settings.inline_subschemas, defaults.inline_subschemas),
+    },
+  };
+}

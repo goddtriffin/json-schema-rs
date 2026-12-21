@@ -1,6 +1,7 @@
 mod documents;
 mod generate;
 mod retrieval;
+mod reverse;
 mod stderr;
 mod stdout;
 mod transform;
@@ -24,6 +25,16 @@ use transform::Transform;
 struct CliFailure {
     message: String,
     exit_code: i32,
+}
+
+impl CliFailure {
+    /// A misused command line, with clap's exit code for one (2).
+    fn usage(message: String) -> Self {
+        CliFailure {
+            message,
+            exit_code: 2,
+        }
+    }
 }
 
 impl From<String> for CliFailure {
@@ -222,15 +233,10 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     builder.build()
 }
 
-/// A `bundle`, `dereference` or `canonicalize` subcommand: a schema and its resources in, one
+/// The arguments of `bundle`, `dereference` and `canonicalize`: a schema and its resources in, one
 /// document out.
-fn transform_command(
-    name: &'static str,
-    about: &'static str,
-    output_help: &'static str,
-) -> Command {
-    Command::new(name)
-        .about(about)
+fn transform_args(command: Command, output_help: &'static str) -> Command {
+    command
         .arg(
             Arg::new("schema")
                 .short('s')
@@ -268,348 +274,399 @@ fn transform_command(
         .args(retrieval::retrieval_args())
 }
 
+/// The arguments of `generate`.
+#[expect(clippy::too_many_lines)]
+fn generate_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("lang")
+                .required(true)
+                .value_name("LANG")
+                .ignore_case(true)
+                .help("What to generate: rust (Rust types from JSON Schema) or json-schema (a JSON Schema from Rust source)"),
+        )
+        .arg(
+            Arg::new("output")
+                .short('o')
+                .long("output")
+                .value_name("PATH")
+                .value_parser(utils::path_arg)
+                .required_if_eq("lang", "rust")
+                .help("rust: the output directory (required); generated .rs files use sanitized paths and each dir has a mod.rs. json-schema: the file to write the schema to (default: stdout)"),
+        )
+        .arg(
+            Arg::new("inputs")
+                .required(true)
+                .value_name("INPUT")
+                .value_parser(utils::path_arg)
+                .num_args(1..)
+                .help("rust: JSON Schema file(s), directory(ies) to search for .json, or \"-\" for stdin. json-schema: one Rust file, or \"-\" for stdin"),
+        )
+        .args(reverse::reverse_args())
+        .args(jss_args())
+        .arg(
+            Arg::new("cgs-model-name-source")
+                .long("cgs-model-name-source")
+                .value_name("SOURCE")
+                .value_parser(["title-first", "property-key"])
+                .help("Codegen Settings: primary source for struct/type names (default: title-first)"),
+        )
+        .arg(
+            Arg::new("cgs-dedupe-mode")
+                .long("cgs-dedupe-mode")
+                .value_name("MODE")
+                .value_parser(["disabled", "functional", "full"])
+                .help("Codegen Settings: dedupe identical object schemas (default: full)"),
+        )
+        .arg(
+            Arg::new("cgs-unknown-properties")
+                .long("cgs-unknown-properties")
+                .value_name("MODE")
+                .value_parser(["capture", "drop"])
+                .help("Codegen Settings: keep (capture) or ignore (drop) object keys the schema does not name, overriding additionalProperties (default: follow the schema)"),
+        )
+        .arg(
+            Arg::new("cgs-unique-items")
+                .long("cgs-unique-items")
+                .value_name("TYPE")
+                .value_parser(["vec", "hash-set", "btree-set", "index-set"])
+                .help("Codegen Settings: Rust collection for uniqueItems arrays; a set rejects a duplicate item when deserializing (default: vec; index-set needs the `indexmap` feature)"),
+        )
+        .arg(
+            Arg::new("cgs-map-type")
+                .long("cgs-map-type")
+                .value_name("TYPE")
+                .value_parser(["btree-map", "hash-map", "index-map"])
+                .help("Codegen Settings: Rust map type for objects' string-keyed entries (maps and a struct's additional properties) (default: btree-map; index-map needs the `indexmap` feature)"),
+        )
+        .arg(
+            Arg::new("cgs-root-name")
+                .long("cgs-root-name")
+                .value_name("NAME")
+                .help("Codegen Settings: the name of each schema's root type, used as written; it outranks the title and keeps it when another type wants the same name (default: from the title or file name)"),
+        )
+        .arg(
+            Arg::new("cgs-visibility")
+                .long("cgs-visibility")
+                .value_name("VIS")
+                .value_parser(["public", "crate"])
+                .help("Codegen Settings: visibility of every generated item and field: public = pub, crate = pub(crate) (default: public)"),
+        )
+        .arg(
+            Arg::new("cgs-shared-path")
+                .long("cgs-shared-path")
+                .value_name("PATH")
+                .help("Codegen Settings: the Rust path each schema's file re-exports deduplicated types from (default: super::shared)"),
+        )
+        .arg(
+            Arg::new("cgs-header")
+                .long("cgs-header")
+                .value_name("TEXT")
+                .help("Codegen Settings: text written as // comments at the top of every generated file, one per line (e.g. a license or a regenerate command)"),
+        )
+        .arg(
+            Arg::new("cgs-crate-path")
+                .long("cgs-crate-path")
+                .value_name("PATH")
+                .help("Codegen Settings: the Rust path the generated code reaches json_schema_rs through, for a crate that depends on it through a re-export (default: json_schema_rs)"),
+        )
+        .arg(
+            Arg::new("cgs-macro-crate-path")
+                .long("cgs-macro-crate-path")
+                .value_name("PATH")
+                .help("Codegen Settings: the Rust path the generated code reaches the json_schema_rs_macro derives through (default: json_schema_rs_macro)"),
+        )
+        .arg(
+            Arg::new("cgs-flatten-single-entry-combinators")
+                .long("cgs-flatten-single-entry-combinators")
+                .action(clap::ArgAction::SetTrue)
+                .help("Codegen Settings: generate an anyOf / oneOf with exactly one entry as that entry's type instead of a one-variant enum (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-builders")
+                .long("cgs-builders")
+                .action(clap::ArgAction::SetTrue)
+                .help("Codegen Settings: generate a builder for every struct (Name::builder(), a setter per field, then try_into(); every missing or unconvertible field is reported, and a self-validating struct is validated) (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-string-enum-impls")
+                .long("cgs-string-enum-impls")
+                .value_name("BOOL")
+                .value_parser(clap::value_parser!(bool))
+                .help("Codegen Settings: string enums implement Display, FromStr and as_str() with their JSON values (default: true)"),
+        )
+        .arg(
+            Arg::new("cgs-schema-defaults")
+                .long("cgs-schema-defaults")
+                .action(clap::ArgAction::SetTrue)
+                .help("Codegen Settings: a type with a schema default (its own, or a struct's property defaults) implements Default with it, when the default is valid for the type (default: off)"),
+        )
+        .arg(
+            Arg::new("cgs-self-validating")
+                .long("cgs-self-validating")
+                .value_name("BOOL")
+                .value_parser(clap::value_parser!(bool))
+                .help("Codegen Settings: generated types validate themselves against their schema (validate(), TryFrom<serde_json::Value>, anyOf / oneOf variants chosen by validation); the generated code embeds the schema parts their validation reaches (default: true)"),
+        )
+        .arg(
+            Arg::new("cgs-constrained-newtypes")
+                .long("cgs-constrained-newtypes")
+                .value_name("BOOL")
+                .value_parser(clap::value_parser!(bool))
+                .help("Codegen Settings: generate a newtype for each string / integer / number / boolean whose schema asserts more than its Rust type holds (minLength, maxLength, pattern, bounds, multipleOf, ...); it validates on construction and deserialization (default: true)"),
+        )
+        .arg(
+            Arg::new("cgs-format-types")
+                .long("cgs-format-types")
+                .value_name("MODE")
+                .value_parser(["typed", "follow-dialect"])
+                .help("Codegen Settings: when a format with a Rust type gets it (uuid: uuid::Uuid with the `uuid` feature; date-time / date: chrono types with the `chrono` feature; ipv4 / ipv6: std::net): typed = always, even where 2019-09 / 2020-12 only annotate formats (a deliberate divergence); follow-dialect = only where the dialect asserts the format, else String (default: typed)"),
+        )
+        .arg(
+            Arg::new("cgs-discriminators")
+                .long("cgs-discriminators")
+                .value_name("MODE")
+                .value_parser(["ignored", "tagged"])
+                .help("Codegen Settings: what an OpenAPI `discriminator` beside a oneOf / anyOf of $refs does: ignored = nothing; tagged = with --cgs-self-validating false, the tag property picks the variant a union deserializes (mapping, else the component name; defaultMapping for a missing or unmapped tag) when every variant's struct declares the tag as a required string (default: ignored)"),
+        )
+        .arg(
+            Arg::new("cgs-read-write-only")
+                .long("cgs-read-write-only")
+                .value_name("MODE")
+                .value_parser(["follow-required", "optional"])
+                .help("Codegen Settings: what a required property marked readOnly or writeOnly (OpenAPI: sent only in responses / only in requests) becomes: follow-required = a required field, as `required` says; optional = an Option field, so one type holds both requests and responses (validate() still checks `required`) (default: follow-required)"),
+        )
+        .arg(
+            Arg::new("cgs-derive")
+                .long("cgs-derive")
+                .value_name("PATH")
+                .action(clap::ArgAction::Append)
+                .help("Codegen Settings: a derive macro every generated struct, enum and union gets on top of its own (e.g. schemars::JsonSchema); repeatable"),
+        )
+        .arg(
+            Arg::new("cgs-attr")
+                .long("cgs-attr")
+                .value_name("ATTR")
+                .action(clap::ArgAction::Append)
+                .help("Codegen Settings: an attribute every generated struct, enum and union gets, written as the text inside #[...] (e.g. non_exhaustive); repeatable"),
+        )
+        .arg(
+            Arg::new("cgs-patch")
+                .long("cgs-patch")
+                .value_name("FILE")
+                .value_parser(utils::path_arg)
+                .help("Codegen Settings: a JSON file of changes to single generated types, keyed by generated name: {\"Veg\": {\"rename\": \"Vegetable\", \"derives\": [\"Hash\"], \"attrs\": [\"non_exhaustive\"]}}"),
+        )
+        .arg(
+            Arg::new("cgs-convert")
+                .long("cgs-convert")
+                .value_name("TYPE=SCHEMA")
+                .action(clap::ArgAction::Append)
+                .help("Codegen Settings: generate TYPE wherever a subschema equals the JSON SCHEMA, ignoring annotations (e.g. 'rust_decimal::Decimal={\"type\":\"string\",\"format\":\"decimal\"}'); the first match wins; repeatable"),
+        )
+        .arg(
+            Arg::new("cgs-replace")
+                .long("cgs-replace")
+                .value_name("NAME=TYPE")
+                .action(clap::ArgAction::Append)
+                .help("Codegen Settings: use TYPE in place of the generated type NAME, which is not generated (e.g. Ipv4=my::Ipv4); repeatable"),
+        )
+        .arg(
+            Arg::new("cgs-crate")
+                .long("cgs-crate")
+                .value_name("[RENAME=]CRATE@VERSION")
+                .action(clap::ArgAction::Append)
+                .help("Codegen Settings: a crate the output depends on, whose types a subschema's x-rust-type extension may name; an extension whose version requirement VERSION meets uses the crate's type instead of generating one (e.g. my-types@1.2; * = any version, ! = never; RENAME= when the output knows the crate by another name); repeatable"),
+        )
+        .arg(
+            Arg::new("cgs-unknown-crates")
+                .long("cgs-unknown-crates")
+                .value_name("MODE")
+                .value_parser(["generate", "allow", "deny"])
+                .help("Codegen Settings: what an x-rust-type naming a crate not given by --cgs-crate does: generate = ignore the extension and generate the type; allow = use the extension's type; deny = fail (default: generate)"),
+        )
+        .args(retrieval::retrieval_args())
+}
+
+/// The arguments of `validate`.
+#[expect(clippy::too_many_lines)]
+fn validate_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("schema")
+                .short('s')
+                .long("schema")
+                .value_name("FILE")
+                .value_parser(utils::path_arg)
+                .help("Path to the JSON Schema file (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. If omitted, each payload's `$schema` property names its schema, resolved against the payload's file"),
+        )
+        .arg(
+            Arg::new("payload")
+                .short('p')
+                .long("payload")
+                .value_name("FILE")
+                .value_parser(utils::path_arg)
+                .action(clap::ArgAction::Append)
+                .help("Path to a JSON payload to validate (YAML 1.2 when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
+        )
+        .arg(
+            Arg::new("resource")
+                .short('r')
+                .long("resource")
+                .value_name("FILE")
+                .value_parser(utils::path_arg)
+                .action(clap::ArgAction::Append)
+                .help("A JSON Schema document the schema may reference, reached by its file: URI or its root $id. Repeatable."),
+        )
+        .arg(
+            Arg::new("regex-engine")
+                .long("regex-engine")
+                .value_name("ENGINE")
+                .value_parser(["ecma", "linear"])
+                .help("The engine for pattern and patternProperties: ecma = ECMA-262 as the spec requires (backtracking); linear = linear-time matching for untrusted schemas, refusing backreferences and lookaround (linear needs the `linear-regex` feature; default: ecma)"),
+        )
+        .arg(
+            Arg::new("regex-size-limit")
+                .long("regex-size-limit")
+                .value_name("BYTES")
+                .value_parser(clap::value_parser!(usize))
+                .help("The most memory one pattern may compile to under --regex-engine linear; a larger pattern is a schema error (needs the `linear-regex` feature; default: 10485760, 10 MiB)"),
+        )
+        .arg(
+            Arg::new("max-depth")
+                .long("max-depth")
+                .value_name("LEVELS")
+                .value_parser(clap::value_parser!(usize))
+                .help("How deeply evaluation may nest subschemas before the instance fails; at most the built-in stack guard (default: the guard, 2048 levels in a release build)"),
+        )
+        .arg(
+            Arg::new("max-errors")
+                .long("max-errors")
+                .value_name("COUNT")
+                .value_parser(clap::value_parser!(std::num::NonZeroUsize))
+                .conflicts_with("output")
+                .help("Report at most this many errors, ending evaluation at the last one (default: every error)"),
+        )
+        .arg(
+            Arg::new("masked")
+                .long("masked")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with("output")
+                .help("Print the errors without the payload's values (`/age: value is above maximum 10`), for logs of sensitive data"),
+        )
+        .arg(
+            Arg::new("messages")
+                .long("messages")
+                .value_name("FILE")
+                .value_parser(utils::path_arg)
+                .conflicts_with_all(["output", "masked"])
+                .help("A JSON object (YAML 1.2 when the file ends in .yaml or .yml) of message templates keyed by error kind, replacing those kinds' messages, for custom wording or another language: {\"AboveMaximum\": \"Wert {actual} ist größer als {maximum}\"}. Keys are the library's ValidationErrorKind variant names; placeholders are their fields"),
+        )
+        .arg(
+            Arg::new("best-match")
+                .long("best-match")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with_all(["output", "max-errors"])
+                .help("Print only the one error most likely to say what is wrong with each payload, as the library's best_match picks it (the summary still counts every error)"),
+        )
+        .arg(
+            Arg::new("apply-defaults")
+                .long("apply-defaults")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with("output")
+                .help("Insert the `default` of every missing property the schema lists before validating, and print the payload with its defaults to stdout when it conforms"),
+        )
+        .arg(
+            Arg::new("output")
+                .long("output")
+                .value_name("FORMAT")
+                .value_parser(["flag", "basic", "detailed", "verbose"])
+                .help("Print the result to stdout as JSON in a standard output format (2020-12 core §12): flag = the verdict; basic = a flat list of errors, or of the annotations of a valid payload; detailed = the same nested by schema structure; verbose = every subschema evaluated. With several payloads, a JSON array of {\"instance\": FILE, \"output\": ...} (default: one line per error on stderr)"),
+        )
+        .arg(
+            Arg::new("errors-only")
+                .long("errors-only")
+                .action(clap::ArgAction::SetTrue)
+                .requires("output")
+                .help("With --output, leave out the output of every payload that conforms"),
+        )
+        .args(jss_args())
+        .args(retrieval::retrieval_args())
+}
+
 #[expect(clippy::too_many_lines)]
 pub fn run() {
+    // Each subcommand's arguments are deferred: clap builds them only for the one that runs, so a
+    // command's startup does not pay for the others' arguments.
     let cmd = Command::new("jsonschemars")
         .version(env!("CARGO_PKG_VERSION"))
         .about("JSON Schema tooling: generate Rust types, validate JSON, bundle and dereference schemas")
         .subcommand(
             Command::new("generate")
-                .about("Generate Rust from one or more JSON Schema files or directories")
-                .arg(
-                    Arg::new("lang")
-                        .required(true)
-                        .value_name("LANG")
-                        .help("Target language (e.g. rust)"),
-                )
-                .arg(
-                    Arg::new("output")
-                        .short('o')
-                        .long("output")
-                        .value_name("DIR")
-                        .value_parser(utils::path_arg)
-                        .required(true)
-                        .help("Output directory; generated .rs files use sanitized paths and each dir has a mod.rs"),
-                )
-                .arg(
-                    Arg::new("inputs")
-                        .required(true)
-                        .value_name("INPUT")
-                        .value_parser(utils::path_arg)
-                        .num_args(1..)
-                        .help("JSON Schema file(s), directory(ies) to search for .json, or \"-\" for stdin"),
-                )
-                .args(jss_args())
-                .arg(
-                    Arg::new("cgs-model-name-source")
-                        .long("cgs-model-name-source")
-                        .value_name("SOURCE")
-                        .value_parser(["title-first", "property-key"])
-                        .help("Codegen Settings: primary source for struct/type names (default: title-first)"),
-                )
-                .arg(
-                    Arg::new("cgs-dedupe-mode")
-                        .long("cgs-dedupe-mode")
-                        .value_name("MODE")
-                        .value_parser(["disabled", "functional", "full"])
-                        .help("Codegen Settings: dedupe identical object schemas (default: full)"),
-                )
-                .arg(
-                    Arg::new("cgs-unknown-properties")
-                        .long("cgs-unknown-properties")
-                        .value_name("MODE")
-                        .value_parser(["capture", "drop"])
-                        .help("Codegen Settings: keep (capture) or ignore (drop) object keys the schema does not name, overriding additionalProperties (default: follow the schema)"),
-                )
-                .arg(
-                    Arg::new("cgs-unique-items")
-                        .long("cgs-unique-items")
-                        .value_name("TYPE")
-                        .value_parser(["vec", "hash-set", "btree-set", "index-set"])
-                        .help("Codegen Settings: Rust collection for uniqueItems arrays; a set rejects a duplicate item when deserializing (default: vec; index-set needs the `indexmap` feature)"),
-                )
-                .arg(
-                    Arg::new("cgs-map-type")
-                        .long("cgs-map-type")
-                        .value_name("TYPE")
-                        .value_parser(["btree-map", "hash-map", "index-map"])
-                        .help("Codegen Settings: Rust map type for objects' string-keyed entries (maps and a struct's additional properties) (default: btree-map; index-map needs the `indexmap` feature)"),
-                )
-                .arg(
-                    Arg::new("cgs-root-name")
-                        .long("cgs-root-name")
-                        .value_name("NAME")
-                        .help("Codegen Settings: the name of each schema's root type, used as written; it outranks the title and keeps it when another type wants the same name (default: from the title or file name)"),
-                )
-                .arg(
-                    Arg::new("cgs-visibility")
-                        .long("cgs-visibility")
-                        .value_name("VIS")
-                        .value_parser(["public", "crate"])
-                        .help("Codegen Settings: visibility of every generated item and field: public = pub, crate = pub(crate) (default: public)"),
-                )
-                .arg(
-                    Arg::new("cgs-shared-path")
-                        .long("cgs-shared-path")
-                        .value_name("PATH")
-                        .help("Codegen Settings: the Rust path each schema's file re-exports deduplicated types from (default: super::shared)"),
-                )
-                .arg(
-                    Arg::new("cgs-header")
-                        .long("cgs-header")
-                        .value_name("TEXT")
-                        .help("Codegen Settings: text written as // comments at the top of every generated file, one per line (e.g. a license or a regenerate command)"),
-                )
-                .arg(
-                    Arg::new("cgs-crate-path")
-                        .long("cgs-crate-path")
-                        .value_name("PATH")
-                        .help("Codegen Settings: the Rust path the generated code reaches json_schema_rs through, for a crate that depends on it through a re-export (default: json_schema_rs)"),
-                )
-                .arg(
-                    Arg::new("cgs-macro-crate-path")
-                        .long("cgs-macro-crate-path")
-                        .value_name("PATH")
-                        .help("Codegen Settings: the Rust path the generated code reaches the json_schema_rs_macro derives through (default: json_schema_rs_macro)"),
-                )
-                .arg(
-                    Arg::new("cgs-flatten-single-entry-combinators")
-                        .long("cgs-flatten-single-entry-combinators")
-                        .action(clap::ArgAction::SetTrue)
-                        .help("Codegen Settings: generate an anyOf / oneOf with exactly one entry as that entry's type instead of a one-variant enum (default: off)"),
-                )
-                .arg(
-                    Arg::new("cgs-builders")
-                        .long("cgs-builders")
-                        .action(clap::ArgAction::SetTrue)
-                        .help("Codegen Settings: generate a builder for every struct (Name::builder(), a setter per field, then try_into(); every missing or unconvertible field is reported, and a self-validating struct is validated) (default: off)"),
-                )
-                .arg(
-                    Arg::new("cgs-string-enum-impls")
-                        .long("cgs-string-enum-impls")
-                        .value_name("BOOL")
-                        .value_parser(clap::value_parser!(bool))
-                        .help("Codegen Settings: string enums implement Display, FromStr and as_str() with their JSON values (default: true)"),
-                )
-                .arg(
-                    Arg::new("cgs-schema-defaults")
-                        .long("cgs-schema-defaults")
-                        .action(clap::ArgAction::SetTrue)
-                        .help("Codegen Settings: a type with a schema default (its own, or a struct's property defaults) implements Default with it, when the default is valid for the type (default: off)"),
-                )
-                .arg(
-                    Arg::new("cgs-self-validating")
-                        .long("cgs-self-validating")
-                        .value_name("BOOL")
-                        .value_parser(clap::value_parser!(bool))
-                        .help("Codegen Settings: generated types validate themselves against their schema (validate(), TryFrom<serde_json::Value>, anyOf / oneOf variants chosen by validation); the generated code embeds the schema parts their validation reaches (default: true)"),
-                )
-                .arg(
-                    Arg::new("cgs-constrained-newtypes")
-                        .long("cgs-constrained-newtypes")
-                        .value_name("BOOL")
-                        .value_parser(clap::value_parser!(bool))
-                        .help("Codegen Settings: generate a newtype for each string / integer / number / boolean whose schema asserts more than its Rust type holds (minLength, maxLength, pattern, bounds, multipleOf, ...); it validates on construction and deserialization (default: true)"),
-                )
-                .arg(
-                    Arg::new("cgs-format-types")
-                        .long("cgs-format-types")
-                        .value_name("MODE")
-                        .value_parser(["typed", "follow-dialect"])
-                        .help("Codegen Settings: when a format with a Rust type gets it (uuid: uuid::Uuid with the `uuid` feature; date-time / date: chrono types with the `chrono` feature; ipv4 / ipv6: std::net): typed = always, even where 2019-09 / 2020-12 only annotate formats (a deliberate divergence); follow-dialect = only where the dialect asserts the format, else String (default: typed)"),
-                )
-                .arg(
-                    Arg::new("cgs-discriminators")
-                        .long("cgs-discriminators")
-                        .value_name("MODE")
-                        .value_parser(["ignored", "tagged"])
-                        .help("Codegen Settings: what an OpenAPI `discriminator` beside a oneOf / anyOf of $refs does: ignored = nothing; tagged = with --cgs-self-validating false, the tag property picks the variant a union deserializes (mapping, else the component name; defaultMapping for a missing or unmapped tag) when every variant's struct declares the tag as a required string (default: ignored)"),
-                )
-                .arg(
-                    Arg::new("cgs-read-write-only")
-                        .long("cgs-read-write-only")
-                        .value_name("MODE")
-                        .value_parser(["follow-required", "optional"])
-                        .help("Codegen Settings: what a required property marked readOnly or writeOnly (OpenAPI: sent only in responses / only in requests) becomes: follow-required = a required field, as `required` says; optional = an Option field, so one type holds both requests and responses (validate() still checks `required`) (default: follow-required)"),
-                )
-                .arg(
-                    Arg::new("cgs-derive")
-                        .long("cgs-derive")
-                        .value_name("PATH")
-                        .action(clap::ArgAction::Append)
-                        .help("Codegen Settings: a derive macro every generated struct, enum and union gets on top of its own (e.g. schemars::JsonSchema); repeatable"),
-                )
-                .arg(
-                    Arg::new("cgs-attr")
-                        .long("cgs-attr")
-                        .value_name("ATTR")
-                        .action(clap::ArgAction::Append)
-                        .help("Codegen Settings: an attribute every generated struct, enum and union gets, written as the text inside #[...] (e.g. non_exhaustive); repeatable"),
-                )
-                .arg(
-                    Arg::new("cgs-patch")
-                        .long("cgs-patch")
-                        .value_name("FILE")
-                        .value_parser(utils::path_arg)
-                        .help("Codegen Settings: a JSON file of changes to single generated types, keyed by generated name: {\"Veg\": {\"rename\": \"Vegetable\", \"derives\": [\"Hash\"], \"attrs\": [\"non_exhaustive\"]}}"),
-                )
-                .arg(
-                    Arg::new("cgs-convert")
-                        .long("cgs-convert")
-                        .value_name("TYPE=SCHEMA")
-                        .action(clap::ArgAction::Append)
-                        .help("Codegen Settings: generate TYPE wherever a subschema equals the JSON SCHEMA, ignoring annotations (e.g. 'rust_decimal::Decimal={\"type\":\"string\",\"format\":\"decimal\"}'); the first match wins; repeatable"),
-                )
-                .arg(
-                    Arg::new("cgs-replace")
-                        .long("cgs-replace")
-                        .value_name("NAME=TYPE")
-                        .action(clap::ArgAction::Append)
-                        .help("Codegen Settings: use TYPE in place of the generated type NAME, which is not generated (e.g. Ipv4=my::Ipv4); repeatable"),
-                )
-                .arg(
-                    Arg::new("cgs-crate")
-                        .long("cgs-crate")
-                        .value_name("[RENAME=]CRATE@VERSION")
-                        .action(clap::ArgAction::Append)
-                        .help("Codegen Settings: a crate the output depends on, whose types a subschema's x-rust-type extension may name; an extension whose version requirement VERSION meets uses the crate's type instead of generating one (e.g. my-types@1.2; * = any version, ! = never; RENAME= when the output knows the crate by another name); repeatable"),
-                )
-                .arg(
-                    Arg::new("cgs-unknown-crates")
-                        .long("cgs-unknown-crates")
-                        .value_name("MODE")
-                        .value_parser(["generate", "allow", "deny"])
-                        .help("Codegen Settings: what an x-rust-type naming a crate not given by --cgs-crate does: generate = ignore the extension and generate the type; allow = use the extension's type; deny = fail (default: generate)"),
-                )
-                .args(retrieval::retrieval_args()),
+                .about("Generate Rust types from JSON Schema files or directories (`generate rust`), or a JSON Schema from the #[derive(ToJsonSchema)] types of a Rust file (`generate json-schema`)")
+                .defer(generate_args),
         )
         .subcommand(
             Command::new("validate")
                 .about("Validate a JSON instance against a JSON Schema and the documents it references")
-                .arg(
-                    Arg::new("schema")
-                        .short('s')
-                        .long("schema")
-                        .value_name("FILE")
-                        .value_parser(utils::path_arg)
-                        .help("Path to the JSON Schema file (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. If omitted, each payload's `$schema` property names its schema, resolved against the payload's file"),
-                )
-                .arg(
-                    Arg::new("payload")
-                        .short('p')
-                        .long("payload")
-                        .value_name("FILE")
-                        .value_parser(utils::path_arg)
-                        .action(clap::ArgAction::Append)
-                        .help("Path to a JSON payload to validate (YAML 1.2 when it ends in .yaml or .yml). Repeatable; each payload gets its own verdict. If omitted, one payload is read from stdin."),
-                )
-                .arg(
-                    Arg::new("resource")
-                        .short('r')
-                        .long("resource")
-                        .value_name("FILE")
-                        .value_parser(utils::path_arg)
-                        .action(clap::ArgAction::Append)
-                        .help("A JSON Schema document the schema may reference, reached by its file: URI or its root $id. Repeatable."),
-                )
-                .arg(
-                    Arg::new("regex-engine")
-                        .long("regex-engine")
-                        .value_name("ENGINE")
-                        .value_parser(["ecma", "linear"])
-                        .help("The engine for pattern and patternProperties: ecma = ECMA-262 as the spec requires (backtracking); linear = linear-time matching for untrusted schemas, refusing backreferences and lookaround (linear needs the `linear-regex` feature; default: ecma)"),
-                )
-                .arg(
-                    Arg::new("regex-size-limit")
-                        .long("regex-size-limit")
-                        .value_name("BYTES")
-                        .value_parser(clap::value_parser!(usize))
-                        .help("The most memory one pattern may compile to under --regex-engine linear; a larger pattern is a schema error (needs the `linear-regex` feature; default: 10485760, 10 MiB)"),
-                )
-                .arg(
-                    Arg::new("max-depth")
-                        .long("max-depth")
-                        .value_name("LEVELS")
-                        .value_parser(clap::value_parser!(usize))
-                        .help("How deeply evaluation may nest subschemas before the instance fails; at most the built-in stack guard (default: the guard, 2048 levels in a release build)"),
-                )
-                .arg(
-                    Arg::new("max-errors")
-                        .long("max-errors")
-                        .value_name("COUNT")
-                        .value_parser(clap::value_parser!(std::num::NonZeroUsize))
-                        .conflicts_with("output")
-                        .help("Report at most this many errors, ending evaluation at the last one (default: every error)"),
-                )
-                .arg(
-                    Arg::new("masked")
-                        .long("masked")
-                        .action(clap::ArgAction::SetTrue)
-                        .conflicts_with("output")
-                        .help("Print the errors without the payload's values (`/age: value is above maximum 10`), for logs of sensitive data"),
-                )
-                .arg(
-                    Arg::new("messages")
-                        .long("messages")
-                        .value_name("FILE")
-                        .value_parser(utils::path_arg)
-                        .conflicts_with_all(["output", "masked"])
-                        .help("A JSON object (YAML 1.2 when the file ends in .yaml or .yml) of message templates keyed by error kind, replacing those kinds' messages, for custom wording or another language: {\"AboveMaximum\": \"Wert {actual} ist größer als {maximum}\"}. Keys are the library's ValidationErrorKind variant names; placeholders are their fields"),
-                )
-                .arg(
-                    Arg::new("best-match")
-                        .long("best-match")
-                        .action(clap::ArgAction::SetTrue)
-                        .conflicts_with_all(["output", "max-errors"])
-                        .help("Print only the one error most likely to say what is wrong with each payload, as the library's best_match picks it (the summary still counts every error)"),
-                )
-                .arg(
-                    Arg::new("apply-defaults")
-                        .long("apply-defaults")
-                        .action(clap::ArgAction::SetTrue)
-                        .conflicts_with("output")
-                        .help("Insert the `default` of every missing property the schema lists before validating, and print the payload with its defaults to stdout when it conforms"),
-                )
-                .arg(
-                    Arg::new("output")
-                        .long("output")
-                        .value_name("FORMAT")
-                        .value_parser(["flag", "basic", "detailed", "verbose"])
-                        .help("Print the result to stdout as JSON in a standard output format (2020-12 core §12): flag = the verdict; basic = a flat list of errors, or of the annotations of a valid payload; detailed = the same nested by schema structure; verbose = every subschema evaluated. With several payloads, a JSON array of {\"instance\": FILE, \"output\": ...} (default: one line per error on stderr)"),
-                )
-                .arg(
-                    Arg::new("errors-only")
-                        .long("errors-only")
-                        .action(clap::ArgAction::SetTrue)
-                        .requires("output")
-                        .help("With --output, leave out the output of every payload that conforms"),
-                )
-                .args(jss_args())
-                .args(retrieval::retrieval_args()),
+                .defer(validate_args),
         )
-        .subcommand(transform_command(
-            "bundle",
-            "Write one JSON Schema document that holds every document the schema references (2020-12 core §9.3)",
-            "Write the bundle to this file (default: stdout)",
-        ))
-        .subcommand(transform_command(
-            "dereference",
-            "Write the schema with every reference replaced by its target, for tools that do not resolve references (a recursive reference becomes a JSON Pointer to its ancestor)",
-            "Write the dereferenced schema to this file (default: stdout)",
-        ))
-        .subcommand(transform_command(
-            "canonicalize",
-            "Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum`, `required` and `dependentRequired`, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references",
-            "Write the canonical schema to this file (default: stdout)",
-        ));
+        .subcommand(
+            Command::new("bundle")
+                .about("Write one JSON Schema document that holds every document the schema references (2020-12 core §9.3)")
+                .defer(|command: Command| {
+                    transform_args(command, "Write the bundle to this file (default: stdout)")
+                }),
+        )
+        .subcommand(
+            Command::new("dereference")
+                .about("Write the schema with every reference replaced by its target, for tools that do not resolve references (a recursive reference becomes a JSON Pointer to its ancestor)")
+                .defer(|command: Command| {
+                    transform_args(command, "Write the dereferenced schema to this file (default: stdout)")
+                }),
+        )
+        .subcommand(
+            Command::new("canonicalize")
+                .about("Write the schema in one normal form (sorted keywords, deduplicated `type`, `enum`, `required` and `dependentRequired`, no assertions that accept everything, `{}` as `true`), keeping its verdicts, annotations and references")
+                .defer(|command: Command| {
+                    transform_args(command, "Write the canonical schema to this file (default: stdout)")
+                }),
+        );
     let matches = cmd.get_matches();
 
     let result: Result<(), CliFailure> = match matches.subcommand() {
-        Some(("generate", gen_m)) => {
+        Some(("generate", gen_m)) => 'generate: {
             let lang: &str = gen_m
                 .get_one::<String>("lang")
                 .map(String::as_str)
                 .expect("required LANG");
+            if lang.eq_ignore_ascii_case("json-schema") {
+                break 'generate reverse::run_reverse(gen_m);
+            }
+            if !lang.eq_ignore_ascii_case("rust") {
+                break 'generate Err(CliFailure::from(format!(
+                    "unsupported language: {lang}; supported: rust, json-schema"
+                )));
+            }
+            let mut reverse_only: Vec<String> = gen_m
+                .ids()
+                .map(clap::Id::as_str)
+                .filter(|id| reverse::is_reverse_arg(id))
+                .filter(|id| gen_m.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+                .map(|id| format!("--{id}"))
+                .collect();
+            reverse_only.sort();
+            if !reverse_only.is_empty() {
+                break 'generate Err(CliFailure::usage(format!(
+                    "{} {} to `generate json-schema` only",
+                    reverse_only.join(", "),
+                    if reverse_only.len() == 1 {
+                        "applies"
+                    } else {
+                        "apply"
+                    }
+                )));
+            }
             let output_dir: PathBuf = gen_m
                 .get_one::<PathBuf>("output")
                 .cloned()

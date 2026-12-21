@@ -1,8 +1,9 @@
 /**
  * The playground core, as a page talks to it: json-schema-rs (the `json_schema_rs_playground`
  * crate as wasm) in a module worker, off the page's thread. The full validator playground, the
- * home page's small one and the codegen playground all drive it through {@link startValidator};
- * the codegen page boots it with `tool: "codegen"` and names its work in {@link Words}.
+ * home page's small one, the codegen playground and the reverse codegen playground all drive it
+ * through {@link startValidator}; the codegen pages boot it with `tool: "codegen"` or
+ * `tool: "reverse"` (from a wasm built with the reverse feature) and name their work in {@link Words}.
  *
  * One batch of actions is in flight at a time, and later edits to the same document merge into
  * the queued one. A core that does not answer within {@link TIMEOUT_MS}, or whose worker fails, is
@@ -13,7 +14,7 @@
 import { connect, CoreClient } from "../engine/client.ts";
 import type { FromWorker } from "../engine/protocol.ts";
 import type { Doc } from "./files.ts";
-import type { CodegenSettings, Settings } from "./request.ts";
+import type { CodegenSettings, ReverseSettings, Settings } from "./request.ts";
 
 /** How long the core may take to answer before its worker is stopped (a pathological pattern). */
 export const TIMEOUT_MS: number = 10_000;
@@ -32,9 +33,18 @@ export interface ReportView {
   status: string;
   root: RootChoice | null;
   timing: string;
-  /** The codegen playground's generated Rust (to copy) and the file name to download it under. */
+  /**
+   * The codegen playground's generated Rust (to copy) and the file name to download it under. The reverse
+   * playground's schema is only in `html`; its `file` is null while there is none.
+   */
   code?: string | null;
   file?: string | null;
+  /** The reverse playground's types that can be the root, the one generated, and whether its schema opens in the validator. */
+  roots?: string[];
+  reverse_root?: string | null;
+  validates?: boolean;
+  /** How many warnings the reverse playground's `html` lists. */
+  warnings?: number;
 }
 
 export type Action =
@@ -44,7 +54,10 @@ export type Action =
   | { type: "set_instances"; documents: Doc[] }
   | { type: "choose_root"; name: string }
   | { type: "set_settings"; settings: Settings }
-  | { type: "set_codegen_settings"; settings: CodegenSettings };
+  | { type: "set_codegen_settings"; settings: CodegenSettings }
+  | { type: "edit_source"; text: string }
+  | { type: "set_source"; text: string }
+  | { type: "set_reverse_settings"; settings: ReverseSettings };
 
 /** How a page names the core's work in what it shows when the core cannot answer. */
 export interface Words {
