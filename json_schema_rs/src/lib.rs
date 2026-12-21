@@ -91,7 +91,7 @@ pub use reverse_code_gen::from_rust::{
 pub use reverse_code_gen::{
     GeneratedSchema, GeneratedSchemaResult, KeyNames, MetaSchema, NumberFormats,
     ReverseCodeGenError, ReverseCodeGenResult, ReverseCodeGenSettings, SchemaGenerator,
-    TargetDialect, ToJsonSchema, ToJsonSchemaKey,
+    TargetDialect, ToJsonSchema, ToJsonSchemaKey, transform,
 };
 pub use validated::Validated;
 #[cfg(feature = "linear-regex")]

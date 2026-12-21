@@ -642,6 +642,42 @@
     "type": "HoldsHandWrittenResource"
   },
   {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = to_boolean` runs Rust code on the schema, which only compiled code can run",
+    "type": "Broken"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = RemoveRefSiblings` runs Rust code on the schema, which only compiled code can run",
+    "type": "Choice"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = add_x` runs Rust code on the schema, which only compiled code can run",
+    "type": "Either"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = add_const` runs Rust code on the schema, which only compiled code can run",
+    "type": "Holder"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = add_x` runs Rust code on the schema, which only compiled code can run",
+    "type": "Meters"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = add_x` runs Rust code on the schema, which only compiled code can run",
+    "type": "Tagged"
+  },
+  {
     "file": "json_schema_rs_macro/tests/macro_conversions.rs",
     "kind": "UnknownType",
     "reason": "cannot find `converted_schemas::Decimal`: the crate `converted_schemas` is not read here, and only this file's types and the types json-schema-rs maps are known",

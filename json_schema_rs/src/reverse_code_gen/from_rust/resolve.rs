@@ -1898,6 +1898,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
 
     /// A container's annotations.
     fn container(&mut self, container: &Container<'_>) -> LContainer {
+        if let Some(transform) = &container.transform {
+            self.transform_error(transform);
+        }
         LContainer {
             title: container.title.clone(),
             description: match &container.description {
@@ -1933,6 +1936,9 @@ impl<'f, 'm> Lowerer<'f, 'm> {
     /// A named field.
     fn field(&mut self, field: &FieldModel<'_>, env: &Env) -> LField {
         let at: Span = field.key.span();
+        if let Some(transform) = &field.transform {
+            self.transform_error(transform);
+        }
         let ty: NodeId = match &field.schema {
             SchemaOf::Type(ty) => self.lower_ref(ty, at, env),
             SchemaOf::Function(path) => self.report(
@@ -2169,6 +2175,19 @@ impl<'f, 'm> Lowerer<'f, 'm> {
                 }
             }
         }
+    }
+
+    /// Reports a `#[json_schema(transform = expr)]`, whose Rust code rewrites the schema.
+    fn transform_error(&mut self, transform: &Expr) {
+        self.report(
+            DiagnosticKind::Transform,
+            transform.span(),
+            format!(
+                "`transform = {}` runs Rust code on the schema, which only compiled code can run",
+                token_text(transform)
+            ),
+            Some("remove `transform` to see the schema without it"),
+        );
     }
 
     /// Reports a `value = ...` that is not a JSON literal.

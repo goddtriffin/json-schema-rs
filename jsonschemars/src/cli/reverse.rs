@@ -6,6 +6,7 @@ use super::stderr::write_stderr_line;
 use super::stdout::write_stdout;
 use super::utils::display_schema_path;
 use clap::{Arg, ArgMatches};
+use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
 use json_schema_rs::{
     FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
     RustSource, SourceDiagnostic, SourceSpan, TargetDialect, rust_to_json_schema,
@@ -31,13 +32,20 @@ const DIALECTS: [(&str, TargetDialect); 12] = [
     ("openapi-3.1", TargetDialect::OpenApi31),
 ];
 
+/// `--rcgs-transform` values: the built-in transforms that take no parameters.
+const TRANSFORMS: [&str; 3] = [
+    "remove-ref-siblings",
+    "replace-bool-schemas",
+    "replace-const-value",
+];
+
 /// Whether the `generate` argument `id` belongs to `generate json-schema` only.
 pub(crate) fn is_reverse_arg(id: &str) -> bool {
     id == "root" || id.starts_with("rcgs-")
 }
 
 /// `--root` and the Reverse Codegen Settings (`rcgs-`) arguments of `generate json-schema`.
-pub(crate) fn reverse_args() -> [Arg; 6] {
+pub(crate) fn reverse_args() -> [Arg; 7] {
     [
         Arg::new("root")
             .long("root")
@@ -65,6 +73,12 @@ pub(crate) fn reverse_args() -> [Arg; 6] {
             .value_name("FORMATS")
             .value_parser(["openapi", "schemars"])
             .help("Reverse Codegen Settings: the `format` number types carry: openapi (int32, int64, float, double) or schemars (int8 .. uint64, float, double) (default: none)"),
+        Arg::new("rcgs-transform")
+            .long("rcgs-transform")
+            .value_name("TRANSFORM")
+            .value_parser(TRANSFORMS)
+            .action(clap::ArgAction::Append)
+            .help("Reverse Codegen Settings: rewrite the finished schema, once per flag, in order: remove-ref-siblings (a $ref with siblings into its own allOf entry), replace-bool-schemas (true / false as {} / {\"not\": {}}) or replace-const-value (const as a one-value enum) (default: none)"),
     ]
 }
 
@@ -94,6 +108,17 @@ fn reverse_settings(matches: &ArgMatches) -> ReverseCodeGenSettings {
         Some("openapi") => builder = builder.number_formats(NumberFormats::OpenApi),
         Some("schemars") => builder = builder.number_formats(NumberFormats::Schemars),
         _ => {}
+    }
+    for name in matches
+        .get_many::<String>("rcgs-transform")
+        .into_iter()
+        .flatten()
+    {
+        builder = match name.as_str() {
+            "remove-ref-siblings" => builder.transform(RemoveRefSiblings),
+            "replace-bool-schemas" => builder.transform(ReplaceBoolSchemas::default()),
+            _ => builder.transform(ReplaceConstValue),
+        };
     }
     builder.build()
 }

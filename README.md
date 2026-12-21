@@ -285,6 +285,9 @@ It prints a 2020-12 schema that follows the serde attributes: `hostName` with it
 `description`, `port` with `minimum` 1 and `maximum` 65535, and only `hostName` and `port` required.
 It accepts keys `Config` does not name, as serde does; `#[serde(deny_unknown_fields)]` rejects them.
 `SchemaGenerator` with `ReverseCodeGenSettings` targets another draft (draft 0 to 2020-12) or OpenAPI.
+Transforms post-process the output, as schemars' do: `settings.transforms.push(Box::new(RemoveRefSiblings))`
+rewrites the whole document, `#[json_schema(transform = add_x)]` one type or field. The built-ins are in
+`json_schema_rs::transform`.
 
 ### Generate a schema from Rust source
 
@@ -321,6 +324,7 @@ is an error at its line and column, if the root type reaches it:
 | Not supported | Instead |
 |---|---|
 | `#[json_schema(schema_with = "...")]` | Describe the field with `#[json_schema(...)]` attributes |
+| `#[json_schema(transform = ...)]` | `--rcgs-transform` for a built-in, else the derive |
 | A hand-written `impl ToJsonSchema` | Derive it |
 | A type from another file or crate | Put the type in the file |
 | A type a macro writes, `include_str!` and `env!` in attributes | Write it out |
@@ -350,7 +354,7 @@ jsonschemars generate json-schema src/model.rs --root Order -o schema.json
 `generate json-schema` prints the schema `#[derive(ToJsonSchema)]` gives the file's root type, without
 compiling it: `--root` (default: `type Root = ...;`, else the first derived type without generic
 parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definitions-path`,
-`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`). What
+`--rcgs-inline-subschemas`, `--rcgs-meta-schema`, `--rcgs-number-formats`, `--rcgs-transform`). What
 [only compiled code can run](#generate-a-schema-from-rust-source) is an error at its line and column, the
 way rustc shows one:
 

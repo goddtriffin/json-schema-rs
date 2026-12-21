@@ -1,6 +1,7 @@
 //! Settings for [`SchemaGenerator`](super::SchemaGenerator): which dialect the schema is written
 //! in and how the document is laid out.
 
+use super::transform::GenTransform;
 use crate::json_schema::SpecVersion;
 use std::fmt;
 
@@ -174,7 +175,7 @@ pub enum NumberFormats {
 /// let actual: String = serde_json::to_string(&schema.unwrap()).unwrap();
 /// assert_eq!(expected, actual);
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ReverseCodeGenSettings {
     /// The dialect to write. `None` is JSON Schema 2020-12.
     pub dialect: Option<TargetDialect>,
@@ -196,6 +197,16 @@ pub struct ReverseCodeGenSettings {
 
     /// The `format` number types carry. `None` writes none.
     pub number_formats: Option<NumberFormats>,
+
+    /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
+    /// document in the target dialect, once on the root (its definitions taken out) and once
+    /// on each definition. They change what [`GeneratedSchema::to_value`] and the
+    /// [`Serialize`](serde::Serialize) impl write, not the 2020-12 model of
+    /// [`GeneratedSchema::schema`]. None by default.
+    ///
+    /// [`GeneratedSchema::to_value`]: super::GeneratedSchema::to_value
+    /// [`GeneratedSchema::schema`]: super::GeneratedSchema::schema
+    pub transforms: Vec<Box<dyn GenTransform>>,
 }
 
 impl ReverseCodeGenSettings {
@@ -259,6 +270,13 @@ impl ReverseCodeGenSettingsBuilder {
         self
     }
 
+    /// Appends `transform` to [`ReverseCodeGenSettings::transforms`].
+    #[must_use]
+    pub fn transform(mut self, transform: impl GenTransform) -> Self {
+        self.settings.transforms.push(Box::new(transform));
+        self
+    }
+
     /// Builds the settings. Any setting not set keeps its default.
     #[must_use]
     pub fn build(self) -> ReverseCodeGenSettings {
@@ -268,6 +286,7 @@ impl ReverseCodeGenSettingsBuilder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::transform::RemoveRefSiblings;
     use super::*;
 
     #[test]
@@ -279,27 +298,47 @@ mod tests {
 
     #[test]
     fn builder_sets_every_setting() {
-        let expected: ReverseCodeGenSettings = ReverseCodeGenSettings {
-            dialect: Some(TargetDialect::Draft07),
-            definitions_path: Some("/x/y".to_string()),
-            inline_subschemas: true,
-            meta_schema: MetaSchema::Omit,
-            number_formats: Some(NumberFormats::OpenApi),
-        };
-        let actual: ReverseCodeGenSettings = ReverseCodeGenSettings::builder()
-            .dialect(TargetDialect::Draft07)
-            .definitions_path("/x/y")
-            .inline_subschemas(true)
-            .meta_schema(MetaSchema::Omit)
-            .number_formats(NumberFormats::OpenApi)
-            .build();
+        // The settings hold boxed transforms, which have no equality: compared as written.
+        let expected: String = format!(
+            "{:?}",
+            ReverseCodeGenSettings {
+                dialect: Some(TargetDialect::Draft07),
+                definitions_path: Some("/x/y".to_string()),
+                inline_subschemas: true,
+                meta_schema: MetaSchema::Omit,
+                number_formats: Some(NumberFormats::OpenApi),
+                transforms: vec![Box::new(RemoveRefSiblings)],
+            }
+        );
+        let actual: String = format!(
+            "{:?}",
+            ReverseCodeGenSettings::builder()
+                .dialect(TargetDialect::Draft07)
+                .definitions_path("/x/y")
+                .inline_subschemas(true)
+                .meta_schema(MetaSchema::Omit)
+                .number_formats(NumberFormats::OpenApi)
+                .transform(RemoveRefSiblings)
+                .build()
+        );
         assert_eq!(expected, actual);
     }
 
     #[test]
     fn builder_without_calls_builds_the_default() {
-        let expected: ReverseCodeGenSettings = ReverseCodeGenSettings::default();
-        let actual: ReverseCodeGenSettings = ReverseCodeGenSettings::builder().build();
+        let expected: String = format!("{:?}", ReverseCodeGenSettings::default());
+        let actual: String = format!("{:?}", ReverseCodeGenSettings::builder().build());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn settings_clone_their_transforms() {
+        let settings: ReverseCodeGenSettings = ReverseCodeGenSettings::builder()
+            .transform(RemoveRefSiblings)
+            .build();
+        let expected: String =
+            "[json_schema_rs::reverse_code_gen::transform::RemoveRefSiblings]".to_string();
+        let actual: String = format!("{:?}", settings.clone().transforms);
         assert_eq!(expected, actual);
     }
 

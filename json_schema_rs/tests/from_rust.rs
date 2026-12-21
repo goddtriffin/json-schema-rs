@@ -256,6 +256,23 @@ fn schema_with_is_at_the_attribute() {
 }
 
 #[test]
+fn transform_is_at_its_expression() {
+    let text: &str = "#[derive(ToJsonSchema)]\n#[json_schema(transform = add_x)]\nstruct A {\n    #[json_schema(transform = |s: &mut Value| ())]\n    x: u8,\n}\n";
+    assert_eq!(
+        located(text, None),
+        vec![
+            (DiagnosticKind::Transform, "add_x".to_owned(), 2, 27),
+            (
+                DiagnosticKind::Transform,
+                "|s: &mut Value| ()".to_owned(),
+                4,
+                31
+            ),
+        ]
+    );
+}
+
+#[test]
 fn macro_type_is_at_the_macro() {
     let text: &str = "#[derive(ToJsonSchema)]\nstruct A { x: my_type!() }\n";
     assert_eq!(

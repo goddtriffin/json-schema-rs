@@ -67,6 +67,8 @@ pub enum DiagnosticKind {
     HandWrittenImpl,
     /// `#[json_schema(schema_with = "path")]`: a Rust function computes the schema.
     SchemaFunction,
+    /// `#[json_schema(transform = expr)]`: Rust code rewrites the schema.
+    Transform,
     /// A macro that would have to be expanded.
     Macro,
     /// A type that depends on trait resolution (`T::Item`, `dyn Trait`, ...).

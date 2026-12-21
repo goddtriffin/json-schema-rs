@@ -95,6 +95,8 @@ pub struct Container<'a> {
     pub comment: Option<String>,
     /// `id`.
     pub id: Option<String>,
+    /// `transform`: an expression whose value rewrites the finished schema.
+    pub transform: Option<Expr>,
 }
 
 /// A container's description.
@@ -221,6 +223,8 @@ pub struct FieldModel<'a> {
     pub deprecated: bool,
     /// `default`.
     pub default: Option<DefaultValue>,
+    /// `transform`: an expression whose value rewrites the field's finished schema.
+    pub transform: Option<Expr>,
 }
 
 /// Where a field's schema comes from.

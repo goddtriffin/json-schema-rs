@@ -120,18 +120,21 @@ enum ValueKind {
     Default,
     /// `key = <JSON literal>`, read by [`variant_value_tokens`].
     Json,
+    /// `key = <expression>`, not a string literal: a transform (see [`transform_value`]).
+    Transform,
 }
 
-const CONTAINER_KEYS: [(&str, ValueKind); 6] = [
+const CONTAINER_KEYS: [(&str, ValueKind); 7] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
     ("title", ValueKind::String),
     ("description", ValueKind::String),
     ("comment", ValueKind::String),
+    ("transform", ValueKind::Transform),
 ];
 
-const NEWTYPE_KEYS: [(&str, ValueKind); 14] = [
+const NEWTYPE_KEYS: [(&str, ValueKind); 15] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
@@ -146,9 +149,10 @@ const NEWTYPE_KEYS: [(&str, ValueKind); 14] = [
     ("min_length", ValueKind::Count),
     ("max_length", ValueKind::Count),
     ("pattern", ValueKind::String),
+    ("transform", ValueKind::Transform),
 ];
 
-const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 8] = [
+const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 9] = [
     ("crate", ValueKind::String),
     ("bound", ValueKind::String),
     ("id", ValueKind::String),
@@ -157,9 +161,10 @@ const UNTAGGED_ENUM_KEYS: [(&str, ValueKind); 8] = [
     ("comment", ValueKind::String),
     ("one_of", ValueKind::Flag),
     ("flatten_single_entry", ValueKind::Flag),
+    ("transform", ValueKind::Transform),
 ];
 
-const FIELD_KEYS: [(&str, ValueKind); 17] = [
+const FIELD_KEYS: [(&str, ValueKind); 18] = [
     ("required", ValueKind::Flag),
     ("with", ValueKind::String),
     ("schema_with", ValueKind::String),
@@ -177,6 +182,7 @@ const FIELD_KEYS: [(&str, ValueKind); 17] = [
     ("min_items", ValueKind::Count),
     ("max_items", ValueKind::Count),
     ("unique_items", ValueKind::Flag),
+    ("transform", ValueKind::Transform),
 ];
 
 /// Where a `#[json_schema(...)]` attribute sits, which decides the keys it takes: exactly the
@@ -519,7 +525,45 @@ fn check_value(meta: &Meta, key: &str, kind: ValueKind) -> SynResult<()> {
         ValueKind::Number => number_value(meta, key).map(drop),
         ValueKind::Default => default_value(meta).map(drop),
         ValueKind::Json => Ok(()),
+        ValueKind::Transform => transform_value(meta).map(drop),
     }
+}
+
+/// The expression of `transform = expr`: any expression whose value is a
+/// `json_schema_rs::transform::Transform`, such as a function path or a closure. A string
+/// literal is an error naming the expression form (schemars 0.8 took a string).
+#[inline]
+fn transform_value(meta: &Meta) -> SynResult<&Expr> {
+    let Meta::NameValue(nv) = meta else {
+        return Err(value_error(
+            meta,
+            "json_schema(transform = ...) requires an expression, such as a function path"
+                .to_string(),
+        ));
+    };
+    let expr: &Expr = ungrouped(&nv.value);
+    if let Expr::Lit(syn::ExprLit {
+        lit: Lit::Str(lit), ..
+    }) = expr
+    {
+        return Err(Error::new_spanned(
+            lit,
+            format!(
+                "json_schema(transform = ...) takes an expression, not a string: did you mean \
+                 `transform = {}`?",
+                lit.value()
+            ),
+        ));
+    }
+    Ok(expr)
+}
+
+/// The `#[json_schema(transform = expr)]` expression in `attrs`, if any.
+#[inline]
+fn transform_attr(attrs: &[Attribute]) -> SynResult<Option<Expr>> {
+    json_schema_arg(attrs, "transform")?
+        .map(|meta: Meta| transform_value(&meta).cloned())
+        .transpose()
 }
 
 /// Add `error` to `errors`, the errors found so far (each becomes its own compile error).
@@ -1643,6 +1687,7 @@ fn read_container(attrs: &[Attribute]) -> SynResult<Container<'_>> {
         description: container_description(attrs)?,
         comment: container_comment(attrs)?,
         id,
+        transform: transform_attr(attrs)?,
     })
 }
 
@@ -1839,6 +1884,7 @@ fn read_field(
     let deprecated: bool = field_deprecated(field)?;
     let aliases: Vec<LitStr> = serde_aliases(&field.attrs, &key, span)?;
     let default: Option<DefaultValue> = field_default(field)?;
+    let transform: Option<Expr> = transform_attr(&field.attrs)?;
     Ok(FieldModel {
         key: key_lit,
         aliases,
@@ -1859,6 +1905,7 @@ fn read_field(
         pattern,
         deprecated,
         default,
+        transform,
     })
 }
 

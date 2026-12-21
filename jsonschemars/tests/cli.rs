@@ -10679,6 +10679,7 @@ fn cli_generate_json_schema_writes_output_file() {
 /// same settings.
 #[test]
 fn cli_generate_json_schema_settings_match_the_library() {
+    use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
     use json_schema_rs::{
         FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings, RustSource,
         TargetDialect, rust_to_json_schema,
@@ -10686,7 +10687,7 @@ fn cli_generate_json_schema_settings_match_the_library() {
     let root: PathBuf = repo_root();
     let text: String = fs::read_to_string(root.join("json_schema_rs_website/reverse/nested.rs"))
         .expect("reads the example");
-    let cases: [(&[&str], ReverseCodeGenSettings); 4] = [
+    let cases: [(&[&str], ReverseCodeGenSettings); 5] = [
         (
             &["--rcgs-inline-subschemas"],
             ReverseCodeGenSettings::builder()
@@ -10727,6 +10728,21 @@ fn cli_generate_json_schema_settings_match_the_library() {
                 .number_formats(NumberFormats::OpenApi)
                 .dialect(TargetDialect::Draft07)
                 .definitions_path("/definitions/models")
+                .build(),
+        ),
+        (
+            &[
+                "--rcgs-transform",
+                "replace-bool-schemas",
+                "--rcgs-transform",
+                "remove-ref-siblings",
+                "--rcgs-transform",
+                "replace-const-value",
+            ],
+            ReverseCodeGenSettings::builder()
+                .transform(ReplaceBoolSchemas::default())
+                .transform(RemoveRefSiblings)
+                .transform(ReplaceConstValue)
                 .build(),
         ),
     ];

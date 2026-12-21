@@ -4156,7 +4156,7 @@ Spec: [2020-12 core §8.2.3.2](https://json-schema.org/draft/2020-12/draft-bhutt
 ### Target dialect and document layout
 
 `ReverseCodeGenSettings` picks the target dialect (draft 0 to 2020-12, OpenAPI 3.0 / 3.1), the definitions
-path, inlining, the `$schema` written and number formats; the default is spec-exact 2020-12.
+path, inlining, the `$schema` written, number formats and transforms; the default is spec-exact 2020-12.
 
 - **Build as 2020-12, convert once.** The derive, containers and hand-written impls all produce 2020-12 and
   none knows the target, so one pass over the finished document (`dialect.rs`, explicit stack) converts it.
@@ -4466,6 +4466,50 @@ draft 7. The derive emits none of them.
   URI must be absolute.
 - **`number_formats`** is written only by `json_schema_with` (a standalone number `json_schema()` has no
   generator). In the OpenAPI mapping `u64` has no format: OpenAPI defines no unsigned 64-bit one.
+
+#### Transforms
+
+schemars' `Transform`, for output tools need in a shape the spec does not require.
+
+- **A transform rewrites JSON** (`transform::Transform`, `fn transform(&mut self, &mut Value)`; any
+  `FnMut(&mut Value)` is one). The output in a target dialect is JSON, not the model, so a transform must see
+  JSON to see what is written. `transform_subschemas` reaches the direct subschemas by keyword name across
+  every dialect; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
+  what the transform just wrote).
+- **`ReverseCodeGenSettings::transforms` run after the target-dialect conversion**, in order, each once on
+  the root (its definitions taken out) and once on each definition, whatever the definitions path
+  (`/$defs`, `/definitions`, `/components/schemas`, a custom one). The definitions come out so the root's
+  pass does not see them as siblings and no definition is rewritten twice. They change `to_value()` and
+  `Serialize`; `schema()` stays the exact 2020-12 model the types define. None by default, and the default
+  path skips the step: no clone, no walk. Rejected: running them before the conversion, on the model, as
+  then they could not see or fix what the conversion writes (`definitions`, `nullable`, draft 4's bounds),
+  and the model cannot hold another dialect's shapes. schemars runs them once on the whole document, so they
+  miss `components/schemas`.
+- **`#[json_schema(transform = expr)]`** on a struct, newtype, enum or named field runs `expr` on that
+  schema as the derive builds it, after every other key; `expr` is any expression whose value is a
+  `Transform` (a function path, a closure, a built-in), never a string (an error that names the expression
+  form). It is a 2020-12 schema then, before the conversion, so the conversion still writes the result
+  exactly; refs to other types are `$ref`s to definitions not yet named. The schema is written as JSON,
+  transformed and read back; a result that is not a schema object is `InvalidSchema` and the schema stays.
+  Not on variants or tuple fields: their schemas are parts the enum builds, not a schema of their own.
+- **Built-ins keep the schema valid in the dialect it is written in**, so each suits every target:
+  `RemoveRefSiblings` (`$ref` with siblings into its own `allOf` entry), `ReplaceBoolSchemas`
+  (`true` / `false` as `{}` / `{"not": {}}`; `skip_additional_properties` keeps a boolean
+  `additionalProperties` but still rewrites an object one), `ReplaceConstValue` (`const` as a one-value
+  `enum`, into an `allOf` entry beside an existing `enum` so both still hold; schemars overwrites it) and
+  `RestrictFormats` (drops each `format` not allowed; `defined_by(SpecVersion)` allows the formats that
+  draft defines, since a definition carries no `$schema` to infer them from).
+- **Dropped: the built-ins that only turn one dialect into another**, which the target dialect does exactly:
+  `ReplacePrefixItems` (draft-07 and 2019-09 targets write `items` / `additionalItems`; on 2020-12 it
+  changes what `items` means), `ReplaceUnevaluatedProperties` (drafts 4 to 7 distribute
+  `unevaluatedProperties` exactly; schemars' version approximates), `AddNullable` and `SetSingleExample`
+  (`nullable` and `example` are OpenAPI 3.0 keywords, which the OpenAPI 3.0 target writes).
+- **The CLI's `--rcgs-transform` offers the built-ins without parameters** (`remove-ref-siblings`,
+  `replace-bool-schemas`, `replace-const-value`), repeatable and run in order. `RestrictFormats` needs a format
+  list, and a custom transform is Rust code; both stay library-only.
+- **`from_rust` reports `#[json_schema(transform = expr)]`** at the expression, as it does `schema_with`:
+  the expression is Rust code only compiled code can run, and a schema written without it would be wrong
+  without saying so.
 
 ### Required, optional and nullable fields
 

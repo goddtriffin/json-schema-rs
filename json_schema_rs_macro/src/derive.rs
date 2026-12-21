@@ -468,6 +468,19 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
         ),
         ("deprecated", field.deprecated.then(|| quote! { true })),
         ("default", some(field.default.as_ref().map(default_literal))),
+        (
+            "transform",
+            field.transform.as_ref().map(|expr: &syn::Expr| {
+                quote! {
+                    Some((|
+                        generator: &mut __json_schema_rs::SchemaGenerator,
+                        schema: __json_schema_rs::JsonSchema,
+                    | -> __json_schema_rs::JsonSchema {
+                        #support::transformed(generator, schema, &mut (#expr))
+                    }) as #support::TransformFn)
+                }
+            }),
+        ),
     ]);
     quote! {
         #support::FieldSpec {
@@ -521,22 +534,28 @@ fn expand_newtype_to_json_schema(
     let spec: TokenStream2 = quote! {
         const { &#support::NewtypeSpec { #(#set)* ..#support::NewtypeSpec::NONE } }
     };
-    let body: TokenStream2 = quote! {
-        #support::newtype_schema(
-            generator,
-            #spec,
-            #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_with),
-        )
-    };
+    let body: TokenStream2 = with_transform(
+        &newtype.container,
+        quote! {
+            #support::newtype_schema(
+                generator,
+                #spec,
+                #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_with),
+            )
+        },
+    );
     // serde reads a newtype (or a transparent struct) under `#[serde(flatten)]` as its field, so
     // it has the field's flattened schema, with the annotations only.
-    let flattened_body: TokenStream2 = quote! {
-        #support::newtype_flattened(
-            generator,
-            #spec,
-            #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
-        )
-    };
+    let flattened_body: TokenStream2 = with_transform(
+        &newtype.container,
+        quote! {
+            #support::newtype_flattened(
+                generator,
+                #spec,
+                #support::SchemaRef::Static(<#ty as __json_schema_rs::ToJsonSchema>::json_schema_flattened),
+            )
+        },
+    );
     // A newtype that holds itself ends the walk there.
     let flattened_keys: TokenStream2 = quote! {
         #support::newtype_flattened_keys(
@@ -557,14 +576,32 @@ fn expand_newtype_to_json_schema(
 
 /// `schema_expr` (a `JsonSchema` expression) with the container's `$id`, `title`,
 /// `description` (or doc comments) and `comment` on top: each one set replaces what the schema
-/// has.
+/// has. The container's `transform`, if any, then rewrites the result.
 fn with_container(container: &Container, schema_expr: &TokenStream2) -> TokenStream2 {
-    match container_spec(container) {
+    let annotated: TokenStream2 = match container_spec(container) {
         None => schema_expr.clone(),
         Some(spec) => {
             let support: TokenStream2 = support();
             quote! {
                 #support::ContainerSpec::apply(const { &#spec }, #schema_expr)
+            }
+        }
+    };
+    with_transform(container, annotated)
+}
+
+/// `schema_expr` (a `JsonSchema` expression, `generator` in scope) rewritten by the
+/// container's `#[json_schema(transform = expr)]`, or unchanged without one.
+fn with_transform(container: &Container, schema_expr: TokenStream2) -> TokenStream2 {
+    match &container.transform {
+        None => schema_expr,
+        Some(expr) => {
+            let support: TokenStream2 = support();
+            quote! {
+                {
+                    let schema: __json_schema_rs::JsonSchema = #schema_expr;
+                    #support::transformed(generator, schema, &mut (#expr))
+                }
             }
         }
     }
@@ -949,14 +986,17 @@ fn expand_value_enum(
             quote! { Some(#spec) }
         },
     );
-    let body: TokenStream2 = quote! {
-        #support::value_enum_schema(
-            generator,
-            const { &#container_expr },
-            const { &[#(#value_exprs),*] },
-            #buffered,
-        )
-    };
+    let body: TokenStream2 = with_transform(
+        container,
+        quote! {
+            #support::value_enum_schema(
+                generator,
+                const { &#container_expr },
+                const { &[#(#value_exprs),*] },
+                #buffered,
+            )
+        },
+    );
     // Under `#[serde(flatten)]` serde reads a unit variant as its key with a `null` value.
     let flattened: TokenStream2 = enum_spec_body(spec, true);
     named_type_impl(
@@ -1167,11 +1207,12 @@ mod tests {
         source.find(needle).expect("needle in source")
     }
 
-    const STRUCT_KEYS: &str = "`crate`, `bound`, `id`, `title`, `description` or `comment`";
+    const STRUCT_KEYS: &str =
+        "`crate`, `bound`, `id`, `title`, `description`, `comment` or `transform`";
     const FIELD_KEYS: &str = "`required`, `with`, `schema_with`, `description`, `default`, \
         `deprecated`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, \
-        `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items` or \
-        `unique_items`";
+        `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`, `max_items`, \
+        `unique_items` or `transform`";
 
     /// The error message `expand_to_json_schema` gives for `source`, or `None` when it expands.
     fn expansion_error(source: &str) -> Option<String> {
@@ -1541,7 +1582,7 @@ mod tests {
             "unknown json_schema key `min_lenght` on a newtype struct (did you mean \
              `min_length`?); expected `crate`, `bound`, `id`, `title`, `description`, \
              `comment`, `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, \
-             `min_length`, `max_length` or `pattern`"
+             `min_length`, `max_length`, `pattern` or `transform`"
                 .to_string(),
             column(source, "min_lenght"),
         )];
@@ -1581,12 +1622,75 @@ mod tests {
     }
 
     #[test]
+    fn transform_takes_an_expression_on_containers_and_named_fields() {
+        let expected: Vec<Located> = Vec::new();
+        let actual: Vec<Located> = [
+            "#[json_schema(transform = add_x)] struct S { #[json_schema(transform = |s: &mut V| ())] a: i32 }",
+            "#[json_schema(transform = add_x)] struct N(String);",
+            "#[json_schema(transform = transform::RemoveRefSiblings)] enum E { A, B }",
+            "#[serde(untagged)] #[json_schema(transform = make())] enum U { A(i32), B(String) }",
+            "enum V { A { #[json_schema(transform = add_x)] a: i32 } }",
+        ]
+        .into_iter()
+        .flat_map(expansion_errors)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transform_as_a_string_is_an_error_naming_the_expression() {
+        let source: &str = r#"#[json_schema(transform = "add_x")] struct S { a: i32 }"#;
+        let expected: Vec<Located> = vec![(
+            "json_schema(transform = ...) takes an expression, not a string: did you mean \
+             `transform = add_x`?"
+                .to_string(),
+            column(source, r#""add_x""#),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn bare_transform_is_an_error() {
+        let source: &str = "struct S { #[json_schema(transform)] a: i32 }";
+        let expected: Vec<Located> = vec![(
+            "json_schema(transform = ...) requires an expression, such as a function path"
+                .to_string(),
+            column(source, "transform)"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transform_on_a_tuple_field_or_variant_does_not_apply() {
+        let source: &str =
+            "enum E { #[json_schema(transform = f)] A(#[json_schema(transform = f)] i32) }";
+        let expected: Vec<Located> = vec![
+            (
+                "json_schema key `transform` does not apply to an enum variant; it applies to \
+                 structs, enums and named fields; expected `value`"
+                    .to_string(),
+                column(source, "transform = f)] A"),
+            ),
+            (
+                "json_schema key `transform` does not apply to a tuple variant's field; it \
+                 applies to structs, enums and named fields; expected `with`"
+                    .to_string(),
+                column(source, "transform = f)] i32"),
+            ),
+        ];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn misspelled_enum_key_suggests_the_closest() {
         let source: &str = "#[serde(untagged)] #[json_schema(oneof)] enum E { A(i32), B(String) }";
         let expected: Vec<Located> = vec![(
             "unknown json_schema key `oneof` on an untagged enum (did you mean `one_of`?); expected \
-             `crate`, `bound`, `id`, `title`, `description`, `comment`, `one_of` or \
-             `flatten_single_entry`"
+             `crate`, `bound`, `id`, `title`, `description`, `comment`, `one_of`, \
+             `flatten_single_entry` or `transform`"
                 .to_string(),
             column(source, "oneof"),
         )];
