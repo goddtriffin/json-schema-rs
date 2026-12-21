@@ -5503,6 +5503,12 @@ Every error and warning the library, the CLI and the playground report has an en
   `error[CODE] name: schema: <message>`.
 - **The playground** shows each problem's code and name before its message, linked to its page; its
   report JSON carries `code` and `name`.
+- **Entries can carry a fix and an example.** `Diagnostic::fix` is a sentence or two on how to fix it;
+  `Diagnostic::example` is an input that reports it and the same input fixed (`Example::Schema`, or
+  `Example::Instance` with its schema). Both are optional: an entry gets them when a short, true one
+  exists. A test runs every example through the library and checks that the failing input reports the
+  entry and the fixed one reports neither it nor any error, so the website never shows an example that
+  stopped working.
 - **Not yet covered:** the proc-macro's compile errors and the reverse reader's `syn` errors are
   `syn::Error`s, which the macro crate cannot map without a dependency on the registry.
 
@@ -5513,6 +5519,14 @@ playground's core. The validator playground is at `/playground/validate`; `/play
 a 301. The codegen playground (schema in, Rust out) is at `/playground/codegen`, and the reverse codegen
 playground (Rust in, schema out) is at `/playground/reverse-codegen`.
 
+- **A page per diagnostic code** (goddtriffin/json-schema-rs#789). `src/diagnostics.rs` builds them at boot
+  from `json_schema_rs::diagnostics::ALL`, so none is written by hand: `/diagnostics` lists every entry by
+  area with its severity and lifecycle, and each entry has a static page at the path of `Diagnostic::url`
+  (`/diagnostics/jsrs02001-unknown-keyword`), with its own title, meta description and `rel=canonical`, in
+  the sitemap. Deprecated and removed entries keep their pages, marked as such. Any other spelling (the code
+  in any case, the code followed by `-` and anything, or the name in any case) gets a server 301 to the
+  page, and anything else under `/diagnostics/` the site's 404; redirects are not in the sitemap. Names
+  never change, so there are no old-name redirects. Pages show no since-version (the registry has none).
 - **One core, two places.** The core validates and renders the results' HTML. The server runs it natively
   to render the first view, the example already validated, so the page shows results with no script and no
   loading state. The page's module worker runs the same core as wasm for every later edit, so both draw the

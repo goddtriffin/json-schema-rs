@@ -25,6 +25,8 @@ routes = [
   "/playground/reverse-codegen#v1=FYtJCoAwDAC_Euqlgi_wCV7VkxUJbVxAU0hTL8W_q3OdmWJSzOLJtKaaAslxkx1ilyL3fqcL69lxUsleYUwkUBzDRzX5dVtQVSw28IlANtCK-dT6X_6G8aIWepWDt8bx49g8Lw",
   "/privacy",
   "/terms",
+  "/diagnostics",
+  "/diagnostics/jsrs04015-min-length",
 ]
 
 [smoke]
@@ -40,6 +42,8 @@ routes = [
   "/playground/reverse-codegen",
   "/privacy",
   "/terms",
+  "/diagnostics",
+  "/diagnostics/jsrs02001-unknown-keyword",
   "/robots.txt",
   "/sitemap.xml",
 ]
@@ -47,6 +51,7 @@ checks = [
   { path = "/playground/validate", contains = "Validator playground", content_type = "text/html" },
   { path = "/playground/codegen", contains = "Codegen playground", content_type = "text/html" },
   { path = "/playground/reverse-codegen", contains = "Reverse codegen playground", content_type = "text/html" },
+  { path = "/diagnostics/jsrs02001-unknown-keyword", contains = "JSRS02001", content_type = "text/html" },
   { path = "/api/v1/health" },
 ]
 # Security headers and the CSP are asserted by json_schema_rs_website/tests/site.rs.
