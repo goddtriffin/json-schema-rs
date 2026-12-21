@@ -159,6 +159,14 @@ json_schema_rs_macro/tests/derive_flatten_each_other.rs	Gamma	4900	d7eaccc8fe3be
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Alpha	4106	cb598cd9276934da
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Beta	4104	08127de7b652faac
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Gamma	4106	06c3be508725ce3a
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S0	7334	196658fa9e07f85e
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S1	7334	4b4ca44549ecf636
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S2	7334	e3a9af2a8d1e6132
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S3	7334	eb02043e66572c2a
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S4	7334	c1dfc840b4f43e26
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S5	7334	87195729a37621a6
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S6	7334	272bc91b9c1423b2
+json_schema_rs_macro/tests/derive_flatten_each_other.rs	S7	7334	10f0f008c64ed432
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Alpha	4852	6ae0a4e43619c59e
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Beta	4898	22fef3d9dfb4ed46
 json_schema_rs_macro/tests/derive_flatten_each_other.rs	Gamma	4900	d7eaccc8fe3beb52
@@ -653,6 +661,13 @@ json_schema_rs_macro/tests/derive_generics.rs	User	2519	99ae75150524a779
 json_schema_rs_macro/tests/derive_generics.rs	Users	3002	3d60dda6cad66e37
 json_schema_rs_macro/tests/derive_generics.rs	Def	2886	c9cc95409b24857b
 json_schema_rs_macro/tests/derive_generics.rs	Defaulted	3054	bcbc4b575767b275
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Inner	5432	e1cca8d56018ea91
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Outer	4777	7b8d83d8c5055a1f
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Wrapper	4197	3d837cc47ebc1447
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Flattening	2844	fb41008510829c21
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	Direct	2734	0c6886a002e0215f
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	WithOther	6156	5e521a5810a3d585
+json_schema_rs_macro/tests/derive_internal_tag_index.rs	FlatteningOther	2904	b78055240624798d
 json_schema_rs_macro/tests/derive_recursive_from.rs	TreeSet	1410	bb1a99554dae9ff4
 json_schema_rs_macro/tests/derive_recursive_from.rs	Checked	1375	c530c53b62afc987
 json_schema_rs_macro/tests/derive_recursive_from.rs	Forest	3337	b3fda4e5fed14bef
@@ -738,7 +753,7 @@ json_schema_rs_macro/tests/derive_shared_payloads.rs	HoldsOnce	3801	d7854a35769a
 json_schema_rs_macro/tests/derive_shared_payloads.rs	HoldsTwice	5229	16115859838b91ae
 json_schema_rs_macro/tests/derive_shared_payloads.rs	RenamedInner	5264	2d65f48c21a6275d
 json_schema_rs_macro/tests/derive_shared_payloads.rs	HoldsRenamed	5399	d02655048ac6ab67
-json_schema_rs_macro/tests/derive_shared_payloads.rs	RecursiveRoot	5294	e401629b37b86a9b
+json_schema_rs_macro/tests/derive_shared_payloads.rs	RecursiveRoot	6118	16513e9e4a24c4f3
 json_schema_rs_macro/tests/derive_shared_payloads.rs	HeldResource	2808	3c87023aacf91f3f
 json_schema_rs_macro/tests/derive_shared_payloads.rs	OptionalResource	5224	cb3f0c783a018457
 json_schema_rs_macro/tests/derive_shared_payloads.rs	HoldsOptionalResource	3949	3a799d7c84c30434
