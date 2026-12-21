@@ -2796,10 +2796,11 @@ fn base_name(flat: &Flat<'_>, context: &Context, root_name: Option<&str>) -> Str
 /// What each union variant is named after (appended to the union's base name), in order of
 /// preference: the branch's one string (`const`, or a one-value `enum`: `ParserFlow`) unless it
 /// repeats the union's name; a property it requires that no other branch requires
-/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); a property it
-/// declares in `properties` (not as `false`) that no other branch declares or requires, the
-/// first by key (`StepRun`), unless it has a title; else `None`, and the variant takes its
-/// position (`StepVariant1`).
+/// (`AwsAuthOidcRoleArn`); a JSON type no other branch has (`AddSshKeysObject`); the one
+/// property it declares in `properties` (`StepRun`), unless it has a title, and only when every
+/// branch declares exactly one property (not as `false`) that no other branch declares or
+/// requires; else `None`, and the variant takes its position (`StepVariant1`). A name is never
+/// built from several property names, so a branch with more than one keeps its position.
 fn variant_labels(
     base: &str,
     live: &[(usize, Conjunct<'_>)],
@@ -2847,6 +2848,25 @@ fn variant_labels(
             }
         }
     }
+    // The declared-property label names a union's branches only when each declares exactly one
+    // property and no other branch names it: one branch with several leaves every position.
+    let own_property: Option<Vec<&str>> = live
+        .iter()
+        .map(|(_, c)| {
+            let mut properties = c.schema.properties.iter();
+            match (properties.next(), properties.next()) {
+                (Some((key, schema)), None)
+                    // A property declared `false` is one the branch forbids.
+                    if !matches!(schema, Schema::Bool(false))
+                        && key.chars().any(char::is_alphanumeric)
+                        && naming[key.as_str()].0 == 1 =>
+                {
+                    Some(key.as_str())
+                }
+                _ => None,
+            }
+        })
+        .collect();
     live.iter()
         .enumerate()
         .map(|(at, _)| {
@@ -2871,16 +2891,7 @@ fn variant_labels(
             if schema.ref_.is_none() && non_empty(schema.title.as_deref()).is_some() {
                 return None;
             }
-            schema
-                .properties
-                .iter()
-                .find(|(key, schema)| {
-                    // A property declared `false` is one the branch forbids.
-                    !matches!(schema, Schema::Bool(false))
-                        && key.chars().any(char::is_alphanumeric)
-                        && naming[key.as_str()].0 == 1
-                })
-                .map(|(key, _)| key.clone())
+            own_property.as_ref().map(|keys| keys[at].to_string())
         })
         .collect()
 }

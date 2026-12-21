@@ -3313,8 +3313,10 @@ on traversal order.
   modules already holding it. Comparing every pair was quadratic in the items wanting one name (thousands of
   `Item`s took a minute); grouping gives the same names in time close to linear.
 - **Union variants are named by what tells the branch apart**: its single string value (`const` or one-value
-  `enum`), a property only it requires, a JSON type only it has, else a property only it declares in
-  `properties` (the first by key; one another branch requires does not count), else its position. These survive
+  `enum`), a property only it requires, a JSON type only it has, else the one property it declares in
+  `properties`, only when every branch declares exactly one and no other branch declares or requires it, else
+  its position. A name is never built from several property names: one branch declaring two leaves the whole
+  union on positions, since picking one of its keys would name the branch after an arbitrary field. These survive
   reordering better than positions. The label names both the branch's type and its variant in the enum
   (`Key(AuthKey)`, `Object(FooObject)`, `Run(StepRun)`): a branch with a title, a `$ref` or a scalar type is
   still named after that (`String(String)`), and only a branch nothing tells apart (every branch declaring the

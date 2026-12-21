@@ -20035,9 +20035,9 @@ pub type Root = Option<Foo>;
             item_names(&schema, &settings).1
         })
         .collect();
-        // Untitled and blank-titled branches are named by a property only they declare
-        // (`GeometryE`), a branch with a label keeps it (`GeometryItems`) and a `$ref` branch keeps
-        // its definition's name, under both.
+        // Untitled and blank-titled branches declare two properties each, so they keep their
+        // positions (`GeometryVariant2`), a branch with a label keeps it (`GeometryItems`) and a
+        // `$ref` branch keeps its definition's name, under both.
         let expected: Vec<Vec<&str>> = vec![
             vec![
                 "Circle",
@@ -20048,11 +20048,11 @@ pub type Root = Option<Foo>;
                 "GeoJsonLineType",
                 "GeoJsonPoint",
                 "GeoJsonPointType",
-                "GeometryE",
-                "GeometryEType",
-                "GeometryF",
-                "GeometryFType",
                 "GeometryOneOf",
+                "GeometryVariant2",
+                "GeometryVariant2Type",
+                "GeometryVariant3",
+                "GeometryVariant3Type",
                 "Root",
                 "Shape",
                 "ShapeAnyOf",
@@ -20067,13 +20067,13 @@ pub type Root = Option<Foo>;
                 "GeoJsonLineType",
                 "GeoJsonPoint",
                 "GeoJsonPointType",
-                "GeometryE",
-                "GeometryEType",
-                "GeometryF",
-                "GeometryFType",
                 "GeometryItems",
                 "GeometryItemsType",
                 "GeometryOneOf",
+                "GeometryVariant2",
+                "GeometryVariant2Type",
+                "GeometryVariant3",
+                "GeometryVariant3Type",
                 "Root",
                 "Shape",
                 "ShapeAnyOf",
@@ -20422,13 +20422,81 @@ pub type Root = serde_json::Value;
 
     #[test]
     fn declared_property_label_skips_properties_another_branch_requires() {
-        // `a` is declared by the first branch only, but the second requires it.
-        let expected: Vec<String> =
-            strings(&["Root", "Root::A(RootA)", "Root::B(RootB)", "RootA", "RootB"]);
+        // `a` is declared by the first branch only, but the second requires it; the first
+        // declares two properties, so it keeps its position.
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::A(RootA)",
+            "Root::Variant0(RootVariant0)",
+            "RootA",
+            "RootVariant0",
+        ]);
         let actual: Vec<String> = names_and_variants(
             &serde_json::json!({"anyOf": [
                 {"type": "object", "properties": {"a": {}, "b": {}}},
                 {"type": "object", "properties": {"a": {}}, "required": ["a"]}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_branch_declaring_several_properties_keeps_every_position() {
+        // One branch declares two properties: no name is built from several, and the union
+        // falls back to positions for every branch, the single-property one included.
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Variant0(RootVariant0)",
+            "Root::Variant1(RootVariant1)",
+            "RootVariant0",
+            "RootVariant1",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"run": {}}},
+                {"type": "object", "properties": {"when": {}, "if": {}}}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn union_branch_declaring_no_property_keeps_every_position() {
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Object(BTreeMap<String, serde_json::Value>)",
+            "Root::Variant0(RootVariant0)",
+            "RootVariant0",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"run": {}}},
+                {"type": "object", "minProperties": 2}
+            ]}),
+            &default_settings(),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn labelled_branches_keep_their_labels_beside_a_multi_property_branch() {
+        // Required and title labels still apply; only the declared-property label falls back.
+        let expected: Vec<String> = strings(&[
+            "Root",
+            "Root::Key(RootKey)",
+            "Root::Run(Run)",
+            "Root::Variant2(RootVariant2)",
+            "RootKey",
+            "RootVariant2",
+            "Run",
+        ]);
+        let actual: Vec<String> = names_and_variants(
+            &serde_json::json!({"oneOf": [
+                {"type": "object", "properties": {"key": {}}, "required": ["key"]},
+                {"title": "Run", "type": "object", "properties": {"run": {}}},
+                {"type": "object", "properties": {"when": {}, "if": {}}}
             ]}),
             &default_settings(),
         );
