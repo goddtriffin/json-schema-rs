@@ -792,3 +792,105 @@ impl fmt::Display for ValidationErrorKind {
         }
     }
 }
+
+impl crate::diagnostics::HasDiagnostic for ValidateError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            ValidateError::Schema(error) => error.diagnostic(),
+            ValidateError::Instance(errors) => errors.first().map_or(
+                crate::diagnostics::FALSE_SCHEMA,
+                ValidationError::diagnostic,
+            ),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for SchemaError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            SchemaError::Registry(errors) => errors.diagnostic(),
+            SchemaError::Compile(errors) => errors.diagnostic(),
+        }
+    }
+}
+
+/// The keyword's diagnostic, named for it (`minLength` is `min-length`). `anyOf` and `oneOf`, and
+/// `contains` and `minContains`, report one kind each, told apart by the keyword's location.
+impl crate::diagnostics::HasDiagnostic for ValidationError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        let last: Option<&str> = self.keyword_location.segments().last();
+        match &self.kind {
+            ValidationErrorKind::ExpectedObject { .. }
+            | ValidationErrorKind::ExpectedString { .. }
+            | ValidationErrorKind::ExpectedInteger { .. }
+            | ValidationErrorKind::ExpectedNumber { .. }
+            | ValidationErrorKind::ExpectedArray { .. }
+            | ValidationErrorKind::ExpectedBoolean { .. }
+            | ValidationErrorKind::ExpectedNull { .. }
+            | ValidationErrorKind::ExpectedType { .. } => crate::diagnostics::TYPE,
+            ValidationErrorKind::FalseSchema => crate::diagnostics::FALSE_SCHEMA,
+            ValidationErrorKind::DuplicateArrayItems { .. } => crate::diagnostics::UNIQUE_ITEMS,
+            ValidationErrorKind::TooFewItems { .. } => crate::diagnostics::MIN_ITEMS,
+            ValidationErrorKind::TooManyItems { .. } => crate::diagnostics::MAX_ITEMS,
+            ValidationErrorKind::MissingRequired { .. } => crate::diagnostics::REQUIRED,
+            ValidationErrorKind::DisallowedAdditionalProperty { .. } => {
+                crate::diagnostics::ADDITIONAL_PROPERTIES
+            }
+            ValidationErrorKind::NotInEnum { .. } => crate::diagnostics::ENUM,
+            ValidationErrorKind::NotConst { .. } => crate::diagnostics::CONST,
+            ValidationErrorKind::BelowMinimum { .. } => crate::diagnostics::MINIMUM,
+            ValidationErrorKind::AboveMaximum { .. } => crate::diagnostics::MAXIMUM,
+            ValidationErrorKind::NotAboveExclusiveMinimum { .. } => {
+                crate::diagnostics::EXCLUSIVE_MINIMUM
+            }
+            ValidationErrorKind::NotBelowExclusiveMaximum { .. } => {
+                crate::diagnostics::EXCLUSIVE_MAXIMUM
+            }
+            ValidationErrorKind::NotMultipleOf { .. } => crate::diagnostics::MULTIPLE_OF,
+            ValidationErrorKind::TooShort { .. } => crate::diagnostics::MIN_LENGTH,
+            ValidationErrorKind::TooLong { .. } => crate::diagnostics::MAX_LENGTH,
+            ValidationErrorKind::PatternMismatch { .. } => crate::diagnostics::PATTERN,
+            ValidationErrorKind::InvalidFormat { .. } => crate::diagnostics::FORMAT,
+            ValidationErrorKind::Custom { .. } => crate::diagnostics::CUSTOM_KEYWORD,
+            ValidationErrorKind::InvalidContentEncoding { .. } => {
+                crate::diagnostics::CONTENT_ENCODING
+            }
+            ValidationErrorKind::InvalidContentMediaType { .. } => {
+                crate::diagnostics::CONTENT_MEDIA_TYPE
+            }
+            ValidationErrorKind::NotSchemaMatched => crate::diagnostics::NOT,
+            ValidationErrorKind::TooFewProperties { .. } => crate::diagnostics::MIN_PROPERTIES,
+            ValidationErrorKind::TooManyProperties { .. } => crate::diagnostics::MAX_PROPERTIES,
+            ValidationErrorKind::MissingDependentProperty { .. } => {
+                crate::diagnostics::DEPENDENT_REQUIRED
+            }
+            ValidationErrorKind::InvalidPropertyName { .. } => crate::diagnostics::PROPERTY_NAMES,
+            ValidationErrorKind::TooFewContains { .. } if last == Some("minContains") => {
+                crate::diagnostics::MIN_CONTAINS
+            }
+            ValidationErrorKind::TooFewContains { .. } => crate::diagnostics::CONTAINS,
+            ValidationErrorKind::TooManyContains { .. } => crate::diagnostics::MAX_CONTAINS,
+            ValidationErrorKind::DisallowedUnevaluatedProperty { .. } => {
+                crate::diagnostics::UNEVALUATED_PROPERTIES
+            }
+            ValidationErrorKind::RefCycle { .. } => crate::diagnostics::REF_CYCLE,
+            ValidationErrorKind::DepthLimitExceeded { .. } => {
+                crate::diagnostics::INSTANCE_DEPTH_LIMIT
+            }
+            ValidationErrorKind::PatternMemoryLimitExceeded { .. } => {
+                crate::diagnostics::PATTERN_MEMORY_LIMIT
+            }
+            ValidationErrorKind::NoSubschemaMatched { .. } if last == Some("oneOf") => {
+                crate::diagnostics::ONE_OF
+            }
+            ValidationErrorKind::NoSubschemaMatched { .. } => crate::diagnostics::ANY_OF,
+            ValidationErrorKind::MultipleSubschemasMatched { .. } => crate::diagnostics::ONE_OF,
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for MaskedValidationError<'_> {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.0.diagnostic()
+    }
+}

@@ -20,6 +20,7 @@ use super::compiled::CompiledSchema;
 use super::error::{ValidationError, ValidationErrorKind, ValidationResult};
 use super::eval::{Locator, TraceKind, TraceRecord, TraceUnit, UnitLocations};
 use super::instance::Instance;
+use crate::diagnostics::HasDiagnostic;
 use crate::json_pointer::{self, JsonPointer};
 use serde::Serialize;
 use serde_json::Value;
@@ -58,7 +59,9 @@ pub enum OutputFormat {
 ///         "valid": false,
 ///         "keywordLocation": "/minimum",
 ///         "instanceLocation": "",
-///         "error": "value 2 is below minimum 3"
+///         "error": "value 2 is below minimum 3",
+///         "code": "JSRS04010",
+///         "name": "minimum"
 ///     }]}),
 ///     serde_json::to_value(&output).unwrap()
 /// );
@@ -116,6 +119,13 @@ pub struct OutputUnit {
     /// The error message, for a unit that is an error (a branch unit has none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The error's diagnostic code (`JSRS04015`), beside [`error`](Self::error); see
+    /// [`crate::diagnostics`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    /// The error's diagnostic name (`min-length`), beside [`error`](Self::error).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'static str>,
     /// The annotation's value, for a unit that is an annotation (§12.3.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub annotation: Option<Value>,
@@ -327,6 +337,8 @@ fn located(valid: bool, locations: &UnitLocations) -> OutputUnit {
         absolute_keyword_location: locations.absolute_keyword_location.clone(),
         instance_location: locations.instance_location.to_string(),
         error: None,
+        code: None,
+        name: None,
         annotation: None,
         errors: Vec::new(),
         annotations: Vec::new(),
@@ -421,6 +433,8 @@ fn error_unit(error: &ValidationError) -> OutputUnit {
         absolute_keyword_location: error.absolute_keyword_location.clone(),
         instance_location: error.instance_location.to_string(),
         error: Some(error.kind.to_string()),
+        code: Some(error.diagnostic().code),
+        name: Some(error.diagnostic().name),
         annotation: None,
         errors: Vec::new(),
         annotations: Vec::new(),
@@ -569,6 +583,8 @@ fn detailed(errors: &[ValidationError]) -> OutputUnit {
                         absolute_keyword_location: branch_absolute(error, keyword_len),
                         instance_location: key.2.clone(),
                         error: None,
+                        code: None,
+                        name: None,
                         annotation: None,
                         errors: Vec::new(),
                         annotations: Vec::new(),
@@ -632,6 +648,8 @@ fn branch_unit() -> OutputUnit {
         absolute_keyword_location: None,
         instance_location: String::new(),
         error: None,
+        code: None,
+        name: None,
         annotation: None,
         errors: Vec::new(),
         annotations: Vec::new(),
@@ -735,14 +753,18 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/minItems",
                     "instanceLocation": "",
-                    "error": "array has 2 item(s), minimum is 3"
+                    "error": "array has 2 item(s), minimum is 3",
+                    "code": "JSRS04004",
+                    "name": "min-items"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/items/$ref/required",
                     "absoluteKeywordLocation": "https://example.com/polygon#/$defs/point/required",
                     "instanceLocation": "/1",
-                    "error": "missing required property \"y\""
+                    "error": "missing required property \"y\"",
+                    "code": "JSRS04006",
+                    "name": "required"
                 },
                 {
                     "valid": false,
@@ -750,7 +772,9 @@ mod tests {
                     "absoluteKeywordLocation":
                         "https://example.com/polygon#/$defs/point/additionalProperties",
                     "instanceLocation": "/1/z",
-                    "error": "additional property \"z\" not allowed"
+                    "error": "additional property \"z\" not allowed",
+                    "code": "JSRS04007",
+                    "name": "additional-properties"
                 }
             ]
         });
@@ -776,7 +800,9 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/minItems",
                     "instanceLocation": "",
-                    "error": "array has 2 item(s), minimum is 3"
+                    "error": "array has 2 item(s), minimum is 3",
+                    "code": "JSRS04004",
+                    "name": "min-items"
                 },
                 {
                     "valid": false,
@@ -790,7 +816,9 @@ mod tests {
                             "absoluteKeywordLocation":
                                 "https://example.com/polygon#/$defs/point/required",
                             "instanceLocation": "/1",
-                            "error": "missing required property \"y\""
+                            "error": "missing required property \"y\"",
+                            "code": "JSRS04006",
+                            "name": "required"
                         },
                         {
                             "valid": false,
@@ -798,7 +826,9 @@ mod tests {
                             "absoluteKeywordLocation":
                                 "https://example.com/polygon#/$defs/point/additionalProperties",
                             "instanceLocation": "/1/z",
-                            "error": "additional property \"z\" not allowed"
+                            "error": "additional property \"z\" not allowed",
+                            "code": "JSRS04007",
+                            "name": "additional-properties"
                         }
                     ]
                 }
@@ -825,7 +855,9 @@ mod tests {
                 "valid": false,
                 "keywordLocation": "/properties/a/minimum",
                 "instanceLocation": "/a",
-                "error": "value 1 is below minimum 2"
+                "error": "value 1 is below minimum 2",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -851,13 +883,17 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/properties/a/minimum",
                         "instanceLocation": "/a",
-                        "error": "value 1 is below minimum 2"
+                        "error": "value 1 is below minimum 2",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     },
                     {
                         "valid": false,
                         "keywordLocation": "/properties/a/multipleOf",
                         "instanceLocation": "/a",
-                        "error": "value 1 is not a multiple of 3"
+                        "error": "value 1 is not a multiple of 3",
+                        "code": "JSRS04014",
+                        "name": "multiple-of"
                     }
                 ]
             }]
@@ -871,6 +907,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the expected output is one serialized text"
+    )]
     fn detailed_groups_many_siblings_each_under_its_own_branch() {
         // The serialized text, so a change of order or of field order shows too.
         let expected: &str = r#"{
@@ -882,7 +922,9 @@ mod tests {
       "valid": false,
       "keywordLocation": "/minItems",
       "instanceLocation": "",
-      "error": "array has 3 item(s), minimum is 4"
+      "error": "array has 3 item(s), minimum is 4",
+      "code": "JSRS04004",
+      "name": "min-items"
     },
     {
       "valid": false,
@@ -893,7 +935,9 @@ mod tests {
           "valid": false,
           "keywordLocation": "/items/minProperties",
           "instanceLocation": "/0",
-          "error": "object has 1 propert(ies), minimum is 2"
+          "error": "object has 1 propert(ies), minimum is 2",
+          "code": "JSRS04022",
+          "name": "min-properties"
         },
         {
           "valid": false,
@@ -904,13 +948,17 @@ mod tests {
               "valid": false,
               "keywordLocation": "/items/properties/a/minimum",
               "instanceLocation": "/0/a",
-              "error": "value 3 is below minimum 5"
+              "error": "value 3 is below minimum 5",
+              "code": "JSRS04010",
+              "name": "minimum"
             },
             {
               "valid": false,
               "keywordLocation": "/items/properties/a/multipleOf",
               "instanceLocation": "/0/a",
-              "error": "value 3 is not a multiple of 2"
+              "error": "value 3 is not a multiple of 2",
+              "code": "JSRS04014",
+              "name": "multiple-of"
             }
           ]
         }
@@ -925,7 +973,9 @@ mod tests {
           "valid": false,
           "keywordLocation": "/items/minProperties",
           "instanceLocation": "/1",
-          "error": "object has 1 propert(ies), minimum is 2"
+          "error": "object has 1 propert(ies), minimum is 2",
+          "code": "JSRS04022",
+          "name": "min-properties"
         },
         {
           "valid": false,
@@ -936,13 +986,17 @@ mod tests {
               "valid": false,
               "keywordLocation": "/items/properties/a/minimum",
               "instanceLocation": "/1/a",
-              "error": "value 3 is below minimum 5"
+              "error": "value 3 is below minimum 5",
+              "code": "JSRS04010",
+              "name": "minimum"
             },
             {
               "valid": false,
               "keywordLocation": "/items/properties/a/multipleOf",
               "instanceLocation": "/1/a",
-              "error": "value 3 is not a multiple of 2"
+              "error": "value 3 is not a multiple of 2",
+              "code": "JSRS04014",
+              "name": "multiple-of"
             }
           ]
         }
@@ -952,7 +1006,9 @@ mod tests {
       "valid": false,
       "keywordLocation": "/items/minProperties",
       "instanceLocation": "/2",
-      "error": "object has 1 propert(ies), minimum is 2"
+      "error": "object has 1 propert(ies), minimum is 2",
+      "code": "JSRS04022",
+      "name": "min-properties"
     }
   ]
 }"#;
@@ -982,18 +1038,24 @@ mod tests {
                 "keywordLocation": "/anyOf",
                 "instanceLocation": "",
                 "error": "instance does not match any of the 2 subschema(s)",
+                "code": "JSRS04030",
+                "name": "any-of",
                 "errors": [
                     {
                         "valid": false,
                         "keywordLocation": "/anyOf/0/type",
                         "instanceLocation": "",
-                        "error": "expected string, got number"
+                        "error": "expected string, got number",
+                        "code": "JSRS04001",
+                        "name": "type"
                     },
                     {
                         "valid": false,
                         "keywordLocation": "/anyOf/1/minimum",
                         "instanceLocation": "",
-                        "error": "value 1 is below minimum 5"
+                        "error": "value 1 is below minimum 5",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     }
                 ]
             }]
@@ -1015,19 +1077,25 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/oneOf",
                     "instanceLocation": "",
-                    "error": "instance does not match any of the 2 subschema(s)"
+                    "error": "instance does not match any of the 2 subschema(s)",
+                    "code": "JSRS04031",
+                    "name": "one-of"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/oneOf/0/type",
                     "instanceLocation": "",
-                    "error": "expected string, got number"
+                    "error": "expected string, got number",
+                    "code": "JSRS04001",
+                    "name": "type"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/oneOf/1/minimum",
                     "instanceLocation": "",
-                    "error": "value 1 is below minimum 5"
+                    "error": "value 1 is below minimum 5",
+                    "code": "JSRS04010",
+                    "name": "minimum"
                 }
             ]
         });
@@ -1050,12 +1118,16 @@ mod tests {
                 "keywordLocation": "/anyOf",
                 "instanceLocation": "",
                 "error": "instance does not match any of the 2 subschema(s)",
+                "code": "JSRS04030",
+                "name": "any-of",
                 "errors": [
                     {
                         "valid": false,
                         "keywordLocation": "/anyOf/0/type",
                         "instanceLocation": "",
-                        "error": "expected string, got object"
+                        "error": "expected string, got object",
+                        "code": "JSRS04001",
+                        "name": "type"
                     },
                     {
                         "valid": false,
@@ -1066,13 +1138,17 @@ mod tests {
                                 "valid": false,
                                 "keywordLocation": "/anyOf/1/properties/a/minimum",
                                 "instanceLocation": "/a",
-                                "error": "value 1 is below minimum 2"
+                                "error": "value 1 is below minimum 2",
+                                "code": "JSRS04010",
+                                "name": "minimum"
                             },
                             {
                                 "valid": false,
                                 "keywordLocation": "/anyOf/1/properties/a/maximum",
                                 "instanceLocation": "/a",
-                                "error": "value 1 is above maximum 0"
+                                "error": "value 1 is above maximum 0",
+                                "code": "JSRS04011",
+                                "name": "maximum"
                             }
                         ]
                     }
@@ -1102,13 +1178,17 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/items/1/minimum",
                         "instanceLocation": "/1",
-                        "error": "value 1 is below minimum 2"
+                        "error": "value 1 is below minimum 2",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     },
                     {
                         "valid": false,
                         "keywordLocation": "/items/1/maximum",
                         "instanceLocation": "/1",
-                        "error": "value 1 is above maximum 0"
+                        "error": "value 1 is above maximum 0",
+                        "code": "JSRS04011",
+                        "name": "maximum"
                     }
                 ]
             }]
@@ -1211,7 +1291,9 @@ mod tests {
                 "valid": false,
                 "keywordLocation": "/properties/a/minimum",
                 "instanceLocation": "/a",
-                "error": "value -1 is below minimum 0"
+                "error": "value -1 is below minimum 0",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render_annotating(&annotated(), &json!({"a": -1}), OutputFormat::Basic);
@@ -1366,7 +1448,9 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/anyOf/1/type",
                         "instanceLocation": "",
-                        "error": "expected string, got object"
+                        "error": "expected string, got object",
+                        "code": "JSRS04001",
+                        "name": "type"
                     }]
                 },
                 {
@@ -1377,7 +1461,9 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/not/type",
                         "instanceLocation": "",
-                        "error": "expected string, got object"
+                        "error": "expected string, got object",
+                        "code": "JSRS04001",
+                        "name": "type"
                     }]
                 }
             ]
@@ -1405,7 +1491,9 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/properties/a/minimum",
                         "instanceLocation": "/a",
-                        "error": "value 1 is below minimum 3"
+                        "error": "value 1 is below minimum 3",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     }]
                 },
                 {
@@ -1442,7 +1530,9 @@ mod tests {
                 "valid": false,
                 "keywordLocation": "/items/items",
                 "instanceLocation": "/0/0",
-                "error": "evaluation nested deeper than 2 levels"
+                "error": "evaluation nested deeper than 2 levels",
+                "code": "JSRS04032",
+                "name": "instance-depth-limit"
             }]
         });
         let actual: Value =
@@ -1620,7 +1710,9 @@ mod tests {
                 "keywordLocation": "/$ref/properties/a b/minimum",
                 "absoluteKeywordLocation": "https://example.com/s#/$defs/d%25/properties/a%20b/minimum",
                 "instanceLocation": "/a b",
-                "error": "value 1 is below minimum 2"
+                "error": "value 1 is below minimum 2",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -1644,7 +1736,9 @@ mod tests {
                 "keywordLocation": "/$ref/properties/ü b/minimum",
                 "absoluteKeywordLocation": "https://example.com/s#/$defs/%C3%A9/properties/%C3%BC%20b/minimum",
                 "instanceLocation": "/ü b",
-                "error": "value 1 is below minimum 2"
+                "error": "value 1 is below minimum 2",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -1668,7 +1762,9 @@ mod tests {
                 "keywordLocation": "/properties/日/$ref/minimum",
                 "absoluteKeywordLocation": "https://example.com/s#/definitions/%C3%A9/minimum",
                 "instanceLocation": "/日",
-                "error": "value 1 is below minimum 2"
+                "error": "value 1 is below minimum 2",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -1701,14 +1797,18 @@ mod tests {
                         "keywordLocation": "/$ref/properties/ü/minimum",
                         "absoluteKeywordLocation": "https://example.com/s#/$defs/%C3%A9/properties/%C3%BC/minimum",
                         "instanceLocation": "/ü",
-                        "error": "value 1 is below minimum 2"
+                        "error": "value 1 is below minimum 2",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     },
                     {
                         "valid": false,
                         "keywordLocation": "/$ref/properties/ü/maximum",
                         "absoluteKeywordLocation": "https://example.com/s#/$defs/%C3%A9/properties/%C3%BC/maximum",
                         "instanceLocation": "/ü",
-                        "error": "value 1 is above maximum 0"
+                        "error": "value 1 is above maximum 0",
+                        "code": "JSRS04011",
+                        "name": "maximum"
                     }
                 ]
             }]
@@ -1761,7 +1861,9 @@ mod tests {
                 "keywordLocation": "/$ref/minimum",
                 "absoluteKeywordLocation": "https://example.com/%C3%A9#/$defs/%C3%A9/minimum",
                 "instanceLocation": "",
-                "error": "value 1 is below minimum 5"
+                "error": "value 1 is below minimum 5",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -1785,7 +1887,9 @@ mod tests {
                 "keywordLocation": "/$ref/minimum",
                 "absoluteKeywordLocation": "https://example.com/%C3%A9#/$defs/%C3%A9/minimum",
                 "instanceLocation": "",
-                "error": "value 1 is below minimum 5"
+                "error": "value 1 is below minimum 5",
+                "code": "JSRS04010",
+                "name": "minimum"
             }]
         });
         let actual: Value = render(
@@ -1817,14 +1921,18 @@ mod tests {
                         "keywordLocation": "/properties/a/$ref/properties/x/minimum",
                         "absoluteKeywordLocation": "https://example.com/%C3%BC.json#/properties/x/minimum",
                         "instanceLocation": "/a/x",
-                        "error": "value 1 is below minimum 2"
+                        "error": "value 1 is below minimum 2",
+                        "code": "JSRS04010",
+                        "name": "minimum"
                     },
                     {
                         "valid": false,
                         "keywordLocation": "/properties/a/$ref/properties/x/maximum",
                         "absoluteKeywordLocation": "https://example.com/%C3%BC.json#/properties/x/maximum",
                         "instanceLocation": "/a/x",
-                        "error": "value 1 is above maximum 0"
+                        "error": "value 1 is above maximum 0",
+                        "code": "JSRS04011",
+                        "name": "maximum"
                     }
                 ]
             }]
@@ -1857,7 +1965,9 @@ mod tests {
                     "keywordLocation": "/$ref/minimum",
                     "absoluteKeywordLocation": "https://ex%C3%A4mple.com/s?%C3%A9#/$defs/d/minimum",
                     "instanceLocation": "",
-                    "error": "value 1 is below minimum 2"
+                    "error": "value 1 is below minimum 2",
+                    "code": "JSRS04010",
+                    "name": "minimum"
                 }]
             }]
         });
@@ -2387,20 +2497,26 @@ mod tests {
                     "absoluteKeywordLocation":
                         "https://example.com/order#/definitions/item/properties/qty/minimum",
                     "instanceLocation": "/items/0/qty",
-                    "error": "value 0 is below minimum 1"
+                    "error": "value 0 is below minimum 1",
+                    "code": "JSRS04010",
+                    "name": "minimum"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/properties/items/items/$ref/required",
                     "absoluteKeywordLocation": "https://example.com/order#/definitions/item/required",
                     "instanceLocation": "/items/1",
-                    "error": "missing required property \"qty\""
+                    "error": "missing required property \"qty\"",
+                    "code": "JSRS04006",
+                    "name": "required"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/allOf/0/properties/id/type",
                     "instanceLocation": "/id",
-                    "error": "expected integer, got string"
+                    "error": "expected integer, got string",
+                    "code": "JSRS04001",
+                    "name": "type"
                 },
                 {
                     "valid": false,
@@ -2408,7 +2524,9 @@ mod tests {
                     "absoluteKeywordLocation":
                         "https://example.com/order#/$defs/named/properties/name/type",
                     "instanceLocation": "/name",
-                    "error": "expected string, got number"
+                    "error": "expected string, got number",
+                    "code": "JSRS04001",
+                    "name": "type"
                 }
             ]
         });
@@ -2435,14 +2553,18 @@ mod tests {
                             "absoluteKeywordLocation":
                                 "https://example.com/order#/definitions/item/properties/qty/minimum",
                             "instanceLocation": "/items/0/qty",
-                            "error": "value 0 is below minimum 1"
+                            "error": "value 0 is below minimum 1",
+                            "code": "JSRS04010",
+                            "name": "minimum"
                         },
                         {
                             "valid": false,
                             "keywordLocation": "/properties/items/items/$ref/required",
                             "absoluteKeywordLocation": "https://example.com/order#/definitions/item/required",
                             "instanceLocation": "/items/1",
-                            "error": "missing required property \"qty\""
+                            "error": "missing required property \"qty\"",
+                            "code": "JSRS04006",
+                            "name": "required"
                         }
                     ]
                 },
@@ -2450,7 +2572,9 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/allOf/0/properties/id/type",
                     "instanceLocation": "/id",
-                    "error": "expected integer, got string"
+                    "error": "expected integer, got string",
+                    "code": "JSRS04001",
+                    "name": "type"
                 },
                 {
                     "valid": false,
@@ -2458,7 +2582,9 @@ mod tests {
                     "absoluteKeywordLocation":
                         "https://example.com/order#/$defs/named/properties/name/type",
                     "instanceLocation": "/name",
-                    "error": "expected string, got number"
+                    "error": "expected string, got number",
+                    "code": "JSRS04001",
+                    "name": "type"
                 }
             ]
         });
@@ -2576,13 +2702,17 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/items/enum",
                     "instanceLocation": "/0",
-                    "error": "value 2 not in enum (allowed: \"a\", 1)"
+                    "error": "value 2 not in enum (allowed: \"a\", 1)",
+                    "code": "JSRS04008",
+                    "name": "enum"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/items/enum",
                     "instanceLocation": "/1",
-                    "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                    "error": "value \"b\" not in enum (allowed: \"a\", 1)",
+                    "code": "JSRS04008",
+                    "name": "enum"
                 }
             ]
         });
@@ -2601,13 +2731,17 @@ mod tests {
                     "valid": false,
                     "keywordLocation": "/items/enum",
                     "instanceLocation": "/0",
-                    "error": "value 2 not in enum (allowed: \"a\", 1)"
+                    "error": "value 2 not in enum (allowed: \"a\", 1)",
+                    "code": "JSRS04008",
+                    "name": "enum"
                 },
                 {
                     "valid": false,
                     "keywordLocation": "/items/enum",
                     "instanceLocation": "/1",
-                    "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                    "error": "value \"b\" not in enum (allowed: \"a\", 1)",
+                    "code": "JSRS04008",
+                    "name": "enum"
                 }
             ]
         });
@@ -2630,7 +2764,9 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/items/enum",
                         "instanceLocation": "/0",
-                        "error": "value 2 not in enum (allowed: \"a\", 1)"
+                        "error": "value 2 not in enum (allowed: \"a\", 1)",
+                        "code": "JSRS04008",
+                        "name": "enum"
                     }]
                 },
                 {
@@ -2641,7 +2777,9 @@ mod tests {
                         "valid": false,
                         "keywordLocation": "/items/enum",
                         "instanceLocation": "/1",
-                        "error": "value \"b\" not in enum (allowed: \"a\", 1)"
+                        "error": "value \"b\" not in enum (allowed: \"a\", 1)",
+                        "code": "JSRS04008",
+                        "name": "enum"
                     }]
                 }
             ]

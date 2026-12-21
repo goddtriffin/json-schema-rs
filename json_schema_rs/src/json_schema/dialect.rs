@@ -677,6 +677,17 @@ pub struct ResolvedDialect {
     pub warnings: Vec<DialectWarning>,
 }
 
+impl crate::diagnostics::HasDiagnostic for DialectWarning {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            DialectWarning::UnknownSchemaUri { .. } => {
+                crate::diagnostics::UNKNOWN_SCHEMA_URI_FALLBACK
+            }
+            DialectWarning::UnsupportedDraft { .. } => crate::diagnostics::UNSUPPORTED_DRAFT,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

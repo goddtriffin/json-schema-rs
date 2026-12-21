@@ -3220,6 +3220,40 @@ impl<'a> Registry<'a> {
     }
 }
 
+impl crate::diagnostics::HasDiagnostic for RetrieveError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            RetrieveError::Disabled { .. } => crate::diagnostics::RETRIEVAL_DISABLED,
+            RetrieveError::NotFound { .. } => crate::diagnostics::DOCUMENT_NOT_FOUND,
+            RetrieveError::UnsupportedUri { .. } => crate::diagnostics::UNSUPPORTED_URI_SCHEME,
+            RetrieveError::OutsideFileRoot { .. } => crate::diagnostics::OUTSIDE_FILE_ROOT,
+            RetrieveError::FileRootUnreadable { .. } => crate::diagnostics::FILE_ROOT_UNREADABLE,
+            RetrieveError::Io { .. } => crate::diagnostics::RETRIEVAL_IO_FAILED,
+            RetrieveError::Http { .. } => crate::diagnostics::HTTP_RETRIEVAL_FAILED,
+            RetrieveError::NotJson { .. } => crate::diagnostics::RETRIEVED_NOT_JSON,
+            RetrieveError::Other { .. } => crate::diagnostics::RETRIEVAL_FAILED,
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for RegistryError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            RegistryError::InvalidUri { .. } => crate::diagnostics::INVALID_URI,
+            RegistryError::DuplicateId { .. } => crate::diagnostics::DUPLICATE_ID,
+            RegistryError::DuplicateAnchor { .. } => crate::diagnostics::DUPLICATE_ANCHOR,
+            RegistryError::UnresolvableRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
+            RegistryError::RefTargetNotSchema { .. } => crate::diagnostics::REF_TARGET_NOT_SCHEMA,
+            RegistryError::Retrieve { error, .. } => error.diagnostic(),
+            RegistryError::Parse { .. } => crate::diagnostics::REFERENCED_DOCUMENT_INVALID,
+            RegistryError::InvalidKeywordValue { .. } => crate::diagnostics::INVALID_KEYWORD_VALUE,
+            RegistryError::UnsupportedVocabulary { .. } => {
+                crate::diagnostics::UNSUPPORTED_VOCABULARY
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::validator::ValidationErrorKind;

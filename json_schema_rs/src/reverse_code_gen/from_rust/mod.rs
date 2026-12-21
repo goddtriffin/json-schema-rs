@@ -183,6 +183,44 @@ impl fmt::Display for FromRustError {
 
 impl std::error::Error for FromRustError {}
 
+impl crate::diagnostics::HasDiagnostic for DiagnosticKind {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            DiagnosticKind::Syntax => crate::diagnostics::RUST_SYNTAX,
+            DiagnosticKind::Encoding => crate::diagnostics::RUST_ENCODING,
+            DiagnosticKind::UnknownType => crate::diagnostics::UNKNOWN_RUST_TYPE,
+            DiagnosticKind::NoDerive => crate::diagnostics::MISSING_DERIVE,
+            DiagnosticKind::HandWrittenImpl => crate::diagnostics::HAND_WRITTEN_IMPL,
+            DiagnosticKind::SchemaFunction => crate::diagnostics::SCHEMA_FUNCTION,
+            DiagnosticKind::Transform => crate::diagnostics::SCHEMA_TRANSFORM,
+            DiagnosticKind::Macro => crate::diagnostics::UNEXPANDED_MACRO,
+            DiagnosticKind::TraitDependent => crate::diagnostics::TRAIT_DEPENDENT_TYPE,
+            DiagnosticKind::ConstExpr => crate::diagnostics::CONST_EXPRESSION,
+            DiagnosticKind::GenericRoot => crate::diagnostics::GENERIC_ROOT,
+            DiagnosticKind::RecursionLimit => crate::diagnostics::RUST_RECURSION_LIMIT,
+            DiagnosticKind::Attribute => crate::diagnostics::INVALID_ATTRIBUTE,
+            DiagnosticKind::InactiveCfgAttr => crate::diagnostics::INACTIVE_CFG_ATTR,
+            DiagnosticKind::Generator => crate::diagnostics::SCHEMA_GENERATOR_FAILED,
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for SourceDiagnostic {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.kind.diagnostic()
+    }
+}
+
+/// The first problem [`FromRustError::shown`].
+impl crate::diagnostics::HasDiagnostic for FromRustError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.shown().next().map_or(
+            crate::diagnostics::RUST_SYNTAX,
+            SourceDiagnostic::diagnostic,
+        )
+    }
+}
+
 /// Sorts `diagnostics`: those without a place in the text first, then by position.
 fn sort_by_position(diagnostics: &mut [SourceDiagnostic]) {
     diagnostics.sort_by_key(|diagnostic: &SourceDiagnostic| {

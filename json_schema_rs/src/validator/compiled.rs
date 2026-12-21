@@ -3505,6 +3505,21 @@ fn dependent_required(value: &Value) -> Option<Vec<(&str, Vec<&str>)>> {
         .collect()
 }
 
+impl crate::diagnostics::HasDiagnostic for CompileError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            CompileError::InvalidPattern { .. } => crate::diagnostics::INVALID_PATTERN,
+            CompileError::InvalidKeywordValue { .. } => crate::diagnostics::INVALID_KEYWORD_VALUE,
+            CompileError::UnknownFormat { .. } => crate::diagnostics::UNKNOWN_FORMAT,
+            CompileError::InvalidCustomKeyword { .. } => crate::diagnostics::INVALID_CUSTOM_KEYWORD,
+            CompileError::StandardKeywordName { .. } => {
+                crate::diagnostics::CUSTOM_KEYWORD_STANDARD_NAME
+            }
+            CompileError::UnknownRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CompileError, CompiledSchema, Compiler, EnumId, Keyword, Node};

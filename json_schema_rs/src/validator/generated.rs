@@ -1570,6 +1570,36 @@ macro_rules! constrained_newtype {
     };
 }
 
+impl crate::diagnostics::HasDiagnostic for EmbeddedDocumentError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.errors.diagnostic()
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for EmbeddedSchemaError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            EmbeddedSchemaError::Documents(errors) => errors.diagnostic(),
+            EmbeddedSchemaError::Schema(error) => error.diagnostic(),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for TypeValidationError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            TypeValidationError::Invalid(errors) => errors.first().map_or(
+                crate::diagnostics::FALSE_SCHEMA,
+                ValidationError::diagnostic,
+            ),
+            TypeValidationError::Json(_) => crate::diagnostics::INVALID_JSON,
+            TypeValidationError::Schema(error) => error.diagnostic(),
+            TypeValidationError::UnionMismatch { .. } => crate::diagnostics::UNION_MISMATCH,
+            TypeValidationError::NonFinite(_) => crate::diagnostics::NON_FINITE_NUMBER,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 
+use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::{
     CompiledSchema, FormatMode, JsonSchemaSettings, JsonSchemaSettingsBuilder, Registry,
     RegistryBuilder, Schema, SpecVersion, ValidationError, skip_bom,
@@ -253,8 +254,30 @@ pub enum ChosenBy {
 pub struct Problem {
     /// The document it is in, when it is in one.
     pub document: Option<String>,
+    /// Its diagnostic's permanent code (`JSRS01001`) and name (`invalid-json`).
+    pub code: String,
+    pub name: String,
     pub message: String,
     pub at: Option<Position>,
+}
+
+impl Problem {
+    /// A problem of `diagnostic`'s kind.
+    #[must_use]
+    pub fn new(
+        diagnostic: &Diagnostic,
+        document: Option<String>,
+        message: String,
+        at: Option<Position>,
+    ) -> Self {
+        Self {
+            document,
+            code: diagnostic.code.to_string(),
+            name: diagnostic.name.to_string(),
+            message,
+            at,
+        }
+    }
 }
 
 /// The schema's verdict.
@@ -268,6 +291,9 @@ pub enum SchemaOutcome {
 /// One validation error, placed in the instance and in the schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
+    /// Its diagnostic's permanent code (`JSRS04015`) and name (`min-length`).
+    pub code: String,
+    pub name: String,
     pub message: String,
     pub instance_location: String,
     pub keyword_location: String,
@@ -383,11 +409,12 @@ fn compile<'a>(
     root: &RootChoice,
 ) -> Result<(CompiledSchema, Vec<Parsed<'a>>), Vec<Problem>> {
     let Some(root_name) = root.name.as_deref() else {
-        return Err(vec![Problem {
-            document: None,
-            message: "add a schema to validate against".to_string(),
-            at: None,
-        }]);
+        return Err(vec![Problem::new(
+            diagnostics::USAGE,
+            None,
+            "add a schema to validate against".to_string(),
+            None,
+        )]);
     };
     let mut parsed: Vec<Parsed<'a>> = Vec::with_capacity(request.schemas.len());
     let mut problems: Vec<Problem> = Vec::new();
@@ -414,10 +441,13 @@ fn compile<'a>(
     for document in &parsed {
         match Schema::new_from_serde_value(&document.value, &settings) {
             Ok(schema) => schemas.push(schema),
-            Err(errors) => problems.extend(errors.into_vec().into_iter().map(|error| Problem {
-                document: Some(document.document.name.clone()),
-                message: error.to_string(),
-                at: None,
+            Err(errors) => problems.extend(errors.into_vec().into_iter().map(|error| {
+                Problem::new(
+                    error.diagnostic(),
+                    Some(document.document.name.clone()),
+                    error.to_string(),
+                    None,
+                )
             })),
         }
     }
@@ -441,7 +471,7 @@ fn compile<'a>(
         errors
             .into_vec()
             .into_iter()
-            .map(|error| schema_problem(&error.to_string(), &parsed, root_name))
+            .map(|error| schema_problem(error.diagnostic(), &error.to_string(), &parsed, root_name))
             .collect::<Vec<Problem>>()
     })?;
     // One more than is reported, so an instance with exactly [`MAX_ERRORS`] is not called limited.
@@ -452,7 +482,9 @@ fn compile<'a>(
             errors
                 .into_vec()
                 .into_iter()
-                .map(|error| schema_problem(&error.to_string(), &parsed, root_name))
+                .map(|error| {
+                    schema_problem(error.diagnostic(), &error.to_string(), &parsed, root_name)
+                })
                 .collect::<Vec<Problem>>()
         })?;
     Ok((compiled, parsed))
@@ -460,7 +492,12 @@ fn compile<'a>(
 
 /// A registry or compile error: it names the document it is in when its message carries one of
 /// the documents' URIs, and the root otherwise.
-fn schema_problem(message: &str, parsed: &[Parsed<'_>], root_name: &str) -> Problem {
+fn schema_problem(
+    diagnostic: &Diagnostic,
+    message: &str,
+    parsed: &[Parsed<'_>],
+    root_name: &str,
+) -> Problem {
     let document: Option<&Parsed<'_>> = parsed.iter().find(|document: &&Parsed<'_>| {
         mentions(message, &document.uri)
             || document
@@ -468,14 +505,15 @@ fn schema_problem(message: &str, parsed: &[Parsed<'_>], root_name: &str) -> Prob
                 .as_deref()
                 .is_some_and(|id: &str| mentions(message, id))
     });
-    Problem {
-        document: Some(document.map_or_else(
+    Problem::new(
+        diagnostic,
+        Some(document.map_or_else(
             || root_name.to_string(),
             |document: &Parsed<'_>| document.document.name.clone(),
         )),
-        message: message.to_string(),
-        at: None,
-    }
+        message.to_string(),
+        None,
+    )
 }
 
 /// Whether `message` holds `uri` as a whole URI: not inside a longer one, so `.../a.json` does
@@ -540,6 +578,8 @@ fn place(
             (Some(document.document.name.clone()), at)
         });
     Error {
+        code: error.diagnostic().code.to_string(),
+        name: error.diagnostic().name.to_string(),
         message: error.kind.to_string(),
         instance_location: error.instance_location.as_str().to_string(),
         keyword_location: error.keyword_location.as_str().to_string(),
@@ -607,15 +647,16 @@ fn parse_json(document: &Document) -> Result<Value, Problem> {
         let message: String = message
             .rfind(" at line ")
             .map_or_else(|| message.clone(), |end: usize| message[..end].to_string());
-        Problem {
-            document: Some(document.name.clone()),
+        Problem::new(
+            diagnostics::INVALID_JSON,
+            Some(document.name.clone()),
             message,
-            at: Some(locate::position_of_parse_error(
+            Some(locate::position_of_parse_error(
                 &document.text,
                 error.line(),
                 error.column(),
             )),
-        }
+        )
     })
 }
 

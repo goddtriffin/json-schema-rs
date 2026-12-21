@@ -101,6 +101,12 @@ impl<E: fmt::Display> fmt::Display for ErrorList<E> {
 
 impl<E: std::error::Error> std::error::Error for ErrorList<E> {}
 
+impl<E: crate::diagnostics::HasDiagnostic> crate::diagnostics::HasDiagnostic for ErrorList<E> {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.first().diagnostic()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ErrorList;

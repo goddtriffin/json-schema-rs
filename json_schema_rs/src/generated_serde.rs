@@ -570,6 +570,15 @@ pub mod __private {
         }
     }
 
+    impl crate::diagnostics::HasDiagnostic for NewtypeError {
+        fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+            match self {
+                Self::Invalid(error) => error.diagnostic(),
+                Self::Parse(_) => crate::diagnostics::NEWTYPE_PARSE_FAILED,
+            }
+        }
+    }
+
     impl From<crate::TypeValidationError> for NewtypeError {
         fn from(error: crate::TypeValidationError) -> Self {
             Self::Invalid(error)

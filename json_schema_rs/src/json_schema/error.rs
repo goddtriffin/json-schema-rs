@@ -286,3 +286,61 @@ impl From<std::io::Error> for JsonSchemaParseErrors {
         ErrorList::new(JsonSchemaParseError::Io(e))
     }
 }
+
+impl crate::diagnostics::HasDiagnostic for JsonSchemaParseError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            JsonSchemaParseError::Serde(_) => crate::diagnostics::INVALID_JSON,
+            JsonSchemaParseError::UnknownField { .. } => {
+                crate::diagnostics::DISALLOWED_UNKNOWN_KEYWORD
+            }
+            JsonSchemaParseError::InvalidKeywordValue { .. } => {
+                crate::diagnostics::INVALID_KEYWORD_VALUE
+            }
+            JsonSchemaParseError::Io(_) => crate::diagnostics::READ_FAILED,
+            JsonSchemaParseError::UnknownSchemaUri { .. } => crate::diagnostics::UNKNOWN_SCHEMA_URI,
+            JsonSchemaParseError::Metaschema(_) => crate::diagnostics::METASCHEMA_VIOLATION,
+            JsonSchemaParseError::DepthLimitExceeded { .. } => {
+                crate::diagnostics::SCHEMA_NESTING_LIMIT
+            }
+            JsonSchemaParseError::OpenApi(error) => error.diagnostic(),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for OpenApiError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            OpenApiError::MissingVersion => crate::diagnostics::OPENAPI_MISSING_VERSION,
+            OpenApiError::UnsupportedVersion { .. } => {
+                crate::diagnostics::OPENAPI_UNSUPPORTED_VERSION
+            }
+            OpenApiError::InvalidComponents => crate::diagnostics::OPENAPI_INVALID_COMPONENTS,
+            OpenApiError::UnknownSchema { .. } => crate::diagnostics::OPENAPI_UNKNOWN_SCHEMA,
+            OpenApiError::UnsupportedReference { .. } => {
+                crate::diagnostics::OPENAPI_UNSUPPORTED_REFERENCE
+            }
+            OpenApiError::SchemaWithoutOpenApi { .. } => {
+                crate::diagnostics::OPENAPI_SCHEMA_WITHOUT_OPENAPI
+            }
+            OpenApiError::InvalidDocumentUri { .. } => {
+                crate::diagnostics::OPENAPI_INVALID_DOCUMENT_URI
+            }
+            OpenApiError::NullableRefWithoutOpenApi => {
+                crate::diagnostics::OPENAPI_NULLABLE_REF_WITHOUT_OPENAPI
+            }
+            OpenApiError::NullableRefOutsideOpenApi30 { .. } => {
+                crate::diagnostics::OPENAPI_NULLABLE_REF_OUTSIDE_3_0
+            }
+            OpenApiError::OperationSchemasWithoutOpenApi => {
+                crate::diagnostics::OPENAPI_OPERATION_SCHEMAS_WITHOUT_OPENAPI
+            }
+            OpenApiError::InvalidPaths => crate::diagnostics::OPENAPI_INVALID_PATHS,
+            OpenApiError::InvalidWebhooks => crate::diagnostics::OPENAPI_INVALID_WEBHOOKS,
+            OpenApiError::UnresolvedReference { .. } => {
+                crate::diagnostics::OPENAPI_UNRESOLVED_REFERENCE
+            }
+            OpenApiError::ReferenceCycle { .. } => crate::diagnostics::OPENAPI_REFERENCE_CYCLE,
+        }
+    }
+}

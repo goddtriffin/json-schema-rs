@@ -7,6 +7,8 @@
 
 use std::fmt::Write as _;
 
+use json_schema_rs::diagnostics;
+
 use crate::codegen::{CodegenOutcome, CodegenReport};
 #[cfg(feature = "reverse")]
 use crate::reverse::{ReverseOutcome, ReverseProblem, ReverseReport};
@@ -281,12 +283,30 @@ fn jump(out: &mut String, pane: &str, document: &str, at: Position, label: &str)
     );
 }
 
+/// The start of one listed problem: its diagnostic, linked to the page that explains it, and its
+/// message, rustc style (`[JSRS04015] min-length: ...`).
+fn open_problem(out: &mut String, code: &str, name: &str, message: &str) {
+    out.push_str("<li class=\"error\"><p class=\"error__message\">");
+    match diagnostics::find(code) {
+        Some(diagnostic) => {
+            let _ = write!(
+                out,
+                "<a class=\"error__code\" href=\"{}\" target=\"_blank\" rel=\"noopener\">\
+                 [{}] {}</a>: ",
+                escape(&diagnostic.url()),
+                escape(code),
+                escape(name)
+            );
+        }
+        None => {
+            let _ = write!(out, "[{}] {}: ", escape(code), escape(name));
+        }
+    }
+    let _ = write!(out, "{}</p>", escape(message));
+}
+
 fn render_problem(out: &mut String, problem: &Problem, pane: &str) {
-    let _ = write!(
-        out,
-        "<li class=\"error\"><p class=\"error__message\">{}</p>",
-        escape(&problem.message)
-    );
+    open_problem(out, &problem.code, &problem.name, &problem.message);
     match (&problem.document, problem.at) {
         (Some(document), Some(at)) => {
             out.push_str("<p class=\"error__where\">");
@@ -312,11 +332,8 @@ fn render_problem(out: &mut String, problem: &Problem, pane: &str) {
 }
 
 fn render_error(out: &mut String, error: &Error, instance: &str) {
-    let _ = write!(
-        out,
-        "<li class=\"error\"><p class=\"error__message\">{}</p><p class=\"error__where\">",
-        escape(&error.message)
-    );
+    open_problem(out, &error.code, &error.name, &error.message);
+    out.push_str("<p class=\"error__where\">");
     let at_label: String = format!(
         "at <code>{}</code>",
         escape(if error.instance_location.is_empty() {
@@ -509,11 +526,7 @@ fn render_reverse_problems(out: &mut String, problems: &[ReverseProblem], one: &
 /// (`data-end-line` and `data-end-col` beside the jump's start).
 #[cfg(feature = "reverse")]
 fn render_reverse_problem(out: &mut String, problem: &ReverseProblem) {
-    let _ = write!(
-        out,
-        "<li class=\"error\"><p class=\"error__message\">{}</p>",
-        escape(&problem.message)
-    );
+    open_problem(out, &problem.code, &problem.name, &problem.message);
     if let Some(help) = &problem.help {
         let _ = write!(out, "<p class=\"error__help\">{}</p>", escape(help));
     }

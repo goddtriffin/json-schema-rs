@@ -1,5 +1,6 @@
-use super::stderr::write_stderr_line;
+use super::stderr::{Problem, write_diagnostic};
 use super::yaml;
+use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::sanitizers::unique_module_names;
 use json_schema_rs::skip_bom_bytes;
 use json_schema_rs::{
@@ -63,11 +64,15 @@ pub(crate) fn path_arg(text: &str) -> Result<PathBuf, String> {
 pub(crate) fn read_schema_from_reader<R: Read>(
     mut r: R,
     schema_settings: &JsonSchemaSettings,
-) -> Result<Schema, String> {
+) -> Result<Schema, Vec<Problem>> {
     let mut buf: Vec<u8> = Vec::new();
-    r.read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read schema: {e}"))?;
-    Schema::new_from_slice(&buf, schema_settings).map_err(|e| e.to_string())
+    r.read_to_end(&mut buf).map_err(|e| {
+        vec![Problem::new(
+            diagnostics::READ_FAILED,
+            format!("failed to read schema: {e}"),
+        )]
+    })?;
+    Schema::new_from_slice(&buf, schema_settings).map_err(|e| Problem::each(&e))
 }
 
 /// Reads and parses a schema document (`-` is stdin). Its dialect warnings wait for
@@ -75,7 +80,7 @@ pub(crate) fn read_schema_from_reader<R: Read>(
 pub(crate) fn read_schema_from_path(
     path: &Path,
     schema_settings: &JsonSchemaSettings,
-) -> Result<Schema, String> {
+) -> Result<Schema, Vec<Problem>> {
     // An OpenAPI document's own file URI, so a `$ref` that spells out its file name is local.
     let settings: Cow<'_, JsonSchemaSettings> = if schema_settings.input_format
         == InputFormat::OpenApi
@@ -92,17 +97,20 @@ pub(crate) fn read_schema_from_path(
     let schema: Schema = if path.as_os_str() == "-" {
         read_schema_from_reader(io::stdin(), schema_settings)?
     } else if is_yaml(path) {
-        let bytes: Vec<u8> =
-            fs::read(path).map_err(|e| format!("failed to open schema file: {e}"))?;
-        let value: serde_json::Value =
-            yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML schema: {e}"))?;
-        Schema::new_from_serde_value(&value, schema_settings).map_err(|e| e.to_string())?
+        let bytes: Vec<u8> = fs::read(path).map_err(|e| vec![open_failed(&e)])?;
+        let value: serde_json::Value = yaml::from_slice(&bytes).map_err(|e| {
+            vec![Problem::new(
+                diagnostics::INVALID_YAML,
+                format!("invalid YAML schema: {e}"),
+            )]
+        })?;
+        Schema::new_from_serde_value(&value, schema_settings).map_err(|e| Problem::each(&e))?
     } else {
-        let f = File::open(path).map_err(|e| format!("failed to open schema file: {e}"))?;
+        let f = File::open(path).map_err(|e| vec![open_failed(&e)])?;
         read_schema_from_reader(f, schema_settings)?
     };
     if let Some(object) = schema.as_object() {
-        resolve_dialect(object, schema_settings).map_err(|e| e.to_string())?;
+        resolve_dialect(object, schema_settings).map_err(|e| vec![Problem::of(&e)])?;
     }
     Ok(schema)
 }
@@ -140,10 +148,11 @@ pub(crate) fn print_dialect_warnings(
             {
                 continue;
             }
-            write_stderr_line(format_args!(
-                "warning: {}: {warning}",
-                display_schema_path(path)
-            ));
+            write_diagnostic(
+                Severity::Warning,
+                warning.diagnostic(),
+                format_args!("{}: {warning}", display_schema_path(path)),
+            );
         }
     }
 }
@@ -156,21 +165,52 @@ pub(crate) fn display_schema_path(path: &Path) -> String {
     }
 }
 
-pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::Value, String> {
-    let mut buf: Vec<u8> = Vec::new();
-    r.read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read payload: {e}"))?;
-    serde_json::from_slice(skip_bom_bytes(&buf)).map_err(|e| format!("invalid JSON payload: {e}"))
+/// A schema file that could not be opened or read.
+fn open_failed(e: &io::Error) -> Problem {
+    Problem::new(
+        diagnostics::READ_FAILED,
+        format!("failed to open schema file: {e}"),
+    )
 }
 
-pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, String> {
-    let bytes: Vec<u8> = fs::read(path).map_err(|e| format!("failed to open payload file: {e}"))?;
+pub(crate) fn read_payload_from_reader<R: Read>(mut r: R) -> Result<serde_json::Value, Problem> {
+    let mut buf: Vec<u8> = Vec::new();
+    r.read_to_end(&mut buf).map_err(|e| {
+        Problem::new(
+            diagnostics::READ_FAILED,
+            format!("failed to read payload: {e}"),
+        )
+    })?;
+    parse_json(&buf, "payload")
+}
+
+pub(crate) fn read_payload_from_path(path: &Path) -> Result<serde_json::Value, Problem> {
+    let bytes: Vec<u8> = fs::read(path).map_err(|e| {
+        Problem::new(
+            diagnostics::READ_FAILED,
+            format!("failed to open payload file: {e}"),
+        )
+    })?;
     if is_yaml(path) {
-        yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML payload: {e}"))
+        yaml::from_slice(&bytes).map_err(|e| {
+            Problem::new(
+                diagnostics::INVALID_YAML,
+                format!("invalid YAML payload: {e}"),
+            )
+        })
     } else {
-        serde_json::from_slice(skip_bom_bytes(&bytes))
-            .map_err(|e| format!("invalid JSON payload: {e}"))
+        parse_json(&bytes, "payload")
     }
+}
+
+/// Parses JSON text (after a byte order mark), naming what it is (`payload`) in the problem.
+pub(crate) fn parse_json(bytes: &[u8], what: &str) -> Result<serde_json::Value, Problem> {
+    serde_json::from_slice(skip_bom_bytes(bytes)).map_err(|e| {
+        Problem::new(
+            diagnostics::INVALID_JSON,
+            format!("invalid JSON {what}: {e}"),
+        )
+    })
 }
 
 /// Whether a file (given on the command line, or a `file:` document a `$ref` names) is read as
@@ -181,23 +221,28 @@ pub(crate) fn is_yaml(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
 }
 
+/// An INPUT that names no readable file or directory.
+fn input_failed(message: String) -> Problem {
+    Problem::new(diagnostics::READ_FAILED, message)
+}
+
 /// Every `.json` file under `dir`, with its path relative to `dir`, sorted by that path so the
 /// output names do not depend on the order the file system lists entries in.
-fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Problem> {
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let entries = fs::read_dir(&current)
-            .map_err(|e| format!("failed to read dir {}: {e}", current.display()))?;
+            .map_err(|e| input_failed(format!("failed to read dir {}: {e}", current.display())))?;
         for entry in entries {
-            let entry = entry.map_err(|e| format!("failed to read entry: {e}"))?;
+            let entry = entry.map_err(|e| input_failed(format!("failed to read entry: {e}")))?;
             let path: PathBuf = entry.path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "json") {
                 let relative: PathBuf = path
                     .strip_prefix(dir)
-                    .map_err(|e| format!("schema path not under input dir: {e}"))?
+                    .map_err(|e| input_failed(format!("schema path not under input dir: {e}")))?
                     .to_path_buf();
                 out.push((path, relative));
             }
@@ -212,7 +257,7 @@ fn find_schema_files_under(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String
 /// directory input's files keep their paths under it.
 pub(crate) fn collect_schema_entries(
     inputs: &[PathBuf],
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+) -> Result<Vec<(PathBuf, PathBuf)>, Problem> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     // Each input with its path as written relative to the output directory (`a-b/type.json`).
     let mut entries: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -224,7 +269,7 @@ pub(crate) fn collect_schema_entries(
         if path.is_file() {
             let canonical = path
                 .canonicalize()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| input_failed(format!("{}: {e}", path.display())))?;
             if seen.insert(canonical.clone()) {
                 let name: PathBuf = PathBuf::from(path.file_name().unwrap_or_default());
                 entries.push((canonical, name));
@@ -232,18 +277,21 @@ pub(crate) fn collect_schema_entries(
         } else if path.is_dir() {
             let canonical = path
                 .canonicalize()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| input_failed(format!("{}: {e}", path.display())))?;
             let files = find_schema_files_under(&canonical)?;
             for (file_path, relative) in files {
                 let canonical_file = file_path
                     .canonicalize()
-                    .map_err(|e| format!("{}: {e}", file_path.display()))?;
+                    .map_err(|e| input_failed(format!("{}: {e}", file_path.display())))?;
                 if seen.insert(canonical_file.clone()) {
                     entries.push((canonical_file, relative));
                 }
             }
         } else {
-            return Err(format!("not a file or directory: {}", path.display()));
+            return Err(input_failed(format!(
+                "not a file or directory: {}",
+                path.display()
+            )));
         }
     }
     let relatives: Vec<PathBuf> = entries
@@ -372,7 +420,7 @@ pub(crate) fn write_mod_rs_files(
     output_relatives: &[PathBuf],
     has_shared: bool,
     header: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), Problem> {
     let by_dir = mod_rs_content_by_dir(output_relatives);
     for (dir_rel, modules) in by_dir {
         let is_root: bool = dir_rel.as_os_str().is_empty();
@@ -382,8 +430,12 @@ pub(crate) fn write_mod_rs_files(
             output_dir.join(&dir_rel).join("mod.rs")
         };
         if let Some(parent) = mod_rs_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create output dir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                write_failed(format!(
+                    "failed to create output dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
         let mut content: String = String::new();
         if let Some(header) = header {
@@ -405,14 +457,20 @@ pub(crate) fn write_mod_rs_files(
         if has_shared && !is_root {
             content.push_str("\npub use super::shared;\n");
         }
-        let mut f = File::create(&mod_rs_path)
-            .map_err(|e| format!("failed to create {}: {e}", mod_rs_path.display()))?;
+        let mut f = File::create(&mod_rs_path).map_err(|e| {
+            write_failed(format!("failed to create {}: {e}", mod_rs_path.display()))
+        })?;
         f.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", mod_rs_path.display()))?;
+            .map_err(|e| write_failed(format!("failed to write {}: {e}", mod_rs_path.display())))?;
         f.flush()
-            .map_err(|e| format!("failed to flush {}: {e}", mod_rs_path.display()))?;
+            .map_err(|e| write_failed(format!("failed to flush {}: {e}", mod_rs_path.display())))?;
     }
     Ok(())
+}
+
+/// A generated file that could not be written.
+fn write_failed(message: String) -> Problem {
+    Problem::new(diagnostics::CODEGEN_WRITE_FAILED, message)
 }
 
 #[cfg(test)]

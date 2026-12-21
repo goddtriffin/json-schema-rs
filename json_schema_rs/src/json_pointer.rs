@@ -448,6 +448,12 @@ impl From<JsonPointer> for String {
     }
 }
 
+impl crate::diagnostics::HasDiagnostic for JsonPointerError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        crate::diagnostics::INVALID_JSON_POINTER
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

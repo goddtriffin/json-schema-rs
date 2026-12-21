@@ -10,7 +10,9 @@
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder, schema_problems};
 use super::retrieval::{CliRetriever, RefRetrieval};
+use super::stderr::Problem;
 use super::stdout::write_stdout;
+use json_schema_rs::diagnostics;
 use json_schema_rs::{JsonSchemaSettings, Registry};
 use std::path::{Path, PathBuf};
 
@@ -57,19 +59,45 @@ pub(crate) fn run_transform(
     .map_err(|errors| schema_problems(errors.iter()))?;
     let noun: &str = transform.noun();
     let result: serde_json::Value = match transform {
-        Transform::Bundle => registry.bundle().map_err(|e| e.to_string()),
-        Transform::Dereference => registry.dereference().map_err(|e| e.to_string()),
-        Transform::Canonicalize => registry.canonicalize().map_err(|e| e.to_string()),
+        Transform::Bundle => registry.bundle().map_err(serialize_failed),
+        Transform::Dereference => registry.dereference().map_err(|e| Problem::of(&e)),
+        Transform::Canonicalize => registry.canonicalize().map_err(serialize_failed),
     }
-    .map_err(|e| no_verdict(format!("failed to build the {noun}: {e}")))?;
-    let mut json: String = serde_json::to_string_pretty(&result)
-        .map_err(|e| no_verdict(format!("failed to serialize the {noun}: {e}")))?;
+    .map_err(|problem: Problem| {
+        no_verdict(Problem::new(
+            problem.diagnostic,
+            format!("failed to build the {noun}: {}", problem.message),
+        ))
+    })?;
+    let mut json: String = serde_json::to_string_pretty(&result).map_err(|e| {
+        no_verdict(Problem::new(
+            diagnostics::SCHEMA_SERIALIZE_FAILED,
+            format!("failed to serialize the {noun}: {e}"),
+        ))
+    })?;
     json.push('\n');
     if let Some(path) = output {
-        std::fs::write(path, json)
-            .map_err(|e| CliFailure::from(format!("failed to write {}: {e}", path.display())))
+        std::fs::write(path, json).map_err(|e| {
+            CliFailure::new(
+                diagnostics::WRITE_FAILED,
+                format!("failed to write {}: {e}", path.display()),
+            )
+        })
     } else {
-        write_stdout(&json)
-            .map_err(|e| CliFailure::from(format!("failed to write the {noun} to stdout: {e}")))
+        write_stdout(&json).map_err(|e| {
+            CliFailure::new(
+                diagnostics::WRITE_FAILED,
+                format!("failed to write the {noun} to stdout: {e}"),
+            )
+        })
     }
+}
+
+/// A schema `serde_json` could not turn into JSON.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a `map_err` function takes the error by value"
+)]
+fn serialize_failed(error: serde_json::Error) -> Problem {
+    Problem::new(diagnostics::SCHEMA_SERIALIZE_FAILED, error.to_string())
 }

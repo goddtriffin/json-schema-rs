@@ -374,6 +374,8 @@ fn a_keyword_the_dialect_cannot_write_says_so_and_how_to_go_on() {
     };
     let expected: ReverseOutcome = ReverseOutcome::Problems {
         problems: vec![ReverseProblem {
+            code: "JSRS05031".to_string(),
+            name: "schema-generator-failed".to_string(),
             message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
                       cannot be written exactly in draft-04"
                 .to_string(),
@@ -395,6 +397,8 @@ fn a_problem_without_a_span_has_no_jump() {
     let report: ReverseReport = ReverseReport {
         outcome: ReverseOutcome::Problems {
             problems: vec![ReverseProblem {
+                code: "JSRS05017".to_string(),
+                name: "rust-syntax".to_string(),
                 message: "m".to_string(),
                 help: Some("h".to_string()),
                 at: None,
@@ -431,6 +435,8 @@ fn many_positions_are_the_ones_found_one_at_a_time() {
 #[test]
 fn problems_past_the_most_the_pane_lists_are_counted_not_drawn() {
     let problem: ReverseProblem = ReverseProblem {
+        code: "JSRS05017".to_string(),
+        name: "rust-syntax".to_string(),
         message: "m".to_string(),
         help: None,
         at: None,
@@ -466,6 +472,8 @@ fn warnings_come_before_the_schema_and_jump_to_their_span() {
             root: "A".to_string(),
         },
         warnings: vec![ReverseProblem {
+            code: "JSRS05017".to_string(),
+            name: "rust-syntax".to_string(),
             message: "not read".to_string(),
             help: None,
             at: Some(Position { line: 2, column: 3 }),

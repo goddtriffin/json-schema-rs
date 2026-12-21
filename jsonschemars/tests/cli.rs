@@ -36,7 +36,10 @@ fn cli_version_flags_print_package_version() {
             .arg(flag)
             .output()
             .expect("run jsonschemars");
-        assert!(output.status.success(), "{flag}: {output:?}");
+        assert!(
+            output.status.success(),
+            "{flag}[JSRS08008] payloads-invalid: {output:?}\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
+        );
         assert_eq!(
             String::from_utf8(output.stdout).expect("utf-8 stdout"),
             format!("jsonschemars {}\n", env!("CARGO_PKG_VERSION")),
@@ -3278,7 +3281,7 @@ fn cli_validate_invalid_payload_exits_one_with_every_error() {
         run_cli_validate(r#"{"type":"object","required":["id"]}"#, "{}", &[]);
     let expected: (i32, String) = (
         1,
-        "root: missing required property \"id\"\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04006] required: root: missing required property \"id\"\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -3289,7 +3292,7 @@ fn cli_validate_unparseable_payload_exits_two() {
     let (_, actual): (String, (i32, String)) = run_cli_validate(r#"{"type":"object"}"#, "{", &[]);
     let expected: (i32, String) = (
         2,
-        "error: invalid JSON payload: EOF while parsing an object at line 1 column 1\n".to_string(),
+        "error[JSRS01001] invalid-json: invalid JSON payload: EOF while parsing an object at line 1 column 1\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4041,7 +4044,7 @@ fn cli_validate_unknown_schema_uri_warns_and_falls_back() {
     let expected: (i32, String) = (
         0,
         format!(
-            "warning: {path}: unknown $schema \"https://example.com/custom-meta\"; using JSON Schema Draft 2020-12 rules\n"
+            "warning[JSRS01006] unknown-schema-uri-fallback: {path}: unknown $schema \"https://example.com/custom-meta\"; using JSON Schema Draft 2020-12 rules\nFor more information about JSRS01006, see https://jsonschemars.com/diagnostics/jsrs01006-unknown-schema-uri-fallback\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -4057,7 +4060,7 @@ fn cli_validate_unknown_schema_uri_rejected_with_flag() {
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: unknown $schema \"https://example.com/custom-meta\"\nerror: schema ingestion failed with 1 error(s)\n"
+            "error[JSRS01005] unknown-schema-uri: {path}: unknown $schema \"https://example.com/custom-meta\"\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01005, see https://jsonschemars.com/diagnostics/jsrs01005-unknown-schema-uri\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -4073,7 +4076,7 @@ fn cli_validate_metaschema_check_rejects_a_nonconforming_schema() {
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: does not conform to its metaschema: /required: array has duplicate items (value: \"a\")\nerror: schema ingestion failed with 1 error(s)\n"
+            "error[JSRS01008] metaschema-violation: {path}: does not conform to its metaschema: /required: array has duplicate items (value: \"a\")\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01008, see https://jsonschemars.com/diagnostics/jsrs01008-metaschema-violation\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -4121,7 +4124,7 @@ fn cli_validate_linear_engine_refuses_backreference() {
     );
     let expected: (i32, String) = (
         2,
-        "schema error: /pattern: invalid regular expression \"^(a)\\1$\": backreferences are not supported by the linear engine\nerror: the schema cannot be used: 1 problem(s)\n".to_string(),
+        "error[JSRS04034] invalid-pattern: schema: /pattern: invalid regular expression \"^(a)\\1$\": backreferences are not supported by the linear engine\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS04034, see https://jsonschemars.com/diagnostics/jsrs04034-invalid-pattern\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4136,7 +4139,7 @@ fn cli_validate_linear_engine_rejects_mismatch() {
     );
     let expected: (i32, String) = (
         1,
-        "root: string \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\" does not match pattern \"^(a+)+$\"\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04017] pattern: root: string \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\" does not match pattern \"^(a+)+$\"\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04017, see https://jsonschemars.com/diagnostics/jsrs04017-pattern\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4151,7 +4154,7 @@ fn cli_validate_regex_size_limit_refuses_large_pattern() {
     );
     let expected: (i32, String) = (
         2,
-        "schema error: /pattern: invalid regular expression \"a{1000}\": the compiled pattern exceeds the size limit of 100 bytes\nerror: the schema cannot be used: 1 problem(s)\n".to_string(),
+        "error[JSRS04034] invalid-pattern: schema: /pattern: invalid regular expression \"a{1000}\": the compiled pattern exceeds the size limit of 100 bytes\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS04034, see https://jsonschemars.com/diagnostics/jsrs04034-invalid-pattern\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4166,7 +4169,7 @@ fn cli_validate_linear_engine_caps_pattern_size_by_default() {
     );
     let expected: (i32, String) = (
         2,
-        "schema error: /pattern: invalid regular expression \"(?:a{1000}){600}\": the compiled pattern exceeds the size limit of 10485760 bytes\nerror: the schema cannot be used: 1 problem(s)\n".to_string(),
+        "error[JSRS04034] invalid-pattern: schema: /pattern: invalid regular expression \"(?:a{1000}){600}\": the compiled pattern exceeds the size limit of 10485760 bytes\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS04034, see https://jsonschemars.com/diagnostics/jsrs04034-invalid-pattern\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4181,7 +4184,7 @@ fn cli_validate_regex_size_limit_raises_default_cap() {
     );
     let expected: (i32, String) = (
         1,
-        "root: string \"a\" does not match pattern \"(?:a{1000}){600}\"\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04017] pattern: root: string \"a\" does not match pattern \"(?:a{1000}){600}\"\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04017, see https://jsonschemars.com/diagnostics/jsrs04017-pattern\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4210,7 +4213,7 @@ fn cli_validate_max_depth_rejects_deep_instance() {
     );
     let expected: (i32, String) = (
         1,
-        "/0/0: evaluation nested deeper than 4 levels\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04032] instance-depth-limit: /0/0: evaluation nested deeper than 4 levels\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04032, see https://jsonschemars.com/diagnostics/jsrs04032-instance-depth-limit\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4233,7 +4236,7 @@ fn cli_validate_max_errors_reports_first_errors() {
     );
     let expected: (i32, String) = (
         1,
-        "/0: expected string, got number\n/1: expected string, got number\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04001] type: /0: expected string, got number\nerror[JSRS04001] type: /1: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4260,7 +4263,7 @@ fn cli_validate_masked_leaves_out_payload_values() {
     );
     let expected: (i32, String) = (
         1,
-        "/age: value is above maximum 10\n/name: string does not match pattern \"^a\"\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04011] maximum: /age: value is above maximum 10\nerror[JSRS04017] pattern: /name: string does not match pattern \"^a\"\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS04017, see https://jsonschemars.com/diagnostics/jsrs04017-pattern\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4272,7 +4275,7 @@ fn cli_validate_reports_each_enum_miss_with_the_whole_list() {
         run_cli_validate(r#"{"items":{"enum":["a",1]}}"#, r#"[2, "b"]"#, &[]);
     let expected: (i32, String) = (
         1,
-        "/0: value 2 not in enum (allowed: \"a\", 1)\n/1: value \"b\" not in enum (allowed: \"a\", 1)\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04008] enum: /0: value 2 not in enum (allowed: \"a\", 1)\nerror[JSRS04008] enum: /1: value \"b\" not in enum (allowed: \"a\", 1)\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04008, see https://jsonschemars.com/diagnostics/jsrs04008-enum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4287,7 +4290,7 @@ fn cli_validate_masked_reports_each_enum_miss_without_the_value() {
     );
     let expected: (i32, String) = (
         1,
-        "/0: value not in enum (allowed: \"a\", 1)\n/1: value not in enum (allowed: \"a\", 1)\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04008] enum: /0: value not in enum (allowed: \"a\", 1)\nerror[JSRS04008] enum: /1: value not in enum (allowed: \"a\", 1)\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04008, see https://jsonschemars.com/diagnostics/jsrs04008-enum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4317,7 +4320,7 @@ fn cli_validate_reports_every_error_without_best_match() {
     );
     let expected: (i32, String) = (
         1,
-        "root: missing required property \"id\"\n/pet: instance does not match any of the 2 subschema(s)\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04006] required: root: missing required property \"id\"\nerror[JSRS04031] one-of: /pet: instance does not match any of the 2 subschema(s)\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS04031, see https://jsonschemars.com/diagnostics/jsrs04031-one-of\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4332,7 +4335,7 @@ fn cli_validate_best_match_reports_one_error() {
     );
     let expected: (i32, String) = (
         1,
-        "root: missing required property \"id\"\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04006] required: root: missing required property \"id\"\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4344,7 +4347,7 @@ fn cli_validate_best_match_enters_the_branch_of_the_tag() {
         run_cli_validate(PETS, r#"{"kind":"cat","lives":10}"#, &["--best-match"]);
     let expected: (i32, String) = (
         1,
-        "/lives: value 10 is above maximum 9\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04011] maximum: /lives: value 10 is above maximum 9\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4359,7 +4362,7 @@ fn cli_validate_best_match_masked_leaves_out_payload_values() {
     );
     let expected: (i32, String) = (
         1,
-        "/lives: value is above maximum 9\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04011] maximum: /lives: value is above maximum 9\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4423,7 +4426,7 @@ fn cli_validate_messages_replace_their_kinds_messages() {
     );
     let expected: (i32, String) = (
         1,
-        "root: missing required property \"name\"\n/age: Wert 15 ist größer als das Maximum 10\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04006] required: root: missing required property \"name\"\nerror[JSRS04011] maximum: /age: Wert 15 ist größer als das Maximum 10\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4442,7 +4445,7 @@ fn cli_validate_messages_read_yaml() {
     );
     let expected: (i32, String) = (
         1,
-        "root: name fehlt\n/age: höchstens 10\nerror: validation failed with 2 error(s)\n"
+        "error[JSRS04006] required: root: name fehlt\nerror[JSRS04011] maximum: /age: höchstens 10\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4462,7 +4465,7 @@ fn cli_validate_best_match_with_messages() {
     );
     let expected: (i32, String) = (
         1,
-        "/lives: höchstens 9\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04011] maximum: /lives: höchstens 9\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04011, see https://jsonschemars.com/diagnostics/jsrs04011-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4476,7 +4479,7 @@ fn cli_validate_messages_refuses_bad_templates() {
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: the template for AboveMaximum has an unknown placeholder {{max}} (it has {{maximum}}, {{actual}})\nerror: {path}: unknown error kind \"maximum\" (did you mean AboveMaximum?)\nerror: --messages failed with 2 error(s)\n"
+            "error[JSRS04037] invalid-error-messages: {path}: the template for AboveMaximum has an unknown placeholder {{max}} (it has {{maximum}}, {{actual}})\nerror[JSRS04037] invalid-error-messages: {path}: unknown error kind \"maximum\" (did you mean AboveMaximum?)\nerror[JSRS04037] invalid-error-messages: --messages failed with 2 error(s)\nFor more information about JSRS04037, see https://jsonschemars.com/diagnostics/jsrs04037-invalid-error-messages\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -4590,7 +4593,7 @@ fn cli_validate_apply_defaults_reports_errors_without_payload() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/port: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /port: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4656,7 +4659,7 @@ fn cli_validate_coerce_types_reports_errors_of_coerced_payload() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "root: value 5 is below minimum 10\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04010] minimum: root: value 5 is below minimum 10\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04010, see https://jsonschemars.com/diagnostics/jsrs04010-minimum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4718,7 +4721,7 @@ fn cli_validate_argument_error_leaves_a_large_payload_unread() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: the argument '--apply-defaults' cannot be used with '--output <FORMAT>'\n\nUsage: jsonschemars validate --schema <FILE> --apply-defaults\n\nFor more information, try '--help'.\n".to_string(),
+        "error[JSRS08001] usage: the argument '--apply-defaults' cannot be used with '--output <FORMAT>'\n\nUsage: jsonschemars validate --schema <FILE> --apply-defaults\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -4748,7 +4751,7 @@ fn cli_generate_metaschema_check_rejects_a_nonconforming_schema() {
     let expected: (Option<i32>, String) = (
         Some(1),
         format!(
-            "error: {}: does not conform to its metaschema: /properties/a/minLength: value -1 is below minimum 0\nerror: schema ingestion failed with 1 error(s); no output written\n",
+            "error[JSRS01008] metaschema-violation: {}: does not conform to its metaschema: /properties/a/minLength: value -1 is below minimum 0\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s); no output written\nFor more information about JSRS01008, see https://jsonschemars.com/diagnostics/jsrs01008-metaschema-violation\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n",
             schema_path
                 .canonicalize()
                 .expect("canonical path")
@@ -4772,7 +4775,7 @@ fn cli_validate_pre_draft4_schema_warns() {
     let expected: (i32, String) = (
         0,
         format!(
-            "warning: {path}: Draft02 has no rule set of its own; using JSON Schema Draft 4 rules\n"
+            "warning[JSRS01007] unsupported-draft: {path}: Draft02 has no rule set of its own; using JSON Schema Draft 4 rules\nFor more information about JSRS01007, see https://jsonschemars.com/diagnostics/jsrs01007-unsupported-draft\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -4805,7 +4808,7 @@ fn cli_generate_unknown_schema_uri_warns() {
     let expected: (bool, String) = (
         true,
         format!(
-            "warning: {}: unknown $schema \"https://example.com/custom-meta\"; using JSON Schema Draft 2020-12 rules\n",
+            "warning[JSRS01006] unknown-schema-uri-fallback: {}: unknown $schema \"https://example.com/custom-meta\"; using JSON Schema Draft 2020-12 rules\nFor more information about JSRS01006, see https://jsonschemars.com/diagnostics/jsrs01006-unknown-schema-uri-fallback\n",
             schema_path
                 .canonicalize()
                 .expect("canonical path")
@@ -4840,7 +4843,7 @@ fn cli_validate_format_mode_assertion_flag_checks_uuid() {
     );
     let expected: (i32, String) = (
         1,
-        "root: string \"not-a-uuid\" is not a valid uuid\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS07001] format: root: string \"not-a-uuid\" is not a valid uuid\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS07001, see https://jsonschemars.com/diagnostics/jsrs07001-format\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4866,7 +4869,7 @@ fn cli_validate_content_mode_assertion_flag_checks_base64() {
     );
     let expected: (i32, String) = (
         1,
-        "root: string \"%%%%\" is not valid base64\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04019] content-encoding: root: string \"%%%%\" is not valid base64\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04019, see https://jsonschemars.com/diagnostics/jsrs04019-content-encoding\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4921,7 +4924,7 @@ fn cli_validate_unknown_formats_reject_flag_fails_on_unknown_format() {
     );
     let expected: (i32, String) = (
         2,
-        "schema error: root: unknown format \"colour\"\nerror: the schema cannot be used: 1 problem(s)\n"
+        "error[JSRS07002] unknown-format: schema: root: unknown format \"colour\"\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS07002, see https://jsonschemars.com/diagnostics/jsrs07002-unknown-format\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4936,7 +4939,7 @@ fn cli_validate_forced_spec_version_flag_overrides_schema_keyword() {
     );
     let expected: (i32, String) = (
         1,
-        "root: string \"not-valid\" is not a valid ipv4\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS07001] format: root: string \"not-valid\" is not a valid ipv4\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS07001, see https://jsonschemars.com/diagnostics/jsrs07001-format\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4951,7 +4954,7 @@ fn cli_validate_default_spec_version_flag_applies_without_schema_keyword() {
     );
     let expected: (i32, String) = (
         1,
-        "root: expected integer, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: root: expected integer, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4977,7 +4980,7 @@ fn cli_validate_integer_semantics_flag_overrides_draft() {
     );
     let expected: (i32, String) = (
         1,
-        "root: expected integer, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: root: expected integer, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -4992,7 +4995,7 @@ fn cli_validate_exclusive_bounds_flag_reads_boolean_modifier() {
     );
     let expected: (i32, String) = (
         1,
-        "root: value 3 is not below exclusiveMaximum 3\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04013] exclusive-maximum: root: value 3 is not below exclusiveMaximum 3\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04013, see https://jsonschemars.com/diagnostics/jsrs04013-exclusive-maximum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -5007,7 +5010,7 @@ fn cli_validate_ref_siblings_flag_ignores_id_next_to_ref() {
     );
     let expected: (i32, String) = (
         1,
-        "/x: expected integer, got string\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04001] type: /x: expected integer, got string\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5021,7 +5024,7 @@ fn cli_validate_ref_siblings_flag_evaluates_id_next_to_ref() {
     );
     let expected: (i32, String) = (
         1,
-        "/x: expected string, got number\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04001] type: /x: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5038,7 +5041,7 @@ fn cli_validate_false_schema_rejects_payload() {
     let (_, actual): (String, (i32, String)) = run_cli_validate("false", "1", &[]);
     let expected: (i32, String) = (
         1,
-        "root: no value is allowed here (schema is false)\nerror: validation failed with 1 error(s)\n".to_string(),
+        "error[JSRS04002] false-schema: root: no value is allowed here (schema is false)\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04002, see https://jsonschemars.com/diagnostics/jsrs04002-false-schema\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5122,7 +5125,7 @@ fn cli_generate_strict_lists_every_unknown_key() {
         .display()
         .to_string();
     let expected: String = format!(
-        "error: {path}: unknown keyword \"bogus\" at root\nerror: {path}: unknown keyword \"zzz\" at /properties/a\nerror: schema ingestion failed with 1 error(s); no output written\n"
+        "error[JSRS01002] disallowed-unknown-keyword: {path}: unknown keyword \"bogus\" at root\nerror[JSRS01002] disallowed-unknown-keyword: {path}: unknown keyword \"zzz\" at /properties/a\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s); no output written\nFor more information about JSRS01002, see https://jsonschemars.com/diagnostics/jsrs01002-disallowed-unknown-keyword\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
     );
     let actual: String = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert_eq!(expected, actual);
@@ -5149,7 +5152,7 @@ fn cli_validate_lists_every_registry_problem_as_schema_error() {
     let expected: (i32, String) = (
         2,
         format!(
-            "schema error: $ref \"#/$defs/missing\" at /properties/a (\"file://{file}#/$defs/missing\") does not resolve: no such location\nschema error: $ref \"#/$defs/gone\" at /properties/b (\"file://{file}#/$defs/gone\") does not resolve: no such location\nerror: the schema cannot be used: 2 problem(s)\n"
+            "error[JSRS06013] unresolvable-ref: schema: $ref \"#/$defs/missing\" at /properties/a (\"file://{file}#/$defs/missing\") does not resolve: no such location\nerror[JSRS06013] unresolvable-ref: schema: $ref \"#/$defs/gone\" at /properties/b (\"file://{file}#/$defs/gone\") does not resolve: no such location\nerror[JSRS08007] schema-unusable: the schema cannot be used: 2 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -5164,7 +5167,7 @@ fn cli_validate_lists_every_compile_problem_as_schema_error() {
     );
     let expected: (i32, String) = (
         2,
-        "schema error: /pattern: invalid regular expression \"(\": Unbalanced parenthesis\nschema error: /properties/a/pattern: invalid regular expression \"[\": Unbalanced bracket\nerror: the schema cannot be used: 2 problem(s)\n".to_string(),
+        "error[JSRS04034] invalid-pattern: schema: /pattern: invalid regular expression \"(\": Unbalanced parenthesis\nerror[JSRS04034] invalid-pattern: schema: /properties/a/pattern: invalid regular expression \"[\": Unbalanced bracket\nerror[JSRS08007] schema-unusable: the schema cannot be used: 2 problem(s)\nFor more information about JSRS04034, see https://jsonschemars.com/diagnostics/jsrs04034-invalid-pattern\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5513,7 +5516,7 @@ fn cli_generate_rust_sibling_file_outside_the_file_root_errors_naming_the_uri() 
         false,
         BTreeMap::new(),
         format!(
-            "error: schema at index 0: $ref \"customer.json\" at /properties/customer (\"file://{dir}/customer.json\") does not resolve: could not retrieve \"file://{dir}/customer.json\": {dir}/customer.json is outside the file root {dir}/elsewhere (set it with --file-root)\n"
+            "error[JSRS06013] unresolvable-ref: schema at index 0: $ref \"customer.json\" at /properties/customer (\"file://{dir}/customer.json\") does not resolve: could not retrieve \"file://{dir}/customer.json\": {dir}/customer.json is outside the file root {dir}/elsewhere (set it with --file-root)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -5531,7 +5534,7 @@ fn cli_generate_rust_missing_ref_file_errors_naming_the_uri() {
         false,
         BTreeMap::new(),
         format!(
-            "error: schema at index 0: $ref \"missing.json\" at /properties/customer (\"file://{dir}/missing.json\") does not resolve: could not retrieve \"file://{dir}/missing.json\": {dir}/missing.json cannot be read: No such file or directory (os error 2)\n"
+            "error[JSRS06013] unresolvable-ref: schema at index 0: $ref \"missing.json\" at /properties/customer (\"file://{dir}/missing.json\") does not resolve: could not retrieve \"file://{dir}/missing.json\": {dir}/missing.json cannot be read: No such file or directory (os error 2)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -5546,7 +5549,7 @@ fn cli_generate_rust_remote_ref_without_allow_remote_refs_errors_naming_the_uri(
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: schema at index 0: $ref \"https://example.com/customer.json\" at /properties/customer (\"https://example.com/customer.json\") does not resolve: could not retrieve \"https://example.com/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\n".to_string(),
+        "error[JSRS06013] unresolvable-ref: schema at index 0: $ref \"https://example.com/customer.json\" at /properties/customer (\"https://example.com/customer.json\") does not resolve: could not retrieve \"https://example.com/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5685,7 +5688,7 @@ fn cli_validate_sibling_file_ref_rejects_payload_the_sibling_rejects() {
         cli_validate_from(&path, "order.json", r#"{"customer":{"name":7}}"#, &[]);
     let expected: (i32, String) = (
         1,
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -5727,7 +5730,7 @@ fn cli_validate_custom_metaschema_resource_sets_the_vocabularies() {
         cli_validate_from(&path, "ip.json", r#""boom""#, &["-r", "meta.json"]);
     let expected: (i32, String) = (
         1,
-        "root: string \"boom\" is not a valid ipv4\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS07001] format: root: string \"boom\" is not a valid ipv4\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS07001, see https://jsonschemars.com/diagnostics/jsrs07001-format\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -5838,7 +5841,7 @@ fn cli_generate_draft_4_metaschema_named_by_id_is_no_unknown_schema() {
 fn cli_generate_draft_4_dollar_id_names_no_metaschema() {
     let expected: (Option<i32>, String) = (
         Some(0),
-        "warning: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\n"
+        "warning[JSRS01006] unknown-schema-uri-fallback: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\nFor more information about JSRS01006, see https://jsonschemars.com/diagnostics/jsrs01006-unknown-schema-uri-fallback\n"
             .to_string(),
     );
     let actual: (Option<i32>, String) = cli_generate_with_meta_input(
@@ -5860,7 +5863,7 @@ fn cli_generate_draft_7_metaschema_named_by_dollar_id_is_no_unknown_schema() {
 fn cli_generate_draft_7_id_names_no_metaschema() {
     let expected: (Option<i32>, String) = (
         Some(0),
-        "warning: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\n"
+        "warning[JSRS01006] unknown-schema-uri-fallback: s.json: unknown $schema \"https://example.com/meta\"; using JSON Schema Draft 2020-12 rules\nFor more information about JSRS01006, see https://jsonschemars.com/diagnostics/jsrs01006-unknown-schema-uri-fallback\n"
             .to_string(),
     );
     let actual: (Option<i32>, String) = cli_generate_with_meta_input(
@@ -5883,7 +5886,7 @@ fn cli_validate_resource_is_reached_by_its_root_id() {
     );
     let expected: (i32, String) = (
         1,
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -5921,7 +5924,7 @@ fn cli_validate_without_resource_reports_the_unresolved_id() {
         cli_validate_from(&path, "order.json", r#"{"customer":{"name":"Ada"}}"#, &[]);
     let expected: (i32, String) = (
         2,
-        "schema error: $ref \"customer.json\" at /properties/customer (\"https://example.com/schemas/customer.json\") does not resolve: could not retrieve \"https://example.com/schemas/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\nerror: the schema cannot be used: 1 problem(s)\n".to_string(),
+        "error[JSRS06013] unresolvable-ref: schema: $ref \"customer.json\" at /properties/customer (\"https://example.com/schemas/customer.json\") does not resolve: could not retrieve \"https://example.com/schemas/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5944,7 +5947,7 @@ fn cli_validate_sibling_file_outside_the_file_root_errors_naming_the_uri() {
     let expected: (i32, String) = (
         2,
         format!(
-            "schema error: $ref \"customer.json\" at /properties/customer (\"file://{dir}/customer.json\") does not resolve: could not retrieve \"file://{dir}/customer.json\": {dir}/customer.json is outside the file root {dir}/elsewhere (set it with --file-root)\nerror: the schema cannot be used: 1 problem(s)\n"
+            "error[JSRS06013] unresolvable-ref: schema: $ref \"customer.json\" at /properties/customer (\"file://{dir}/customer.json\") does not resolve: could not retrieve \"file://{dir}/customer.json\": {dir}/customer.json is outside the file root {dir}/elsewhere (set it with --file-root)\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -5960,7 +5963,7 @@ fn cli_validate_missing_ref_file_errors_naming_the_uri() {
     let expected: (i32, String) = (
         2,
         format!(
-            "schema error: $ref \"missing.json\" at /properties/customer (\"file://{dir}/missing.json\") does not resolve: could not retrieve \"file://{dir}/missing.json\": {dir}/missing.json cannot be read: No such file or directory (os error 2)\nerror: the schema cannot be used: 1 problem(s)\n"
+            "error[JSRS06013] unresolvable-ref: schema: $ref \"missing.json\" at /properties/customer (\"file://{dir}/missing.json\") does not resolve: could not retrieve \"file://{dir}/missing.json\": {dir}/missing.json cannot be read: No such file or directory (os error 2)\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -5978,7 +5981,7 @@ fn cli_validate_lists_every_unreadable_document() {
     );
     let expected: (i32, String) = (
         2,
-        "error: order.json: invalid JSON Schema: EOF while parsing an object at line 1 column 1\nerror: absent.json: failed to open schema file: No such file or directory (os error 2)\nerror: stdin: a resource must be a file; stdin (\"-\") is not accepted\nerror: schema ingestion failed with 3 error(s)\n".to_string(),
+        "error[JSRS01001] invalid-json: order.json: invalid JSON Schema: EOF while parsing an object at line 1 column 1\nerror[JSRS01004] read-failed: absent.json: failed to open schema file: No such file or directory (os error 2)\nerror[JSRS08001] usage: stdin: a resource must be a file; stdin (\"-\") is not accepted\nerror[JSRS08006] input-failed: schema ingestion failed with 3 error(s)\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\nFor more information about JSRS01004, see https://jsonschemars.com/diagnostics/jsrs01004-read-failed\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6012,7 +6015,7 @@ fn cli_validate_allow_remote_refs_retrieves_http_document() {
     );
     let expected: (i32, String) = (
         1,
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -6059,7 +6062,7 @@ fn cli_validate_output_flag_prints_the_verdict() {
     let expected: (i32, String, String) = (
         1,
         "{\n  \"valid\": false\n}\n".to_string(),
-        "error: validation failed\n".to_string(),
+        "error[JSRS08008] payloads-invalid: validation failed\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6076,13 +6079,15 @@ fn cli_validate_output_basic_prints_the_errors() {
       "valid": false,
       "keywordLocation": "/minimum",
       "instanceLocation": "",
-      "error": "value 2 is below minimum 3"
+      "error": "value 2 is below minimum 3",
+      "code": "JSRS04010",
+      "name": "minimum"
     }
   ]
 }
 "#
         .to_string(),
-        "error: validation failed\n".to_string(),
+        "error[JSRS08008] payloads-invalid: validation failed\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6104,13 +6109,15 @@ fn cli_validate_output_basic_prints_a_non_ascii_id_as_a_strict_uri() {
       "keywordLocation": "/$ref/minimum",
       "absoluteKeywordLocation": "https://example.com/%C3%A9#/$defs/%C3%BC/minimum",
       "instanceLocation": "",
-      "error": "value 2 is below minimum 3"
+      "error": "value 2 is below minimum 3",
+      "code": "JSRS04010",
+      "name": "minimum"
     }
   ]
 }
 "#
         .to_string(),
-        "error: validation failed\n".to_string(),
+        "error[JSRS08008] payloads-invalid: validation failed\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6229,7 +6236,9 @@ fn cli_validate_output_verbose_reports_every_subschema() {
           "valid": false,
           "keywordLocation": "/anyOf/0/type",
           "instanceLocation": "",
-          "error": "expected string, got number"
+          "error": "expected string, got number",
+          "code": "JSRS04001",
+          "name": "type"
         }
       ]
     },
@@ -6416,7 +6425,7 @@ fn cli_bundle_reports_an_unresolvable_ref_with_no_bundle() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "schema error: $ref \"customer.json\" at /properties/customer (\"https://example.com/schemas/customer.json\") does not resolve: could not retrieve \"https://example.com/schemas/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\nerror: the schema cannot be used: 1 problem(s)\n"
+        "error[JSRS06013] unresolvable-ref: schema: $ref \"customer.json\" at /properties/customer (\"https://example.com/schemas/customer.json\") does not resolve: could not retrieve \"https://example.com/schemas/customer.json\": remote retrieval is off (enable it with --allow-remote-refs)\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -6429,7 +6438,7 @@ fn cli_bundle_reports_an_unreadable_schema_with_no_bundle() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: missing.json: failed to open schema file: No such file or directory (os error 2)\nerror: schema ingestion failed with 1 error(s)\n"
+        "error[JSRS01004] read-failed: missing.json: failed to open schema file: No such file or directory (os error 2)\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01004, see https://jsonschemars.com/diagnostics/jsrs01004-read-failed\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -6600,7 +6609,7 @@ fn cli_dereference_reports_a_reference_into_another_dialect_with_no_output() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: failed to build the dereferenced schema: https://example.com/schemas/customer.json#: this schema's dialect differs from the root's, so it cannot be inlined (bundle the schema instead)\n"
+        "error[JSRS06017] mixed-dialects: failed to build the dereferenced schema: https://example.com/schemas/customer.json#: this schema's dialect differs from the root's, so it cannot be inlined (bundle the schema instead)\nFor more information about JSRS06017, see https://jsonschemars.com/diagnostics/jsrs06017-mixed-dialects\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -6763,7 +6772,7 @@ fn cli_validate_several_payloads_prefix_each_error_with_the_payload() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "b.json: /name: expected string, got number\nc.json: root: missing required property \"name\"\nerror: 2 payload(s) failed validation with 2 error(s)\n".to_string(),
+        "error[JSRS04001] type: b.json: /name: expected string, got number\nerror[JSRS04006] required: c.json: root: missing required property \"name\"\nerror[JSRS08008] payloads-invalid: 2 payload(s) failed validation with 2 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6793,7 +6802,7 @@ fn cli_validate_best_match_reports_one_error_per_payload() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "b.json: /name: expected string, got number\nc.json: root: expected object, got array\nerror: 2 payload(s) failed validation with 2 error(s)\n".to_string(),
+        "error[JSRS04001] type: b.json: /name: expected string, got number\nerror[JSRS04001] type: c.json: root: expected object, got array\nerror[JSRS08008] payloads-invalid: 2 payload(s) failed validation with 2 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6842,7 +6851,7 @@ fn cli_validate_several_payloads_output_prints_an_array_of_records() {
 ]
 "#
         .to_string(),
-        "error: 1 payload(s) failed validation\n".to_string(),
+        "error[JSRS08008] payloads-invalid: 1 payload(s) failed validation\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6880,7 +6889,7 @@ fn cli_validate_errors_only_leaves_out_conforming_payloads() {
 ]
 "#
         .to_string(),
-        "error: 1 payload(s) failed validation\n".to_string(),
+        "error[JSRS08008] payloads-invalid: 1 payload(s) failed validation\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6914,7 +6923,10 @@ fn cli_validate_errors_only_needs_output() {
     let actual: (i32, Option<String>) = (code, stderr.lines().next().map(str::to_string));
     let expected: (i32, Option<String>) = (
         2,
-        Some("error: the following required arguments were not provided:".to_string()),
+        Some(
+            "error[JSRS08001] usage: the following required arguments were not provided:"
+                .to_string(),
+        ),
     );
     assert_eq!(expected, actual);
 }
@@ -6931,7 +6943,7 @@ fn cli_validate_several_payloads_report_the_unreadable_one_and_exit_two() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "a.json: /name: expected string, got number\nerror: b.json: invalid JSON payload: EOF while parsing an object at line 1 column 1\nerror: 1 payload(s) could not be validated\n".to_string(),
+        "error[JSRS04001] type: a.json: /name: expected string, got number\nerror[JSRS01001] invalid-json: b.json: invalid JSON payload: EOF while parsing an object at line 1 column 1\nerror[JSRS08006] input-failed: 1 payload(s) could not be validated\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6958,7 +6970,7 @@ fn cli_validate_apply_defaults_takes_one_payload() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: --coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it\n"
+        "error[JSRS08001] usage: --coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -6975,7 +6987,7 @@ fn cli_validate_without_schema_reads_the_schema_the_payload_names() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "b.json: /name: expected string, got number\nerror: 1 payload(s) failed validation with 1 error(s)\n".to_string(),
+        "error[JSRS04001] type: b.json: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: 1 payload(s) failed validation with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -6990,7 +7002,7 @@ fn cli_validate_without_schema_resolves_the_payload_schema_against_the_payload_f
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "root: missing required property \"name\"\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04006] required: root: missing required property \"name\"\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7006,7 +7018,7 @@ fn cli_validate_without_schema_checks_a_schema_against_its_metaschema() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/minLength: value -1 is below minimum 0\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04010] minimum: /minLength: value -1 is below minimum 0\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04010, see https://jsonschemars.com/diagnostics/jsrs04010-minimum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7020,7 +7032,7 @@ fn cli_validate_without_schema_reports_a_payload_that_names_none() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: the payload has no `$schema` property naming its schema; pass one with --schema\n"
+        "error[JSRS08001] usage: the payload has no `$schema` property naming its schema; pass one with --schema\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7034,7 +7046,7 @@ fn cli_validate_without_schema_reports_a_missing_schema_file() {
     let actual: (i32, Option<String>) = (code, stderr.lines().last().map(str::to_string));
     let expected: (i32, Option<String>) = (
         2,
-        Some("error: the schema cannot be used: 1 problem(s)".to_string()),
+        Some("For more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable".to_string()),
     );
     assert_eq!(expected, actual);
 }
@@ -7052,7 +7064,7 @@ fn cli_validate_reads_yaml_schema_and_payload() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7109,7 +7121,10 @@ fn cli_validate_reports_invalid_yaml_payload() {
         cross_file_dir(&[("s.json", NAMED), ("a.yaml", "name: [unclosed\n")]);
     let (code, _, stderr): (i32, String, String) =
         cli_validate_args(&path, &["-s", "s.json", "-p", "a.yaml"]);
-    let actual: (i32, bool) = (code, stderr.starts_with("error: invalid YAML payload: "));
+    let actual: (i32, bool) = (
+        code,
+        stderr.starts_with("error[JSRS08004] invalid-yaml: invalid YAML payload: "),
+    );
     let expected: (i32, bool) = (2, true);
     assert_eq!(expected, actual);
 }
@@ -7120,7 +7135,10 @@ fn cli_validate_json_extension_is_not_read_as_yaml() {
         cross_file_dir(&[("s.json", NAMED), ("a.json", "name: a\n")]);
     let (code, _, stderr): (i32, String, String) =
         cli_validate_args(&path, &["-s", "s.json", "-p", "a.json"]);
-    let actual: (i32, bool) = (code, stderr.starts_with("error: invalid JSON payload: "));
+    let actual: (i32, bool) = (
+        code,
+        stderr.starts_with("error[JSRS01001] invalid-json: invalid JSON payload: "),
+    );
     let expected: (i32, bool) = (2, true);
     assert_eq!(expected, actual);
 }
@@ -7141,7 +7159,7 @@ fn cli_validate_ref_to_a_yaml_file_reads_it_as_yaml() {
         ("defs.yml", "$defs:\n  zip:\n    type: integer\n"),
         ("a.json", r#"{"name": 7, "zip": "x"}"#),
     ]);
-    let expected_stderr: &str = "/name: expected string, got number\n/zip: expected integer, got string\nerror: validation failed with 2 error(s)\n";
+    let expected_stderr: &str = "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS04001] type: /zip: expected integer, got string\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n";
     let expected: Vec<(i32, String, String)> = vec![
         (1, String::new(), expected_stderr.to_string()),
         (1, String::new(), expected_stderr.to_string()),
@@ -7243,7 +7261,7 @@ fn cli_validate_openapi_loaded_file_ref_back_into_the_root_resolves() {
         (0, String::new()),
         (
             1,
-            "/owner/tag: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            "error[JSRS04001] type: /owner/tag: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
                 .to_string(),
         ),
     ];
@@ -7277,7 +7295,7 @@ fn cli_validate_openapi_loaded_file_ref_back_into_the_root_outside_schemas_resol
         (0, String::new()),
         (
             1,
-            "/a: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            "error[JSRS04001] type: /a: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
                 .to_string(),
         ),
     ];
@@ -7309,7 +7327,7 @@ fn cli_validate_openapi_loaded_file_ref_back_into_the_root_under_a_keyword_named
         (0, String::new()),
         (
             1,
-            "/a: expected string, got number\nerror: validation failed with 1 error(s)\n"
+            "error[JSRS04001] type: /a: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
                 .to_string(),
         ),
     ];
@@ -7345,7 +7363,10 @@ fn cli_validate_timeout_needs_allow_remote_refs() {
     let actual: (i32, Option<String>) = (code, stderr.lines().next().map(str::to_string));
     let expected: (i32, Option<String>) = (
         2,
-        Some("error: the following required arguments were not provided:".to_string()),
+        Some(
+            "error[JSRS08001] usage: the following required arguments were not provided:"
+                .to_string(),
+        ),
     );
     assert_eq!(expected, actual);
 }
@@ -7368,7 +7389,7 @@ fn cli_validate_timeout_rejects_a_negative_number() {
     let actual: (i32, Option<String>) = (code, stderr.lines().next().map(str::to_string));
     let expected: (i32, Option<String>) = (
         2,
-        Some("error: invalid value '-1' for '--timeout <SECONDS>': \"-1\" is not a non-negative, finite number of seconds".to_string()),
+        Some("error[JSRS08001] usage: invalid value '-1' for '--timeout <SECONDS>': \"-1\" is not a non-negative, finite number of seconds".to_string()),
     );
     assert_eq!(expected, actual);
 }
@@ -7428,7 +7449,7 @@ fn cli_validate_http_options_configure_the_retrieval() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7457,7 +7478,7 @@ fn cli_validate_cacert_that_is_not_pem_errors() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: --cacert ca.pem holds no certificate\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --cacert ca.pem holds no certificate\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -7591,7 +7612,7 @@ fn cli_generate_rust_refused_serde_container_attrs_are_errors() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: the settings cannot be applied: attribute `serde(rename_all = \"camelCase\")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change; attribute `serde(default)`: serde `default` is not supported: it would let a key the schema requires be absent\n"
+        "error[JSRS03003] invalid-customization: the settings cannot be applied: attribute `serde(rename_all = \"camelCase\")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change; attribute `serde(default)`: serde `default` is not supported: it would let a key the schema requires be absent\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7654,7 +7675,7 @@ fn cli_generate_rust_patch_file_with_an_unknown_field_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: --cgs-patch patch.json: unknown field `Veg.derive`; expected `rename`, `derives` or `attrs`\n"
+        "error[JSRS08002] invalid-option-value: --cgs-patch patch.json: unknown field `Veg.derive`; expected `rename`, `derives` or `attrs`\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7670,7 +7691,7 @@ fn cli_generate_rust_patch_for_a_type_that_is_not_generated_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: the settings cannot be applied: patch for `Fruit`: no generated type has that name\n"
+        "error[JSRS03003] invalid-customization: the settings cannot be applied: patch for `Fruit`: no generated type has that name\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7736,7 +7757,7 @@ fn cli_generate_rust_convert_with_a_schema_that_is_not_json_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: --cgs-convert my::Veg={type}: the schema is not JSON: key must be a string at line 1 column 2\n"
+        "error[JSRS08002] invalid-option-value: --cgs-convert my::Veg={type}: the schema is not JSON: key must be a string at line 1 column 2\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7852,7 +7873,7 @@ fn cli_generate_rust_unknown_crates_deny_fails_on_an_unlisted_crate() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: the settings cannot be applied: `x-rust-type` at `#/properties/extra` names crate `other` (version `*`), which is not among the crates the output may use\n".to_string(),
+        "error[JSRS03003] invalid-customization: the settings cannot be applied: `x-rust-type` at `#/properties/extra` names crate `other` (version `*`), which is not among the crates the output may use\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -7913,7 +7934,7 @@ fn cli_generate_rust_crate_that_does_not_parse_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: --cgs-crate: crate `my-types` is not of the form `[rename=]crate@version`\n"
+        "error[JSRS08002] invalid-option-value: --cgs-crate: crate `my-types` is not of the form `[rename=]crate@version`\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7927,7 +7948,7 @@ fn cli_generate_rust_replace_without_a_type_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: --cgs-replace Veg: expected NAME=TYPE\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --cgs-replace Veg: expected NAME=TYPE\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -8177,7 +8198,7 @@ fn cli_generate_rust_root_name_flag_rejects_non_identifier() {
         .expect("run jsonschemars");
     let expected: (bool, String) = (
         false,
-        "error: the settings cannot be applied: root name `my config` is not a Rust identifier\n"
+        "error[JSRS03003] invalid-customization: the settings cannot be applied: root name `my config` is not a Rust identifier\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
             .to_string(),
     );
     let actual: (bool, String) = (
@@ -8347,7 +8368,7 @@ fn cli_validate_output_of_an_invalid_payload_to_a_closed_stdout_exits_one() {
 /// Only the verdict's own summary line, no panic and no write error.
 #[test]
 fn cli_validate_output_of_an_invalid_payload_to_a_closed_stdout_prints_only_the_verdict() {
-    let expected: String = "error: validation failed\n".to_string();
+    let expected: String = "error[JSRS08008] payloads-invalid: validation failed\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string();
     let actual: String = closed_after_ten_bytes(&OUTPUT_INVALID).1;
     assert_eq!(expected, actual);
 }
@@ -8455,7 +8476,7 @@ fn cli_canonicalize_to_a_full_stdout_reports_the_write_error() {
         .expect("run jsonschemars");
     let expected: (Option<i32>, String) = (
         Some(1),
-        "error: failed to write the canonical schema to stdout: No space left on device (os error 28)\n"
+        "error[JSRS08003] write-failed: failed to write the canonical schema to stdout: No space left on device (os error 28)\nFor more information about JSRS08003, see https://jsonschemars.com/diagnostics/jsrs08003-write-failed\n"
             .to_string(),
     );
     let actual: (Option<i32>, String) = (
@@ -8489,7 +8510,7 @@ fn cli_validate_output_to_a_full_stdout_reports_the_write_error() {
         .expect("run jsonschemars");
     let expected: (Option<i32>, String) = (
         Some(2),
-        "error: failed to write the output to stdout: No space left on device (os error 28)\n"
+        "error[JSRS08003] write-failed: failed to write the output to stdout: No space left on device (os error 28)\nFor more information about JSRS08003, see https://jsonschemars.com/diagnostics/jsrs08003-write-failed\n"
             .to_string(),
     );
     let actual: (Option<i32>, String) = (
@@ -9154,7 +9175,7 @@ fn cli_validate_schema_and_payload_files_with_a_bom() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "b.json: /name: expected string, got number\nerror: 1 payload(s) failed validation with 1 error(s)\n".to_string(),
+        "error[JSRS04001] type: b.json: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: 1 payload(s) failed validation with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9165,7 +9186,7 @@ fn cli_validate_payload_on_stdin_with_a_bom() {
         run_cli_validate(NAMED, &with_bom(r#"{"name":1}"#), &[]);
     let expected: (i32, String) = (
         1,
-        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9186,7 +9207,7 @@ fn cli_validate_schema_on_stdin_with_a_bom() {
     );
     let expected: (i32, String) = (
         1,
-        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9199,7 +9220,7 @@ fn cli_validate_unparseable_payload_with_a_bom_reports_the_same_position() {
         run_cli_validate(r#"{"type":"object"}"#, &with_bom("{"), &[]);
     let expected: (i32, String) = (
         2,
-        "error: invalid JSON payload: EOF while parsing an object at line 1 column 1\n".to_string(),
+        "error[JSRS01001] invalid-json: invalid JSON payload: EOF while parsing an object at line 1 column 1\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9212,7 +9233,7 @@ fn cli_validate_schema_with_a_bom_alone_is_not_json() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: s.json: invalid JSON Schema: EOF while parsing a value at line 1 column 0\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+        "error[JSRS01001] invalid-json: s.json: invalid JSON Schema: EOF while parsing a value at line 1 column 0\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9236,12 +9257,12 @@ fn cli_validate_schema_with_a_keyword_set_to_null_is_refused() {
         (
             2,
             String::new(),
-            "error: s.json: invalid \"$ref\" value null at root: expected a string\nerror: s.json: invalid \"enum\" value null at root: expected an array\nerror: s.json: invalid \"required\" value null at root: expected an array of strings\nerror: s.json: invalid \"type\" value null at root: expected a type name or an array of type names\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+            "error[JSRS01003] invalid-keyword-value: s.json: invalid \"$ref\" value null at root: expected a string\nerror[JSRS01003] invalid-keyword-value: s.json: invalid \"enum\" value null at root: expected an array\nerror[JSRS01003] invalid-keyword-value: s.json: invalid \"required\" value null at root: expected an array of strings\nerror[JSRS01003] invalid-keyword-value: s.json: invalid \"type\" value null at root: expected a type name or an array of type names\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01003, see https://jsonschemars.com/diagnostics/jsrs01003-invalid-keyword-value\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
         ),
         (
             2,
             String::new(),
-            "error: five.json: invalid \"enum\" value 5 at root: expected an array\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+            "error[JSRS01003] invalid-keyword-value: five.json: invalid \"enum\" value 5 at root: expected an array\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01003, see https://jsonschemars.com/diagnostics/jsrs01003-invalid-keyword-value\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
         ),
     ];
     assert_eq!(expected, actual);
@@ -9260,7 +9281,7 @@ fn cli_validate_schema_with_a_raw_annotation_of_the_wrong_type_is_refused() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: s.json: invalid \"$anchor\" value 5 at root: expected a string\nerror: s.json: invalid \"readOnly\" value null at root: expected a boolean\nerror: s.json: invalid \"description\" value null at /not: expected a string\nerror: schema ingestion failed with 1 error(s)\n".to_string(),
+        "error[JSRS01003] invalid-keyword-value: s.json: invalid \"$anchor\" value 5 at root: expected a string\nerror[JSRS01003] invalid-keyword-value: s.json: invalid \"readOnly\" value null at root: expected a boolean\nerror[JSRS01003] invalid-keyword-value: s.json: invalid \"description\" value null at /not: expected a string\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01003, see https://jsonschemars.com/diagnostics/jsrs01003-invalid-keyword-value\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9278,7 +9299,7 @@ fn cli_validate_const_error_quotes_a_long_value_cut() {
         1,
         String::new(),
         format!(
-            "root: value {{\"a\":\"{}... does not match const (expected: 0)\nerror: validation failed with 1 error(s)\n",
+            "error[JSRS04009] const: root: value {{\"a\":\"{}... does not match const (expected: 0)\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04009, see https://jsonschemars.com/diagnostics/jsrs04009-const\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n",
             "x".repeat(122)
         ),
     );
@@ -9293,7 +9314,7 @@ fn cli_validate_payload_with_two_boms_is_not_json() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: invalid JSON payload: expected value at line 1 column 1\n".to_string(),
+        "error[JSRS01001] invalid-json: invalid JSON payload: expected value at line 1 column 1\nFor more information about JSRS01001, see https://jsonschemars.com/diagnostics/jsrs01001-invalid-json\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9308,7 +9329,7 @@ fn cli_validate_retrieves_a_ref_file_with_a_bom() {
         cli_validate_from(&path, "order.json", r#"{"customer":{"name":7}}"#, &[]);
     let expected: (i32, String) = (
         1,
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9328,7 +9349,7 @@ fn cli_validate_resource_file_with_a_bom() {
     );
     let expected: (i32, String) = (
         1,
-        "/customer/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /customer/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9344,7 +9365,7 @@ fn cli_validate_without_schema_reads_a_named_schema_file_with_a_bom() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9363,7 +9384,7 @@ fn cli_validate_yaml_schema_and_payload_with_a_bom() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9458,7 +9479,7 @@ fn cli_validate_openapi_component_rejects_an_invalid_instance() {
     );
     let expected: (i32, String) = (
         1,
-        "root: missing required property \"name\"\n/tag: expected one of [null, string], got number\nerror: validation failed with 2 error(s)\n".to_string(),
+        "error[JSRS04006] required: root: missing required property \"name\"\nerror[JSRS04001] type: /tag: expected one of [null, string], got number\nerror[JSRS08008] payloads-invalid: validation failed with 2 error(s)\nFor more information about JSRS04006, see https://jsonschemars.com/diagnostics/jsrs04006-required\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -9478,7 +9499,7 @@ fn cli_validate_openapi_unknown_component_is_an_ingestion_error() {
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: no schema \"Cat\" in \"components/schemas\"\nerror: schema ingestion failed with 1 error(s)\n"
+            "error[JSRS01015] openapi-unknown-schema: {path}: no schema \"Cat\" in \"components/schemas\"\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01015, see https://jsonschemars.com/diagnostics/jsrs01015-openapi-unknown-schema\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -9494,7 +9515,7 @@ fn cli_validate_openapi_input_rejects_a_json_schema_document() {
     let expected: (i32, String) = (
         2,
         format!(
-            "error: {path}: not an OpenAPI 3.x document: no string \"openapi\" field\nerror: schema ingestion failed with 1 error(s)\n"
+            "error[JSRS01012] openapi-missing-version: {path}: not an OpenAPI 3.x document: no string \"openapi\" field\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01012, see https://jsonschemars.com/diagnostics/jsrs01012-openapi-missing-version\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -9679,7 +9700,7 @@ fn cli_validate_openapi_31_yaml_component_rejects_a_value_at_the_exclusive_minim
     );
     let expected: (i32, String) = (
         1,
-        "/age: value 0 is not above exclusiveMinimum 0\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04012] exclusive-minimum: /age: value 0 is not above exclusiveMinimum 0\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04012, see https://jsonschemars.com/diagnostics/jsrs04012-exclusive-minimum\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9857,7 +9878,7 @@ fn cli_validate_openapi_resource_stays_json_schema() {
     );
     let expected: (i32, String) = (
         1,
-        "/owner/name: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /owner/name: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9874,7 +9895,7 @@ fn cli_validate_openapi_without_schema_is_an_error() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: --jss-input-format openapi needs --schema: the OpenAPI document to validate against\n"
+        "error[JSRS08001] usage: --jss-input-format openapi needs --schema: the OpenAPI document to validate against\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -9900,7 +9921,7 @@ fn cli_validate_openapi_yaml_own_file_ref_is_local() {
     );
     let expected: (i32, String) = (
         1,
-        "/owner: expected string, got number\nerror: validation failed with 1 error(s)\n"
+        "error[JSRS04001] type: /owner: expected string, got number\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04001, see https://jsonschemars.com/diagnostics/jsrs04001-type\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -10243,7 +10264,7 @@ fn cli_file_uri_file_root_lets_a_ref_read_files_under_it() {
     let expected: (i32, String, String) = (
         1,
         "{\n  \"valid\": false\n}\n".to_string(),
-        "error: validation failed\n".to_string(),
+        "error[JSRS08008] payloads-invalid: validation failed\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -10273,7 +10294,7 @@ fn cli_file_uri_cacert_is_read() {
         2,
         String::new(),
         format!(
-            "error: --cacert {} holds no certificate\n",
+            "error[JSRS08002] invalid-option-value: --cacert {} holds no certificate\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n",
             dir.join("ca.pem").display()
         ),
     );
@@ -10394,7 +10415,7 @@ fn cli_validate_schema_arg(schema: &str) -> (i32, String) {
 fn cli_file_uri_with_a_relative_path_is_refused() {
     let expected: (i32, String) = (
         2,
-        "error: invalid value 'file:s.json' for '--schema <FILE>': the file: URI holds a relative path; write file:///absolute/path or a plain path\n\nFor more information, try '--help'.\n".to_string(),
+        "error[JSRS08001] usage: invalid value 'file:s.json' for '--schema <FILE>': the file: URI holds a relative path; write file:///absolute/path or a plain path\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n".to_string(),
     );
     let actual: (i32, String) = cli_validate_schema_arg("file:s.json");
     assert_eq!(expected, actual);
@@ -10404,7 +10425,7 @@ fn cli_file_uri_with_a_relative_path_is_refused() {
 fn cli_file_uri_naming_another_host_is_refused() {
     let expected: (i32, String) = (
         2,
-        "error: invalid value 'file://example.com/s.json' for '--schema <FILE>': the file: URI names no local file: it names the host \"example.com\"; only local files are read\n\nFor more information, try '--help'.\n".to_string(),
+        "error[JSRS08001] usage: invalid value 'file://example.com/s.json' for '--schema <FILE>': the file: URI names no local file: it names the host \"example.com\"; only local files are read\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n".to_string(),
     );
     let actual: (i32, String) = cli_validate_schema_arg("file://example.com/s.json");
     assert_eq!(expected, actual);
@@ -10414,7 +10435,7 @@ fn cli_file_uri_naming_another_host_is_refused() {
 fn cli_http_uri_argument_is_refused() {
     let expected: (i32, String) = (
         2,
-        "error: invalid value 'https://example.com/s.json' for '--schema <FILE>': only local files are read here, not https: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\n".to_string(),
+        "error[JSRS08001] usage: invalid value 'https://example.com/s.json' for '--schema <FILE>': only local files are read here, not https: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n".to_string(),
     );
     let actual: (i32, String) = cli_validate_schema_arg("https://example.com/s.json");
     assert_eq!(expected, actual);
@@ -10436,7 +10457,7 @@ fn cli_http_uri_payload_is_refused() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: invalid value 'http://example.com/a.json' for '--payload <FILE>': only local files are read here, not http: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\n".to_string(),
+        "error[JSRS08001] usage: invalid value 'http://example.com/a.json' for '--payload <FILE>': only local files are read here, not http: URIs; give a path or a file: URI\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -10446,7 +10467,7 @@ fn refused_schema(schema: &str, reason: &str) -> (i32, String) {
     (
         2,
         format!(
-            "error: invalid value '{schema}' for '--schema <FILE>': {reason}\n\nFor more information, try '--help'.\n"
+            "error[JSRS08001] usage: invalid value '{schema}' for '--schema <FILE>': {reason}\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n"
         ),
     )
 }
@@ -10516,7 +10537,7 @@ fn cli_ref_to_a_file_uri_with_an_encoded_slash_is_refused() {
         2,
         String::new(),
         format!(
-            "schema error: $ref \"{uri}\" at root (\"{uri}\") does not resolve: could not retrieve \"{uri}\": its path encodes a path separator (%2F) inside a segment, which no file name holds\nerror: the schema cannot be used: 1 problem(s)\n"
+            "error[JSRS06013] unresolvable-ref: schema: $ref \"{uri}\" at root (\"{uri}\") does not resolve: could not retrieve \"{uri}\": its path encodes a path separator (%2F) inside a segment, which no file name holds\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06013, see https://jsonschemars.com/diagnostics/jsrs06013-unresolvable-ref\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n"
         ),
     );
     assert_eq!(expected, actual);
@@ -10780,7 +10801,8 @@ fn cli_generate_json_schema_reports_a_diagnostic_at_its_position() {
     assert_eq!((1, String::new()), (code, stdout), "{stderr}");
     let lines: Vec<&str> = stderr.lines().collect();
     assert!(
-        lines[0].starts_with("error: model.rs:3:5: ") && lines[0].contains("schema_with"),
+        lines[0].starts_with("error[JSRS05022] schema-function: model.rs:3:5: ")
+            && lines[0].contains("schema_with"),
         "{stderr}"
     );
     let expected: Vec<&str> = vec![
@@ -10791,8 +10813,8 @@ fn cli_generate_json_schema_reports_a_diagnostic_at_its_position() {
     assert_eq!(expected, lines[1..4].to_vec(), "{stderr}");
     assert!(lines[4].starts_with("  = help: "), "{stderr}");
     assert_eq!(
-        Some(&"error: no schema written: 1 error in model.rs"),
-        lines.last(),
+        Some(&"error[JSRS08010] generation-failed: no schema written: 1 error in model.rs"),
+        lines.iter().rev().nth(2),
         "{stderr}"
     );
 }
@@ -10805,9 +10827,7 @@ fn cli_generate_json_schema_reports_generator_errors() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "error: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\
-         \n\
-         error: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\n"
+        "error[JSRS05031] schema-generator-failed: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\nerror[JSRS08010] generation-failed: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\nFor more information about JSRS05031, see https://jsonschemars.com/diagnostics/jsrs05031-schema-generator-failed\nFor more information about JSRS08010, see https://jsonschemars.com/diagnostics/jsrs08010-generation-failed\n"
             .to_owned(),
     );
     let actual: (i32, String, String) = cli_reverse(
@@ -10831,7 +10851,7 @@ fn cli_generate_json_schema_reports_bytes_that_are_not_utf8() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "error: model.rs:2:8: the text is not UTF-8: byte 0xff here is not part of a UTF-8 character, and Rust source must be UTF-8\n"
+        "error[JSRS05018] rust-encoding: model.rs:2:8: the text is not UTF-8: byte 0xff here is not part of a UTF-8 character, and Rust source must be UTF-8\nFor more information about JSRS05018, see https://jsonschemars.com/diagnostics/jsrs05018-rust-encoding\n"
             .to_owned(),
     );
     let actual: (i32, String, String) = cli_reverse(dir.path(), &["model.rs"], None);
@@ -10847,15 +10867,15 @@ fn cli_generate_refuses_the_other_languages_arguments() {
     let cases: [(&[&str], &str); 5] = [
         (
             &["generate", "json-schema", "a.rs", "--cgs-builders"],
-            "error: --cgs-builders applies to `generate rust` only; `generate json-schema` takes --root, --output and the --rcgs-* settings\n",
+            "error[JSRS08001] usage: --cgs-builders applies to `generate rust` only; `generate json-schema` takes --root, --output and the --rcgs-* settings\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n",
         ),
         (
             &["generate", "json-schema", "a.rs", "a.rs"],
-            "error: `generate json-schema` reads one Rust file (or \"-\" for stdin), not 2\n",
+            "error[JSRS08001] usage: `generate json-schema` reads one Rust file (or \"-\" for stdin), not 2\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n",
         ),
         (
             &["generate", "rust", "-o", "out", "a.json", "--root", "A"],
-            "error: --root applies to `generate json-schema` only\n",
+            "error[JSRS08001] usage: --root applies to `generate json-schema` only\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n",
         ),
         (
             &[
@@ -10868,11 +10888,11 @@ fn cli_generate_refuses_the_other_languages_arguments() {
                 "--rcgs-dialect",
                 "draft-07",
             ],
-            "error: --rcgs-dialect, --rcgs-inline-subschemas apply to `generate json-schema` only\n",
+            "error[JSRS08001] usage: --rcgs-dialect, --rcgs-inline-subschemas apply to `generate json-schema` only\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n",
         ),
         (
             &["generate", "rust", "a.json"],
-            "error: the following required arguments were not provided:\n  --output <PATH>\n\nUsage: jsonschemars generate --output <PATH> <LANG> <INPUT>...\n\nFor more information, try '--help'.\n",
+            "error[JSRS08001] usage: the following required arguments were not provided:\n  --output <PATH>\n\nUsage: jsonschemars generate --output <PATH> <LANG> <INPUT>...\n\nFor more information, try '--help'.\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n",
         ),
     ];
     for (args, stderr) in cases {
@@ -10924,9 +10944,7 @@ fn cli_lint_prints_each_finding_and_exits_1() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "warning: /properties/name/minLenght: \"minLenght\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]\n\
-         error: /required/1: \"age\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid [required-undeclared]\n\
-         error: lint found 2 findings\n"
+        "warning[JSRS02001] unknown-keyword: /properties/name/minLenght: \"minLenght\" is not a draft 2020-12 keyword, so it is ignored; did you mean \"minLength\"?\nerror[JSRS02004] required-undeclared: /required/1: \"age\" is required, but \"additionalProperties\": false forbids it (no \"properties\" or \"patternProperties\" entry allows it), so no object is valid\nerror[JSRS08009] lint-findings: lint found 2 findings\nFor more information about JSRS02001, see https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword\nFor more information about JSRS02004, see https://jsonschemars.com/diagnostics/jsrs02004-required-undeclared\nFor more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n"
             .to_string(),
     );
     let actual: (i32, String, String) = cli_lint_from(dir.path(), &["schema.json"], "");
@@ -10954,12 +10972,14 @@ fn cli_lint_json_output_lists_rule_severity_location_and_message() {
         serde_json::json!([
             {
                 "rule": "empty-combinator",
+                "code": "JSRS02008",
+                "name": "empty-combinator",
                 "severity": "error",
                 "location": "/anyOf",
                 "message": "\"anyOf\" is empty, which no draft allows; it needs at least one subschema"
             }
         ]),
-        "error: lint found 1 finding\n".to_string(),
+        "error[JSRS08009] lint-findings: lint found 1 finding\nFor more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n".to_string(),
     );
     let (code, stdout, stderr): (i32, String, String) =
         cli_lint_from(dir.path(), &["--output", "json", "-"], r#"{"anyOf": []}"#);
@@ -10980,9 +11000,7 @@ fn cli_lint_several_schemas_name_their_files() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "a.json: warning: /enum: \"enum\" beside \"const\": \"const\" alone decides what is valid, so \"enum\" is redundant or contradicts it [enum-with-const]\n\
-         c.json: error: /allOf: \"allOf\" is empty, which no draft allows; it needs at least one subschema [empty-combinator]\n\
-         error: 2 schemas have 2 lint findings\n"
+        "warning[JSRS02007] enum-with-const: a.json: /enum: \"enum\" beside \"const\": \"const\" alone decides what is valid, so \"enum\" is redundant or contradicts it\nerror[JSRS02008] empty-combinator: c.json: /allOf: \"allOf\" is empty, which no draft allows; it needs at least one subschema\nerror[JSRS08009] lint-findings: 2 schemas have 2 lint findings\nFor more information about JSRS02007, see https://jsonschemars.com/diagnostics/jsrs02007-enum-with-const\nFor more information about JSRS02008, see https://jsonschemars.com/diagnostics/jsrs02008-empty-combinator\nFor more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n"
             .to_string(),
     );
     let actual: (i32, String, String) =
@@ -11000,6 +11018,8 @@ fn cli_lint_several_schemas_as_json() {
         serde_json::json!([
             {"schema": "a.json", "findings": [{
                 "rule": "empty-combinator",
+                "code": "JSRS02008",
+                "name": "empty-combinator",
                 "severity": "error",
                 "location": "/oneOf",
                 "message": "\"oneOf\" is empty, which no draft allows; it needs at least one subschema"
@@ -11027,10 +11047,12 @@ fn cli_lint_unreadable_schema_exits_2_after_linting_the_rest() {
         code,
         stdout,
         vec![
-            lines[0].starts_with("error: bad.json: invalid JSON schema: "),
-            lines[1].starts_with("error: missing.json: failed to read the schema: "),
-            lines[2].starts_with("ok.json: error: /anyOf: "),
-            lines[3] == "error: 2 schemas could not be read",
+            lines[0].starts_with("error[JSRS01001] invalid-json: bad.json: invalid JSON schema: "),
+            lines[1].starts_with(
+                "error[JSRS01004] read-failed: missing.json: failed to read the schema: ",
+            ),
+            lines[2].starts_with("error[JSRS02008] empty-combinator: ok.json: /anyOf: "),
+            lines[3] == "error[JSRS08006] input-failed: 2 schemas could not be read",
         ],
     );
     assert_eq!(expected, actual, "{stderr}");
@@ -11109,7 +11131,8 @@ fn cli_lint_json_output_of_one_unreadable_schema_is_empty() {
     let actual: (i32, String, bool) = (
         code,
         stdout,
-        stderr.starts_with("error: missing.json: failed to read the schema: "),
+        stderr
+            .starts_with("error[JSRS01004] read-failed: missing.json: failed to read the schema: "),
     );
     assert_eq!(expected, actual, "{stderr}");
 }
@@ -11135,8 +11158,10 @@ fn cli_lint_openapi_30_reads_schema_object_fields_as_keywords() {
         (
             1,
             String::new(),
-            "warning: /components/schemas/Pet/properties/name/minLenght: \"minLenght\" is not a draft 4 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]\n\
-             error: lint found 1 finding\n"
+            "warning[JSRS02001] unknown-keyword: /components/schemas/Pet/properties/name/minLenght: \"minLenght\" is not a draft 4 keyword, so it is ignored; did you mean \"minLength\"?\n\
+             error[JSRS08009] lint-findings: lint found 1 finding\n\
+             For more information about JSRS02001, see https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword\n\
+             For more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n"
                 .to_string(),
         ),
     ];

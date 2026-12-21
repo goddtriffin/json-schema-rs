@@ -1,9 +1,11 @@
 //! Retrieval of documents a `$ref` names, shared by every subcommand that reads a schema:
 //! `--file-root`, `--allow-remote-refs` and the HTTP client's options.
 
+use super::stderr::Problem;
 use super::utils::is_yaml;
 use super::yaml;
 use clap::{Arg, ArgMatches};
+use json_schema_rs::diagnostics;
 use json_schema_rs::{FileRetriever, FileText, Retrieve, RetrieveError, file_path};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -139,23 +141,24 @@ pub(crate) struct CliRetriever {
 }
 
 impl CliRetriever {
-    pub(crate) fn new(retrieval: &RefRetrieval) -> Result<Self, String> {
+    pub(crate) fn new(retrieval: &RefRetrieval) -> Result<Self, Problem> {
+        let option = |message: String| Problem::new(diagnostics::INVALID_OPTION_VALUE, message);
         let file_root: PathBuf = match &retrieval.file_root {
             Some(root) => root.clone(),
             None => std::env::current_dir()
-                .map_err(|e| format!("cannot read the current directory: {e}"))?,
+                .map_err(|e| option(format!("cannot read the current directory: {e}")))?,
         };
         #[cfg(feature = "http")]
         let http: Option<json_schema_rs::HttpRetriever> = if retrieval.allow_remote {
-            Some(http_retriever(&retrieval.http)?)
+            Some(http_retriever(&retrieval.http).map_err(option)?)
         } else {
             None
         };
         #[cfg(not(feature = "http"))]
         if retrieval.allow_remote {
-            return Err(
+            return Err(option(
                 "--allow-remote-refs needs jsonschemars built with the `http` feature".to_string(),
-            );
+            ));
         }
         Ok(CliRetriever {
             file: FileRetriever::new(file_root),

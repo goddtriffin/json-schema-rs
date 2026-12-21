@@ -119,3 +119,19 @@ impl From<std::io::Error> for CodeGenError {
         CodeGenError::Io(e)
     }
 }
+
+impl crate::diagnostics::HasDiagnostic for CodeGenError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            CodeGenError::Io(_) => crate::diagnostics::CODEGEN_WRITE_FAILED,
+            CodeGenError::Batch { source, .. } => source.diagnostic(),
+            CodeGenError::InvalidSchema(errors) => errors.diagnostic(),
+            CodeGenError::RefResolution { .. } => crate::diagnostics::UNRESOLVABLE_REF,
+            CodeGenError::InvalidSubschema { .. } => crate::diagnostics::UNSUPPORTED_SUBSCHEMA,
+            CodeGenError::Registry(errors) => errors.diagnostic(),
+            CodeGenError::SelfValidation(error) => error.diagnostic(),
+            CodeGenError::Customization(_) => crate::diagnostics::INVALID_CUSTOMIZATION,
+            CodeGenError::InexactNumber { .. } => crate::diagnostics::INEXACT_NUMBER,
+        }
+    }
+}

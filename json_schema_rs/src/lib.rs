@@ -38,6 +38,7 @@
 mod builder;
 #[cfg(feature = "codegen")]
 pub mod code_gen;
+pub mod diagnostics;
 pub mod error_list;
 #[doc(hidden)]
 pub mod generated_impls;
@@ -64,6 +65,7 @@ pub use code_gen::{
     GenerateRustOutput, MapType, ModelNameSource, ReadWriteOnly, RustBackend, TypeConversion,
     TypePatch, UniqueItemsType, UnknownCrates, UnknownProperties, Visibility, generate_rust,
 };
+pub use diagnostics::{Diagnostic, HasDiagnostic};
 pub use error_list::ErrorList;
 pub use generated_impls::ParseEnumError;
 pub use json_pointer::{JsonPointer, JsonPointerError};

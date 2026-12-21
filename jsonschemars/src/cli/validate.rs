@@ -4,16 +4,16 @@
 use super::CliFailure;
 use super::documents::{Document, no_verdict, read_documents, registry_builder};
 use super::retrieval::{CliRetriever, RefRetrieval};
-use super::stderr::write_stderr_line;
+use super::stderr::{Problem, write_diagnostic};
 use super::stdout::write_stdout;
 use super::utils::{
-    display_schema_path, is_yaml, read_payload_from_path, read_payload_from_reader,
+    display_schema_path, is_yaml, parse_json, read_payload_from_path, read_payload_from_reader,
 };
 use super::yaml;
 use clap::ArgMatches;
 #[cfg(feature = "linear-regex")]
 use json_schema_rs::RegexEngine;
-use json_schema_rs::skip_bom_bytes;
+use json_schema_rs::diagnostics::{self, HasDiagnostic, Severity};
 use json_schema_rs::{
     CoerceTypes, CompiledSchema, CompiledSchemaBuilder, ErrorMessages, InputFormat,
     JsonSchemaSettings, Output, OutputFormat, Registry, RemoveAdditional, Schema, ValidationError,
@@ -82,10 +82,10 @@ pub(crate) fn compile_options(matches: &ArgMatches) -> Result<CompiledSchemaBuil
     #[cfg(not(feature = "linear-regex"))]
     {
         if engine == Some("linear") || size_limit.is_some() {
-            return Err(no_verdict(
-                "--regex-engine linear and --regex-size-limit need jsonschemars built with the `linear-regex` feature"
-                    .to_string(),
-            ));
+            return Err(no_verdict(Problem::new(
+                diagnostics::INVALID_OPTION_VALUE,
+                "--regex-engine linear and --regex-size-limit need jsonschemars built with the `linear-regex` feature",
+            )));
         }
         Ok(builder)
     }
@@ -139,34 +139,40 @@ pub(crate) fn error_messages(matches: &ArgMatches) -> Result<Option<ErrorMessage
     let Some(path) = matches.get_one::<PathBuf>("messages").map(PathBuf::as_path) else {
         return Ok(None);
     };
-    let problems: Vec<String> = match read_messages(path) {
+    let problems: Vec<Problem> = match read_messages(path) {
         Ok(templates) => match ErrorMessages::try_from(&templates) {
             Ok(messages) => return Ok(Some(messages)),
-            Err(errors) => errors.iter().map(ToString::to_string).collect(),
+            Err(errors) => errors.iter().map(Problem::of).collect(),
         },
         Err(problem) => vec![problem],
     };
+    let prefix: String = format!("{}: ", display_schema_path(path));
     for problem in &problems {
-        write_stderr_line(format_args!(
-            "error: {}: {problem}",
-            display_schema_path(path)
-        ));
+        problem.write_error(&prefix);
     }
-    Err(no_verdict(format!(
-        "--messages failed with {} error(s)",
-        problems.len()
+    Err(no_verdict(Problem::new(
+        diagnostics::INVALID_ERROR_MESSAGES,
+        format!("--messages failed with {} error(s)", problems.len()),
     )))
 }
 
 /// Reads the `--messages` file.
-fn read_messages(path: &Path) -> Result<Value, String> {
-    let bytes: Vec<u8> =
-        std::fs::read(path).map_err(|e| format!("failed to open messages file: {e}"))?;
+fn read_messages(path: &Path) -> Result<Value, Problem> {
+    let bytes: Vec<u8> = std::fs::read(path).map_err(|e| {
+        Problem::new(
+            diagnostics::READ_FAILED,
+            format!("failed to open messages file: {e}"),
+        )
+    })?;
     if is_yaml(path) {
-        yaml::from_slice(&bytes).map_err(|e| format!("invalid YAML messages: {e}"))
+        yaml::from_slice(&bytes).map_err(|e| {
+            Problem::new(
+                diagnostics::INVALID_YAML,
+                format!("invalid YAML messages: {e}"),
+            )
+        })
     } else {
-        serde_json::from_slice(skip_bom_bytes(&bytes))
-            .map_err(|e| format!("invalid JSON messages: {e}"))
+        parse_json(&bytes, "messages")
     }
 }
 
@@ -201,8 +207,8 @@ struct Payload {
 enum Verdict {
     /// No verdict: the `schema error:` lines that say why, and a summary.
     None {
-        problems: Vec<String>,
-        summary: String,
+        problems: Vec<Problem>,
+        summary: Problem,
     },
     /// Validated, for [`Report::Lines`].
     Result(ValidationResult),
@@ -218,22 +224,22 @@ pub(crate) fn run_validate(
     report: Report<'_>,
 ) -> Result<(), CliFailure> {
     if inputs.payloads.len() > 1 && matches!(report, Report::Lines { rewrite: true, .. }) {
-        return Err(no_verdict(
-            "--coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it"
-                .to_string(),
-        ));
+        return Err(no_verdict(Problem::new(
+            diagnostics::USAGE,
+            "--coerce-types, --remove-additional and --apply-defaults validate one payload, and print it as they changed it",
+        )));
     }
     if inputs.schema.is_none() && schema_settings.input_format == InputFormat::OpenApi {
         // A payload's `$schema` names a document the registry loads, which is JSON Schema.
-        return Err(no_verdict(
-            "--jss-input-format openapi needs --schema: the OpenAPI document to validate against"
-                .to_string(),
-        ));
+        return Err(no_verdict(Problem::new(
+            diagnostics::USAGE,
+            "--jss-input-format openapi needs --schema: the OpenAPI document to validate against",
+        )));
     }
     let (schema, resources): (Option<Document>, Vec<Document>) =
         read_documents(inputs.schema, inputs.resources, schema_settings)?;
     let retriever: CliRetriever = CliRetriever::new(retrieval).map_err(no_verdict)?;
-    let mut payloads: Vec<Result<Payload, String>> = if inputs.payloads.is_empty() {
+    let mut payloads: Vec<Result<Payload, Problem>> = if inputs.payloads.is_empty() {
         vec![read_payload_from_reader(io::stdin()).map(|value| Payload {
             base_uri: stdin_base_uri(),
             value,
@@ -250,7 +256,7 @@ pub(crate) fn run_validate(
     let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<usize>> = BTreeMap::new();
     let mut verdicts: Vec<Option<Verdict>> = payloads.iter().map(|_| None).collect();
     for (index, payload) in payloads.iter().enumerate() {
-        let key: Result<(Option<String>, Option<String>), String> = match payload {
+        let key: Result<(Option<String>, Option<String>), Problem> = match payload {
             Err(e) => Err(e.clone()),
             Ok(_) if schema.is_some() => Ok((None, None)),
             Ok(payload) => {
@@ -275,7 +281,7 @@ pub(crate) fn run_validate(
         compile,
     };
     for ((reference, base_uri), indices) in groups {
-        let compiled: Result<CompiledSchema, Vec<String>> =
+        let compiled: Result<CompiledSchema, Vec<Problem>> =
             documents.compile(reference.as_deref(), base_uri.as_deref());
         for index in indices {
             let payload: &mut Payload = payloads[index]
@@ -313,7 +319,7 @@ impl Documents<'_> {
         &self,
         reference: Option<&str>,
         base_uri: Option<&str>,
-    ) -> Result<CompiledSchema, Vec<String>> {
+    ) -> Result<CompiledSchema, Vec<Problem>> {
         let wrapper: Schema;
         let (root, base_uri): (&Schema, Option<&str>) = match (self.schema, reference) {
             (Some(schema), _) => (&schema.schema, schema.uri.as_deref()),
@@ -322,7 +328,7 @@ impl Documents<'_> {
                     &serde_json::json!({ "$ref": reference }),
                     self.settings,
                 )
-                .map_err(|e| schema_error_lines(std::iter::once(e)))?;
+                .map_err(|errors| schema_error_lines(errors.iter()))?;
                 (&wrapper, base_uri)
             }
             (None, None) => unreachable!("a payload without --schema is keyed by its $schema"),
@@ -343,14 +349,17 @@ impl Documents<'_> {
 
 /// Validates or evaluates one payload against its compiled schema, as `report` asks.
 fn judge(
-    compiled: &Result<CompiledSchema, Vec<String>>,
+    compiled: &Result<CompiledSchema, Vec<Problem>>,
     payload: &mut Payload,
     report: Report<'_>,
 ) -> Verdict {
     match compiled {
         Err(problems) => Verdict::None {
             problems: problems.clone(),
-            summary: format!("the schema cannot be used: {} problem(s)", problems.len()),
+            summary: Problem::new(
+                diagnostics::SCHEMA_UNUSABLE,
+                format!("the schema cannot be used: {} problem(s)", problems.len()),
+            ),
         },
         Ok(compiled) => match report {
             Report::Output { format, .. } => {
@@ -374,7 +383,7 @@ fn names(paths: &[PathBuf]) -> Vec<String> {
 }
 
 /// Reads a payload file, with the `file:` URI its `$schema` resolves against.
-fn read_payload(path: &Path) -> Result<Payload, String> {
+fn read_payload(path: &Path) -> Result<Payload, Problem> {
     let value: Value = read_payload_from_path(path)?;
     let base_uri: Option<String> = path.canonicalize().ok().and_then(|p| file_uri(&p));
     Ok(Payload { base_uri, value })
@@ -388,12 +397,12 @@ fn stdin_base_uri() -> Option<String> {
 
 /// The schema a payload names with its `$schema` property, and the base URI it resolves against
 /// (`None` when it is an absolute URI, so payloads in different directories share it).
-fn instance_schema(payload: &Payload) -> Result<(String, Option<String>), String> {
+fn instance_schema(payload: &Payload) -> Result<(String, Option<String>), Problem> {
     let Some(reference) = payload.value.get("$schema").and_then(Value::as_str) else {
-        return Err(
-            "the payload has no `$schema` property naming its schema; pass one with --schema"
-                .to_string(),
-        );
+        return Err(Problem::new(
+            diagnostics::USAGE,
+            "the payload has no `$schema` property naming its schema; pass one with --schema",
+        ));
     };
     let base_uri: Option<String> = if has_scheme(reference) {
         None
@@ -413,10 +422,13 @@ fn has_scheme(reference: &str) -> bool {
     })
 }
 
-/// One `schema error: ` line per problem.
-fn schema_error_lines(problems: impl Iterator<Item = impl std::fmt::Display>) -> Vec<String> {
+/// Each problem with the schema, its message after `schema: `.
+fn schema_error_lines<'p, P: HasDiagnostic + std::fmt::Display + 'p>(
+    problems: impl IntoIterator<Item = &'p P>,
+) -> Vec<Problem> {
     problems
-        .map(|problem| format!("schema error: {problem}"))
+        .into_iter()
+        .map(|problem: &P| Problem::of(problem).prefixed("schema"))
         .collect()
 }
 
@@ -446,18 +458,18 @@ fn print_verdicts(
     let mut invalid: usize = 0;
     let mut error_count: usize = 0;
     let mut records: Vec<Record> = Vec::new();
-    // The one payload's reason for no verdict, the failure's message.
-    let mut last_summary: String = String::new();
+    // The one payload's reason for no verdict, the failure's problem.
+    let mut last_summary: Option<Problem> = None;
     for (name, value, verdict) in verdicts {
         match verdict {
             Verdict::None { problems, summary } => {
-                for problem in problems {
-                    write_stderr_line(format_args!("{}{problem}", prefix(&name)));
+                for problem in &problems {
+                    problem.write_error(&prefix(&name));
                 }
                 if several {
-                    write_stderr_line(format_args!("error: {name}: {summary}"));
+                    summary.write_error(&format!("{name}: "));
                 }
-                last_summary = summary;
+                last_summary = Some(summary);
                 no_verdict_count += 1;
             }
             Verdict::Result(Ok(())) => {
@@ -497,10 +509,12 @@ fn print_verdicts(
         print_records(records, several)?;
     }
     if no_verdict_count > 0 {
-        return Err(no_verdict(if several {
-            format!("{no_verdict_count} payload(s) could not be validated")
-        } else {
-            last_summary
+        return Err(no_verdict(match last_summary {
+            Some(summary) if !several => summary,
+            _ => Problem::new(
+                diagnostics::INPUT_FAILED,
+                format!("{no_verdict_count} payload(s) could not be validated"),
+            ),
         }));
     }
     if invalid == 0 {
@@ -515,7 +529,7 @@ fn print_verdicts(
         }
     };
     Err(CliFailure {
-        message,
+        problem: Problem::new(diagnostics::PAYLOADS_INVALID, message),
         exit_code: EXIT_INVALID,
     })
 }
@@ -539,12 +553,21 @@ fn print_errors(prefix: &str, errors: &[ValidationError], report: Report<'_>) {
         errors
     };
     for e in shown {
+        let diagnostic: &'static diagnostics::Diagnostic = e.diagnostic();
         if masked {
-            write_stderr_line(format_args!("{prefix}{}", e.masked()));
+            write_diagnostic(
+                Severity::Error,
+                diagnostic,
+                format_args!("{prefix}{}", e.masked()),
+            );
         } else if let Some(messages) = messages {
-            write_stderr_line(format_args!("{prefix}{}", e.with_messages(messages)));
+            write_diagnostic(
+                Severity::Error,
+                diagnostic,
+                format_args!("{prefix}{}", e.with_messages(messages)),
+            );
         } else {
-            write_stderr_line(format_args!("{prefix}{e}"));
+            write_diagnostic(Severity::Error, diagnostic, format_args!("{prefix}{e}"));
         }
     }
 }
@@ -553,10 +576,15 @@ fn print_errors(prefix: &str, errors: &[ValidationError], report: Report<'_>) {
 /// changed it.
 fn print_payload(value: &Value) -> Result<(), CliFailure> {
     let mut json: String = serde_json::to_string_pretty(value)
-        .map_err(|e| no_verdict(format!("failed to serialize the payload: {e}")))?;
+        .map_err(|e| write_failed(format!("failed to serialize the payload: {e}")))?;
     json.push('\n');
     write_stdout(&json)
-        .map_err(|e| no_verdict(format!("failed to write the payload to stdout: {e}")))
+        .map_err(|e| write_failed(format!("failed to write the payload to stdout: {e}")))
+}
+
+/// Output that could not be made or written: no verdict is shown.
+fn write_failed(message: String) -> CliFailure {
+    no_verdict(Problem::new(diagnostics::WRITE_FAILED, message))
 }
 
 /// Prints the `--output` records: the one payload's output, or an array of every record.
@@ -570,10 +598,10 @@ fn print_records(mut records: Vec<Record>, several: bool) -> Result<(), CliFailu
     };
     if let Some(json) = json {
         let mut json: String =
-            json.map_err(|e| no_verdict(format!("failed to serialize the output: {e}")))?;
+            json.map_err(|e| write_failed(format!("failed to serialize the output: {e}")))?;
         json.push('\n');
         write_stdout(&json)
-            .map_err(|e| no_verdict(format!("failed to write the output to stdout: {e}")))?;
+            .map_err(|e| write_failed(format!("failed to write the output to stdout: {e}")))?;
     }
     Ok(())
 }
