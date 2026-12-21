@@ -408,6 +408,17 @@ fn schema_dialect(
     }
 }
 
+/// The `OpenAPI` keywords `document`'s Schema Objects may hold and the `$schema` of the draft
+/// they are read in ([`schema_dialect`]), or `None` when its `openapi` version is not 3.0, 3.1
+/// or 3.2.
+pub(crate) fn schema_object_dialect(
+    document: &Map<String, Value>,
+) -> Option<(OpenApiKeywords, String)> {
+    SchemaObject::of(document)
+        .ok()
+        .map(|schema_object: SchemaObject| schema_dialect(schema_object, document))
+}
+
 /// Whether `document` (a document a `$ref` loaded) is an `OpenAPI` document: an object whose
 /// `openapi` field is a string (OAS 3.0.3 §4.7.1, OAS 3.1.0 §4.8.1).
 pub(crate) fn is_openapi_document(document: &Value) -> bool {

@@ -11125,3 +11125,32 @@ fn cli_lint_allows_extension_keywords() {
     );
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn cli_lint_openapi_30_reads_schema_object_fields_as_keywords() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let document: &str = r#"{"openapi":"3.0.3","info":{"title":"t","version":"1"},"paths":{},"components":{"schemas":{"Pet":{"type":"object","example":{},"nullable":true,"properties":{"name":{"type":"string","minLenght":1}}}}}}"#;
+    let expected: [(i32, String, String); 2] = [
+        (0, String::new(), String::new()),
+        (
+            1,
+            String::new(),
+            "warning: /components/schemas/Pet/properties/name/minLenght: \"minLenght\" is not a draft 4 keyword, so it is ignored; did you mean \"minLength\"? [unknown-keyword]\n\
+             error: lint found 1 finding\n"
+                .to_string(),
+        ),
+    ];
+    let actual: [(i32, String, String); 2] = [
+        cli_lint_from(
+            dir.path(),
+            &["--jss-input-format", "openapi", "-"],
+            &document.replace("minLenght", "minLength"),
+        ),
+        cli_lint_from(
+            dir.path(),
+            &["--jss-input-format", "openapi", "-"],
+            document,
+        ),
+    ];
+    assert_eq!(expected, actual);
+}

@@ -236,8 +236,13 @@ fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
     })
 }
 
-/// The `jss-` arguments `lint` reads: only the ones that pick a schema's draft.
-const LINT_JSS_ARGS: [&str; 2] = ["jss-forced-spec-version", "jss-default-spec-version"];
+/// The `jss-` arguments `lint` reads: only the ones that pick how a schema is read (its draft, or
+/// an `OpenAPI` document's components).
+const LINT_JSS_ARGS: [&str; 3] = [
+    "jss-forced-spec-version",
+    "jss-default-spec-version",
+    "jss-input-format",
+];
 
 /// The arguments of `lint`.
 fn lint_args(command: Command) -> Command {
@@ -800,6 +805,12 @@ pub fn run() {
             }
             if let Some(version) = spec_version(lint_m, "jss-default-spec-version") {
                 settings = settings.default_spec_version(version);
+            }
+            if lint_m
+                .get_one::<String>("jss-input-format")
+                .is_some_and(|format: &String| format == "openapi")
+            {
+                settings = settings.input_format(InputFormat::OpenApi);
             }
             let output: lint::LintOutput = match lint_m.get_one::<String>("output") {
                 Some(format) if format == "json" => lint::LintOutput::Json,

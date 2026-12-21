@@ -40,7 +40,9 @@ use serde_json::{Map, Value};
 use crate::json_pointer::{JsonPointer, fragment_to_pointer};
 use crate::json_schema::dialect::{Dialect, SubschemaPosition};
 use crate::json_schema::json_schema::opens_embedded_resource;
-use crate::json_schema::{JsonSchemaSettings, SpecVersion};
+use crate::json_schema::{
+    InputFormat, JsonSchemaSettings, OpenApiKeywords, SpecVersion, schema_object_dialect,
+};
 use crate::validator::ecma_regex;
 
 /// How sure a rule is that its finding is a mistake.
@@ -193,25 +195,38 @@ impl fmt::Display for LintFinding {
 /// keywords of its own, or drafts 0 to 3), the keyword rules (`unknown-keyword`,
 /// `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run. Only the schema positions the draft
 /// defines are walked: values of unknown keywords and data (`enum`, `const`, `default`) are not
-/// schemas. Other settings (`input_format` included) do not apply: the document is JSON
-/// Schema.
+/// schemas.
+///
+/// Under [`InputFormat::OpenApi`], `document` is an `OpenAPI` 3.x document and each
+/// `components/schemas` entry is linted, at its location in that document, in the draft its
+/// `OpenAPI` version reads it in (draft 4 for 3.0, Draft 2020-12 or the document's
+/// `jsonSchemaDialect` for 3.1 and 3.2); the `OpenAPI` Schema Object's own fields (`nullable`,
+/// `example`, `discriminator`...) are keywords there. Each component is an entry point, so
+/// `unreachable-definition` does not run, and a document whose `openapi` version is not 3.0, 3.1
+/// or 3.2 has no findings. Other settings do not apply.
 #[must_use]
 pub fn lint(document: &Value, settings: &JsonSchemaSettings) -> Vec<LintFinding> {
-    let (dialect, known): (Dialect, bool) = root_dialect(document, settings);
     let mut findings: Vec<LintFinding> = Vec::new();
-    let nodes: Vec<SchemaNode<'_>> =
-        schema_nodes(document, JsonPointer::root(), dialect, known, settings, &[]);
-    let targets: Vec<JsonPointer> = references_of(&nodes)
-        .iter()
-        .filter_map(|reference: &String| fragment_pointer(reference))
-        .collect();
-    for node in &nodes {
-        lint_node(node, &targets, &mut findings);
-    }
-    if let Value::Object(root) = document
-        && known
-    {
-        unreachable_definitions(document, root, dialect, known, settings, &mut findings);
+    if settings.input_format == InputFormat::OpenApi {
+        lint_openapi(document, settings, &mut findings);
+    } else {
+        let schema_uri: Option<&str> = document.get("$schema").and_then(Value::as_str);
+        let (dialect, known): (Dialect, bool) = root_dialect(schema_uri, settings);
+        let nodes: Vec<SchemaNode<'_>> = schema_nodes(
+            document,
+            JsonPointer::root(),
+            dialect,
+            known,
+            OpenApiKeywords::None,
+            settings,
+            &[],
+        );
+        lint_nodes(&nodes, &mut findings);
+        if let Value::Object(root) = document
+            && known
+        {
+            unreachable_definitions(document, root, dialect, known, settings, &mut findings);
+        }
     }
     findings.sort_by(|a: &LintFinding, b: &LintFinding| {
         a.location
@@ -222,12 +237,50 @@ pub fn lint(document: &Value, settings: &JsonSchemaSettings) -> Vec<LintFinding>
     findings
 }
 
-/// The root's dialect, and whether its draft is known well enough to judge keywords.
-fn root_dialect(document: &Value, settings: &JsonSchemaSettings) -> (Dialect, bool) {
+/// The rules that look at one schema object, for each of `nodes`.
+fn lint_nodes(nodes: &[SchemaNode<'_>], findings: &mut Vec<LintFinding>) {
+    let targets: Vec<JsonPointer> = references_of(nodes)
+        .iter()
+        .filter_map(|reference: &String| fragment_pointer(reference))
+        .collect();
+    for node in nodes {
+        lint_node(node, &targets, findings);
+    }
+}
+
+/// [`lint`] of an `OpenAPI` document: each `components/schemas` entry, in the draft and with the
+/// `OpenAPI` keywords of the document's version. A reference into the document
+/// (`#/components/schemas/Pet`) is a JSON Pointer into it as written, as [`lint`]'s are.
+fn lint_openapi(document: &Value, settings: &JsonSchemaSettings, findings: &mut Vec<LintFinding>) {
+    let Some((keywords, schema_uri)) = document.as_object().and_then(schema_object_dialect) else {
+        return;
+    };
+    let Some(Value::Object(schemas)) = document.pointer("/components/schemas") else {
+        return;
+    };
+    let (dialect, known): (Dialect, bool) = root_dialect(Some(&schema_uri), settings);
+    let container: JsonPointer = JsonPointer::root().push("components").push("schemas");
+    let mut nodes: Vec<SchemaNode<'_>> = Vec::new();
+    for (name, schema) in schemas {
+        nodes.extend(schema_nodes(
+            schema,
+            container.push(name),
+            dialect,
+            known,
+            keywords,
+            settings,
+            &[],
+        ));
+    }
+    lint_nodes(&nodes, findings);
+}
+
+/// The root's dialect, from `settings` and the root's `$schema`, and whether its draft is known
+/// well enough to judge keywords.
+fn root_dialect(schema_uri: Option<&str>, settings: &JsonSchemaSettings) -> (Dialect, bool) {
     let fallback: SpecVersion = settings
         .default_spec_version
         .unwrap_or(SpecVersion::Draft202012);
-    let schema_uri: Option<&str> = document.get("$schema").and_then(Value::as_str);
     let (version, known): (SpecVersion, bool) = match (settings.forced_spec_version, schema_uri) {
         (Some(version), _) => (version, judges_keywords(version)),
         (None, Some(uri)) => {
@@ -243,9 +296,10 @@ fn root_dialect(document: &Value, settings: &JsonSchemaSettings) -> (Dialect, bo
     )
 }
 
-/// Whether the keyword tables describe `version`: drafts 4 to 2020-12. Drafts 0 to 3 have
-/// keywords of their own (`extends`, `disallow`, a boolean `required`), which the tables do not
-/// hold.
+/// Whether the keyword rules judge `version`: drafts 4 to 2020-12. Drafts 0 to 2 are read with
+/// draft 4's keyword table, which does not describe them, and `other-draft-keyword` names only
+/// drafts 4 to 2020-12, so draft 3's own keywords (`extends`, `disallow`, `divisibleBy`) would
+/// read as unknown or as another draft's.
 const fn judges_keywords(version: SpecVersion) -> bool {
     !matches!(
         version,
@@ -260,6 +314,8 @@ struct SchemaNode<'a> {
     dialect: Dialect,
     /// Whether the keyword rules judge this object (its draft is known).
     known: bool,
+    /// The `OpenAPI` Schema Object fields that are keywords here.
+    openapi: OpenApiKeywords,
 }
 
 /// Every schema object in the schema at `at` (`start`, read in `dialect`), the schema first,
@@ -271,6 +327,7 @@ fn schema_nodes<'a>(
     at: JsonPointer,
     dialect: Dialect,
     known: bool,
+    openapi: OpenApiKeywords,
     settings: &JsonSchemaSettings,
     skip: &[&str],
 ) -> Vec<SchemaNode<'a>> {
@@ -327,6 +384,7 @@ fn schema_nodes<'a>(
             map,
             dialect,
             known,
+            openapi,
         });
     }
     nodes
@@ -364,8 +422,8 @@ fn embedded(
 
 /// The rules that look at one schema object.
 fn lint_node(node: &SchemaNode<'_>, targets: &[JsonPointer], findings: &mut Vec<LintFinding>) {
-    // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though their dialect borrows
-    // draft 4's keyword table.
+    // Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, though drafts 0 to 2 are read
+    // with draft 4's keyword table.
     let defined = |key: &str| {
         judges_keywords(node.dialect.spec_version) && node.dialect.keyword(key).is_some()
     };
@@ -437,7 +495,8 @@ fn keyword_findings(
     findings: &mut Vec<LintFinding>,
 ) {
     for key in node.map.keys() {
-        if node.dialect.keyword(key).is_some() || key.starts_with("x-") {
+        if node.dialect.keyword(key).is_some() || key.starts_with("x-") || node.openapi.allows(key)
+        {
             continue;
         }
         let draft: &str = draft_name(node.dialect.spec_version);
@@ -741,24 +800,33 @@ fn unreachable_definitions(
         JsonPointer::root(),
         dialect,
         known,
+        OpenApiKeywords::None,
         settings,
         &DEFINITION_KEYS,
     );
     for (key, definitions) in &containers {
         for (name, definition) in *definitions {
             let at: JsonPointer = JsonPointer::root().push(key).push(name);
-            let named: bool = schema_nodes(definition, at.clone(), dialect, known, settings, &[])
+            let named: bool = schema_nodes(
+                definition,
+                at.clone(),
+                dialect,
+                known,
+                OpenApiKeywords::None,
+                settings,
+                &[],
+            )
+            .iter()
+            .any(|node: &SchemaNode<'_>| {
+                [
+                    node.dialect.id_keyword(),
+                    "$anchor",
+                    "$dynamicAnchor",
+                    "$recursiveAnchor",
+                ]
                 .iter()
-                .any(|node: &SchemaNode<'_>| {
-                    [
-                        node.dialect.id_keyword(),
-                        "$anchor",
-                        "$dynamicAnchor",
-                        "$recursiveAnchor",
-                    ]
-                    .iter()
-                    .any(|k| node.map.contains_key(*k))
-                });
+                .any(|k| node.map.contains_key(*k))
+            });
             if named && reached.insert((key, name.as_str())) {
                 to_walk.push((at, definition));
             }
@@ -784,7 +852,15 @@ fn unreachable_definitions(
         let Some((at, definition)) = to_walk.pop() else {
             break;
         };
-        references = references_of(&schema_nodes(definition, at, dialect, known, settings, &[]));
+        references = references_of(&schema_nodes(
+            definition,
+            at,
+            dialect,
+            known,
+            OpenApiKeywords::None,
+            settings,
+            &[],
+        ));
     }
     for (key, definitions) in &containers {
         for name in definitions.keys() {
@@ -864,13 +940,16 @@ mod tests {
 
     use super::{LintFinding, LintRule, Severity, lint};
     use crate::json_pointer::JsonPointer;
-    use crate::json_schema::{JsonSchemaSettings, SpecVersion};
+    use crate::json_schema::{InputFormat, JsonSchemaSettings, SpecVersion};
 
     const DRAFT4: &str = "http://json-schema.org/draft-04/schema#";
     const DRAFT6: &str = "http://json-schema.org/draft-06/schema#";
     const DRAFT7: &str = "http://json-schema.org/draft-07/schema#";
     const DRAFT2019: &str = "https://json-schema.org/draft/2019-09/schema";
     const DRAFT2020: &str = "https://json-schema.org/draft/2020-12/schema";
+
+    /// Findings as `(location, rule id)` pairs.
+    type Found = Vec<(String, &'static str)>;
 
     /// Each finding as `(location, rule id)`, with default settings.
     fn found(schema: &serde_json::Value) -> Vec<(String, &'static str)> {
@@ -1117,6 +1196,115 @@ mod tests {
         });
         let expected: Vec<(String, &str)> = Vec::new();
         let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft_3_keywords_have_no_findings() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-03/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "required": true,
+            "properties": {
+                "a": {"type": "any", "minLength": 1, "required": true},
+                "b": {"type": ["string", {"type": "integer"}], "minimum": 1},
+                "c": {"disallow": ["null"], "extends": {"type": "number"}, "divisibleBy": 2},
+                "d": {"type": "number", "exclusiveMinimum": true, "minimum": 0},
+                "e": {"dependencies": {"f": "a"}}
+            }
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found(&schema);
+        assert_eq!(expected, actual);
+    }
+
+    /// Settings that read the document as `OpenAPI`.
+    fn openapi() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder()
+            .input_format(InputFormat::OpenApi)
+            .build()
+    }
+
+    #[test]
+    fn openapi_30_schema_object_fields_are_keywords() {
+        let schema_object = json!({
+            "type": "object",
+            "nullable": true,
+            "example": {"name": "Rex"},
+            "discriminator": {"propertyName": "kind"},
+            "xml": {"name": "pet"},
+            "externalDocs": {"url": "https://example.com"},
+            "deprecated": true,
+            "properties": {
+                "id": {"type": "integer", "readOnly": true, "example": 1},
+                "secret": {"type": "string", "writeOnly": true}
+            }
+        });
+        let document = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Pets", "version": "1"},
+            "paths": {},
+            "components": {"schemas": {"Pet": schema_object.clone()}}
+        });
+        let expected: (Found, Found) = (
+            Vec::new(),
+            pairs(&[
+                ("/example", "unknown-keyword"),
+                ("/properties/id/example", "unknown-keyword"),
+            ]),
+        );
+        let actual: (Found, Found) = (found_with(&document, &openapi()), found(&schema_object));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_components_are_linted_where_they_are_written() {
+        let document = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Pets", "version": "1"},
+            "paths": {},
+            "components": {"schemas": {
+                "Pet": {"type": "string", "minLenght": 1, "items": {"$ref": "#/components/schemas/Tag"}},
+                "Tag": {"type": "object", "required": ["name"], "additionalProperties": false}
+            }}
+        });
+        let expected: Vec<(String, &str)> = pairs(&[
+            ("/components/schemas/Pet/items", "inapplicable-keyword"),
+            ("/components/schemas/Pet/minLenght", "unknown-keyword"),
+            ("/components/schemas/Tag/required/0", "required-undeclared"),
+        ]);
+        let actual: Vec<(String, &str)> = found_with(&document, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn openapi_31_reads_components_as_2020_12_with_its_vocabulary() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": {"title": "Pets", "version": "1"},
+            "components": {"schemas": {"Pet": {
+                "type": ["array", "null"],
+                "example": {},
+                "discriminator": {"propertyName": "kind"},
+                "nullable": true,
+                "items": [{}]
+            }}}
+        });
+        let expected: Vec<(String, &str)> =
+            pairs(&[("/components/schemas/Pet/items", "items-array")]);
+        let actual: Vec<(String, &str)> = found_with(&document, &openapi());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_openapi_document_of_an_unsupported_version_has_no_findings() {
+        let document = json!({
+            "openapi": "2.0",
+            "components": {"schemas": {"Pet": {"minLenght": 1}}}
+        });
+        let expected: Vec<(String, &str)> = Vec::new();
+        let actual: Vec<(String, &str)> = found_with(&document, &openapi());
         assert_eq!(expected, actual);
     }
 

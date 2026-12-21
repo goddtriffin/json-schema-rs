@@ -223,6 +223,13 @@ their behaviour and speed do not change, and a finding never changes a verdict.
   `other-draft-keyword`, `items-array`) and `unreachable-definition` do not run, so a custom
   vocabulary never reads as typos. Drafts 0 to 3 have no `allOf`, `anyOf`, `oneOf` or `const`, so
   `empty-combinator` and `enum-with-const` do not run there either.
+- **`OpenAPI`** documents are linted under `InputFormat::OpenApi` (`--jss-input-format openapi`), as
+  parsing reads them ([`OpenAPI` input](#openapi-input)): each `components/schemas` entry, at its
+  location in the document, in the draft of its `OpenAPI` version, with the Schema Object's own
+  fields (`nullable`, `example`, `discriminator`, `xml`, `externalDocs` in 3.0; the base vocabulary
+  in 3.1 and 3.2) as keywords, so `example` is not a typo of `examples`. Every component is an entry
+  point, so `unreachable-definition` does not run. Lint does not guess the format from the
+  document, as parsing does not: a standalone Schema Object file is JSON Schema.
 - **Walk**: iterative, over the positions the keyword table gives subschemas, as in
   [Strict parsing](#strict-parsing). Data (`enum`, `const`, `default`) and values of unknown keywords
   are not schemas and are not linted.
