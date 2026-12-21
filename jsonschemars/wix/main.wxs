@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema, and bundle, dereference or canonicalize schemas.'
+            Description='Command-line tool for json-schema-rs: validate JSON and YAML against a JSON Schema, generate Rust types from a schema or a schema from Rust source, and bundle, dereference or canonicalize schemas.'
             Manufacturer='Todd Everett Griffin'
             InstallerVersion='450'
             Languages='1033'
