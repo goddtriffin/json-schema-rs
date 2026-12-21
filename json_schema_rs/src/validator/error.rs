@@ -812,6 +812,13 @@ impl crate::diagnostics::HasDiagnostic for SchemaError {
             SchemaError::Compile(errors) => errors.diagnostic(),
         }
     }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            SchemaError::Registry(errors) => errors.problems(),
+            SchemaError::Compile(errors) => errors.problems(),
+        }
+    }
 }
 
 /// The keyword's diagnostic, named for it (`minLength` is `min-length`). `anyOf` and `oneOf`, and
@@ -828,7 +835,7 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
             | ValidationErrorKind::ExpectedBoolean { .. }
             | ValidationErrorKind::ExpectedNull { .. }
             | ValidationErrorKind::ExpectedType { .. } => crate::diagnostics::TYPE,
-            ValidationErrorKind::FalseSchema => crate::diagnostics::FALSE_SCHEMA,
+            ValidationErrorKind::FalseSchema => false_schema_diagnostic(&self.keyword_location),
             ValidationErrorKind::DuplicateArrayItems { .. } => crate::diagnostics::UNIQUE_ITEMS,
             ValidationErrorKind::TooFewItems { .. } => crate::diagnostics::MIN_ITEMS,
             ValidationErrorKind::TooManyItems { .. } => crate::diagnostics::MAX_ITEMS,
@@ -886,6 +893,48 @@ impl crate::diagnostics::HasDiagnostic for ValidationError {
             ValidationErrorKind::NoSubschemaMatched { .. } => crate::diagnostics::ANY_OF,
             ValidationErrorKind::MultipleSubschemasMatched { .. } => crate::diagnostics::ONE_OF,
         }
+    }
+}
+
+/// The diagnostic of a `false` subschema that rejected an instance, named for the keyword it sits
+/// under (`items: false` is `items`, a `false` property schema is `properties`), or `false-schema`
+/// for the root and keywords without a code of their own. Walks the keyword location from the
+/// root, so a property named like a keyword (`/properties/items`) is read as a property.
+fn false_schema_diagnostic(location: &JsonPointer) -> &'static crate::diagnostics::Diagnostic {
+    let mut segments = location.segments().peekable();
+    let mut keyword: Option<&str> = None;
+    let mut member: bool = false;
+    while let Some(segment) = segments.next() {
+        keyword = Some(segment);
+        let tuple_items: bool = segment == "items"
+            && segments
+                .peek()
+                .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()));
+        let takes_member: bool = tuple_items
+            || matches!(
+                segment,
+                "properties"
+                    | "patternProperties"
+                    | "dependentSchemas"
+                    | "dependencies"
+                    | "$defs"
+                    | "definitions"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "prefixItems"
+            );
+        member = takes_member && segments.next().is_some();
+    }
+    match (keyword, member) {
+        (Some("items"), _) => crate::diagnostics::ITEMS,
+        (Some("prefixItems"), true) => crate::diagnostics::PREFIX_ITEMS,
+        (Some("additionalItems"), false) => crate::diagnostics::ADDITIONAL_ITEMS,
+        (Some("unevaluatedItems"), false) => crate::diagnostics::UNEVALUATED_ITEMS,
+        (Some("properties"), true) => crate::diagnostics::PROPERTIES,
+        (Some("patternProperties"), true) => crate::diagnostics::PATTERN_PROPERTIES,
+        (Some("dependentSchemas" | "dependencies"), true) => crate::diagnostics::DEPENDENT_SCHEMAS,
+        _ => crate::diagnostics::FALSE_SCHEMA,
     }
 }
 

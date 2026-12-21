@@ -37,7 +37,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::diagnostics::{self, Diagnostic, HasDiagnostic, Severity};
+use crate::diagnostics::{self, Diagnostic, HasDiagnostic};
 use crate::json_pointer::{JsonPointer, fragment_to_pointer};
 use crate::json_schema::dialect::{Dialect, SubschemaPosition};
 use crate::json_schema::json_schema::opens_embedded_resource;
@@ -46,8 +46,8 @@ use crate::json_schema::{
 };
 use crate::validator::ecma_regex;
 
-/// A lint rule. Each has a stable id ([`LintRule::id`]) and a fixed [`Severity`]; the module
-/// docs list them with an example each.
+/// A lint rule. Each has a stable id and a fixed [`Severity`](diagnostics::Severity), both in its [`LintRule::diagnostic`];
+/// the module docs list them with an example each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum LintRule {
@@ -103,18 +103,6 @@ impl LintRule {
             LintRule::EmptyCombinator => diagnostics::EMPTY_COMBINATOR,
         }
     }
-
-    /// The rule's stable id, its diagnostic's name, in kebab case (`"unknown-keyword"`).
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        self.diagnostic().name
-    }
-
-    /// The rule's severity.
-    #[must_use]
-    pub const fn severity(self) -> Severity {
-        self.diagnostic().severity
-    }
 }
 
 impl HasDiagnostic for LintRule {
@@ -131,7 +119,7 @@ impl HasDiagnostic for LintFinding {
 
 impl fmt::Display for LintRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.id())
+        f.write_str(self.diagnostic().name)
     }
 }
 
@@ -145,14 +133,6 @@ pub struct LintFinding {
     pub location: JsonPointer,
     /// What is wrong, in one sentence.
     pub message: String,
-}
-
-impl LintFinding {
-    /// The finding's severity, its rule's.
-    #[must_use]
-    pub const fn severity(&self) -> Severity {
-        self.rule.severity()
-    }
 }
 
 impl fmt::Display for LintFinding {
@@ -946,7 +926,7 @@ mod tests {
     ) -> Vec<(String, &'static str)> {
         lint(schema, settings)
             .into_iter()
-            .map(|f: LintFinding| (f.location.as_str().to_string(), f.rule.id()))
+            .map(|f: LintFinding| (f.location.as_str().to_string(), f.rule.diagnostic().name))
             .collect()
     }
 
@@ -1621,7 +1601,7 @@ mod tests {
         ];
         let actual: Vec<(&str, Severity)> = LintRule::ALL
             .iter()
-            .map(|rule: &LintRule| (rule.id(), rule.severity()))
+            .map(|rule: &LintRule| (rule.diagnostic().name, rule.diagnostic().severity))
             .collect();
         assert_eq!(expected, actual);
     }

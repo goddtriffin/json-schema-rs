@@ -5464,14 +5464,23 @@ Every error and warning the library, the CLI and the playground report has an en
 - **One source of truth.** The `registry!` table makes each entry a `&'static Diagnostic` constant and
   lists them all in `ALL`, which serializes for the docs pages and `--allow`. Its tests check that codes
   and names are unique and well formed, that each area is numbered from 001 without gaps, and that the
-  registry matches `src/diagnostics.txt`, the append-only ledger of every code ever assigned. A retired
-  entry is marked deprecated, then removed, and stays in the registry and the ledger: a code is never
-  given to another diagnostic.
+  registry matches `src/diagnostics.txt`, the append-only ledger of every code ever assigned, one
+  `CODE name lifecycle` line each. A retired entry is marked deprecated, then removed, and stays in the
+  registry and the ledger: a code is never given to another diagnostic.
+- **The ledger is checked against `main`.** `scripts/check_diagnostics_ledger.sh`, in `make lint` and
+  `make test`, fails when a line of `origin/main`'s ledger was deleted or renamed, or its lifecycle moved
+  back (active, deprecated, removed is the only order). It skips when `origin/main` has no ledger.
 - **Every error type implements `HasDiagnostic`.** A unit or field variant maps to its entry with one
   exhaustive `match`; a wrapper or a list of errors gives its first inner error's. A test checks that
   only the registry builds a `Diagnostic` (no other crate can: it is `#[non_exhaustive]`), so nothing is
   reported without an entry. A problem the same entry covers in several places (an invalid
-  keyword value, read anywhere) shares one code.
+  keyword value, read anywhere) shares one code; distinct problems never do. Settings that cannot be
+  applied are `CustomizationError`s, one variant and code each, and the reverse generator's errors keep
+  their own codes in its `DiagnosticKind::Generator { code }`.
+- **Each problem of a list keeps its code.** `HasDiagnostic::problems` flattens an error into
+  `(diagnostic, message)` pairs: a list (and a wrapper of one, such as `CodeGenError::Batch` or
+  `SelfValidation`) gives one pair per entry, its message after the wrapper's prefix. The CLI and the
+  playground print one line per pair, so two registry errors in one schema show two codes.
 - **Display stays the plain message.** The library's `Display` text is unchanged; output layers add the
   label. `Diagnostic::label` gives the rustc form, `error[JSRS04015] min-length: <message>`, and
   `Diagnostic::url` the page that explains it,
@@ -5482,7 +5491,10 @@ Every error and warning the library, the CLI and the playground report has an en
   takes the severity the caller reports.
 - **Validation costs nothing more.** A `ValidationError`'s entry is chosen when it is asked for, from its
   kind and, for kinds two keywords share (`contains` and `minContains`, `anyOf` and `oneOf`), the last
-  segment of its keyword location. Validation stores nothing new and looks nothing up. Output units
+  segment of its keyword location. A `false` subschema is named for the keyword it sits under, read
+  from the keyword location from the root (`items`, `prefix-items`, `additional-items`,
+  `unevaluated-items`, `properties`, `pattern-properties`, `dependent-schemas`); the root and other
+  keywords keep `false-schema`. Validation stores nothing new and looks nothing up. Output units
   carry optional `code` and `name` fields, filled only for error units.
 - **The CLI labels every stderr line** and ends with `For more information about <CODE>, see <url>`
   once per code it showed, on success or failure, as rustc does. clap's own errors are `usage`. `lint`

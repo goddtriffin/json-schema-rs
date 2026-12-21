@@ -374,8 +374,8 @@ fn a_keyword_the_dialect_cannot_write_says_so_and_how_to_go_on() {
     };
     let expected: ReverseOutcome = ReverseOutcome::Problems {
         problems: vec![ReverseProblem {
-            code: "JSRS05031".to_string(),
-            name: "schema-generator-failed".to_string(),
+            code: "JSRS05005".to_string(),
+            name: "unrepresentable-keyword".to_string(),
             message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
                       cannot be written exactly in draft-04"
                 .to_string(),

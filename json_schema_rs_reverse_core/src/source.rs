@@ -85,8 +85,13 @@ pub enum DiagnosticKind {
     /// A `cfg_attr` whose condition does not hold with nothing set, so what it holds is not read.
     InactiveCfgAttr,
     /// The generator could not write the schema of a readable type (a keyword the target dialect
-    /// does not have, two types with one `$id`).
-    Generator,
+    /// does not have, two types with one `$id`): `code` is the generator error's diagnostic code
+    /// as a number, its area times 1000 plus its number in the area (`5005` is `JSRS05005`), so
+    /// the kind stays small.
+    Generator {
+        /// The generator error's diagnostic code as a number (`5005` is `JSRS05005`).
+        code: u16,
+    },
 }
 
 /// A range of the scanned text.

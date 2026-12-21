@@ -69,7 +69,7 @@ pub(crate) fn run_lint(
                 };
                 for finding in &findings {
                     write_diagnostic(
-                        finding.severity(),
+                        finding.rule.diagnostic().severity,
                         finding.rule.diagnostic(),
                         format_args!(
                             "{prefix}{}: {}",
@@ -144,8 +144,8 @@ fn finding_json(finding: &LintFinding) -> Value {
     json!({
         "code": finding.rule.diagnostic().code,
         "name": finding.rule.diagnostic().name,
-        "rule": finding.rule.id(),
-        "severity": finding.severity().as_str(),
+        "rule": finding.rule.diagnostic().name,
+        "severity": finding.rule.diagnostic().severity.as_str(),
         "location": finding.location.as_str(),
         "message": finding.message,
     })

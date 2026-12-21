@@ -191,6 +191,29 @@ impl<M: fmt::Display> fmt::Display for Labeled<M> {
 pub trait HasDiagnostic {
     /// Its registry entry. A wrapper or a list of errors gives its first inner error's.
     fn diagnostic(&self) -> &'static Diagnostic;
+
+    /// Every problem it reports, each with its own registry entry and message, in order: itself
+    /// for one error, each inner error for a list or a wrapper of one (with the wrapper's words
+    /// in front of each), so a list of different errors is labelled line by line.
+    fn problems(&self) -> Vec<(&'static Diagnostic, String)>
+    where
+        Self: fmt::Display,
+    {
+        vec![(self.diagnostic(), self.to_string())]
+    }
+}
+
+/// `problems` with `prefix` in front of each message.
+pub(crate) fn prefixed(
+    prefix: &str,
+    problems: Vec<(&'static Diagnostic, String)>,
+) -> Vec<(&'static Diagnostic, String)> {
+    problems
+        .into_iter()
+        .map(|(diagnostic, message): (&'static Diagnostic, String)| {
+            (diagnostic, format!("{prefix}{message}"))
+        })
+        .collect()
 }
 
 /// The entry with this code (any case: `jsrs02001`) or name (`unknown-keyword`).
@@ -297,8 +320,8 @@ registry! {
         "Generated code could not be written.";
     UNSUPPORTED_SUBSCHEMA: "JSRS03002", "unsupported-subschema", Error, Active,
         "A subschema has no Rust type the generator can write.";
-    INVALID_CUSTOMIZATION: "JSRS03003", "invalid-customization", Error, Active,
-        "A type patch, crate setting or other customization names nothing or contradicts the schema.";
+    INVALID_CONVERSION_TYPE: "JSRS03003", "invalid-conversion-type", Error, Active,
+        "A type conversion's Rust type is not a Rust type.";
     INEXACT_NUMBER: "JSRS03004", "inexact-number", Error, Active,
         "A number in the schema does not fit the Rust type generated for it exactly.";
     UNION_MISMATCH: "JSRS03005", "union-mismatch", Error, Active,
@@ -313,12 +336,58 @@ registry! {
         "A value given to a generated builder did not convert into the field's type.";
     UNKNOWN_ENUM_VALUE: "JSRS03010", "unknown-enum-value", Error, Active,
         "Text is not one of a generated string enum's values.";
+    BOOLEAN_CONVERSION_SCHEMA: "JSRS03011", "boolean-conversion-schema", Error, Active,
+        "A type conversion's schema is `true` or `false`, which has no keywords to match.";
+    INVALID_CONVERSION_SCHEMA: "JSRS03012", "invalid-conversion-schema", Error, Active,
+        "A type conversion's schema does not parse.";
+    INVALID_REPLACEMENT_TYPE: "JSRS03013", "invalid-replacement-type", Error, Active,
+        "A type replacement's Rust type is not a Rust type.";
+    UNKNOWN_REPLACEMENT_TARGET: "JSRS03014", "unknown-replacement-target", Error, Active,
+        "A type replacement names no generated type.";
+    ROOT_TYPE_REPLACEMENT: "JSRS03015", "root-type-replacement", Error, Active,
+        "A type replacement names a schema's root type, which cannot be replaced.";
+    INVALID_DERIVE: "JSRS03016", "invalid-derive", Error, Active,
+        "An extra derive is not a Rust path.";
+    INVALID_EXTRA_ATTRIBUTE: "JSRS03017", "invalid-extra-attribute", Error, Active,
+        "An extra attribute is not the text inside `#[...]`.";
+    REFUSED_SERDE_ARGUMENT: "JSRS03018", "refused-serde-argument", Error, Active,
+        "An extra attribute gives a serde container argument generated types refuse.";
+    INVALID_ROOT_NAME: "JSRS03019", "invalid-root-name", Error, Active,
+        "The root type's name is not a Rust identifier.";
+    RESERVED_ROOT_NAME: "JSRS03020", "reserved-root-name", Error, Active,
+        "The root type's name is a type the generated code uses.";
+    INVALID_SHARED_PATH: "JSRS03021", "invalid-shared-path", Error, Active,
+        "The shared module's path is not a Rust path.";
+    INVALID_CRATE_PATH: "JSRS03022", "invalid-crate-path", Error, Active,
+        "The crate path or macro crate path is not a Rust path.";
+    CRATE_PATH_NOT_A_CRATE: "JSRS03023", "crate-path-not-a-crate", Error, Active,
+        "The crate path or macro crate path starts with `self` or `super`, so it names no crate.";
+    UNKNOWN_PATCH_TARGET: "JSRS03024", "unknown-patch-target", Error, Active,
+        "A type patch names no generated type.";
+    INVALID_PATCH_RENAME: "JSRS03025", "invalid-patch-rename", Error, Active,
+        "A type patch's new name is not a Rust identifier.";
+    PATCH_RENAME_CLASH: "JSRS03026", "patch-rename-clash", Error, Active,
+        "A type patch renames a type to a name another type in its module has.";
+    MALFORMED_RUST_TYPE_EXTENSION: "JSRS03027", "malformed-rust-type-extension", Error, Active,
+        "An `x-rust-type` extension does not have the extension's shape.";
+    INVALID_RUST_TYPE_VERSION: "JSRS03028", "invalid-rust-type-version", Error, Active,
+        "An `x-rust-type` extension's `version` is not a semver requirement.";
+    INVALID_RUST_TYPE_PATH: "JSRS03029", "invalid-rust-type-path", Error, Active,
+        "An `x-rust-type` extension's `path` is not a Rust path in its crate.";
+    UNKNOWN_RUST_TYPE_CRATE: "JSRS03030", "unknown-rust-type-crate", Error, Active,
+        "An `x-rust-type` extension names a crate the settings do not list, and unknown crates are denied.";
+    INVALID_RUST_TYPE_PARAMETERS: "JSRS03031", "invalid-rust-type-parameters", Error, Active,
+        "An `x-rust-type` extension's `parameters` is not an array.";
+    INVALID_RUST_TYPE_PARAMETER: "JSRS03032", "invalid-rust-type-parameter", Error, Active,
+        "An `x-rust-type` extension's parameter is neither a schema object nor `true`.";
+    EMBED_SERIALIZE_FAILED: "JSRS03033", "embed-serialize-failed", Error, Active,
+        "A schema document could not be serialized to embed in self-validating generated code.";
 
     // 04 validation
     TYPE: "JSRS04001", "type", Error, Active,
         "The instance is not of a type `type` allows.";
     FALSE_SCHEMA: "JSRS04002", "false-schema", Error, Active,
-        "The schema `false` rejects every instance.";
+        "The schema `false`, as the root or under a keyword without a code of its own, rejects every instance.";
     UNIQUE_ITEMS: "JSRS04003", "unique-items", Error, Active,
         "The array has two equal items.";
     MIN_ITEMS: "JSRS04004", "min-items", Error, Active,
@@ -389,6 +458,20 @@ registry! {
         "A custom keyword has the name of a standard keyword.";
     INVALID_ERROR_MESSAGES: "JSRS04037", "invalid-error-messages", Error, Active,
         "An error-message template document is not valid.";
+    ITEMS: "JSRS04038", "items", Error, Active,
+        "The array has an item `items` rejects (`items: false`, or a `false` tuple entry).";
+    PREFIX_ITEMS: "JSRS04039", "prefix-items", Error, Active,
+        "The array has an item at a position whose `prefixItems` schema is `false`.";
+    ADDITIONAL_ITEMS: "JSRS04040", "additional-items", Error, Active,
+        "The array has an item past the tuple, which `additionalItems: false` rejects.";
+    UNEVALUATED_ITEMS: "JSRS04041", "unevaluated-items", Error, Active,
+        "The array has an item no other keyword evaluated, which `unevaluatedItems` rejects.";
+    PROPERTIES: "JSRS04042", "properties", Error, Active,
+        "The object has a property whose `properties` schema is `false`.";
+    PATTERN_PROPERTIES: "JSRS04043", "pattern-properties", Error, Active,
+        "The object has a property matching a `patternProperties` pattern whose schema is `false`.";
+    DEPENDENT_SCHEMAS: "JSRS04044", "dependent-schemas", Error, Active,
+        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`.";
 
     // 05 reverse codegen
     DUPLICATE_SCHEMA_ID: "JSRS05001", "duplicate-schema-id", Error, Active,
@@ -451,8 +534,6 @@ registry! {
         "A `serde` or `json_schema` attribute is not one the derive accepts.";
     INACTIVE_CFG_ATTR: "JSRS05030", "inactive-cfg-attr", Warning, Active,
         "A `cfg_attr`'s condition does not hold with nothing set, so what it holds is not read.";
-    SCHEMA_GENERATOR_FAILED: "JSRS05031", "schema-generator-failed", Error, Active,
-        "The generator could not write the schema of a readable type.";
 
     // 06 $ref
     RETRIEVAL_DISABLED: "JSRS06001", "retrieval-disabled", Error, Active,
@@ -521,15 +602,17 @@ registry! {
         "Lint found likely mistakes in the schemas.";
     GENERATION_FAILED: "JSRS08010", "generation-failed", Error, Active,
         "Code or schema generation failed for one or more inputs.";
+    PAYLOAD_WITHOUT_SCHEMA: "JSRS08011", "payload-without-schema", Error, Active,
+        "A payload validated without `--schema` has no `$schema` property naming its schema.";
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, Area, Diagnostic, find};
+    use super::{ALL, Area, Diagnostic, Lifecycle, find};
     use std::collections::BTreeSet;
 
-    /// The ledger of every code ever assigned, one `CODE name` line each, in code order. A line
-    /// is only ever appended: a retired diagnostic stays in the registry as removed.
+    /// The ledger of every code ever assigned, one `CODE name lifecycle` line each, in code
+    /// order. A line is only ever appended: a retired diagnostic stays in the registry as removed.
     const LEDGER: &str = include_str!("diagnostics.txt");
 
     #[test]
@@ -541,7 +624,14 @@ mod tests {
             .collect();
         let actual: Vec<String> = ALL
             .iter()
-            .map(|diagnostic: &&Diagnostic| format!("{} {}", diagnostic.code, diagnostic.name))
+            .map(|diagnostic: &&Diagnostic| {
+                let lifecycle: &str = match diagnostic.lifecycle {
+                    Lifecycle::Active => "active",
+                    Lifecycle::Deprecated => "deprecated",
+                    Lifecycle::Removed => "removed",
+                };
+                format!("{} {} {lifecycle}", diagnostic.code, diagnostic.name)
+            })
             .collect();
         assert_eq!(expected, actual);
     }

@@ -90,9 +90,19 @@ impl Problem {
         Problem::new(error.diagnostic(), error.to_string())
     }
 
+    /// Each problem of a library error, a list's entries (nested ones too) each with its own
+    /// diagnostic.
+    pub(crate) fn all(error: &(impl HasDiagnostic + fmt::Display)) -> Vec<Problem> {
+        error
+            .problems()
+            .into_iter()
+            .map(|(diagnostic, message)| Problem::new(diagnostic, message))
+            .collect()
+    }
+
     /// Each error of a library error list, with its own diagnostic.
     pub(crate) fn each<E: HasDiagnostic + fmt::Display>(errors: &ErrorList<E>) -> Vec<Problem> {
-        errors.iter().map(Problem::of).collect()
+        Problem::all(errors)
     }
 
     /// The same problem, its message after `prefix: `.

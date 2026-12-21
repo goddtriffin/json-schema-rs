@@ -1346,7 +1346,7 @@ fn a_generator_error_names_the_root_and_how_to_go_on() {
         warnings: Vec::new(),
     };
     let expected: Vec<SourceDiagnostic> = vec![SourceDiagnostic {
-        kind: DiagnosticKind::Generator,
+        kind: DiagnosticKind::Generator { code: 5005 },
         message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
                   cannot be written exactly in draft-04"
             .to_owned(),

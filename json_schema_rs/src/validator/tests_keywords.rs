@@ -8174,3 +8174,133 @@ fn unevaluated_properties_indexes_nested_wide_objects_apart() {
     ]);
     assert_eq!(expected, actual);
 }
+
+/// The diagnostic names of the errors `instance` gets from `json`, read with `version`.
+fn false_schema_names(json: &str, version: SpecVersion, instance: &Value) -> Vec<&'static str> {
+    use crate::diagnostics::HasDiagnostic as _;
+    validate_usable(&schema_in(json, version), instance)
+        .expect_err("the instance is invalid")
+        .iter()
+        .map(|error: &ValidationError| error.diagnostic().name)
+        .collect()
+}
+
+#[test]
+fn false_root_is_false_schema() {
+    use crate::diagnostics::HasDiagnostic as _;
+    let schema: Schema =
+        Schema::new_from_str("false", &JsonSchemaSettings::default()).expect("parse schema");
+    let actual: Vec<&str> = validate_usable(&schema, &json!(1))
+        .expect_err("false rejects every instance")
+        .iter()
+        .map(|error: &ValidationError| error.diagnostic().name)
+        .collect();
+    assert_eq!(vec!["false-schema"], actual);
+}
+
+#[test]
+fn false_subschema_under_all_of_is_false_schema() {
+    let actual: Vec<&str> =
+        false_schema_names(r#"{"allOf":[false]}"#, SpecVersion::Draft202012, &json!(1));
+    assert_eq!(vec!["false-schema"], actual);
+}
+
+#[test]
+fn items_false_is_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"prefixItems":[{}],"items":false}"#,
+        SpecVersion::Draft202012,
+        &json!([1, 2]),
+    );
+    assert_eq!(vec!["items"], actual);
+}
+
+#[test]
+fn false_tuple_entry_of_items_is_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"items":[{}, false]}"#,
+        SpecVersion::Draft07,
+        &json!([1, 2]),
+    );
+    assert_eq!(vec!["items"], actual);
+}
+
+#[test]
+fn false_prefix_items_entry_is_prefix_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"prefixItems":[{}, false]}"#,
+        SpecVersion::Draft202012,
+        &json!([1, 2]),
+    );
+    assert_eq!(vec!["prefix-items"], actual);
+}
+
+#[test]
+fn additional_items_false_is_additional_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"items":[{}],"additionalItems":false}"#,
+        SpecVersion::Draft07,
+        &json!([1, 2]),
+    );
+    assert_eq!(vec!["additional-items"], actual);
+}
+
+#[test]
+fn unevaluated_items_false_is_unevaluated_items() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"prefixItems":[{}],"unevaluatedItems":false}"#,
+        SpecVersion::Draft202012,
+        &json!([1, 2]),
+    );
+    assert_eq!(vec!["unevaluated-items"], actual);
+}
+
+#[test]
+fn false_property_schema_is_properties() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"properties":{"a":false}}"#,
+        SpecVersion::Draft202012,
+        &json!({"a": 1}),
+    );
+    assert_eq!(vec!["properties"], actual);
+}
+
+#[test]
+fn false_schema_of_a_property_named_like_a_keyword_is_properties() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"properties":{"items":false}}"#,
+        SpecVersion::Draft202012,
+        &json!({"items": 1}),
+    );
+    assert_eq!(vec!["properties"], actual);
+}
+
+#[test]
+fn false_pattern_properties_schema_is_pattern_properties() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"patternProperties":{"^a":false}}"#,
+        SpecVersion::Draft202012,
+        &json!({"ab": 1}),
+    );
+    assert_eq!(vec!["pattern-properties"], actual);
+}
+
+#[test]
+fn false_dependent_schemas_schema_is_dependent_schemas() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"dependentSchemas":{"a":false}}"#,
+        SpecVersion::Draft202012,
+        &json!({"a": 1}),
+    );
+    assert_eq!(vec!["dependent-schemas"], actual);
+}
+
+#[test]
+fn false_dependencies_schema_is_dependent_schemas() {
+    let actual: Vec<&str> = false_schema_names(
+        r#"{"dependencies":{"a":false}}"#,
+        SpecVersion::Draft07,
+        &json!({"a": 1}),
+    );
+    assert_eq!(vec!["dependent-schemas"], actual);
+}

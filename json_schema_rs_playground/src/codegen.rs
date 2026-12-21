@@ -228,18 +228,22 @@ fn lines(diagnostic: &Diagnostic, message: &str, document: Option<&str>) -> Vec<
         .collect()
 }
 
-/// A failed generation's problems, each naming the schema it came from when the library says.
+/// A failed generation's problems, each with its own diagnostic and naming the schema it came
+/// from when the library says.
 fn error_problems(error: &CodeGenError, documents: &[Document]) -> Vec<Problem> {
-    match error {
-        CodeGenError::Batch { index, source } => lines(
-            source.diagnostic(),
-            &source.to_string(),
+    let (problems, document) = match error {
+        CodeGenError::Batch { index, source } => (
+            source.problems(),
             documents
                 .get(*index)
                 .map(|document: &Document| document.name.as_str()),
         ),
-        other => lines(other.diagnostic(), &other.to_string(), None),
-    }
+        other => (other.problems(), None),
+    };
+    problems
+        .iter()
+        .flat_map(|(diagnostic, message)| lines(diagnostic, message, document))
+        .collect()
 }
 
 /// The generated text and its download name: one schema's buffer as is, or every buffer in one

@@ -111,7 +111,18 @@ impl FromRust {
                 diagnostics: errors
                     .iter()
                     .map(|error: &ReverseCodeGenError| SourceDiagnostic {
-                        kind: DiagnosticKind::Generator,
+                        kind: DiagnosticKind::Generator {
+                            // The code's five digits (`JSRS05005` is 5005).
+                            code: crate::diagnostics::HasDiagnostic::diagnostic(error)
+                                .code
+                                .bytes()
+                                .skip("JSRS".len())
+                                .fold(0, |number: u16, digit: u8| {
+                                    number
+                                        .wrapping_mul(10)
+                                        .wrapping_add(u16::from(digit.wrapping_sub(b'0')))
+                                }),
+                        },
                         message: format!(
                             "the schema of `{}` cannot be written: {error}",
                             self.root
@@ -200,7 +211,10 @@ impl crate::diagnostics::HasDiagnostic for DiagnosticKind {
             DiagnosticKind::RecursionLimit => crate::diagnostics::RUST_RECURSION_LIMIT,
             DiagnosticKind::Attribute => crate::diagnostics::INVALID_ATTRIBUTE,
             DiagnosticKind::InactiveCfgAttr => crate::diagnostics::INACTIVE_CFG_ATTR,
-            DiagnosticKind::Generator => crate::diagnostics::SCHEMA_GENERATOR_FAILED,
+            DiagnosticKind::Generator { code } => {
+                crate::diagnostics::find(&format!("JSRS{code:05}"))
+                    .expect("a generator error's code is in the registry")
+            }
         }
     }
 }

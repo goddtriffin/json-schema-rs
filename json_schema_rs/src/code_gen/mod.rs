@@ -19,7 +19,7 @@ mod settings;
 mod type_graph;
 mod variant_names;
 
-pub use error::{CodeGenError, CodeGenResult};
+pub use error::{CodeGenError, CodeGenResult, CustomizationError};
 pub use input::CodeGenInput;
 pub use rust_backend::{RustBackend, generate_rust};
 pub use settings::{

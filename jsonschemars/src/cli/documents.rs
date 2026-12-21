@@ -124,8 +124,8 @@ pub(crate) fn schema_problems<'p, P: HasDiagnostic + fmt::Display + 'p>(
     problems: impl IntoIterator<Item = &'p P>,
 ) -> CliFailure {
     let mut count: usize = 0;
-    for problem in problems {
-        Problem::of(problem).write_error("schema: ");
+    for problem in problems.into_iter().flat_map(Problem::all) {
+        problem.write_error("schema: ");
         count += 1;
     }
     no_verdict(Problem::new(

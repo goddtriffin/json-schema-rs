@@ -1574,6 +1574,10 @@ impl crate::diagnostics::HasDiagnostic for EmbeddedDocumentError {
     fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
         self.errors.diagnostic()
     }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        crate::diagnostics::prefixed(&format!("\"{}\": ", self.uri), self.errors.problems())
+    }
 }
 
 impl crate::diagnostics::HasDiagnostic for EmbeddedSchemaError {
@@ -1581,6 +1585,13 @@ impl crate::diagnostics::HasDiagnostic for EmbeddedSchemaError {
         match self {
             EmbeddedSchemaError::Documents(errors) => errors.diagnostic(),
             EmbeddedSchemaError::Schema(error) => error.diagnostic(),
+        }
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            EmbeddedSchemaError::Documents(errors) => errors.problems(),
+            EmbeddedSchemaError::Schema(error) => error.problems(),
         }
     }
 }

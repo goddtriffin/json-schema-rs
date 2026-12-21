@@ -85,7 +85,15 @@ pub(crate) fn run_generate(
             None => input.schema(schema),
         };
     }
-    let output = generate_rust(input, code_gen_settings).map_err(|e| Problem::of(&e))?;
+    // Each problem of a list gets its own line and code; the last is the failure's.
+    let output = generate_rust(input, code_gen_settings).map_err(|e| {
+        let mut problems: Vec<Problem> = Problem::all(&e);
+        let last: Problem = problems.pop().expect("an error has a problem");
+        for problem in &problems {
+            problem.write_error("");
+        }
+        last
+    })?;
     assert_eq!(
         output.per_schema.len(),
         output_relatives.len(),

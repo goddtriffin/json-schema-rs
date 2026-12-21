@@ -4199,7 +4199,7 @@ fn cli_validate_linear_engine_needs_linear_regex_feature() {
     );
     let expected: (i32, String) = (
         2,
-        "error: --regex-engine linear and --regex-size-limit need jsonschemars built with the `linear-regex` feature\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --regex-engine linear and --regex-size-limit need jsonschemars built with the `linear-regex` feature\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5563,7 +5563,7 @@ fn cli_generate_rust_allow_remote_refs_without_http_feature_errors() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error: --allow-remote-refs needs jsonschemars built with the `http` feature\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --allow-remote-refs needs jsonschemars built with the `http` feature\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -5994,7 +5994,7 @@ fn cli_validate_allow_remote_refs_without_http_feature_errors() {
         cli_validate_from(&path, "customer.json", "{}", &["--allow-remote-refs"]);
     let expected: (i32, String) = (
         2,
-        "error: --allow-remote-refs needs jsonschemars built with the `http` feature\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --allow-remote-refs needs jsonschemars built with the `http` feature\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -7032,7 +7032,7 @@ fn cli_validate_without_schema_reports_a_payload_that_names_none() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error[JSRS08001] usage: the payload has no `$schema` property naming its schema; pass one with --schema\nFor more information about JSRS08001, see https://jsonschemars.com/diagnostics/jsrs08001-usage\n"
+        "error[JSRS08011] payload-without-schema: the payload has no `$schema` property naming its schema; pass one with --schema\nFor more information about JSRS08011, see https://jsonschemars.com/diagnostics/jsrs08011-payload-without-schema\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7415,7 +7415,7 @@ fn cli_validate_http_options_without_http_feature_error() {
     let expected: (i32, String, String) = (
         2,
         String::new(),
-        "error: --allow-remote-refs needs jsonschemars built with the `http` feature\n".to_string(),
+        "error[JSRS08002] invalid-option-value: --allow-remote-refs needs jsonschemars built with the `http` feature\nFor more information about JSRS08002, see https://jsonschemars.com/diagnostics/jsrs08002-invalid-option-value\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -7612,7 +7612,7 @@ fn cli_generate_rust_refused_serde_container_attrs_are_errors() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error[JSRS03003] invalid-customization: the settings cannot be applied: attribute `serde(rename_all = \"camelCase\")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change; attribute `serde(default)`: serde `default` is not supported: it would let a key the schema requires be absent\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
+        "error[JSRS03018] refused-serde-argument: the settings cannot be applied: attribute `serde(rename_all = \"camelCase\")`: serde `rename_all` is not supported: each generated field and variant reads the key or value its schema names, which another rule would change\nerror[JSRS03018] refused-serde-argument: the settings cannot be applied: attribute `serde(default)`: serde `default` is not supported: it would let a key the schema requires be absent\nFor more information about JSRS03018, see https://jsonschemars.com/diagnostics/jsrs03018-refused-serde-argument\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7691,7 +7691,7 @@ fn cli_generate_rust_patch_for_a_type_that_is_not_generated_is_an_error() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error[JSRS03003] invalid-customization: the settings cannot be applied: patch for `Fruit`: no generated type has that name\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
+        "error[JSRS03024] unknown-patch-target: the settings cannot be applied: patch for `Fruit`: no generated type has that name\nFor more information about JSRS03024, see https://jsonschemars.com/diagnostics/jsrs03024-unknown-patch-target\n"
             .to_string(),
     );
     assert_eq!(expected, actual);
@@ -7873,7 +7873,7 @@ fn cli_generate_rust_unknown_crates_deny_fails_on_an_unlisted_crate() {
     let expected: (bool, BTreeMap<String, String>, String) = (
         false,
         BTreeMap::new(),
-        "error[JSRS03003] invalid-customization: the settings cannot be applied: `x-rust-type` at `#/properties/extra` names crate `other` (version `*`), which is not among the crates the output may use\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n".to_string(),
+        "error[JSRS03030] unknown-rust-type-crate: the settings cannot be applied: `x-rust-type` at `#/properties/extra` names crate `other` (version `*`), which is not among the crates the output may use\nFor more information about JSRS03030, see https://jsonschemars.com/diagnostics/jsrs03030-unknown-rust-type-crate\n".to_string(),
     );
     assert_eq!(expected, actual);
 }
@@ -8177,6 +8177,41 @@ static TYPE_VALIDATORS: crate::facade::jsr::TypeValidators<'static> = crate::fac
     assert_eq!(expected, actual);
 }
 
+/// A schema with several problems prints one line per problem, each with its own code.
+#[test]
+fn cli_generate_rust_labels_each_problem_with_its_own_code() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let schema_path = temp_dir.path().join("schema.json");
+    std::fs::write(
+        &schema_path,
+        r##"{"$defs":{"a":{"$id":"https://example.com/x"},"b":{"$id":"https://example.com/x"}},"$ref":"#/nope"}"##,
+    )
+    .expect("write schema");
+    let out_dir = tempfile::tempdir().expect("temp out dir");
+    let output = Command::new(jsonschemars_bin())
+        .args([
+            "generate",
+            "rust",
+            "-o",
+            out_dir.path().to_str().unwrap(),
+            schema_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run jsonschemars");
+    let schema_uri: String = uri_of(&schema_path);
+    let expected: (bool, String) = (
+        false,
+        format!(
+            "error[JSRS06011] duplicate-id: schema at index 0: duplicate schema resource \"https://example.com/x\": declared at \"/$defs/a\" and at \"/$defs/b\"\nerror[JSRS06014] ref-target-not-schema: schema at index 0: $ref \"#/nope\" at root (\"{schema_uri}#/nope\") points at a value that is not a schema\nFor more information about JSRS06011, see https://jsonschemars.com/diagnostics/jsrs06011-duplicate-id\nFor more information about JSRS06014, see https://jsonschemars.com/diagnostics/jsrs06014-ref-target-not-schema\n"
+        ),
+    );
+    let actual: (bool, String) = (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
 /// `--cgs-root-name` that is not a Rust identifier fails with the reason.
 #[test]
 fn cli_generate_rust_root_name_flag_rejects_non_identifier() {
@@ -8198,7 +8233,7 @@ fn cli_generate_rust_root_name_flag_rejects_non_identifier() {
         .expect("run jsonschemars");
     let expected: (bool, String) = (
         false,
-        "error[JSRS03003] invalid-customization: the settings cannot be applied: root name `my config` is not a Rust identifier\nFor more information about JSRS03003, see https://jsonschemars.com/diagnostics/jsrs03003-invalid-customization\n"
+        "error[JSRS03019] invalid-root-name: the settings cannot be applied: root name `my config` is not a Rust identifier\nFor more information about JSRS03019, see https://jsonschemars.com/diagnostics/jsrs03019-invalid-root-name\n"
             .to_string(),
     );
     let actual: (bool, String) = (
@@ -10827,7 +10862,7 @@ fn cli_generate_json_schema_reports_generator_errors() {
     let expected: (i32, String, String) = (
         1,
         String::new(),
-        "error[JSRS05031] schema-generator-failed: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\nerror[JSRS08010] generation-failed: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\nFor more information about JSRS05031, see https://jsonschemars.com/diagnostics/jsrs05031-schema-generator-failed\nFor more information about JSRS08010, see https://jsonschemars.com/diagnostics/jsrs08010-generation-failed\n"
+        "error[JSRS05009] invalid-definitions-path: json_schema_rs_website/reverse/nested.rs: the schema of `Folder` cannot be written: definitions path \"/definitions\" is not usable: `definitions` is not a keyword of OpenAPI 3.0\n\nerror[JSRS08010] generation-failed: no schema written: 1 error in json_schema_rs_website/reverse/nested.rs\nFor more information about JSRS05009, see https://jsonschemars.com/diagnostics/jsrs05009-invalid-definitions-path\nFor more information about JSRS08010, see https://jsonschemars.com/diagnostics/jsrs08010-generation-failed\n"
             .to_owned(),
     );
     let actual: (i32, String, String) = cli_reverse(

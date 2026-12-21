@@ -142,7 +142,7 @@ pub(crate) fn error_messages(matches: &ArgMatches) -> Result<Option<ErrorMessage
     let problems: Vec<Problem> = match read_messages(path) {
         Ok(templates) => match ErrorMessages::try_from(&templates) {
             Ok(messages) => return Ok(Some(messages)),
-            Err(errors) => errors.iter().map(Problem::of).collect(),
+            Err(errors) => Problem::each(&errors),
         },
         Err(problem) => vec![problem],
     };
@@ -400,7 +400,7 @@ fn stdin_base_uri() -> Option<String> {
 fn instance_schema(payload: &Payload) -> Result<(String, Option<String>), Problem> {
     let Some(reference) = payload.value.get("$schema").and_then(Value::as_str) else {
         return Err(Problem::new(
-            diagnostics::USAGE,
+            diagnostics::PAYLOAD_WITHOUT_SCHEMA,
             "the payload has no `$schema` property naming its schema; pass one with --schema",
         ));
     };
@@ -428,7 +428,8 @@ fn schema_error_lines<'p, P: HasDiagnostic + std::fmt::Display + 'p>(
 ) -> Vec<Problem> {
     problems
         .into_iter()
-        .map(|problem: &P| Problem::of(problem).prefixed("schema"))
+        .flat_map(Problem::all)
+        .map(|problem: Problem| problem.prefixed("schema"))
         .collect()
 }
 
