@@ -7,7 +7,6 @@
 mod best_match;
 mod compiled;
 pub(crate) mod content;
-mod defaults;
 pub(crate) mod ecma_regex;
 #[cfg(feature = "codegen")]
 mod equivalence;
@@ -19,6 +18,7 @@ mod instance;
 #[cfg(feature = "linear-regex")]
 mod linear_regex;
 mod messages;
+mod mutate;
 mod name_index;
 mod output;
 mod simple_pattern;
@@ -26,6 +26,8 @@ mod simple_pattern;
 mod tests_instance;
 #[cfg(test)]
 mod tests_keywords;
+#[cfg(test)]
+mod tests_mutate;
 mod value_ref;
 
 pub use best_match::best_match;
@@ -49,6 +51,7 @@ pub use generated::{
 };
 pub use instance::{Instance, InstanceObject, InstanceRef};
 pub use messages::{ErrorMessages, ErrorMessagesError, ErrorMessagesErrors, WithMessages};
+pub use mutate::{CoerceTypes, RemoveAdditional};
 pub use output::{Annotation, BasicOutput, FlagOutput, Output, OutputFormat, OutputUnit};
 
 use crate::json_schema::{Registry, SchemaRef};

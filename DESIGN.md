@@ -2243,26 +2243,21 @@ rather than skipped, so no doc text is dropped.
 Spec: [2020-12 validation §9.2](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-9.2)
 
 **Validator.** `validate` and `is_valid` ignore it, as the spec requires.
-`CompiledSchema::validate_with_defaults(&mut instance)` is the opt-in divergence users of ajv
-`useDefaults`, valico `supply_defaults` and similar expect: it inserts the `default` of every missing
-property, then validates the filled instance.
+`CompiledSchemaBuilder::apply_defaults(true)` makes `CompiledSchema::validate_mut(&mut instance)` insert
+the `default` of every missing property, then validate the filled instance: the opt-in divergence users of
+ajv `useDefaults`, valico `supply_defaults` and similar expect. Which schemas insert defaults is the rule
+of [Changing the instance](#changing-the-instance-validate_mut).
 
-- A separate method taking `&mut Value` keeps `validate`'s `&Value` signature and cost untouched; each
-  node's `default` sits in a cold side table the evaluator never reads.
-- **Only schemas that apply whatever the value holds insert defaults:** `$ref` and `allOf` in place;
-  `properties`, `patternProperties`, `additionalProperties`, `items`, `prefixItems` to members.
-  `anyOf`, `oneOf`, `not`, `if` / `then` / `else`, `dependentSchemas`, `contains` and `unevaluated*`
-  are skipped, as in ajv: whether they apply depends on the instance, and a default inserted for a
-  branch that then fails would change a valid instance. `$dynamicRef` / `$recursiveRef` are skipped
-  since their target depends on the dynamic scope.
 - A missing property takes its own subschema's `default`, else that of the first schema it applies in
   place (a `$ref` target). Before 2019-09, `default` beside `$ref` is ignored with the other siblings.
 - **A default is inserted whole and never filled in further:** a recursive schema
   (`{"properties": {"a": {"$ref": "#", "default": {}}}}`) would otherwise grow the instance without
-  end, and a default is the author's complete value.
+  end, and a default is the author's complete value. It is not coerced either.
 - Missing tuple items are not padded: an array has no absent positions short of its length.
 - The filled instance is validated as usual, so a non-conforming default is reported; the defaults stay
   in place either way.
+- **One entry point:** `validate_mut` replaced `validate_with_defaults` (removed, not deprecated), so
+  defaults, coercion and removal share one walk and one rule for which schemas change the instance.
 
 **Codegen: the generated type holds the instance, not the instance with defaults applied**, so a
 deserialize → serialize round trip writes back exactly the keys the instance had.
@@ -2348,6 +2343,76 @@ pub struct Pet {
 - **Rejected: separate request and response types** (`PetRequest` without `id`, `PetResponse` without
   `password`). That doubles every type reachable from a marked property and needs to know which schemas
   are request bodies and which are responses, which only an OpenAPI document's operations tell.
+
+### Changing the instance (`validate_mut`)
+
+`CompiledSchema::validate_mut(&mut Value)` changes the instance as `CompiledSchemaBuilder` asks, then
+validates it like `validate`. Three opt-in changes, each a divergence from the specification (which
+never changes the instance) that users of ajv expect: `coerce_types` (ajv `coerceTypes`),
+`remove_additional` (ajv `removeAdditional`) and `apply_defaults` (ajv `useDefaults`, see
+[default](#default)). The CLI's `--coerce-types`, `--remove-additional` and `--apply-defaults` print the
+changed payload when it conforms.
+
+- **`validate` and `is_valid` are untouched:** a separate method keeps their `&Value` signature, and the
+  settings and `default` values sit in cold fields only `validate_mut` reads.
+- **One walk, value by value, with an explicit stack** of disjoint `&mut` borrows of the values (no
+  recursion and no paths, so instance depth costs heap, not stack, and reaching a value is O(1)). At each value it gathers every schema that applies to it in place, then: coerces it, removes
+  members, inserts defaults, and queues its members and items with the schemas that apply to each. A
+  removed member is never visited; an inserted default is never visited (so neither coerced nor filled).
+- **Only schemas that apply whatever the value holds change it:** `$ref` and `allOf` in place;
+  `properties`, `patternProperties`, `additionalProperties`, `items`, `prefixItems` (array `items` and
+  `additionalItems` before 2020-12) to members and items. `anyOf`, `oneOf`, `not`, `if` / `then` /
+  `else`, `dependentSchemas`, `contains`, `unevaluated*` and dynamic references never change it.
+  - Why: whether a branch applies depends on the instance, so a change made for a branch can make a
+    valid instance invalid, or depend on branch order. ajv's well-known pitfall: under `removeAdditional`,
+    `anyOf: [{properties: {a}, additionalProperties: false}, {properties: {b}, ...}]` strips `b` while
+    trying the first branch, and the second branch then fails. Here branches never change anything, and
+    the verdict is the verdict of the changed instance, which is deterministic.
+  - Rejected: change from the first branch that passes. It is order-dependent and needs a trial
+    evaluation per branch; it stays open if users ask for it.
+
+**Coercion** (`CoerceTypes::Scalars`, `Arrays`). A value is coerced only when some `type` that applies
+fails it; the result must satisfy **every** `type` that applies (an `allOf` of `type`s is their
+intersection). Targets are tried in a **fixed order, string, number / integer, boolean, null**, and the
+first conversion every `type` accepts wins, whatever order the schema lists the types in.
+
+- Example: `"1"` under `{"type":["integer","boolean"]}` becomes `1`; `true` under
+  `{"type":["integer","string"]}` becomes `"true"` (string comes first), not `1`.
+- Why fixed: `type` is parsed into a `TypeSet`, a bitset, so the order written in the schema is lost.
+  Keeping it would cost every schema a list for a feature few use; a fixed order is also one answer
+  for every schema, the order ajv uses.
+- Documented where users look: `CompiledSchemaBuilder::coerce_types`, `CoerceTypes`,
+  `validate_mut`, the README and `--coerce-types --help`.
+
+| From → to | string | number / integer | boolean | null |
+|---|---|---|---|---|
+| string | | JSON number literal only (`"1e3"`, not `" 5"` or `"+5"`); an integer literal stays an integer (`"-0"` is `0`) | `"true"` / `"false"` | `""` |
+| number | its text; integral without fraction (`2.0` is `"2"`, `-0.0` is `"0"`), as JavaScript's `String` | | `1` / `0` | `0` |
+| boolean | `"true"` / `"false"` | `1` / `0` | | `false` |
+| null | `""` | `0` | `false` | |
+
+- `integer` follows the draft: `"1.0"` becomes `1.0`, an integer from draft 6 on, but not in draft 4.
+- Objects and arrays never become scalars. `Arrays` also wraps a scalar into `[x]` (coercing `x` to the
+  items' type happens when the item is visited) and unwraps a one-item array where no array is allowed.
+
+**Removal** (`RemoveAdditional::Disallowed`, `Undeclared`).
+
+- `Disallowed` removes a member that an applying `additionalProperties: false` rejects (one not named by
+  its `properties` nor matched by its `patternProperties`).
+- It also removes a member that an applying `unevaluatedProperties: false` would surely reject: one no
+  schema reachable in place from it could evaluate, through `$ref`, `allOf`, `anyOf`, `oneOf`, `if` /
+  `then` / `else` and `dependentSchemas`, whichever branches pass. That is conservative: a member any
+  branch could evaluate stays, so validation reports it if the branch fails. An `additionalProperties`
+  or non-`false` `unevaluatedProperties` schema, or a dynamic reference, in reach keeps every member.
+- `Undeclared` also removes the members no schema in that reach declares, when some of them declare
+  members (`properties`, `patternProperties`): a missing `additionalProperties` is read as `false`. A
+  name `required`, `dependentRequired` or array `dependencies` mentions counts as declared: removing it
+  would turn a valid object invalid. An
+  explicit `additionalProperties` schema (or `true`) keeps them, unlike ajv's `"all"`, which removes even
+  those: the author wrote that they are allowed.
+- A pattern too long to match within the regex memory limit keeps the member; validation reports it.
+- Rejected: ajv's `"failing"` (remove members whose `additionalProperties` schema fails). It removes data
+  the schema describes as wrong rather than unknown, hiding errors; it stays open if users ask.
 
 ### Output formats
 
@@ -2707,7 +2772,7 @@ Spec: [2020-12 core §9.4.1](https://json-schema.org/draft/2020-12/draft-bhutton
     objects, above) unmarks the stop around the errors it puts first, and the list is truncated at the end.
   - **The depth guard differs on purpose:** under a limit evaluation ends early anyway, so the guard's error
     follows the errors found before it, a prefix the user can trust, instead of replacing them.
-  - **Only `validate` (and `iter_errors`, `validate_with_defaults`, which return its errors) is limited.**
+  - **Only `validate` (and `iter_errors`, `validate_mut`, which return its errors) is limited.**
     `evaluate`'s output formats and `annotations()` use the unlimited collect mode: the specification's
     output lists every error.
 - **`iter_errors`** (jsonschema `iter_errors`, jsonschema-valid's lazy errors): the first `next()` runs the
@@ -2900,7 +2965,8 @@ Usage and flags are in [README.md, CLI](README.md#cli) and `jsonschemars validat
   (`2` over `1` over `0`), every payload is reported in order (error lines prefixed with its path;
   `--output` as one JSON array of `{"instance", "output"}` records, so a reader gets one document), and an
   unreadable payload does not stop the others. A single payload gets no prefix and no array.
-  `--apply-defaults` takes one payload, since it prints the filled payload.
+  `--coerce-types`, `--remove-additional` and `--apply-defaults` take one payload, since they print the
+  changed payload.
 - **Documents are all read before failing**, one `error: <path>: <problem>` line each, like `generate`. A
   resource of `-` is refused, since stdin carries the schema or payload.
 - **Base URIs:** the schema file is read from the `file:` URI of its canonical path (stdin has the default
