@@ -134,7 +134,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(diagnostic: &'static Diagnostic) -> Self {
+    fn new(diagnostic: &Diagnostic) -> Self {
         Self {
             code: diagnostic.code,
             name: diagnostic.name,
@@ -164,9 +164,9 @@ struct IndexPage {
 }
 
 impl IndexPage {
-    fn new() -> Self {
+    fn new(diagnostics: &[&Diagnostic]) -> Self {
         let mut groups: Vec<Group> = Vec::new();
-        for diagnostic in ALL {
+        for diagnostic in diagnostics {
             let (title, anchor, digits) = area_names(diagnostic.area);
             if groups
                 .last()
@@ -184,7 +184,7 @@ impl IndexPage {
             }
         }
         Self {
-            count: ALL.len(),
+            count: diagnostics.len(),
             groups,
         }
     }
@@ -219,10 +219,10 @@ struct DiagnosticPage {
 }
 
 impl DiagnosticPage {
-    fn new(diagnostic: &'static Diagnostic) -> Self {
+    fn new(diagnostic: &Diagnostic) -> Self {
         let (area, area_anchor, _) = area_names(diagnostic.area);
         let (example_schema, snippets): (&'static str, Vec<Snippet>) = match diagnostic.example {
-            Some(Example::Schema { failing, fixed }) => (
+            Some(Example::Schema { failing, fixed, .. }) => (
                 "",
                 vec![
                     Snippet {
@@ -241,6 +241,7 @@ impl DiagnosticPage {
                 schema,
                 failing,
                 fixed,
+                ..
             }) => (
                 schema,
                 vec![
@@ -275,24 +276,35 @@ impl DiagnosticPage {
         }
     }
 
-    /// The `<title>` (before the site's name) and the meta description.
+    /// The `<title>` (before the site's name) and the meta description: the summary, cut at a
+    /// word to at most [`DESCRIPTION_MAX`] characters.
     fn title_and_description(diagnostic: &Diagnostic) -> (String, String) {
         let title: String = format!("{} {}", diagnostic.code, diagnostic.name);
-        let (area, _, _) = area_names(diagnostic.area);
-        let mut description: String = format!(
-            "{} {} ({} {}) in json-schema-rs and the jsonschemars CLI: {}",
-            diagnostic.code,
-            diagnostic.name,
-            area.to_lowercase(),
-            diagnostic.severity,
-            plain(diagnostic.summary),
-        );
-        if let Some(fix) = diagnostic.fix {
-            description.push_str(" Fix: ");
-            description.push_str(&plain(fix));
-        }
-        (title, description)
+        (title, shorten(&plain(diagnostic.summary), DESCRIPTION_MAX))
     }
+}
+
+/// The longest meta description, in characters: about what search results show.
+const DESCRIPTION_MAX: usize = 160;
+
+/// `text` if it has at most `max` characters, else its words that fit before `max - 1` and `…`.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = String::new();
+    for word in text.split(' ') {
+        let len: usize = out.chars().count() + usize::from(!out.is_empty()) + word.chars().count();
+        if len + 1 > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let trimmed: &str = out.trim_end_matches([',', ';', ':', '.']);
+    format!("{trimmed}…")
 }
 
 /// Adds the index and one page per registry entry to `pages`. Each is listed in the sitemap.
@@ -301,10 +313,10 @@ pub fn pages(pages: Pages) -> Pages {
     let pages: Pages = pages.static_page(
         PageTemplateData::new("diagnostics", "Diagnostic codes", INDEX_PATH).with_description(
             "Every error and warning code json-schema-rs, the jsonschemars CLI and the \
-             playgrounds report (JSRS01001 and on), by area: what each means, an example that \
-             triggers it, and how to fix it.",
+             playgrounds report (JSRS01001 and on), by area: what each means and, where known, \
+             how to fix it.",
         ),
-        IndexPage::new(),
+        IndexPage::new(ALL),
     );
     ALL.iter()
         .fold(pages, |pages: Pages, diagnostic: &&'static Diagnostic| {
@@ -319,8 +331,111 @@ pub fn pages(pages: Pages) -> Pages {
 
 #[cfg(test)]
 mod tests {
-    use super::{find, inline_html, path};
-    use json_schema_rs::diagnostics::{ALL, Diagnostic};
+    use super::{DiagnosticPage, IndexPage, find, inline_html, path, shorten};
+    use json_schema_rs::diagnostics::{ALL, Diagnostic, Lifecycle};
+    use serde::Serialize;
+    use webserver_base::handlebars::Handlebars;
+
+    /// `page` (a template under `html/pages`) rendered with `app`, with the site's frame
+    /// (`base`, `header`, `footer`) left out.
+    fn render<T: Serialize>(page: &str, app: &T) -> String {
+        let mut handlebars: Handlebars<'_> = Handlebars::new();
+        for (name, template) in [("base", "{{> body}}"), ("header", ""), ("footer", "")] {
+            handlebars
+                .register_partial(name, template)
+                .expect("a partial");
+        }
+        let source: String = std::fs::read_to_string(format!(
+            "{}/html/pages/{page}.hbs",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("the page's template");
+        handlebars
+            .register_template_string(page, source)
+            .expect("the page's template parses");
+        handlebars
+            .render(page, &serde_json::json!({ "app": app }))
+            .expect("the page renders")
+    }
+
+    /// The first registry entry, in each lifecycle: the registry has no deprecated or removed
+    /// entry yet, but its pages must show one.
+    fn in_each_lifecycle() -> [Diagnostic; 3] {
+        [Lifecycle::Active, Lifecycle::Deprecated, Lifecycle::Removed].map(
+            |lifecycle: Lifecycle| {
+                let mut diagnostic: Diagnostic = **ALL.first().expect("a registry entry");
+                diagnostic.lifecycle = lifecycle;
+                diagnostic
+            },
+        )
+    }
+
+    #[test]
+    fn a_page_shows_its_lifecycle_badge_and_banner_only_when_retired() {
+        let expected: Vec<[bool; 4]> = vec![
+            [false, false, false, false],
+            [true, true, false, false],
+            [false, false, true, true],
+        ];
+        let actual: Vec<[bool; 4]> = in_each_lifecycle()
+            .iter()
+            .map(|diagnostic: &Diagnostic| {
+                let html: String = render("diagnostic", &DiagnosticPage::new(diagnostic));
+                [
+                    html.contains("diag-badge--deprecated\">deprecated</span>"),
+                    html.contains("<p class=\"diag-banner\" role=\"note\">Deprecated:"),
+                    html.contains("diag-badge--removed\">removed</span>"),
+                    html.contains("<p class=\"diag-banner\" role=\"note\">Removed:"),
+                ]
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_index_marks_deprecated_and_removed_entries_and_strikes_only_removed_ones() {
+        let diagnostics: [Diagnostic; 3] = in_each_lifecycle();
+        let refs: Vec<&Diagnostic> = diagnostics.iter().collect();
+        let html: String = render("diagnostics", &IndexPage::new(&refs));
+        let expected: Vec<usize> = vec![3, 1, 1, 1, 1, 0];
+        let actual: Vec<usize> = [
+            "<li class=\"diag-item",
+            "<li class=\"diag-item diag-item--deprecated\">",
+            "<span class=\"diag-badge diag-badge--deprecated\">deprecated</span>",
+            "<li class=\"diag-item diag-item--removed\">",
+            "<span class=\"diag-badge diag-badge--removed\">removed</span>",
+            "diag-badge--active",
+        ]
+        .iter()
+        .map(|needle: &&str| html.matches(needle).count())
+        .collect();
+        assert_eq!(expected, actual);
+        assert!(html.contains("Each of the 3 codes"), "{html}");
+    }
+
+    #[test]
+    fn shorten_cuts_at_a_word_and_keeps_short_text() {
+        let expected: Vec<&str> = vec!["one two", "one…", "one two…", "one two three"];
+        let actual: Vec<String> = vec![
+            shorten("one two", 7),
+            shorten("one two", 6),
+            shorten("one two, three four", 10),
+            shorten("one two three", 13),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn every_page_description_fits_a_search_result() {
+        let too_long: Vec<&str> = ALL
+            .iter()
+            .filter(|d: &&&Diagnostic| {
+                DiagnosticPage::title_and_description(d).1.chars().count() > super::DESCRIPTION_MAX
+            })
+            .map(|d: &&Diagnostic| d.code)
+            .collect();
+        assert_eq!(Vec::<&str>::new(), too_long);
+    }
 
     #[test]
     fn each_page_is_at_the_url_the_library_links() {

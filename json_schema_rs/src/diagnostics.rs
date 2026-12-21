@@ -148,6 +148,7 @@ pub struct Diagnostic {
 pub enum Example {
     /// A schema that reports it (lint, parsing, `$ref` resolution or compiling), and the schema
     /// fixed.
+    #[non_exhaustive]
     Schema {
         /// The schema that reports it.
         failing: &'static str,
@@ -155,6 +156,7 @@ pub enum Example {
         fixed: &'static str,
     },
     /// A schema, an instance it rejects with this diagnostic, and an instance it accepts.
+    #[non_exhaustive]
     Instance {
         /// The schema.
         schema: &'static str,
