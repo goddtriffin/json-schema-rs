@@ -16,15 +16,15 @@
     <details class="settings" id="settings">
       <summary class="button">Settings</summary>
       <div class="settings__panel">
-        <label class="check"><input type="checkbox" id="force-dialect"> Use the dialect above even where a schema has a <code>$schema</code></label>
+        <label class="check"><input type="checkbox" id="force-dialect"> <span>Use the dialect above even where a schema has a <code>$schema</code></span></label>
         <fieldset class="formats">
           <legend>Formats</legend>
           <label class="check"><input type="radio" name="formats" value="draft" checked> As the draft says</label>
           <label class="check"><input type="radio" name="formats" value="assert"> Always assert</label>
           <label class="check"><input type="radio" name="formats" value="annotate"> Never assert</label>
         </fieldset>
-        <label class="check"><input type="checkbox" id="lenient-refs"> Lenient <code>$ref</code> spelling: read a space, <code>&lt;</code> or <code>&gt;</code> as percent-encoded</label>
-        <label class="check"><input type="checkbox" id="lenient-booleans"> Lenient booleans: read <code>true</code> and <code>false</code> as schemas before draft 6</label>
+        <label class="check"><input type="checkbox" id="lenient-refs"> <span>Lenient <code>$ref</code> spelling: read a space, <code>&lt;</code> or <code>&gt;</code> as percent-encoded</span></label>
+        <label class="check"><input type="checkbox" id="lenient-booleans"> <span>Lenient booleans: read <code>true</code> and <code>false</code> as schemas before draft 6</span></label>
         <p class="settings__note">Runs in your browser. What you type is validated on your device, not on a server. <a href="/privacy">Privacy</a>, <a href="/terms">Terms</a>.</p>
       </div>
     </details>
