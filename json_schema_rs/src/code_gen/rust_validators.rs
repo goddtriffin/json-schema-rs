@@ -131,12 +131,11 @@ pub(crate) fn embedded_sets(
                         SchemaRef::Bool(b) => Ok(b.to_string()),
                         SchemaRef::Object(o) => serde_json::to_string(o),
                     };
-                    let json: String = serialized.map_err(|e| {
-                        CodeGenError::Io(std::io::Error::other(format!(
-                            "could not serialize the schema document {}: {e}",
-                            document.uri
-                        )))
-                    })?;
+                    let json: String =
+                        serialized.map_err(|e| CodeGenError::EmbedSerialization {
+                            uri: document.uri.to_string(),
+                            reason: e.to_string(),
+                        })?;
                     let kind: EmbeddedDocumentKind = match document.kind {
                         RegistryDocumentKind::Root | RegistryDocumentKind::Parsed => {
                             EmbeddedDocumentKind::Parsed(
@@ -500,11 +499,11 @@ fn embedding(
         .iter()
         .map(|read| {
             let uri: String = rebase(&read.uri);
-            let mut value: Value = serde_json::from_str(&read.json).map_err(|e| {
-                CodeGenError::Io(std::io::Error::other(format!(
-                    "could not read back the schema document {uri}: {e}"
-                )))
-            })?;
+            let mut value: Value =
+                serde_json::from_str(&read.json).map_err(|e| CodeGenError::EmbedSerialization {
+                    uri: uri.clone(),
+                    reason: e.to_string(),
+                })?;
             let resources: Vec<&[String]> = set
                 .resources
                 .get(read.uri.as_str())
@@ -514,11 +513,11 @@ fn embedding(
                 kept.get(read.uri.as_str()).unwrap_or(&none),
                 &resources,
             );
-            let json: String = serde_json::to_string(&value).map_err(|e| {
-                CodeGenError::Io(std::io::Error::other(format!(
-                    "could not serialize the schema document {uri}: {e}"
-                )))
-            })?;
+            let json: String =
+                serde_json::to_string(&value).map_err(|e| CodeGenError::EmbedSerialization {
+                    uri: uri.clone(),
+                    reason: e.to_string(),
+                })?;
             Ok(OwnedDocument {
                 uri,
                 json,

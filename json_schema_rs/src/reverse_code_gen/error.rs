@@ -365,6 +365,53 @@ impl ReverseCodeGenError {
     }
 }
 
+impl crate::diagnostics::HasDiagnostic for ReverseCodeGenError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            ReverseCodeGenError::DuplicateResourceId { .. } => {
+                crate::diagnostics::DUPLICATE_SCHEMA_ID
+            }
+            ReverseCodeGenError::DuplicateAnchor { .. } => {
+                crate::diagnostics::DUPLICATE_SCHEMA_ANCHOR
+            }
+            ReverseCodeGenError::InvalidResourceId { .. } => crate::diagnostics::INVALID_SCHEMA_ID,
+            ReverseCodeGenError::InvalidSchema { .. } => {
+                crate::diagnostics::INVALID_GENERATED_SCHEMA
+            }
+            ReverseCodeGenError::UnrepresentableKeyword { .. } => {
+                crate::diagnostics::UNREPRESENTABLE_KEYWORD
+            }
+            ReverseCodeGenError::UnflattenableReference { .. } => {
+                crate::diagnostics::UNFLATTENABLE_REFERENCE
+            }
+            ReverseCodeGenError::UnflattenableKeyword { .. } => {
+                crate::diagnostics::UNFLATTENABLE_KEYWORD
+            }
+            ReverseCodeGenError::FlattenKeyOrder { .. } => crate::diagnostics::FLATTEN_KEY_ORDER,
+            ReverseCodeGenError::InvalidDefinitionsPath { .. } => {
+                crate::diagnostics::INVALID_DEFINITIONS_PATH
+            }
+            ReverseCodeGenError::DefinitionsPathOccupied { .. } => {
+                crate::diagnostics::DEFINITIONS_PATH_OCCUPIED
+            }
+            ReverseCodeGenError::ResourceOutsideDefinitions { .. } => {
+                crate::diagnostics::RESOURCE_OUTSIDE_DEFINITIONS
+            }
+            ReverseCodeGenError::InvalidMetaSchemaUri { .. } => {
+                crate::diagnostics::INVALID_META_SCHEMA_URI
+            }
+            ReverseCodeGenError::DynamicAnchorClash { .. } => {
+                crate::diagnostics::DYNAMIC_ANCHOR_CLASH
+            }
+            ReverseCodeGenError::RecursiveJsonSchema { .. } => {
+                crate::diagnostics::RECURSIVE_JSON_SCHEMA
+            }
+            ReverseCodeGenError::RefToIgnoredId { .. } => crate::diagnostics::REF_TO_IGNORED_ID,
+            ReverseCodeGenError::RefToInertAnchor { .. } => crate::diagnostics::REF_TO_INERT_ANCHOR,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

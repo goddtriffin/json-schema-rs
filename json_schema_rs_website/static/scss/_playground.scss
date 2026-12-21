@@ -429,6 +429,11 @@ body:has(.pg) {
   font-size: 13px;
 }
 
+// The diagnostic's code and name, linked to the page that explains it.
+.error__code {
+  color: var(--muted);
+}
+
 .error__where {
   margin: 2px 0 0;
   font-size: 12px;

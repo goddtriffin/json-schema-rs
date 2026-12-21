@@ -361,7 +361,7 @@ parameters) and the Reverse Codegen Settings (`--rcgs-dialect`, `--rcgs-definiti
 way rustc shows one:
 
 ```text
-error: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only compiled code can run
+error[JSRS05022] schema-function: model.rs:3:5: `schema_with = "price"` calls a Rust function, which only compiled code can run
   |
 3 |     #[json_schema(schema_with = "price")]
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -373,11 +373,21 @@ A warning (an inactive `cfg_attr`) has the same form, on stderr, and the exit co
 `lint` prints one line per likely mistake and exits 1 when there is any, so it can fail a CI step:
 
 ```text
-warning: /properties/name/minLenght: "minLenght" is not a draft 2020-12 keyword, so it is ignored; did you mean "minLength"? [unknown-keyword]
-error: /required/1: "age" is required, but "additionalProperties": false forbids it (no "properties" or "patternProperties" entry allows it), so no object is valid [required-undeclared]
+warning[JSRS02001] unknown-keyword: /properties/name/minLenght: "minLenght" is not a draft 2020-12 keyword, so it is ignored; did you mean "minLength"?
+error[JSRS02004] required-undeclared: /required/1: "age" is required, but "additionalProperties": false forbids it (no "properties" or "patternProperties" entry allows it), so no object is valid
 ```
 
 The rules, each with an example: [`json_schema_rs::lint`](https://docs.rs/json-schema-rs/latest/json_schema_rs/lint/).
+
+Every error and warning has a permanent code and name: `JSRS`, a two-digit area (01 parsing, 02 lint,
+03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats, 08 CLI), then a three-digit
+number. A code is never reused. The CLI puts them before each message, rustc style, and ends with a link
+for each code it showed (`For more information about JSRS02001, see https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword`).
+`lint --output json` findings and `validate --output` error units carry `code` and `name` fields. In
+Rust, every error type implements
+[`HasDiagnostic`](https://docs.rs/json-schema-rs/latest/json_schema_rs/diagnostics/trait.HasDiagnostic.html),
+and [`json_schema_rs::diagnostics::ALL`](https://docs.rs/json-schema-rs/latest/json_schema_rs/diagnostics/constant.ALL.html)
+lists the registry.
 
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).

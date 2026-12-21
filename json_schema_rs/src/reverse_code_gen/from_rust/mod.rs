@@ -111,7 +111,12 @@ impl FromRust {
                 diagnostics: errors
                     .iter()
                     .map(|error: &ReverseCodeGenError| SourceDiagnostic {
-                        kind: DiagnosticKind::Generator,
+                        kind: DiagnosticKind::Generator {
+                            // The code's five digits (`JSRS05005` is 5005).
+                            code: crate::diagnostics::code_number(
+                                crate::diagnostics::HasDiagnostic::diagnostic(error).code,
+                            ),
+                        },
                         message: format!(
                             "the schema of `{}` cannot be written: {error}",
                             self.root
@@ -182,6 +187,50 @@ impl fmt::Display for FromRustError {
 }
 
 impl std::error::Error for FromRustError {}
+
+impl crate::diagnostics::HasDiagnostic for DiagnosticKind {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            DiagnosticKind::Syntax => crate::diagnostics::RUST_SYNTAX,
+            DiagnosticKind::Encoding => crate::diagnostics::RUST_ENCODING,
+            DiagnosticKind::UnknownType => crate::diagnostics::UNKNOWN_RUST_TYPE,
+            DiagnosticKind::NoDerive => crate::diagnostics::MISSING_DERIVE,
+            DiagnosticKind::HandWrittenImpl => crate::diagnostics::HAND_WRITTEN_IMPL,
+            DiagnosticKind::SchemaFunction => crate::diagnostics::SCHEMA_FUNCTION,
+            DiagnosticKind::Transform => crate::diagnostics::SCHEMA_TRANSFORM,
+            DiagnosticKind::Macro => crate::diagnostics::UNEXPANDED_MACRO,
+            DiagnosticKind::TraitDependent => crate::diagnostics::TRAIT_DEPENDENT_TYPE,
+            DiagnosticKind::ConstExpr => crate::diagnostics::CONST_EXPRESSION,
+            DiagnosticKind::GenericRoot => crate::diagnostics::GENERIC_ROOT,
+            DiagnosticKind::RecursionLimit => crate::diagnostics::RUST_RECURSION_LIMIT,
+            DiagnosticKind::Attribute => crate::diagnostics::INVALID_ATTRIBUTE,
+            DiagnosticKind::InactiveCfgAttr => crate::diagnostics::INACTIVE_CFG_ATTR,
+            // A number that is not a generator code (only a hand-built kind has one) falls back
+            // to the generator's generic code.
+            DiagnosticKind::Generator { code } => crate::diagnostics::find_number(*code)
+                .filter(|diagnostic: &&crate::diagnostics::Diagnostic| {
+                    diagnostic.area == crate::diagnostics::Area::ReverseCodegen
+                })
+                .unwrap_or(crate::diagnostics::INVALID_GENERATED_SCHEMA),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for SourceDiagnostic {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.kind.diagnostic()
+    }
+}
+
+/// The first problem [`FromRustError::shown`].
+impl crate::diagnostics::HasDiagnostic for FromRustError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.shown().next().map_or(
+            crate::diagnostics::RUST_SYNTAX,
+            SourceDiagnostic::diagnostic,
+        )
+    }
+}
 
 /// Sorts `diagnostics`: those without a place in the text first, then by position.
 fn sort_by_position(diagnostics: &mut [SourceDiagnostic]) {

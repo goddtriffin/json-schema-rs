@@ -312,6 +312,27 @@ macro_rules! builder {
     };
 }
 
+impl crate::diagnostics::HasDiagnostic for BuilderError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            BuilderError::Fields(fields) => fields.first().map_or(
+                crate::diagnostics::BUILDER_MISSING_FIELD,
+                BuilderFieldError::diagnostic,
+            ),
+            BuilderError::Invalid(error) => error.diagnostic(),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for BuilderFieldError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self.problem {
+            BuilderProblem::Missing => crate::diagnostics::BUILDER_MISSING_FIELD,
+            BuilderProblem::Conversion(_) => crate::diagnostics::BUILDER_CONVERSION_FAILED,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BuilderField, BuilderFieldError, BuilderProblem};

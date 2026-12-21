@@ -3,8 +3,9 @@
 
 use super::CliFailure;
 use super::retrieval::CliRetriever;
-use super::stderr::write_stderr_line;
+use super::stderr::Problem;
 use super::utils::{display_schema_path, print_dialect_warnings, read_schema_from_path};
+use json_schema_rs::diagnostics::{self, HasDiagnostic};
 use json_schema_rs::{
     InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas, Registry, RegistryBuilder,
     Schema, file_uri,
@@ -16,9 +17,9 @@ use std::path::{Path, PathBuf};
 const EXIT_NO_VERDICT: i32 = 2;
 
 /// A failure that leaves no result: no verdict about a payload, no bundle.
-pub(crate) fn no_verdict(message: String) -> CliFailure {
+pub(crate) fn no_verdict(problem: Problem) -> CliFailure {
     CliFailure {
-        message,
+        problem,
         exit_code: EXIT_NO_VERDICT,
     }
 }
@@ -31,19 +32,25 @@ pub(crate) struct Document {
 }
 
 /// Reads one schema document, with the `file:` URI of its canonical path as its base URI (none for stdin).
-fn read_document(path: &Path, settings: &JsonSchemaSettings) -> Result<Document, String> {
+fn read_document(path: &Path, settings: &JsonSchemaSettings) -> Result<Document, Vec<Problem>> {
     let schema: Schema = read_schema_from_path(path, settings)?;
     let uri: Option<String> = if path.as_os_str() == "-" {
         None
     } else {
-        let canonical: PathBuf = path
-            .canonicalize()
-            .map_err(|e| format!("failed to resolve the schema file path: {e}"))?;
+        let canonical: PathBuf = path.canonicalize().map_err(|e| {
+            vec![Problem::new(
+                diagnostics::READ_FAILED,
+                format!("failed to resolve the schema file path: {e}"),
+            )]
+        })?;
         Some(file_uri(&canonical).ok_or_else(|| {
-            format!(
-                "{} has no file: URI (its path is not UTF-8)",
-                canonical.display()
-            )
+            vec![Problem::new(
+                diagnostics::READ_FAILED,
+                format!(
+                    "{} has no file: URI (its path is not UTF-8)",
+                    canonical.display()
+                ),
+            )]
         })?)
     };
     Ok(Document { schema, uri })
@@ -57,9 +64,10 @@ pub(crate) fn read_documents(
     settings: &JsonSchemaSettings,
 ) -> Result<(Option<Document>, Vec<Document>), CliFailure> {
     let mut failed: usize = 0;
-    let mut report = |path: &Path, error: &str| {
-        for line in error.lines() {
-            write_stderr_line(format_args!("error: {}: {line}", display_schema_path(path)));
+    let mut report = |path: &Path, problems: &[Problem]| {
+        let prefix: String = format!("{}: ", display_schema_path(path));
+        for problem in problems {
+            problem.write_error(&prefix);
         }
         failed += 1;
     };
@@ -76,8 +84,11 @@ pub(crate) fn read_documents(
     resource_settings.openapi_operation_schemas = OperationSchemas::Ignored;
     let mut resources: Vec<Document> = Vec::with_capacity(resource_paths.len());
     for path in resource_paths {
-        let document: Result<Document, String> = if path.as_os_str() == "-" {
-            Err("a resource must be a file; stdin (\"-\") is not accepted".to_string())
+        let document: Result<Document, Vec<Problem>> = if path.as_os_str() == "-" {
+            Err(vec![Problem::new(
+                diagnostics::USAGE,
+                "a resource must be a file; stdin (\"-\") is not accepted",
+            )])
         } else {
             read_document(path, &resource_settings)
         };
@@ -101,20 +112,26 @@ pub(crate) fn read_documents(
         print_dialect_warnings(&documents, settings);
         Ok((schema, resources))
     } else {
-        Err(no_verdict(format!(
-            "schema ingestion failed with {failed} error(s)"
+        Err(no_verdict(Problem::new(
+            diagnostics::INPUT_FAILED,
+            format!("schema ingestion failed with {failed} error(s)"),
         )))
     }
 }
 
-/// Prints one `schema error:` line per problem and fails with no verdict.
-pub(crate) fn schema_problems(problems: impl Iterator<Item = impl fmt::Display>) -> CliFailure {
+/// Prints one `error[CODE] name: schema: <problem>` line per problem and fails with no verdict.
+pub(crate) fn schema_problems<'p, P: HasDiagnostic + fmt::Display + 'p>(
+    problems: impl IntoIterator<Item = &'p P>,
+) -> CliFailure {
     let mut count: usize = 0;
-    for problem in problems {
-        write_stderr_line(format_args!("schema error: {problem}"));
+    for problem in problems.into_iter().flat_map(Problem::all) {
+        problem.write_error("schema: ");
         count += 1;
     }
-    no_verdict(format!("the schema cannot be used: {count} problem(s)"))
+    no_verdict(Problem::new(
+        diagnostics::SCHEMA_UNUSABLE,
+        format!("the schema cannot be used: {count} problem(s)"),
+    ))
 }
 
 /// A registry builder whose root document has `base_uri` (the `file:` URI it was read from, if

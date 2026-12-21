@@ -633,6 +633,12 @@ fn write_list(items: &[String], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     Ok(())
 }
 
+impl crate::diagnostics::HasDiagnostic for ErrorMessagesError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        crate::diagnostics::INVALID_ERROR_MESSAGES
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -22,7 +22,8 @@ use crate::code_gen::settings::{
     CodeGenSettings, CrateVersion, Discriminators, FormatTypes, ModelNameSource, ReadWriteOnly,
     UnknownCrates, UnknownProperties,
 };
-use crate::code_gen::{CodeGenError, CodeGenResult};
+use crate::code_gen::{CodeGenError, CodeGenResult, CustomizationError};
+use crate::error_list::ErrorList;
 use crate::json_pointer::JsonPointer;
 use crate::json_schema::{
     ContentMode, Dialect, FormatMode, IntegerSemantics, JsonSchema, JsonSchemaSettings, JsonType,
@@ -561,7 +562,7 @@ pub(crate) fn build<'r>(
     let mut sources: TargetSources<'r> = HashMap::new();
     let mut memo: HashMap<(usize, NodeKey), TypeId> = HashMap::new();
     let conversions: Vec<(Value, &str)> = conversion_keys(settings)?;
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems: Vec<CustomizationError> = Vec::new();
     let classes: Vec<usize> = if settings.validates() && registries.len() > 1 {
         registry_classes(registries)
     } else {
@@ -593,9 +594,9 @@ pub(crate) fn build<'r>(
             })?;
         graph.schemas.push(roots);
     }
-    if !problems.is_empty() {
-        let mut seen: HashSet<String> = HashSet::new();
-        problems.retain(|p| seen.insert(p.clone()));
+    let mut seen: HashSet<CustomizationError> = HashSet::new();
+    problems.retain(|p| seen.insert(p.clone()));
+    if let Some(problems) = ErrorList::from_vec(problems) {
         return Err(CodeGenError::Customization(problems));
     }
     sources.retain(|id, _| graph.targets[id.index()].is_some());
@@ -649,33 +650,30 @@ fn without_null_type(mut key: Value) -> Option<Value> {
 /// Each of [`CodeGenSettings::conversions`] as its [`conversion_key`] and Rust type; a schema that
 /// does not parse, or a type that is not a Rust path, is an error.
 fn conversion_keys(settings: &CodeGenSettings) -> CodeGenResult<Vec<(Value, &str)>> {
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems: Vec<CustomizationError> = Vec::new();
     let mut out: Vec<(Value, &str)> = Vec::new();
     for conversion in &settings.conversions {
         if !crate::code_gen::rust_backend::is_rust_type(&conversion.rust_type) {
-            problems.push(format!(
-                "conversion type `{}` is not a Rust type",
-                conversion.rust_type
-            ));
+            problems.push(CustomizationError::InvalidConversionType {
+                rust_type: conversion.rust_type.clone(),
+            });
         }
         match Schema::new_from_serde_value(&conversion.schema, &JsonSchemaSettings::default()) {
             Ok(Schema::Object(ref schema)) => {
                 out.push((conversion_key(schema), conversion.rust_type.as_str()));
             }
-            Ok(Schema::Bool(_)) => problems.push(format!(
-                "conversion schema {} is a boolean schema, not an object",
-                conversion.schema
-            )),
-            Err(e) => problems.push(format!(
-                "conversion schema {} does not parse: {e}",
-                conversion.schema
-            )),
+            Ok(Schema::Bool(_)) => problems.push(CustomizationError::BooleanConversionSchema {
+                schema: conversion.schema.to_string(),
+            }),
+            Err(e) => problems.push(CustomizationError::InvalidConversionSchema {
+                schema: conversion.schema.to_string(),
+                reason: e.to_string(),
+            }),
         }
     }
-    if problems.is_empty() {
-        Ok(out)
-    } else {
-        Err(CodeGenError::Customization(problems))
+    match ErrorList::from_vec(problems) {
+        None => Ok(out),
+        Some(problems) => Err(CodeGenError::Customization(problems)),
     }
 }
 
@@ -726,7 +724,7 @@ struct Builder<'g, 'r> {
     /// See [`CodeGenSettings::honours_rust_types`].
     rust_types: bool,
     /// Problems with the schemas' `x-rust-type`s, reported together once every input is built.
-    problems: &'g mut Vec<String>,
+    problems: &'g mut Vec<CustomizationError>,
     schema_index: usize,
     /// See [`ValidationTarget::class`].
     class: usize,
@@ -1562,17 +1560,23 @@ impl<'r> Builder<'_, 'r> {
             match <RustTypeExtension as serde::Deserialize>::deserialize(value) {
                 Ok(extension) => extension,
                 Err(e) => {
-                    self.problems.push(format!("{location} is malformed: {e}"));
+                    self.problems
+                        .push(CustomizationError::MalformedRustTypeExtension {
+                            location: location.to_owned(),
+                            reason: e.to_string(),
+                        });
                     return None;
                 }
             };
         let requirement: semver::VersionReq = match semver::VersionReq::parse(&extension.version) {
             Ok(requirement) => requirement,
             Err(e) => {
-                self.problems.push(format!(
-                    "{location}: `{}` is not a version requirement: {e}",
-                    extension.version
-                ));
+                self.problems
+                    .push(CustomizationError::InvalidRustTypeVersion {
+                        location: location.to_owned(),
+                        version: extension.version.clone(),
+                        reason: e.to_string(),
+                    });
                 return None;
             }
         };
@@ -1583,10 +1587,11 @@ impl<'r> Builder<'_, 'r> {
             .and_then(|rest| rest.strip_prefix("::"))
             .filter(|_| crate::code_gen::rust_backend::is_rust_type(&extension.path));
         let Some(rest) = rest else {
-            self.problems.push(format!(
-                "{location}: path `{}` is not a Rust path in crate `{}`",
-                extension.path, extension.crate_name
-            ));
+            self.problems.push(CustomizationError::InvalidRustTypePath {
+                location: location.to_owned(),
+                path: extension.path.clone(),
+                crate_name: extension.crate_name.clone(),
+            });
             return None;
         };
         let prefix: String = match self.settings.crates.get(&extension.crate_name) {
@@ -1607,11 +1612,12 @@ impl<'r> Builder<'_, 'r> {
                 UnknownCrates::Generate => return None,
                 UnknownCrates::Allow => crate_ident.clone(),
                 UnknownCrates::Deny => {
-                    self.problems.push(format!(
-                        "{location} names crate `{}` (version `{}`), which is not among the \
-                         crates the output may use",
-                        extension.crate_name, extension.version
-                    ));
+                    self.problems
+                        .push(CustomizationError::UnknownRustTypeCrate {
+                            location: location.to_owned(),
+                            crate_name: extension.crate_name.clone(),
+                            version: extension.version.clone(),
+                        });
                     return None;
                 }
             },
@@ -1647,7 +1653,7 @@ impl<'r> Builder<'_, 'r> {
             Some(Value::Array(list)) => list,
             Some(_) => {
                 self.problems
-                    .push(format!("{location}: `parameters` is not an array"));
+                    .push(CustomizationError::InvalidRustTypeParameters { location });
                 return Ok(None);
             }
         };
@@ -1691,9 +1697,11 @@ impl<'r> Builder<'_, 'r> {
                     )?
                 }
                 _ => {
-                    self.problems.push(format!(
-                        "{location}: parameter {i} is not a schema object or `true`"
-                    ));
+                    self.problems
+                        .push(CustomizationError::InvalidRustTypeParameter {
+                            location: location.clone(),
+                            index: i,
+                        });
                     return Ok(None);
                 }
             };

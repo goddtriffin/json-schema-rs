@@ -1346,7 +1346,7 @@ fn a_generator_error_names_the_root_and_how_to_go_on() {
         warnings: Vec::new(),
     };
     let expected: Vec<SourceDiagnostic> = vec![SourceDiagnostic {
-        kind: DiagnosticKind::Generator,
+        kind: DiagnosticKind::Generator { code: 5005 },
         message: "the schema of `A` cannot be written: `$dynamicRef` at \"/properties/a\" \
                   cannot be written exactly in draft-04"
             .to_owned(),
@@ -1360,5 +1360,16 @@ fn a_generator_error_names_the_root_and_how_to_go_on() {
         Ok(_) => panic!("expected the generator's error"),
         Err(error) => error.diagnostics,
     };
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_generator_kind_reads_its_code_and_falls_back_for_a_number_that_names_none() {
+    use json_schema_rs::diagnostics::HasDiagnostic as _;
+    let expected: Vec<&str> = vec!["JSRS05005", "JSRS05004", "JSRS05004", "JSRS05004"];
+    let actual: Vec<&str> = [5005_u16, 0, 4001, 5999]
+        .into_iter()
+        .map(|code: u16| DiagnosticKind::Generator { code }.diagnostic().code)
+        .collect();
     assert_eq!(expected, actual);
 }

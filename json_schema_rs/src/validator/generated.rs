@@ -1570,6 +1570,68 @@ macro_rules! constrained_newtype {
     };
 }
 
+impl crate::diagnostics::HasDiagnostic for EmbeddedDocumentError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.errors.diagnostic()
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        crate::diagnostics::prefixed(&format!("\"{}\": ", self.uri), self.errors.problems())
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for EmbeddedSchemaError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            EmbeddedSchemaError::Documents(errors) => errors.diagnostic(),
+            EmbeddedSchemaError::Schema(error) => error.diagnostic(),
+        }
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            EmbeddedSchemaError::Documents(errors) => errors.problems(),
+            EmbeddedSchemaError::Schema(error) => error.problems(),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for TypeValidationError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            TypeValidationError::Invalid(errors) => errors.first().map_or(
+                crate::diagnostics::FALSE_SCHEMA,
+                ValidationError::diagnostic,
+            ),
+            TypeValidationError::Json(_) => crate::diagnostics::INVALID_JSON,
+            TypeValidationError::Schema(error) => error.diagnostic(),
+            TypeValidationError::UnionMismatch { .. } => crate::diagnostics::UNION_MISMATCH,
+            TypeValidationError::NonFinite(_) => crate::diagnostics::NON_FINITE_NUMBER,
+        }
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            TypeValidationError::Invalid(errors) => errors
+                .iter()
+                .map(|error: &ValidationError| {
+                    let location: &str = error.instance_location.as_str();
+                    let message: String = if location.is_empty() {
+                        error.kind.to_string()
+                    } else {
+                        format!("{location}: {}", error.kind)
+                    };
+                    (error.diagnostic(), message)
+                })
+                .collect(),
+            TypeValidationError::Schema(error) => error.problems(),
+            TypeValidationError::Json(_)
+            | TypeValidationError::UnionMismatch { .. }
+            | TypeValidationError::NonFinite(_) => vec![(self.diagnostic(), self.to_string())],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1629,6 +1691,32 @@ mod tests {
         CompiledSchema::new(&registry)
             .expect("compiles")
             .validate(instance)
+    }
+
+    #[test]
+    fn invalid_problems_give_each_error_its_own_code_and_line() {
+        use crate::diagnostics::HasDiagnostic as _;
+        let errors: Vec<ValidationError> =
+            library_errors(OBJECT_ROOT, &json!({"a": 1.5})).expect_err("invalid");
+        let error: TypeValidationError = TypeValidationError::Invalid(errors);
+        let actual: Vec<(&str, String)> = error
+            .problems()
+            .into_iter()
+            .map(|(diagnostic, message)| (diagnostic.name, message))
+            .collect();
+        let lines: Vec<String> = error.to_string().lines().map(str::to_string).collect();
+        let TypeValidationError::Invalid(errors) = &error else {
+            panic!("an instance error");
+        };
+        let expected: Vec<(&str, String)> = errors
+            .iter()
+            .map(|error: &ValidationError| error.diagnostic().name)
+            .zip(lines)
+            .collect();
+        assert_eq!(expected, actual);
+        let mut names: Vec<&str> = actual.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        assert_eq!(vec!["minimum", "required", "type"], names);
     }
 
     const OBJECT_ROOT: &str = r#"{"type":"object","properties":{"a":{"type":"integer","minimum":3}},"required":["a","b"]}"#;

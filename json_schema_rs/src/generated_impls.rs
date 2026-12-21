@@ -287,3 +287,9 @@ macro_rules! schema_default {
         }
     };
 }
+
+impl crate::diagnostics::HasDiagnostic for ParseEnumError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        crate::diagnostics::UNKNOWN_ENUM_VALUE
+    }
+}

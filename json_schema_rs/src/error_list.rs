@@ -101,6 +101,18 @@ impl<E: fmt::Display> fmt::Display for ErrorList<E> {
 
 impl<E: std::error::Error> std::error::Error for ErrorList<E> {}
 
+impl<E: crate::diagnostics::HasDiagnostic + fmt::Display> crate::diagnostics::HasDiagnostic
+    for ErrorList<E>
+{
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.first().diagnostic()
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        self.iter().flat_map(E::problems).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ErrorList;

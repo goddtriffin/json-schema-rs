@@ -11,6 +11,7 @@ mod validate;
 mod yaml;
 
 use clap::{Arg, ArgMatches, Command};
+use json_schema_rs::diagnostics::{self, Diagnostic};
 use json_schema_rs::{
     CompiledSchemaBuilder, ContentMode, ErrorMessages, ExclusiveBounds, FormatMode, InputFormat,
     IntegerSemantics, JsonSchemaSettings, MetaschemaCheck, NullableRef, OperationSchemas,
@@ -18,30 +19,36 @@ use json_schema_rs::{
 };
 use retrieval::RefRetrieval;
 use std::path::PathBuf;
-use stderr::write_stderr_line;
+use stderr::{Problem, write_diagnostic, write_docs_links, write_stderr_line};
 use transform::Transform;
 
-/// Why a subcommand failed: the message for the final `error:` line and the process exit code.
+/// Why a subcommand failed: the problem for the final `error[CODE] name:` line and the process
+/// exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliFailure {
-    message: String,
+    problem: Problem,
     exit_code: i32,
 }
 
 impl CliFailure {
+    /// A failure with exit code 1.
+    fn new(diagnostic: &'static Diagnostic, message: impl Into<String>) -> Self {
+        CliFailure::from(Problem::new(diagnostic, message))
+    }
+
     /// A misused command line, with clap's exit code for one (2).
     fn usage(message: String) -> Self {
         CliFailure {
-            message,
+            problem: Problem::new(diagnostics::USAGE, message),
             exit_code: 2,
         }
     }
 }
 
-impl From<String> for CliFailure {
-    fn from(message: String) -> Self {
+impl From<Problem> for CliFailure {
+    fn from(problem: Problem) -> Self {
         CliFailure {
-            message,
+            problem,
             exit_code: 1,
         }
     }
@@ -689,7 +696,24 @@ pub fn run() {
                 .about("Report likely mistakes in JSON Schema documents (unknown keywords, keywords from another draft, `required` properties that `additionalProperties: false` forbids, unused definitions...) without validating anything. Exit code: 0 no findings, 1 findings, 2 a schema could not be read")
                 .defer(lint_args),
         );
-    let matches = cmd.get_matches();
+    let matches: ArgMatches = cmd.try_get_matches().unwrap_or_else(|error: clap::Error| {
+        if !error.use_stderr() {
+            error.exit();
+        }
+        // clap's `error: ...` line, with the code and name of a misused command line.
+        let text: String = error.render().to_string();
+        let (first, rest): (&str, &str) = text.split_once('\n').unwrap_or((&text, ""));
+        write_diagnostic(
+            diagnostics::Severity::Error,
+            diagnostics::USAGE,
+            format_args!("{}", first.strip_prefix("error: ").unwrap_or(first)),
+        );
+        if !rest.trim().is_empty() {
+            write_stderr_line(format_args!("{}", rest.trim_end()));
+        }
+        write_docs_links();
+        std::process::exit(error.exit_code());
+    });
 
     let result: Result<(), CliFailure> = match matches.subcommand() {
         Some(("generate", gen_m)) => 'generate: {
@@ -701,9 +725,10 @@ pub fn run() {
                 break 'generate reverse::run_reverse(gen_m);
             }
             if !lang.eq_ignore_ascii_case("rust") {
-                break 'generate Err(CliFailure::from(format!(
-                    "unsupported language: {lang}; supported: rust, json-schema"
-                )));
+                break 'generate Err(CliFailure::new(
+                    diagnostics::INVALID_OPTION_VALUE,
+                    format!("unsupported language: {lang}; supported: rust, json-schema"),
+                ));
             }
             let mut reverse_only: Vec<String> = gen_m
                 .ids()
@@ -734,9 +759,11 @@ pub fn run() {
             let schema_settings: JsonSchemaSettings = jss_settings(gen_m);
             let retrieval: RefRetrieval = RefRetrieval::from_matches(gen_m);
             generate::code_gen_settings(gen_m)
+                .map_err(|message: String| {
+                    CliFailure::new(diagnostics::INVALID_OPTION_VALUE, message)
+                })
                 .and_then(|code_gen_settings| {
                     generate::run_generate(
-                        lang,
                         &inputs,
                         &output_dir,
                         &schema_settings,
@@ -744,7 +771,6 @@ pub fn run() {
                         &retrieval,
                     )
                 })
-                .map_err(CliFailure::from)
         }
         Some(("validate", val_m)) => {
             let schema: Option<PathBuf> = val_m.get_one::<PathBuf>("schema").cloned();
@@ -818,15 +844,15 @@ pub fn run() {
             };
             lint::run_lint(&schemas, &settings.build(), output)
         }
-        _ => {
-            write_stderr_line(format_args!(
-                "expected subcommand: generate, validate, bundle, dereference, canonicalize or lint"
-            ));
-            std::process::exit(1);
-        }
+        _ => Err(CliFailure::new(
+            diagnostics::USAGE,
+            "expected subcommand: generate, validate, bundle, dereference, canonicalize or lint",
+        )),
     };
     if let Err(failure) = result {
-        write_stderr_line(format_args!("error: {}", failure.message));
+        failure.problem.write_error("");
+        write_docs_links();
         std::process::exit(failure.exit_code);
     }
+    write_docs_links();
 }

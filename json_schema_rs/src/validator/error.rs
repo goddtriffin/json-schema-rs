@@ -792,3 +792,164 @@ impl fmt::Display for ValidationErrorKind {
         }
     }
 }
+
+impl crate::diagnostics::HasDiagnostic for ValidateError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            ValidateError::Schema(error) => error.diagnostic(),
+            ValidateError::Instance(errors) => errors.first().map_or(
+                crate::diagnostics::FALSE_SCHEMA,
+                ValidationError::diagnostic,
+            ),
+        }
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            ValidateError::Schema(error) => error.problems(),
+            ValidateError::Instance(errors) => errors
+                .iter()
+                .flat_map(crate::diagnostics::HasDiagnostic::problems)
+                .collect(),
+        }
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for SchemaError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            SchemaError::Registry(errors) => errors.diagnostic(),
+            SchemaError::Compile(errors) => errors.diagnostic(),
+        }
+    }
+
+    fn problems(&self) -> Vec<(&'static crate::diagnostics::Diagnostic, String)> {
+        match self {
+            SchemaError::Registry(errors) => errors.problems(),
+            SchemaError::Compile(errors) => errors.problems(),
+        }
+    }
+}
+
+/// The keyword's diagnostic, named for it (`minLength` is `min-length`). `anyOf` and `oneOf`, and
+/// `contains` and `minContains`, report one kind each, told apart by the keyword's location.
+impl crate::diagnostics::HasDiagnostic for ValidationError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        let last: Option<&str> = self.keyword_location.segments().last();
+        match &self.kind {
+            ValidationErrorKind::ExpectedObject { .. }
+            | ValidationErrorKind::ExpectedString { .. }
+            | ValidationErrorKind::ExpectedInteger { .. }
+            | ValidationErrorKind::ExpectedNumber { .. }
+            | ValidationErrorKind::ExpectedArray { .. }
+            | ValidationErrorKind::ExpectedBoolean { .. }
+            | ValidationErrorKind::ExpectedNull { .. }
+            | ValidationErrorKind::ExpectedType { .. } => crate::diagnostics::TYPE,
+            ValidationErrorKind::FalseSchema => false_schema_diagnostic(&self.keyword_location),
+            ValidationErrorKind::DuplicateArrayItems { .. } => crate::diagnostics::UNIQUE_ITEMS,
+            ValidationErrorKind::TooFewItems { .. } => crate::diagnostics::MIN_ITEMS,
+            ValidationErrorKind::TooManyItems { .. } => crate::diagnostics::MAX_ITEMS,
+            ValidationErrorKind::MissingRequired { .. } => crate::diagnostics::REQUIRED,
+            ValidationErrorKind::DisallowedAdditionalProperty { .. } => {
+                crate::diagnostics::ADDITIONAL_PROPERTIES
+            }
+            ValidationErrorKind::NotInEnum { .. } => crate::diagnostics::ENUM,
+            ValidationErrorKind::NotConst { .. } => crate::diagnostics::CONST,
+            ValidationErrorKind::BelowMinimum { .. } => crate::diagnostics::MINIMUM,
+            ValidationErrorKind::AboveMaximum { .. } => crate::diagnostics::MAXIMUM,
+            ValidationErrorKind::NotAboveExclusiveMinimum { .. } => {
+                crate::diagnostics::EXCLUSIVE_MINIMUM
+            }
+            ValidationErrorKind::NotBelowExclusiveMaximum { .. } => {
+                crate::diagnostics::EXCLUSIVE_MAXIMUM
+            }
+            ValidationErrorKind::NotMultipleOf { .. } => crate::diagnostics::MULTIPLE_OF,
+            ValidationErrorKind::TooShort { .. } => crate::diagnostics::MIN_LENGTH,
+            ValidationErrorKind::TooLong { .. } => crate::diagnostics::MAX_LENGTH,
+            ValidationErrorKind::PatternMismatch { .. } => crate::diagnostics::PATTERN,
+            ValidationErrorKind::InvalidFormat { .. } => crate::diagnostics::FORMAT,
+            ValidationErrorKind::Custom { .. } => crate::diagnostics::CUSTOM_KEYWORD,
+            ValidationErrorKind::InvalidContentEncoding { .. } => {
+                crate::diagnostics::CONTENT_ENCODING
+            }
+            ValidationErrorKind::InvalidContentMediaType { .. } => {
+                crate::diagnostics::CONTENT_MEDIA_TYPE
+            }
+            ValidationErrorKind::NotSchemaMatched => crate::diagnostics::NOT,
+            ValidationErrorKind::TooFewProperties { .. } => crate::diagnostics::MIN_PROPERTIES,
+            ValidationErrorKind::TooManyProperties { .. } => crate::diagnostics::MAX_PROPERTIES,
+            ValidationErrorKind::MissingDependentProperty { .. } => {
+                crate::diagnostics::DEPENDENT_REQUIRED
+            }
+            ValidationErrorKind::InvalidPropertyName { .. } => crate::diagnostics::PROPERTY_NAMES,
+            ValidationErrorKind::TooFewContains { .. } if last == Some("minContains") => {
+                crate::diagnostics::MIN_CONTAINS
+            }
+            ValidationErrorKind::TooFewContains { .. } => crate::diagnostics::CONTAINS,
+            ValidationErrorKind::TooManyContains { .. } => crate::diagnostics::MAX_CONTAINS,
+            ValidationErrorKind::DisallowedUnevaluatedProperty { .. } => {
+                crate::diagnostics::UNEVALUATED_PROPERTIES
+            }
+            ValidationErrorKind::RefCycle { .. } => crate::diagnostics::REF_CYCLE,
+            ValidationErrorKind::DepthLimitExceeded { .. } => {
+                crate::diagnostics::INSTANCE_DEPTH_LIMIT
+            }
+            ValidationErrorKind::PatternMemoryLimitExceeded { .. } => {
+                crate::diagnostics::PATTERN_MEMORY_LIMIT
+            }
+            ValidationErrorKind::NoSubschemaMatched { .. } if last == Some("oneOf") => {
+                crate::diagnostics::ONE_OF
+            }
+            ValidationErrorKind::NoSubschemaMatched { .. } => crate::diagnostics::ANY_OF,
+            ValidationErrorKind::MultipleSubschemasMatched { .. } => crate::diagnostics::ONE_OF,
+        }
+    }
+}
+
+/// The diagnostic of a `false` subschema that rejected an instance, named for the keyword it sits
+/// under (`items: false` is `items`, a `false` property schema is `properties`), or `false-schema`
+/// for the root and keywords without a code of their own. Walks the keyword location from the
+/// root, so a property named like a keyword (`/properties/items`) is read as a property.
+fn false_schema_diagnostic(location: &JsonPointer) -> &'static crate::diagnostics::Diagnostic {
+    let mut segments = location.segments().peekable();
+    let mut keyword: Option<&str> = None;
+    let mut member: bool = false;
+    while let Some(segment) = segments.next() {
+        keyword = Some(segment);
+        let tuple_items: bool = segment == "items"
+            && segments
+                .peek()
+                .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()));
+        let takes_member: bool = tuple_items
+            || matches!(
+                segment,
+                "properties"
+                    | "patternProperties"
+                    | "dependentSchemas"
+                    | "dependencies"
+                    | "$defs"
+                    | "definitions"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "prefixItems"
+            );
+        member = takes_member && segments.next().is_some();
+    }
+    match (keyword, member) {
+        (Some("items"), _) => crate::diagnostics::ITEMS,
+        (Some("prefixItems"), true) => crate::diagnostics::PREFIX_ITEMS,
+        (Some("additionalItems"), false) => crate::diagnostics::ADDITIONAL_ITEMS,
+        (Some("unevaluatedItems"), false) => crate::diagnostics::UNEVALUATED_ITEMS,
+        (Some("properties"), true) => crate::diagnostics::PROPERTIES,
+        (Some("patternProperties"), true) => crate::diagnostics::PATTERN_PROPERTIES,
+        (Some("dependentSchemas" | "dependencies"), true) => crate::diagnostics::DEPENDENT_SCHEMAS,
+        _ => crate::diagnostics::FALSE_SCHEMA,
+    }
+}
+
+impl crate::diagnostics::HasDiagnostic for MaskedValidationError<'_> {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        self.0.diagnostic()
+    }
+}

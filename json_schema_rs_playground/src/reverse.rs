@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{Position, clock, locate};
+use json_schema_rs::diagnostics::HasDiagnostic;
 
 /// The name the download is saved under.
 pub const SCHEMA_FILE: &str = "schema.json";
@@ -133,6 +134,9 @@ impl ReverseRequest {
 /// span of the source it covers, when it covers one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReverseProblem {
+    /// Its diagnostic's permanent code (`JSRS05022`) and name (`schema-function`).
+    pub code: String,
+    pub name: String,
     pub message: String,
     pub help: Option<String>,
     /// Where the span starts (1-based line, UTF-16 column, as the editor counts).
@@ -273,6 +277,8 @@ fn spanned(source: &str, diagnostics: Vec<SourceDiagnostic>) -> Vec<ReverseProbl
             let mut next = || diagnostic.span.as_ref().and_then(|_| positions.next());
             let (at, end): (Option<Position>, Option<Position>) = (next(), next());
             ReverseProblem {
+                code: diagnostic.diagnostic().code.to_string(),
+                name: diagnostic.diagnostic().name.to_string(),
                 message: diagnostic.message,
                 help: diagnostic.help,
                 at,

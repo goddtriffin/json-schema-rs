@@ -288,6 +288,12 @@ impl<'de> Deserialize<'de> for TypeName {
     }
 }
 
+impl crate::diagnostics::HasDiagnostic for UnknownJsonType {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        crate::diagnostics::UNKNOWN_JSON_TYPE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JsonType, TypeSet, UnknownJsonType};

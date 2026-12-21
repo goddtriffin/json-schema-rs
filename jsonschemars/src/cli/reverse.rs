@@ -2,10 +2,11 @@
 //! `#[derive(ToJsonSchema)]` describes it ([`rust_to_json_schema`]).
 
 use super::CliFailure;
-use super::stderr::write_stderr_line;
+use super::stderr::{remember, write_stderr_line};
 use super::stdout::write_stdout;
 use super::utils::display_schema_path;
 use clap::{Arg, ArgMatches};
+use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic};
 use json_schema_rs::transform::{RemoveRefSiblings, ReplaceBoolSchemas, ReplaceConstValue};
 use json_schema_rs::{
     FromRust, FromRustError, FromRustOptions, MetaSchema, NumberFormats, ReverseCodeGenSettings,
@@ -171,23 +172,34 @@ fn generate_json_schema(
     let name: String = display_schema_path(input);
     let bytes: Vec<u8> = if input.as_os_str() == "-" {
         let mut bytes: Vec<u8> = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        std::io::stdin().read_to_end(&mut bytes).map_err(|e| {
+            CliFailure::new(
+                diagnostics::READ_FAILED,
+                format!("failed to read stdin: {e}"),
+            )
+        })?;
         bytes
     } else {
-        std::fs::read(input).map_err(|e| format!("failed to read {name}: {e}"))?
-    };
-    let source: RustSource<'_> = RustSource::from_utf8(&bytes).map_err(
-        |SourceDiagnostic { message, span, .. }: SourceDiagnostic| {
-            span.map_or_else(
-                || format!("{name}: {message}"),
-                |SourceSpan { start, .. }: SourceSpan| {
-                    format!("{name}:{}:{}: {message}", start.line, start.column)
-                },
+        std::fs::read(input).map_err(|e| {
+            CliFailure::new(
+                diagnostics::READ_FAILED,
+                format!("failed to read {name}: {e}"),
             )
-        },
-    )?;
+        })?
+    };
+    let source: RustSource<'_> =
+        RustSource::from_utf8(&bytes).map_err(|diagnostic: SourceDiagnostic| {
+            let place: String = diagnostic.span.as_ref().map_or_else(
+                || name.clone(),
+                |SourceSpan { start, .. }: &SourceSpan| {
+                    format!("{name}:{}:{}", start.line, start.column)
+                },
+            );
+            CliFailure::new(
+                diagnostic.diagnostic(),
+                format!("{place}: {}", diagnostic.message),
+            )
+        })?;
     let text: &str = source.text;
     let options: FromRustOptions<'_> = FromRustOptions { root, settings };
     let shown = |level: &str, diagnostics: &[SourceDiagnostic]| {
@@ -200,29 +212,44 @@ fn generate_json_schema(
             shown("warning", &error.warnings);
             let errors: Vec<SourceDiagnostic> = error.shown().cloned().collect();
             shown("error", &errors);
-            CliFailure::from(format!(
-                "no schema written: {} in {name}",
-                count(errors.len())
-            ))
+            CliFailure::new(
+                diagnostics::GENERATION_FAILED,
+                format!("no schema written: {} in {name}", count(errors.len())),
+            )
         })?;
     shown("warning", &generated.warnings);
     let schema = generated.into_schema().map_err(|error: FromRustError| {
         // The generator's errors name the root themselves.
         Source::new(&name, text, false).write("error", &error.diagnostics);
-        CliFailure::from(format!(
-            "no schema written: {} in {name}",
-            count(error.diagnostics.len())
-        ))
+        CliFailure::new(
+            diagnostics::GENERATION_FAILED,
+            format!(
+                "no schema written: {} in {name}",
+                count(error.diagnostics.len())
+            ),
+        )
     })?;
-    let mut json: String = serde_json::to_string_pretty(&schema.to_value())
-        .map_err(|e| format!("failed to serialize the schema: {e}"))?;
+    let mut json: String = serde_json::to_string_pretty(&schema.to_value()).map_err(|e| {
+        CliFailure::new(
+            diagnostics::SCHEMA_SERIALIZE_FAILED,
+            format!("failed to serialize the schema: {e}"),
+        )
+    })?;
     json.push('\n');
     if let Some(path) = output {
-        std::fs::write(path, json)
-            .map_err(|e| CliFailure::from(format!("failed to write {}: {e}", path.display())))
+        std::fs::write(path, json).map_err(|e| {
+            CliFailure::new(
+                diagnostics::WRITE_FAILED,
+                format!("failed to write {}: {e}", path.display()),
+            )
+        })
     } else {
-        write_stdout(&json)
-            .map_err(|e| CliFailure::from(format!("failed to write the schema to stdout: {e}")))
+        write_stdout(&json).map_err(|e| {
+            CliFailure::new(
+                diagnostics::WRITE_FAILED,
+                format!("failed to write the schema to stdout: {e}"),
+            )
+        })
     }
 }
 
@@ -261,17 +288,18 @@ impl<'t> Source<'t> {
     /// Writes each of `diagnostics` to stderr with a blank line after it, as rustc writes them.
     fn write(&self, level: &str, diagnostics: &[SourceDiagnostic]) {
         for diagnostic in diagnostics {
+            remember(diagnostic.diagnostic());
             write_stderr_line(format_args!("{}\n", self.render(level, diagnostic)));
         }
     }
 
-    /// One diagnostic as rustc writes it: the `error: path:line:col: message` line, the source
-    /// line with the span underlined, and the help. Without a place in the text: the
-    /// `error: path: message` line (`error: --root: message` for a root given by the option) and
-    /// the help. `level` is the first word.
+    /// One diagnostic as rustc writes it: the `error[CODE] name: path:line:col: message` line,
+    /// the source line with the span underlined, and the help. Without a place in the text: the
+    /// `error[CODE] name: path: message` line (`--root` for the path of a root given by the
+    /// option) and the help. `level` is the first word.
     ///
     /// ```text
-    /// error: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
+    /// error[JSRS05022] schema-function: model.rs:4:19: `schema_with` calls a Rust function, which only compiled code can run
     ///   |
     /// 4 |     #[json_schema(schema_with = "money_schema")]
     ///   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -280,6 +308,8 @@ impl<'t> Source<'t> {
     fn render(&self, level: &str, diagnostic: &SourceDiagnostic) -> String {
         let name: &str = self.name;
         let message: &str = &diagnostic.message;
+        let entry: &Diagnostic = diagnostic.diagnostic();
+        let level: String = format!("{level}[{}] {}", entry.code, entry.name);
         let mut pad: String = " ".to_owned();
         let mut out: String = match &diagnostic.span {
             None if self.root_option => format!("{level}: --root: {message}"),
@@ -353,7 +383,10 @@ mod tests {
         let diagnostic: &SourceDiagnostic = &diagnostics(text)[0];
         let rendered: String = rendered(text);
         let lines: Vec<&str> = rendered.lines().collect();
-        assert!(lines[0].starts_with("error: a.rs:3:"), "{rendered}");
+        assert!(
+            lines[0].starts_with("error[JSRS05019] unknown-rust-type: a.rs:3:"),
+            "{rendered}"
+        );
         assert_eq!("  |", lines[1], "{rendered}");
         assert_eq!("3 |     x: other::Money,", lines[2], "{rendered}");
         let caret: &str = lines[3];
@@ -378,7 +411,7 @@ mod tests {
     #[test]
     fn render_without_a_place_in_the_text_shows_no_source_line() {
         let text: &str = "struct A;";
-        let expected: &str = "error: a.rs: no type derives `ToJsonSchema`, so there is no root\n  \
+        let expected: &str = "error[JSRS05020] missing-derive: a.rs: no type derives `ToJsonSchema`, so there is no root\n  \
                               = help: add `#[derive(ToJsonSchema)]` to a struct or enum, or \
                               `type Root = ...;`";
         let actual: String = rendered(text);
@@ -396,7 +429,7 @@ mod tests {
             rust_to_json_schema(&RustSource::new(text), &options)
                 .expect_err("there is no `B`")
                 .diagnostics;
-        let expected: &str = "error: --root: cannot find `B`: only this file's types and the types \
+        let expected: &str = "error[JSRS05019] unknown-rust-type: --root: cannot find `B`: only this file's types and the types \
                               json-schema-rs maps are known here\n  = help: the root can be `A`";
         let actual: String = Source::new("a.rs", text, true).render("error", &diagnostics[0]);
         assert_eq!(expected, actual);

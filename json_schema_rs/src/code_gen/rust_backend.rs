@@ -9,6 +9,7 @@
 use super::CodeGenBackend;
 use super::CodeGenError;
 use super::CodeGenResult;
+use super::CustomizationError;
 use super::GenerateRustOutput;
 use super::doc_text;
 use super::input::{CachingRetriever, CodeGenInput};
@@ -22,6 +23,7 @@ use super::type_graph::{
     UnionKind, UnionNode,
 };
 use super::variant_names::lint_clean_variant_names;
+use crate::error_list::ErrorList;
 use crate::json_schema::{
     IntegerSemantics, JsonSchemaSettings, Registry, Schema, check_unparsed_model,
 };
@@ -162,7 +164,8 @@ pub(crate) fn prepare_graph(
 /// - [`CodeGenError::InvalidSubschema`] when a `then` / `else`, `patternProperties` or
 ///   `x-rust-type` `parameters` subschema does not parse.
 /// - [`CodeGenError::Customization`] when the settings cannot be applied.
-/// - [`CodeGenError::Io`] when a schema document cannot be serialized for embedding.
+/// - [`CodeGenError::EmbedSerialization`] when a schema document cannot be serialized for
+///   embedding.
 pub fn generate_rust<'a>(
     input: impl Into<CodeGenInput<'a>>,
     settings: &CodeGenSettings,
@@ -500,18 +503,17 @@ fn apply_replacements(
     candidates: Vec<Candidate>,
     names: Vec<String>,
 ) -> CodeGenResult<(Vec<Candidate>, Vec<String>)> {
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems: Vec<CustomizationError> = Vec::new();
     let mut replaced: Vec<(TypeId, &str)> = Vec::new();
     for (key, rust_type) in &settings.replacements {
         if !is_rust_type(rust_type) {
-            problems.push(format!(
-                "replacement for `{key}`: `{rust_type}` is not a Rust type"
-            ));
+            problems.push(CustomizationError::InvalidReplacementType {
+                key: key.clone(),
+                rust_type: rust_type.clone(),
+            });
         }
         let Some(index) = names.iter().position(|name: &String| name == key) else {
-            problems.push(format!(
-                "replacement for `{key}`: no generated type has that name"
-            ));
+            problems.push(CustomizationError::UnknownReplacementTarget { key: key.clone() });
             continue;
         };
         match candidates[index].1 {
@@ -523,12 +525,10 @@ fn apply_replacements(
             {
                 replaced.push((id, rust_type));
             }
-            _ => problems.push(format!(
-                "replacement for `{key}`: a schema's root type cannot be replaced"
-            )),
+            _ => problems.push(CustomizationError::RootTypeReplacement { key: key.clone() }),
         }
     }
-    if !problems.is_empty() {
+    if let Some(problems) = ErrorList::from_vec(problems) {
         return Err(CodeGenError::Customization(problems));
     }
     for (id, rust_type) in replaced {
@@ -596,11 +596,13 @@ fn apply_patches<'s>(
     names: &mut [String],
     clash: impl Fn(Home, Home) -> bool,
 ) -> CodeGenResult<Vec<Option<&'s TypePatch>>> {
-    let mut problems: Vec<String> = Vec::new();
-    let check_derives = |derives: &[String], problems: &mut Vec<String>| {
+    let mut problems: Vec<CustomizationError> = Vec::new();
+    let check_derives = |derives: &[String], problems: &mut Vec<CustomizationError>| {
         for derive in derives {
             if !is_rust_path(derive) {
-                problems.push(format!("derive `{derive}` is not a Rust path"));
+                problems.push(CustomizationError::InvalidDerive {
+                    derive: derive.clone(),
+                });
             }
         }
     };
@@ -608,17 +610,15 @@ fn apply_patches<'s>(
     check_attrs(&settings.extra_attrs, &mut problems);
     if let Some(ref name) = settings.root_name {
         if !is_rust_identifier(name) {
-            problems.push(format!("root name `{name}` is not a Rust identifier"));
+            problems.push(CustomizationError::InvalidRootName { name: name.clone() });
         } else if RESERVED_NAMES.contains(&name.as_str()) {
-            problems.push(format!(
-                "root name `{name}` is a type the generated code uses"
-            ));
+            problems.push(CustomizationError::ReservedRootName { name: name.clone() });
         }
     }
     if let Some(ref path) = settings.shared_path
         && !is_rust_path(path)
     {
-        problems.push(format!("shared path `{path}` is not a Rust path"));
+        problems.push(CustomizationError::InvalidSharedPath { path: path.clone() });
     }
     for (what, path) in [
         ("crate path", &settings.crate_path),
@@ -626,11 +626,15 @@ fn apply_patches<'s>(
     ] {
         if let Some(path) = path {
             if !is_rust_path(path) {
-                problems.push(format!("{what} `{path}` is not a Rust path"));
+                problems.push(CustomizationError::InvalidCratePath {
+                    setting: what,
+                    path: path.clone(),
+                });
             } else if matches!(first_segment(path), "self" | "super") {
-                problems.push(format!(
-                    "{what} `{path}` must name a crate: an extern crate path (`my_sdk::jsr`, `::my_sdk`) or a `crate::` path"
-                ));
+                problems.push(CustomizationError::CratePathNotACrate {
+                    setting: what,
+                    path: path.clone(),
+                });
             }
         }
     }
@@ -641,18 +645,17 @@ fn apply_patches<'s>(
     let mut renamed: Vec<usize> = Vec::new();
     for (key, patch) in &settings.patches {
         if !names.iter().any(|name: &String| name == key) {
-            problems.push(format!(
-                "patch for `{key}`: no generated type has that name"
-            ));
+            problems.push(CustomizationError::UnknownPatchTarget { key: key.clone() });
         }
         check_derives(&patch.derives, &mut problems);
         check_attrs(&patch.attrs, &mut problems);
         if let Some(ref rename) = patch.rename
             && !is_rust_identifier(rename)
         {
-            problems.push(format!(
-                "patch for `{key}`: `{rename}` is not a Rust identifier"
-            ));
+            problems.push(CustomizationError::InvalidPatchRename {
+                key: key.clone(),
+                rename: rename.clone(),
+            });
         }
     }
     for (index, patch) in patched.iter().enumerate() {
@@ -669,36 +672,36 @@ fn apply_patches<'s>(
                 other != index && *name == names[index] && clash(homes[index], homes[other])
             });
         if clashes {
-            problems.push(format!(
-                "a patch renames a type to `{}`, which another generated type in its module has",
-                names[index]
-            ));
+            problems.push(CustomizationError::PatchRenameClash {
+                name: names[index].clone(),
+            });
         }
     }
-    if problems.is_empty() {
-        Ok(patched)
-    } else {
-        problems.dedup();
-        Err(CodeGenError::Customization(problems))
+    problems.dedup();
+    match ErrorList::from_vec(problems) {
+        None => Ok(patched),
+        Some(problems) => Err(CodeGenError::Customization(problems)),
     }
 }
 
 /// Adds to `problems` each extra attribute (of the settings or a patch) that is not the text
 /// inside `#[...]`, and each serde container argument one gives that generating refuses (see
 /// [`refused_serde_args`]).
-fn check_attrs(attrs: &[String], problems: &mut Vec<String>) {
+fn check_attrs(attrs: &[String], problems: &mut Vec<CustomizationError>) {
     for attr in attrs {
         let attr: &str = attr.trim();
         if attr.is_empty() || attr.starts_with('#') {
-            problems.push(format!(
-                "attribute `{attr}` is not the text inside `#[...]`"
-            ));
+            problems.push(CustomizationError::InvalidExtraAttribute {
+                attr: attr.to_owned(),
+            });
             continue;
         }
         for (arg, reason) in refused_serde_args(attr) {
-            problems.push(format!(
-                "attribute `{attr}`: serde `{arg}` is not supported: {reason}"
-            ));
+            problems.push(CustomizationError::RefusedSerdeArgument {
+                attr: attr.to_owned(),
+                arg,
+                reason,
+            });
         }
     }
 }

@@ -5451,6 +5451,61 @@ behaviour, and reading it as in later drafts changes no valid schema's meaning.
   (`DialectWarning::UnsupportedDraft`) instead of being an unknown URI. How a draft is chosen and what
   each one changes is in [Drafts, dialects and vocabularies](#drafts-dialects-and-vocabularies).
 
+### Diagnostics
+
+Every error and warning the library, the CLI and the playground report has an entry in one registry,
+`json_schema_rs::diagnostics` (decided in goddtriffin/json-schema-rs#788).
+
+- **Code and name.** A code is `JSRS`, a two-digit area, then a three-digit number: `JSRS02001`. The
+  areas are 01 parsing, 02 lint, 03 codegen, 04 validation, 05 reverse codegen, 06 `$ref`, 07 formats
+  and 08 CLI. Severity is not part of the code. Names are kebab case; a validation diagnostic is named
+  after its keyword (`min-length`), and a lint rule keeps its rule name. Codes and names are
+  `&'static str`.
+- **One source of truth.** The `registry!` table makes each entry a `&'static Diagnostic` constant and
+  lists them all in `ALL`, which serializes for the docs pages and `--allow`. Its tests check that codes
+  and names are unique and well formed, that each area is numbered from 001 without gaps, and that the
+  registry matches `src/diagnostics.txt`, the append-only ledger of every code ever assigned, one
+  `CODE name lifecycle` line each. A retired entry is marked deprecated, then removed, and stays in the
+  registry and the ledger: a code is never given to another diagnostic.
+- **The ledger is checked against `main`.** `scripts/check_diagnostics_ledger.sh`, in `make lint` and
+  `make test`, fails when a line of `origin/main`'s ledger was deleted or renamed, or its lifecycle moved
+  back (active, deprecated, removed is the only order). It skips when `origin/main` has no ledger.
+- **Every error type implements `HasDiagnostic`.** A unit or field variant maps to its entry with one
+  exhaustive `match`; a wrapper or a list of errors gives its first inner error's. A test checks that
+  only the registry builds a `Diagnostic` (no other crate can: it is `#[non_exhaustive]`), so nothing is
+  reported without an entry. A problem the same entry covers in several places (an invalid
+  keyword value, read anywhere) shares one code; distinct problems never do. Settings that cannot be
+  applied are `CustomizationError`s, one variant and code each, and the reverse generator's errors keep
+  their own codes in its `DiagnosticKind::Generator { code }`.
+- **Each problem of a list keeps its code.** `HasDiagnostic::problems` flattens an error into
+  `(diagnostic, message)` pairs: a list (and a wrapper of one, such as `CodeGenError::Batch` or
+  `SelfValidation`) gives one pair per entry, its message after the wrapper's prefix. The CLI and the
+  playground print one line per pair, so two registry errors in one schema show two codes.
+- **Display stays the plain message.** The library's `Display` text is unchanged; output layers add the
+  label. `Diagnostic::label` gives the rustc form, `error[JSRS04015] min-length: <message>`, and
+  `Diagnostic::url` the page that explains it,
+  `https://jsonschemars.com/diagnostics/jsrs04015-min-length`. Rejected: putting the code in every
+  `Display`, which would put it twice in messages that nest another error's.
+- **The registry's severity is the usual one.** A few diagnostics are reported at either severity (a
+  `cfg_attr` that hides a derive is an error for the root type and a warning elsewhere); `label_as`
+  takes the severity the caller reports.
+- **Validation costs nothing more.** A `ValidationError`'s entry is chosen when it is asked for, from its
+  kind and, for kinds two keywords share (`contains` and `minContains`, `anyOf` and `oneOf`), the last
+  segment of its keyword location. A `false` subschema is named for the keyword it sits under, read
+  from the keyword location from the root (`items`, `prefix-items`, `additional-items`,
+  `unevaluated-items`, `properties`, `pattern-properties`, `dependent-schemas`); the root and other
+  keywords keep `false-schema`. Validation stores nothing new and looks nothing up. Output units
+  carry optional `code` and `name` fields, filled only for error units.
+- **The CLI labels every stderr line** and ends with `For more information about <CODE>, see <url>`
+  once per code it showed, on success or failure, as rustc does. clap's own errors are `usage`. `lint`
+  findings drop their `[rule]` suffix in text output, since the label names the rule; `--output json`
+  keeps `rule` and adds `code` and `name`. A problem with the schema under `validate` reads
+  `error[CODE] name: schema: <message>`.
+- **The playground** shows each problem's code and name before its message, linked to its page; its
+  report JSON carries `code` and `name`.
+- **Not yet covered:** the proc-macro's compile errors and the reverse reader's `syn` errors are
+  `syn::Error`s, which the macro crate cannot map without a dependency on the registry.
+
 ### Website
 
 jsonschemars.com is `json_schema_rs_website`, a webserver-base server, and `json_schema_rs_playground`, the

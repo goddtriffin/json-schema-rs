@@ -767,3 +767,21 @@ fn malformed_schema_with_a_bom_is_located_where_the_editor_shows_it() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn each_problem_of_a_list_has_its_own_code() {
+    let schema: &str = r##"{"$defs":{"a":{"$id":"https://example.com/x"},"b":{"$id":"https://example.com/x"}},"$ref":"#/nope"}"##;
+    let report: CodegenReport = generate(&request(
+        &[("schema.json", schema)],
+        CodegenSettings::default(),
+    ));
+    let expected: Vec<(String, String)> = vec![
+        ("JSRS06011".to_string(), "duplicate-id".to_string()),
+        ("JSRS06014".to_string(), "ref-target-not-schema".to_string()),
+    ];
+    let actual: Vec<(String, String)> = problems(&report)
+        .into_iter()
+        .map(|problem: Problem| (problem.code, problem.name))
+        .collect();
+    assert_eq!(expected, actual);
+}

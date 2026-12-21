@@ -1,12 +1,14 @@
 //! `jsonschemars generate`. The output layout and its reasons: DESIGN.md, *Entry points*.
 
+use super::CliFailure;
 use super::retrieval::{CliRetriever, RefRetrieval};
-use super::stderr::write_stderr_line;
+use super::stderr::Problem;
 use super::utils::{
     collect_schema_entries, display_schema_path, print_dialect_warnings, read_schema_from_path,
     write_mod_rs_files,
 };
 use clap::ArgMatches;
+use json_schema_rs::diagnostics;
 use json_schema_rs::skip_bom;
 use json_schema_rs::{
     CodeGenInput, CodeGenSettings, CodeGenSettingsBuilder, CrateSpec, DedupeMode, Discriminators,
@@ -19,26 +21,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn run_generate(
-    lang: &str,
     inputs: &[PathBuf],
     output_dir: &Path,
     schema_settings: &JsonSchemaSettings,
     code_gen_settings: &CodeGenSettings,
     retrieval: &RefRetrieval,
-) -> Result<(), String> {
-    if !lang.eq_ignore_ascii_case("rust") {
-        return Err(format!(
-            "unsupported language: {lang}; supported: rust, json-schema"
-        ));
-    }
+) -> Result<(), CliFailure> {
     if inputs.is_empty() {
-        return Err(
-            "at least one INPUT (file, directory, or \"-\" for stdin) is required".to_string(),
-        );
+        return Err(CliFailure::new(
+            diagnostics::USAGE,
+            "at least one INPUT (file, directory, or \"-\" for stdin) is required",
+        ));
     }
     let entries = collect_schema_entries(inputs)?;
     if entries.is_empty() {
-        return Err("no JSON Schema files found (look for .json in directories)".to_string());
+        return Err(CliFailure::new(
+            diagnostics::NO_SCHEMA_FILES,
+            "no JSON Schema files found (look for .json in directories)",
+        ));
     }
 
     // Every input is read before failing (DESIGN.md, *Entry points*).
@@ -48,12 +48,10 @@ pub(crate) fn run_generate(
     for (input_path, output_relative) in &entries {
         match read_schema_from_path(input_path, schema_settings) {
             Ok(schema) => successful.push((schema, output_relative.clone())),
-            Err(e) => {
-                for line in e.lines() {
-                    write_stderr_line(format_args!(
-                        "error: {}: {line}",
-                        display_schema_path(input_path)
-                    ));
+            Err(problems) => {
+                let prefix: String = format!("{}: ", display_schema_path(input_path));
+                for problem in &problems {
+                    problem.write_error(&prefix);
                 }
                 had_errors = true;
             }
@@ -61,8 +59,9 @@ pub(crate) fn run_generate(
     }
     if had_errors {
         let count = entries.len() - successful.len();
-        return Err(format!(
-            "schema ingestion failed with {count} error(s); no output written"
+        return Err(CliFailure::new(
+            diagnostics::INPUT_FAILED,
+            format!("schema ingestion failed with {count} error(s); no output written"),
         ));
     }
 
@@ -86,7 +85,15 @@ pub(crate) fn run_generate(
             None => input.schema(schema),
         };
     }
-    let output = generate_rust(input, code_gen_settings).map_err(|e| e.to_string())?;
+    // Each problem of a list gets its own line and code; the last is the failure's.
+    let output = generate_rust(input, code_gen_settings).map_err(|e| {
+        let mut problems: Vec<Problem> = Problem::all(&e);
+        let last: Problem = problems.pop().expect("an error has a problem");
+        for problem in &problems {
+            problem.write_error("");
+        }
+        last
+    })?;
     assert_eq!(
         output.per_schema.len(),
         output_relatives.len(),
@@ -94,27 +101,11 @@ pub(crate) fn run_generate(
     );
 
     for (output_relative, bytes) in output_relatives.iter().zip(output.per_schema.iter()) {
-        let out_path = output_dir.join(output_relative);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create output dir {}: {e}", parent.display()))?;
-        }
-        let mut f = fs::File::create(&out_path)
-            .map_err(|e| format!("failed to create {}: {e}", out_path.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        f.flush()
-            .map_err(|e| format!("failed to flush {}: {e}", out_path.display()))?;
+        write_file(&output_dir.join(output_relative), bytes)?;
     }
 
     let mod_relatives: Vec<PathBuf> = if let Some(shared_bytes) = &output.shared {
-        let shared_path = output_dir.join("shared.rs");
-        let mut f = fs::File::create(&shared_path)
-            .map_err(|e| format!("failed to create {}: {e}", shared_path.display()))?;
-        f.write_all(shared_bytes)
-            .map_err(|e| format!("failed to write {}: {e}", shared_path.display()))?;
-        f.flush()
-            .map_err(|e| format!("failed to flush {}: {e}", shared_path.display()))?;
+        write_file(&output_dir.join("shared.rs"), shared_bytes)?;
         let mut all_files = vec![PathBuf::from("shared.rs")];
         all_files.extend(output_relatives.iter().cloned());
         all_files
@@ -128,6 +119,22 @@ pub(crate) fn run_generate(
         code_gen_settings.header.as_deref(),
     )?;
     Ok(())
+}
+
+/// Writes a generated file, creating its directory.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+    let fail = |action: &str, shown: &Path, e: std::io::Error| {
+        Problem::new(
+            diagnostics::CODEGEN_WRITE_FAILED,
+            format!("failed to {action} {}: {e}", shown.display()),
+        )
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| fail("create output dir", parent, e))?;
+    }
+    let mut f = fs::File::create(path).map_err(|e| fail("create", path, e))?;
+    f.write_all(bytes).map_err(|e| fail("write", path, e))?;
+    f.flush().map_err(|e| fail("flush", path, e))
 }
 
 /// The patches of a `--cgs-patch` file: a JSON object of type names to objects with

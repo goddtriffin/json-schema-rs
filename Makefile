@@ -18,7 +18,8 @@ help: # Prints out help
 	@echo
 
 .PHONY: lint
-lint: ## formats the code with cargo fmt (the workspace and the isolated benchmark workspace) and the website's TypeScript with deno
+lint: ## checks the diagnostics ledger is append only, and formats the code with cargo fmt (the workspace and the isolated benchmark workspace) and the website's TypeScript with deno
+	./scripts/check_diagnostics_ledger.sh
 	cargo fmt
 	cargo fmt --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt static/script/ && deno lint static/script/
@@ -41,6 +42,7 @@ DERIVE_TESTS := $(patsubst json_schema_rs_macro/tests/%.rs,--test %,$(filter-out
 .PHONY: test
 test: website ## builds the website, checks formatting, runs clippy and the tests in three builds (default features; every feature but arbitrary-precision; all features) and the library and derives without codegen, type-checks, lints and tests the website's TypeScript, and lints the isolated benchmark workspace and tests its adapters and model generator
 	./scripts/check_workflows.sh
+	./scripts/check_diagnostics_ledger.sh
 	cargo fmt --check
 	cargo fmt --check --manifest-path $(BENCHMARK_ISOLATED)
 	cd $(WEB) && deno fmt --check static/script/ && deno lint static/script/ && deno check static/script/ && deno test static/script/

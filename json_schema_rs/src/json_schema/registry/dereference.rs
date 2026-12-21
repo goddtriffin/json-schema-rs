@@ -587,6 +587,16 @@ fn outermost_first(chain: &[(Scope, Option<usize>)], mut entry: Option<usize>) -
     scopes
 }
 
+impl crate::diagnostics::HasDiagnostic for DereferenceError {
+    fn diagnostic(&self) -> &'static crate::diagnostics::Diagnostic {
+        match self {
+            DereferenceError::MixedDialects { .. } => crate::diagnostics::MIXED_DIALECTS,
+            DereferenceError::UnknownRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
+            DereferenceError::Serialize(_) => crate::diagnostics::SCHEMA_SERIALIZE_FAILED,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DereferenceError;
