@@ -4765,14 +4765,14 @@ fn cli_generate_metaschema_check_rejects_a_nonconforming_schema() {
 #[test]
 fn cli_validate_pre_draft4_schema_warns() {
     let (path, actual): (String, (i32, String)) = run_cli_validate(
-        r#"{"$schema":"http://json-schema.org/draft-03/schema#","type":"string"}"#,
+        r#"{"$schema":"http://json-schema.org/draft-02/hyper-schema#","type":"string"}"#,
         r#""ok""#,
         &[],
     );
     let expected: (i32, String) = (
         0,
         format!(
-            "warning: {path}: Draft03 has no rule set of its own; using JSON Schema Draft 4 rules\n"
+            "warning: {path}: Draft02 has no rule set of its own; using JSON Schema Draft 4 rules\n"
         ),
     );
     assert_eq!(expected, actual);

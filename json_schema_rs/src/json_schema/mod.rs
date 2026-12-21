@@ -2,6 +2,7 @@
 
 mod depth;
 pub mod dialect;
+mod draft3;
 pub mod error;
 #[expect(clippy::module_inception)]
 pub mod json_schema;
