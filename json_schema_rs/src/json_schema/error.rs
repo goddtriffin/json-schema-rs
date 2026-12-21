@@ -38,6 +38,20 @@ pub enum JsonSchemaParseError {
         /// What the dialect allows.
         expected: &'static str,
     },
+    /// A keyword of a draft without boolean schemas (draft 4 and earlier) holds a boolean
+    /// subschema, e.g. `"properties": {"a": true}`, and
+    /// [`lenient_booleans`](crate::JsonSchemaSettings::lenient_booleans) is off. Its message
+    /// names that setting.
+    BooleanSubschema {
+        /// The keyword.
+        keyword: String,
+        /// JSON Pointer to the schema object that has the keyword (the root is the empty pointer).
+        path: JsonPointer,
+        /// The value as written.
+        value: serde_json::Value,
+        /// What the dialect allows.
+        expected: &'static str,
+    },
     /// I/O error when reading from a reader or file.
     Io(std::io::Error),
     /// `$schema` is not a recognised metaschema URI and
@@ -225,6 +239,17 @@ impl fmt::Display for JsonSchemaParseError {
                 "invalid \"{keyword}\" value {value} at {}: expected {expected}",
                 path.display_root_or_path()
             ),
+            JsonSchemaParseError::BooleanSubschema {
+                keyword,
+                path,
+                value,
+                expected,
+            } => write!(
+                f,
+                "invalid \"{keyword}\" value {value} at {}: expected {expected}; boolean schemas came in draft 6: {} to read true as {{}} and false as {{\"not\": {{}}}}",
+                path.display_root_or_path(),
+                crate::diagnostics::LENIENT_BOOLEANS_FIX
+            ),
             JsonSchemaParseError::Io(e) => write!(f, "io error: {e}"),
             JsonSchemaParseError::UnknownSchemaUri { uri } => {
                 write!(f, "unknown $schema \"{uri}\"")
@@ -248,6 +273,7 @@ impl std::error::Error for JsonSchemaParseError {
             JsonSchemaParseError::Serde(e) => Some(e),
             JsonSchemaParseError::UnknownField { .. }
             | JsonSchemaParseError::InvalidKeywordValue { .. }
+            | JsonSchemaParseError::BooleanSubschema { .. }
             | JsonSchemaParseError::UnknownSchemaUri { .. }
             | JsonSchemaParseError::DepthLimitExceeded { .. }
             | JsonSchemaParseError::OpenApi(_) => None,
@@ -297,6 +323,7 @@ impl crate::diagnostics::HasDiagnostic for JsonSchemaParseError {
             JsonSchemaParseError::InvalidKeywordValue { .. } => {
                 crate::diagnostics::INVALID_KEYWORD_VALUE
             }
+            JsonSchemaParseError::BooleanSubschema { .. } => crate::diagnostics::BOOLEAN_SUBSCHEMA,
             JsonSchemaParseError::Io(_) => crate::diagnostics::READ_FAILED,
             JsonSchemaParseError::UnknownSchemaUri { .. } => crate::diagnostics::UNKNOWN_SCHEMA_URI,
             JsonSchemaParseError::Metaschema(_) => crate::diagnostics::METASCHEMA_VIOLATION,

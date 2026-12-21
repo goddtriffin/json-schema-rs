@@ -172,7 +172,7 @@ fn load_schemas(
                 for parse_error in parse_errors {
                     push_error(
                         &mut errors,
-                        syn::Error::new(lit.span(), parse_error.to_string()),
+                        syn::Error::new(lit.span(), message(&parse_error)),
                     );
                 }
             }
@@ -232,9 +232,12 @@ pub(crate) fn json_schema_to_rust_impl(
     }
     let backend = json_schema_rs::RustBackend;
     let output: json_schema_rs::GenerateRustOutput =
-        backend
-            .generate(&input, &settings.code_gen)
-            .map_err(|e| syn::Error::new(Span::call_site(), format!("codegen failed: {e}")))?;
+        backend.generate(&input, &settings.code_gen).map_err(|e| {
+            syn::Error::new(
+                Span::call_site(),
+                format!("codegen failed: {}", message(&e)),
+            )
+        })?;
 
     drop(input);
     let manifest_root: PathBuf = Path::new(&manifest_dir)
@@ -288,6 +291,16 @@ pub(crate) fn json_schema_to_rust_impl(
         #(const _: &[u8] = include_bytes!(#tracked);)*
         #(#modules)*
     })
+}
+
+/// `error`'s message, a lenient setting's fix in the macro's words (the setting to add) in place
+/// of the library's (DESIGN.md, *Lenient `$ref` spelling*).
+fn message(error: &impl std::fmt::Display) -> String {
+    json_schema_rs::diagnostics::spell_fixes(
+        &error.to_string(),
+        "add `lenient_refs = true`",
+        "add `lenient_booleans = true`",
+    )
 }
 
 #[cfg(test)]
@@ -354,6 +367,52 @@ mod tests {
             vec![(r#"unknown keyword "colour" at root"#.to_string(), 1, 0)];
         let actual: Vec<(String, usize, usize)> = expansion_errors(
             r##"r#"{"type":"string","colour":"blue"}"#, disallow_unknown_fields = true"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_with_angle_brackets_names_the_lenient_refs_setting() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "codegen failed: schema at index 0: $ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; add `lenient_refs = true` to read it as \"#/$defs/A%3CB%3E\""
+                .to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r###"r##"{"$defs":{"A<B>":{"type":"string"}},"$ref":"#/$defs/A<B>"}"##"###,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_expands_ref_with_angle_brackets() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r###"r##"{"$defs":{"A<B>":{"type":"string"}},"$ref":"#/$defs/A<B>"}"##, lenient_refs = true"###,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_boolean_subschema_names_the_lenient_booleans_setting() {
+        let expected: Vec<(String, usize, usize)> = vec![(
+            "invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: add `lenient_booleans = true` to read true as {} and false as {\"not\": {}}"
+                .to_string(),
+            1,
+            0,
+        )];
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":true}}"#"##,
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_booleans_expands_draft4_boolean_subschema() {
+        let expected: Vec<(String, usize, usize)> = Vec::new();
+        let actual: Vec<(String, usize, usize)> = expansion_errors(
+            r##"r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":true}}"#, lenient_booleans = true"##,
         );
         assert_eq!(expected, actual);
     }
@@ -526,7 +585,7 @@ mod tests {
                  `unknown_properties`, `unique_items`, `map_type`, `flatten_single_entry_combinators`, \
                  `self_validating`, `constrained_newtypes`, `builders`, `string_enum_impls`, `schema_defaults`, `format_types`, `discriminators`, `read_write_only`, `extra_derives`, `extra_attrs`, \
                  `patch`, `convert`, `replace`, `crates`, `unknown_crates`, `root_name`, `visibility`, `crate_path`, `macro_crate_path`, `disallow_unknown_fields`, \
-                 `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
+                 `lenient_refs`, `lenient_booleans`, `forced_spec_version`, `default_spec_version`, `format_mode`, `content_mode`, `unknown_formats`, \
                  `integer_semantics`, `exclusive_bounds`, `ref_siblings`, `unknown_schema_uri`, `metaschema_check`, `input_format`, `openapi_schema`, `openapi_nullable_ref` or `openapi_operation_schemas`"
                     .to_string(),
                 1,

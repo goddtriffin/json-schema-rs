@@ -389,6 +389,19 @@ Rust, every error type implements
 and [`json_schema_rs::diagnostics::ALL`](https://docs.rs/json-schema-rs/latest/json_schema_rs/diagnostics/constant.ALL.html)
 lists the registry.
 
+Two opt-in leniencies read schemas other generators accept, on every front end (library
+`JsonSchemaSettings`, CLI `--jss-*`, the `json_schema_to_rust!` setting, Settings in the validator and codegen
+playgrounds):
+
+| Setting | CLI | Reads |
+|---|---|---|
+| `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
+| `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}` |
+
+Without them such a schema is an error that names the setting. A `$ref` spelled another non-standard way
+(`#definitions/x`, `a.json#/`, `#/a//b`) is always an error, with "did you mean …?" and the standard
+spelling.
+
 `jsonschemars <command> --help` lists every option. Every file or directory argument also takes a
 `file:` URI of an absolute path (`file:///home/me/my%20schema.json`, `file:///C:/schemas/a.json`).
 

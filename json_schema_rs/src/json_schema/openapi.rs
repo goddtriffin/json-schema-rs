@@ -3,7 +3,7 @@
 
 use super::dialect::{Dialect, IntegerSemantics, SubschemaPosition};
 use super::error::{JsonSchemaParseError, JsonSchemaParseErrors, OpenApiError};
-use super::registry::{Uri, is_schema_content, parse_uri, resolve_uri};
+use super::registry::{Uri, is_schema_content, parse_uri, resolve_ref, resolve_uri};
 use super::settings::{InputFormat, JsonSchemaSettings, NullableRef, OperationSchemas};
 use super::spec_version::SpecVersion;
 use crate::json_pointer::{JsonPointer, decode_token, fragment_to_pointer, push_uri_fragment};
@@ -196,6 +196,17 @@ impl Locations {
                 value,
                 expected,
             },
+            JsonSchemaParseError::BooleanSubschema {
+                keyword,
+                path,
+                value,
+                expected,
+            } => JsonSchemaParseError::BooleanSubschema {
+                keyword,
+                path: self.restore(&path),
+                value,
+                expected,
+            },
             JsonSchemaParseError::DepthLimitExceeded { limit, path } => {
                 JsonSchemaParseError::DepthLimitExceeded {
                     limit,
@@ -333,6 +344,7 @@ pub(crate) fn to_json_schema(
         document_uri,
         root: None,
         nullable_ref: settings.openapi_nullable_ref,
+        lenient_refs: settings.lenient_refs,
         null_components: BTreeSet::new(),
     };
     if rewrite.nullable_ref == NullableRef::AllowsNull {
@@ -447,12 +459,14 @@ pub(crate) struct LoadedOpenApi {
 /// they are, and the root gets the `$schema` of its Schema Object's draft ([`schema_dialect`]).
 /// Everywhere else in the document (parameters, responses, headers, paths), where the registry
 /// may still compile a schema it reaches, only a reference back into the root moves
-/// ([`Rewrite::root_references`]).
+/// ([`Rewrite::root_references`]). `lenient_refs` is how its references are read
+/// ([`JsonSchemaSettings::lenient_refs`]).
 pub(crate) fn convert_loaded(
     document: &mut Map<String, Value>,
     uri: &Uri,
     root_uri: &Uri,
     source: &OpenApiSource,
+    lenient_refs: bool,
 ) -> Result<LoadedOpenApi, OpenApiError> {
     let nullable_ref: NullableRef = source.nullable_ref;
     let schema_object: SchemaObject = SchemaObject::of(document)?;
@@ -468,6 +482,7 @@ pub(crate) fn convert_loaded(
             SchemaObject::Draft04 => nullable_ref,
             SchemaObject::Draft202012 => NullableRef::Ignored,
         },
+        lenient_refs,
         null_components: BTreeSet::new(),
     };
     match document.get_mut("components") {
@@ -1198,6 +1213,8 @@ struct Rewrite {
     /// ([`Rewrite::root_reference`]).
     root: Option<(Uri, Arc<Locations>)>,
     nullable_ref: NullableRef,
+    /// [`JsonSchemaSettings::lenient_refs`]: how a reference is read ([`resolve_ref`]).
+    lenient_refs: bool,
     /// Under [`NullableRef::AllowsNull`], the components that already allow `null`
     /// ([`Rewrite::null_components`]), so a nullable `$ref` to one is not wrapped again.
     null_components: BTreeSet<String>,
@@ -1561,7 +1578,7 @@ impl Rewrite {
         let (Some(document), Some(base)) = (&self.document_uri, base) else {
             return reference.to_string();
         };
-        let Ok(resolved) = resolve_uri(base, reference) else {
+        let Ok(resolved) = resolve_ref(base, reference, self.lenient_refs) else {
             return reference.to_string();
         };
         if resolved.strip_fragment().normalize() != document.strip_fragment().normalize() {
@@ -1682,7 +1699,7 @@ impl Rewrite {
     fn root_reference(&self, reference: &str, base: Option<&Uri>) -> Option<String> {
         let ((root_uri, locations), base) = (self.root.as_ref()?, base?);
         let (written, fragment) = reference.split_once('#')?;
-        let resolved: Uri = resolve_uri(base, reference).ok()?;
+        let resolved: Uri = resolve_ref(base, reference, self.lenient_refs).ok()?;
         if resolved.strip_fragment().normalize() != root_uri.strip_fragment().normalize() {
             return None;
         }
@@ -4408,7 +4425,7 @@ mod tests {
     ) -> Result<(Value, OpenApiKeywords), OpenApiError> {
         let uri: Uri = parse_uri("https://example.com/common.json").expect("uri");
         let root_uri: Uri = parse_uri("https://example.com/api.json").expect("uri");
-        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, &root_uri, source)?;
+        let loaded: LoadedOpenApi = convert_loaded(&mut map, &uri, &root_uri, source, false)?;
         Ok((Value::Object(map), loaded.keywords))
     }
 
@@ -4720,6 +4737,70 @@ mod tests {
                 .map(str::to_string)
                 .collect(),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_reference_to_the_documents_own_uri_reads_the_component() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings {
+            openapi_document_uri: Some("file:///api/my%20api.json".to_string()),
+            lenient_refs: true,
+            ..included()
+        };
+        let (definitions, _) = definitions_and_origins(
+            json!({
+                "openapi": "3.0.3",
+                "components": {
+                    "schemas": {
+                        "Own": {"type": "string"},
+                        "Pet": {"properties": {"own": {"$ref": "my api.json#/components/schemas/Own"}}},
+                    },
+                    "parameters": {"Limit": {"name": "limit", "in": "query", "schema": {"type": "integer"}}},
+                },
+                "paths": {"/pets": {"get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "my api.json#/components/parameters/Limit"}],
+                }}},
+            }),
+            "definitions",
+            &settings,
+        );
+        let expected: [Value; 2] = [
+            json!({"properties": {"own": {"$ref": "#/definitions/Own"}}}),
+            json!({"type": "integer"}),
+        ];
+        let actual: [Value; 2] = [
+            definitions["Pet"].clone(),
+            definitions["ListPetsQueryLimit"].clone(),
+        ];
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_reference_from_a_loaded_document_into_the_root_moves() {
+        let reference: Value = json!({"schema": {"$ref": "my api.json#/components/schemas/A<B>"}});
+        let mut document: Map<String, Value> = Map::new();
+        document.insert("openapi".to_string(), json!("3.1.0"));
+        document.insert(
+            "components".to_string(),
+            json!({"parameters": {"P": reference}}),
+        );
+        let mut schemas: Map<String, Value> = Map::new();
+        schemas.insert("A<B>".to_string(), json!({}));
+        let source: OpenApiSource = OpenApiSource {
+            locations: Arc::new(Locations::of_components("$defs", &schemas)),
+            nullable_ref: NullableRef::Ignored,
+        };
+        convert_loaded(
+            &mut document,
+            &parse_uri("https://example.com/common.json").expect("uri"),
+            &parse_uri("https://example.com/my%20api.json").expect("uri"),
+            &source,
+            true,
+        )
+        .expect("converts");
+        let expected: Value = json!({"$ref": "my api.json#/$defs/A%3CB%3E"});
+        let actual: Value = document["components"]["parameters"]["P"]["schema"].clone();
         assert_eq!(expected, actual);
     }
 }

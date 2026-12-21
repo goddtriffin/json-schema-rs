@@ -28,6 +28,8 @@ const summary: HTMLButtonElement = root.querySelector("#summary")!;
 const timing: HTMLElement = root.querySelector("#timing")!;
 const dialect: HTMLSelectElement = root.querySelector("#dialect")!;
 const force: HTMLInputElement = root.querySelector("#force-dialect")!;
+const lenientRefs: HTMLInputElement = root.querySelector("#lenient-refs")!;
+const lenientBooleans: HTMLInputElement = root.querySelector("#lenient-booleans")!;
 const rootField: HTMLElement = root.querySelector("#root-field")!;
 const rootSelect: HTMLSelectElement = root.querySelector("#root")!;
 const shareButton: HTMLButtonElement = root.querySelector("#share")!;
@@ -65,7 +67,13 @@ let state: Request = {
     name: root.querySelector<HTMLElement>("#instance-editor")!.dataset.name!,
     text: editors.instance.getText(),
   }],
-  settings: { dialect: dialect.value, force_dialect: force.checked, formats: formats() },
+  settings: {
+    dialect: dialect.value,
+    force_dialect: force.checked,
+    formats: formats(),
+    lenient_refs: lenientRefs.checked,
+    lenient_booleans: lenientBooleans.checked,
+  },
 };
 
 function docs(pane: Pane): Doc[] {
@@ -210,11 +218,19 @@ rootSelect.addEventListener("change", (): void => {
 
 function settingsChanged(): void {
   force.disabled = dialect.value === "auto";
-  state.settings = { dialect: dialect.value, force_dialect: force.checked && !force.disabled, formats: formats() };
+  state.settings = {
+    dialect: dialect.value,
+    force_dialect: force.checked && !force.disabled,
+    formats: formats(),
+    lenient_refs: lenientRefs.checked,
+    lenient_booleans: lenientBooleans.checked,
+  };
   send({ type: "set_settings", settings: state.settings });
 }
 dialect.addEventListener("change", settingsChanged);
 force.addEventListener("change", settingsChanged);
+lenientRefs.addEventListener("change", settingsChanged);
+lenientBooleans.addEventListener("change", settingsChanged);
 for (const radio of root.querySelectorAll("input[name=formats]")) radio.addEventListener("change", settingsChanged);
 force.disabled = dialect.value === "auto";
 
@@ -248,6 +264,8 @@ function load(request: Request): void {
   state = request;
   dialect.value = request.settings.dialect;
   force.checked = request.settings.force_dialect;
+  lenientRefs.checked = request.settings.lenient_refs;
+  lenientBooleans.checked = request.settings.lenient_booleans;
   force.disabled = dialect.value === "auto";
   for (const radio of formatRadios) radio.checked = radio.value === request.settings.formats;
   for (const pane of PANES) show(pane, 0);

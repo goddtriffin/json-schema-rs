@@ -1749,7 +1749,7 @@ pub(crate) fn parse_loaded_openapi(
         return Err(JsonSchemaParseError::OpenApi(OpenApiError::MissingVersion).into());
     };
     let loaded: openapi::LoadedOpenApi =
-        openapi::convert_loaded(&mut document, uri, root_uri, source)
+        openapi::convert_loaded(&mut document, uri, root_uri, source, settings.lenient_refs)
             .map_err(JsonSchemaParseError::OpenApi)?;
     let mut settings: JsonSchemaSettings = settings.clone();
     if loaded.oas30 && settings.integer_semantics.is_none() {
@@ -2448,7 +2448,11 @@ fn check_model(
                     normalize_typed_bounds(schema);
                 }
                 if !frame.dialect.boolean_schemas() {
-                    check_typed_booleans(schema, frame, at, &steps, &mut errors);
+                    if settings.lenient_booleans {
+                        rewrite_typed_booleans(schema, frame);
+                    } else {
+                        check_typed_booleans(schema, frame, at, &steps, &mut errors);
+                    }
                 }
                 let visits = |child: &JsonSchema| marks.is_none_or(|marks| marks.visits(child));
                 let JsonSchema {
@@ -2525,6 +2529,7 @@ fn check_model(
                 check_entries(
                     extensions.iter_mut(),
                     frame,
+                    settings.lenient_booleans,
                     at,
                     &mut steps,
                     &mut stack,
@@ -2547,6 +2552,7 @@ fn check_model(
                 check_entries(
                     map.iter_mut(),
                     frame,
+                    settings.lenient_booleans,
                     at,
                     &mut steps,
                     &mut stack,
@@ -2755,10 +2761,12 @@ fn push_step<'a>(
 
 /// Reports each of `entries` (a schema object's keys and values) whose value does not have the
 /// shape `frame` gives its keyword, and queues the raw subschemas under them, by `frame`'s
-/// keyword table.
+/// keyword table. With `lenient_booleans`, a boolean subschema where the draft takes only
+/// objects is rewritten first (see [`boolean_as_object`]).
 fn check_entries<'a>(
     entries: impl Iterator<Item = (&'a String, &'a mut Value)>,
     frame: Frame,
+    lenient_booleans: bool,
     at: Option<usize>,
     steps: &mut Vec<PathStep<'a>>,
     stack: &mut Vec<ModelNode<'a>>,
@@ -2769,6 +2777,12 @@ fn check_entries<'a>(
             continue;
         };
         let boolean_schemas: bool = keyword_value::takes_boolean_schemas(key, frame.dialect);
+        if lenient_booleans
+            && !boolean_schemas
+            && let Some(position) = keyword.subschemas
+        {
+            rewrite_raw_booleans(position, child);
+        }
         if let Some(shape) =
             keyword_value::checked_shape(keyword, frame.dialect, frame.vocabularies_known)
             && !shape.fits_in(child, boolean_schemas)
@@ -2777,11 +2791,24 @@ fn check_entries<'a>(
             // standalone schema without `$schema` before it knows the draft it writes.
             && !(key == "items" && child.is_array())
         {
-            errors.push(JsonSchemaParseError::InvalidKeywordValue {
-                keyword: key.clone(),
-                path: path_to(steps, at),
-                value: child.clone(),
-                expected: shape.expected_in(boolean_schemas),
+            let (keyword, path, value): (String, JsonPointer, Value) =
+                (key.clone(), path_to(steps, at), child.clone());
+            let expected: &'static str = shape.expected_in(boolean_schemas);
+            // Only its boolean subschemas keep it from fitting: name the setting that reads them.
+            errors.push(if shape.fits_in(child, true) {
+                JsonSchemaParseError::BooleanSubschema {
+                    keyword,
+                    path,
+                    value,
+                    expected,
+                }
+            } else {
+                JsonSchemaParseError::InvalidKeywordValue {
+                    keyword,
+                    path,
+                    value,
+                    expected,
+                }
             });
         }
         let Some(position) = keyword.subschemas else {
@@ -2865,12 +2892,92 @@ fn check_typed_booleans(
             _ => serde_json::to_value(&schema.one_of),
         }
         .unwrap_or(Value::Null);
-        errors.push(JsonSchemaParseError::InvalidKeywordValue {
+        errors.push(JsonSchemaParseError::BooleanSubschema {
             keyword: keyword.to_string(),
             path: path_to(steps, at),
             value,
             expected: shape.expected_in(false),
         });
+    }
+}
+
+/// The schema object a boolean subschema means, for a draft without boolean schemas read with
+/// [`JsonSchemaSettings::lenient_booleans`]: `true` as `{}`, `false` as `{"not": {}}`.
+fn boolean_as_object(value: bool) -> JsonSchema {
+    let mut schema: JsonSchema = JsonSchema::default();
+    if !value {
+        schema
+            .extensions
+            .insert("not".to_string(), Value::Object(serde_json::Map::new()));
+    }
+    schema
+}
+
+/// [`boolean_as_object`] as a raw value.
+fn boolean_as_value(value: bool) -> Value {
+    if value {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::json!({"not": {}})
+    }
+}
+
+/// Rewrites each boolean subschema in a typed field of `schema` (read in `frame`, a draft
+/// without boolean schemas) that [`check_typed_booleans`] would report into the schema object
+/// it means ([`boolean_as_object`]).
+fn rewrite_typed_booleans(schema: &mut JsonSchema, frame: Frame) {
+    let defines = |index: u8, keyword: &str| {
+        frame.defines(index)
+            && frame.dialect.keyword(keyword).is_some_and(|defined| {
+                keyword_value::checked_shape(defined, frame.dialect, frame.vocabularies_known)
+                    .is_some()
+            })
+    };
+    let rewrite = |child: &mut Schema| {
+        if let Schema::Bool(value) = *child {
+            *child = Schema::Object(Box::new(boolean_as_object(value)));
+        }
+    };
+    for (index, keyword, map) in [
+        (DEFS, "$defs", schema.defs.as_mut()),
+        (DEFINITIONS, "definitions", schema.definitions.as_mut()),
+        (PROPERTIES, "properties", Some(&mut schema.properties)),
+    ] {
+        if let Some(map) = map.filter(|_| defines(index, keyword)) {
+            map.values_mut().for_each(rewrite);
+        }
+    }
+    if let Some(items) = schema.items.as_mut().filter(|_| defines(ITEMS, "items")) {
+        rewrite(items);
+    }
+    for (index, keyword, list) in [
+        (ALL_OF, "allOf", schema.all_of.as_mut()),
+        (ANY_OF, "anyOf", schema.any_of.as_mut()),
+        (ONE_OF, "oneOf", schema.one_of.as_mut()),
+    ] {
+        if let Some(list) = list.filter(|_| defines(index, keyword)) {
+            list.iter_mut().for_each(rewrite);
+        }
+    }
+}
+
+/// Rewrites each boolean subschema in `value`, the raw value of a keyword whose subschemas sit at
+/// `position`, into the schema object it means ([`boolean_as_value`]).
+fn rewrite_raw_booleans(position: SubschemaPosition, value: &mut Value) {
+    let rewrite = |child: &mut Value| {
+        if let Value::Bool(b) = *child {
+            *child = boolean_as_value(b);
+        }
+    };
+    match (position, value) {
+        (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+            items.iter_mut().for_each(rewrite);
+        }
+        (SubschemaPosition::Map, Value::Object(entries)) => {
+            entries.values_mut().for_each(rewrite);
+        }
+        (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => rewrite(child),
+        (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
     }
 }
 
@@ -7014,14 +7121,14 @@ mod tests {
     fn draft4_refuses_boolean_schemas_outside_additional_properties() {
         let expected: Vec<Result<(), Vec<String>>> = vec![
             Err(vec![
-                "invalid \"not\" value true at root: expected a schema (an object)".to_string(),
+                "invalid \"not\" value true at root: expected a schema (an object); boolean schemas came in draft 6: set JsonSchemaSettings::lenient_booleans to read true as {} and false as {\"not\": {}}".to_string(),
             ]),
             Err(vec![
-                "invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects)"
+                "invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: set JsonSchemaSettings::lenient_booleans to read true as {} and false as {\"not\": {}}"
                     .to_string(),
             ]),
             Err(vec![
-                "invalid \"allOf\" value [{},false] at /properties/a: expected an array of schemas (objects)"
+                "invalid \"allOf\" value [{},false] at /properties/a: expected an array of schemas (objects); boolean schemas came in draft 6: set JsonSchemaSettings::lenient_booleans to read true as {} and false as {\"not\": {}}"
                     .to_string(),
             ]),
             Ok(()),
@@ -7037,6 +7144,59 @@ mod tests {
         .iter()
         .map(|json| error_messages(json, &JsonSchemaSettings::default()))
         .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_booleans_reads_draft4_boolean_subschemas_as_objects() {
+        let settings: JsonSchemaSettings =
+            JsonSchemaSettings::builder().lenient_booleans(true).build();
+        let schema: Schema = Schema::new_from_serde_value(
+            &serde_json::json!({
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {"a": true, "b": {"allOf": [{}, false]}},
+                "not": false
+            }),
+            &settings,
+        )
+        .expect("lenient parse");
+        let expected: serde_json::Value = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "properties": {"a": {}, "b": {"allOf": [{}, {"not": {}}]}},
+            "not": {"not": {}}
+        });
+        let actual: serde_json::Value = serde_json::to_value(&schema).expect("serialize");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_booleans_records_the_setting_on_the_root() {
+        let settings: JsonSchemaSettings =
+            JsonSchemaSettings::builder().lenient_booleans(true).build();
+        let schema: JsonSchema = Schema::new_from_serde_value(
+            &serde_json::json!({"$schema": "http://json-schema.org/draft-04/schema#", "not": true}),
+            &settings,
+        )
+        .expect("lenient parse")
+        .into_object()
+        .expect("schema object");
+        let expected: Option<bool> = Some(true);
+        let actual: Option<bool> = schema.dialect_settings.map(|d| d.lenient_booleans);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn draft4_boolean_subschema_reports_boolean_subschema_diagnostic() {
+        let errors: JsonSchemaParseErrors = Schema::new_from_serde_value(
+            &serde_json::json!({"$schema": "http://json-schema.org/draft-04/schema#", "not": true}),
+            &JsonSchemaSettings::default(),
+        )
+        .expect_err("draft 4 refuses it");
+        let expected: Vec<&str> = vec!["JSRS01026"];
+        let actual: Vec<&str> = errors
+            .iter()
+            .map(|e| crate::diagnostics::HasDiagnostic::diagnostic(e).code)
+            .collect();
         assert_eq!(expected, actual);
     }
 

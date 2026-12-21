@@ -29,7 +29,13 @@ Deno.test("a request the page made is read unchanged", (): void => {
     schemas: [{ name: "s.json", text: "{}" }],
     root: "s.json",
     instances: [{ name: "i.json", text: "1" }],
-    settings: { dialect: "draft-07", force_dialect: true, formats: "assert" },
+    settings: {
+      dialect: "draft-07",
+      force_dialect: true,
+      formats: "assert",
+      lenient_refs: true,
+      lenient_booleans: true,
+    },
   };
   assertEquals(readRequest(request, CHOICES), request);
 });
@@ -39,14 +45,29 @@ Deno.test("unknown dialect and formats become the defaults", (): void => {
     withSettings({ dialect: "draft-99", force_dialect: true, formats: '"]x' }),
     CHOICES,
   );
-  assertEquals(read?.settings, { dialect: "auto", force_dialect: false, formats: "draft" });
+  assertEquals(read?.settings, {
+    dialect: "auto",
+    force_dialect: false,
+    formats: "draft",
+    lenient_refs: false,
+    lenient_booleans: false,
+  });
 });
 
 Deno.test("settings of the wrong type become the defaults", (): void => {
-  const expected: unknown = { dialect: "auto", force_dialect: false, formats: "draft" };
+  const expected: unknown = {
+    dialect: "auto",
+    force_dialect: false,
+    formats: "draft",
+    lenient_refs: false,
+    lenient_booleans: false,
+  };
   assertEquals(
     [
-      readRequest(withSettings({ dialect: 7, force_dialect: "yes", formats: null }), CHOICES)?.settings,
+      readRequest(
+        withSettings({ dialect: 7, force_dialect: "yes", formats: null, lenient_refs: "yes", lenient_booleans: 1 }),
+        CHOICES,
+      )?.settings,
       readRequest(withSettings("draft-07"), CHOICES)?.settings,
       readRequest(withSettings(null), CHOICES)?.settings,
       readRequest(withSettings(undefined), CHOICES)?.settings,
@@ -86,6 +107,11 @@ Deno.test("documents keep only their name and text, and a root that is not a nam
   assertEquals([read?.schemas, read?.root], [[{ name: "s.json", text: "{}" }], null]);
 });
 
+Deno.test("a request shared from the home page's demo is not a demo in the full playground", (): void => {
+  const read: Request | null = readRequest({ schemas: [], instances: [], demo: true }, CHOICES);
+  assertEquals(read !== null && "demo" in read, false);
+});
+
 const DIALECTS: readonly string[] = CHOICES.dialects;
 
 /** The page's rendered settings; unlike the library's defaults, so a test sees where a value came from. */
@@ -95,6 +121,8 @@ const RENDERED: CodegenSettings = {
   constrained_newtypes: true,
   builders: true,
   schema_defaults: false,
+  lenient_refs: false,
+  lenient_booleans: true,
 };
 
 Deno.test("a codegen request the page made is read unchanged", (): void => {
@@ -107,6 +135,8 @@ Deno.test("a codegen request the page made is read unchanged", (): void => {
       constrained_newtypes: false,
       builders: true,
       schema_defaults: true,
+      lenient_refs: true,
+      lenient_booleans: false,
     },
   };
   assertEquals(readCodegenRequest(request, DIALECTS, RENDERED), request);
@@ -114,7 +144,7 @@ Deno.test("a codegen request the page made is read unchanged", (): void => {
 
 Deno.test("a codegen request's unreadable settings become the page's rendered settings", (): void => {
   const read: CodegenRequest | null = readCodegenRequest(
-    { schemas: [{ name: "s.json", text: "{}" }], settings: { dialect: "draft-99", builders: "yes" } },
+    { schemas: [{ name: "s.json", text: "{}" }], settings: { dialect: "draft-99", builders: "yes", lenient_refs: 1 } },
     DIALECTS,
     RENDERED,
   );

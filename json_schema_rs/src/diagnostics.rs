@@ -235,6 +235,31 @@ pub trait HasDiagnostic {
     }
 }
 
+/// The words a message uses for the fix [`JsonSchemaSettings::lenient_refs`] would make
+/// ([`REF_NEEDS_ENCODING`]). A front end with its own spelling of the setting (a CLI flag, a
+/// macro attribute, a playground toggle) replaces them with [`spell_fixes`].
+///
+/// [`JsonSchemaSettings::lenient_refs`]: crate::JsonSchemaSettings::lenient_refs
+pub const LENIENT_REFS_FIX: &str = "set JsonSchemaSettings::lenient_refs";
+
+/// The words a message uses for the fix [`JsonSchemaSettings::lenient_booleans`] would make
+/// ([`BOOLEAN_SUBSCHEMA`]); see [`LENIENT_REFS_FIX`].
+///
+/// [`JsonSchemaSettings::lenient_booleans`]: crate::JsonSchemaSettings::lenient_booleans
+pub const LENIENT_BOOLEANS_FIX: &str = "set JsonSchemaSettings::lenient_booleans";
+
+/// `message` with the library's words for the lenient settings' fixes ([`LENIENT_REFS_FIX`],
+/// [`LENIENT_BOOLEANS_FIX`]) replaced by a front end's: `"rerun with --jss-lenient-refs"`.
+#[must_use]
+pub fn spell_fixes(message: &str, lenient_refs: &str, lenient_booleans: &str) -> String {
+    if !message.contains("set JsonSchemaSettings::lenient_") {
+        return message.to_string();
+    }
+    message
+        .replace(LENIENT_REFS_FIX, lenient_refs)
+        .replace(LENIENT_BOOLEANS_FIX, lenient_booleans)
+}
+
 /// `problems` with `prefix` in front of each message.
 pub(crate) fn prefixed(
     prefix: &str,
@@ -389,6 +414,13 @@ registry! {
     OPENAPI_REFERENCE_CYCLE: "JSRS01025", "openapi-reference-cycle", Error, Active,
         "OpenAPI `$ref`s to parameters, responses, request bodies or path items form a cycle.",
         fix: "Break the cycle: at least one of the referenced objects must be written out rather than referenced.";
+    BOOLEAN_SUBSCHEMA: "JSRS01026", "boolean-subschema", Error, Active,
+        "A draft 4 (or earlier) schema holds a boolean subschema, which came in draft 6.",
+        fix: "Write `true` as `{}` and `false` as `{\"not\": {}}`, or turn on lenient booleans (`--jss-lenient-booleans`, `JsonSchemaSettings::lenient_booleans`, the macro's `lenient_booleans = true`) to read them that way.",
+        example: Example::Schema {
+            failing: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": true}}"#,
+            fixed: r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"name": {}}}"#,
+        };
 
     // 02 lint
     UNKNOWN_KEYWORD: "JSRS02001", "unknown-keyword", Warning, Active,
@@ -992,6 +1024,13 @@ registry! {
         fix: "Make every loop of references go through a keyword that steps into the instance, such as `properties` or `items`.";
     SCHEMA_SERIALIZE_FAILED: "JSRS06019", "schema-serialize-failed", Error, Active,
         "A transformed schema could not be serialized.";
+    REF_NEEDS_ENCODING: "JSRS06020", "ref-needs-encoding", Error, Active,
+        "A reference holds characters a URI may not hold, such as `<`, `>` or a space.",
+        fix: "Percent-encode them (`<` as `%3C`, `>` as `%3E`, a space as `%20`), or turn on lenient refs (`--jss-lenient-refs`, `JsonSchemaSettings::lenient_refs`, the macro's `lenient_refs = true`) to read them that way.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/$defs/List<Item>", "$defs": {"List<Item>": {"type": "array"}}}"##,
+            fixed: r##"{"$ref": "#/$defs/List%3CItem%3E", "$defs": {"List<Item>": {"type": "array"}}}"##,
+        };
 
     // 07 formats
     FORMAT: "JSRS07001", "format", Error, Active,

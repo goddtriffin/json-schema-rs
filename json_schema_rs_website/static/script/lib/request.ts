@@ -11,6 +11,8 @@ export interface Settings {
   dialect: string;
   force_dialect: boolean;
   formats: string;
+  lenient_refs: boolean;
+  lenient_booleans: boolean;
 }
 
 export interface Request {
@@ -18,6 +20,8 @@ export interface Request {
   root: string | null;
   instances: Doc[];
   settings: Settings;
+  /** Set by the home page's demo, which has no Settings panel: problems point to the full playground. */
+  demo?: true;
 }
 
 /** The choices the page offers: its dialect selector's and format radios' values. */
@@ -59,6 +63,8 @@ export function readRequest(value: unknown, choices: Choices): Request | null {
       dialect,
       force_dialect: settings.force_dialect === true && dialect !== DEFAULT_DIALECT,
       formats: oneOf(settings.formats, choices.formats, DEFAULT_FORMATS),
+      lenient_refs: settings.lenient_refs === true,
+      lenient_booleans: settings.lenient_booleans === true,
     },
   };
 }
@@ -70,6 +76,8 @@ export interface CodegenSettings {
   constrained_newtypes: boolean;
   builders: boolean;
   schema_defaults: boolean;
+  lenient_refs: boolean;
+  lenient_booleans: boolean;
 }
 
 /** What the codegen playground's core generates from; `tool` boots the core as codegen. */
@@ -109,6 +117,8 @@ export function readCodegenRequest(
       constrained_newtypes: flag(settings.constrained_newtypes, defaults.constrained_newtypes),
       builders: flag(settings.builders, defaults.builders),
       schema_defaults: flag(settings.schema_defaults, defaults.schema_defaults),
+      lenient_refs: flag(settings.lenient_refs, defaults.lenient_refs),
+      lenient_booleans: flag(settings.lenient_booleans, defaults.lenient_booleans),
     },
   };
 }
