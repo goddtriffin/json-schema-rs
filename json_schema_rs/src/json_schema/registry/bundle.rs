@@ -1,7 +1,10 @@
 //! Bundling (2020-12 core §9.3): one document holding the root schema and every document its
 //! references reach, each embedded as a schema resource (see [`Registry::bundle`]).
 
-use super::{Node, Registry, Resource, Scope, Uri, resolve_uri, without_fragment};
+use super::{
+    Node, Registry, Resource, Scope, Uri, encoded_spelling, is_schema_content, raw_entries_mut,
+    resolve_ref, resolve_uri, without_fragment,
+};
 use crate::json_pointer::{push_fragment_char, push_percent_encoded};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, RefSiblings, SubschemaPosition};
 use crate::json_schema::json_schema::SchemaRef;
@@ -35,9 +38,12 @@ impl Registry<'_> {
     /// - An embedded document's `$id` is its URI written relative to the root's base URI
     ///   (`types/address.json`) when they share a scheme and authority, or else absolute, so a
     ///   bundle of local files names no absolute path and reads the same wherever it is moved.
-    /// - References are kept as written, as §9.3.1 requires, with one exception: a reference to
-    ///   a document by the URI it was retrieved from, when its root `$id` names it otherwise,
-    ///   is rewritten to that `$id` (the bundle has no resource at the retrieval URI).
+    /// - References are kept as written, as §9.3.1 requires, with two exceptions: a reference
+    ///   to a document by the URI it was retrieved from, when its root `$id` names it otherwise,
+    ///   is rewritten to that `$id` (the bundle has no resource at the retrieval URI), and one
+    ///   read under [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs)
+    ///   is percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), so the bundle
+    ///   needs no setting.
     /// - Every `$id` and rewritten reference the bundle writes is a strict URI reference: each
     ///   non-ASCII character is percent-encoded as its UTF-8 bytes (`%C3%BC.json` for a
     ///   document at `ü.json` or `%c3%bc.json`), in the host and query too.
@@ -109,9 +115,9 @@ impl Registry<'_> {
                 SchemaRef::Object(schema) => serde_json::to_value(schema)?,
             };
             restore_draft4_bounds(&mut value, part.dialect);
-            if !renamed.is_empty() {
+            if !renamed.is_empty() || self.documents[part.document].lenient_refs {
                 let scope: Scope = self.documents[part.document].scope;
-                rewrite_refs(self, &mut value, scope, &part.canonical, &renamed);
+                rewrite_refs(self, &mut value, scope, &renamed);
             }
             values.push(value);
         }
@@ -428,21 +434,36 @@ fn hierarchical_tail(uri: &Uri) -> Option<&str> {
     Some(&text[start..])
 }
 
-/// Rewrites every reference in `value` (a document of `registry` whose root resource is `base`,
-/// entered from `scope`) whose URI without fragment is a key of `renamed` to the URI it maps to,
-/// written relative to the base the reference is resolved against. Each schema is read in its
-/// own resource's dialect, so only the references that dialect defines are rewritten (`$ref`
-/// everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in 2020-12); any other is an unknown
-/// keyword, kept as written (2020-12 core §9.3.1). Iterative.
-fn rewrite_refs(
+/// Rewrites the references in `value` (a document of `registry` entered from `scope`) that a
+/// strict reader of the output could not resolve as the registry did: one whose URI without
+/// fragment is a key of `renamed` to the URI it maps to, written relative to the base the
+/// reference is resolved against, and one read leniently ([`encoded_spelling`]) to its encoded
+/// spelling. Each schema is read in its own resource's dialect, so only the references that
+/// dialect defines are rewritten (`$ref` everywhere, `$recursiveRef` in 2019-09, `$dynamicRef` in
+/// 2020-12); any other is an unknown keyword, kept as written (2020-12 core §9.3.1).
+///
+/// A `$ref` may enter an unknown keyword, whose schemas are then found by their content as
+/// discovery finds them ([`is_schema_content`]); a reference there is rewritten only when the
+/// registry resolved it, so a value no `$ref` enters stays as written. The value of a data keyword
+/// (`enum`, `default`) is never rewritten: it is an instance too. Iterative.
+pub(super) fn rewrite_refs(
     registry: &Registry<'_>,
     value: &mut Value,
     scope: Scope,
-    base: &Uri,
     renamed: &HashMap<Uri, Uri>,
 ) {
-    let mut stack: Vec<(&mut Value, Uri, Scope)> = vec![(value, base.clone(), scope)];
-    while let Some((node, base, parent)) = stack.pop() {
+    // (value, scope of its parent, whether it is at a schema position, whether it is inside an
+    // unknown keyword).
+    let mut stack: Vec<(&mut Value, Scope, bool, bool)> = vec![(value, scope, true, false)];
+    while let Some((node, parent, schema_position, in_unknown)) = stack.pop() {
+        let schema: bool = schema_position
+            || node
+                .as_object()
+                .is_some_and(|object| is_schema_content(object, registry.dialect(parent)));
+        if !schema {
+            stack.extend(raw_entries_mut(node).map(|child| (child, parent, false, true)));
+            continue;
+        }
         let Value::Object(object) = node else {
             continue;
         };
@@ -450,12 +471,9 @@ fn rewrite_refs(
         // the enclosing resource's id keyword, unless a draft 4–7 `$ref` sibling makes it
         // ignored (2020-12 core §9.3), so a draft-4 `$id` moves no base.
         let scope: Scope = registry.enter_raw(parent, object);
-        let base: Uri = if scope == parent {
-            base
-        } else {
-            without_fragment(&registry.resources[scope.0].uri)
-        };
-        let dialect: Dialect = registry.dialect(scope);
+        let resource: &Resource = &registry.resources[scope.0];
+        let lenient: bool = registry.lenient_refs(scope);
+        let dialect: Dialect = resource.dialect;
         for keyword in ["$ref", "$dynamicRef", "$recursiveRef"] {
             if keyword != "$ref" && dialect.keyword(keyword).is_none() {
                 continue;
@@ -463,21 +481,32 @@ fn rewrite_refs(
             let Some(Value::String(reference)) = object.get_mut(keyword) else {
                 continue;
             };
-            let Ok(resolved) = resolve_uri(&base, reference) else {
+            if in_unknown && !resource.refs.contains_key(reference.as_str()) {
+                continue;
+            }
+            let Ok(resolved) = resolve_ref(&resource.uri, reference, lenient) else {
                 continue;
             };
             if let Some(target) = renamed.get(&without_fragment(&resolved)) {
-                let mut rewritten: String = relative_uri(&base, target);
+                let mut rewritten: String = relative_uri(&without_fragment(&resource.uri), target);
                 if let Some(fragment) = resolved.fragment() {
                     rewritten.push('#');
                     rewritten.push_str(fragment.as_str());
                 }
                 *reference = strict_reference(rewritten);
+            } else if let Some(encoded) = encoded_spelling(reference) {
+                *reference = strict_reference(encoded);
             }
         }
-        push_subschemas(object, dialect, |child| {
-            stack.push((child, base.clone(), scope));
-        });
+        for (key, child) in object.iter_mut() {
+            match dialect.keyword(key).map(|keyword| keyword.subschemas) {
+                None => stack.push((child, scope, false, true)),
+                Some(None) => {}
+                Some(Some(position)) => push_position(position, child, |child| {
+                    stack.push((child, scope, true, in_unknown));
+                }),
+            }
+        }
     }
 }
 
@@ -491,14 +520,24 @@ fn push_subschemas<'v>(
         let Some(position) = dialect.keyword(key).and_then(|k| k.subschemas) else {
             continue;
         };
-        match (position, child) {
-            (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
-                items.iter_mut().for_each(&mut push);
-            }
-            (SubschemaPosition::Map, Value::Object(map)) => map.values_mut().for_each(&mut push),
-            (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, child) => push(child),
-            (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
+        push_position(position, child, &mut push);
+    }
+}
+
+/// Calls `push` with every subschema in `value`, the value of a keyword whose subschemas sit at
+/// `position`.
+fn push_position<'v>(
+    position: SubschemaPosition,
+    value: &'v mut Value,
+    mut push: impl FnMut(&'v mut Value),
+) {
+    match (position, value) {
+        (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+            items.iter_mut().for_each(push);
         }
+        (SubschemaPosition::Map, Value::Object(map)) => map.values_mut().for_each(push),
+        (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, value) => push(value),
+        (SubschemaPosition::Array | SubschemaPosition::Map, _) => {}
     }
 }
 
@@ -537,6 +576,7 @@ mod tests {
     use crate::json_pointer::push_uri_fragment;
     use crate::json_schema::json_schema::Schema;
     use crate::json_schema::registry::{OfflineRetriever, Registry, RegistryError, Uri, parse_uri};
+    use crate::json_schema::settings::JsonSchemaSettings;
     use crate::validator::CompiledSchema;
     use serde_json::{Value, json};
 
@@ -2757,6 +2797,95 @@ mod tests {
     fn relative_uri_with_a_colon_in_its_first_segment_starts_with_a_dot() {
         let expected: &str = "./a:b.json";
         let actual: String = relative_uri(&uri("file:///s/x.json"), &uri("file:///s/a:b.json"));
+        assert_eq!(expected, actual);
+    }
+
+    // --- `lenient_refs` ---
+
+    /// The bundle of `root` read with `lenient_refs` from [`ROOT_URI`], with `documents`.
+    fn lenient_bundle(root: &Value, documents: &[(&str, Value)]) -> Value {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let schema: Schema = Schema::new_from_serde_value(root, &settings).expect("parse root");
+        documents
+            .iter()
+            .fold(
+                Registry::builder().base_uri(ROOT_URI),
+                |builder, (uri, document)| builder.document(*uri, document.clone()),
+            )
+            .build(&schema)
+            .expect("build registry")
+            .bundle()
+            .expect("bundle")
+    }
+
+    #[test]
+    fn lenient_refs_are_bundled_encoded_and_resolve_strictly() {
+        let bundle: Value = lenient_bundle(
+            &json!({"properties": {
+                "a": {"$ref": "my type.json#/$defs/A<B>"},
+                "b": {"$ref": "plain file.json"}
+            }}),
+            &[
+                (
+                    "https://example.com/schemas/my%20type.json",
+                    json!({
+                        "$id": "https://example.com/ids/type",
+                        "$defs": {"A<B>": {"$ref": "#/$defs/List[Item]"}, "List[Item]": {"type": "string"}}
+                    }),
+                ),
+                (
+                    "https://example.com/schemas/plain%20file.json",
+                    json!({"type": "integer"}),
+                ),
+            ],
+        );
+        let expected: (Value, Verdicts) = (
+            json!({
+                "properties": {
+                    "a": {"$ref": "../ids/type#/$defs/A%3CB%3E"},
+                    "b": {"$ref": "plain%20file.json"}
+                },
+                "$defs": {
+                    "../ids/type": {
+                        "$id": "../ids/type",
+                        "$defs": {
+                            "A<B>": {"$ref": "#/$defs/List%5BItem%5D"},
+                            "List[Item]": {"type": "string"}
+                        }
+                    },
+                    "plain%20file.json": {"$id": "plain%20file.json", "type": "integer"}
+                }
+            }),
+            Ok(vec![true, false, false]),
+        );
+        let verdicts: Verdicts = bundle_verdicts(
+            &bundle,
+            ROOT_URI,
+            &[
+                json!({"a": "x", "b": 1}),
+                json!({"a": 1}),
+                json!({"b": "x"}),
+            ],
+        );
+        let actual: (Value, Verdicts) = (bundle, verdicts);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_in_an_unknown_keyword_are_bundled_encoded_only_where_resolved() {
+        let expected: Value = json!({
+            "$ref": "#/x-defs/A",
+            "x-defs": {"A": {"$ref": "#/x-defs/B%20C"}, "B C": {"type": "string"}},
+            "x-note": {"$ref": "not read <here>"}
+        });
+        let actual: Value = lenient_bundle(
+            &json!({
+                "$ref": "#/x-defs/A",
+                "x-defs": {"A": {"$ref": "#/x-defs/B C"}, "B C": {"type": "string"}},
+                "x-note": {"$ref": "not read <here>"}
+            }),
+            &[],
+        );
         assert_eq!(expected, actual);
     }
 }

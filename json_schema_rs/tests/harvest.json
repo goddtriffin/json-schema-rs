@@ -240,7 +240,9 @@
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/unresolved_local_id.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/url_relative_root_id/main.schema.json": "the competitor resolves a $ref against the file path or document root, ignoring an enclosing $id (non-standard)",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/use_tag_as_union_variant_name_fallbacks.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
+    "rust/oxidecomputer-typify/typify/tests/schemas/merged-schemas.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "rust/oxidecomputer-typify/typify/tests/schemas/types-with-defaults.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
+    "rust/oxidecomputer-typify/typify/tests/schemas/various-enums.json": "a $ref to a location, anchor or file that does not exist (the competitor tests the error, or ships the target elsewhere)",
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/yamlmix/paint.json": "a $ref to a YAML document (the library reads JSON only; the CLI reads YAML)",
     "typescript/bcherny-json-schema-to-typescript/test/resources/NotASchema/empty.json": "not JSON: a template the competitor's test fills in, or a file broken on purpose",
     "typescript/bcherny-json-schema-to-typescript/test/resources/NotASchema/null.json": "not a schema: an instance, a test-case list or a value of another kind",
@@ -271,8 +273,6 @@
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/json_pointer_empty_token.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/multiple_files_json_pointer/file_a.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "rust/oxidecomputer-typify/typify/tests/schemas/maps.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "rust/oxidecomputer-typify/typify/tests/schemas/merged-schemas.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "rust/oxidecomputer-typify/typify/tests/schemas/various-enums.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778"
   },
   "settings": {
@@ -280,8 +280,6 @@
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointers.json": {"lenient_refs": true},
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/non_identifier_directory_reference/a.json": {"lenient_refs": true},
     "rust/Marwes-schemafy/tests/vega/vega.json": {"lenient_refs": true},
-    "rust/oxidecomputer-typify/typify/tests/schemas/merged-schemas.json": {"lenient_booleans": true},
-    "rust/oxidecomputer-typify/typify/tests/schemas/various-enums.json": {"lenient_booleans": true},
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/sub/x.json": {"lenient_refs": true},
     "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/y.json": {"lenient_refs": true},
     "typescript/glideapps-quicktype/test/inputs/schema/vega-lite.schema": {"lenient_refs": true}

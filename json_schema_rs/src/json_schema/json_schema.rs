@@ -1749,7 +1749,7 @@ pub(crate) fn parse_loaded_openapi(
         return Err(JsonSchemaParseError::OpenApi(OpenApiError::MissingVersion).into());
     };
     let loaded: openapi::LoadedOpenApi =
-        openapi::convert_loaded(&mut document, uri, root_uri, source)
+        openapi::convert_loaded(&mut document, uri, root_uri, source, settings.lenient_refs)
             .map_err(JsonSchemaParseError::OpenApi)?;
     let mut settings: JsonSchemaSettings = settings.clone();
     if loaded.oas30 && settings.integer_semantics.is_none() {

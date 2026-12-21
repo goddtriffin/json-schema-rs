@@ -192,7 +192,7 @@ pub struct JsonSchemaSettings {
     /// when it is [`OperationSchemas::Included`] under [`InputFormat::JsonSchema`].
     pub openapi_operation_schemas: OperationSchemas,
 
-    /// Whether a `$ref` holding characters a URI may not hold (`<`, `>`, a space, ...) is read as
+    /// Whether a `$ref` holding characters a URI may not hold there (`<`, `>`, a space, `[`, ...) is read as
     /// if they were percent-encoded, as browsers do: `#/definitions/Conditional<FieldDef>` as
     /// `#/definitions/Conditional%3CFieldDef%3E`. Applies only when the `$ref` is not a valid URI
     /// reference as written, so a standard `$ref` resolves the same either way. When `false`
@@ -209,7 +209,9 @@ pub struct JsonSchemaSettings {
     /// `false` (the default) such a value fails with
     /// [`JsonSchemaParseError::BooleanSubschema`], which names this setting. Drafts 6 and
     /// later take boolean schemas anyway, and `additionalProperties` and `additionalItems` take
-    /// booleans in draft 4. Documents a `$ref` loads inherit it.
+    /// booleans in draft 4. Documents a `$ref` loads inherit it. With
+    /// [`MetaschemaCheck::Validate`] a document is checked as written, so the boolean still fails:
+    /// the draft 4 metaschema takes only objects there.
     pub lenient_booleans: bool,
 }
 

@@ -218,6 +218,10 @@ pub struct Request {
     pub instances: Vec<Document>,
     #[serde(default)]
     pub settings: Settings,
+    /// Whether this is the home page's demo, which has no Settings panel, so its problems point to
+    /// the full playground's.
+    #[serde(default)]
+    pub demo: bool,
 }
 
 /// The playground's first view: a schema and an instance that break two of its rules. Each file's
@@ -235,6 +239,7 @@ pub fn example() -> Request {
             include_str!("example/instance.json").trim_end(),
         )],
         settings: Settings::default(),
+        demo: false,
     }
 }
 
@@ -282,21 +287,28 @@ impl Problem {
     pub fn new(
         diagnostic: &Diagnostic,
         document: Option<String>,
-        message: String,
+        message: &str,
         at: Option<Position>,
     ) -> Self {
         Self {
             document,
             code: diagnostic.code.to_string(),
             name: diagnostic.name.to_string(),
-            message: if message.contains(diagnostics::LENIENT_REFS_FIX)
-                || message.contains(diagnostics::LENIENT_BOOLEANS_FIX)
-            {
-                diagnostics::spell_fixes(&message, LENIENT_REFS_FIX, LENIENT_BOOLEANS_FIX)
-            } else {
-                message
-            },
+            message: diagnostics::spell_fixes(message, LENIENT_REFS_FIX, LENIENT_BOOLEANS_FIX),
             at,
+        }
+    }
+
+    /// The problem as the home page's demo shows it ([`Request::demo`]): a toggle its message
+    /// names is in the full playground.
+    fn for_demo(self) -> Self {
+        let there = |message: &str, toggle: &str| {
+            message.replace(toggle, &format!("open the full playground and {toggle}"))
+        };
+        let message: String = there(&self.message, LENIENT_REFS_FIX);
+        Self {
+            message: there(&message, LENIENT_BOOLEANS_FIX),
+            ..self
         }
     }
 }
@@ -397,7 +409,14 @@ struct Parsed<'a> {
 pub fn validate(request: &Request) -> Report {
     let started: clock::Instant = clock::Instant::now();
     let root: RootChoice = choose_root(request);
-    let compiled: Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>> = compile(request, &root);
+    let compiled: Result<(CompiledSchema, Vec<Parsed<'_>>), Vec<Problem>> = compile(request, &root)
+        .map_err(|problems| {
+            if request.demo {
+                problems.into_iter().map(Problem::for_demo).collect()
+            } else {
+                problems
+            }
+        });
     let compile_ms: f64 = started.elapsed_ms();
 
     let started: clock::Instant = clock::Instant::now();
@@ -433,7 +452,7 @@ fn compile<'a>(
         return Err(vec![Problem::new(
             diagnostics::USAGE,
             None,
-            "add a schema to validate against".to_string(),
+            "add a schema to validate against",
             None,
         )]);
     };
@@ -466,7 +485,7 @@ fn compile<'a>(
                 Problem::new(
                     error.diagnostic(),
                     Some(document.document.name.clone()),
-                    error.to_string(),
+                    &error.to_string(),
                     None,
                 )
             })),
@@ -532,7 +551,7 @@ fn schema_problem(
             || root_name.to_string(),
             |document: &Parsed<'_>| document.document.name.clone(),
         )),
-        message.to_string(),
+        message,
         None,
     )
 }
@@ -671,7 +690,7 @@ fn parse_json(document: &Document) -> Result<Value, Problem> {
         Problem::new(
             diagnostics::INVALID_JSON,
             Some(document.name.clone()),
-            message,
+            &message,
             Some(locate::position_of_parse_error(
                 &document.text,
                 error.line(),
@@ -782,7 +801,19 @@ fn referenced_documents(documents: &[Document], settings: Settings) -> BTreeSet<
             }
             let resolved: String = resolve_reference(&base, target);
             let file: String = resolve_reference(&document_uri(&document.name), target);
-            if let Some(&target_index) = by_key.get(&resolved).or_else(|| by_key.get(&file))
+            // A file name is encoded in its document's URI, whether the `$ref` encodes it or not
+            // (`my defs.json`, which `lenient_refs` reads and strict reading reports).
+            let encoded: String = resolve_reference(
+                &document_uri(&document.name),
+                &target
+                    .split('/')
+                    .map(|segment: &str| encode_segment(&percent_decode(segment)))
+                    .collect::<Vec<String>>()
+                    .join("/"),
+            );
+            if let Some(&target_index) = [resolved, file, encoded]
+                .iter()
+                .find_map(|uri: &String| by_key.get(uri))
                 && target_index != index
             {
                 referenced.insert(target_index);

@@ -40,6 +40,7 @@ const state: Request = {
     lenient_refs: false,
     lenient_booleans: false,
   },
+  demo: true,
 };
 
 /** Mark the lines the results point to. */

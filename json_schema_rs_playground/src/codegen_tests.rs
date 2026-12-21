@@ -785,3 +785,49 @@ fn each_problem_of_a_list_has_its_own_code() {
         .collect();
     assert_eq!(expected, actual);
 }
+
+const ANGLE_BRACKETS_REF: &str = r##"{"$defs": {"A<B>": {"type": "string"}}, "type": "object", "properties": {"a": {"$ref": "#/$defs/A<B>"}}}"##;
+
+const DRAFT_4_BOOLEAN: &str = r#"{"$schema": "http://json-schema.org/draft-04/schema#", "type": "object", "properties": {"a": true}}"#;
+
+/// The root types `schema` generates, or its problems' messages.
+fn root_types(schema: &str, settings: CodegenSettings) -> Result<Vec<String>, Vec<String>> {
+    code(&generate(&request(&[("s.json", schema)], settings))).map(|(_, root_types, _)| root_types)
+}
+
+#[test]
+fn lenient_refs_toggle_generates_from_a_ref_with_angle_brackets() {
+    let expected: [Result<Vec<String>, Vec<String>>; 2] = [
+        Err(vec!["$ref \"#/$defs/A<B>\" at /properties/a is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; turn on Settings > Lenient $ref spelling to read it as \"#/$defs/A%3CB%3E\"".to_string()]),
+        Ok(vec!["Root".to_string()]),
+    ];
+    let actual: [Result<Vec<String>, Vec<String>>; 2] = [false, true].map(|lenient_refs: bool| {
+        root_types(
+            ANGLE_BRACKETS_REF,
+            CodegenSettings {
+                lenient_refs,
+                ..CodegenSettings::default()
+            },
+        )
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn lenient_booleans_toggle_generates_from_a_draft_4_boolean_subschema() {
+    let expected: [Result<Vec<String>, Vec<String>>; 2] = [
+        Err(vec!["invalid \"properties\" value {\"a\":true} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: turn on Settings > Lenient booleans to read true as {} and false as {\"not\": {}}".to_string()]),
+        Ok(vec!["Root".to_string()]),
+    ];
+    let actual: [Result<Vec<String>, Vec<String>>; 2] =
+        [false, true].map(|lenient_booleans: bool| {
+            root_types(
+                DRAFT_4_BOOLEAN,
+                CodegenSettings {
+                    lenient_booleans,
+                    ..CodegenSettings::default()
+                },
+            )
+        });
+    assert_eq!(expected, actual);
+}

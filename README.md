@@ -390,11 +390,12 @@ and [`json_schema_rs::diagnostics::ALL`](https://docs.rs/json-schema-rs/latest/j
 lists the registry.
 
 Two opt-in leniencies read schemas other generators accept, on every front end (library
-`JsonSchemaSettings`, CLI `--jss-*`, the `json_schema_to_rust!` setting, the playground's Settings):
+`JsonSchemaSettings`, CLI `--jss-*`, the `json_schema_to_rust!` setting, Settings in the validator and codegen
+playgrounds):
 
 | Setting | CLI | Reads |
 |---|---|---|
-| `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<` or `>` (`#/$defs/Line Item`) as if percent-encoded |
+| `lenient_refs` | `--jss-lenient-refs` | a `$ref` with a space, `<`, `>`, `[` or `]` (`#/$defs/Line Item`) as if percent-encoded; `bundle` and `canonicalize` write it encoded |
 | `lenient_booleans` | `--jss-lenient-booleans` | a draft-4 `true` / `false` subschema as `{}` / `{"not": {}}` |
 
 Without them such a schema is an error that names the setting. A `$ref` spelled another non-standard way

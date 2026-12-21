@@ -708,24 +708,38 @@ read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
 
 | Form | Example | Read |
 |---|---|---|
-| 1. characters a URI may not hold | `#/$defs/Line Item`, `my defs.json`, `#/$defs/A<B>` | with `lenient_refs`: percent-encoded (`Line%20Item`) |
+| 1. characters a URI may not hold there | `#/$defs/Line Item`, `my defs.json`, `#/$defs/A<B>`, `#/$defs/List[Item]` | with `lenient_refs`: percent-encoded (`Line%20Item`) |
 | 2. unescaped `/` in a key | `#/$defs/a/b` for the key `a/b` | error: did you mean `#/$defs/a~1b`? |
 | 3. fragment without its leading `/` | `#definitions/x` | error: did you mean `#/definitions/x`? |
 | 4. `#/` for a document's root | `b.json#/` | error: did you mean `b.json`? |
 | 5. `/` before the `#` | `a.json/#/x` | error: did you mean `a.json#/x`? |
 | 6. an empty pointer token | `#/definitions//k` | error: did you mean `#/definitions/k`? |
 
-- **Form 1.** `lenient_refs` (`--jss-lenient-refs`, the macro's `lenient_refs = true`, the playground's
-  toggle) percent-encodes ASCII characters a URI may not hold (space, `<`, `>`, `"`, `{`, `}`, `|`, `\`,
-  `^`, `` ` ``), and only when the strict reading fails, so a valid reference is never read twice and strict
-  resolution costs nothing more. Without the setting the `RefNeedsEncoding` error names it and shows the
-  encoded reference. The setting is recorded in the root's dialect settings, so loaded documents follow it.
+- **Form 1.** `lenient_refs` (`--jss-lenient-refs`, the macro's `lenient_refs = true`, the toggle in both
+  playgrounds) percent-encodes ASCII characters a URI may not hold (space, `<`, `>`, `"`, `{`, `}`, `|`, `\`,
+  `^`, `` ` ``, and `[` and `]` outside the authority, where only an IP address holds them), and only when the
+  strict reading fails, so a valid reference is never read twice and strict resolution costs nothing more.
+  Without the setting the `RefNeedsEncoding` error names it and shows the encoded reference. The setting is
+  recorded in the root's dialect settings, so loaded documents follow it.
+- **One reading.** Whatever resolves a written `$ref` again (moving embedded documents, bundling, an `OpenAPI`
+  document's references to itself) goes through the registry's own `resolve_ref`; a strict second reading
+  would lose the lenient ones silently.
+- **Output needs no setting.** `bundle` and `canonicalize` write a lenient `$ref` percent-encoded, so a strict
+  reader resolves what they write, and in the canonical form one meaning has one spelling. That covers
+  `contentSchema` and the unknown keywords a `$ref` enters. The value of a data keyword (`enum`, `default`) is
+  never rewritten, since it is an instance too, so a lenient `$ref` inside one stays as written.
 - **Forms 2 to 6** are never accepted: each is a valid reference to another place (or an anchor), and
   guessing would resolve some to the wrong schema. When such a `$ref` fails, the error adds "did you mean
-  …?" with the standard spelling, computed only on the error path.
+  …?" with the standard spelling. A loaded document is checked, so the hint names a schema that exists there;
+  for one that is not loaded the spelling alone decides. A hint walks the pointer, never the document, since a
+  schema can hold thousands of failing references. It joins at most 32 tokens into one key, which keeps the
+  walk linear in the reference's length.
 - Each front end names its own fix in the message: the library's `set JsonSchemaSettings::lenient_refs`
   becomes "rerun with --jss-lenient-refs" in the CLI, "add `lenient_refs = true`" in the macro, and the
-  toggle in the playground (`diagnostics::spell_fixes`); likewise for `lenient_booleans`.
+  toggle in the playgrounds (`diagnostics::spell_fixes`); likewise for `lenient_booleans`. The home page's demo
+  has no Settings panel, so its message sends the reader to the full playground.
+- **`lint` takes both flags** so a schema's flags work on every command that reads it, but they change no
+  finding: lint resolves no `$ref` and refuses no value.
 
 **Siblings.** The registry follows the draft: in drafts 4–7 a sibling `$id` does not move the base URI. The
 validator follows the dialect's `ref_siblings`, which `JsonSchemaSettings::ref_siblings` overrides; evaluating
@@ -1033,9 +1047,9 @@ reach, each embedded whole under the root's `$defs` (`definitions` before 2019-0
 its root URI. It reads the built registry instead of re-resolving, so the bundle is exactly the set of
 documents the validator uses.
 
-- **References stay as written** (§9.3.1). The one rewrite: a reference by retrieval URI to a document whose
-  root `$id` names it otherwise becomes that `$id`, since the bundle has no resource at the retrieval URI. The
-  rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
+- **References stay as written** (§9.3.1), except a lenient one (see *Lenient `$ref` spelling*) and one rewrite: a
+  reference by retrieval URI to a document whose root `$id` names it otherwise becomes that `$id`, since the
+  bundle has no resource at the retrieval URI. The rewrite resolves against the resource the registry entered there, so a draft-4 `$id` moves no base. It
   touches only the keywords the resource's dialect defines (`$ref` everywhere, `$recursiveRef` in 2019-09,
   `$dynamicRef` in 2020-12).
 - **Relative ids.** An embedded `$id` is written relative to the root's base when they share scheme and
@@ -1124,7 +1138,8 @@ returns it unchanged.
   annotates no name, so it goes, as an empty `properties` does.
 - **`contentSchema` is left as written.** Its value is the annotation it produces
   ([2020-12 validation §8.5](https://json-schema.org/draft/2020-12/draft-bhutton-json-schema-validation-01.html#section-8.5)), so
-  rewriting inside it would change an annotation (`{}` would become `true`).
+  rewriting inside it would change an annotation (`{}` would become `true`). The one exception is a lenient `$ref`
+  (see *Lenient `$ref` spelling*): left as written, a strict reader would refuse the whole output.
 - **`enum` values are equal as the validator compares them** (`json_equal`: `1` equals `1.0`, nested values
   included). Of equal values the shortest spelling is kept, then the first by JSON text, so the result does
   not depend on the order they are written in. A value with no equal neighbour keeps its spelling
@@ -5628,9 +5643,10 @@ playground (Rust in, schema out) is at `/playground/reverse-codegen`.
   schema is generated from `file:///<name>`, so relative `$ref`s between opened files resolve as they do for the
   CLI and the embedded schema URI names only the file; remote `$ref`s are not fetched, and the page says both. One schema gives its file as generated; several give one file
   with the shared items in `mod shared` and each schema in a module named after its file, as the macro lays
-  them out, so there is one text to copy and one `.rs` to download. The page offers the dialect and the four
+  them out, so there is one text to copy and one `.rs` to download. The page offers the dialect, the four
   settings that change what a reader sees most (self-validating types, constrained newtypes, builders,
-  schema defaults), starting at the library's defaults; the rest keep the library's defaults. The output is
+  schema defaults) and the two leniencies an error can name (`lenient_refs`, `lenient_booleans`), starting at
+  the library's defaults; the rest keep the library's defaults. The output is
   highlighted by a small Rust tokenizer in the core (comments, strings, attributes, keywords, types, macros,
   numbers), so the server's first paint and the worker's updates draw the same markup with no highlighter
   script. Share links use the same `#v1=` fragment and the same Sentry scrub, which runs on every page.
@@ -5816,7 +5832,12 @@ is that we generate from anything they do.
   and inputs our documented decisions reject (non-ECMA regexes, numbers beyond `f64`, invalid keyword
   values, duplicate keys).
 - **Known failures.** `xfail` names files we should accept but do not, each with its issue. A pass is
-  an error, so a fix must remove its entries.
+  an error, so a fix must remove its entries. It also names files we reject on purpose although their
+  competitor accepts them (the `$ref` spellings of #778 that would need a guess, the duplicate keys of
+  #779), each linked to the issue that decided it, so the decision stays visible beside the schemas it costs.
+- **Settings.** `settings` names files generated with an opt-in leniency on (`lenient_refs`,
+  `lenient_booleans`), because the competitor reads their non-standard spelling. Every other file gets the
+  defaults, so the run still measures strict reading.
 - **Loaded together.** Competitors' tests load a directory's schemas at once, so an absolute `$ref` to
   another file's root `$id` is served from that file. Otherwise each file resolves on its own, through a
   `FileRetriever` rooted at its clone.

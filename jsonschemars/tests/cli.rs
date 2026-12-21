@@ -11269,3 +11269,73 @@ fn cli_validate_lenient_booleans_flag_reads_false_as_a_schema() {
     );
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn cli_lint_findings_are_the_same_with_each_lenient_flag() {
+    // Lint reads a document without resolving its `$ref`s or refusing its values, so it accepts
+    // both flags and finds the same with either.
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("schema.json"),
+        r##"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"A<B>":{"minLenght":1}},"properties":{"a":true,"b":{"$ref":"#/definitions/A<B>"}}}"##,
+    )
+    .expect("write schema");
+    let expected: Vec<(i32, String, String)> = vec![
+        (
+            1,
+            String::new(),
+            "warning[JSRS02001] unknown-keyword: /definitions/A<B>/minLenght: \"minLenght\" is not a draft 4 keyword, so it is ignored; did you mean \"minLength\"?\nerror[JSRS08009] lint-findings: lint found 1 finding\nFor more information about JSRS02001, see https://jsonschemars.com/diagnostics/jsrs02001-unknown-keyword\nFor more information about JSRS08009, see https://jsonschemars.com/diagnostics/jsrs08009-lint-findings\n"
+                .to_string(),
+        );
+        3
+    ];
+    let actual: Vec<(i32, String, String)> = [
+        ["schema.json"].as_slice(),
+        ["--jss-lenient-refs", "schema.json"].as_slice(),
+        ["--jss-lenient-booleans", "schema.json"].as_slice(),
+    ]
+    .into_iter()
+    .map(|args| cli_lint_from(dir.path(), args, ""))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_generate_self_validating_lenient_refs_embeds_no_absolute_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("A.json"),
+        r#"{"type":"object","properties":{"x":{"$ref":"my type.json#/$defs/A<B>"}}}"#,
+    )
+    .expect("write schema");
+    fs::write(
+        dir.path().join("my type.json"),
+        r#"{"$defs":{"A<B>":{"type":"string","minLength":2}}}"#,
+    )
+    .expect("write schema");
+    let output = Command::new(jsonschemars_bin())
+        .current_dir(dir.path())
+        .args([
+            "generate",
+            "rust",
+            "--cgs-self-validating",
+            "true",
+            "--jss-lenient-refs",
+            "-o",
+            "out",
+            "A.json",
+        ])
+        .output()
+        .expect("run jsonschemars");
+    let code: String = fs::read_to_string(dir.path().join("out/A.rs")).unwrap_or_default();
+    let uris: Vec<&str> = code
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("uri: "))
+        .collect();
+    let expected: (Option<i32>, Vec<&str>) = (
+        Some(0),
+        vec!["\"file:///A.json\",", "\"file:///my%20type.json\","],
+    );
+    let actual: (Option<i32>, Vec<&str>) = (output.status.code(), uris);
+    assert_eq!(expected, actual);
+}

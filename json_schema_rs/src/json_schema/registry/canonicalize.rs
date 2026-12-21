@@ -1,12 +1,13 @@
 //! [`Registry::canonicalize`]: the root document in one normal form.
 
+use super::bundle::rewrite_refs;
 use super::dereference::{at_mut, subschema_paths};
 use super::{Registry, Scope};
 use crate::json_schema::dialect::{Dialect, ExclusiveBounds, VocabularyKind};
 use crate::number::JsonEqKey;
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One step of the walk over the document's subschemas.
 enum Step {
@@ -46,7 +47,10 @@ impl Registry<'_> {
     /// - Keywords are in sorted order.
     ///
     /// No rewrite moves or removes a subschema, so every JSON Pointer into the document still
-    /// reaches the same schema, and `$ref`s are kept as written. The value of `contentSchema`
+    /// reaches the same schema, and a `$ref` is kept as written, except that one read under
+    /// [`JsonSchemaSettings::lenient_refs`](crate::JsonSchemaSettings::lenient_refs) is
+    /// percent-encoded as it was read (`#/$defs/A<B>` as `#/$defs/A%3CB%3E`), wherever it is, so
+    /// one meaning has one spelling and the output needs no setting. Otherwise the value of `contentSchema`
     /// is left as written, since it is itself an annotation. Canonicalizing the output returns
     /// it unchanged.
     ///
@@ -71,6 +75,9 @@ impl Registry<'_> {
     pub fn canonicalize(&self) -> Result<Value, serde_json::Error> {
         let mut documents: Vec<Option<Value>> = vec![None; self.documents.len()];
         let mut output: Value = self.document_value(&mut documents, 0)?.clone();
+        if self.documents[0].lenient_refs {
+            rewrite_refs(self, &mut output, self.root_scope(), &HashMap::new());
+        }
         let mut stack: Vec<Step> = vec![Step::Enter(Vec::new(), self.root_scope())];
         while let Some(step) = stack.pop() {
             match step {
@@ -353,7 +360,7 @@ fn exact_f64(n: &Number) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompiledSchema, Output, OutputFormat, Schema};
+    use crate::{CompiledSchema, JsonSchemaSettings, Output, OutputFormat, Schema};
     use serde_json::json;
 
     /// The canonical form of `root`.
@@ -1080,5 +1087,29 @@ mod tests {
         let expected: Value = canonical.clone();
         let actual: Value = canonicalize(&canonical);
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_are_written_encoded() {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let schema: Schema = Schema::new_from_serde_value(
+            &json!({
+                "$defs": {"A<B>": {"type": ["string"]}, "C": {"$ref": "#/$defs/A%3CB%3E"}},
+                "properties": {"a": {"$ref": "#/$defs/A<B>"}, "c": {"$ref": "#/$defs/C"}},
+                "contentSchema": {"$ref": "#/$defs/A<B>"}
+            }),
+            &settings,
+        )
+        .expect("parse root");
+        let registry: Registry<'_> = Registry::builder().build(&schema).expect("build registry");
+        let expected: Value = json!({
+            "$defs": {"A<B>": {"type": "string"}, "C": {"$ref": "#/$defs/A%3CB%3E"}},
+            "contentSchema": {"$ref": "#/$defs/A%3CB%3E"},
+            "properties": {"a": {"$ref": "#/$defs/A%3CB%3E"}, "c": {"$ref": "#/$defs/C"}}
+        });
+        let once: Value = registry.canonicalize().expect("canonicalize");
+        // Read back strictly, it is canonical already.
+        let actual: [Value; 2] = [once.clone(), canonicalize(&once)];
+        assert_eq!([expected.clone(), expected], actual);
     }
 }

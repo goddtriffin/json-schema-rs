@@ -20,6 +20,8 @@ const FLAGS: readonly (keyof Omit<CodegenSettings, "dialect">)[] = [
   "constrained_newtypes",
   "builders",
   "schema_defaults",
+  "lenient_refs",
+  "lenient_booleans",
 ];
 
 const root: HTMLElement = document.querySelector("#playground")!;
@@ -44,6 +46,8 @@ function settings(): CodegenSettings {
     constrained_newtypes: checks.constrained_newtypes.checked,
     builders: checks.builders.checked,
     schema_defaults: checks.schema_defaults.checked,
+    lenient_refs: checks.lenient_refs.checked,
+    lenient_booleans: checks.lenient_booleans.checked,
   };
 }
 
@@ -62,6 +66,8 @@ function renderedSettings(): CodegenSettings {
     constrained_newtypes: checks.constrained_newtypes.defaultChecked,
     builders: checks.builders.defaultChecked,
     schema_defaults: checks.schema_defaults.defaultChecked,
+    lenient_refs: checks.lenient_refs.defaultChecked,
+    lenient_booleans: checks.lenient_booleans.defaultChecked,
   };
 }
 

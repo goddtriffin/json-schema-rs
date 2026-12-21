@@ -257,8 +257,10 @@ fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
     })
 }
 
-/// The `jss-` arguments `lint` reads: only the ones that pick how a schema is read (its draft, an
-/// `OpenAPI` document's components, and the leniencies that let it be read at all).
+/// The `jss-` arguments `lint` takes: the ones that pick how a schema is read (its draft, an
+/// `OpenAPI` document's components), and the leniencies, so the flags another command needs for a
+/// schema are not an error here. Lint resolves no `$ref` and refuses no value, so those change no
+/// finding.
 const LINT_JSS_ARGS: [&str; 5] = [
     "jss-forced-spec-version",
     "jss-default-spec-version",

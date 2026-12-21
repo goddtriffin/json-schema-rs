@@ -890,22 +890,26 @@ mod tests {
     /// The embedded set of the registry with `documents[0]` as its root at its URI and the rest
     /// retrievable at theirs.
     fn set(documents: &[(&str, &str)]) -> EmbeddedSet {
+        set_with(documents, &JsonSchemaSettings::default())
+    }
+
+    /// [`set`], read with `settings`.
+    fn set_with(documents: &[(&str, &str)], settings: &JsonSchemaSettings) -> EmbeddedSet {
         let parse = |json: &str| -> Value { serde_json::from_str(json).expect("JSON") };
         let (root_uri, root_json) = documents[0];
         let schema: Schema =
-            Schema::new_from_serde_value(&parse(root_json), &JsonSchemaSettings::default())
-                .expect("parses");
+            Schema::new_from_serde_value(&parse(root_json), settings).expect("parses");
         let others: BTreeMap<String, Value> = documents[1..]
             .iter()
             .map(|(uri, json)| ((*uri).to_string(), parse(json)))
             .collect();
         let registry: Registry<'_> = Registry::builder()
+            .settings(settings.clone())
             .base_uri(root_uri)
             .retriever(others)
             .build(&schema)
             .expect("builds");
-        let mut sets: Vec<EmbeddedSet> =
-            embedded_sets(&[registry], &JsonSchemaSettings::default()).expect("embeds");
+        let mut sets: Vec<EmbeddedSet> = embedded_sets(&[registry], settings).expect("embeds");
         sets.remove(0)
     }
 
@@ -1082,6 +1086,31 @@ mod tests {
                     "file:///sub/b.json".to_string(),
                     r#"{"type":"string"}"#.to_string(),
                 ),
+            ],
+            vec![vec!["#".to_string()]],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_references_between_files_embed_rebased() {
+        let a: &str = r#"{"$ref":"my type.json#/$defs/A<B>"}"#;
+        let b: &str = r#"{"$defs":{"A<B>":{"type":"string"}}}"#;
+        let settings: JsonSchemaSettings = JsonSchemaSettings::builder().lenient_refs(true).build();
+        let actual = embedded(
+            &set_with(
+                &[
+                    ("file:///abs/dir/a.json", a),
+                    ("file:///abs/dir/my%20type.json", b),
+                ],
+                &settings,
+            ),
+            &[&["file:///abs/dir/a.json#"]],
+        );
+        let expected = (
+            vec![
+                ("file:///a.json".to_string(), a.to_string()),
+                ("file:///my%20type.json".to_string(), b.to_string()),
             ],
             vec![vec!["#".to_string()]],
         );

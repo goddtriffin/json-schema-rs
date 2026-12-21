@@ -1168,20 +1168,38 @@ async fn codegen_settings_start_at_the_library_defaults() {
     let library: json_schema_rs_playground::codegen::CodegenSettings =
         json_schema_rs_playground::codegen::CodegenSettings::default();
     let body: String = text(get(CODEGEN_PATH).await).await;
-    let expected: [bool; 5] = [
+    let expected: [bool; 7] = [
         library.self_validating,
         library.constrained_newtypes,
         library.builders,
         library.schema_defaults,
+        library.lenient_refs,
+        library.lenient_booleans,
         true,
     ];
-    let actual: [bool; 5] = [
+    let actual: [bool; 7] = [
         body.contains("id=\"self-validating\" checked"),
         body.contains("id=\"constrained-newtypes\" checked"),
         body.contains("id=\"builders\" checked"),
         body.contains("id=\"schema-defaults\" checked"),
+        body.contains("id=\"lenient-refs\" checked"),
+        body.contains("id=\"lenient-booleans\" checked"),
         body.contains("<option value=\"auto\" selected>"),
     ];
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn both_playgrounds_have_the_toggles_their_errors_name() {
+    let expected: Vec<[bool; 2]> = vec![[true, true]; 2];
+    let mut actual: Vec<[bool; 2]> = Vec::new();
+    for path in [VALIDATE_PATH, CODEGEN_PATH] {
+        let body: String = text(get(path).await).await;
+        actual.push([
+            body.contains("id=\"lenient-refs\"> Lenient <code>$ref</code> spelling"),
+            body.contains("id=\"lenient-booleans\"> Lenient booleans"),
+        ]);
+    }
     assert_eq!(expected, actual);
 }
 

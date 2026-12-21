@@ -19,6 +19,7 @@ fn request(schemas: &[(&str, &str)], instances: &[&str], settings: Settings) -> 
             })
             .collect(),
         settings,
+        demo: false,
     }
 }
 
@@ -1048,5 +1049,49 @@ fn lenient_booleans_toggle_reads_false_as_a_schema() {
         )),
         0,
     );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn demo_problems_send_the_reader_to_the_full_playground() {
+    let message = |schema: &str| -> Vec<String> {
+        let request: Request = Request {
+            demo: true,
+            ..request(&[("s.json", schema)], &["1"], Settings::default())
+        };
+        problems(&validate(&request))
+            .into_iter()
+            .map(|problem: Problem| problem.message)
+            .collect()
+    };
+    let expected: [Vec<String>; 2] = [
+        vec!["$ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; open the full playground and turn on Settings > Lenient $ref spelling to read it as \"#/$defs/A%3CB%3E\"".to_string()],
+        vec!["invalid \"not\" value true at root: expected a schema (an object); boolean schemas came in draft 6: open the full playground and turn on Settings > Lenient booleans to read true as {} and false as {\"not\": {}}".to_string()],
+    ];
+    let actual: [Vec<String>; 2] = [
+        message(r##"{"$defs": {"A<B>": {}}, "$ref": "#/$defs/A<B>"}"##),
+        message(r#"{"$schema": "http://json-schema.org/draft-04/schema#", "not": true}"#),
+    ];
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn a_file_referenced_by_its_unencoded_name_is_not_the_root() {
+    let request: Request = request(
+        &[
+            ("my defs.json", r#"{"type": "string"}"#),
+            ("s.json", r#"{"$ref": "my defs.json"}"#),
+        ],
+        &["1"],
+        Settings {
+            lenient_refs: true,
+            ..Settings::default()
+        },
+    );
+    let expected: (Option<String>, ChosenBy, bool) =
+        (Some("s.json".to_string()), ChosenBy::Unreferenced, false);
+    let root = choose_root(&request);
+    let actual: (Option<String>, ChosenBy, bool) =
+        (root.name, root.by, is_valid(&validate(&request), 0));
     assert_eq!(expected, actual);
 }
