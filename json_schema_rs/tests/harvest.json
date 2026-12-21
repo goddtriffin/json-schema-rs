@@ -260,9 +260,7 @@
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/all.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/jsr303/validArray.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "java/joelittlejohn-jsonschema2pojo/jsonschema2pojo-integration-tests/src/test/resources/schema/ref/fragmentRefs.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/collapse_root_models_parse_warning.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointer_split_name.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointers.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor/root.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_anchor_subdirectory/sub/anchor.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_parent_root.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
@@ -272,14 +270,20 @@
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/external_reference/ref1.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/json_pointer_empty_token.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/multiple_files_json_pointer/file_a.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/non_identifier_directory_reference/a.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "rust/Marwes-schemafy/tests/vega/vega.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
     "rust/oxidecomputer-typify/typify/tests/schemas/maps.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "rust/oxidecomputer-typify/typify/tests/schemas/merged-schemas.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
     "rust/oxidecomputer-typify/typify/tests/schemas/various-enums.json": "https://github.com/goddtriffin/json-schema-rs/issues/779",
-    "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/sub/x.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/y.json": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778",
-    "typescript/glideapps-quicktype/test/inputs/schema/vega-lite.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778"
+    "typescript/glideapps-quicktype/test/inputs/schema/ref-id-files.schema": "https://github.com/goddtriffin/json-schema-rs/issues/778"
+  },
+  "settings": {
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/collapse_root_models_parse_warning.json": {"lenient_booleans": true},
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/escaped_ref_pointers.json": {"lenient_refs": true},
+    "python/koxudaxi-datamodel-code-generator/tests/data/jsonschema/non_identifier_directory_reference/a.json": {"lenient_refs": true},
+    "rust/Marwes-schemafy/tests/vega/vega.json": {"lenient_refs": true},
+    "rust/oxidecomputer-typify/typify/tests/schemas/merged-schemas.json": {"lenient_booleans": true},
+    "rust/oxidecomputer-typify/typify/tests/schemas/various-enums.json": {"lenient_booleans": true},
+    "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/sub/x.json": {"lenient_refs": true},
+    "typescript/bcherny-json-schema-to-typescript/test/resources/Imports/spell/y.json": {"lenient_refs": true},
+    "typescript/glideapps-quicktype/test/inputs/schema/vega-lite.schema": {"lenient_refs": true}
   }
 }

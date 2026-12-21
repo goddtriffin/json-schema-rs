@@ -119,6 +119,95 @@ fn strict_spelling(uri: &Uri) -> Option<Box<str>> {
     (!uri.as_str().is_ascii()).then(|| uri.to_uri().into_string().into_boxed_str())
 }
 
+/// Why a `$ref` is not a URI reference (see [`Builder::lenient_target`]).
+enum BadRef {
+    /// It is not one, even with the characters a URI may not hold percent-encoded: why.
+    Invalid(String),
+    /// It would be one with those characters percent-encoded (`encoded`), but
+    /// [`JsonSchemaSettings::lenient_refs`] is off: why it is not one as written.
+    NeedsEncoding { reason: String, encoded: String },
+}
+
+/// `reference` with each ASCII character a URI reference may not hold (RFC 3986 §2: not
+/// unreserved, reserved or `%`; a space, `<`, `>`, `"`, `{`, `}`, `|`, `\`, `^`, a backquote, a
+/// control character) percent-encoded, as browsers do. `None` when it holds none. Non-ASCII
+/// characters are left as they are: an IRI reference may hold them.
+fn encode_disallowed(reference: &str) -> Option<String> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let allowed = |c: char| {
+        !c.is_ascii() || c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
+    };
+    if reference.chars().all(allowed) {
+        return None;
+    }
+    let mut encoded: String = String::with_capacity(reference.len() + 8);
+    for c in reference.chars() {
+        if allowed(c) {
+            encoded.push(c);
+        } else {
+            let mut bytes: [u8; 4] = [0; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                encoded.push('%');
+                encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                encoded.push(char::from(HEX[usize::from(byte & 0xF)]));
+            }
+        }
+    }
+    Some(encoded)
+}
+
+/// The standard spelling of `ref_str` when it is in a non-standard form some other tools
+/// resolve (RFC 3986, RFC 6901): a fragment without its leading `/` (`#definitions/a` for
+/// `#/definitions/a`), `#/` for the document root (`a.json#/` for `a.json`), a `/` before the
+/// `#` (`a.json/#/x` for `a.json#/x`), an empty token in a pointer (`#/definitions//a` for
+/// `#/definitions/a`). `None` when it is in none of them.
+fn standard_spelling(ref_str: &str) -> Option<String> {
+    let (before, fragment) = ref_str.split_once('#')?;
+    // A `/` after a file name, before the `#`.
+    let before: &str = match before.strip_suffix('/') {
+        Some(stripped)
+            if stripped
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains('.')) =>
+        {
+            stripped
+        }
+        _ => before,
+    };
+    let fragment: String = if fragment == "/" {
+        String::new()
+    } else if !fragment.is_empty() && !fragment.starts_with('/') && fragment.contains('/') {
+        format!("/{fragment}")
+    } else if fragment.starts_with('/') && fragment.contains("//") {
+        let mut collapsed: String = String::with_capacity(fragment.len());
+        for c in fragment.chars() {
+            if !(c == '/' && collapsed.ends_with('/')) {
+                collapsed.push(c);
+            }
+        }
+        collapsed
+    } else {
+        fragment.to_string()
+    };
+    let spelled: String = match (before, fragment.as_str()) {
+        ("", "") => "#".to_string(),
+        (before, "") => before.to_string(),
+        (before, fragment) => format!("{before}#{fragment}"),
+    };
+    (spelled != ref_str).then_some(spelled)
+}
+
+/// The child of a JSON value at the JSON Pointer token `key` (unescaped): an object's member or
+/// an array's element.
+fn json_child<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+    match value {
+        Value::Object(map) => map.get(key),
+        Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+        _ => None,
+    }
+}
+
 /// The standard metaschemas, embedded so that `$ref` and `$schema` to them never need the
 /// network: `(URI without fragment, document text)`.
 pub(crate) const METASCHEMAS: &[(&str, &str)] = &[
@@ -448,6 +537,30 @@ pub enum RegistryError {
         /// The absolute URI it resolved to.
         target: String,
     },
+    /// A `$ref` is not a valid URI reference because it holds characters a URI may not hold
+    /// (`<`, `>`, a space, ...), and percent-encoding them would make it one, which
+    /// [`lenient_refs`](super::JsonSchemaSettings::lenient_refs) does. Its message names that
+    /// setting.
+    RefNeedsEncoding {
+        /// The `$ref` as written.
+        ref_str: String,
+        /// JSON Pointer (within its document) of the schema that has the `$ref`.
+        location: String,
+        /// Why it is not a valid URI reference.
+        reason: String,
+        /// The `$ref` with those characters percent-encoded.
+        encoded: String,
+    },
+    /// A `$ref` in a non-standard spelling some other tools resolve (a fragment without its
+    /// leading `/`, `#/` for the root, a `/` before the `#`, an empty or unescaped `/` in a JSON
+    /// Pointer) does not resolve; the message suggests the standard spelling. Its diagnostic is
+    /// `error`'s.
+    NonStandardRef {
+        /// Why the `$ref` as written does not resolve.
+        error: Box<RegistryError>,
+        /// The standard spelling of what the `$ref` likely means.
+        suggestion: String,
+    },
     /// A referenced document could not be retrieved.
     Retrieve {
         /// The document's URI.
@@ -490,7 +603,9 @@ impl RegistryError {
     pub fn ref_str(&self) -> Option<&str> {
         match self {
             RegistryError::UnresolvableRef { ref_str, .. }
-            | RegistryError::RefTargetNotSchema { ref_str, .. } => Some(ref_str),
+            | RegistryError::RefTargetNotSchema { ref_str, .. }
+            | RegistryError::RefNeedsEncoding { ref_str, .. } => Some(ref_str),
+            RegistryError::NonStandardRef { error, .. } => error.ref_str(),
             RegistryError::InvalidUri { .. }
             | RegistryError::DuplicateId { .. }
             | RegistryError::DuplicateAnchor { .. }
@@ -498,6 +613,17 @@ impl RegistryError {
             | RegistryError::Parse { .. }
             | RegistryError::InvalidKeywordValue { .. }
             | RegistryError::UnsupportedVocabulary { .. } => None,
+        }
+    }
+
+    /// The location of the `$ref` this error is about, when it is about one.
+    fn ref_location_mut(&mut self) -> Option<&mut String> {
+        match self {
+            RegistryError::UnresolvableRef { location, .. }
+            | RegistryError::RefTargetNotSchema { location, .. }
+            | RegistryError::RefNeedsEncoding { location, .. } => Some(location),
+            RegistryError::NonStandardRef { error, .. } => error.ref_location_mut(),
+            _ => None,
         }
     }
 }
@@ -540,6 +666,20 @@ impl fmt::Display for RegistryError {
                 "$ref \"{ref_str}\" at {} (\"{target}\") points at a value that is not a schema",
                 display_location(location)
             ),
+            RegistryError::RefNeedsEncoding {
+                ref_str,
+                location,
+                reason,
+                encoded,
+            } => write!(
+                f,
+                "$ref \"{ref_str}\" at {} is not a valid URI reference ({reason}): it holds characters a URI may not hold; {} to read it as \"{encoded}\"",
+                display_location(location),
+                crate::diagnostics::LENIENT_REFS_FIX
+            ),
+            RegistryError::NonStandardRef { error, suggestion } => {
+                write!(f, "{error}; did you mean \"{suggestion}\"?")
+            }
             RegistryError::Retrieve { uri, error } => {
                 write!(f, "could not retrieve \"{uri}\": {error}")
             }
@@ -1532,6 +1672,12 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         let mut settings: JsonSchemaSettings = self.settings.clone();
         settings.forced_spec_version = None;
         settings.default_spec_version = draft.or(settings.default_spec_version);
+        // A loaded document is read as leniently as the root document.
+        if !self.registry.documents.is_empty() {
+            let root: DialectSettings = self.dialect_settings(0);
+            settings.lenient_refs |= root.lenient_refs;
+            settings.lenient_booleans |= root.lenient_booleans;
+        }
         settings.unknown_schema_uri = super::settings::UnknownSchemaUri::Fallback;
         // A loaded document is JSON Schema, whatever the root was read as.
         settings.input_format = super::settings::InputFormat::JsonSchema;
@@ -1859,9 +2005,7 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         }
         for &(index, walk, visit) in unlocated {
             if let Some(location) = found.remove(&(walk, visit))
-                && let RegistryError::UnresolvableRef { location: at, .. }
-                | RegistryError::RefTargetNotSchema { location: at, .. } =
-                    &mut self.errors[index]
+                && let Some(at) = self.errors[index].ref_location_mut()
             {
                 *at = location;
             }
@@ -1944,10 +2088,13 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         {
             return Ok(());
         }
-        let target_uri: Result<Uri, String> = resolve_uri(
+        let target_uri: Result<Uri, BadRef> = match resolve_uri(
             &self.registry.resources[pending.scope.0].uri,
             &pending.ref_str,
-        );
+        ) {
+            Ok(uri) => Ok(uri),
+            Err(reason) => self.lenient_target(pending.scope, &pending.ref_str, reason),
+        };
         let known: Option<Scope> = match &target_uri {
             Ok(target_uri) => {
                 let resource_uri: Uri = without_fragment(target_uri);
@@ -1983,17 +2130,133 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
             self.parked.push(Some(pending));
             return Ok(());
         }
+        let scope: Scope = pending.scope;
+        self.resolve_target(pending, known, target_uri)
+            .map_err(|error| self.with_spelling_hint(scope, error))
+    }
+
+    /// The target of a `$ref` that is not a valid URI reference (`reason` says why) under
+    /// [`JsonSchemaSettings::lenient_refs`]: the `$ref` with the characters a URI may not hold
+    /// percent-encoded. Only reached when the `$ref` as written fails, so a standard `$ref`
+    /// costs nothing.
+    fn lenient_target(&self, scope: Scope, ref_str: &str, reason: String) -> Result<Uri, BadRef> {
+        let resource: &Resource = &self.registry.resources[scope.0];
+        let Some((encoded, uri)) = encode_disallowed(ref_str).and_then(|encoded| {
+            resolve_uri(&resource.uri, &encoded)
+                .ok()
+                .map(|uri| (encoded, uri))
+        }) else {
+            return Err(BadRef::Invalid(reason));
+        };
+        if self.settings.lenient_refs || self.dialect_settings(resource.document).lenient_refs {
+            Ok(uri)
+        } else {
+            Err(BadRef::NeedsEncoding { reason, encoded })
+        }
+    }
+
+    /// `error`, a `$ref` in `scope` failing, with the standard spelling of the `$ref` suggested
+    /// when it is in a non-standard form some other tools resolve (see
+    /// [`RegistryError::NonStandardRef`]).
+    fn with_spelling_hint(&self, scope: Scope, error: RegistryError) -> RegistryError {
+        let suggestion: Option<String> = match &error {
+            RegistryError::UnresolvableRef {
+                ref_str, reason, ..
+            } => (reason == "no such location")
+                .then(|| self.escaped_slash_spelling(scope, ref_str))
+                .flatten()
+                .or_else(|| standard_spelling(ref_str)),
+            RegistryError::RefTargetNotSchema { ref_str, .. } => standard_spelling(ref_str),
+            _ => None,
+        };
+        match suggestion {
+            Some(suggestion) if Some(suggestion.as_str()) != error.ref_str() => {
+                RegistryError::NonStandardRef {
+                    error: Box::new(error),
+                    suggestion,
+                }
+            }
+            _ => error,
+        }
+    }
+
+    /// `ref_str` (a JSON Pointer `$ref` in `scope` to no location) with `/` escaped as `~1` inside
+    /// the keys that hold it, when that names a location of the target document: `#/$defs/a/b`
+    /// for the key `a/b` spelled `#/$defs/a~1b`.
+    fn escaped_slash_spelling(&self, scope: Scope, ref_str: &str) -> Option<String> {
+        let (before, _) = ref_str.split_once('#')?;
+        let target_uri: Uri = resolve_uri(&self.registry.resources[scope.0].uri, ref_str).ok()?;
+        let fragment: String = target_uri
+            .fragment()?
+            .decode()
+            .to_string()
+            .ok()?
+            .into_owned();
+        let segments: Vec<String> = JsonPointer::try_from(fragment.as_str())
+            .ok()?
+            .segments()
+            .map(str::to_string)
+            .collect();
+        let resource: &Resource =
+            &self.registry.resources[self.by_uri.get(&without_fragment(&target_uri))?.0];
+        let root: Value = match self.registry.documents[resource.document].root.schema_ref() {
+            SchemaRef::Bool(value) => Value::Bool(value),
+            SchemaRef::Object(schema) => serde_json::to_value(schema).ok()?,
+        };
+        let mut value: &Value = &root;
+        for segment in &resource.pointer {
+            value = json_child(value, segment)?;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < segments.len() {
+            // The shortest run of segments from `i` that, joined by `/`, is a key here.
+            let (key, end, child) = (i..segments.len()).find_map(|end| {
+                let key: String = segments[i..=end].join("/");
+                json_child(value, &key).map(|child| (key, end, child))
+            })?;
+            value = child;
+            keys.push(key);
+            i = end + 1;
+        }
+        if keys.len() == segments.len() {
+            return None;
+        }
+        let mut pointer: String = String::new();
+        for key in &keys {
+            pointer.push('/');
+            pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+        }
+        Some(format!("{before}#{pointer}"))
+    }
+
+    /// Resolves a queued `$ref` whose resource is `known` (or is loaded now) at `target_uri`
+    /// (see [`Builder::resolve_pending`]).
+    fn resolve_target(
+        &mut self,
+        pending: PendingRef,
+        known: Option<Scope>,
+        target_uri: Result<Uri, BadRef>,
+    ) -> Result<(), RegistryError> {
         let ref_str: &str = &pending.ref_str;
         // A walk's `$ref` gets its location only if it fails (see `Builder::replay`).
         let location: String = match pending.origin {
             RefOrigin::Located(location) => location,
             RefOrigin::Walk { .. } => String::new(),
         };
-        let target_uri: Uri = target_uri.map_err(|reason| RegistryError::UnresolvableRef {
-            ref_str: ref_str.to_string(),
-            location: location.clone(),
-            target: ref_str.to_string(),
-            reason: format!("it is not a valid URI reference: {reason}"),
+        let target_uri: Uri = target_uri.map_err(|bad| match bad {
+            BadRef::Invalid(reason) => RegistryError::UnresolvableRef {
+                ref_str: ref_str.to_string(),
+                location: location.clone(),
+                target: ref_str.to_string(),
+                reason: format!("it is not a valid URI reference: {reason}"),
+            },
+            BadRef::NeedsEncoding { reason, encoded } => RegistryError::RefNeedsEncoding {
+                ref_str: ref_str.to_string(),
+                location: location.clone(),
+                reason,
+                encoded,
+            },
         })?;
         let resource_uri: Uri = without_fragment(&target_uri);
         let unresolvable = |reason: String| RegistryError::UnresolvableRef {
@@ -2334,7 +2597,10 @@ impl<'a, 'b: 'a> Builder<'a, 'b> {
         };
         let mut settings: JsonSchemaSettings = self.settings.clone();
         settings.disallow_unknown_fields = false;
-        settings.forced_spec_version = self.dialect_settings(document).forced_spec_version;
+        let recorded: DialectSettings = self.dialect_settings(document);
+        settings.forced_spec_version = recorded.forced_spec_version;
+        settings.lenient_refs |= recorded.lenient_refs;
+        settings.lenient_booleans |= recorded.lenient_booleans;
         let schema: Schema = Schema::new_from_serde_value_in_dialect(value, dialect, &settings)
             .map_err(|e| RegistryError::Parse {
                 uri: target_uri.to_string(),
@@ -3244,6 +3510,8 @@ impl crate::diagnostics::HasDiagnostic for RegistryError {
             RegistryError::DuplicateAnchor { .. } => crate::diagnostics::DUPLICATE_ANCHOR,
             RegistryError::UnresolvableRef { .. } => crate::diagnostics::UNRESOLVABLE_REF,
             RegistryError::RefTargetNotSchema { .. } => crate::diagnostics::REF_TARGET_NOT_SCHEMA,
+            RegistryError::RefNeedsEncoding { .. } => crate::diagnostics::REF_NEEDS_ENCODING,
+            RegistryError::NonStandardRef { error, .. } => error.diagnostic(),
             RegistryError::Retrieve { error, .. } => error.diagnostic(),
             RegistryError::Parse { .. } => crate::diagnostics::REFERENCED_DOCUMENT_INVALID,
             RegistryError::InvalidKeywordValue { .. } => crate::diagnostics::INVALID_KEYWORD_VALUE,
@@ -3264,9 +3532,10 @@ mod tests {
     }
     use super::{
         CLASSIFIED_KEYS, DEFAULT_BASE_URI, NESTING_CHECKED_NODES, Registry, RegistryDocumentKind,
-        RegistryError, RegistryErrors, Resolved, RetrieveError, Scope, UnknownRef, parse_uri,
-        strict_spelling,
+        RegistryError, RegistryErrors, Resolved, RetrieveError, Scope, UnknownRef,
+        encode_disallowed, parse_uri, strict_spelling,
     };
+    use crate::diagnostics::HasDiagnostic;
     use crate::json_pointer::JsonPointer;
     use crate::json_schema::dialect::{Dialect, FormatMode, VocabularyKind, VocabularySet};
     use crate::json_schema::json_schema::{JsonSchema, Schema, SchemaRef};
@@ -10358,6 +10627,199 @@ mod tests {
             .into_iter()
             .map(|document| document.schema)
             .collect();
+        assert_eq!(expected, actual);
+    }
+
+    // --- Lenient `$ref` spelling (`lenient_refs`) and spelling hints ---
+
+    /// The build error of a registry for `value` parsed with `settings`, with `documents`
+    /// (URI, document) to load.
+    fn build_error_with(
+        value: &Value,
+        settings: &JsonSchemaSettings,
+        documents: &[(&str, Value)],
+    ) -> Result<(), Vec<String>> {
+        let schema: JsonSchema = parse_with(value, settings);
+        documents
+            .iter()
+            .fold(
+                Registry::builder().base_uri("https://example.com/root.json"),
+                |builder, (uri, document)| builder.document(*uri, document.clone()),
+            )
+            .build(&schema)
+            .map(|_| ())
+            .map_err(|errors| errors.into_vec().iter().map(ToString::to_string).collect())
+    }
+
+    fn lenient_refs() -> JsonSchemaSettings {
+        JsonSchemaSettings::builder().lenient_refs(true).build()
+    }
+
+    #[test]
+    fn ref_with_angle_brackets_names_the_lenient_refs_setting() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$defs": {"A<B>": {"type": "string"}}, "properties": {"a": {"$ref": "#/$defs/A<B>"}}}),
+            &JsonSchemaSettings::default(),
+            &[],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#/$defs/A<B>\" at /properties/a is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; set JsonSchemaSettings::lenient_refs to read it as \"#/$defs/A%3CB%3E\"".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn ref_with_angle_brackets_reports_ref_needs_encoding_diagnostic() {
+        let schema: JsonSchema = parse(&json!({"$defs": {"A<B>": {}}, "$ref": "#/$defs/A<B>"}));
+        let errors: Vec<RegistryError> = build_error(&schema).expect_err("strict refuses it");
+        let expected: Vec<&str> = vec!["JSRS06020"];
+        let actual: Vec<&str> = errors.iter().map(|e| e.diagnostic().code).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_resolves_ref_with_angle_brackets() {
+        let schema: JsonSchema = parse_with(
+            &json!({"$defs": {"A<B>": {"type": "string"}}, "$ref": "#/$defs/A<B>"}),
+            &lenient_refs(),
+        );
+        let actual: ValidationResult = validate_default(&schema, &json!(1));
+        let expected: ValidationResult = Err(vec![ValidationError::new(
+            ValidationErrorKind::ExpectedString {
+                got: "number".to_string(),
+            },
+            JsonPointer::root(),
+            kl("/$ref/type"),
+        )]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_resolves_ref_with_a_space_in_a_loaded_document() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$ref": "my defs.json#/definitions/d"}),
+            &lenient_refs(),
+            &[(
+                "https://example.com/my%20defs.json",
+                json!({"definitions": {"d": {"$ref": "#/definitions/A B"}, "A B": {}}}),
+            )],
+        );
+        let expected: Result<(), Vec<String>> = Ok(());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn lenient_refs_still_refuses_ref_that_encoding_does_not_fix() {
+        let actual: Result<(), Vec<String>> =
+            build_error_with(&json!({"$ref": "#/$defs/a%zz"}), &lenient_refs(), &[]);
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#/$defs/a%zz\" at root (\"#/$defs/a%zz\") does not resolve: it is not a valid URI reference: invalid percent-encoded octet at index 9".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn encode_disallowed_encodes_only_characters_a_uri_may_not_hold() {
+        let expected: Option<String> = Some("my%20défs.json#/A%3CB%3E~1%7Cc".to_string());
+        let actual: Option<String> = encode_disallowed("my défs.json#/A<B>~1|c");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn encode_disallowed_leaves_a_valid_reference_alone() {
+        let expected: Option<String> = None;
+        let actual: Option<String> = encode_disallowed("a.json#/$defs/x~1y");
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn fragment_without_leading_slash_suggests_the_pointer() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"definitions": {"product": {}}, "$ref": "#definitions/product"}),
+            &lenient_refs(),
+            &[],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#definitions/product\" at root (\"https://example.com/root.json#definitions/product\") does not resolve: no anchor \"definitions/product\" in \"https://example.com/root.json\"; did you mean \"#/definitions/product\"?".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn hash_slash_for_the_root_suggests_the_document_alone() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$ref": "b.json#/"}),
+            &JsonSchemaSettings::default(),
+            &[("https://example.com/b.json", json!({"type": "string"}))],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"b.json#/\" at root (\"https://example.com/b.json#/\") points at a value that is not a schema; did you mean \"b.json\"?".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn slash_before_the_hash_suggests_dropping_it() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$ref": "b.json/#/definitions/x"}),
+            &JsonSchemaSettings::default(),
+            &[(
+                "https://example.com/b.json",
+                json!({"definitions": {"x": {}}}),
+            )],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"b.json/#/definitions/x\" at root (\"https://example.com/b.json/#/definitions/x\") does not resolve: could not retrieve \"https://example.com/b.json/\": retrieval is disabled; no document was given for \"https://example.com/b.json/\"; did you mean \"b.json#/definitions/x\"?".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn empty_pointer_token_suggests_collapsing_it() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"definitions": {"k": {}}, "$ref": "#/definitions//k"}),
+            &JsonSchemaSettings::default(),
+            &[],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#/definitions//k\" at root (\"https://example.com/root.json#/definitions//k\") does not resolve: no such location; did you mean \"#/definitions/k\"?".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn unescaped_slash_in_a_key_suggests_escaping_it() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$defs": {"a/b/c": {}}, "$ref": "#/$defs/a~1b/c"}),
+            &JsonSchemaSettings::default(),
+            &[],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#/$defs/a~1b/c\" at root (\"https://example.com/root.json#/$defs/a~1b/c\") does not resolve: no such location; did you mean \"#/$defs/a~1b~1c\"?".to_string(),
+        ]);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn non_standard_ref_keeps_its_error_diagnostic() {
+        let schema: JsonSchema =
+            parse(&json!({"definitions": {"k": {}}, "$ref": "#/definitions//k"}));
+        let errors: Vec<RegistryError> = build_error(&schema).expect_err("refused");
+        let expected: Vec<&str> = vec!["JSRS06013"];
+        let actual: Vec<&str> = errors.iter().map(|e| e.diagnostic().code).collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn missing_standard_ref_gets_no_suggestion() {
+        let actual: Result<(), Vec<String>> = build_error_with(
+            &json!({"$ref": "#/definitions/missing"}),
+            &JsonSchemaSettings::default(),
+            &[],
+        );
+        let expected: Result<(), Vec<String>> = Err(vec![
+            "$ref \"#/definitions/missing\" at root (\"https://example.com/root.json#/definitions/missing\") does not resolve: no such location".to_string(),
+        ]);
         assert_eq!(expected, actual);
     }
 }

@@ -69,13 +69,25 @@ const SPEC_VERSIONS: [(&str, SpecVersion); 10] = [
 ];
 
 /// JSON Schema Settings (`jss-`) arguments shared by every subcommand that reads a schema.
-fn jss_args() -> [Arg; 15] {
+fn jss_args() -> [Arg; 17] {
     [
         Arg::new("jss-disallow-unknown-fields")
             .long("jss-disallow-unknown-fields")
             .action(clap::ArgAction::SetTrue)
             .help(
                 "JSON Schema Settings: reject schema definitions with keys the draft does not define as keywords",
+            ),
+        Arg::new("jss-lenient-refs")
+            .long("jss-lenient-refs")
+            .action(clap::ArgAction::SetTrue)
+            .help(
+                "JSON Schema Settings: when a $ref is not a valid URI reference only because it holds characters a URI may not hold (a space, < or >), read it with those characters percent-encoded (default: strict RFC 3986 and RFC 6901)",
+            ),
+        Arg::new("jss-lenient-booleans")
+            .long("jss-lenient-booleans")
+            .action(clap::ArgAction::SetTrue)
+            .help(
+                "JSON Schema Settings: in drafts before 6, read a boolean where a schema goes as a schema: true as {} and false as {\"not\": {}} (default: an error)",
             ),
         Arg::new("jss-forced-spec-version")
             .long("jss-forced-spec-version")
@@ -154,7 +166,9 @@ fn jss_args() -> [Arg; 15] {
 
 fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     let mut builder = JsonSchemaSettings::builder()
-        .disallow_unknown_fields(matches.get_flag("jss-disallow-unknown-fields"));
+        .disallow_unknown_fields(matches.get_flag("jss-disallow-unknown-fields"))
+        .lenient_refs(matches.get_flag("jss-lenient-refs"))
+        .lenient_booleans(matches.get_flag("jss-lenient-booleans"));
     if let Some(spec_version) = spec_version(matches, "jss-forced-spec-version") {
         builder = builder.forced_spec_version(spec_version);
     }
@@ -243,12 +257,14 @@ fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
     })
 }
 
-/// The `jss-` arguments `lint` reads: only the ones that pick how a schema is read (its draft, or
-/// an `OpenAPI` document's components).
-const LINT_JSS_ARGS: [&str; 3] = [
+/// The `jss-` arguments `lint` reads: only the ones that pick how a schema is read (its draft, an
+/// `OpenAPI` document's components, and the leniencies that let it be read at all).
+const LINT_JSS_ARGS: [&str; 5] = [
     "jss-forced-spec-version",
     "jss-default-spec-version",
     "jss-input-format",
+    "jss-lenient-refs",
+    "jss-lenient-booleans",
 ];
 
 /// The arguments of `lint`.
@@ -825,7 +841,9 @@ pub fn run() {
             let schemas: Vec<PathBuf> = lint_m
                 .get_many::<PathBuf>("schemas")
                 .map_or_default(|it| it.cloned().collect());
-            let mut settings = JsonSchemaSettings::builder();
+            let mut settings = JsonSchemaSettings::builder()
+                .lenient_refs(lint_m.get_flag("jss-lenient-refs"))
+                .lenient_booleans(lint_m.get_flag("jss-lenient-booleans"));
             if let Some(version) = spec_version(lint_m, "jss-forced-spec-version") {
                 settings = settings.forced_spec_version(version);
             }

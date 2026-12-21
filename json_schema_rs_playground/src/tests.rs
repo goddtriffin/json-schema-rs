@@ -49,6 +49,7 @@ fn forced(dialect: Dialect) -> Settings {
         dialect,
         force_dialect: true,
         formats: Formats::Draft,
+        ..Settings::default()
     }
 }
 
@@ -140,6 +141,7 @@ fn default_dialect_applies_only_without_schema_keyword() {
         dialect: Dialect::Draft04,
         force_dialect: false,
         formats: Formats::Draft,
+        ..Settings::default()
     };
     let schema: &str =
         r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "integer"}"#;
@@ -966,5 +968,85 @@ fn error_through_a_reference_into_a_document_with_a_bom_points_into_it() {
                 .collect()
         })
         .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn ref_with_angle_brackets_names_the_lenient_refs_toggle() {
+    let expected: Vec<String> = vec![
+        "$ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; turn on Settings > Lenient $ref spelling to read it as \"#/$defs/A%3CB%3E\"".to_string(),
+    ];
+    let actual: Vec<String> = problems(&validate(&request(
+        &[(
+            "s.json",
+            r##"{"$defs": {"A<B>": {"type": "string"}}, "$ref": "#/$defs/A<B>"}"##,
+        )],
+        &[r#""a""#],
+        Settings::default(),
+    )))
+    .into_iter()
+    .map(|problem: Problem| problem.message)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn lenient_refs_toggle_resolves_ref_with_angle_brackets() {
+    let settings: Settings = Settings {
+        lenient_refs: true,
+        ..Settings::default()
+    };
+    let expected: bool = false;
+    let actual: bool = is_valid(
+        &validate(&request(
+            &[(
+                "s.json",
+                r##"{"$defs": {"A<B>": {"type": "string"}}, "$ref": "#/$defs/A<B>"}"##,
+            )],
+            &["1"],
+            settings,
+        )),
+        0,
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn draft4_boolean_subschema_names_the_lenient_booleans_toggle() {
+    let expected: Vec<String> = vec![
+        "invalid \"properties\" value {\"a\":false} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: turn on Settings > Lenient booleans to read true as {} and false as {\"not\": {}}".to_string(),
+    ];
+    let actual: Vec<String> = problems(&validate(&request(
+        &[(
+            "s.json",
+            r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"a": false}}"#,
+        )],
+        &[r#"{"a": 1}"#],
+        Settings::default(),
+    )))
+    .into_iter()
+    .map(|problem: Problem| problem.message)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn lenient_booleans_toggle_reads_false_as_a_schema() {
+    let settings: Settings = Settings {
+        lenient_booleans: true,
+        ..Settings::default()
+    };
+    let expected: bool = false;
+    let actual: bool = is_valid(
+        &validate(&request(
+            &[(
+                "s.json",
+                r#"{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"a": false}}"#,
+            )],
+            &[r#"{"a": 1}"#],
+            settings,
+        )),
+        0,
+    );
     assert_eq!(expected, actual);
 }

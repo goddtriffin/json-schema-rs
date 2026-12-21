@@ -11214,3 +11214,58 @@ fn cli_lint_openapi_30_reads_schema_object_fields_as_keywords() {
     ];
     assert_eq!(expected, actual);
 }
+
+#[test]
+fn cli_validate_ref_with_angle_brackets_names_the_lenient_refs_flag() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(
+        r##"{"$defs":{"A<B>":{"type":"string"}},"$ref":"#/$defs/A<B>"}"##,
+        r#""a""#,
+        &[],
+    );
+    let expected: (i32, String) = (
+        2,
+        "error[JSRS06020] ref-needs-encoding: schema: $ref \"#/$defs/A<B>\" at root is not a valid URI reference (unexpected character at index 9): it holds characters a URI may not hold; rerun with --jss-lenient-refs to read it as \"#/$defs/A%3CB%3E\"\nerror[JSRS08007] schema-unusable: the schema cannot be used: 1 problem(s)\nFor more information about JSRS06020, see https://jsonschemars.com/diagnostics/jsrs06020-ref-needs-encoding\nFor more information about JSRS08007, see https://jsonschemars.com/diagnostics/jsrs08007-schema-unusable\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_lenient_refs_flag_resolves_ref_with_angle_brackets() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(
+        r##"{"$defs":{"A<B>":{"type":"string"}},"$ref":"#/$defs/A<B>"}"##,
+        r#""a""#,
+        &["--jss-lenient-refs"],
+    );
+    let expected: (i32, String) = (0, String::new());
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_draft4_boolean_subschema_names_the_lenient_booleans_flag() {
+    let (path, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":false}}"#,
+        r#"{"a":1}"#,
+        &[],
+    );
+    let expected: (i32, String) = (
+        2,
+        format!(
+            "error[JSRS01026] boolean-subschema: {path}: invalid \"properties\" value {{\"a\":false}} at root: expected an object whose values are schemas (objects); boolean schemas came in draft 6: rerun with --jss-lenient-booleans to read true as {{}} and false as {{\"not\": {{}}}}\nerror[JSRS08006] input-failed: schema ingestion failed with 1 error(s)\nFor more information about JSRS01026, see https://jsonschemars.com/diagnostics/jsrs01026-boolean-subschema\nFor more information about JSRS08006, see https://jsonschemars.com/diagnostics/jsrs08006-input-failed\n"
+        ),
+    );
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cli_validate_lenient_booleans_flag_reads_false_as_a_schema() {
+    let (_, actual): (String, (i32, String)) = run_cli_validate(
+        r#"{"$schema":"http://json-schema.org/draft-04/schema#","properties":{"a":false}}"#,
+        r#"{"a":1}"#,
+        &["--jss-lenient-booleans"],
+    );
+    let expected: (i32, String) = (
+        1,
+        "error[JSRS04021] not: /a: instance matches the schema of not\nerror[JSRS08008] payloads-invalid: validation failed with 1 error(s)\nFor more information about JSRS04021, see https://jsonschemars.com/diagnostics/jsrs04021-not\nFor more information about JSRS08008, see https://jsonschemars.com/diagnostics/jsrs08008-payloads-invalid\n".to_string(),
+    );
+    assert_eq!(expected, actual);
+}

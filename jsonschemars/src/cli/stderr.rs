@@ -3,11 +3,17 @@
 //! the end a link to the docs page of each code shown (DESIGN.md, *Diagnostics*).
 
 use json_schema_rs::ErrorList;
-use json_schema_rs::diagnostics::{Diagnostic, HasDiagnostic, Severity};
+use json_schema_rs::diagnostics::{self, Diagnostic, HasDiagnostic, Severity};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The CLI's words for the fix `--jss-lenient-refs` makes, in place of the library's.
+const LENIENT_REFS_FIX: &str = "rerun with --jss-lenient-refs";
+
+/// The CLI's words for the fix `--jss-lenient-booleans` makes, in place of the library's.
+const LENIENT_BOOLEANS_FIX: &str = "rerun with --jss-lenient-booleans";
 
 /// Set by the first stderr write that fails; every later message is dropped.
 static STDERR_FAILED: AtomicBool = AtomicBool::new(false);
@@ -30,7 +36,8 @@ pub(crate) fn write_stderr_line(line: fmt::Arguments<'_>) {
     }
 }
 
-/// Writes `severity[CODE] name: message` (each line of a message that has several), and
+/// Writes `severity[CODE] name: message` (each line of a message that has several), with the
+/// library's words for a lenient setting's fix in the CLI's (the flag to rerun with), and
 /// remembers the diagnostic for [`write_docs_links`].
 pub(crate) fn write_diagnostic(
     severity: Severity,
@@ -38,7 +45,11 @@ pub(crate) fn write_diagnostic(
     message: fmt::Arguments<'_>,
 ) {
     remember(diagnostic);
-    let message: String = fmt::format(message);
+    let message: String = diagnostics::spell_fixes(
+        &fmt::format(message),
+        LENIENT_REFS_FIX,
+        LENIENT_BOOLEANS_FIX,
+    );
     for line in message.lines() {
         write_stderr_line(format_args!("{}", diagnostic.label_as(severity, line)));
     }
@@ -78,10 +89,16 @@ pub(crate) struct Problem {
 }
 
 impl Problem {
+    /// A problem; a lenient setting's fix in its message is in the CLI's words (the flag to rerun
+    /// with), for the JSON outputs as for stderr.
     pub(crate) fn new(diagnostic: &'static Diagnostic, message: impl Into<String>) -> Self {
         Problem {
             diagnostic,
-            message: message.into(),
+            message: diagnostics::spell_fixes(
+                &message.into(),
+                LENIENT_REFS_FIX,
+                LENIENT_BOOLEANS_FIX,
+            ),
         }
     }
 

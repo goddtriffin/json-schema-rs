@@ -15,7 +15,9 @@
 //! - `exclude`: files under those directories that are not schemas to generate from (instances,
 //!   expected output, configuration, schemas the competitor expects to be rejected), each with
 //!   its reason; a key ending in `/` leaves out a whole directory;
-//! - `xfail`: known failures, each linked to the issue that tracks it.
+//! - `xfail`: known failures, each linked to the issue that tracks it;
+//! - `settings`: files read with an opt-in leniency on (`lenient_refs`, `lenient_booleans`),
+//!   because the competitor reads their non-standard spelling; every other file gets none.
 //!
 //! The run fails on an unexpected failure, an unexpected pass (an `xfail` entry that now
 //! generates: remove it), and a stale entry (an `exclude` or `xfail` path, or a source
@@ -43,6 +45,17 @@ struct Manifest {
     sources: Vec<Source>,
     exclude: BTreeMap<String, String>,
     xfail: BTreeMap<String, String>,
+    settings: BTreeMap<String, FileSettings>,
+}
+
+/// The opt-in leniencies one file is read with.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSettings {
+    #[serde(default)]
+    lenient_refs: bool,
+    #[serde(default)]
+    lenient_booleans: bool,
 }
 
 /// One competitor's test schemas.
@@ -160,11 +173,14 @@ fn generate(
     clone_root: &Path,
     ids: Arc<IdIndex>,
     default_draft: SpecVersion,
+    file_settings: FileSettings,
 ) -> Result<(), String> {
     let text: String =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let settings: JsonSchemaSettings = JsonSchemaSettings::builder()
         .default_spec_version(default_draft)
+        .lenient_refs(file_settings.lenient_refs)
+        .lenient_booleans(file_settings.lenient_booleans)
         .build();
     let schema: Schema = Schema::new_from_str(&text, &settings).map_err(|e| e.to_string())?;
     let uri: String =
@@ -181,17 +197,30 @@ fn generate(
         .map_err(|e| e.to_string())
 }
 
-/// The trial for one schema: generation must succeed, or fail when it is a known failure.
-fn trial(
+/// One schema file to generate from, with how it is read and whether it is a known failure.
+struct Case {
     name: String,
     path: PathBuf,
     clone_root: PathBuf,
     ids: Arc<IdIndex>,
     draft: SpecVersion,
+    settings: FileSettings,
     xfail: Option<String>,
-) -> Trial {
+}
+
+/// The trial for one schema: generation must succeed, or fail when it is a known failure.
+fn trial(case: Case) -> Trial {
+    let Case {
+        name,
+        path,
+        clone_root,
+        ids,
+        draft,
+        settings,
+        xfail,
+    } = case;
     Trial::test(name, move || {
-        let result: Result<(), String> = generate(&path, &clone_root, ids, draft);
+        let result: Result<(), String> = generate(&path, &clone_root, ids, draft, settings);
         match (result, xfail) {
             (Ok(()), None) | (Err(_), Some(_)) => Ok(()),
             (Err(error), None) => Err(Failed::from(error)),
@@ -256,17 +285,24 @@ fn main() {
                 continue;
             }
             let xfail: Option<String> = manifest.xfail.get(&name).cloned();
-            trials.push(trial(
+            let settings: FileSettings = manifest.settings.get(&name).copied().unwrap_or_default();
+            trials.push(trial(Case {
                 name,
                 path,
-                clone_root.clone(),
-                Arc::clone(&ids),
+                clone_root: clone_root.clone(),
+                ids: Arc::clone(&ids),
                 draft,
+                settings,
                 xfail,
-            ));
+            }));
         }
     }
-    for name in manifest.exclude.keys().chain(manifest.xfail.keys()) {
+    for name in manifest
+        .exclude
+        .keys()
+        .chain(manifest.xfail.keys())
+        .chain(manifest.settings.keys())
+    {
         let found: bool = if name.ends_with('/') {
             seen.iter().any(|seen| seen.starts_with(name.as_str()))
         } else {

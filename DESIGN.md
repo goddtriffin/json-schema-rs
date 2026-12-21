@@ -271,8 +271,15 @@ keywords.
   Containers (`type`, `required`, `allOf`, `properties`, ...) are read typed until the first wrong
   entry, then kept whole as written, so the usual case costs no extra copy.
 - **Draft 4 has no boolean schemas.** Only `additionalProperties` and `additionalItems` take a boolean
-  there; `"not": true` or `"properties": {"a": true}` is an `InvalidKeywordValue` with its path. No
-  draft-4 case of the JSON Schema Test Suite uses one elsewhere.
+  there; `"not": true` or `"properties": {"a": true}` is a `BooleanSubschema` error with its path, which
+  names the fix. No draft-4 case of the JSON Schema Test Suite uses one elsewhere.
+- **Lenient booleans (opt-in, `lenient_booleans`).** Some generators' own draft-4 tests use boolean
+  subschemas anyway (typify, datamodel-code-generator). With the setting the read rewrites each one where
+  a schema goes, typed or raw (`not`), to `{}` for `true` and `{"not": {}}` for `false`, the forms draft 6
+  later gave them, so every consumer sees a plain draft-4 schema. Strict stays the default because a
+  draft-4 validator must reject these documents. The setting is recorded in the root's dialect settings, so
+  a document a `$ref` loads is read the same way. A duplicate object key stays an error with no setting:
+  parsers disagree on which value wins (Todd, 2026-12-20, #779).
 - **A draft-4 bound that is not a number** keeps its `exclusiveMinimum` / `exclusiveMaximum` flag as
   written, so the error names `minimum` / `maximum`, the keyword actually wrong.
 - **An unknown `$schema`** is resolved only by the registry, so at parse time the vocabularies are not
@@ -694,6 +701,31 @@ codegen share that result, so a dangling `$ref` or one that points at a non-sche
 may go anywhere a schema can be: typed keywords, keywords the model keeps raw (`not`, `if`), unknown keywords
 (`#/components/schemas/A`) and data keywords (`#/examples/0`). A raw target is parsed once and kept by the
 registry.
+
+**Lenient `$ref` spelling.** A `$ref` is read as an RFC 3986 URI reference whose fragment is an RFC 6901
+JSON Pointer, nothing else. Generators in the wild accept six non-standard spellings; only the first can be
+read without guessing, so only it has a setting (Todd, 2026-12-20, #778):
+
+| Form | Example | Read |
+|---|---|---|
+| 1. characters a URI may not hold | `#/$defs/Line Item`, `my defs.json`, `#/$defs/A<B>` | with `lenient_refs`: percent-encoded (`Line%20Item`) |
+| 2. unescaped `/` in a key | `#/$defs/a/b` for the key `a/b` | error: did you mean `#/$defs/a~1b`? |
+| 3. fragment without its leading `/` | `#definitions/x` | error: did you mean `#/definitions/x`? |
+| 4. `#/` for a document's root | `b.json#/` | error: did you mean `b.json`? |
+| 5. `/` before the `#` | `a.json/#/x` | error: did you mean `a.json#/x`? |
+| 6. an empty pointer token | `#/definitions//k` | error: did you mean `#/definitions/k`? |
+
+- **Form 1.** `lenient_refs` (`--jss-lenient-refs`, the macro's `lenient_refs = true`, the playground's
+  toggle) percent-encodes ASCII characters a URI may not hold (space, `<`, `>`, `"`, `{`, `}`, `|`, `\`,
+  `^`, `` ` ``), and only when the strict reading fails, so a valid reference is never read twice and strict
+  resolution costs nothing more. Without the setting the `RefNeedsEncoding` error names it and shows the
+  encoded reference. The setting is recorded in the root's dialect settings, so loaded documents follow it.
+- **Forms 2 to 6** are never accepted: each is a valid reference to another place (or an anchor), and
+  guessing would resolve some to the wrong schema. When such a `$ref` fails, the error adds "did you mean
+  …?" with the standard spelling, computed only on the error path.
+- Each front end names its own fix in the message: the library's `set JsonSchemaSettings::lenient_refs`
+  becomes "rerun with --jss-lenient-refs" in the CLI, "add `lenient_refs = true`" in the macro, and the
+  toggle in the playground (`diagnostics::spell_fixes`); likewise for `lenient_booleans`.
 
 **Siblings.** The registry follows the draft: in drafts 4–7 a sibling `$id` does not move the base URI. The
 validator follows the dialect's `ref_siblings`, which `JsonSchemaSettings::ref_siblings` overrides; evaluating

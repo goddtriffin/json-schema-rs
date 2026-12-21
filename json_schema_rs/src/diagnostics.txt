@@ -28,6 +28,7 @@ JSRS01022 openapi-invalid-paths active
 JSRS01023 openapi-invalid-webhooks active
 JSRS01024 openapi-unresolved-reference active
 JSRS01025 openapi-reference-cycle active
+JSRS01026 boolean-subschema active
 JSRS02001 unknown-keyword active
 JSRS02002 other-draft-keyword active
 JSRS02003 inapplicable-keyword active
@@ -162,6 +163,7 @@ JSRS06016 unsupported-vocabulary active
 JSRS06017 mixed-dialects active
 JSRS06018 ref-cycle active
 JSRS06019 schema-serialize-failed active
+JSRS06020 ref-needs-encoding active
 JSRS07001 format active
 JSRS07002 unknown-format active
 JSRS08001 usage active

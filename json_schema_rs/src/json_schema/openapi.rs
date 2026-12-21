@@ -196,6 +196,17 @@ impl Locations {
                 value,
                 expected,
             },
+            JsonSchemaParseError::BooleanSubschema {
+                keyword,
+                path,
+                value,
+                expected,
+            } => JsonSchemaParseError::BooleanSubschema {
+                keyword,
+                path: self.restore(&path),
+                value,
+                expected,
+            },
             JsonSchemaParseError::DepthLimitExceeded { limit, path } => {
                 JsonSchemaParseError::DepthLimitExceeded {
                     limit,

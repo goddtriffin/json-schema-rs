@@ -191,6 +191,26 @@ pub struct JsonSchemaSettings {
     /// [`OpenApiError::OperationSchemasWithoutOpenApi`](super::error::OpenApiError::OperationSchemasWithoutOpenApi)
     /// when it is [`OperationSchemas::Included`] under [`InputFormat::JsonSchema`].
     pub openapi_operation_schemas: OperationSchemas,
+
+    /// Whether a `$ref` holding characters a URI may not hold (`<`, `>`, a space, ...) is read as
+    /// if they were percent-encoded, as browsers do: `#/definitions/Conditional<FieldDef>` as
+    /// `#/definitions/Conditional%3CFieldDef%3E`. Applies only when the `$ref` is not a valid URI
+    /// reference as written, so a standard `$ref` resolves the same either way. When `false`
+    /// (the default) such a `$ref` fails with
+    /// [`RegistryError::RefNeedsEncoding`](super::RegistryError::RefNeedsEncoding), which names
+    /// this setting. Other non-standard spellings (a fragment without its leading `/`, `#/` for
+    /// the root, an unescaped `/` inside a key) are never accepted; their errors suggest the
+    /// standard spelling (DESIGN.md, *Lenient `$ref` spelling*). Documents a `$ref` loads inherit
+    /// it.
+    pub lenient_refs: bool,
+
+    /// Whether draft 4 reads a boolean subschema (`"properties": {"a": true}`), which draft 4
+    /// does not define, as later drafts do: `true` as `{}` and `false` as `{"not": {}}`. When
+    /// `false` (the default) such a value fails with
+    /// [`JsonSchemaParseError::BooleanSubschema`], which names this setting. Drafts 6 and
+    /// later take boolean schemas anyway, and `additionalProperties` and `additionalItems` take
+    /// booleans in draft 4. Documents a `$ref` loads inherit it.
+    pub lenient_booleans: bool,
 }
 
 /// Builder for [`JsonSchemaSettings`].
@@ -212,6 +232,8 @@ pub struct JsonSchemaSettingsBuilder {
     openapi_document_uri: Option<String>,
     openapi_nullable_ref: Option<NullableRef>,
     openapi_operation_schemas: Option<OperationSchemas>,
+    lenient_refs: Option<bool>,
+    lenient_booleans: Option<bool>,
 }
 
 impl JsonSchemaSettingsBuilder {
@@ -348,6 +370,22 @@ impl JsonSchemaSettingsBuilder {
         self
     }
 
+    /// Read a `$ref` holding characters a URI may not hold as if they were percent-encoded (see
+    /// [`JsonSchemaSettings::lenient_refs`]).
+    #[must_use]
+    pub fn lenient_refs(mut self, value: bool) -> Self {
+        self.lenient_refs = Some(value);
+        self
+    }
+
+    /// Read draft 4's boolean subschemas as `{}` and `{"not": {}}` (see
+    /// [`JsonSchemaSettings::lenient_booleans`]).
+    #[must_use]
+    pub fn lenient_booleans(mut self, value: bool) -> Self {
+        self.lenient_booleans = Some(value);
+        self
+    }
+
     /// Build the settings. Any option not set uses its per-option default.
     #[must_use]
     pub fn build(self) -> JsonSchemaSettings {
@@ -368,12 +406,16 @@ impl JsonSchemaSettingsBuilder {
             openapi_document_uri: self.openapi_document_uri,
             openapi_nullable_ref: self.openapi_nullable_ref.unwrap_or_default(),
             openapi_operation_schemas: self.openapi_operation_schemas.unwrap_or_default(),
+            lenient_refs: self.lenient_refs.unwrap_or(false),
+            lenient_booleans: self.lenient_booleans.unwrap_or(false),
         }
     }
 }
 
-/// The settings that decide a document's dialects: the draft overrides and the per-flag
-/// overrides of [`JsonSchemaSettings`]. Parsing records them on the root
+/// The settings that decide how a document's schema resources are read: the draft overrides and
+/// the per-flag overrides of [`JsonSchemaSettings`], and its leniencies
+/// ([`lenient_refs`](JsonSchemaSettings::lenient_refs),
+/// [`lenient_booleans`](JsonSchemaSettings::lenient_booleans)). Parsing records them on the root
 /// ([`JsonSchema::dialect_settings`](super::JsonSchema::dialect_settings)) so the registry can
 /// apply them to every schema resource of the document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -394,6 +436,10 @@ pub struct DialectSettings {
     pub exclusive_bounds: Option<ExclusiveBounds>,
     /// See [`JsonSchemaSettings::ref_siblings`].
     pub ref_siblings: Option<RefSiblings>,
+    /// See [`JsonSchemaSettings::lenient_refs`].
+    pub lenient_refs: bool,
+    /// See [`JsonSchemaSettings::lenient_booleans`].
+    pub lenient_booleans: bool,
 }
 
 impl DialectSettings {
@@ -435,6 +481,8 @@ impl JsonSchemaSettings {
             integer_semantics: self.integer_semantics,
             exclusive_bounds: self.exclusive_bounds,
             ref_siblings: self.ref_siblings,
+            lenient_refs: self.lenient_refs,
+            lenient_booleans: self.lenient_booleans,
         }
     }
 
@@ -458,6 +506,8 @@ impl JsonSchemaSettings {
             openapi_document_uri: None,
             openapi_nullable_ref: NullableRef::Ignored,
             openapi_operation_schemas: OperationSchemas::Ignored,
+            lenient_refs: dialect.lenient_refs,
+            lenient_booleans: dialect.lenient_booleans,
         }
     }
 
@@ -608,6 +658,8 @@ mod tests {
             openapi_document_uri: Some("file:///api/petstore.yaml".to_string()),
             openapi_nullable_ref: NullableRef::AllowsNull,
             openapi_operation_schemas: OperationSchemas::Included,
+            lenient_refs: true,
+            lenient_booleans: true,
         };
         let actual: JsonSchemaSettings = JsonSchemaSettings::builder()
             .disallow_unknown_fields(true)
@@ -626,6 +678,8 @@ mod tests {
             .openapi_document_uri("file:///api/petstore.yaml")
             .openapi_nullable_ref(NullableRef::AllowsNull)
             .openapi_operation_schemas(OperationSchemas::Included)
+            .lenient_refs(true)
+            .lenient_booleans(true)
             .build();
         assert_eq!(expected, actual);
     }

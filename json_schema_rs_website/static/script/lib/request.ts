@@ -11,6 +11,8 @@ export interface Settings {
   dialect: string;
   force_dialect: boolean;
   formats: string;
+  lenient_refs: boolean;
+  lenient_booleans: boolean;
 }
 
 export interface Request {
@@ -59,6 +61,8 @@ export function readRequest(value: unknown, choices: Choices): Request | null {
       dialect,
       force_dialect: settings.force_dialect === true && dialect !== DEFAULT_DIALECT,
       formats: oneOf(settings.formats, choices.formats, DEFAULT_FORMATS),
+      lenient_refs: settings.lenient_refs === true,
+      lenient_booleans: settings.lenient_booleans === true,
     },
   };
 }

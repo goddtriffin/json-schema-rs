@@ -116,7 +116,13 @@ async function validateUrl(): Promise<string> {
     schemas: [{ name: "schema.json", text: output() ?? "" }],
     root: null,
     instances: [{ name: "instance.json", text: instance }],
-    settings: { dialect: "auto", force_dialect: false, formats: "draft" },
+    settings: {
+      dialect: "auto",
+      force_dialect: false,
+      formats: "draft",
+      lenient_refs: false,
+      lenient_booleans: false,
+    },
   };
   return VALIDATE_PATH + (await encodeFragment(request) ?? "");
 }

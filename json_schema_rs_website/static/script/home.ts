@@ -33,7 +33,13 @@ const state: Request = {
   schemas: [{ name: hosts.schema.dataset.name!, text: editors.schema.getText() }],
   root: null,
   instances: [{ name: hosts.instance.dataset.name!, text: editors.instance.getText() }],
-  settings: { dialect: DEFAULT_DIALECT, force_dialect: false, formats: DEFAULT_FORMATS },
+  settings: {
+    dialect: DEFAULT_DIALECT,
+    force_dialect: false,
+    formats: DEFAULT_FORMATS,
+    lenient_refs: false,
+    lenient_booleans: false,
+  },
 };
 
 /** Mark the lines the results point to. */

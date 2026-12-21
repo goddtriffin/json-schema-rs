@@ -171,12 +171,26 @@ pub struct Settings {
     pub force_dialect: bool,
     #[serde(default)]
     pub formats: Formats,
+    /// [`JsonSchemaSettings::lenient_refs`]: percent-encode the characters a `$ref` may not hold.
+    #[serde(default)]
+    pub lenient_refs: bool,
+    /// [`JsonSchemaSettings::lenient_booleans`]: read `true` / `false` subschemas before draft 6.
+    #[serde(default)]
+    pub lenient_booleans: bool,
 }
+
+/// The playground's words for the fix [`Settings::lenient_refs`] makes: its toggle.
+const LENIENT_REFS_FIX: &str = "turn on Settings > Lenient $ref spelling";
+
+/// The playground's words for the fix [`Settings::lenient_booleans`] makes: its toggle.
+const LENIENT_BOOLEANS_FIX: &str = "turn on Settings > Lenient booleans";
 
 impl Settings {
     #[must_use]
     pub fn schema_settings(self) -> JsonSchemaSettings {
-        let mut builder: JsonSchemaSettingsBuilder = JsonSchemaSettings::builder();
+        let mut builder: JsonSchemaSettingsBuilder = JsonSchemaSettings::builder()
+            .lenient_refs(self.lenient_refs)
+            .lenient_booleans(self.lenient_booleans);
         if let Some(version) = self.dialect.spec_version() {
             builder = if self.force_dialect {
                 builder.forced_spec_version(version)
@@ -262,7 +276,8 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// A problem of `diagnostic`'s kind.
+    /// A problem of `diagnostic`'s kind; a lenient setting's fix in its message is in the
+    /// playground's words (the toggle to turn on).
     #[must_use]
     pub fn new(
         diagnostic: &Diagnostic,
@@ -274,7 +289,13 @@ impl Problem {
             document,
             code: diagnostic.code.to_string(),
             name: diagnostic.name.to_string(),
-            message,
+            message: if message.contains(diagnostics::LENIENT_REFS_FIX)
+                || message.contains(diagnostics::LENIENT_BOOLEANS_FIX)
+            {
+                diagnostics::spell_fixes(&message, LENIENT_REFS_FIX, LENIENT_BOOLEANS_FIX)
+            } else {
+                message
+            },
             at,
         }
     }
