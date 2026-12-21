@@ -6,7 +6,7 @@
 //! - [`ReverseCodeGenSettings::transforms`](super::ReverseCodeGenSettings::transforms) run on
 //!   the finished document, in the target dialect (after the generator has converted it), in
 //!   order: each once on the document root (without its definitions) and once on each
-//!   definition.
+//!   definition, those nested in a schema resource included.
 //! - `#[json_schema(transform = expr)]` runs `expr` on the schema of one derived type or field,
 //!   as the derive builds it (2020-12, before the target-dialect conversion).
 //!
@@ -32,11 +32,12 @@
 //! assert_eq!(generated.to_value()["x-generated"], true);
 //! ```
 
-use crate::json_schema::{Dialect, SpecVersion};
+use crate::json_schema::{Dialect, SpecVersion, SubschemaPosition};
 use serde_json::{Map, Value};
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::LazyLock;
 
 /// Rewrites a schema written as JSON.
 ///
@@ -89,37 +90,47 @@ impl fmt::Debug for dyn GenTransform {
     }
 }
 
-/// The keywords whose value is one subschema.
-const SINGLE: [&str; 11] = [
-    "additionalItems",
-    "additionalProperties",
-    "contains",
-    "contentSchema",
-    "else",
-    "if",
-    "not",
-    "propertyNames",
-    "then",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-];
+/// Every keyword of any dialect whose value holds subschemas, with where it holds them, sorted
+/// by name: read from the dialects' keyword tables, so it cannot drift from them. A keyword whose
+/// position differs between drafts (`items`: one schema in 2020-12, one or an array before)
+/// takes the widest.
+static SUBSCHEMA_KEYWORDS: LazyLock<Vec<(&'static str, SubschemaPosition)>> = LazyLock::new(|| {
+    let mut by_name: BTreeMap<&'static str, SubschemaPosition> = BTreeMap::new();
+    for spec_version in [
+        SpecVersion::Draft03,
+        SpecVersion::Draft04,
+        SpecVersion::Draft06,
+        SpecVersion::Draft07,
+        SpecVersion::Draft201909,
+        SpecVersion::Draft202012,
+    ] {
+        for keyword in Dialect::for_spec_version(spec_version).keywords() {
+            let Some(position) = keyword.subschemas else {
+                continue;
+            };
+            by_name
+                .entry(keyword.name)
+                .and_modify(|seen: &mut SubschemaPosition| {
+                    if *seen == SubschemaPosition::Single
+                        && position == SubschemaPosition::SingleOrArray
+                    {
+                        *seen = position;
+                    }
+                })
+                .or_insert(position);
+        }
+    }
+    by_name.into_iter().collect()
+});
 
-/// The keywords whose value is an array of subschemas.
-const ARRAY: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
-
-/// The keywords whose value is a subschema or an array of them.
-const SINGLE_OR_ARRAY: [&str; 2] = ["items", "extends"];
-
-/// The keywords whose value is an object of subschemas. `dependencies` holds property-name
-/// arrays too, which are not schemas and are left alone.
-const MAP: [&str; 6] = [
-    "$defs",
-    "definitions",
-    "dependencies",
-    "dependentSchemas",
-    "patternProperties",
-    "properties",
-];
+/// Where `keyword`'s value holds subschemas in some dialect, or `None`.
+fn subschema_position(keyword: &str) -> Option<SubschemaPosition> {
+    let keywords: &[(&'static str, SubschemaPosition)] = &SUBSCHEMA_KEYWORDS;
+    keywords
+        .binary_search_by(|(name, _)| (*name).cmp(keyword))
+        .ok()
+        .map(|i| keywords[i].1)
+}
 
 /// The direct subschemas of `schema` with the keyword each sits under, in keyword order: every
 /// keyword of any dialect that holds subschemas, read by its name. A value that is not a schema
@@ -132,24 +143,22 @@ fn keyed_subschemas_mut(schema: &mut Value) -> Vec<(&str, &mut Value)> {
     let is_schema = |value: &&mut Value| matches!(**value, Value::Object(_) | Value::Bool(_));
     for (keyword, value) in object.iter_mut() {
         let keyword: &str = keyword.as_str();
-        if SINGLE.contains(&keyword) {
-            if is_schema(&value) {
+        let Some(position) = subschema_position(keyword) else {
+            continue;
+        };
+        match (position, value) {
+            (SubschemaPosition::Single | SubschemaPosition::SingleOrArray, value)
+                if is_schema(&value) =>
+            {
                 found.push((keyword, value));
             }
-        } else if ARRAY.contains(&keyword) || SINGLE_OR_ARRAY.contains(&keyword) {
-            match value {
-                Value::Array(items) => {
-                    found.extend(items.iter_mut().filter(is_schema).map(|v| (keyword, v)));
-                }
-                other if SINGLE_OR_ARRAY.contains(&keyword) && is_schema(&other) => {
-                    found.push((keyword, other));
-                }
-                _ => {}
+            (SubschemaPosition::Array | SubschemaPosition::SingleOrArray, Value::Array(items)) => {
+                found.extend(items.iter_mut().filter(is_schema).map(|v| (keyword, v)));
             }
-        } else if MAP.contains(&keyword)
-            && let Value::Object(entries) = value
-        {
-            found.extend(entries.values_mut().filter(is_schema).map(|v| (keyword, v)));
+            (SubschemaPosition::Map, Value::Object(entries)) => {
+                found.extend(entries.values_mut().filter(is_schema).map(|v| (keyword, v)));
+            }
+            _ => {}
         }
     }
     found
@@ -398,10 +407,20 @@ impl Transform for RestrictFormats {
     }
 }
 
+/// One schema [`apply_to_document`] transforms, with its definitions taken out.
+struct Part {
+    schema: Value,
+    /// The parts its definitions became, as `parts[start..start + keys.len()]`, or `None` when
+    /// it had none.
+    definitions: Option<(usize, Vec<String>)>,
+}
+
 /// Runs `transforms` on `document`, a finished document in the target dialect whose
 /// definitions sit at the JSON Pointer `path`: each transform, in order, on the root with the
-/// definitions taken out, then on each definition. The definitions go back where they were,
-/// with any object the path passed through that the transform left in place.
+/// definitions taken out, then on each definition, also with its own definitions (a schema
+/// resource's, at the same path inside it) taken out, so each schema is transformed exactly
+/// once. The definitions go back where they were, with any object the path passed through that
+/// the transform left in place. Iterative, so nested resources cannot overflow the stack.
 pub(super) fn apply_to_document(
     transforms: &mut [Box<dyn GenTransform>],
     document: &mut Value,
@@ -412,17 +431,50 @@ pub(super) fn apply_to_document(
         .skip(1)
         .map(|token: &str| token.replace("~1", "/").replace("~0", "~"))
         .collect();
-    let mut definitions: Option<Map<String, Value>> = take_at(document, &tokens);
-    for transform in transforms.iter_mut() {
-        transform.transform(document);
-        if let Some(entries) = definitions.as_mut() {
-            for entry in entries.values_mut() {
-                transform.transform(entry);
+    // Breadth-first: a part's definitions follow every part before them, so each parent sits
+    // before its children.
+    let mut parts: Vec<Part> = vec![Part {
+        schema: std::mem::take(document),
+        definitions: None,
+    }];
+    let mut next: usize = 0;
+    while next < parts.len() {
+        if let Some(entries) = take_at(&mut parts[next].schema, &tokens) {
+            let start: usize = parts.len();
+            let mut keys: Vec<String> = Vec::with_capacity(entries.len());
+            for (key, schema) in entries {
+                keys.push(key);
+                parts.push(Part {
+                    schema,
+                    definitions: None,
+                });
             }
+            parts[next].definitions = Some((start, keys));
+        }
+        next += 1;
+    }
+    for transform in transforms.iter_mut() {
+        for part in &mut parts {
+            transform.transform(&mut part.schema);
         }
     }
-    if let Some(entries) = definitions {
-        put_at(document, &tokens, entries);
+    // Children before parents: each part's definitions are whole when it takes them back.
+    let mut done: Vec<Option<Value>> = std::iter::repeat_with(|| None).take(parts.len()).collect();
+    while let Some(part) = parts.pop() {
+        let index: usize = parts.len();
+        let mut schema: Value = part.schema;
+        if let Some((start, keys)) = part.definitions {
+            let entries: Map<String, Value> = keys
+                .into_iter()
+                .enumerate()
+                .filter_map(|(offset, key)| done[start + offset].take().map(|v| (key, v)))
+                .collect();
+            put_at(&mut schema, &tokens, entries);
+        }
+        done[index] = Some(schema);
+    }
+    if let Some(root) = done.first_mut().and_then(Option::take) {
+        *document = root;
     }
 }
 
@@ -530,6 +582,43 @@ mod tests {
     }
 
     #[test]
+    fn transform_subschemas_reaches_draft_03_disallow_extends_and_type_schemas() {
+        let mut seen: Vec<Value> = Vec::new();
+        let mut schema: Value = json!({
+            "disallow": ["string", {"d": 1}],
+            "extends": {"e": 1},
+            "type": ["integer", {"t": 1}]
+        });
+        transform_subschemas(&mut |s: &mut Value| seen.push(s.clone()), &mut schema);
+        let expected: Vec<Value> = vec![json!({"d": 1}), json!({"e": 1}), json!({"t": 1})];
+        assert_eq!(expected, seen);
+    }
+
+    #[test]
+    fn subschema_keywords_are_every_dialects_widest() {
+        let expected: Vec<Option<SubschemaPosition>> = vec![
+            Some(SubschemaPosition::SingleOrArray),
+            Some(SubschemaPosition::SingleOrArray),
+            Some(SubschemaPosition::SingleOrArray),
+            Some(SubschemaPosition::Map),
+            Some(SubschemaPosition::Array),
+            None,
+        ];
+        let actual: Vec<Option<SubschemaPosition>> = [
+            "items",
+            "type",
+            "disallow",
+            "$defs",
+            "prefixItems",
+            "required",
+        ]
+        .into_iter()
+        .map(subschema_position)
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
     fn recursive_transform_reaches_every_subschema_outermost_first() {
         let mut seen: Vec<Value> = Vec::new();
         let mut schema: Value = json!({"items": [{"properties": {"a": true}}], "x": {"not": {}}});
@@ -592,6 +681,18 @@ mod tests {
                 "description": "d",
                 "properties": {"b": {"$ref": "#/$defs/B", "allOf": [{"type": "string"}], "title": "t"}}
             }),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn remove_ref_siblings_reaches_a_draft_03_disallow() {
+        let expected: Value = json!({
+            "disallow": [{"allOf": [{"$ref": "#/definitions/A"}], "description": "d"}]
+        });
+        let actual: Value = transformed(
+            RemoveRefSiblings,
+            json!({"disallow": [{"$ref": "#/definitions/A", "description": "d"}]}),
         );
         assert_eq!(expected, actual);
     }
@@ -724,6 +825,41 @@ mod tests {
                 "B": {"first": true, "type": "integer"}
             }},
             "first": true
+        });
+        assert_eq!(expected, document);
+    }
+
+    #[test]
+    fn apply_to_document_runs_once_on_each_definition_nested_in_a_resource() {
+        let mut document: Value = json!({
+            "$defs": {
+                "R": {
+                    "$id": "https://example.com/r.json",
+                    "$defs": {"Inner": {"$defs": {"Deep": {}}}},
+                    "type": "object"
+                },
+                "S": {}
+            }
+        });
+        let mut transforms: Vec<Box<dyn GenTransform>> = vec![Box::new(|s: &mut Value| {
+            let count: u64 = s.get("n").and_then(Value::as_u64).unwrap_or(0);
+            s["n"] = json!(count + 1);
+            s["keys"] = json!(s.as_object().map_or(0, Map::len));
+        })];
+        apply_to_document(&mut transforms, &mut document, "/$defs");
+        let expected: Value = json!({
+            "$defs": {
+                "R": {
+                    "$defs": {"Inner": {"$defs": {"Deep": {"keys": 1, "n": 1}}, "keys": 1, "n": 1}},
+                    "$id": "https://example.com/r.json",
+                    "keys": 3,
+                    "n": 1,
+                    "type": "object"
+                },
+                "S": {"keys": 1, "n": 1}
+            },
+            "keys": 1,
+            "n": 1
         });
         assert_eq!(expected, document);
     }

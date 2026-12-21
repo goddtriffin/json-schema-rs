@@ -200,9 +200,9 @@ pub struct ReverseCodeGenSettings {
 
     /// Rewrites of the finished document, in order (see [`super::transform`]): each runs on the
     /// document in the target dialect, once on the root (its definitions taken out) and once
-    /// on each definition. They change what [`GeneratedSchema::to_value`] and the
-    /// [`Serialize`](serde::Serialize) impl write, not the 2020-12 model of
-    /// [`GeneratedSchema::schema`]. None by default.
+    /// on each definition (those nested in a schema resource too). They change what
+    /// [`GeneratedSchema::to_value`] and the [`Serialize`](serde::Serialize) impl write, not the
+    /// 2020-12 model of [`GeneratedSchema::schema`]. None by default.
     ///
     /// [`GeneratedSchema::to_value`]: super::GeneratedSchema::to_value
     /// [`GeneratedSchema::schema`]: super::GeneratedSchema::schema

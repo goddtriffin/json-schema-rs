@@ -473,10 +473,14 @@ fn field_spec(field: &FieldModel) -> TokenStream2 {
             field.transform.as_ref().map(|expr: &syn::Expr| {
                 quote! {
                     Some((|
-                        generator: &mut __json_schema_rs::SchemaGenerator,
-                        schema: __json_schema_rs::JsonSchema,
+                        __json_schema_rs_generator: &mut __json_schema_rs::SchemaGenerator,
+                        __json_schema_rs_schema: __json_schema_rs::JsonSchema,
                     | -> __json_schema_rs::JsonSchema {
-                        #support::transformed(generator, schema, &mut (#expr))
+                        #support::transformed(
+                            __json_schema_rs_generator,
+                            __json_schema_rs_schema,
+                            &mut (#expr),
+                        )
                     }) as #support::TransformFn)
                 }
             }),
@@ -599,8 +603,8 @@ fn with_transform(container: &Container, schema_expr: TokenStream2) -> TokenStre
             let support: TokenStream2 = support();
             quote! {
                 {
-                    let schema: __json_schema_rs::JsonSchema = #schema_expr;
-                    #support::transformed(generator, schema, &mut (#expr))
+                    let __json_schema_rs_schema: __json_schema_rs::JsonSchema = #schema_expr;
+                    #support::transformed(generator, __json_schema_rs_schema, &mut (#expr))
                 }
             }
         }
@@ -1657,6 +1661,21 @@ mod tests {
             "json_schema(transform = ...) requires an expression, such as a function path"
                 .to_string(),
             column(source, "transform)"),
+        )];
+        let actual: Vec<Located> = expansion_errors(source);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn transform_on_a_flattened_field_is_an_error() {
+        let source: &str =
+            "struct S { #[serde(flatten)] #[json_schema(transform = f)] inner: Inner }";
+        let expected: Vec<Located> = vec![(
+            "json_schema key `transform` does not apply to a `#[serde(flatten)]` field: its keys \
+             merge into the enclosing object, which has no schema of the field's own; put \
+             `transform` on the flattened type or on this struct"
+                .to_string(),
+            column(source, "transform = f"),
         )];
         let actual: Vec<Located> = expansion_errors(source);
         assert_eq!(expected, actual);

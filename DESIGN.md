@@ -4474,11 +4474,13 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
 - **A transform rewrites JSON** (`transform::Transform`, `fn transform(&mut self, &mut Value)`; any
   `FnMut(&mut Value)` is one). The output in a target dialect is JSON, not the model, so a transform must see
   JSON to see what is written. `transform_subschemas` reaches the direct subschemas by keyword name across
-  every dialect; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
+  every dialect, the names read from the dialects' keyword tables (draft 3's `disallow` and schemas in
+  `type` included) so the list cannot drift from them; `RecursiveTransform` walks the whole tree (explicit stack, outermost first, so it walks
   what the transform just wrote).
 - **`ReverseCodeGenSettings::transforms` run after the target-dialect conversion**, in order, each once on
   the root (its definitions taken out) and once on each definition, whatever the definitions path
-  (`/$defs`, `/definitions`, `/components/schemas`, a custom one). The definitions come out so the root's
+  (`/$defs`, `/definitions`, `/components/schemas`, a custom one), down through the definitions a schema
+  resource holds at that path inside it. The definitions come out so the root's
   pass does not see them as siblings and no definition is rewritten twice. They change `to_value()` and
   `Serialize`; `schema()` stays the exact 2020-12 model the types define. None by default, and the default
   path skips the step: no clone, no walk. Rejected: running them before the conversion, on the model, as
@@ -4491,7 +4493,9 @@ schemars' `Transform`, for output tools need in a shape the spec does not requir
   form). It is a 2020-12 schema then, before the conversion, so the conversion still writes the result
   exactly; refs to other types are `$ref`s to definitions not yet named. The schema is written as JSON,
   transformed and read back; a result that is not a schema object is `InvalidSchema` and the schema stays.
-  Not on variants or tuple fields: their schemas are parts the enum builds, not a schema of their own.
+  Not on variants or tuple fields: their schemas are parts the enum builds, not a schema of their own. Not
+  on a `#[serde(flatten)]` field either (an error in the derive, the CLI and the playground): its keys
+  merge into the enclosing object, so there is no schema of the field's own to rewrite.
 - **Built-ins keep the schema valid in the dialect it is written in**, so each suits every target:
   `RemoveRefSiblings` (`$ref` with siblings into its own `allOf` entry), `ReplaceBoolSchemas`
   (`true` / `false` as `{}` / `{"not": {}}`; `skip_additional_properties` keeps a boolean

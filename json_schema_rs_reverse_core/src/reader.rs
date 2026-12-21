@@ -1748,6 +1748,16 @@ fn read_object<'a>(
             continue;
         }
         if serde_has(&field.attrs, "flatten")? {
+            // A flattened field's keys merge into the enclosing object: there is no schema of
+            // the field's own to rewrite, so a `transform` there would do nothing.
+            if let Some(meta) = json_schema_arg(&field.attrs, "transform")? {
+                return Err(Error::new_spanned(
+                    meta.path(),
+                    "json_schema key `transform` does not apply to a `#[serde(flatten)]` field: \
+                     its keys merge into the enclosing object, which has no schema of the \
+                     field's own; put `transform` on the flattened type or on this struct",
+                ));
+            }
             let ty: TypeRef<'a> = match field_str_attr(field, "with")? {
                 Some(with) => {
                     let with: Type = parse_with(field, &with)?;

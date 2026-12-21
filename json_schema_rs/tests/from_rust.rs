@@ -273,6 +273,15 @@ fn transform_is_at_its_expression() {
 }
 
 #[test]
+fn transform_on_a_flattened_field_is_an_attribute_error() {
+    let text: &str = "#[derive(ToJsonSchema)]\nstruct B { y: u8 }\n#[derive(ToJsonSchema)]\nstruct A {\n    #[serde(flatten)]\n    #[json_schema(transform = add_x)]\n    b: B,\n}\n";
+    assert_eq!(
+        located(text, Some("A")),
+        vec![(DiagnosticKind::Attribute, "transform".to_owned(), 6, 19)]
+    );
+}
+
+#[test]
 fn macro_type_is_at_the_macro() {
     let text: &str = "#[derive(ToJsonSchema)]\nstruct A { x: my_type!() }\n";
     assert_eq!(

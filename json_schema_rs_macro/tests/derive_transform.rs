@@ -322,3 +322,94 @@ fn transform_attribute_that_leaves_no_schema_object_is_an_error() {
         .expect_err("fails");
     assert_eq!(expected, actual);
 }
+
+#[derive(ToJsonSchema, Deserialize)]
+#[serde(untagged)]
+#[expect(dead_code)]
+enum NumberOrText {
+    Number(u8),
+    Text(String),
+}
+
+#[test]
+fn settings_transforms_reach_draft_03_type_schemas() {
+    let mut settings: ReverseCodeGenSettings = ReverseCodeGenSettings::builder()
+        .number_formats(json_schema_rs::NumberFormats::Schemars)
+        .build();
+    settings.dialect = Some(TargetDialect::Draft03);
+    // Draft 3 writes the branches as schemas inside `type`.
+    let untransformed: Value = written::<NumberOrText>(settings.clone());
+    settings
+        .transforms
+        .push(Box::new(RestrictFormats::defined_by(SpecVersion::Draft04)));
+    let document: Value = written::<NumberOrText>(settings);
+    let expected: (bool, bool) = (true, false);
+    let actual: (bool, bool) = (
+        untransformed["type"].is_array() && untransformed.to_string().contains("uint8"),
+        document.to_string().contains("uint8"),
+    );
+    assert_eq!(expected, actual, "{untransformed} {document}");
+}
+
+#[derive(ToJsonSchema)]
+#[json_schema(id = "https://example.com/resource.json")]
+#[expect(dead_code)]
+struct Resource {
+    home: Address,
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+struct HoldsResource {
+    resource: Resource,
+}
+
+#[test]
+fn settings_transforms_run_once_on_definitions_nested_in_a_resource() {
+    let mut settings = ReverseCodeGenSettings::default();
+    settings.transforms.push(Box::new(|schema: &mut Value| {
+        let count: u64 = schema.get("n").and_then(Value::as_u64).unwrap_or(0);
+        schema["n"] = json!(count + 1);
+    }));
+    let document: Value = written::<HoldsResource>(settings);
+    let expected: (Value, Value, Value) = (json!(1), json!(1), json!(1));
+    let actual: (Value, Value, Value) = (
+        document["n"].clone(),
+        document["$defs"]["Resource"]["n"].clone(),
+        document["$defs"]["Resource"]["$defs"]["Address"]["n"].clone(),
+    );
+    assert_eq!(expected, actual, "{document}");
+}
+
+#[derive(ToJsonSchema)]
+#[expect(dead_code)]
+enum Shape {
+    Circle {
+        #[json_schema(transform = add_x)]
+        radius: String,
+        label: String,
+    },
+}
+
+#[test]
+fn transform_attribute_on_a_field_of_a_struct_variant() {
+    let document: Value = written::<Shape>(ReverseCodeGenSettings::default());
+    let expected: Value = json!({
+        "type": "object",
+        "properties": {
+            "Circle": {
+                "type": "object",
+                "properties": {
+                    "radius": {"type": "string", "x": true},
+                    "label": {"type": "string"}
+                },
+                "required": ["radius", "label"]
+            }
+        },
+        "required": ["Circle"],
+        "additionalProperties": false,
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+    });
+    let actual: Value = document;
+    assert_eq!(expected, actual);
+}

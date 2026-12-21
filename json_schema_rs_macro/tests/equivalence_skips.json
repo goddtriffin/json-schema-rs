@@ -675,6 +675,12 @@
     "file": "json_schema_rs_macro/tests/derive_transform.rs",
     "kind": "Transform",
     "reason": "`transform = add_x` runs Rust code on the schema, which only compiled code can run",
+    "type": "Shape"
+  },
+  {
+    "file": "json_schema_rs_macro/tests/derive_transform.rs",
+    "kind": "Transform",
+    "reason": "`transform = add_x` runs Rust code on the schema, which only compiled code can run",
     "type": "Tagged"
   },
   {
