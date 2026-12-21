@@ -3856,7 +3856,7 @@ fn main() {
         "openapi_components" => {
             // An OpenAPI 3.0 document: a type per component, `nullable` adds null, a component
             // `$ref` reaches the sibling type, boolean `exclusiveMinimum` bounds the id, and an
-            // integer reads numerically (`1.0` is an integer, #670).
+            // integer reads numerically (`1.0` is an integer).
             let settings: json_schema_rs::JsonSchemaSettings =
                 json_schema_rs::JsonSchemaSettings::builder()
                     .input_format(json_schema_rs::InputFormat::OpenApi)

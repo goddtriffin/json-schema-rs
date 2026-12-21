@@ -971,6 +971,30 @@ fn openapi_number_formats_are_written_on_number_fields() {
     assert_eq!(expected, actual);
 }
 
+/// Deliberate, though `OpenAPI` 3.0's `integer` rejects `1.0`: client generators emit `int` for
+/// it (DESIGN.md, *Conversions*, "`OpenAPI` 3.0 keeps `integer`").
+#[test]
+fn a_u32_field_stays_an_integer_with_its_format_in_openapi_30() {
+    #[derive(ToJsonSchema)]
+    #[expect(dead_code)]
+    struct Counter {
+        count: u32,
+    }
+    let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "format": "int64"}
+        },
+        "required": ["count"]
+    }));
+    let actual: Result<Value, Vec<ReverseCodeGenError>> =
+        written::<Counter>(ReverseCodeGenSettings {
+            number_formats: Some(NumberFormats::OpenApi),
+            ..settings_for(TargetDialect::OpenApi30)
+        });
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn schemars_number_formats_are_written_on_number_fields() {
     let schema: Value = written::<Numbers>(ReverseCodeGenSettings {
