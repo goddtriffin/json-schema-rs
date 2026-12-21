@@ -1461,7 +1461,9 @@ impl SchemaGenerator {
     /// [`ReverseCodeGenError::RefToInertAnchor`] ([`drop_inert_anchors`]), and on draft 4 `id`
     /// is spelled as the model's `$id` ([`read_draft_04_ids_as_model_ids`]). What
     /// `inline_subschema` already read holds nothing either would change: the model's own
-    /// anchors stay.
+    /// anchors stay. Only identifiers are read in the target's draft: every other keyword of a
+    /// hand-written schema is the model's (a `prefixItems` is the model's tuple, which the derive
+    /// also writes, never held inert as a standalone's is).
     fn read_ids_in_target_draft_in_place(
         &mut self,
         body: &mut JsonSchema,
@@ -2026,7 +2028,11 @@ impl SchemaGenerator {
     /// draft. There, on a draft 4-7 or 2019-09 target, an array `items` (at any
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
-    /// the model reads the tuple as the target does. On a draft-04 target a schema without
+    /// the model reads the tuple as the target does. No draft below 2020-12 defines
+    /// `prefixItems`, so there one is an unknown keyword: the model holds it inert, under a key
+    /// with the reserved prefix `json-schema-rs:inert:` (see [`GeneratedSchema::schema`]), and
+    /// the document writes it back as written. On such a target a standalone that holds a key
+    /// with that prefix anywhere is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema without
     /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
     /// anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
     /// `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy is reported as
@@ -2038,6 +2044,11 @@ impl SchemaGenerator {
             .as_deref()
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
+        // First: every later walk reads subschemas by the model's table, which would take the
+        // value of a keyword the target ignores for subschemas.
+        let errors: Vec<ReverseCodeGenError> =
+            upgrade::hold_inert_keywords(&mut schema, self.settings.target(), read_in_target_draft);
+        self.report_new_errors(errors);
         let errors: Vec<ReverseCodeGenError> =
             read_ids_in_target_draft(&mut schema, self.settings.target(), &self.model_anchors);
         self.report_new_errors(errors);
@@ -14548,16 +14559,32 @@ mod tests {
     /// The standalone schema `B` (a string) in `definitions`, with a `prefixItems` entry
     /// (`$id` `#a`, a raw extension subschema) whose `y` refers to `B`.
     fn inlined_fragment_id_prefix_item(settings: ReverseCodeGenSettings) -> GeneratedSchema {
+        let tuple: &str = tuple_keyword(settings.target());
         generated_with_inlined(
             settings,
             serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
-                "prefixItems": [
+                tuple: [
                     {"$id": "#a", "properties": {"y": {"$ref": "#/definitions/B"}}}
                 ]
             }),
             serde_json::json!({}),
         )
+    }
+
+    /// The keyword a standalone without `$schema` writes a tuple's schemas in, read in
+    /// `target`'s draft: the array form of `items` before 2020-12, where `prefixItems` is an
+    /// unknown keyword, else `prefixItems`.
+    fn tuple_keyword(target: TargetDialect) -> &'static str {
+        match target.spec_version() {
+            Some(
+                SpecVersion::Draft04
+                | SpecVersion::Draft06
+                | SpecVersion::Draft07
+                | SpecVersion::Draft201909,
+            ) => "items",
+            _ => "prefixItems",
+        }
     }
 
     #[test]
@@ -14832,6 +14859,20 @@ mod tests {
     fn a_ref_to_an_anchor_below_a_definition_resolves_on_every_target_and_path() {
         let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
         let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$defs": {"X ä": {"allOf": [
+                {"properties": {"q/r": {"$anchor": "x", "type": "integer"}}}
+            ]}},
+            "properties": {"a": {"$ref": "#x"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_a_prefix_items_of_a_2020_12_definition_resolves_on_every_target_and_path()
+     {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$defs": {"X ä": {"prefixItems": [
                 {"properties": {"q/r": {"$anchor": "x", "type": "integer"}}}
             ]}},
@@ -17745,7 +17786,7 @@ mod tests {
         let actual: GeneratedSchemaResult = inlined_raw(
             TargetDialect::Draft201909,
             serde_json::json!({
-                "prefixItems": [{"$id": "#a"}, {"$dynamicAnchor": "a"}]
+                "items": [{"$id": "#a"}, {"$dynamicAnchor": "a"}]
             }),
         );
         assert_eq!(expected, actual);
@@ -18042,17 +18083,24 @@ mod tests {
     }
 
     fn inlined_ref_into_prefix_items(settings: ReverseCodeGenSettings) -> GeneratedSchema {
-        generated_with_inlined(
-            settings,
+        let standalone: serde_json::Value = if tuple_keyword(settings.target()) == "items" {
+            serde_json::json!({
+                "properties": {
+                    "t": {"items": [{"type": "string"}], "additionalItems": {"type": "integer"}},
+                    "u": {"$ref": "#/properties/t/items/0"},
+                    "v": {"$ref": "#/properties/t/additionalItems"}
+                }
+            })
+        } else {
             serde_json::json!({
                 "properties": {
                     "t": {"prefixItems": [{"type": "string"}], "items": {"type": "integer"}},
                     "u": {"$ref": "#/properties/t/prefixItems/0"},
                     "v": {"$ref": "#/properties/t/items"}
                 }
-            }),
-            serde_json::json!({}),
-        )
+            })
+        };
+        generated_with_inlined(settings, standalone, serde_json::json!({}))
     }
 
     fn inlined_ref_into_dependent_schemas(settings: ReverseCodeGenSettings) -> GeneratedSchema {
@@ -18074,12 +18122,13 @@ mod tests {
     fn inlined_ref_through_a_property_named_defs(
         settings: ReverseCodeGenSettings,
     ) -> GeneratedSchema {
+        let tuple: &str = tuple_keyword(settings.target());
         generated_with_inlined(
             settings,
             serde_json::json!({
                 "properties": {
-                    "$defs": {"prefixItems": [{"type": "string"}]},
-                    "u": {"$ref": "#/properties/$defs/prefixItems/0"}
+                    "$defs": {tuple: [{"type": "string"}]},
+                    "u": {"$ref": format!("#/properties/$defs/{tuple}/0")}
                 }
             }),
             serde_json::json!({}),
@@ -18091,6 +18140,19 @@ mod tests {
     fn inlined_ref_into_items_of_a_nested_resource(
         settings: ReverseCodeGenSettings,
     ) -> GeneratedSchema {
+        // Before 2020-12 the nested `t` writes its tuple as the array `items`.
+        let (nested_t, rest): (serde_json::Value, &str) =
+            if tuple_keyword(settings.target()) == "items" {
+                (
+                    serde_json::json!({"items": [true], "additionalItems": {"type": "integer"}}),
+                    "additionalItems",
+                )
+            } else {
+                (
+                    serde_json::json!({"prefixItems": [true], "items": {"type": "integer"}}),
+                    "items",
+                )
+            };
         generated_with_inlined(
             settings,
             serde_json::json!({
@@ -18099,8 +18161,8 @@ mod tests {
                     "r": {
                         "$id": "https://example.com/r.json",
                         "properties": {
-                            "t": {"prefixItems": [true], "items": {"type": "integer"}},
-                            "u": {"$ref": "#/properties/t/items"}
+                            "t": nested_t,
+                            "u": {"$ref": format!("#/properties/t/{rest}")}
                         }
                     },
                     "v": {"$ref": "#/properties/t/items"}
@@ -18155,9 +18217,10 @@ mod tests {
     fn resource_root_with_inlined_ref_into_prefix_items(
         settings: ReverseCodeGenSettings,
     ) -> GeneratedSchema {
+        let tuple: &str = tuple_keyword(settings.target());
         let standalone: JsonSchema = serde_json::from_value(serde_json::json!({
-            "$defs": {"G": {"prefixItems": [{"type": "string"}]}},
-            "properties": {"a": {"$ref": "#/$defs/G/prefixItems/0"}}
+            "$defs": {"G": {tuple: [{"type": "string"}]}},
+            "properties": {"a": {"$ref": format!("#/$defs/G/{tuple}/0")}}
         }))
         .expect("a schema");
         SchemaGenerator::new(settings)
@@ -22686,7 +22749,7 @@ mod tests {
             settings_for(TargetDialect::Draft07),
             serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
-                "prefixItems": [{"$id": "https://example.com/x.json", "$ref": "#/definitions/B"}]
+                "items": [{"$id": "https://example.com/x.json", "$ref": "#/definitions/B"}]
             }),
             serde_json::json!({}),
         )
@@ -22706,7 +22769,7 @@ mod tests {
             settings_for(TargetDialect::Draft07),
             serde_json::json!({
                 "definitions": {"B": {"type": "string"}},
-                "prefixItems": [{"items": [{"$id": "https://example.com/x.json", "$ref": "#/definitions/B"}]}]
+                "items": [{"items": [{"$id": "https://example.com/x.json", "$ref": "#/definitions/B"}]}]
             }),
             serde_json::json!({}),
         )
@@ -25115,7 +25178,7 @@ mod tests {
                         "properties": {"a": {"type": "string"}, "b": {"$ref": "#B"}},
                         "additionalProperties": false
                     }],
-                    "prefixItems": [{"$id": "#B", "type": "string"}]
+                    tuple_keyword(target): [{"$id": "#B", "type": "string"}]
                 }),
                 target,
             ),
@@ -25839,8 +25902,8 @@ mod tests {
         let actual: GeneratedSchemaResult = generated_with_each_inlined(
             settings_for(TargetDialect::Draft07),
             &[
-                serde_json::json!({"prefixItems": [{"$id": "#a", "type": "string"}]}),
-                serde_json::json!({"prefixItems": [{"$id": "#a", "type": "integer"}]}),
+                serde_json::json!({"items": [{"$id": "#a", "type": "string"}]}),
+                serde_json::json!({"items": [{"$id": "#a", "type": "integer"}]}),
             ],
             serde_json::json!({}),
         );
@@ -25875,8 +25938,8 @@ mod tests {
         let actual: GeneratedSchemaResult = generated_with_each_inlined(
             settings_for(TargetDialect::Draft201909),
             &[
-                serde_json::json!({"prefixItems": [{"$id": "#a", "type": "string"}]}),
-                serde_json::json!({"prefixItems": [{"$id": "#a", "type": "integer"}]}),
+                serde_json::json!({"items": [{"$id": "#a", "type": "string"}]}),
+                serde_json::json!({"items": [{"$id": "#a", "type": "integer"}]}),
             ],
             serde_json::json!({}),
         );
@@ -25893,7 +25956,7 @@ mod tests {
             }]);
         let actual: GeneratedSchemaResult = generated_with_each_inlined(
             settings_for(TargetDialect::Draft201909),
-            &[serde_json::json!({"prefixItems": [{"$id": "#1a"}]})],
+            &[serde_json::json!({"items": [{"$id": "#1a"}]})],
             serde_json::json!({}),
         );
         assert_eq!(expected, actual);
@@ -26280,8 +26343,8 @@ mod tests {
         let actual: [serde_json::Value; 2] = inlined_dynamic(
             TargetDialect::Draft201909,
             serde_json::json!({
-                "prefixItems": [{"type": "string"}],
-                "properties": {"next": {"$recursiveRef": "#/prefixItems/0"}}
+                "items": [{"type": "string"}],
+                "properties": {"next": {"$recursiveRef": "#/items/0"}}
             }),
         );
         assert_eq!(expected, actual);
@@ -27723,12 +27786,13 @@ mod tests {
         [(converted, converted_dangling), (inlined, inlined_dangling)]
     }
 
-    /// A one-schema `prefixItems` in a plain schema, under no unknown keyword, is the target's
-    /// `items` too: its ref into `$defs` follows the container to `definitions` on drafts 4 to
-    /// 7, converted at the root and inlined, and keeps `$defs` on 2019-09.
+    /// A one-schema `prefixItems` in a plain 2020-12 schema, under no unknown keyword, is the
+    /// target's `items` too: its ref into `$defs` follows the container to `definitions` on
+    /// drafts 4 to 7, converted at the root and inlined, and keeps `$defs` on 2019-09.
     #[test]
     fn a_prefix_items_written_as_one_schema_in_a_plain_schema_follows_the_container() {
         let root: serde_json::Value = serde_json::json!({
+            "$schema": SCHEMA_2020_12,
             "$defs": {"T": {"type": "string"}},
             "prefixItems": {"$ref": "#/$defs/T"}
         });
@@ -34743,7 +34807,9 @@ mod tests {
 
     // --- A ref inside a raw keyword an older target reads as a schema moves with the standalone ---
 
-    /// A standalone with `B` in `container` whose one `prefixItems` entry is `entry`.
+    /// A 2020-12 standalone with `B` in `container` whose one `prefixItems` entry is `entry`.
+    /// Without `$schema`, a target before 2020-12 would read `prefixItems` as the unknown
+    /// keyword it is there, and nothing in `entry` as a schema.
     fn prefix_items_entry_standalone(
         container: &str,
         b: serde_json::Value,
@@ -34752,6 +34818,10 @@ mod tests {
         let mut definitions: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
         definitions.insert("B".to_string(), b);
         let mut standalone: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        standalone.insert(
+            "$schema".to_string(),
+            serde_json::Value::String(SCHEMA_2020_12.to_string()),
+        );
         standalone.insert(
             "prefixItems".to_string(),
             serde_json::Value::Array(vec![entry]),
@@ -34799,10 +34869,12 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// 2020-12 defines no `additionalItems`, so the standalone's own draft ignores it, and the
+    /// ref in it, in a `prefixItems` entry: no target asserts it, and no ref dangles.
     #[test]
-    fn a_ref_in_a_raw_additional_items_under_prefix_items_resolves_on_every_target() {
+    fn a_ref_in_an_additional_items_a_2020_12_standalone_ignores_resolves_on_every_target() {
         let expected: [Vec<DanglingAndVerdicts>; 2] =
-            [true, true].map(|_| resolving_with_draft_verdicts(&[true, false]));
+            [true, true].map(|_| resolving_with_draft_verdicts(&[true, true]));
         let instances: [serde_json::Value; 2] =
             [serde_json::json!([[1, "s"]]), serde_json::json!([[1, 1]])];
         let actual: [Vec<DanglingAndVerdicts>; 2] = ["definitions", "$defs"].map(|container| {
@@ -34847,6 +34919,7 @@ mod tests {
     fn a_ref_in_a_raw_items_list_of_a_nested_resource_resolves_on_every_target() {
         let expected: Vec<DanglingAndVerdicts> = resolving_with_draft_verdicts(&[true, false]);
         let standalone: serde_json::Value = serde_json::json!({
+            "$schema": SCHEMA_2020_12,
             "definitions": {"B": {"type": "string"}},
             "prefixItems": [
                 {
@@ -34891,6 +34964,7 @@ mod tests {
             resolving_with_draft_verdicts(&[true, false, false]);
         let standalone = |b: &str| -> JsonSchema {
             serde_json::from_value(serde_json::json!({
+                "$schema": SCHEMA_2020_12,
                 "definitions": {"B": {"type": b}},
                 "prefixItems": [{"items": [{"$ref": "#/definitions/B"}]}]
             }))
