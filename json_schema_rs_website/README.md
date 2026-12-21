@@ -32,12 +32,12 @@ builds the production image.
 
 | Path | What |
 |---|---|
-| `src/` | The server: pages, their data (`home.rs` reads the charts and compliance from the committed harness results, `reverse.rs` the reverse codegen examples and the reverse page's first view), the Content-Security-Policy, the `/playground` redirect |
+| `src/` | The server: pages, their data (`home.rs` reads the charts and compliance from the committed harness results, `reverse.rs` the reverse codegen examples and the reverse page's first view), the Content-Security-Policy, the `/playground` redirect, and `diagnostics.rs` (the `/diagnostics` index and a page per diagnostic code, built from the library's registry, and the 301s to them) |
 | `reverse/` | The reverse codegen examples: each Rust file and its schemas in every dialect (JSON), which `tests/reverse_examples.rs` checks against the derive and the page's reader; `make update_reverse_examples` rewrites the JSON |
 | `html/` | Handlebars pages and partials |
 | `static/script/` | TypeScript: `home.ts`, `playground.ts`, `codegen.ts` and `reverse.ts` (the pages), `lib/validator.ts` (their session with the core), `core-worker.ts` and `reverse-worker.ts` (the workers); `engine/` is vendored from the toddstack-frontend-engine crate |
 | `static/scss/` | Styles |
-| `tests/site.rs` | Routes, headers and the first view, through the router `main` serves |
+| `tests/site.rs` | Routes, headers, the first view, the diagnostic pages, their redirects and the sitemap, through the router `main` serves |
 | `tests/reverse_examples.rs` | The reverse codegen examples' schemas match what the derive generates, and what the page's reader generates |
 
 ## Configuration

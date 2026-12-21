@@ -1,0 +1,29 @@
+{{#*inline "body"}}
+{{> header}}
+<main class="page-text page-diagnostics">
+  <h1>Diagnostic codes</h1>
+  <p class="lead">Every error and warning json-schema-rs, the <code>jsonschemars</code> CLI and the playgrounds report has a permanent code and name, printed in front of its message: <code>warning[JSRS02001] unknown-keyword: …</code>. Each page says what it means and how to fix it.</p>
+  <nav class="diag-areas" aria-label="Areas">
+    {{#each app.groups}}
+    <a href="#{{anchor}}">{{title}}</a>
+    {{/each}}
+  </nav>
+  {{#each app.groups}}
+  <section class="diag-group" id="{{anchor}}">
+    <h2><span class="diag-group__digits">{{digits}}</span> {{title}}</h2>
+    <ul class="diag-list">
+      {{#each entries}}
+      <li class="diag-item{{#if retired}} diag-item--retired{{/if}}">
+        <a class="diag-item__link" href="{{path}}"><code class="diag-item__code">{{code}}</code> <span class="diag-item__name">{{name}}</span></a>
+        <span class="diag-badge diag-badge--{{severity}}">{{severity}}</span>
+        {{#if retired}}<span class="diag-badge diag-badge--{{lifecycle}}">{{lifecycle}}</span>{{/if}}
+        <p class="diag-item__summary">{{{summary}}}</p>
+      </li>
+      {{/each}}
+    </ul>
+  </section>
+  {{/each}}
+</main>
+{{> footer}}
+{{/inline}}
+{{> base}}

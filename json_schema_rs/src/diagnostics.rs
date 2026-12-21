@@ -133,6 +133,36 @@ pub struct Diagnostic {
     pub lifecycle: Lifecycle,
     /// What it means, in one sentence.
     pub summary: &'static str,
+    /// How to fix it, in a sentence or two, where the registry has one.
+    pub fix: Option<&'static str>,
+    /// Input that reports it, and the same input fixed, where the registry has one. A test checks
+    /// that the failing input reports this diagnostic and the fixed one does not.
+    pub example: Option<Example>,
+}
+
+/// Input that reports a diagnostic, and the same input fixed: what its page on jsonschemars.com
+/// shows. Each text is a JSON document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Example {
+    /// A schema that reports it (lint, parsing, `$ref` resolution or compiling), and the schema
+    /// fixed.
+    Schema {
+        /// The schema that reports it.
+        failing: &'static str,
+        /// The schema fixed.
+        fixed: &'static str,
+    },
+    /// A schema, an instance it rejects with this diagnostic, and an instance it accepts.
+    Instance {
+        /// The schema.
+        schema: &'static str,
+        /// An instance it rejects with this diagnostic.
+        failing: &'static str,
+        /// An instance it accepts.
+        fixed: &'static str,
+    },
 }
 
 impl Diagnostic {
@@ -246,7 +276,10 @@ pub(crate) fn find_number(number: u16) -> Option<&'static Diagnostic> {
 
 /// Declares each entry as a constant and lists them all in [`ALL`], in code order.
 macro_rules! registry {
-    ($($ident:ident: $code:literal, $name:literal, $severity:ident, $lifecycle:ident, $summary:literal;)*) => {
+    (@option) => { None };
+    (@option $value:expr) => { Some($value) };
+    ($($ident:ident: $code:literal, $name:literal, $severity:ident, $lifecycle:ident, $summary:literal
+        $(, fix: $fix:literal)? $(, example: $example:expr)?;)*) => {
         $(
             #[doc = concat!("`", $code, "` `", $name, "`: ", $summary)]
             pub const $ident: &Diagnostic = &Diagnostic {
@@ -256,6 +289,8 @@ macro_rules! registry {
                 severity: Severity::$severity,
                 lifecycle: Lifecycle::$lifecycle,
                 summary: $summary,
+                fix: registry!(@option $($fix)?),
+                example: registry!(@option $($example)?),
             };
         )*
 
@@ -267,81 +302,160 @@ macro_rules! registry {
 registry! {
     // 01 parsing
     INVALID_JSON: "JSRS01001", "invalid-json", Error, Active,
-        "The text is not valid JSON, or does not have the shape expected.";
+        "The text is not valid JSON, or does not have the shape expected.",
+        fix: "Fix the JSON syntax: a trailing comma, a missing quote or bracket, or a comment are the usual causes.",
+        example: Example::Schema {
+            failing: r#"{"type": "string",}"#,
+            fixed: r#"{"type": "string"}"#,
+        };
     DISALLOWED_UNKNOWN_KEYWORD: "JSRS01002", "disallowed-unknown-keyword", Error, Active,
-        "Strict parsing rejects a key the schema's draft does not define.";
+        "Strict parsing rejects a key the schema's draft does not define.",
+        fix: "Correct or remove the key, or parse without strict keyword checking if the schema uses keywords of its own.";
     INVALID_KEYWORD_VALUE: "JSRS01003", "invalid-keyword-value", Error, Active,
-        "A keyword's value is not of the type or shape its draft allows.";
+        "A keyword's value is not of the type or shape its draft allows.",
+        fix: "Give the keyword a value of the type its draft defines (a number for `minLength`, an array of strings for `required`).",
+        example: Example::Schema {
+            failing: r#"{"minLength": "3"}"#,
+            fixed: r#"{"minLength": 3}"#,
+        };
     READ_FAILED: "JSRS01004", "read-failed", Error, Active,
-        "A file or stdin could not be read.";
+        "A file or stdin could not be read.",
+        fix: "Check that the path exists and is readable, or that stdin is open.";
     UNKNOWN_SCHEMA_URI: "JSRS01005", "unknown-schema-uri", Error, Active,
-        "`$schema` names no known draft or metaschema, and unknown ones are rejected.";
+        "`$schema` names no known draft or metaschema, and unknown ones are rejected.",
+        fix: "Set `$schema` to a draft's metaschema URI (such as `https://json-schema.org/draft/2020-12/schema`), register the custom metaschema, or allow unknown `$schema` URIs to fall back to the default draft.";
     UNKNOWN_SCHEMA_URI_FALLBACK: "JSRS01006", "unknown-schema-uri-fallback", Warning, Active,
-        "`$schema` names no known draft or metaschema, so the default draft's rules apply.";
+        "`$schema` names no known draft or metaschema, so the default draft's rules apply.",
+        fix: "Set `$schema` to a draft's metaschema URI (such as `https://json-schema.org/draft/2020-12/schema`), or register the custom metaschema it names.",
+        example: Example::Schema {
+            failing: r#"{"$schema": "https://example.com/my-dialect", "type": "string"}"#,
+            fixed: r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}"#,
+        };
     UNSUPPORTED_DRAFT: "JSRS01007", "unsupported-draft", Warning, Active,
-        "The draft (00 to 02) has no rule set of its own, so draft 4's rules apply.";
+        "The draft (00 to 02) has no rule set of its own, so draft 4's rules apply.",
+        fix: "Move the schema to draft 4 or later, and set `$schema` to match.";
     METASCHEMA_VIOLATION: "JSRS01008", "metaschema-violation", Error, Active,
-        "The schema does not conform to its draft's metaschema.";
+        "The schema does not conform to its draft's metaschema.",
+        fix: "Correct the keyword the message names so the schema conforms to its draft's metaschema.";
     SCHEMA_NESTING_LIMIT: "JSRS01009", "schema-nesting-limit", Error, Active,
-        "The schema nests deeper than the parser reads.";
+        "The schema nests deeper than the parser reads.",
+        fix: "Flatten the schema: move deeply nested subschemas into `$defs` and refer to them with `$ref`.";
     INVALID_JSON_POINTER: "JSRS01010", "invalid-json-pointer", Error, Active,
-        "A JSON Pointer is not well formed (RFC 6901).";
+        "A JSON Pointer is not well formed (RFC 6901).",
+        fix: "Write the pointer as RFC 6901 defines it: empty, or `/` before each segment, with `~` written `~0` and `/` inside a segment written `~1`.";
     UNKNOWN_JSON_TYPE: "JSRS01011", "unknown-json-type", Error, Active,
-        "A name is not one of the seven JSON types.";
+        "A name is not one of the seven JSON types.",
+        fix: "Use one of `null`, `boolean`, `object`, `array`, `number`, `string` and `integer`.";
     OPENAPI_MISSING_VERSION: "JSRS01012", "openapi-missing-version", Error, Active,
-        "An OpenAPI document has no `openapi` version.";
+        "An OpenAPI document has no `openapi` version.",
+        fix: "Add the `openapi` field with the document's version, such as `3.1.0`.";
     OPENAPI_UNSUPPORTED_VERSION: "JSRS01013", "openapi-unsupported-version", Error, Active,
-        "The OpenAPI version is not 3.0, 3.1 or 3.2.";
+        "The OpenAPI version is not 3.0, 3.1 or 3.2.",
+        fix: "Use an OpenAPI 3.0, 3.1 or 3.2 document.";
     OPENAPI_INVALID_COMPONENTS: "JSRS01014", "openapi-invalid-components", Error, Active,
-        "An OpenAPI document's `components` or `components/schemas` is not an object.";
+        "An OpenAPI document's `components` or `components/schemas` is not an object.",
+        fix: "Make `components` and `components/schemas` objects.";
     OPENAPI_UNKNOWN_SCHEMA: "JSRS01015", "openapi-unknown-schema", Error, Active,
-        "The OpenAPI schema asked for is not in `components/schemas`.";
+        "The OpenAPI schema asked for is not in `components/schemas`.",
+        fix: "Name a schema the document defines under `components/schemas`.";
     OPENAPI_UNSUPPORTED_REFERENCE: "JSRS01016", "openapi-unsupported-reference", Error, Active,
         "A reference in an OpenAPI 3.0 document is not one this library follows.";
     OPENAPI_SCHEMA_WITHOUT_OPENAPI: "JSRS01017", "openapi-schema-without-openapi", Error, Active,
-        "An OpenAPI schema name is set while the input is read as JSON Schema.";
+        "An OpenAPI schema name is set while the input is read as JSON Schema.",
+        fix: "Read the input as OpenAPI, or drop the schema name.";
     OPENAPI_INVALID_DOCUMENT_URI: "JSRS01018", "openapi-invalid-document-uri", Error, Active,
-        "The OpenAPI document URI is not an absolute URI.";
+        "The OpenAPI document URI is not an absolute URI.",
+        fix: "Give an absolute URI, with a scheme (such as `file:///api.yaml` or `https://example.com/api.yaml`).";
     OPENAPI_NULLABLE_REF_WITHOUT_OPENAPI: "JSRS01019", "openapi-nullable-ref-without-openapi", Error, Active,
-        "Nullable references are allowed while the input is read as JSON Schema.";
+        "Nullable references are allowed while the input is read as JSON Schema.",
+        fix: "Read the input as OpenAPI, or turn nullable references off.";
     OPENAPI_NULLABLE_REF_OUTSIDE_3_0: "JSRS01020", "openapi-nullable-ref-outside-3-0", Error, Active,
-        "Nullable references are allowed for an OpenAPI 3.1 or 3.2 document, which has no `nullable`.";
+        "Nullable references are allowed for an OpenAPI 3.1 or 3.2 document, which has no `nullable`.",
+        fix: "Turn nullable references off: in OpenAPI 3.1 and 3.2, write a nullable reference as `anyOf` with `{\"type\": \"null\"}`.";
     OPENAPI_OPERATION_SCHEMAS_WITHOUT_OPENAPI: "JSRS01021", "openapi-operation-schemas-without-openapi", Error, Active,
-        "Operation schemas are included while the input is read as JSON Schema.";
+        "Operation schemas are included while the input is read as JSON Schema.",
+        fix: "Read the input as OpenAPI, or leave operation schemas out.";
     OPENAPI_INVALID_PATHS: "JSRS01022", "openapi-invalid-paths", Error, Active,
-        "Operation schemas are included and an OpenAPI document's `paths` is not an object.";
+        "Operation schemas are included and an OpenAPI document's `paths` is not an object.",
+        fix: "Make `paths` an object, or leave operation schemas out.";
     OPENAPI_INVALID_WEBHOOKS: "JSRS01023", "openapi-invalid-webhooks", Error, Active,
-        "Operation schemas are included and an OpenAPI document's `webhooks` is not an object.";
+        "Operation schemas are included and an OpenAPI document's `webhooks` is not an object.",
+        fix: "Make `webhooks` an object, or leave operation schemas out.";
     OPENAPI_UNRESOLVED_REFERENCE: "JSRS01024", "openapi-unresolved-reference", Error, Active,
-        "An OpenAPI `$ref` to a parameter, response, request body or path item resolves to nothing.";
+        "An OpenAPI `$ref` to a parameter, response, request body or path item resolves to nothing.",
+        fix: "Point the `$ref` at a component the document defines, or define it.";
     OPENAPI_REFERENCE_CYCLE: "JSRS01025", "openapi-reference-cycle", Error, Active,
-        "OpenAPI `$ref`s to parameters, responses, request bodies or path items form a cycle.";
+        "OpenAPI `$ref`s to parameters, responses, request bodies or path items form a cycle.",
+        fix: "Break the cycle: at least one of the referenced objects must be written out rather than referenced.";
 
     // 02 lint
     UNKNOWN_KEYWORD: "JSRS02001", "unknown-keyword", Warning, Active,
-        "A key no draft defines, one or two edits from a keyword: likely a typo.";
+        "A key no draft defines, one or two edits from a keyword: likely a typo.",
+        fix: "Correct the keyword's spelling. If the key is an annotation of your own, give it a name that is not one or two edits from a keyword.",
+        example: Example::Schema {
+            failing: r#"{"type": "string", "minLenght": 3}"#,
+            fixed: r#"{"type": "string", "minLength": 3}"#,
+        };
     OTHER_DRAFT_KEYWORD: "JSRS02002", "other-draft-keyword", Warning, Active,
-        "A keyword another draft defines, which the schema's draft ignores.";
+        "A keyword another draft defines, which the schema's draft ignores.",
+        fix: "Use the keyword the schema's draft defines for it, or set `$schema` to the draft the keyword belongs to.",
+        example: Example::Schema {
+            failing: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "dependentRequired": {"card": ["billing"]}}"#,
+            fixed: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"card": ["billing"]}}"#,
+        };
     INAPPLICABLE_KEYWORD: "JSRS02003", "inapplicable-keyword", Warning, Active,
-        "A keyword that constrains a type that `type` excludes, so it never applies.";
+        "A keyword that constrains a type that `type` excludes, so it never applies.",
+        fix: "Remove the keyword, or add the type it constrains to `type`.",
+        example: Example::Schema {
+            failing: r#"{"type": "string", "minimum": 1}"#,
+            fixed: r#"{"type": "string", "minLength": 1}"#,
+        };
     REQUIRED_UNDECLARED: "JSRS02004", "required-undeclared", Error, Active,
-        "A `required` property that `additionalProperties: false` forbids: no object is valid.";
+        "A `required` property that `additionalProperties: false` forbids: no object is valid.",
+        fix: "Declare the property in `properties`, or remove it from `required`.",
+        example: Example::Schema {
+            failing: r#"{"properties": {"name": {"type": "string"}}, "required": ["nmae"], "additionalProperties": false}"#,
+            fixed: r#"{"properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false}"#,
+        };
     UNREACHABLE_DEFINITION: "JSRS02005", "unreachable-definition", Warning, Active,
-        "A root `$defs` or `definitions` entry no `$ref` from the root reaches.";
+        "A root `$defs` or `definitions` entry no `$ref` from the root reaches.",
+        fix: "Refer to the definition with `$ref`, or remove it.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}, "unused": {"type": "integer"}}}"##,
+            fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,
+        };
     ITEMS_ARRAY: "JSRS02006", "items-array", Error, Active,
-        "An array `items` in a draft where `items` is one schema (2020-12 writes a tuple as `prefixItems`).";
+        "An array `items` in a draft where `items` is one schema (2020-12 writes a tuple as `prefixItems`).",
+        fix: "Write the tuple as `prefixItems`, or set `$schema` to a draft before 2020-12, where `items` takes an array.",
+        example: Example::Schema {
+            failing: r#"{"items": [{"type": "string"}, {"type": "integer"}]}"#,
+            fixed: r#"{"prefixItems": [{"type": "string"}, {"type": "integer"}]}"#,
+        };
     ENUM_WITH_CONST: "JSRS02007", "enum-with-const", Warning, Active,
-        "`enum` beside `const`: `const` alone decides.";
+        "`enum` beside `const`: `const` alone decides.",
+        fix: "Keep one: `const` for a single value, `enum` for several.",
+        example: Example::Schema {
+            failing: r#"{"enum": ["a", "b"], "const": "a"}"#,
+            fixed: r#"{"const": "a"}"#,
+        };
     EMPTY_COMBINATOR: "JSRS02008", "empty-combinator", Error, Active,
-        "An empty `allOf`, `anyOf` or `oneOf`, which no draft allows.";
+        "An empty `allOf`, `anyOf` or `oneOf`, which no draft allows.",
+        fix: "Give the keyword at least one schema, or remove it.",
+        example: Example::Schema {
+            failing: r#"{"type": "string", "anyOf": []}"#,
+            fixed: r#"{"type": "string"}"#,
+        };
 
     // 03 codegen
     CODEGEN_WRITE_FAILED: "JSRS03001", "codegen-write-failed", Error, Active,
-        "Generated code could not be written.";
+        "Generated code could not be written.",
+        fix: "Check that the output directory exists and is writable.";
     UNSUPPORTED_SUBSCHEMA: "JSRS03002", "unsupported-subschema", Error, Active,
-        "A subschema has no Rust type the generator can write.";
+        "A subschema has no Rust type the generator can write.",
+        fix: "Simplify the subschema the message names, or replace its type with a Rust type of your own.";
     INVALID_CONVERSION_TYPE: "JSRS03003", "invalid-conversion-type", Error, Active,
-        "A type conversion's Rust type is not a Rust type.";
+        "A type conversion's Rust type is not a Rust type.",
+        fix: "Give a Rust type path, such as `chrono::NaiveDate`.";
     INEXACT_NUMBER: "JSRS03004", "inexact-number", Error, Active,
         "A number in the schema does not fit the Rust type generated for it exactly.";
     UNION_MISMATCH: "JSRS03005", "union-mismatch", Error, Active,
@@ -361,43 +475,59 @@ registry! {
     INVALID_CONVERSION_SCHEMA: "JSRS03012", "invalid-conversion-schema", Error, Active,
         "A type conversion's schema does not parse.";
     INVALID_REPLACEMENT_TYPE: "JSRS03013", "invalid-replacement-type", Error, Active,
-        "A type replacement's Rust type is not a Rust type.";
+        "A type replacement's Rust type is not a Rust type.",
+        fix: "Give a Rust type path, such as `crate::model::Id`.";
     UNKNOWN_REPLACEMENT_TARGET: "JSRS03014", "unknown-replacement-target", Error, Active,
-        "A type replacement names no generated type.";
+        "A type replacement names no generated type.",
+        fix: "Name a type the generator writes for this schema.";
     ROOT_TYPE_REPLACEMENT: "JSRS03015", "root-type-replacement", Error, Active,
-        "A type replacement names a schema's root type, which cannot be replaced.";
+        "A type replacement names a schema's root type, which cannot be replaced.",
+        fix: "Replace a type inside the schema instead, or do not generate this schema.";
     INVALID_DERIVE: "JSRS03016", "invalid-derive", Error, Active,
-        "An extra derive is not a Rust path.";
+        "An extra derive is not a Rust path.",
+        fix: "Give a Rust path, such as `Hash` or `schemars::JsonSchema`.";
     INVALID_EXTRA_ATTRIBUTE: "JSRS03017", "invalid-extra-attribute", Error, Active,
-        "An extra attribute is not the text inside `#[...]`.";
+        "An extra attribute is not the text inside `#[...]`.",
+        fix: "Give what goes inside `#[...]`, such as `non_exhaustive`, without the `#[` and `]`.";
     REFUSED_SERDE_ARGUMENT: "JSRS03018", "refused-serde-argument", Error, Active,
         "An extra attribute gives a serde container argument generated types refuse.";
     INVALID_ROOT_NAME: "JSRS03019", "invalid-root-name", Error, Active,
-        "The root type's name is not a Rust identifier.";
+        "The root type's name is not a Rust identifier.",
+        fix: "Give a Rust identifier, such as `Config`.";
     RESERVED_ROOT_NAME: "JSRS03020", "reserved-root-name", Error, Active,
-        "The root type's name is a type the generated code uses.";
+        "The root type's name is a type the generated code uses.",
+        fix: "Pick another name for the root type.";
     INVALID_SHARED_PATH: "JSRS03021", "invalid-shared-path", Error, Active,
-        "The shared module's path is not a Rust path.";
+        "The shared module's path is not a Rust path.",
+        fix: "Give a Rust path, such as `crate::shared`.";
     INVALID_CRATE_PATH: "JSRS03022", "invalid-crate-path", Error, Active,
-        "The crate path or macro crate path is not a Rust path.";
+        "The crate path or macro crate path is not a Rust path.",
+        fix: "Give a Rust path, such as `::json_schema_rs`.";
     CRATE_PATH_NOT_A_CRATE: "JSRS03023", "crate-path-not-a-crate", Error, Active,
-        "The crate path or macro crate path starts with `self` or `super`, so it names no crate.";
+        "The crate path or macro crate path starts with `self` or `super`, so it names no crate.",
+        fix: "Start the path with a crate name or `crate`, such as `::json_schema_rs`.";
     UNKNOWN_PATCH_TARGET: "JSRS03024", "unknown-patch-target", Error, Active,
-        "A type patch names no generated type.";
+        "A type patch names no generated type.",
+        fix: "Name a type the generator writes for this schema.";
     INVALID_PATCH_RENAME: "JSRS03025", "invalid-patch-rename", Error, Active,
-        "A type patch's new name is not a Rust identifier.";
+        "A type patch's new name is not a Rust identifier.",
+        fix: "Give a Rust identifier.";
     PATCH_RENAME_CLASH: "JSRS03026", "patch-rename-clash", Error, Active,
-        "A type patch renames a type to a name another type in its module has.";
+        "A type patch renames a type to a name another type in its module has.",
+        fix: "Pick a name no other type in that module has.";
     MALFORMED_RUST_TYPE_EXTENSION: "JSRS03027", "malformed-rust-type-extension", Error, Active,
         "An `x-rust-type` extension does not have the extension's shape.";
     INVALID_RUST_TYPE_VERSION: "JSRS03028", "invalid-rust-type-version", Error, Active,
-        "An `x-rust-type` extension's `version` is not a semver requirement.";
+        "An `x-rust-type` extension's `version` is not a semver requirement.",
+        fix: "Give a semver requirement, such as `1.2`.";
     INVALID_RUST_TYPE_PATH: "JSRS03029", "invalid-rust-type-path", Error, Active,
         "An `x-rust-type` extension's `path` is not a Rust path in its crate.";
     UNKNOWN_RUST_TYPE_CRATE: "JSRS03030", "unknown-rust-type-crate", Error, Active,
-        "An `x-rust-type` extension names a crate the settings do not list, and unknown crates are denied.";
+        "An `x-rust-type` extension names a crate the settings do not list, and unknown crates are denied.",
+        fix: "List the crate in the settings, or allow unknown crates.";
     INVALID_RUST_TYPE_PARAMETERS: "JSRS03031", "invalid-rust-type-parameters", Error, Active,
-        "An `x-rust-type` extension's `parameters` is not an array.";
+        "An `x-rust-type` extension's `parameters` is not an array.",
+        fix: "Make `parameters` an array of schemas.";
     INVALID_RUST_TYPE_PARAMETER: "JSRS03032", "invalid-rust-type-parameter", Error, Active,
         "An `x-rust-type` extension's parameter is neither a schema object nor `true`.";
     EMBED_SERIALIZE_FAILED: "JSRS03033", "embed-serialize-failed", Error, Active,
@@ -405,101 +535,335 @@ registry! {
 
     // 04 validation
     TYPE: "JSRS04001", "type", Error, Active,
-        "The instance is not of a type `type` allows.";
+        "The instance is not of a type `type` allows.",
+        fix: "Change the value to a type `type` allows, or add its type to `type`.",
+        example: Example::Instance {
+            schema: r#"{"type": "string"}"#,
+            failing: r"42",
+            fixed: r#""42""#,
+        };
     FALSE_SCHEMA: "JSRS04002", "false-schema", Error, Active,
-        "The schema `false`, as the root or under a keyword without a code of its own, rejects every instance.";
+        "The schema `false`, as the root or under a keyword without a code of its own, rejects every instance.",
+        fix: "The schema `false` accepts nothing: change the instance so it does not reach that schema, or change the schema.",
+        example: Example::Instance {
+            schema: r#"{"if": {"type": "string"}, "then": false}"#,
+            failing: r#""a""#,
+            fixed: r"1",
+        };
     UNIQUE_ITEMS: "JSRS04003", "unique-items", Error, Active,
-        "The array has two equal items.";
+        "The array has two equal items.",
+        fix: "Remove the repeated items.",
+        example: Example::Instance {
+            schema: r#"{"uniqueItems": true}"#,
+            failing: r"[1, 2, 1]",
+            fixed: r"[1, 2, 3]",
+        };
     MIN_ITEMS: "JSRS04004", "min-items", Error, Active,
-        "The array has fewer items than `minItems`.";
+        "The array has fewer items than `minItems`.",
+        fix: "Add items until the array has at least `minItems`.",
+        example: Example::Instance {
+            schema: r#"{"minItems": 2}"#,
+            failing: r"[1]",
+            fixed: r"[1, 2]",
+        };
     MAX_ITEMS: "JSRS04005", "max-items", Error, Active,
-        "The array has more items than `maxItems`.";
+        "The array has more items than `maxItems`.",
+        fix: "Remove items until the array has at most `maxItems`.",
+        example: Example::Instance {
+            schema: r#"{"maxItems": 2}"#,
+            failing: r"[1, 2, 3]",
+            fixed: r"[1, 2]",
+        };
     REQUIRED: "JSRS04006", "required", Error, Active,
-        "The object lacks a property `required` lists.";
+        "The object lacks a property `required` lists.",
+        fix: "Add the missing property.",
+        example: Example::Instance {
+            schema: r#"{"required": ["name"]}"#,
+            failing: r"{}",
+            fixed: r#"{"name": "Ada"}"#,
+        };
     ADDITIONAL_PROPERTIES: "JSRS04007", "additional-properties", Error, Active,
-        "The object has a property `additionalProperties` rejects.";
+        "The object has a property `additionalProperties` rejects.",
+        fix: "Remove the property, or declare it in `properties`.",
+        example: Example::Instance {
+            schema: r#"{"properties": {"name": {"type": "string"}}, "additionalProperties": false}"#,
+            failing: r#"{"name": "Ada", "age": 36}"#,
+            fixed: r#"{"name": "Ada"}"#,
+        };
     ENUM: "JSRS04008", "enum", Error, Active,
-        "The instance is none of `enum`'s values.";
+        "The instance is none of `enum`'s values.",
+        fix: "Use one of `enum`'s values.",
+        example: Example::Instance {
+            schema: r#"{"enum": ["red", "green"]}"#,
+            failing: r#""blue""#,
+            fixed: r#""red""#,
+        };
     CONST: "JSRS04009", "const", Error, Active,
-        "The instance is not `const`'s value.";
+        "The instance is not `const`'s value.",
+        fix: "Use `const`'s value.",
+        example: Example::Instance {
+            schema: r#"{"const": "v1"}"#,
+            failing: r#""v2""#,
+            fixed: r#""v1""#,
+        };
     MINIMUM: "JSRS04010", "minimum", Error, Active,
-        "The number is below `minimum`.";
+        "The number is below `minimum`.",
+        fix: "Use a number of at least `minimum`.",
+        example: Example::Instance {
+            schema: r#"{"minimum": 0}"#,
+            failing: r"-1",
+            fixed: r"0",
+        };
     MAXIMUM: "JSRS04011", "maximum", Error, Active,
-        "The number is above `maximum`.";
+        "The number is above `maximum`.",
+        fix: "Use a number of at most `maximum`.",
+        example: Example::Instance {
+            schema: r#"{"maximum": 100}"#,
+            failing: r"101",
+            fixed: r"100",
+        };
     EXCLUSIVE_MINIMUM: "JSRS04012", "exclusive-minimum", Error, Active,
-        "The number is not above `exclusiveMinimum`.";
+        "The number is not above `exclusiveMinimum`.",
+        fix: "Use a number above `exclusiveMinimum`.",
+        example: Example::Instance {
+            schema: r#"{"exclusiveMinimum": 0}"#,
+            failing: r"0",
+            fixed: r"1",
+        };
     EXCLUSIVE_MAXIMUM: "JSRS04013", "exclusive-maximum", Error, Active,
-        "The number is not below `exclusiveMaximum`.";
+        "The number is not below `exclusiveMaximum`.",
+        fix: "Use a number below `exclusiveMaximum`.",
+        example: Example::Instance {
+            schema: r#"{"exclusiveMaximum": 100}"#,
+            failing: r"100",
+            fixed: r"99",
+        };
     MULTIPLE_OF: "JSRS04014", "multiple-of", Error, Active,
-        "The number is not a multiple of `multipleOf`.";
+        "The number is not a multiple of `multipleOf`.",
+        fix: "Use a multiple of `multipleOf`.",
+        example: Example::Instance {
+            schema: r#"{"multipleOf": 5}"#,
+            failing: r"12",
+            fixed: r"15",
+        };
     MIN_LENGTH: "JSRS04015", "min-length", Error, Active,
-        "The string is shorter than `minLength`.";
+        "The string is shorter than `minLength`.",
+        fix: "Use a string of at least `minLength` characters.",
+        example: Example::Instance {
+            schema: r#"{"minLength": 3}"#,
+            failing: r#""ab""#,
+            fixed: r#""abc""#,
+        };
     MAX_LENGTH: "JSRS04016", "max-length", Error, Active,
-        "The string is longer than `maxLength`.";
+        "The string is longer than `maxLength`.",
+        fix: "Use a string of at most `maxLength` characters.",
+        example: Example::Instance {
+            schema: r#"{"maxLength": 3}"#,
+            failing: r#""abcd""#,
+            fixed: r#""abc""#,
+        };
     PATTERN: "JSRS04017", "pattern", Error, Active,
-        "The string does not match `pattern`.";
+        "The string does not match `pattern`.",
+        fix: "Change the string to match `pattern`, or correct the pattern.",
+        example: Example::Instance {
+            schema: r#"{"pattern": "^[a-z]+$"}"#,
+            failing: r#""Abc""#,
+            fixed: r#""abc""#,
+        };
     CUSTOM_KEYWORD: "JSRS04018", "custom-keyword", Error, Active,
-        "A custom keyword rejected the instance.";
+        "A custom keyword rejected the instance.",
+        fix: "Change the instance to satisfy the custom keyword; its message says what it expects.";
     CONTENT_ENCODING: "JSRS04019", "content-encoding", Error, Active,
-        "The string is not in `contentEncoding`'s encoding.";
+        "The string is not in `contentEncoding`'s encoding.",
+        fix: "Encode the string in `contentEncoding`'s encoding.",
+        example: Example::Instance {
+            schema: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "contentEncoding": "base64"}"#,
+            failing: r#""not base64!""#,
+            fixed: r#""aGVsbG8=""#,
+        };
     CONTENT_MEDIA_TYPE: "JSRS04020", "content-media-type", Error, Active,
-        "The string's content is not of `contentMediaType`'s media type.";
+        "The string's content is not of `contentMediaType`'s media type.",
+        fix: "Make the string's content a document of `contentMediaType`'s media type.",
+        example: Example::Instance {
+            schema: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "contentMediaType": "application/json"}"#,
+            failing: r#""{not json""#,
+            fixed: r#""{\"a\": 1}""#,
+        };
     NOT: "JSRS04021", "not", Error, Active,
-        "The instance matches `not`'s schema.";
+        "The instance matches `not`'s schema.",
+        fix: "Change the instance so it does not match `not`'s schema.",
+        example: Example::Instance {
+            schema: r#"{"not": {"type": "null"}}"#,
+            failing: r"null",
+            fixed: r"1",
+        };
     MIN_PROPERTIES: "JSRS04022", "min-properties", Error, Active,
-        "The object has fewer properties than `minProperties`.";
+        "The object has fewer properties than `minProperties`.",
+        fix: "Add properties until the object has at least `minProperties`.",
+        example: Example::Instance {
+            schema: r#"{"minProperties": 1}"#,
+            failing: r"{}",
+            fixed: r#"{"a": 1}"#,
+        };
     MAX_PROPERTIES: "JSRS04023", "max-properties", Error, Active,
-        "The object has more properties than `maxProperties`.";
+        "The object has more properties than `maxProperties`.",
+        fix: "Remove properties until the object has at most `maxProperties`.",
+        example: Example::Instance {
+            schema: r#"{"maxProperties": 1}"#,
+            failing: r#"{"a": 1, "b": 2}"#,
+            fixed: r#"{"a": 1}"#,
+        };
     DEPENDENT_REQUIRED: "JSRS04024", "dependent-required", Error, Active,
-        "The object has a property without one `dependentRequired` (or `dependencies`) requires with it.";
+        "The object has a property without one `dependentRequired` (or `dependencies`) requires with it.",
+        fix: "Add the properties the present property requires, or remove it.",
+        example: Example::Instance {
+            schema: r#"{"dependentRequired": {"card": ["billing"]}}"#,
+            failing: r#"{"card": "4111"}"#,
+            fixed: r#"{"card": "4111", "billing": "1 Main St"}"#,
+        };
     PROPERTY_NAMES: "JSRS04025", "property-names", Error, Active,
-        "A property name does not match `propertyNames`.";
+        "A property name does not match `propertyNames`.",
+        fix: "Rename the property so its name matches `propertyNames`.",
+        example: Example::Instance {
+            schema: r#"{"propertyNames": {"pattern": "^[a-z]+$"}}"#,
+            failing: r#"{"Name": 1}"#,
+            fixed: r#"{"name": 1}"#,
+        };
     CONTAINS: "JSRS04026", "contains", Error, Active,
-        "No item of the array matches `contains`.";
+        "No item of the array matches `contains`.",
+        fix: "Add an item that matches `contains`.",
+        example: Example::Instance {
+            schema: r#"{"contains": {"type": "integer"}}"#,
+            failing: r#"["a"]"#,
+            fixed: r#"["a", 1]"#,
+        };
     MIN_CONTAINS: "JSRS04027", "min-contains", Error, Active,
-        "Fewer items of the array match `contains` than `minContains`.";
+        "Fewer items of the array match `contains` than `minContains`.",
+        fix: "Add items that match `contains` until there are at least `minContains`.",
+        example: Example::Instance {
+            schema: r#"{"contains": {"type": "integer"}, "minContains": 2}"#,
+            failing: r#"[1, "a"]"#,
+            fixed: r"[1, 2]",
+        };
     MAX_CONTAINS: "JSRS04028", "max-contains", Error, Active,
-        "More items of the array match `contains` than `maxContains`.";
+        "More items of the array match `contains` than `maxContains`.",
+        fix: "Remove items that match `contains` until there are at most `maxContains`.",
+        example: Example::Instance {
+            schema: r#"{"contains": {"type": "integer"}, "maxContains": 1}"#,
+            failing: r"[1, 2]",
+            fixed: r#"[1, "a"]"#,
+        };
     UNEVALUATED_PROPERTIES: "JSRS04029", "unevaluated-properties", Error, Active,
-        "The object has a property no other keyword evaluated, which `unevaluatedProperties` rejects.";
+        "The object has a property no other keyword evaluated, which `unevaluatedProperties` rejects.",
+        fix: "Remove the property, or declare it in `properties` (in this schema or a subschema it applies).",
+        example: Example::Instance {
+            schema: r#"{"properties": {"name": {"type": "string"}}, "unevaluatedProperties": false}"#,
+            failing: r#"{"name": "Ada", "age": 36}"#,
+            fixed: r#"{"name": "Ada"}"#,
+        };
     ANY_OF: "JSRS04030", "any-of", Error, Active,
-        "The instance matches none of `anyOf`'s schemas.";
+        "The instance matches none of `anyOf`'s schemas.",
+        fix: "Change the instance to match at least one of `anyOf`'s schemas.",
+        example: Example::Instance {
+            schema: r#"{"anyOf": [{"type": "string"}, {"type": "integer"}]}"#,
+            failing: r"1.5",
+            fixed: r"1",
+        };
     ONE_OF: "JSRS04031", "one-of", Error, Active,
-        "The instance matches none, or more than one, of `oneOf`'s schemas.";
+        "The instance matches none, or more than one, of `oneOf`'s schemas.",
+        fix: "Change the instance to match exactly one of `oneOf`'s schemas; if it may match several, use `anyOf`.",
+        example: Example::Instance {
+            schema: r#"{"oneOf": [{"type": "integer"}, {"minimum": 0}]}"#,
+            failing: r"1",
+            fixed: r"-1",
+        };
     INSTANCE_DEPTH_LIMIT: "JSRS04032", "instance-depth-limit", Error, Active,
-        "Evaluation went deeper than the depth limit, and stopped.";
+        "Evaluation went deeper than the depth limit, and stopped.",
+        fix: "Nest the instance less deeply, or check the schema for a `$ref` loop that never consumes the instance.";
     PATTERN_MEMORY_LIMIT: "JSRS04033", "pattern-memory-limit", Error, Active,
-        "A regular expression needed more memory than its limit, and evaluation stopped.";
+        "A regular expression needed more memory than its limit, and evaluation stopped.",
+        fix: "Simplify the pattern: large counted repetitions (`{1000}`) and nested repetitions need the most memory.";
     INVALID_PATTERN: "JSRS04034", "invalid-pattern", Error, Active,
-        "A `pattern` or `patternProperties` key is not a valid regular expression.";
+        "A `pattern` or `patternProperties` key is not a valid regular expression.",
+        fix: "Correct the regular expression (ECMA-262 syntax).",
+        example: Example::Schema {
+            failing: r#"{"pattern": "^[a-z+$"}"#,
+            fixed: r#"{"pattern": "^[a-z]+$"}"#,
+        };
     INVALID_CUSTOM_KEYWORD: "JSRS04035", "invalid-custom-keyword", Error, Active,
-        "A custom keyword rejected its value in the schema.";
+        "A custom keyword rejected its value in the schema.",
+        fix: "Give the custom keyword a value it accepts; its message says what it expects.";
     CUSTOM_KEYWORD_STANDARD_NAME: "JSRS04036", "custom-keyword-standard-name", Error, Active,
-        "A custom keyword has the name of a standard keyword.";
+        "A custom keyword has the name of a standard keyword.",
+        fix: "Register the custom keyword under a name no draft defines.";
     INVALID_ERROR_MESSAGES: "JSRS04037", "invalid-error-messages", Error, Active,
         "An error-message template document is not valid.";
     ITEMS: "JSRS04038", "items", Error, Active,
-        "The array has an item `items` rejects (`items: false`, or a `false` tuple entry).";
+        "The array has an item `items` rejects (`items: false`, or a `false` tuple entry).",
+        fix: "Remove the items `items` rejects.",
+        example: Example::Instance {
+            schema: r#"{"prefixItems": [{"type": "string"}], "items": false}"#,
+            failing: r#"["a", 1]"#,
+            fixed: r#"["a"]"#,
+        };
     PREFIX_ITEMS: "JSRS04039", "prefix-items", Error, Active,
-        "The array has an item at a position whose `prefixItems` schema is `false`.";
+        "The array has an item at a position whose `prefixItems` schema is `false`.",
+        fix: "Remove the item at the position whose schema is `false`.",
+        example: Example::Instance {
+            schema: r#"{"prefixItems": [{"type": "string"}, false]}"#,
+            failing: r#"["a", 1]"#,
+            fixed: r#"["a"]"#,
+        };
     ADDITIONAL_ITEMS: "JSRS04040", "additional-items", Error, Active,
-        "The array has an item past the tuple, which `additionalItems: false` rejects.";
+        "The array has an item past the tuple, which `additionalItems: false` rejects.",
+        fix: "Remove the items past the tuple, or allow them with an `additionalItems` schema.",
+        example: Example::Instance {
+            schema: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"type": "string"}], "additionalItems": false}"#,
+            failing: r#"["a", 1]"#,
+            fixed: r#"["a"]"#,
+        };
     UNEVALUATED_ITEMS: "JSRS04041", "unevaluated-items", Error, Active,
-        "The array has an item no other keyword evaluated, which `unevaluatedItems` rejects.";
+        "The array has an item no other keyword evaluated, which `unevaluatedItems` rejects.",
+        fix: "Remove the items no other keyword evaluated, or describe them with `prefixItems` or `items`.",
+        example: Example::Instance {
+            schema: r#"{"prefixItems": [{"type": "string"}], "unevaluatedItems": false}"#,
+            failing: r#"["a", 1]"#,
+            fixed: r#"["a"]"#,
+        };
     PROPERTIES: "JSRS04042", "properties", Error, Active,
-        "The object has a property whose `properties` schema is `false`.";
+        "The object has a property whose `properties` schema is `false`.",
+        fix: "Remove the property whose schema is `false`.",
+        example: Example::Instance {
+            schema: r#"{"properties": {"password": false}}"#,
+            failing: r#"{"password": "hunter2"}"#,
+            fixed: r"{}",
+        };
     PATTERN_PROPERTIES: "JSRS04043", "pattern-properties", Error, Active,
-        "The object has a property matching a `patternProperties` pattern whose schema is `false`.";
+        "The object has a property matching a `patternProperties` pattern whose schema is `false`.",
+        fix: "Remove or rename the property whose name matches the pattern.",
+        example: Example::Instance {
+            schema: r#"{"patternProperties": {"^x-": false}}"#,
+            failing: r#"{"x-debug": true}"#,
+            fixed: r#"{"debug": true}"#,
+        };
     DEPENDENT_SCHEMAS: "JSRS04044", "dependent-schemas", Error, Active,
-        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`.";
+        "The object has a property whose `dependentSchemas` (or `dependencies`) schema is `false`.",
+        fix: "Remove the property whose dependent schema is `false`.",
+        example: Example::Instance {
+            schema: r#"{"dependentSchemas": {"legacy": false}}"#,
+            failing: r#"{"legacy": 1}"#,
+            fixed: r"{}",
+        };
 
     // 05 reverse codegen
     DUPLICATE_SCHEMA_ID: "JSRS05001", "duplicate-schema-id", Error, Active,
-        "Two generated types have one `$id`.";
+        "Two generated types have one `$id`.",
+        fix: "Give each type its own `$id`.";
     DUPLICATE_SCHEMA_ANCHOR: "JSRS05002", "duplicate-schema-anchor", Error, Active,
         "Two generated types have one anchor in one resource.";
     INVALID_SCHEMA_ID: "JSRS05003", "invalid-schema-id", Error, Active,
-        "A type's `$id` is not a valid URI reference.";
+        "A type's `$id` is not a valid URI reference.",
+        fix: "Give a valid URI reference, such as `https://example.com/user.json`.";
     INVALID_GENERATED_SCHEMA: "JSRS05004", "invalid-generated-schema", Error, Active,
         "A schema given to the generator is not valid.";
     UNREPRESENTABLE_KEYWORD: "JSRS05005", "unrepresentable-keyword", Error, Active,
@@ -511,13 +875,15 @@ registry! {
     FLATTEN_KEY_ORDER: "JSRS05008", "flatten-key-order", Error, Active,
         "Flattened fields' keys cannot be written in the order serde reads them.";
     INVALID_DEFINITIONS_PATH: "JSRS05009", "invalid-definitions-path", Error, Active,
-        "The definitions path is not a valid JSON Pointer to an object.";
+        "The definitions path is not a valid JSON Pointer to an object.",
+        fix: "Give a JSON Pointer, such as `/$defs`.";
     DEFINITIONS_PATH_OCCUPIED: "JSRS05010", "definitions-path-occupied", Error, Active,
         "The definitions path is taken by a keyword the schema already has.";
     RESOURCE_OUTSIDE_DEFINITIONS: "JSRS05011", "resource-outside-definitions", Error, Active,
         "A resource with its own `$id` cannot go under the definitions path.";
     INVALID_META_SCHEMA_URI: "JSRS05012", "invalid-meta-schema-uri", Error, Active,
-        "The `$schema` URI to write is not an absolute URI.";
+        "The `$schema` URI to write is not an absolute URI.",
+        fix: "Give an absolute URI, such as `https://json-schema.org/draft/2020-12/schema`.";
     DYNAMIC_ANCHOR_CLASH: "JSRS05013", "dynamic-anchor-clash", Error, Active,
         "Two types write one `$dynamicAnchor` in one resource.";
     RECURSIVE_JSON_SCHEMA: "JSRS05014", "recursive-json-schema", Error, Active,
@@ -527,13 +893,16 @@ registry! {
     REF_TO_INERT_ANCHOR: "JSRS05016", "ref-to-inert-anchor", Error, Active,
         "A reference points at an anchor the target dialect does not define.";
     RUST_SYNTAX: "JSRS05017", "rust-syntax", Error, Active,
-        "The Rust source is not valid Rust syntax.";
+        "The Rust source is not valid Rust syntax.",
+        fix: "Correct the Rust syntax the message points at.";
     RUST_ENCODING: "JSRS05018", "rust-encoding", Error, Active,
-        "The Rust source is not UTF-8.";
+        "The Rust source is not UTF-8.",
+        fix: "Save the source as UTF-8.";
     UNKNOWN_RUST_TYPE: "JSRS05019", "unknown-rust-type", Error, Active,
         "A type is neither in the file nor one the generator knows.";
     MISSING_DERIVE: "JSRS05020", "missing-derive", Error, Active,
-        "A type in the file does not derive `ToJsonSchema`.";
+        "A type in the file does not derive `ToJsonSchema`.",
+        fix: "Add `#[derive(ToJsonSchema)]` to the type.";
     HAND_WRITTEN_IMPL: "JSRS05021", "hand-written-impl", Error, Active,
         "A type implements `ToJsonSchema` by hand, which only compiled Rust can run.";
     SCHEMA_FUNCTION: "JSRS05022", "schema-function", Error, Active,
@@ -547,7 +916,8 @@ registry! {
     CONST_EXPRESSION: "JSRS05026", "const-expression", Error, Active,
         "An array length or const argument is not a literal.";
     GENERIC_ROOT: "JSRS05027", "generic-root", Error, Active,
-        "The root type is generic and has no type arguments.";
+        "The root type is generic and has no type arguments.",
+        fix: "Pick a concrete root, such as a type alias with its type arguments.";
     RUST_RECURSION_LIMIT: "JSRS05028", "rust-recursion-limit", Error, Active,
         "Text, types or generic instantiation nest too deep to read.";
     INVALID_ATTRIBUTE: "JSRS05029", "invalid-attribute", Error, Active,
@@ -557,13 +927,16 @@ registry! {
 
     // 06 $ref
     RETRIEVAL_DISABLED: "JSRS06001", "retrieval-disabled", Error, Active,
-        "A reference names a document that is not loaded, and retrieval is off.";
+        "A reference names a document that is not loaded, and retrieval is off.",
+        fix: "Pass the referenced document to the registry, or turn retrieval on.";
     DOCUMENT_NOT_FOUND: "JSRS06002", "document-not-found", Error, Active,
-        "A referenced document does not exist.";
+        "A referenced document does not exist.",
+        fix: "Correct the reference's URI, or create the document it names.";
     UNSUPPORTED_URI_SCHEME: "JSRS06003", "unsupported-uri-scheme", Error, Active,
         "A referenced document's URI scheme is not one the retriever loads.";
     OUTSIDE_FILE_ROOT: "JSRS06004", "outside-file-root", Error, Active,
-        "A referenced file is outside the directory the retriever may read.";
+        "A referenced file is outside the directory the retriever may read.",
+        fix: "Move the referenced file under the directory the retriever may read, or widen that directory.";
     FILE_ROOT_UNREADABLE: "JSRS06005", "file-root-unreadable", Error, Active,
         "The directory the retriever may read could not be resolved.";
     RETRIEVAL_IO_FAILED: "JSRS06006", "retrieval-io-failed", Error, Active,
@@ -575,61 +948,197 @@ registry! {
     RETRIEVAL_FAILED: "JSRS06009", "retrieval-failed", Error, Active,
         "A custom retriever could not load a referenced document.";
     INVALID_URI: "JSRS06010", "invalid-uri", Error, Active,
-        "A `$ref`, `$id` or base URI is not a valid URI reference.";
+        "A `$ref`, `$id` or base URI is not a valid URI reference.",
+        fix: "Write the reference as a valid URI reference: percent-encode spaces and other characters URIs do not allow.";
     DUPLICATE_ID: "JSRS06011", "duplicate-id", Error, Active,
-        "Two resources have one `$id`.";
+        "Two resources have one `$id`.",
+        fix: "Give each resource its own `$id`.",
+        example: Example::Schema {
+            failing: r#"{"$defs": {"a": {"$id": "https://example.com/a"}, "b": {"$id": "https://example.com/a"}}}"#,
+            fixed: r#"{"$defs": {"a": {"$id": "https://example.com/a"}, "b": {"$id": "https://example.com/b"}}}"#,
+        };
     DUPLICATE_ANCHOR: "JSRS06012", "duplicate-anchor", Error, Active,
-        "One resource has two anchors of one name.";
+        "One resource has two anchors of one name.",
+        fix: "Give each anchor in a resource its own name.",
+        example: Example::Schema {
+            failing: r#"{"$defs": {"a": {"$anchor": "item"}, "b": {"$anchor": "item"}}}"#,
+            fixed: r#"{"$defs": {"a": {"$anchor": "item"}, "b": {"$anchor": "other"}}}"#,
+        };
     UNRESOLVABLE_REF: "JSRS06013", "unresolvable-ref", Error, Active,
-        "A reference resolves to no schema.";
+        "A reference resolves to no schema.",
+        fix: "Point the reference at a schema that exists, or define it.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/$defs/missing"}"##,
+            fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,
+        };
     REF_TARGET_NOT_SCHEMA: "JSRS06014", "ref-target-not-schema", Error, Active,
-        "A reference resolves to a value that is not a schema.";
+        "A reference resolves to a value that is not a schema.",
+        fix: "Point the reference at a schema, not at a keyword's value inside one.",
+        example: Example::Schema {
+            failing: r##"{"$ref": "#/$defs/name/type", "$defs": {"name": {"type": "string"}}}"##,
+            fixed: r##"{"$ref": "#/$defs/name", "$defs": {"name": {"type": "string"}}}"##,
+        };
     REFERENCED_DOCUMENT_INVALID: "JSRS06015", "referenced-document-invalid", Error, Active,
-        "A referenced document is not valid JSON or not a valid schema.";
+        "A referenced document is not valid JSON or not a valid schema.",
+        fix: "Correct the referenced document: it must be valid JSON and a valid schema.";
     UNSUPPORTED_VOCABULARY: "JSRS06016", "unsupported-vocabulary", Error, Active,
         "A metaschema requires a vocabulary this library does not know.";
     MIXED_DIALECTS: "JSRS06017", "mixed-dialects", Error, Active,
         "A reference crosses into a resource of another draft, which dereferencing cannot inline.";
     REF_CYCLE: "JSRS06018", "ref-cycle", Error, Active,
-        "References lead back to themselves without consuming the instance.";
+        "References lead back to themselves without consuming the instance.",
+        fix: "Make every loop of references go through a keyword that steps into the instance, such as `properties` or `items`.";
     SCHEMA_SERIALIZE_FAILED: "JSRS06019", "schema-serialize-failed", Error, Active,
         "A transformed schema could not be serialized.";
 
     // 07 formats
     FORMAT: "JSRS07001", "format", Error, Active,
-        "The string is not in `format`'s format.";
+        "The string is not in `format`'s format.",
+        fix: "Use a string in the format `format` names.",
+        example: Example::Instance {
+            schema: r#"{"$schema": "http://json-schema.org/draft-07/schema#", "format": "email"}"#,
+            failing: r#""not an email""#,
+            fixed: r#""ada@example.com""#,
+        };
     UNKNOWN_FORMAT: "JSRS07002", "unknown-format", Error, Active,
-        "`format` names a format this library does not know, and unknown formats are rejected.";
+        "`format` names a format this library does not know, and unknown formats are rejected.",
+        fix: "Correct the format's name, register a format of that name, or let unknown formats be ignored.";
 
     // 08 CLI
     USAGE: "JSRS08001", "usage", Error, Active,
-        "The command line is not valid: a missing, unknown or conflicting argument.";
+        "The command line is not valid: a missing, unknown or conflicting argument.",
+        fix: "Run `jsonschemars --help`, or `jsonschemars <command> --help`, and correct the command line.";
     INVALID_OPTION_VALUE: "JSRS08002", "invalid-option-value", Error, Active,
-        "An option's value is not one it accepts.";
+        "An option's value is not one it accepts.",
+        fix: "Run `jsonschemars <command> --help` for the values the option accepts.";
     WRITE_FAILED: "JSRS08003", "write-failed", Error, Active,
-        "Output could not be written to a file or stdout.";
+        "Output could not be written to a file or stdout.",
+        fix: "Check that the output path is writable and the disk has room.";
     INVALID_YAML: "JSRS08004", "invalid-yaml", Error, Active,
-        "A `.yaml` or `.yml` file is not valid YAML 1.2, or not JSON-compatible.";
+        "A `.yaml` or `.yml` file is not valid YAML 1.2, or not JSON-compatible.",
+        fix: "Fix the YAML syntax, and use only JSON-compatible values (string keys, no anchors to non-JSON types).";
     NO_SCHEMA_FILES: "JSRS08005", "no-schema-files", Error, Active,
-        "A directory given as input holds no schema files.";
+        "A directory given as input holds no schema files.",
+        fix: "Point the command at a directory that holds `.json`, `.yaml` or `.yml` schema files.";
     INPUT_FAILED: "JSRS08006", "input-failed", Error, Active,
         "Inputs could not be read or parsed, so the command has no result.";
     SCHEMA_UNUSABLE: "JSRS08007", "schema-unusable", Error, Active,
         "The schema cannot be used: its references or its compilation failed.";
     PAYLOADS_INVALID: "JSRS08008", "payloads-invalid", Error, Active,
-        "One or more payloads do not conform to the schema.";
+        "One or more payloads do not conform to the schema.",
+        fix: "Fix each payload by the errors listed above this line.";
     LINT_FINDINGS: "JSRS08009", "lint-findings", Error, Active,
-        "Lint found likely mistakes in the schemas.";
+        "Lint found likely mistakes in the schemas.",
+        fix: "Fix each finding listed above this line.";
     GENERATION_FAILED: "JSRS08010", "generation-failed", Error, Active,
         "Code or schema generation failed for one or more inputs.";
     PAYLOAD_WITHOUT_SCHEMA: "JSRS08011", "payload-without-schema", Error, Active,
-        "A payload validated without `--schema` has no `$schema` property naming its schema.";
+        "A payload validated without `--schema` has no `$schema` property naming its schema.",
+        fix: "Pass `--schema`, or add a `$schema` property that names the payload's schema.";
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, Area, Diagnostic, Lifecycle, find};
+    use super::{ALL, Area, Diagnostic, Example, HasDiagnostic, Lifecycle, Severity, find};
+    use crate::lint::lint;
+    use crate::{JsonSchemaSettings, Schema, ValidateError, resolve_dialect, validate};
     use std::collections::BTreeSet;
+
+    /// Every diagnostic the schema `text` reports: its parse errors, the warnings from choosing
+    /// its draft, its lint findings, and the errors that make it unusable for validation.
+    fn schema_reports(text: &str) -> Vec<&'static Diagnostic> {
+        let settings: JsonSchemaSettings = JsonSchemaSettings::default();
+        let mut reported: Vec<&'static Diagnostic> = Vec::new();
+        if let Ok(document) = serde_json::from_str::<serde_json::Value>(text) {
+            reported.extend(
+                lint(&document, &settings)
+                    .iter()
+                    .map(HasDiagnostic::diagnostic),
+            );
+        }
+        match Schema::new_from_str(text, &settings) {
+            Err(errors) => reported.extend(errors.problems().into_iter().map(|(d, _)| d)),
+            Ok(schema) => {
+                if let Schema::Object(object) = &schema
+                    && let Ok(resolved) = resolve_dialect(object, &settings)
+                {
+                    reported.extend(resolved.warnings.iter().map(HasDiagnostic::diagnostic));
+                }
+                if let Err(ValidateError::Schema(error)) =
+                    validate(&schema, &serde_json::Value::Null)
+                {
+                    reported.extend(error.problems().into_iter().map(|(d, _)| d));
+                }
+            }
+        }
+        reported
+    }
+
+    /// The diagnostics validating the instance `instance` against the schema `schema` reports.
+    fn instance_reports(schema: &str, instance: &str) -> Vec<&'static Diagnostic> {
+        let schema: Schema = Schema::try_from(schema).expect("an example's schema parses");
+        let instance: serde_json::Value =
+            serde_json::from_str(instance).expect("an example's instance is JSON");
+        match validate(&schema, &instance) {
+            Ok(()) => Vec::new(),
+            Err(error) => error.problems().into_iter().map(|(d, _)| d).collect(),
+        }
+    }
+
+    /// Each entry's example reports it, and its fixed input reports neither it nor any error:
+    /// the pages on jsonschemars.com show these, so they must be true.
+    #[test]
+    fn examples_report_their_diagnostic_and_their_fix_does_not() {
+        let expected: Vec<String> = Vec::new();
+        let mut actual: Vec<String> = Vec::new();
+        for diagnostic in ALL {
+            let (failing, fixed): (Vec<&Diagnostic>, Vec<&Diagnostic>) = match diagnostic.example {
+                None => continue,
+                Some(Example::Schema { failing, fixed }) => {
+                    (schema_reports(failing), schema_reports(fixed))
+                }
+                Some(Example::Instance {
+                    schema,
+                    failing,
+                    fixed,
+                }) => {
+                    let errors: Vec<&Diagnostic> = schema_reports(schema)
+                        .into_iter()
+                        .filter(|d: &&Diagnostic| d.severity == Severity::Error)
+                        .collect();
+                    if !errors.is_empty() {
+                        actual.push(format!(
+                            "{}: the schema reports {errors:?}",
+                            diagnostic.code
+                        ));
+                    }
+                    (
+                        instance_reports(schema, failing),
+                        instance_reports(schema, fixed),
+                    )
+                }
+            };
+            if !failing.contains(diagnostic) {
+                let codes: Vec<&str> = failing.iter().map(|d: &&Diagnostic| d.code).collect();
+                actual.push(format!(
+                    "{}: the failing example reports {codes:?}",
+                    diagnostic.code
+                ));
+            }
+            let still: Vec<&str> = fixed
+                .iter()
+                .filter(|d: &&&Diagnostic| **d == *diagnostic || d.severity == Severity::Error)
+                .map(|d: &&Diagnostic| d.code)
+                .collect();
+            if !still.is_empty() {
+                actual.push(format!(
+                    "{}: the fixed example reports {still:?}",
+                    diagnostic.code
+                ));
+            }
+        }
+        assert_eq!(expected, actual);
+    }
 
     /// The ledger of every code ever assigned, one `CODE name lifecycle` line each, in code
     /// order. A line is only ever appended: a retired diagnostic stays in the registry as removed.
@@ -795,6 +1304,13 @@ mod tests {
             "severity": "error",
             "lifecycle": "active",
             "summary": "The string is shorter than `minLength`.",
+            "fix": "Use a string of at least `minLength` characters.",
+            "example": {
+                "kind": "instance",
+                "schema": r#"{"minLength": 3}"#,
+                "failing": r#""ab""#,
+                "fixed": r#""abc""#,
+            },
         });
         let actual: serde_json::Value =
             serde_json::to_value(super::MIN_LENGTH).expect("serializes");

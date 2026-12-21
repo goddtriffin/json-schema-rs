@@ -4,8 +4,9 @@
 //! webserver-base serves the pages, the static assets, `/api/v1/health`, the sitemap, the icons,
 //! Prometheus metrics (on their own port in production), and relays Plausible and the browser
 //! Sentry SDK through this origin. This crate adds the pages, their data, the
-//! Content-Security-Policy and the `/playground` redirect.
+//! Content-Security-Policy, the `/playground` redirect and the diagnostic pages.
 
+pub mod diagnostics;
 pub mod home;
 pub mod reverse;
 
@@ -265,12 +266,15 @@ pub fn security_headers() -> SecurityHeaders {
     SecurityHeaders::new().content_security_policy(policy)
 }
 
-/// `/playground` sends a permanent redirect (301) to the validator.
+/// `/playground` sends a permanent redirect (301) to the validator, and every other spelling of
+/// a diagnostic's code or name one to its page ([`diagnostics::redirect`]).
 fn redirects() -> Router<WebServerState> {
-    Router::new().route(
-        "/playground",
-        get(|| async { (StatusCode::MOVED_PERMANENTLY, [(LOCATION, VALIDATE_PATH)]) }),
-    )
+    Router::new()
+        .route(
+            "/playground",
+            get(|| async { (StatusCode::MOVED_PERMANENTLY, [(LOCATION, VALIDATE_PATH)]) }),
+        )
+        .route(diagnostics::REDIRECT_ROUTE, get(diagnostics::redirect))
 }
 
 /// This site, on `server`.
@@ -325,6 +329,7 @@ pub fn web_server(server: WebServer, settings: Settings) -> WebServer {
             "static/image/social/social.png",
             "static/image/maintainer/todd.webp",
         ]);
+    let pages: Pages = diagnostics::pages(pages);
 
     server
         .security_headers(security_headers())

@@ -1,0 +1,38 @@
+{{#*inline "body"}}
+{{> header}}
+<main class="page-text page-diagnostic">
+  <p class="diag-crumbs"><a href="/diagnostics">Diagnostic codes</a> / <a href="/diagnostics#{{app.area_anchor}}">{{app.area}}</a></p>
+  <h1><code class="diag-title__code">{{app.code}}</code> <span class="diag-title__name">{{app.name}}</span></h1>
+  <p class="diag-meta">
+    <span class="diag-badge diag-badge--{{app.severity}}">{{app.severity}}</span>
+    <span class="diag-meta__area">{{app.area}}</span>
+    {{#if app.retired}}<span class="diag-badge diag-badge--{{app.lifecycle}}">{{app.lifecycle}}</span>{{/if}}
+  </p>
+  {{#if app.deprecated}}
+  <p class="diag-banner" role="note">Deprecated: still reported, but a later release removes it. Its code and name are never given to another diagnostic.</p>
+  {{/if}}
+  {{#if app.removed}}
+  <p class="diag-banner" role="note">Removed: no longer reported. Its code and name are never given to another diagnostic.</p>
+  {{/if}}
+  <p class="lead">{{{app.summary}}}</p>
+  <pre class="code diag-label"><code>{{app.label}} …</code></pre>
+  {{#if app.fix}}
+  <h2>How to fix it</h2>
+  <p>{{{app.fix}}}</p>
+  {{/if}}
+  {{#if app.snippets}}
+  <h2>Example</h2>
+  {{#if app.example_schema}}
+  <p class="diag-caption">The schema</p>
+  <pre class="code"><code>{{app.example_schema}}</code></pre>
+  {{/if}}
+  {{#each app.snippets}}
+  <p class="diag-caption{{#if failing}} diag-caption--failing{{else}} diag-caption--fixed{{/if}}">{{caption}}</p>
+  <pre class="code"><code>{{text}}</code></pre>
+  {{/each}}
+  {{/if}}
+  <p class="diag-more">Every code is on the <a href="/diagnostics">diagnostic codes</a> page. Try a schema in the <a href="/playground/validate">validator playground</a>: it labels each problem with its code.</p>
+</main>
+{{> footer}}
+{{/inline}}
+{{> base}}

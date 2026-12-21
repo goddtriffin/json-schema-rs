@@ -1,6 +1,7 @@
 //! The site, driven through the router `main` serves, without a socket. It serves the built
 //! `bin/` (`make website`, which `make test` runs first), so the hashed assets are real.
 
+use json_schema_rs::diagnostics::{ALL, Diagnostic};
 use json_schema_rs_website::reverse::{DIALECTS, EXAMPLES, Generated, SchemaFile};
 use json_schema_rs_website::{CODEGEN_PATH, REVERSE_PATH, Settings, VALIDATE_PATH, web_server};
 use tower::ServiceExt;
@@ -53,14 +54,19 @@ async fn text(response: Response) -> String {
 }
 
 /// The site's HTML pages.
-const HTML_PAGES: [&str; 6] = [
+const HTML_PAGES: [&str; 8] = [
     "/",
     VALIDATE_PATH,
     CODEGEN_PATH,
     REVERSE_PATH,
     "/privacy",
     "/terms",
+    "/diagnostics",
+    UNKNOWN_KEYWORD,
 ];
+
+/// One diagnostic's page.
+const UNKNOWN_KEYWORD: &str = "/diagnostics/jsrs02001-unknown-keyword";
 
 /// Every value of the header `name`, in order.
 fn values(headers: &HeaderMap, name: &HeaderName) -> Vec<String> {
@@ -1509,5 +1515,108 @@ async fn codegen_output_shadows_the_edges_it_can_scroll_toward() {
         code.contains("background-attachment:local,local,scroll,scroll"),
         code.contains("background-repeat:repeat-y,repeat-y,no-repeat,no-repeat"),
     );
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn the_diagnostics_index_lists_every_diagnostic() {
+    let response: Response = get("/diagnostics").await;
+    assert_eq!(StatusCode::OK, response.status());
+    let body: String = text(response).await;
+    let missing: Vec<String> = ALL
+        .iter()
+        .map(|d: &&Diagnostic| json_schema_rs_website::diagnostics::path(d))
+        .filter(|path: &String| !body.contains(&format!("href=\"{path}\"")))
+        .collect();
+    assert_eq!(Vec::<String>::new(), missing);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn every_diagnostic_page_is_canonical_at_the_url_the_library_links() {
+    let mut wrong: Vec<String> = Vec::new();
+    for diagnostic in ALL {
+        let path: String = json_schema_rs_website::diagnostics::path(diagnostic);
+        let response: Response = get(&path).await;
+        let status: StatusCode = response.status();
+        let body: String = text(response).await;
+        let canonical: String = format!("<link rel=\"canonical\" href=\"{}\">", diagnostic.url());
+        if status != StatusCode::OK || !body.contains(&canonical) || !body.contains(diagnostic.code)
+        {
+            wrong.push(path);
+        }
+    }
+    assert_eq!(Vec::<String>::new(), wrong);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn a_diagnostic_page_shows_its_fix_and_example() {
+    let body: String = text(get("/diagnostics/jsrs04015-min-length").await).await;
+    let expected: Vec<bool> = vec![true; 4];
+    let actual: Vec<bool> = [
+        "<title>JSRS04015 min-length | ",
+        "How to fix it",
+        "<code>minLength</code>",
+        "&quot;abc&quot;",
+    ]
+    .iter()
+    .map(|needle: &&str| body.contains(needle))
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn other_spellings_of_a_diagnostic_redirect_permanently_to_its_page() {
+    let paths: [&str; 6] = [
+        "/diagnostics/JSRS02001",
+        "/diagnostics/jsrs02001",
+        "/diagnostics/unknown-keyword",
+        "/diagnostics/Unknown-Keyword",
+        "/diagnostics/jsrs02001-old-name",
+        "/diagnostics/JSRS02001-unknown-keyword",
+    ];
+    let expected: Vec<(StatusCode, String)> =
+        vec![(StatusCode::MOVED_PERMANENTLY, String::from(UNKNOWN_KEYWORD)); paths.len()];
+    let mut actual: Vec<(StatusCode, String)> = Vec::new();
+    for path in paths {
+        let response: Response = get(path).await;
+        actual.push((response.status(), header(response.headers(), &LOCATION)));
+    }
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn an_unknown_diagnostic_is_not_found() {
+    let expected: Vec<StatusCode> = vec![StatusCode::NOT_FOUND; 3];
+    let mut actual: Vec<StatusCode> = Vec::new();
+    for path in [
+        "/diagnostics/jsrs99999",
+        "/diagnostics/no-such-name",
+        "/diagnostics/jsrs020011",
+    ] {
+        actual.push(get(path).await.status());
+    }
+    assert_eq!(expected, actual);
+}
+
+#[webserver_base::tokio::test(crate = "webserver_base::tokio")]
+async fn the_sitemap_lists_every_diagnostic_page_and_no_redirect() {
+    let mut body: String = String::new();
+    let index: String = text(get("/sitemap.xml").await).await;
+    for part in index.split("<loc>").skip(1) {
+        let url: &str = part.split("</loc>").next().unwrap_or_default();
+        let path: &str = url.trim_start_matches("https://jsonschemars.com");
+        body.push_str(&text(get(path).await).await);
+    }
+    let mut expected: Vec<String> = ALL.iter().map(|d: &&Diagnostic| d.url()).collect();
+    expected.push(String::from("https://jsonschemars.com/diagnostics"));
+    expected.sort();
+    let mut actual: Vec<String> = body
+        .split("<loc>")
+        .skip(1)
+        .filter_map(|part: &str| part.split("</loc>").next())
+        .filter(|url: &&str| url.contains("/diagnostics"))
+        .map(String::from)
+        .collect();
+    actual.sort();
     assert_eq!(expected, actual);
 }

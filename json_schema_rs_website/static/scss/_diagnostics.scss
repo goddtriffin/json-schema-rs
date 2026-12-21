@@ -1,0 +1,129 @@
+// The diagnostic codes index and each code's page.
+.diag-areas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 20px 0 8px;
+  font-size: 14px;
+}
+
+.diag-group h2 {
+  margin: 32px 0 8px;
+  font-size: 20px;
+}
+
+.diag-group__digits {
+  font-family: var(--mono);
+  color: var(--muted);
+}
+
+.diag-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.diag-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.diag-item__link {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diag-item__code {
+  font-weight: 600;
+}
+
+.diag-item__summary {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.diag-item--retired .diag-item__link {
+  text-decoration: line-through;
+}
+
+.diag-badge {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  border: 1px solid currentColor;
+}
+
+.diag-badge--error {
+  color: var(--invalid);
+  background: var(--invalid-bg);
+}
+
+.diag-badge--warning,
+.diag-badge--deprecated {
+  color: var(--problem);
+  background: var(--problem-bg);
+}
+
+.diag-badge--removed {
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+.diag-crumbs {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.page-diagnostic h1 {
+  overflow-wrap: anywhere;
+}
+
+.page-diagnostic h2 {
+  margin-top: 28px;
+  font-size: 20px;
+}
+
+.diag-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  margin: 0 0 16px;
+  color: var(--muted);
+}
+
+.diag-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  color: var(--problem);
+  background: var(--problem-bg);
+}
+
+.diag-caption {
+  margin: 16px 0 6px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.diag-caption--failing {
+  color: var(--invalid);
+}
+
+.diag-caption--fixed {
+  color: var(--valid);
+}
+
+.diag-more {
+  margin-top: 32px;
+  color: var(--muted);
+}
