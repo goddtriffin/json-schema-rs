@@ -60,6 +60,12 @@ impl GeneratedSchema {
 
     /// The document as a 2020-12 model, which validates in memory exactly as the derived types
     /// define, whatever the target dialect is.
+    ///
+    /// On a draft 4 to 2019-09 target, a keyword a standalone ignores because the target's draft
+    /// does not define it (`prefixItems`) is held in the model under the key
+    /// `json-schema-rs:inert:<keyword>`, so the model ignores it too.
+    /// [`GeneratedSchema::to_value`] writes it back under its own name. A standalone that holds
+    /// a key starting with `json-schema-rs:inert:` is rejected on those targets.
     #[must_use]
     pub fn schema(&self) -> &JsonSchema {
         &self.schema

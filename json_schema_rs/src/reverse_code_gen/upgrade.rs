@@ -37,10 +37,11 @@
 //! target does. The array form of `items` is the exception:
 //! 2020-12 gives `items` one schema, so [`read_array_items_in_target_draft`] rewrites only that
 //! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
-//! follow. The converter writes them back as array `items` / `additionalItems`. No draft below
-//! 2020-12 defines `prefixItems`, so the same walk renames a `prefixItems` to
-//! [`INERT_PREFIX_ITEMS`], a key 2020-12 does not define either: the model ignores it, as the
-//! standalone does, and the converter writes it back as the `prefixItems` it was.
+//! follow. The converter writes them back as array `items` / `additionalItems`. A keyword
+//! 2020-12 defines and the target's draft does not (`prefixItems`) is unknown there, so before
+//! anything else reads the standalone, [`hold_inert_keywords`] renames it, by the same walk, to
+//! a key under [`INERT_PREFIX`] that no draft defines: the model ignores it, as the standalone
+//! does, and the converter writes it back as the keyword it was.
 //!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read here:
 //! it follows the rules of embedded resources. Only the keyword that names it is the enclosing
@@ -61,12 +62,46 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
-/// The key under which the model holds a `prefixItems` of a standalone read in a target draft
-/// below 2020-12, which does not define it: an unknown keyword there, so it must not assert in
-/// the 2020-12 model either. The converter writes it back as `prefixItems`, as written, and the
-/// refs into it follow (see [`super::ref_tails`]). It starts with a NUL, so no schema written by
-/// hand holds it by accident.
-pub(super) const INERT_PREFIX_ITEMS: &str = "\u{0}json-schema-rs-inert-prefixItems";
+/// The prefix of the key under which the model holds a keyword of a standalone read in a draft
+/// 4-7 or 2019-09 target that the target's draft does not define, while 2020-12 does: an unknown
+/// keyword there, so it must not assert in the 2020-12 model either. No draft defines a key with
+/// this prefix, so the model ignores it; the converter writes it back as the keyword it was, word
+/// for word, and the refs into it follow (see [`super::ref_tails`]). It is reserved: a standalone
+/// that holds such a key is an [`ReverseCodeGenError::InvalidSchema`] on those targets
+/// ([`hold_inert_keywords`]). Printable, so the model stays storable anywhere JSON is (a NUL is
+/// not, in Postgres `jsonb`).
+pub(super) const INERT_PREFIX: &str = "json-schema-rs:inert:";
+
+/// The keywords [`hold_inert_keywords`] renames: those 2020-12 defines that no draft below it
+/// does.
+const INERT_KEYWORDS: &[&str] = &["prefixItems"];
+
+/// Whether the model holds `keyword` inert where the target's draft does not define it.
+pub(super) fn is_inert_keyword(keyword: &str) -> bool {
+    INERT_KEYWORDS.contains(&keyword)
+}
+
+/// The key under which the model holds the inert `keyword`.
+pub(super) fn inert_key(keyword: &str) -> String {
+    format!("{INERT_PREFIX}{keyword}")
+}
+
+/// The keyword the model holds inert under `key`, if `key` holds one.
+pub(super) fn inert_original(key: &str) -> Option<&str> {
+    key.strip_prefix(INERT_PREFIX)
+}
+
+/// Whether the model holds keywords inert for `target` and its conversion writes them back:
+/// the drafts below 2020-12 the converter writes (draft 4-7 and 2019-09).
+pub(super) fn holds_inert_keywords(target: TargetDialect) -> bool {
+    matches!(
+        target,
+        TargetDialect::Draft04
+            | TargetDialect::Draft06
+            | TargetDialect::Draft07
+            | TargetDialect::Draft201909
+    )
+}
 
 /// Where a location of the standalone schema went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,9 +118,12 @@ enum Rewrite {
     /// Every keyword, into the 2020-12 schema that reads as the standalone's own draft does.
     OwnDraft,
     /// Only the array form of `items` and its `additionalItems`, the one shape of the target's
-    /// draft the model would read differently, and `prefixItems`, which the target's draft
-    /// does not define.
+    /// draft the model would read differently.
     ArrayItems,
+    /// Only the keywords of [`INERT_KEYWORDS`], which the target's draft does not define: each
+    /// becomes its [`inert_key`]. The schema stays in the target's draft, so its subschemas are
+    /// found by the target's table as well as the model's.
+    Inert,
 }
 
 /// One schema resource of the standalone (the standalone itself, or a nested `$id`).
@@ -231,11 +269,9 @@ pub(super) fn read_in_own_draft(
 /// `prefixItems` and its `additionalItems` becomes `items`, and every ref to what moved follows
 /// it. 2020-12 gives `items` one schema, so
 /// the model would read the array as no schema at all, while the document the converter writes
-/// from `prefixItems` reads it as the target does. A `prefixItems` is renamed to
-/// [`INERT_PREFIX_ITEMS`] first, refs following: no draft below 2020-12 defines it, so the
-/// standalone ignores it, while the model would read it as a tuple. The converter writes it back
-/// as written. On targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1), `schema`
-/// is left as it is.
+/// from `prefixItems` reads it as the target does. A `prefixItems` written in the standalone is
+/// no longer there: [`hold_inert_keywords`] renamed it first. On targets whose `items` is
+/// 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1), `schema` is left as it is.
 ///
 /// Returns an [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert
 /// into the model.
@@ -258,24 +294,94 @@ pub(super) fn read_array_items_in_target_draft(
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
-    if !holds_items_to_rewrite(&original) {
+    if !holds_array_items(&original) {
         return Vec::new();
     }
     rewrite(schema, &original, dialect, Rewrite::ArrayItems, target)
 }
 
-/// Whether any object in `value`, at any depth, holds an array `items` or a `prefixItems`: a
-/// cheap check that spares the walk of a schema with nothing to rewrite.
-fn holds_items_to_rewrite(value: &Value) -> bool {
+/// Whether any object in `value`, at any depth, holds an array `items`: a cheap check that
+/// spares the walk of a schema with nothing to rewrite.
+fn holds_array_items(value: &Value) -> bool {
     match value {
         Value::Object(object) => {
             object.get("items").is_some_and(Value::is_array)
-                || object.contains_key("prefixItems")
-                || object.values().any(holds_items_to_rewrite)
+                || object.values().any(holds_array_items)
         }
-        Value::Array(values) => values.iter().any(holds_items_to_rewrite),
+        Value::Array(values) => values.iter().any(holds_array_items),
         _ => false,
     }
+}
+
+/// Holds inert each keyword of `schema`, a standalone on a draft 4-7 or 2019-09 `target`, that
+/// the target's draft does not define while 2020-12 does ([`INERT_KEYWORDS`]), when
+/// `in_target_draft` (it has no `$schema`, or one this crate does not know): each is renamed to
+/// its [`inert_key`] at any depth outside the embedded resources with a `$schema` of their own,
+/// and every ref to what moved follows it. The standalone ignores it as an unknown keyword, so
+/// the 2020-12 model must not read it either; the converter writes it back word for word. Runs
+/// before anything else reads the standalone, since every later walk reads it by the model's
+/// table, which would take the keyword's value for subschemas.
+///
+/// Returns an [`ReverseCodeGenError::InvalidSchema`] when `schema` holds a key under the
+/// reserved [`INERT_PREFIX`] anywhere (with or without `$schema`): the converter would write it
+/// back as a keyword. Nothing is renamed then. Also one when the rewritten schema does not
+/// convert into the model.
+pub(super) fn hold_inert_keywords(
+    schema: &mut JsonSchema,
+    target: TargetDialect,
+    in_target_draft: bool,
+) -> Vec<ReverseCodeGenError> {
+    if !holds_inert_keywords(target) {
+        return Vec::new();
+    }
+    // Read in the target's own draft: draft 4's `id` names its resources here, before
+    // `inline_subschema` spells it `$id`.
+    let Some(version) = target.spec_version() else {
+        return Vec::new();
+    };
+    let original: Value = match crate::json_schema::to_value_unchecked(&*schema) {
+        Ok(value) => value,
+        Err(error) => return vec![invalid_schema(schema, &error)],
+    };
+    let (reserved, inert): (Option<String>, bool) = scan_for_inert(&original);
+    if let Some(key) = reserved {
+        return vec![ReverseCodeGenError::InvalidSchema {
+            json: original.to_string(),
+            reason: format!(
+                "the key {key:?} starts with {INERT_PREFIX:?}, which is reserved for the \
+                 keywords the target ignores"
+            ),
+        }];
+    }
+    if !in_target_draft || !inert {
+        return Vec::new();
+    }
+    let dialect: Dialect = Dialect::for_spec_version(version);
+    rewrite(schema, &original, dialect, Rewrite::Inert, target)
+}
+
+/// The first key under [`INERT_PREFIX`] of any object in `value`, at any depth, and whether any
+/// holds a keyword of [`INERT_KEYWORDS`]: a cheap check that spares the walk of a schema with
+/// nothing to rename.
+fn scan_for_inert(value: &Value) -> (Option<String>, bool) {
+    let mut inert: bool = false;
+    let mut stack: Vec<&Value> = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    if key.starts_with(INERT_PREFIX) {
+                        return (Some(key.clone()), inert);
+                    }
+                    inert |= is_inert_keyword(key);
+                    stack.push(child);
+                }
+            }
+            Value::Array(values) => stack.extend(values),
+            _ => {}
+        }
+    }
+    (None, inert)
 }
 
 /// Replaces `schema` with `original` (its JSON) rewritten as `rewrite` says, read as `dialect`,
@@ -293,11 +399,11 @@ fn rewrite(
     let (value, mut errors): (Value, Vec<ReverseCodeGenError>) = loop {
         let mut value: Value = original.clone();
         let units: Vec<Unit> = convert(&mut value, dialect, rewrite, &lifted);
-        if rewrite == Rewrite::ArrayItems && !units.iter().any(Unit::moved) {
+        if rewrite != Rewrite::OwnDraft && !units.iter().any(Unit::moved) {
             return Vec::new();
         }
         let (errors, wanted): (Vec<ReverseCodeGenError>, BTreeSet<String>) =
-            rewrite_refs(&mut value, &units, &lifted, target);
+            rewrite_refs(&mut value, &units, &lifted, (dialect, rewrite), target);
         if wanted.is_empty() {
             break (value, errors);
         }
@@ -411,6 +517,21 @@ fn insert_definition(root: &mut Value, resource: &str, old: &str, value: Value) 
     Some(new)
 }
 
+/// Records in `moves` where the schema at `old` went (`new`), with the keys and entries
+/// `changes` renamed or moved there.
+fn record_moves(moves: &mut BTreeMap<String, Moved>, changes: &Changes, old: &str, new: &str) {
+    moves.insert(old.to_string(), Moved::To(new.to_string()));
+    for (key, renamed_to) in &changes.renamed {
+        let location: Moved = renamed_to.as_ref().map_or(Moved::Dropped, |to: &String| {
+            Moved::To(format!("{new}/{}", escape_pointer_token(to)))
+        });
+        moves.insert(format!("{old}/{}", escape_pointer_token(key)), location);
+    }
+    for (from, to) in &changes.entries {
+        moves.insert(format!("{old}{from}"), Moved::To(format!("{new}{to}")));
+    }
+}
+
 /// Converts the schema object `top` and everything below it read as `dialect`, as `rewrite`
 /// says (see [`convert`]); `standalone_root` when it is the standalone itself.
 fn walk(
@@ -445,7 +566,10 @@ fn walk(
         // which ignores that `$schema`, so it is dropped and the subschema converted.
         if !root_node && object.contains_key("$schema") {
             if embedded_spec_version(object, dialect).is_some() {
-                name_embedded_resource_by_model_id(object, dialect);
+                // `inline_subschema` spells it later, outside this rename-only pass.
+                if rewrite != Rewrite::Inert {
+                    name_embedded_resource_by_model_id(object, dialect);
+                }
                 units[unit].moves.insert(old, Moved::To(new));
                 continue;
             }
@@ -470,17 +594,7 @@ fn walk(
                 None => (unit, old, new),
             };
         let changes: Changes = rewrite_object(object, dialect, model, rewrite);
-        let moves: &mut BTreeMap<String, Moved> = &mut units[unit].moves;
-        moves.insert(old.clone(), Moved::To(new.clone()));
-        for (key, renamed_to) in &changes.renamed {
-            let location: Moved = renamed_to.as_ref().map_or(Moved::Dropped, |to: &String| {
-                Moved::To(format!("{new}/{}", escape_pointer_token(to)))
-            });
-            moves.insert(format!("{old}/{}", escape_pointer_token(key)), location);
-        }
-        for (from, to) in &changes.entries {
-            moves.insert(format!("{old}{from}"), Moved::To(format!("{new}{to}")));
-        }
+        record_moves(&mut units[unit].moves, &changes, &old, &new);
         queue_lifts(&changes.dropped, [&old, &written], unit, lifted, lifts);
         scan_dropped(&changes.dropped, &written, unit, dialect, lifted, units);
         let original: BTreeMap<&str, &str> = changes
@@ -489,7 +603,7 @@ fn walk(
             .filter_map(|(from, to)| Some((to.as_deref()?, from.as_str())))
             .collect();
         for (key, child) in object.iter_mut() {
-            let Some(position) = model.keyword(key).and_then(|k| k.subschemas) else {
+            let Some(position) = child_position(key, dialect, rewrite) else {
                 continue;
             };
             let old_token: String =
@@ -804,31 +918,44 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
 }
 
 /// Rewrites the schema object `object` as `rewrite` says, read as `dialect`: wholly into
-/// `model` (see [`convert_object`]), or only its array `items`, after renaming a `prefixItems`
-/// (a keyword of no draft that form is written in) to [`INERT_PREFIX_ITEMS`].
+/// `model` (see [`convert_object`]), only its array `items`, or only its keywords the target's
+/// draft does not define (to their [`inert_key`]).
 fn rewrite_object(
     object: &mut Map<String, Value>,
     dialect: Dialect,
     model: Dialect,
     rewrite: Rewrite,
 ) -> Changes {
+    let mut changes: Changes = Changes::default();
     match rewrite {
-        Rewrite::OwnDraft => convert_object(object, dialect, model),
-        Rewrite::ArrayItems => {
-            let mut changes: Changes = Changes::default();
-            // No draft below 2020-12 defines `prefixItems`: it is an unknown keyword there, and
-            // the model would read it as a tuple, so it moves out of the way before an array
-            // `items` takes its name.
-            if let Some(value) = object.remove("prefixItems") {
-                object.insert(INERT_PREFIX_ITEMS.to_string(), value);
-                changes.renamed.insert(
-                    "prefixItems".to_string(),
-                    Some(INERT_PREFIX_ITEMS.to_string()),
-                );
+        Rewrite::OwnDraft => return convert_object(object, dialect, model),
+        Rewrite::ArrayItems => array_items_to_prefix_items(object, &mut changes),
+        Rewrite::Inert => {
+            for keyword in INERT_KEYWORDS {
+                if let Some(value) = object.remove(*keyword) {
+                    let key: String = inert_key(keyword);
+                    object.insert(key.clone(), value);
+                    changes.renamed.insert((*keyword).to_string(), Some(key));
+                }
             }
-            array_items_to_prefix_items(object, &mut changes);
-            changes
         }
+    }
+    changes
+}
+
+/// Where the value of `key` holds subschemas, for the walk of `rewrite` over a schema read as
+/// `dialect`: by the model's table once the walk has rewritten the object into the model's
+/// shape, and by the model's then the target's (the array form of `items`, `additionalItems`)
+/// for [`Rewrite::Inert`], which leaves it in the target's draft.
+fn child_position(key: &str, dialect: Dialect, rewrite: Rewrite) -> Option<SubschemaPosition> {
+    let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+    match rewrite {
+        Rewrite::OwnDraft | Rewrite::ArrayItems => model.keyword(key).and_then(|k| k.subschemas),
+        Rewrite::Inert => super::anchors::Tables {
+            own: model,
+            target: Some(dialect),
+        }
+        .position(key),
     }
 }
 
@@ -855,14 +982,16 @@ fn array_items_to_prefix_items(object: &mut Map<String, Value>, changes: &mut Ch
 /// Rewrites every ref in `root` (converted by [`convert`] into `units`) that names a moved
 /// location of the standalone. Returns an error for each that names a dropped location already
 /// `lifted` (it holds no schema to lift), and the JSON Pointer as written of each dropped
-/// location it found named that is not lifted yet.
+/// location it found named that is not lifted yet. Its refs are found as the walk of the
+/// `rewrite` over a schema read as `dialect` finds its subschemas.
 fn rewrite_refs(
     root: &mut Value,
     units: &[Unit],
     lifted: &BTreeSet<String>,
+    (dialect, rewrite): (Dialect, Rewrite),
     target: TargetDialect,
 ) -> (Vec<ReverseCodeGenError>, BTreeSet<String>) {
-    let found: Vec<Found> = find_refs(root, units);
+    let found: Vec<Found> = find_refs(root, units, dialect, rewrite);
     let placed: Vec<Option<Placed>> = place_units(
         units,
         found.iter().map(|found: &Found| found.reference.as_str()),
@@ -944,9 +1073,9 @@ fn dropped_anchor(
     units[named].anchors.get(name).cloned()
 }
 
-/// Every ref in the converted standalone `root`, with the schema resource it is read in.
-fn find_refs(root: &Value, units: &[Unit]) -> Vec<Found> {
-    let model: Dialect = Dialect::for_spec_version(SpecVersion::Draft202012);
+/// Every ref in the converted standalone `root`, with the schema resource it is read in; its
+/// subschemas are found as the walk of `rewrite` over a schema read as `dialect` finds them.
+fn find_refs(root: &Value, units: &[Unit], dialect: Dialect, rewrite: Rewrite) -> Vec<Found> {
     let by_converted: HashMap<&str, usize> = units
         .iter()
         .enumerate()
@@ -979,7 +1108,7 @@ fn find_refs(root: &Value, units: &[Unit]) -> Vec<Found> {
             }
         }
         for (key, child) in object {
-            let Some(position) = model.keyword(key).and_then(|k| k.subschemas) else {
+            let Some(position) = child_position(key, dialect, rewrite) else {
                 continue;
             };
             let at: String = format!("{at}/{}", escape_pointer_token(key));
@@ -1105,7 +1234,6 @@ fn moved_to(units: &[Unit], unit: usize, pointer: &str) -> Option<(Moved, String
 
 #[cfg(test)]
 mod tests {
-    use super::INERT_PREFIX_ITEMS;
     use crate::json_schema::{
         JsonSchema, JsonSchemaParseError, JsonSchemaSettings, JsonType, Schema, SpecVersion,
     };
@@ -1314,7 +1442,7 @@ mod tests {
             "$schema": DRAFT_2020_12,
             "type": "object",
             "properties": {"s": {
-                INERT_PREFIX_ITEMS: [{"type": "integer"}],
+                "json-schema-rs:inert:prefixItems": [{"type": "integer"}],
                 "prefixItems": [{"type": "string"}]
             }}
         });
@@ -3064,6 +3192,155 @@ mod tests {
             TargetDialect::Draft202012,
             &json!({"$schema": DRAFT_07, "properties": {"r": nested}}),
         );
+        assert_eq!(expected, actual);
+    }
+
+    /// `standalone` inlined on `targets`, each as the document writes it.
+    fn inlined_on(targets: &[TargetDialect], standalone: &Value) -> Vec<Value> {
+        targets
+            .iter()
+            .map(|target: &TargetDialect| {
+                let document: Value = document(*target, standalone).expect("a document");
+                ["definitions", "$defs"]
+                    .iter()
+                    .find_map(|container: &&str| document[*container].get("Inlined").cloned())
+                    .unwrap_or_else(|| document["properties"]["s"].clone())
+            })
+            .collect()
+    }
+
+    /// Why each error of generating `standalone` for `target` says the schema is invalid, or
+    /// `Ok` when it generates.
+    fn invalid_reasons(target: TargetDialect, standalone: &Value) -> Result<(), Vec<String>> {
+        generated(target, standalone)
+            .map(|_| ())
+            .map_err(|errors: Vec<ReverseCodeGenError>| {
+                errors
+                    .into_iter()
+                    .map(|error: ReverseCodeGenError| match error {
+                        ReverseCodeGenError::InvalidSchema { reason, .. } => reason,
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+    }
+
+    #[test]
+    fn a_draft_04_id_in_an_inert_prefix_items_is_kept_as_written_on_draft_04() {
+        let standalone: Value = json!({"prefixItems": [{"id": "#a", "type": "string"}]});
+        let expected: Vec<Value> = vec![standalone.clone()];
+        let actual: Vec<Value> = inlined_on(&[TargetDialect::Draft04], &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn an_anchor_in_an_inert_prefix_items_is_kept_as_written_on_drafts_04_to_07() {
+        let standalone: Value = json!({"prefixItems": [{"$anchor": "a"}]});
+        let targets: [TargetDialect; 3] = [
+            TargetDialect::Draft04,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+        ];
+        let expected: Vec<Value> = vec![standalone.clone(); 3];
+        let actual: Vec<Value> = inlined_on(&targets, &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_dollar_id_beside_a_ref_in_an_inert_prefix_items_is_kept_as_written_on_drafts_04_to_07() {
+        let standalone: Value =
+            json!({"prefixItems": [{"$id": "https://x/y", "$ref": "#/definitions/B"}]});
+        let targets: [TargetDialect; 3] = [
+            TargetDialect::Draft04,
+            TargetDialect::Draft06,
+            TargetDialect::Draft07,
+        ];
+        let expected: Vec<Value> = vec![standalone.clone(); 3];
+        let actual: Vec<Value> = inlined_on(&targets, &standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn identifiers_in_an_inert_prefix_items_leave_every_verdict_alone_below_2020_12() {
+        let standalones: [Value; 2] = [
+            json!({"prefixItems": [{"id": "#a", "type": "string"}]}),
+            json!({"prefixItems": [{"$anchor": "a", "type": "string"}]}),
+        ];
+        let instances: [Value; 2] = [json!([1]), json!(["a"])];
+        let expected: Vec<Vec<[Vec<bool>; 3]>> =
+            vec![vec![[vec![true, true], vec![true, true], vec![true, true]]; 4]; 2];
+        let actual: Vec<Vec<[Vec<bool>; 3]>> = standalones
+            .iter()
+            .map(|standalone: &Value| verdicts_beside_target_reading(standalone, &instances))
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_key_under_the_reserved_inert_prefix_is_rejected_on_draft_07_with_or_without_schema() {
+        let reason: String = "the key \"json-schema-rs:inert:prefixItems\" starts with \
+                              \"json-schema-rs:inert:\", which is reserved for the keywords \
+                              the target ignores"
+            .to_string();
+        let expected: Vec<Result<(), Vec<String>>> = vec![Err(vec![reason]); 2];
+        let actual: Vec<Result<(), Vec<String>>> = [
+            json!({"properties": {"a": {"json-schema-rs:inert:prefixItems": []}}}),
+            json!({"$schema": DRAFT_2020_12, "json-schema-rs:inert:prefixItems": []}),
+        ]
+        .iter()
+        .map(|standalone: &Value| invalid_reasons(TargetDialect::Draft07, standalone))
+        .collect();
+        assert_eq!(expected, actual);
+    }
+
+    /// `OpenAPI` 3.0 reports every unknown keyword: the key is reported under its own name, never
+    /// written back as `prefixItems`.
+    #[test]
+    fn a_key_under_the_reserved_inert_prefix_is_never_mapped_back_on_2020_12_or_openapi_3_0() {
+        let standalone: Value = json!({"json-schema-rs:inert:prefixItems": [{"type": "string"}]});
+        let expected: (Vec<Value>, Result<(), Vec<String>>) = (
+            vec![standalone.clone()],
+            Err(vec![
+                ReverseCodeGenError::UnrepresentableKeyword {
+                    dialect: TargetDialect::OpenApi30,
+                    keyword: "json-schema-rs:inert:prefixItems".to_string(),
+                    pointer: "/properties/s".to_string(),
+                }
+                .to_string(),
+            ]),
+        );
+        let actual: (Vec<Value>, Result<(), Vec<String>>) = (
+            inlined_on(&[TargetDialect::Draft202012], &standalone),
+            invalid_reasons(TargetDialect::OpenApi30, &standalone),
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_hand_written_prefix_items_is_the_model_tuple_in_the_schema_and_the_document_on_draft_07() {
+        let root: JsonSchema = JsonSchema {
+            extensions: [("prefixItems".to_string(), json!([{"type": "string"}]))]
+                .into_iter()
+                .collect(),
+            ..JsonSchema::default()
+        };
+        let generated: GeneratedSchema = SchemaGenerator::new(ReverseCodeGenSettings {
+            dialect: Some(TargetDialect::Draft07),
+            ..ReverseCodeGenSettings::default()
+        })
+        .into_root_schema(root)
+        .expect("generated");
+        let model: Value = serde_json::to_value(generated.schema()).expect("json");
+        let document: Value = generated.to_value();
+        let instances: [Value; 2] = [json!([1]), json!(["a"])];
+        let expected: [Vec<bool>; 2] = [vec![false, true], vec![false, true]];
+        let actual: [Vec<bool>; 2] = [&model, &document].map(|schema: &Value| {
+            let schema: Schema = Schema::try_from(schema.to_string().as_str()).expect("a schema");
+            instances
+                .iter()
+                .map(|instance: &Value| crate::validate(&schema, instance).is_ok())
+                .collect()
+        });
         assert_eq!(expected, actual);
     }
 }

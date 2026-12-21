@@ -1461,7 +1461,9 @@ impl SchemaGenerator {
     /// [`ReverseCodeGenError::RefToInertAnchor`] ([`drop_inert_anchors`]), and on draft 4 `id`
     /// is spelled as the model's `$id` ([`read_draft_04_ids_as_model_ids`]). What
     /// `inline_subschema` already read holds nothing either would change: the model's own
-    /// anchors stay.
+    /// anchors stay. Only identifiers are read in the target's draft: every other keyword of a
+    /// hand-written schema is the model's (a `prefixItems` is the model's tuple, which the derive
+    /// also writes, never held inert as a standalone's is).
     fn read_ids_in_target_draft_in_place(
         &mut self,
         body: &mut JsonSchema,
@@ -2027,8 +2029,10 @@ impl SchemaGenerator {
     /// depth, nested resources included, outside one with its own `$schema`) becomes
     /// `prefixItems` in the model and its `additionalItems` becomes `items`, refs following, so
     /// the model reads the tuple as the target does. No draft below 2020-12 defines
-    /// `prefixItems`, so there one is an unknown keyword: the model holds it inert and the
-    /// document writes it back as written. On a draft-04 target a schema without
+    /// `prefixItems`, so there one is an unknown keyword: the model holds it inert, under a key
+    /// with the reserved prefix `json-schema-rs:inert:` (see [`GeneratedSchema::schema`]), and
+    /// the document writes it back as written. On such a target a standalone that holds a key
+    /// with that prefix anywhere is a [`ReverseCodeGenError::InvalidSchema`]. On a draft-04 target a schema without
     /// `$schema` reads draft 4's `id` as its identifier, at any depth, naming its resources and
     /// anchors. On a draft 4-7 target, a hand-written `$anchor` (or, on draft 4, fragment
     /// `$id`) names nothing there, and is dropped; a `$ref` only it would satisfy is reported as
@@ -2040,6 +2044,11 @@ impl SchemaGenerator {
             .as_deref()
             .and_then(SpecVersion::from_schema_uri)
             .is_none();
+        // First: every later walk reads subschemas by the model's table, which would take the
+        // value of a keyword the target ignores for subschemas.
+        let errors: Vec<ReverseCodeGenError> =
+            upgrade::hold_inert_keywords(&mut schema, self.settings.target(), read_in_target_draft);
+        self.report_new_errors(errors);
         let errors: Vec<ReverseCodeGenError> =
             read_ids_in_target_draft(&mut schema, self.settings.target(), &self.model_anchors);
         self.report_new_errors(errors);
@@ -14851,6 +14860,20 @@ mod tests {
         let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
         let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
             "$defs": {"X ä": {"allOf": [
+                {"properties": {"q/r": {"$anchor": "x", "type": "integer"}}}
+            ]}},
+            "properties": {"a": {"$ref": "#x"}}
+        }));
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_to_an_anchor_in_a_prefix_items_of_a_2020_12_definition_resolves_on_every_target_and_path()
+     {
+        let expected: Vec<Vec<Vec<bool>>> = only_the_integer_is_valid();
+        let actual: Vec<Vec<Vec<bool>>> = anchor_ref_verdicts(&serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"X ä": {"prefixItems": [
                 {"properties": {"q/r": {"$anchor": "x", "type": "integer"}}}
             ]}},
             "properties": {"a": {"$ref": "#x"}}
@@ -34846,10 +34869,10 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// 2020-12 defines no `additionalItems`, so the standalone's own draft drops it: no target
-    /// asserts it, and no ref dangles.
+    /// 2020-12 defines no `additionalItems`, so the standalone's own draft ignores it, and the
+    /// ref in it, in a `prefixItems` entry: no target asserts it, and no ref dangles.
     #[test]
-    fn a_ref_in_a_raw_additional_items_under_prefix_items_resolves_on_every_target() {
+    fn a_ref_in_an_additional_items_a_2020_12_standalone_ignores_resolves_on_every_target() {
         let expected: [Vec<DanglingAndVerdicts>; 2] =
             [true, true].map(|_| resolving_with_draft_verdicts(&[true, true]));
         let instances: [serde_json::Value; 2] =

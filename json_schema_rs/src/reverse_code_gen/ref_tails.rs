@@ -31,7 +31,7 @@ use super::dialect::{
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of, value_in};
-use super::upgrade::INERT_PREFIX_ITEMS;
+use super::upgrade::{holds_inert_keywords, inert_original};
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, SubschemaPosition};
@@ -39,8 +39,8 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// Keywords the conversion renames, or under which it moves schemas: only a pointer holding one
-/// of these as a token can change. Each is written without `~` or `%`, so a raw token equals
-/// its decoded form.
+/// of these as a token, or an inert key ([`inert_original`]), can change. Each is written
+/// without `~` or `%`, so a raw token equals its decoded form.
 const MOVED: &[&str] = &[
     "$defs",
     "const",
@@ -49,7 +49,6 @@ const MOVED: &[&str] = &[
     "dependentSchemas",
     "items",
     "prefixItems",
-    INERT_PREFIX_ITEMS,
 ];
 
 /// The 2020-12 document a conversion reads refs against: the root body and the definitions the
@@ -803,9 +802,14 @@ impl<'d> Document<'d> {
                     role: Role::Value,
                 }
             }
-            // The model's inert `prefixItems` is written back as the unknown keyword it was.
-            INERT_PREFIX_ITEMS if converts && source.is_model() => {
-                Mapped::one("prefixItems", map.get(token), Role::Unknown)
+            // A keyword the model holds inert is written back as the unknown keyword it was.
+            _ if converts
+                && source.is_model()
+                && holds_inert_keywords(self.target)
+                && inert_original(token).is_some() =>
+            {
+                let keyword: &str = inert_original(token).unwrap_or(token);
+                Mapped::one(keyword, map.get(token), Role::Unknown)
             }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
                 Mapped::one("additionalItems", map.get(token), Role::Schema)
@@ -943,7 +947,9 @@ fn may_move(target: TargetDialect, fragment: &str) -> bool {
     fragment_to_pointer(fragment).is_some_and(|pointer| {
         pointer.starts_with('/')
             && (target == TargetDialect::OpenApi30
-                || pointer.split('/').any(|token: &str| MOVED.contains(&token)))
+                || pointer
+                    .split('/')
+                    .any(|token: &str| MOVED.contains(&token) || inert_original(token).is_some()))
     })
 }
 

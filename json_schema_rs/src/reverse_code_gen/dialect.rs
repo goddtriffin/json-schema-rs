@@ -15,7 +15,7 @@ use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
-use super::upgrade::INERT_PREFIX_ITEMS;
+use super::upgrade::{holds_inert_keywords, inert_original, is_inert_keyword};
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
@@ -735,6 +735,35 @@ impl<'a> Converter<'a> {
         pointer
     }
 
+    /// Writes back each keyword `map` (a schema of the model) holds inert under its inert key, as
+    /// the unknown keyword it was. Beside a keyword of that name the model asserts (which the
+    /// target lacks, so it is reported), the inert key stays, and the keyword is reported.
+    fn restore_inert_keywords(
+        &mut self,
+        map: &mut Map<String, Value>,
+        at: usize,
+        reported: &mut BTreeSet<String>,
+    ) {
+        // Empty, and so no allocation, for the schemas that hold none.
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|key: &&String| inert_original(key).is_some())
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(keyword) = inert_original(&key).map(str::to_string) else {
+                continue;
+            };
+            if map.contains_key(&keyword) {
+                self.report(&keyword, at);
+            } else if let Some(value) = map.remove(&key) {
+                // Unknown in the target, so not one it lacks: no report below.
+                map.insert(keyword.clone(), value);
+            }
+            reported.insert(keyword);
+        }
+    }
+
     fn report(&mut self, keyword: &str, at: usize) {
         let pointer: String = self.pointer(at);
         self.errors
@@ -1037,20 +1066,11 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        // A `prefixItems` of a standalone read in a draft below 2020-12 is an unknown keyword
-        // there, which the model holds inert (`super::upgrade`): it is written back as written.
-        if source.model
-            && let Some(inert) = map.remove(INERT_PREFIX_ITEMS)
-        {
-            if map.contains_key("prefixItems") {
-                map.insert(INERT_PREFIX_ITEMS.to_string(), inert);
-                self.report("prefixItems", at);
-                reported.insert("prefixItems".to_string());
-            } else {
-                // Unknown in the target, so not one it lacks: no report below.
-                map.insert("prefixItems".to_string(), inert);
-                reported.insert("prefixItems".to_string());
-            }
+        // A keyword the target's draft does not define, of a standalone read in that draft, is
+        // an unknown keyword there, which the model holds inert (`super::upgrade`): it is
+        // written back as written.
+        if source.model && holds_inert_keywords(target) {
+            self.restore_inert_keywords(map, at, &mut reported);
         }
         if is_openapi_30 && matches!(map.get("items"), Some(Value::Array(_))) {
             self.report("items", at);
@@ -1585,10 +1605,12 @@ fn push_subschemas<'a>(
         pointers.len() - 1
     };
     for (key, value) in map.iter_mut() {
-        // What is left of the model's `prefixItems` on a target that lacks it is the unknown
-        // keyword written back from [`INERT_PREFIX_ITEMS`]: the model's own became `items`.
-        let inert: bool = key == "prefixItems"
-            && source.model
+        // What is left of a model keyword a target that holds inert keywords lacks is the
+        // unknown keyword written back from its inert key (`super::upgrade`): the model's own
+        // was converted (`prefixItems` became `items`), or reported.
+        let inert: bool = source.model
+            && holds_inert_keywords(target)
+            && is_inert_keyword(key)
             && target_table.is_some_and(|table: Dialect| table.keyword(key).is_none());
         let Some(position) = (!inert)
             .then(|| subschema_position(key, table, target_table))

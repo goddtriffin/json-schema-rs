@@ -4075,17 +4075,35 @@ as a separate document.
   (`#/items/0` becomes `#/prefixItems/0`). It runs the walk of `read_in_own_draft`, but renames only, so a
   standalone with neither an array `items` nor a `prefixItems` is untouched (a cheap scan skips the walk then).
   No draft below 2020-12 defines `prefixItems`, so the standalone validator ignores one as an unknown keyword.
-  The model is 2020-12 and would read it as a tuple, so the same walk first renames every such `prefixItems`
-  to `upgrade::INERT_PREFIX_ITEMS`: a NUL-prefixed key no schema holds by accident and 2020-12 leaves unknown.
-  Refs into it follow it, so a `$ref` to `#/prefixItems/0` still enters it as unknown-keyword content, as the
-  target's draft does. The converter writes it back as `prefixItems`, word for word and unconverted (a ref
-  into it is the only way in, as for any unknown keyword), and `ref_tails` maps the pointer back. The standalone,
-  `schema()` and `to_value()` thus agree, beside an array `items` or alone, and the document keeps what was
-  written. Strict ingestion (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09
+  The model is 2020-12 and would read it as a tuple, so `upgrade::hold_inert_keywords` runs first in
+  `inline_subschema`, before any walk that reads subschemas by the model's table (identifier reading, the
+  `$id`-beside-`$ref` drop, array `items`), and renames each such keyword (`upgrade::INERT_KEYWORDS`, today
+  `prefixItems` alone) to its inert key: the printable, namespaced prefix `json-schema-rs:inert:` before the
+  keyword (`upgrade::inert_key`, read back by `upgrade::inert_original`). 2020-12 leaves that key unknown, so no
+  later walk enters it and what it holds stays word for word (a draft 4 `id`, an `$anchor`, an `$id` beside a
+  `$ref`). It reads identifiers in the target's own draft, so it names resources as the standalone does. Refs
+  into it follow it, so a `$ref` to `#/prefixItems/0` still enters it as unknown-keyword content, as the
+  target's draft does. The converter writes any key with the prefix back under its keyword, unconverted (a ref
+  into it is the only way in, as for any unknown keyword), and `ref_tails` maps any pointer token with the
+  prefix back. Both do so only on draft 4-7 and 2019-09 targets; on 2020-12 and OpenAPI 3.0 nothing is held
+  inert and a key with the prefix is an ordinary unknown keyword. The standalone, `schema()` and `to_value()`
+  thus agree, beside an array `items` or alone, and the document keeps what was written. `GeneratedSchema::schema`
+  documents the key. A standalone that already holds a key with the prefix, anywhere (values included), is an
+  `InvalidSchema` (`JSRS05004`) on those targets, with or without `$schema`: the converter would write it back
+  as a keyword. A hand-built Rust `JsonSchema` value holding the key is model vocabulary and is written back by
+  design. Strict ingestion (`disallow_unknown_fields`) still rejects a `prefixItems` in a draft 4-7 or 2019-09
   document as an unknown field: this happens at parse time, before any of this. A standalone that means a
   2020-12 tuple says so with `$schema`. Rejected: dropping it (the document would lose what was written),
-  holding it as written (the model and document asserted a tuple the standalone ignores), and the whole
-  `read_in_own_draft` conversion (it drops keywords the target's model may hold, as for identifiers above).
+  holding it as written (the model and document asserted a tuple the standalone ignores), the whole
+  `read_in_own_draft` conversion (it drops keywords the target's model may hold, as for identifiers above), and
+  a NUL-prefixed key for `prefixItems` alone (unprintable, and one constant per keyword).
+- **A hand-written body's `prefixItems` is the model's tuple.** A root body, a `schema_with` body or a
+  hand-written `json_schema_with` body is a Rust `JsonSchema` value: the model's own vocabulary, which the
+  derive also writes (a positional tuple emits `prefixItems`). The two cannot be told apart, so such a body's
+  `prefixItems` is never held inert; `into_root_schema` reads only its identifiers in the target's draft. The
+  model and `to_value()` agree there (the converter writes the tuple as array `items`). Its array `items` is
+  likewise the model's one-schema `items`, not the target's tuple form. A JSON-based body
+  (`json_schema_with`'s default, or `from_rust`) goes through `inline_subschema` and is held inert as above.
 - **One rule for where `$schema` switches dialect.** Every reader (the parser, the converter's upgrade walk,
   the anchor and dynamic-anchor walks, identifier detection) calls `opens_embedded_resource`: a `$schema`
   names a subschema's dialect only where the enclosing draft's id keyword is a string with a non-empty part
