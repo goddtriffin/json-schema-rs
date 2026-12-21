@@ -3313,17 +3313,35 @@ on traversal order.
   modules already holding it. Comparing every pair was quadratic in the items wanting one name (thousands of
   `Item`s took a minute); grouping gives the same names in time close to linear.
 - **Union variants are named by what tells the branch apart**: its single string value (`const` or one-value
-  `enum`), a property only it requires, a JSON type only it has, else its position. These survive reordering
-  better than positions. The label names both the branch's type and its variant in the enum
-  (`Key(AuthKey)`, `Object(FooObject)`): a branch with a title, a `$ref` or a scalar type is still named after
-  that (`String(String)`), and only a branch nothing tells apart keeps its position (`Variant1(StepVariant1)`).
-  A label equal to another branch's name (an object alone in requiring `string` beside a `string` branch) names
-  only the type: the variant keeps its position (`String(String)`, `Variant1(RootString)`).
-- **A titled branch takes its title over its position.** A positional name like `GeometryVariant1` is
-  only a stand-in for a property key, so under `ModelNameSource::PropertyKeyFirst` an unlabelled branch
-  with a title is named after it (`GeoJsonPoint`, variant `Point(GeoJsonPoint)` in GeoJSON's `geometry`),
-  as it is under `TitleFirst`. A label (string value, required property or JSON type) still outranks the
-  title under `PropertyKeyFirst`, since it comes from the schema's keys (`GeometryGeometries`).
+  `enum`), a property only it requires, a JSON type only it has, else the one property it declares in
+  `properties`, only when every branch declares exactly one and no other branch declares or requires it, else
+  its position. A name is never built from several property names: one branch declaring two leaves the whole
+  union on positions, since picking one of its keys would name the branch after an arbitrary field. These survive
+  reordering better than positions. The label names both the branch's type and its variant in the enum
+  (`Key(AuthKey)`, `Object(FooObject)`, `Run(StepRun)`): a branch with a title, a `$ref` or a scalar type is
+  still named after that (`String(String)`), and only a branch nothing tells apart (every branch declaring the
+  same properties) keeps its position (`Variant1(StepVariant1)`). A label equal to another branch's name (an
+  object alone in requiring `string` beside a `string` branch) names only the type: the variant keeps its
+  position (`String(String)`, `Variant1(RootString)`).
+- **A titled branch takes its title over its position.** Under `ModelNameSource::PropertyKeyFirst` an
+  unlabelled branch with a title is named after it (`GeoJsonPoint`, variant `Point(GeoJsonPoint)` in
+  GeoJSON's `geometry`), as it is under `TitleFirst`; its title also outranks a property only it declares. A
+  string value, required property or JSON type still outranks the title under `PropertyKeyFirst`, since it
+  comes from the schema's keys (`GeometryGeometries`).
+- **A `$defs` key names only that definition's own type.** A pure `$ref`, a `$ref` with annotations beside it,
+  and an `allOf` of a `$ref` and annotations are the definition and take its key. A conjunction that adds to the
+  definition (`"owner": {"allOf": [{"$ref": "#/$defs/Person"}, {"required": ["id"]}]}`, or a branch of a union
+  definition carrying the definition's properties) is another type: it is named by what holds it (`Owner`, or
+  the branch label `XB`), not by its first `$ref`, and its own children are qualified by that name.
+- **A schema's root union takes the root's name without a suffix** (`Root`, the title, or `root_name`:
+  `{"title": "Config", "oneOf": [...]}` is `Config`), unless another item wants that name (a `$defs/Root`, a
+  property `config`): then it keeps the suffix (`RootOneOf`). Other unions not named by a `$defs` key take
+  `AnyOf` or `OneOf` after their name (`PetAnyOf` for a property `pet`), so the union and its branches
+  (`PetCat`) stay apart.
+- **A `$defs` key outranks names derived from context.** When a branch label, a parent prefix or an `allOf`
+  holder gives a name a `$defs` key also has, the key keeps it and the derived name is qualified by its
+  parent or numbered (`$defs/StepRun` stays `StepRun`; the `step` branch declaring `run` is `StepRun0`). Only
+  when two keys (or a given root name) want one name are they qualified or numbered alike.
 - **Array items take the singular of the property key** (`roles` → `Role`, `policies` → `Policy`); a key that
   does not look plural is kept.
 - **Names the generated code uses from std or its imports** (`String`, `Vec`, `Option`, `Uuid`, `Serialize`,

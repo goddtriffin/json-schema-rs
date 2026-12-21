@@ -2011,11 +2011,11 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
                 r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"string"},{"type":"null"}]}"#,
                 default_code_gen.clone(),
                 r##"fn main() {
-    use compile_test::{Root, RootOneOf};
+    use compile_test::{Root, RootInner};
     let parse = |json: &str| -> Option<Option<String>> {
         serde_json::from_str::<Root>(json).ok().map(|root| match root {
-            Some(RootOneOf::String(value)) => Some(value),
-            Some(RootOneOf::A(object)) => Some(object.a),
+            Some(RootInner::String(value)) => Some(value),
+            Some(RootInner::A(object)) => Some(object.a),
             None => None,
         })
     };
@@ -2135,23 +2135,23 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
                 r#"{"oneOf":[{"anyOf":[{"enum":[[1]]},{"type":"null"}]}]}"#,
                 default_code_gen.clone(),
                 r#"fn main() {
-    use compile_test::{RootOneOf, RootVariant0};
-    let parse = |json: &str| -> (Option<RootOneOf>, Option<RootOneOf>) {
+    use compile_test::{Root, RootVariant0};
+    let parse = |json: &str| -> (Option<Root>, Option<Root>) {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         (
-            serde_json::from_str::<RootOneOf>(json).ok(),
-            RootOneOf::try_from(value).ok(),
+            serde_json::from_str::<Root>(json).ok(),
+            Root::try_from(value).ok(),
         )
     };
-    let expected: [(Option<RootOneOf>, Option<RootOneOf>); 3] = [
-        (Some(RootOneOf::Variant0(None)), Some(RootOneOf::Variant0(None))),
+    let expected: [(Option<Root>, Option<Root>); 3] = [
+        (Some(Root::Variant0(None)), Some(Root::Variant0(None))),
         (
-            Some(RootOneOf::Variant0(Some(RootVariant0::Array))),
-            Some(RootOneOf::Variant0(Some(RootVariant0::Array))),
+            Some(Root::Variant0(Some(RootVariant0::Array))),
+            Some(Root::Variant0(Some(RootVariant0::Array))),
         ),
         (None, None),
     ];
-    let actual: [(Option<RootOneOf>, Option<RootOneOf>); 3] = [
+    let actual: [(Option<Root>, Option<Root>); 3] = [
         parse("null"),
         parse("[1]"),
         parse("[2]"),
@@ -2321,22 +2321,22 @@ fn type_graph_scenario(scenario_name: &str, default_code_gen: &CodeGenSettings) 
                 r##"{"anyOf":[{"anyOf":[{"type":"string"},{"$ref":"#"}]},{"type":"integer"}]}"##,
                 default_code_gen.clone(),
                 r#"fn main() {
-    use compile_test::{RootAnyOf, RootVariant0AnyOf};
-    let parse = |json: &str| -> (Option<RootAnyOf>, Option<RootAnyOf>) {
+    use compile_test::{Root, RootVariant0AnyOf};
+    let parse = |json: &str| -> (Option<Root>, Option<Root>) {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         (
-            serde_json::from_str::<RootAnyOf>(json).ok(),
-            RootAnyOf::try_from(value).ok(),
+            serde_json::from_str::<Root>(json).ok(),
+            Root::try_from(value).ok(),
         )
     };
-    let string: RootAnyOf = RootAnyOf::Variant0(RootVariant0AnyOf::String("s".to_string()));
-    let expected: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+    let string: Root = Root::Variant0(RootVariant0AnyOf::String("s".to_string()));
+    let expected: [(Option<Root>, Option<Root>); 4] = [
         (Some(string.clone()), Some(string)),
-        (Some(RootAnyOf::Integer(1)), Some(RootAnyOf::Integer(1))),
+        (Some(Root::Integer(1)), Some(Root::Integer(1))),
         (None, None),
         (None, None),
     ];
-    let actual: [(Option<RootAnyOf>, Option<RootAnyOf>); 4] = [
+    let actual: [(Option<Root>, Option<Root>); 4] = [
         parse("\"s\""),
         parse("1"),
         parse("true"),
@@ -3335,7 +3335,7 @@ fn main() {
                 CodeGenSettings::builder().self_validating(false).build(),
                 r#"fn main() {
     let read = |json: serde_json::Value| -> Option<serde_json::Value> {
-        let root: compile_test::RootOneOf = serde_json::from_value(json).ok()?;
+        let root: compile_test::Root = serde_json::from_value(json).ok()?;
         Some(serde_json::to_value(&root).unwrap())
     };
     let valid: [serde_json::Value; 2] = [
@@ -4056,7 +4056,7 @@ fn main() {
             let schema_json = r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"integer"}},"required":["b"]}]}"#;
             let main_rs = r##"fn main() {
     let round_trip = |json: &str| -> Option<serde_json::Value> {
-        let v: compile_test::RootOneOf = serde_json::from_str(json).ok()?;
+        let v: compile_test::Root = serde_json::from_str(json).ok()?;
         Some(serde_json::to_value(&v).unwrap())
     };
     let expected: [Option<serde_json::Value>; 3] = [
