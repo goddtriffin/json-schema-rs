@@ -594,6 +594,9 @@ pub struct FieldSpec<'a> {
     /// `#[json_schema(default = ...)]`: replaces the type's `default` (a non-finite float
     /// literal removes it).
     pub default: Option<DefaultLiteral<'a>>,
+    /// `#[json_schema(transform = expr)]`: runs `expr` on the field's schema (see
+    /// [`transformed`]) after every other attribute.
+    pub transform: Option<TransformFn>,
 }
 
 impl FieldSpec<'_> {
@@ -622,12 +625,41 @@ impl FieldSpec<'_> {
         pattern: None,
         deprecated: false,
         default: None,
+        transform: None,
     };
 }
 
 /// The schema `{}`: [`FieldSpec::BLANK`]'s placeholder.
 fn empty_schema(_generator: &mut SchemaGenerator) -> JsonSchema {
     JsonSchema::default()
+}
+
+/// A field's `#[json_schema(transform = expr)]`, as a function of the generator and the schema.
+pub type TransformFn = fn(&mut SchemaGenerator, JsonSchema) -> JsonSchema;
+
+/// `schema` rewritten by `transform` (a `#[json_schema(transform = expr)]`): written as JSON,
+/// transformed, and read back. A result that is not a schema object (a boolean, or JSON that
+/// does not read as a schema) is a [`ReverseCodeGenError::InvalidSchema`] reported to
+/// `generator`, and `schema` is kept as it was.
+pub fn transformed<T: super::transform::Transform + ?Sized>(
+    generator: &mut SchemaGenerator,
+    schema: JsonSchema,
+    transform: &mut T,
+) -> JsonSchema {
+    let mut value: serde_json::Value = super::to_json(&schema);
+    transform.transform(&mut value);
+    let mut errors: Vec<ReverseCodeGenError> = Vec::new();
+    let read: Option<JsonSchema> = if value.is_object() {
+        super::read_back::<JsonSchema>(value, &schema, &mut errors)
+    } else {
+        errors.push(ReverseCodeGenError::InvalidSchema {
+            json: value.to_string(),
+            reason: "a transform must leave a schema object".to_string(),
+        });
+        None
+    };
+    generator.report_errors(errors);
+    read.unwrap_or(schema)
 }
 
 /// The `properties` and `required` of a derived struct, from its fields in declaration order.
@@ -674,6 +706,9 @@ pub fn object_properties(
         schema.deprecated = field.deprecated.then_some(true).or(schema.deprecated);
         if let Some(default) = field.default {
             schema.default_value = default.to_value();
+        }
+        if let Some(transform) = field.transform {
+            schema = transform(generator, schema);
         }
         if field.required && field.aliases.is_empty() {
             required.push(field.key.to_string());
@@ -4583,6 +4618,7 @@ mod tests {
         pattern: None,
         deprecated: false,
         default: None,
+        transform: None,
     };
 
     /// The properties of one field `k` with the given schema and nothing required.

@@ -1061,6 +1061,8 @@ fn field_spec<'a>(
                 LDefault::Bool(value) => DefaultLiteral::Bool(*value),
                 LDefault::Number(value) => DefaultLiteral::Number(*value),
             }),
+        // The run-time path reports a `transform` instead of running it.
+        transform: None,
     }
 }
 

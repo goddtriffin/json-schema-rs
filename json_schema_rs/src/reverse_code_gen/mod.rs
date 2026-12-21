@@ -24,6 +24,7 @@ mod ref_tails;
 mod repeated_resources;
 mod resource_uri;
 mod settings;
+pub mod transform;
 mod unevaluated_properties;
 mod unknown_keywords;
 mod upgrade;
@@ -592,6 +593,25 @@ pub struct SchemaGenerator {
     /// bounds: types that flatten each other have a twin for each set of keys hidden from them.
     #[cfg(feature = "from-rust")]
     twin_schemas: usize,
+}
+
+/// `generated` as `transforms` rewrite it (none: unchanged, no clone and no walk), run on the
+/// root and each definition under `path`, or `errors` when there are any.
+fn transformed_document(
+    generated: GeneratedSchema,
+    errors: Vec<ReverseCodeGenError>,
+    transforms: &mut [Box<dyn transform::GenTransform>],
+    path: &str,
+) -> GeneratedSchemaResult {
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    if transforms.is_empty() {
+        return Ok(generated);
+    }
+    let mut written: serde_json::Value = generated.to_value();
+    transform::apply_to_document(transforms, &mut written, path);
+    Ok(GeneratedSchema::converted(generated.into_schema(), written))
 }
 
 impl SchemaGenerator {
@@ -1240,7 +1260,7 @@ impl SchemaGenerator {
         errors.extend(self.captured_recursive_ref_errors(&body));
         let kept_dynamic_anchors: Vec<dynamic_anchors::KeptDynamicAnchor> =
             std::mem::take(&mut self.kept_dynamic_anchors);
-        let settings: ReverseCodeGenSettings = std::mem::take(&mut self.settings);
+        let mut settings: ReverseCodeGenSettings = std::mem::take(&mut self.settings);
         let target: TargetDialect = settings.target();
         let path: String = match definitions_path(&settings) {
             Ok(path) => path,
@@ -1317,11 +1337,7 @@ impl SchemaGenerator {
             definitions,
             &mut errors,
         );
-        if errors.is_empty() {
-            Ok(generated)
-        } else {
-            Err(errors)
-        }
+        transformed_document(generated, errors, &mut settings.transforms, &path)
     }
 
     /// The [`ReverseCodeGenError::UnrepresentableKeyword`] for each dynamic `$recursiveRef`
@@ -20638,6 +20654,7 @@ mod tests {
             pattern: None,
             deprecated: false,
             default: None,
+            transform: None,
         }
     }
 
