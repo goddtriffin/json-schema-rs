@@ -1355,6 +1355,7 @@ fn a_root_resource_read_from_a_buffered_copy_inside_itself_declares_its_id_once(
         vec![
             "RootResourceBuffered".to_string(),
             "TagsRootResource".to_string(),
+            "TagsRootResourceBuffered".to_string(),
         ],
         vec![1; EVERY_TARGET.len()],
     );

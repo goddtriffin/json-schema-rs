@@ -577,7 +577,7 @@ fn flattened_enum_is_an_all_of_part_closed_by_unevaluated_properties() {
                 {
                     "type": "object",
                     "properties": {
-                        "type": { "type": "string", "const": "Circle" },
+                        "type": { "type": ["integer", "string"], "enum": ["Circle", 0] },
                         "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
                     "required": ["type", "radius"]
@@ -585,14 +585,14 @@ fn flattened_enum_is_an_all_of_part_closed_by_unevaluated_properties() {
                 {
                     "type": "object",
                     "properties": {
-                        "type": { "type": "string", "const": "Square" },
+                        "type": { "type": ["integer", "string"], "enum": ["Square", 1] },
                         "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
                     },
                     "required": ["type", "side"]
                 },
                 {
                     "type": "object",
-                    "properties": { "type": { "type": "string", "const": "Empty" } },
+                    "properties": { "type": { "type": ["integer", "string"], "enum": ["Empty", 2] } },
                     "required": ["type"]
                 }
             ]
@@ -653,41 +653,12 @@ struct FlattenOptionalEnum {
 
 #[test]
 fn optional_flattened_enum_also_accepts_none_of_its_variants() {
+    // serde gives the `Option` `None` whenever no variant reads, so the field adds nothing.
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "id": { "type": "integer", "minimum": 0, "maximum": 255 } },
-        "required": ["id"],
-        "allOf": [{
-            "anyOf": [
-                {
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "properties": {
-                                "type": { "type": "string", "const": "Circle" },
-                                "radius": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
-                            },
-                            "required": ["type", "radius"]
-                        },
-                        {
-                            "type": "object",
-                            "properties": {
-                                "type": { "type": "string", "const": "Square" },
-                                "side": { "type": "number", "minimum": f64::MIN, "maximum": f64::MAX }
-                            },
-                            "required": ["type", "side"]
-                        },
-                        {
-                            "type": "object",
-                            "properties": { "type": { "type": "string", "const": "Empty" } },
-                            "required": ["type"]
-                        }
-                    ]
-                },
-                true
-            ]
-        }]
+        "required": ["id"]
     })));
     let actual: ReverseCodeGenResult = FlattenOptionalEnum::json_schema();
     assert_eq!(expected, actual);
@@ -820,21 +791,13 @@ struct Chain {
 }
 
 #[test]
-fn self_flatten_refers_to_the_type_instead_of_inlining_forever() {
+fn self_flatten_as_an_option_ends_and_adds_nothing() {
+    // serde gives the nested `Option` `None` once `v` is taken, so the field adds nothing.
     let expected: ReverseCodeGenResult = Ok(schema_from_json(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": { "v": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-        "required": ["v"],
-        "allOf": [{ "anyOf": [{ "$ref": "#/$defs/Chain" }, true] }],
-        "$defs": {
-            "Chain": {
-                "type": "object",
-                "properties": { "v": { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX } },
-                "required": ["v"],
-                "allOf": [{ "anyOf": [{ "$ref": "#/$defs/Chain" }, true] }]
-            }
-        }
+        "required": ["v"]
     })));
     let actual: ReverseCodeGenResult = Chain::json_schema();
     assert_eq!(expected, actual);

@@ -92,14 +92,15 @@ enum Inner {
     B(Leaf),
 }
 
-/// What [`Inner`] is as a payload.
+/// What [`Inner`] is as a payload: serde reads it from a buffered copy, where its tag also takes
+/// a variant's index.
 fn inner_payload() -> Value {
     json!({
         "oneOf": [
             {
                 "type": "object",
                 "properties": {
-                    "inner": {"type": "string", "const": "A"},
+                    "inner": {"type": ["integer", "string"], "enum": ["A", 0]},
                     "v": {"type": "boolean"}
                 },
                 "required": ["inner", "v"]
@@ -107,7 +108,7 @@ fn inner_payload() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "inner": {"type": "string", "const": "B"},
+                    "inner": {"type": ["integer", "string"], "enum": ["B", 1]},
                     "v": {"type": "boolean"}
                 },
                 "required": ["inner", "v"]
@@ -246,6 +247,9 @@ fn a_shared_payload_is_named_after_the_rust_type() {
     assert_eq!(expected, actual);
 }
 
+/// An internally tagged root that holds itself in a variant's fields, which serde reads from a
+/// buffered copy: there the tag also takes a variant's index, so the copy is a definition of its
+/// own, and the payload both copies hold is one definition.
 #[derive(Deserialize, ToJsonSchema)]
 #[serde(tag = "recursive")]
 #[expect(dead_code)]
@@ -255,8 +259,8 @@ enum RecursiveRoot {
 }
 
 #[test]
-fn a_payload_that_a_recursive_root_holds_once_is_written_in_place() {
-    let expected: Vec<String> = vec!["RecursiveRoot".to_string()];
+fn a_payload_that_a_recursive_root_and_its_buffered_copy_hold_is_one_definition() {
+    let expected: Vec<String> = vec!["InnerFlattened".to_string(), "RecursiveRoot".to_string()];
     let actual: Vec<String> = definition_names::<RecursiveRoot>();
     assert_eq!(expected, actual);
 }
@@ -664,31 +668,41 @@ fn nested_enums_sharing_a_tag_keep_only_the_payload_the_top_level_holds() {
 
 #[test]
 fn a_payload_whose_variants_need_its_holders_tag_is_written_as_rejecting_every_object() {
-    let variant = |name: &str| -> Value {
-        json!({
-            "type": "object",
-            "properties": {"type": {"type": "string", "const": name}},
-            "required": ["type"],
-            "allOf": [{"$ref": "#/$defs/L01Flattened"}]
-        })
+    // Read from a buffered copy (the items of `levels`), a tag also takes a variant's index.
+    let tag = |name: &str, index: Option<u64>| -> Value {
+        index.map_or_else(
+            || json!({"type": "string", "const": name}),
+            |index: u64| json!({"type": ["integer", "string"], "enum": [name, index]}),
+        )
     };
-    let level = json!({"oneOf": [
-        variant("A"),
-        variant("B"),
-        {
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "const": "Again"},
-                "levels": {"type": "array", "items": {"$ref": "#/$defs/L02"}}
-            },
-            "required": ["type", "levels"]
-        }
-    ]});
-    let mut expected: Value = level.clone();
+    let level = |buffered: bool| -> Value {
+        let index = |index: u64| -> Option<u64> { buffered.then_some(index) };
+        let variant = |name: &str, at: u64| -> Value {
+            json!({
+                "type": "object",
+                "properties": {"type": tag(name, index(at))},
+                "required": ["type"],
+                "allOf": [{"$ref": "#/$defs/L01Flattened"}]
+            })
+        };
+        json!({"oneOf": [
+            variant("A", 0),
+            variant("B", 1),
+            {
+                "type": "object",
+                "properties": {
+                    "type": tag("Again", index(2)),
+                    "levels": {"type": "array", "items": {"$ref": "#/$defs/L02"}}
+                },
+                "required": ["type", "levels"]
+            }
+        ]})
+    };
+    let mut expected: Value = level(false);
     expected["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     expected["$defs"] = json!({
         "L01Flattened": {"oneOf": [{"not": {}}, {"not": {}}, {"not": {}}]},
-        "L02": level
+        "L02": level(true)
     });
     let actual: Value = generated::<shared_tag::L02>(TargetDialect::Draft202012, false).to_value();
     assert_eq!(expected, actual);
