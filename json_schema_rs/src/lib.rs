@@ -46,6 +46,7 @@ pub mod generated_serde;
 pub mod integer;
 pub mod json_pointer;
 pub mod json_schema;
+pub mod lint;
 pub mod meta;
 mod nullable;
 mod number;

@@ -32,6 +32,7 @@ pub(crate) use json_schema::opens_embedded_resource;
 pub use json_schema::{JsonSchema, Schema, SchemaRef, skip_bom, skip_bom_bytes};
 pub(crate) use keyword_value::ValueShape;
 pub use openapi::OpenApiSource;
+pub(crate) use openapi::{OpenApiKeywords, schema_object_dialect};
 #[cfg(feature = "codegen")]
 pub(crate) use registry::RegistryDocumentKind;
 #[cfg(feature = "async")]

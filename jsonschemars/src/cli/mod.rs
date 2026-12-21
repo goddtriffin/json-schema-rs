@@ -1,5 +1,6 @@
 mod documents;
 mod generate;
+mod lint;
 mod retrieval;
 mod reverse;
 mod stderr;
@@ -147,18 +148,10 @@ fn jss_args() -> [Arg; 15] {
 fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
     let mut builder = JsonSchemaSettings::builder()
         .disallow_unknown_fields(matches.get_flag("jss-disallow-unknown-fields"));
-    let spec_version = |flag: &str| {
-        matches.get_one::<String>(flag).and_then(|name| {
-            SPEC_VERSIONS
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, spec_version)| *spec_version)
-        })
-    };
-    if let Some(spec_version) = spec_version("jss-forced-spec-version") {
+    if let Some(spec_version) = spec_version(matches, "jss-forced-spec-version") {
         builder = builder.forced_spec_version(spec_version);
     }
-    if let Some(spec_version) = spec_version("jss-default-spec-version") {
+    if let Some(spec_version) = spec_version(matches, "jss-default-spec-version") {
         builder = builder.default_spec_version(spec_version);
     }
     if let Some(mode) = matches.get_one::<String>("jss-format-mode") {
@@ -231,6 +224,49 @@ fn jss_settings(matches: &ArgMatches) -> JsonSchemaSettings {
         });
     }
     builder.build()
+}
+
+/// The draft a `--jss-forced-spec-version` / `--jss-default-spec-version` flag names, if given.
+fn spec_version(matches: &ArgMatches, flag: &str) -> Option<SpecVersion> {
+    matches.get_one::<String>(flag).and_then(|name: &String| {
+        SPEC_VERSIONS
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, spec_version)| *spec_version)
+    })
+}
+
+/// The `jss-` arguments `lint` reads: only the ones that pick how a schema is read (its draft, or
+/// an `OpenAPI` document's components).
+const LINT_JSS_ARGS: [&str; 3] = [
+    "jss-forced-spec-version",
+    "jss-default-spec-version",
+    "jss-input-format",
+];
+
+/// The arguments of `lint`.
+fn lint_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("schemas")
+                .value_name("SCHEMA")
+                .value_parser(utils::path_arg)
+                .action(clap::ArgAction::Append)
+                .required(true)
+                .help("A JSON Schema file to lint (YAML 1.2 when it ends in .yaml or .yml). Use \"-\" for stdin. Repeatable; with several, each finding names its file"),
+        )
+        .arg(
+            Arg::new("output")
+                .long("output")
+                .value_name("FORMAT")
+                .value_parser(["text", "json"])
+                .help("text = one line per finding on stderr; json = a JSON array of {\"rule\", \"severity\", \"location\", \"message\"} on stdout, or with several schemas an array of {\"schema\": FILE, \"findings\": [...]}, or {\"schema\": FILE, \"error\": PROBLEM} for a schema that could not be read (default: text)"),
+        )
+        .args(
+            jss_args()
+                .into_iter()
+                .filter(|arg: &Arg| LINT_JSS_ARGS.contains(&arg.get_id().as_str())),
+        )
 }
 
 /// The arguments of `bundle`, `dereference` and `canonicalize`: a schema and its resources in, one
@@ -616,7 +652,7 @@ pub fn run() {
     // command's startup does not pay for the others' arguments.
     let cmd = Command::new("jsonschemars")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("JSON Schema tooling: generate Rust types, validate JSON, bundle and dereference schemas")
+        .about("JSON Schema tooling: generate Rust types, validate JSON, bundle, dereference and lint schemas")
         .subcommand(
             Command::new("generate")
                 .about("Generate Rust types from JSON Schema files or directories (`generate rust`), or a JSON Schema from the #[derive(ToJsonSchema)] types of a Rust file (`generate json-schema`)")
@@ -647,6 +683,11 @@ pub fn run() {
                 .defer(|command: Command| {
                     transform_args(command, "Write the canonical schema to this file (default: stdout)")
                 }),
+        )
+        .subcommand(
+            Command::new("lint")
+                .about("Report likely mistakes in JSON Schema documents (unknown keywords, keywords from another draft, `required` properties that `additionalProperties: false` forbids, unused definitions...) without validating anything. Exit code: 0 no findings, 1 findings, 2 a schema could not be read")
+                .defer(lint_args),
         );
     let matches = cmd.get_matches();
 
@@ -754,9 +795,32 @@ pub fn run() {
                 &RefRetrieval::from_matches(transform_m),
             )
         }
+        Some(("lint", lint_m)) => {
+            let schemas: Vec<PathBuf> = lint_m
+                .get_many::<PathBuf>("schemas")
+                .map_or_default(|it| it.cloned().collect());
+            let mut settings = JsonSchemaSettings::builder();
+            if let Some(version) = spec_version(lint_m, "jss-forced-spec-version") {
+                settings = settings.forced_spec_version(version);
+            }
+            if let Some(version) = spec_version(lint_m, "jss-default-spec-version") {
+                settings = settings.default_spec_version(version);
+            }
+            if lint_m
+                .get_one::<String>("jss-input-format")
+                .is_some_and(|format: &String| format == "openapi")
+            {
+                settings = settings.input_format(InputFormat::OpenApi);
+            }
+            let output: lint::LintOutput = match lint_m.get_one::<String>("output") {
+                Some(format) if format == "json" => lint::LintOutput::Json,
+                _ => lint::LintOutput::Text,
+            };
+            lint::run_lint(&schemas, &settings.build(), output)
+        }
         _ => {
             write_stderr_line(format_args!(
-                "expected subcommand: generate, validate, bundle, dereference or canonicalize"
+                "expected subcommand: generate, validate, bundle, dereference, canonicalize or lint"
             ));
             std::process::exit(1);
         }
