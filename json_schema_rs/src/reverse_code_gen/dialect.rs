@@ -15,6 +15,7 @@ use super::REFERENCE_KEYWORDS;
 use super::error::ReverseCodeGenError;
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of};
+use super::upgrade::INERT_PREFIX_ITEMS;
 use crate::json_pointer::{fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{
@@ -1036,6 +1037,21 @@ impl<'a> Converter<'a> {
                 }
             }
         }
+        // A `prefixItems` of a standalone read in a draft below 2020-12 is an unknown keyword
+        // there, which the model holds inert (`super::upgrade`): it is written back as written.
+        if source.model
+            && let Some(inert) = map.remove(INERT_PREFIX_ITEMS)
+        {
+            if map.contains_key("prefixItems") {
+                map.insert(INERT_PREFIX_ITEMS.to_string(), inert);
+                self.report("prefixItems", at);
+                reported.insert("prefixItems".to_string());
+            } else {
+                // Unknown in the target, so not one it lacks: no report below.
+                map.insert("prefixItems".to_string(), inert);
+                reported.insert("prefixItems".to_string());
+            }
+        }
         if is_openapi_30 && matches!(map.get("items"), Some(Value::Array(_))) {
             self.report("items", at);
             reported.insert("items".to_string());
@@ -1569,12 +1585,21 @@ fn push_subschemas<'a>(
         pointers.len() - 1
     };
     for (key, value) in map.iter_mut() {
-        let Some(position) = subschema_position(key, table, target_table) else {
-            let defined: bool = if in_unknown {
-                entered_data(target, source, key)
-            } else {
-                document_data(target, target_table, source, key)
-            };
+        // What is left of the model's `prefixItems` on a target that lacks it is the unknown
+        // keyword written back from [`INERT_PREFIX_ITEMS`]: the model's own became `items`.
+        let inert: bool = key == "prefixItems"
+            && source.model
+            && target_table.is_some_and(|table: Dialect| table.keyword(key).is_none());
+        let Some(position) = (!inert)
+            .then(|| subschema_position(key, table, target_table))
+            .flatten()
+        else {
+            let defined: bool = !inert
+                && if in_unknown {
+                    entered_data(target, source, key)
+                } else {
+                    document_data(target, target_table, source, key)
+                };
             if !defined && matches!(value, Value::Object(_) | Value::Array(_) | Value::Bool(_)) {
                 let here: usize = child(at, key);
                 if in_unknown {

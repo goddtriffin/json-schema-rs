@@ -31,6 +31,7 @@ use super::dialect::{
 use super::resource_uri::{Placed, place, placeholder_bases, placeholder_depth, starts_resource};
 use super::settings::TargetDialect;
 use super::unknown_keywords::{RefPointers, tokens_of, value_in};
+use super::upgrade::INERT_PREFIX_ITEMS;
 use crate::json_pointer::{decode_token, fragment_to_pointer, pointer_to_fragment};
 use crate::json_schema::registry::is_schema_content;
 use crate::json_schema::{Dialect, SubschemaPosition};
@@ -48,6 +49,7 @@ const MOVED: &[&str] = &[
     "dependentSchemas",
     "items",
     "prefixItems",
+    INERT_PREFIX_ITEMS,
 ];
 
 /// The 2020-12 document a conversion reads refs against: the root body and the definitions the
@@ -800,6 +802,10 @@ impl<'d> Document<'d> {
                     node: map.get(token),
                     role: Role::Value,
                 }
+            }
+            // The model's inert `prefixItems` is written back as the unknown keyword it was.
+            INERT_PREFIX_ITEMS if converts && source.is_model() => {
+                Mapped::one("prefixItems", map.get(token), Role::Unknown)
             }
             "items" if moves("prefixItems") && map.contains_key("prefixItems") => {
                 Mapped::one("additionalItems", map.get(token), Role::Schema)

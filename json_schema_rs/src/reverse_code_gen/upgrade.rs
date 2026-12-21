@@ -37,9 +37,10 @@
 //! target does. The array form of `items` is the exception:
 //! 2020-12 gives `items` one schema, so [`read_array_items_in_target_draft`] rewrites only that
 //! form (and its `additionalItems`) into `prefixItems` / `items`, by the same walk, and its refs
-//! follow. The converter writes them back as array `items` / `additionalItems`. A `prefixItems`
-//! beside an array `items` is no keyword of the draft that `items` is written in, so the same walk
-//! drops it first.
+//! follow. The converter writes them back as array `items` / `additionalItems`. No draft below
+//! 2020-12 defines `prefixItems`, so the same walk renames a `prefixItems` to
+//! [`INERT_PREFIX_ITEMS`], a key 2020-12 does not define either: the model ignores it, as the
+//! standalone does, and the converter writes it back as the `prefixItems` it was.
 //!
 //! A subschema with a `$schema` of its own is left as written, and nothing inside it is read here:
 //! it follows the rules of embedded resources. Only the keyword that names it is the enclosing
@@ -60,6 +61,13 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
+/// The key under which the model holds a `prefixItems` of a standalone read in a target draft
+/// below 2020-12, which does not define it: an unknown keyword there, so it must not assert in
+/// the 2020-12 model either. The converter writes it back as `prefixItems`, as written, and the
+/// refs into it follow (see [`super::ref_tails`]). It starts with a NUL, so no schema written by
+/// hand holds it by accident.
+pub(super) const INERT_PREFIX_ITEMS: &str = "\u{0}json-schema-rs-inert-prefixItems";
+
 /// Where a location of the standalone schema went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Moved {
@@ -75,7 +83,8 @@ enum Rewrite {
     /// Every keyword, into the 2020-12 schema that reads as the standalone's own draft does.
     OwnDraft,
     /// Only the array form of `items` and its `additionalItems`, the one shape of the target's
-    /// draft the model would read differently.
+    /// draft the model would read differently, and `prefixItems`, which the target's draft
+    /// does not define.
     ArrayItems,
 }
 
@@ -222,13 +231,11 @@ pub(super) fn read_in_own_draft(
 /// `prefixItems` and its `additionalItems` becomes `items`, and every ref to what moved follows
 /// it. 2020-12 gives `items` one schema, so
 /// the model would read the array as no schema at all, while the document the converter writes
-/// from `prefixItems` reads it as the target does. A `prefixItems` beside the array is dropped
-/// first: the array shows the schema is written in the target's draft, where no draft below
-/// 2020-12 defines `prefixItems`, while the model would read it as a tuple and the converter
-/// would write the array as an invalid array `additionalItems` (a ref into it lifts what it
-/// names into `$defs`, as for any dropped keyword). A `prefixItems` alone is held as written. On
-/// targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1), `schema` is left as it
-/// is.
+/// from `prefixItems` reads it as the target does. A `prefixItems` is renamed to
+/// [`INERT_PREFIX_ITEMS`] first, refs following: no draft below 2020-12 defines it, so the
+/// standalone ignores it, while the model would read it as a tuple. The converter writes it back
+/// as written. On targets whose `items` is 2020-12's (2020-12, `OpenAPI` 3.0 and 3.1), `schema`
+/// is left as it is.
 ///
 /// Returns an [`ReverseCodeGenError::InvalidSchema`] when the rewritten schema does not convert
 /// into the model.
@@ -251,21 +258,22 @@ pub(super) fn read_array_items_in_target_draft(
         Ok(value) => value,
         Err(error) => return vec![invalid_schema(schema, &error)],
     };
-    if !holds_array_items(&original) {
+    if !holds_items_to_rewrite(&original) {
         return Vec::new();
     }
     rewrite(schema, &original, dialect, Rewrite::ArrayItems, target)
 }
 
-/// Whether any object in `value`, at any depth, holds an array `items`: a cheap check that
-/// spares the walk of a schema with nothing to rewrite.
-fn holds_array_items(value: &Value) -> bool {
+/// Whether any object in `value`, at any depth, holds an array `items` or a `prefixItems`: a
+/// cheap check that spares the walk of a schema with nothing to rewrite.
+fn holds_items_to_rewrite(value: &Value) -> bool {
     match value {
         Value::Object(object) => {
             object.get("items").is_some_and(Value::is_array)
-                || object.values().any(holds_array_items)
+                || object.contains_key("prefixItems")
+                || object.values().any(holds_items_to_rewrite)
         }
-        Value::Array(values) => values.iter().any(holds_array_items),
+        Value::Array(values) => values.iter().any(holds_items_to_rewrite),
         _ => false,
     }
 }
@@ -796,8 +804,8 @@ fn convert_object(object: &mut Map<String, Value>, dialect: Dialect, model: Dial
 }
 
 /// Rewrites the schema object `object` as `rewrite` says, read as `dialect`: wholly into
-/// `model` (see [`convert_object`]), or only its array `items`, after dropping a `prefixItems`
-/// beside it (a keyword of no draft that form is written in).
+/// `model` (see [`convert_object`]), or only its array `items`, after renaming a `prefixItems`
+/// (a keyword of no draft that form is written in) to [`INERT_PREFIX_ITEMS`].
 fn rewrite_object(
     object: &mut Map<String, Value>,
     dialect: Dialect,
@@ -808,16 +816,15 @@ fn rewrite_object(
         Rewrite::OwnDraft => convert_object(object, dialect, model),
         Rewrite::ArrayItems => {
             let mut changes: Changes = Changes::default();
-            // An array `items` is the target's own form, and no draft below 2020-12 defines
-            // `prefixItems`: it is an unknown keyword there, and the model would read it as a
-            // tuple, so it goes before the array `items` takes its name.
-            let beside_array_items: bool = object.get("items").is_some_and(Value::is_array);
-            if let Some(value) = beside_array_items
-                .then(|| object.remove("prefixItems"))
-                .flatten()
-            {
-                changes.renamed.insert("prefixItems".to_string(), None);
-                changes.dropped.push(("prefixItems".to_string(), value));
+            // No draft below 2020-12 defines `prefixItems`: it is an unknown keyword there, and
+            // the model would read it as a tuple, so it moves out of the way before an array
+            // `items` takes its name.
+            if let Some(value) = object.remove("prefixItems") {
+                object.insert(INERT_PREFIX_ITEMS.to_string(), value);
+                changes.renamed.insert(
+                    "prefixItems".to_string(),
+                    Some(INERT_PREFIX_ITEMS.to_string()),
+                );
             }
             array_items_to_prefix_items(object, &mut changes);
             changes
@@ -1098,7 +1105,10 @@ fn moved_to(units: &[Unit], unit: usize, pointer: &str) -> Option<(Moved, String
 
 #[cfg(test)]
 mod tests {
-    use crate::json_schema::{JsonSchema, JsonType, Schema};
+    use super::INERT_PREFIX_ITEMS;
+    use crate::json_schema::{
+        JsonSchema, JsonSchemaParseError, JsonSchemaSettings, JsonType, Schema, SpecVersion,
+    };
     use crate::reverse_code_gen::{
         GeneratedSchema, ReverseCodeGenError, ReverseCodeGenSettings, SchemaGenerator,
         TargetDialect,
@@ -1249,17 +1259,180 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
+    /// For each target below 2020-12, `standalone` as the document written with it inlined
+    /// holds it: in place at `s`, or in the definition `Inlined` it was hoisted into.
+    fn inlined_below_2020_12(standalone: &Value) -> Vec<Value> {
+        TARGETS_BELOW_2020_12
+            .iter()
+            .map(|target: &TargetDialect| {
+                let document: Value = document(*target, standalone).expect("a document");
+                ["definitions", "$defs"]
+                    .iter()
+                    .find_map(|container: &&str| document[*container].get("Inlined").cloned())
+                    .unwrap_or_else(|| document["properties"]["s"].clone())
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_prefix_items_without_schema_beside_an_array_items_is_dropped_from_the_draft_07_document() {
-        let expected: Result<Value, Vec<ReverseCodeGenError>> = Ok(json!({
-            "$schema": DRAFT_07,
+    fn a_prefix_items_without_schema_beside_an_array_items_is_kept_as_written_below_2020_12() {
+        let standalone: Value =
+            json!({"prefixItems": [{"type": "integer"}], "items": [{"type": "string"}]});
+        let expected: Vec<Value> = vec![standalone.clone(); 4];
+        let actual: Vec<Value> = inlined_below_2020_12(&standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_alone_is_ignored_below_2020_12() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, true, false],
+                vec![true, true, false],
+                vec![true, true, false]
+            ];
+            4
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading(
+            &json!({"type": "array", "prefixItems": [{"type": "string"}]}),
+            &[json!([1]), json!(["a"]), json!({})],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_alone_is_kept_as_written_below_2020_12() {
+        let standalone: Value = json!({"prefixItems": [{"type": "string"}]});
+        let expected: Vec<Value> = vec![standalone.clone(); 4];
+        let actual: Vec<Value> = inlined_below_2020_12(&standalone);
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_is_inert_in_the_draft_07_model() {
+        let expected: Value = json!({
+            "$schema": DRAFT_2020_12,
             "type": "object",
-            "properties": {"s": {"items": [{"type": "string"}]}}
-        }));
-        let actual: Result<Value, Vec<ReverseCodeGenError>> = document(
+            "properties": {"s": {
+                INERT_PREFIX_ITEMS: [{"type": "integer"}],
+                "prefixItems": [{"type": "string"}]
+            }}
+        });
+        let actual: Value = model(
             TargetDialect::Draft07,
             &json!({"prefixItems": [{"type": "integer"}], "items": [{"type": "string"}]}),
         );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_without_schema_asserts_on_a_2020_12_target() {
+        let expected: Vec<bool> = vec![false, true];
+        let generated: GeneratedSchema = generated(
+            TargetDialect::Draft202012,
+            &json!({"prefixItems": [{"type": "string"}]}),
+        )
+        .expect("generated");
+        let schema: Schema =
+            Schema::try_from(generated.to_value().to_string().as_str()).expect("a schema");
+        let actual: Vec<bool> = [json!([1]), json!(["a"])]
+            .iter()
+            .map(|instance: &Value| crate::validate(&schema, &json!({"s": instance})).is_ok())
+            .collect();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn the_values_of_a_prefix_items_without_schema_are_kept_as_written_on_draft_04() {
+        let standalone: Value = json!({"prefixItems": [true, {"const": 1}, {"items": [false]}]});
+        let expected: Value = standalone.clone();
+        let actual: Value =
+            document(TargetDialect::Draft04, &standalone).expect("a document")["properties"]["s"]
+                .clone();
+        assert_eq!(expected, actual);
+    }
+
+    /// A schema without `$schema` whose `x` names its `prefixItems`.
+    fn ref_into_a_prefix_items_without_schema() -> Value {
+        json!({
+            "prefixItems": [{"type": "string"}],
+            "properties": {"x": {"$ref": "#/prefixItems/0"}}
+        })
+    }
+
+    #[test]
+    fn a_ref_into_a_prefix_items_without_schema_keeps_its_schema_below_2020_12() {
+        let expected: Vec<[Vec<bool>; 3]> = vec![
+            [
+                vec![true, false, true],
+                vec![true, false, true],
+                vec![true, false, true]
+            ];
+            4
+        ];
+        let actual: Vec<[Vec<bool>; 3]> = verdicts_beside_target_reading(
+            &ref_into_a_prefix_items_without_schema(),
+            &[json!({"x": "a"}), json!({"x": 1}), json!([1])],
+        );
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_ref_into_a_prefix_items_without_schema_is_kept_as_written_below_2020_12() {
+        // Hoisted into `Inlined` beside the ref, which follows it there.
+        let expected: Vec<Value> = ["definitions", "definitions", "definitions", "$defs"]
+            .iter()
+            .map(|container: &&str| {
+                json!({
+                    "prefixItems": [{"type": "string"}],
+                    "properties": {"x": {"$ref": format!("#/{container}/Inlined/prefixItems/0")}}
+                })
+            })
+            .collect();
+        let actual: Vec<Value> = inlined_below_2020_12(&ref_into_a_prefix_items_without_schema());
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn a_prefix_items_is_an_unknown_field_to_strict_ingestion_below_2020_12() {
+        let versions: [SpecVersion; 4] = [
+            SpecVersion::Draft04,
+            SpecVersion::Draft06,
+            SpecVersion::Draft07,
+            SpecVersion::Draft201909,
+        ];
+        let expected: Vec<Vec<String>> = vec![vec!["prefixItems".to_string()]; 8];
+        let actual: Vec<Vec<String>> = versions
+            .iter()
+            .flat_map(|version: &SpecVersion| {
+                let forced: JsonSchemaSettings = JsonSchemaSettings::builder()
+                    .disallow_unknown_fields(true)
+                    .default_spec_version(*version)
+                    .build();
+                let strict: JsonSchemaSettings = JsonSchemaSettings::builder()
+                    .disallow_unknown_fields(true)
+                    .build();
+                let with_schema: Value = json!({
+                    "$schema": version.schema_uri(),
+                    "prefixItems": [{"type": "string"}]
+                });
+                [
+                    Schema::new_from_str(r#"{"prefixItems": [{"type": "string"}]}"#, &forced),
+                    Schema::new_from_str(&with_schema.to_string(), &strict),
+                ]
+            })
+            .map(|parsed| {
+                parsed.err().map_or_else(Vec::new, |errors| {
+                    errors
+                        .into_iter()
+                        .map(|error: JsonSchemaParseError| match error {
+                            JsonSchemaParseError::UnknownField { key, .. } => key,
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+            })
+            .collect();
         assert_eq!(expected, actual);
     }
 
