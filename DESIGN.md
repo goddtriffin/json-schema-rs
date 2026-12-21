@@ -2256,6 +2256,8 @@ of [Changing the instance](#changing-the-instance-validate_mut).
 - Missing tuple items are not padded: an array has no absent positions short of its length.
 - The filled instance is validated as usual, so a non-conforming default is reported; the defaults stay
   in place either way.
+- **One entry point:** `validate_mut` replaced `validate_with_defaults` (removed, not deprecated), so
+  defaults, coercion and removal share one walk and one rule for which schemas change the instance.
 
 **Codegen: the generated type holds the instance, not the instance with defaults applied**, so a
 deserialize → serialize round trip writes back exactly the keys the instance had.
@@ -2371,8 +2373,16 @@ changed payload when it conforms.
 
 **Coercion** (`CoerceTypes::Scalars`, `Arrays`). A value is coerced only when some `type` that applies
 fails it; the result must satisfy **every** `type` that applies (an `allOf` of `type`s is their
-intersection). Targets are tried in a fixed order, string, number / integer, boolean, null, and the first
-conversion every `type` accepts wins: `type` is a set, and its order in the document is not kept.
+intersection). Targets are tried in a **fixed order, string, number / integer, boolean, null**, and the
+first conversion every `type` accepts wins, whatever order the schema lists the types in.
+
+- Example: `"1"` under `{"type":["integer","boolean"]}` becomes `1`; `true` under
+  `{"type":["integer","string"]}` becomes `"true"` (string comes first), not `1`.
+- Why fixed: `type` is parsed into a `TypeSet`, a bitset, so the order written in the schema is lost.
+  Keeping it would cost every schema a list for a feature few use; a fixed order is also one answer
+  for every schema, the order ajv uses.
+- Documented where users look: `CompiledSchemaBuilder::coerce_types`, `CoerceTypes`,
+  `validate_mut`, the README and `--coerce-types --help`.
 
 | From → to | string | number / integer | boolean | null |
 |---|---|---|---|---|

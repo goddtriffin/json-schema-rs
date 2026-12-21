@@ -570,22 +570,22 @@ fn validate_args(command: Command) -> Command {
                 .help("Print only the one error most likely to say what is wrong with each payload, as the library's best_match picks it (the summary still counts every error)"),
         )
         .arg(
-                Arg::new("coerce-types")
-                    .long("coerce-types")
-                    .value_name("MODE")
-                    .value_parser(["scalars", "arrays"])
-                    .conflicts_with("output")
-                    .help("Convert each value to a type its schema asks for before validating (\"5\" to 5, \"true\" to true, 1 to \"1\", \"\" to null; arrays also wraps a scalar into [x] and unwraps a one-item array), and print the payload as changed to stdout when it conforms. Only schemas that apply whatever the payload holds change it, not anyOf, oneOf, not or if/then/else branches"),
-            )
-            .arg(
-                Arg::new("remove-additional")
-                    .long("remove-additional")
-                    .value_name("MODE")
-                    .value_parser(["disallowed", "undeclared"])
-                    .conflicts_with("output")
-                    .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
-            )
-            .arg(
+            Arg::new("coerce-types")
+                .long("coerce-types")
+                .value_name("MODE")
+                .value_parser(["scalars", "arrays"])
+                .conflicts_with("output")
+                .help("Convert each value to a type its schema asks for before validating (\"5\" to 5, \"true\" to true, 1 to \"1\", \"\" to null; arrays also wraps a scalar into [x] and unwraps a one-item array). With several allowed types, the first that works in the fixed order string, number/integer, boolean, null wins, whatever order the schema lists them in: \"1\" under {\"type\":[\"integer\",\"boolean\"]} becomes 1. Print the payload as changed to stdout when it conforms. Only schemas that apply whatever the payload holds change it, not anyOf, oneOf, not or if/then/else branches"),
+        )
+        .arg(
+            Arg::new("remove-additional")
+                .long("remove-additional")
+                .value_name("MODE")
+                .value_parser(["disallowed", "undeclared"])
+                .conflicts_with("output")
+                .help("Remove the members of an object its schema forbids before validating (disallowed: those additionalProperties: false or unevaluatedProperties: false reject; undeclared: also those no properties or patternProperties declares), and print the payload as changed to stdout when it conforms"),
+        )
+        .arg(
             Arg::new("apply-defaults")
                 .long("apply-defaults")
                 .action(clap::ArgAction::SetTrue)

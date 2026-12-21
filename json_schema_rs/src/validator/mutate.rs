@@ -11,6 +11,10 @@ use std::collections::HashSet;
 /// How [`CompiledSchema::validate_mut`] converts a value to a type its schema asks for, like
 /// ajv's `coerceTypes` (see [`CompiledSchemaBuilder::coerce_types`]).
 ///
+/// Where `type` allows several types, the targets are tried in a fixed order, string, number /
+/// integer, boolean, `null`, whatever order the schema lists them in (see
+/// [`CompiledSchemaBuilder::coerce_types`]).
+///
 /// [`CompiledSchemaBuilder::coerce_types`]: super::CompiledSchemaBuilder::coerce_types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoerceTypes {
@@ -80,7 +84,9 @@ impl CompiledSchema {
     ///   `dependentSchemas`, `contains`, the `unevaluated*` subschemas and dynamic references,
     ///   nothing changes: whether they apply depends on the instance.
     /// - **Each value is changed once, before its members and items:** it is coerced to a type
-    ///   every `type` that applies to it accepts; then, of an object, the forbidden members are
+    ///   every `type` that applies to it accepts (with several types, tried in the fixed order
+    ///   string, number / integer, boolean, `null`, not the schema's order: `"1"` under
+    ///   `{"type":["integer","boolean"]}` becomes `1`); then, of an object, the forbidden members are
     ///   removed and the missing defaults inserted; then its members and items are changed in
     ///   turn. A removed member is not visited, and a default is inserted as written.
     /// - The changed instance is validated as usual, and stays changed whatever the verdict.

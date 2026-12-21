@@ -298,6 +298,19 @@ fn coerce_picks_first_type_the_value_converts_to() {
     assert_eq!(expected, actual);
 }
 
+/// The order is fixed, not the schema's: `"1"` becomes `1` under `["integer","boolean"]`, and
+/// `true` becomes `"true"` (string first) under `["integer","string"]`, as the docs say.
+#[test]
+fn coerce_order_ignores_the_schema_order() {
+    let expected: (bool, Value) = (true, json!(1));
+    let actual: (bool, Value) = run(&coerce(), r#"{"type":["integer","boolean"]}"#, json!("1"));
+    assert_eq!(expected, actual);
+
+    let expected: (bool, Value) = (true, json!("true"));
+    let actual: (bool, Value) = run(&coerce(), r#"{"type":["integer","string"]}"#, json!(true));
+    assert_eq!(expected, actual);
+}
+
 #[test]
 fn coerce_never_turns_objects_or_arrays_into_scalars() {
     let expected: (bool, Value) = (false, json!([{}, [1]]));

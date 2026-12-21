@@ -1317,6 +1317,13 @@ impl CompiledSchemaBuilder {
     /// where `type` is `integer`, `1` becomes `true` where it is `boolean`, and so on (see
     /// [`CoerceTypes`]). This diverges from the specification, which never changes the
     /// instance; [`CompiledSchema::validate`] and [`CompiledSchema::is_valid`] are unaffected.
+    ///
+    /// When `type` allows several types, the targets are tried in a **fixed order, whatever
+    /// order the schema lists them in**: string, then number / integer, then boolean, then
+    /// `null`; the first conversion that every applying `type` accepts wins. So
+    /// `{"type":["integer","boolean"]}` turns `"1"` into `1`, and `true` under
+    /// `{"type":["integer","string"]}` becomes `"true"`, not `1`. (A schema's `type` is kept
+    /// as a set, so its written order is not available.)
     #[must_use]
     pub fn coerce_types(mut self, mode: Option<CoerceTypes>) -> Self {
         self.mutations.coerce_types = mode;

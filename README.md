@@ -136,7 +136,9 @@ with `{"AboveMaximum": "Wert {actual} ist größer als das Maximum {maximum}"}`,
 `CompiledSchema::validate_mut(&mut value)` changes the instance before validating it, as the builder
 asks (opt-in, outside the specification; `validate` and `is_valid` never change anything):
 `coerce_types(Some(CoerceTypes::Scalars))` turns `"2"` into `2` where the schema wants an integer
-(`CoerceTypes::Arrays` also wraps `"a"` into `["a"]`), `remove_additional(Some(RemoveAdditional::Disallowed))`
+(`CoerceTypes::Arrays` also wraps `"a"` into `["a"]`; where `type` allows several types they are
+tried in a fixed order, string, number / integer, boolean, null, whatever order the schema lists them
+in, so `"1"` under `{"type":["integer","boolean"]}` becomes `1`), `remove_additional(Some(RemoveAdditional::Disallowed))`
 drops the members `additionalProperties: false` rejects (`Undeclared`: also those no `properties`
 names), and `apply_defaults(true)` inserts missing properties' `default`. Only schemas that apply
 whatever the value holds change it, never `anyOf` / `oneOf` / `if` branches
