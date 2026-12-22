@@ -15,6 +15,7 @@ use crate::json_schema::{
     RegistryErrors, Schema, SpecVersion, UnknownFormats,
 };
 use serde_json::{Number, Value, json};
+use std::num::NonZeroUsize;
 
 /// Parses `json` with the default settings (Draft 2020-12 when `$schema` is absent).
 fn schema(json: &str) -> JsonSchema {
@@ -1963,6 +1964,153 @@ fn closed_properties_deep_listed_member_reaches_depth_guard() {
     let instance: Value = json!({"a": nested_arrays(DEPTH_LIMIT)});
     let actual: bool = compiled.is_valid(&instance);
     let expected: bool = false;
+    assert_eq!(expected, actual);
+}
+
+/// `required` checked in the closed walk: the names out of order, one of them given twice.
+const CLOSED_REQUIRED: &str = r#"{"required":["c","a","c"],"properties":{"a":{"type":"integer"},"b":{"type":"string"},"c":{"type":"string"}},"additionalProperties":false}"#;
+
+/// The assertions of [`CLOSED_REQUIRED`] as `allOf` branches, so each keyword runs on its own, in
+/// the order the one walk must report them.
+const CLOSED_REQUIRED_APART: &str = r#"{"allOf":[{"required":["c","a","c"]},{"properties":{"a":{"type":"integer"},"b":{"type":"string"},"c":{"type":"string"}},"additionalProperties":false}]}"#;
+
+/// Objects that meet and break each part of [`CLOSED_REQUIRED`], alone and together.
+fn closed_required_instances() -> Vec<Value> {
+    vec![
+        json!({"a": 1, "c": "x"}),
+        json!({"a": 1, "b": "y", "c": "x"}),
+        json!({}),
+        json!({"a": 1}),
+        json!({"a": "x", "b": 1}),
+        json!({"a": 1, "z": 1}),
+        json!({"b": 1, "y": 1, "z": 1}),
+        json!({"a": "x", "b": 1, "c": 2, "z": 1}),
+        json!([1]),
+    ]
+}
+
+#[test]
+fn closed_properties_reports_missing_names_then_unknown_members_then_member_errors() {
+    let schema: JsonSchema = schema(CLOSED_REQUIRED);
+    let actual: ValidationResult = validate_usable(&schema, &json!({"b": 1, "z": 1}));
+    let missing = |name: &str| -> ValidationError {
+        ValidationError::new(
+            ValidationErrorKind::MissingRequired {
+                property: name.to_string(),
+            },
+            root(),
+            kl("/required"),
+        )
+    };
+    let expected: ValidationResult = Err(vec![
+        missing("c"),
+        missing("a"),
+        missing("c"),
+        disallowed_additional("z"),
+        expected_string("/b", "/properties/b/type", "number"),
+    ]);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn closed_properties_with_required_gives_the_errors_of_the_keywords_apart() {
+    let kinds = |schema_json: &str, limit: Option<usize>| -> Vec<(bool, Vec<String>)> {
+        let schema: JsonSchema = schema(schema_json);
+        let registry: Registry = Registry::new(&schema).expect("registry");
+        let compiled: CompiledSchema = CompiledSchema::builder()
+            .max_errors(limit.and_then(NonZeroUsize::new))
+            .build(&registry)
+            .expect("compile");
+        closed_required_instances()
+            .iter()
+            .map(|instance| {
+                let errors: Vec<String> = compiled
+                    .validate(instance)
+                    .err()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                (compiled.is_valid(instance), errors)
+            })
+            .collect()
+    };
+    for limit in [None, Some(1), Some(2), Some(3), Some(4)] {
+        let expected: Vec<(bool, Vec<String>)> = kinds(CLOSED_REQUIRED_APART, limit);
+        let actual: Vec<(bool, Vec<String>)> = kinds(CLOSED_REQUIRED, limit);
+        assert_eq!(expected, actual, "limit {limit:?}");
+    }
+}
+
+#[test]
+fn closed_walk_checks_required_only_next_to_it_and_with_every_name_listed() {
+    let in_walk = |schema_json: &str| -> bool {
+        compile(&schema(schema_json))
+            .nodes
+            .iter()
+            .flat_map(|node| &node.keywords)
+            .any(|keyword| matches!(keyword, Keyword::Required(required) if required.in_walk))
+    };
+    let expected: Vec<bool> = vec![true, false, false, false];
+    let actual: Vec<bool> = [
+        CLOSED_REQUIRED,
+        CLOSED_REQUIRED_APART,
+        r#"{"required":["q"],"properties":{"a":{}},"additionalProperties":false}"#,
+        r#"{"required":["a"],"minProperties":2,"properties":{"a":{}},"additionalProperties":false}"#,
+    ]
+    .into_iter()
+    .map(in_walk)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn only_type_is_set_when_type_is_the_only_keyword() {
+    let only_type = |schema_json: &str| -> bool {
+        let compiled: CompiledSchema = compile(&schema(schema_json));
+        compiled.nodes.iter().any(|node| node.only_type.is_some())
+    };
+    let expected: Vec<bool> = vec![true, true, false, false, false];
+    let actual: Vec<bool> = [
+        r#"{"type":"integer"}"#,
+        r#"{"type":["string","null"],"title":"t"}"#,
+        r#"{"type":"integer","minimum":1}"#,
+        "{}",
+        r#"{"properties":{"a":false}}"#,
+    ]
+    .into_iter()
+    .map(only_type)
+    .collect();
+    assert_eq!(expected, actual);
+}
+
+/// [`NOT_CLOSED_DEEP`] with a required name: its absence fails the inner schema before `a` is
+/// evaluated.
+const NOT_CLOSED_REQUIRED_DEEP: &str = r##"{"$defs":{"deep":{"items":{"$ref":"#/$defs/deep"}}},"not":{"required":["c"],"properties":{"a":{"$ref":"#/$defs/deep"},"b":{},"c":{}},"additionalProperties":false}}"##;
+
+#[test]
+fn closed_properties_missing_name_fails_before_deep_member() {
+    let schema: JsonSchema = schema(NOT_CLOSED_REQUIRED_DEEP);
+    let deep: Value = nested_arrays(DEPTH_LIMIT);
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<bool> = vec![true, false];
+    let actual: Vec<bool> = [json!({"a": deep, "b": 1}), json!({"a": deep, "c": 1})]
+        .iter()
+        .map(|instance| compiled.is_valid(instance))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn required_name_the_closed_list_lacks_is_missing_and_unknown() {
+    let schema: JsonSchema =
+        schema(r#"{"required":["q"],"properties":{"a":{}},"additionalProperties":false}"#);
+    let compiled: CompiledSchema = compile(&schema);
+    let expected: Vec<bool> = vec![false, false, false];
+    let actual: Vec<bool> = [json!({"a": 1}), json!({"q": 1}), json!({})]
+        .iter()
+        .map(|instance| compiled.is_valid(instance))
+        .collect();
     assert_eq!(expected, actual);
 }
 

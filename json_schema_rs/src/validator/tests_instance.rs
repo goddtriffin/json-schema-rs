@@ -724,6 +724,22 @@ fn repeated_member_names_get_the_walks_verdict_and_errors_on_every_path() {
 }
 
 #[test]
+fn repeated_member_does_not_stand_in_for_a_required_one_in_a_closed_object() {
+    let schema: Value = json!({
+        "required": ["a", "b"],
+        "properties": {"a": true, "b": true},
+        "additionalProperties": false
+    });
+    let instance: Doc = repeated(&[("a", json!(1)), ("a", json!(2))]);
+    let expected: (bool, Vec<String>) = (
+        false,
+        vec!["root: missing required property \"b\"".to_string()],
+    );
+    let actual: (bool, Vec<String>) = outcome(&compile(&schema), &instance);
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn map_object_claims_unique_names() {
     let expected: bool = true;
     let actual: bool = <Map<String, Value> as InstanceObject<Value>>::UNIQUE_NAMES;

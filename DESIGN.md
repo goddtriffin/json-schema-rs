@@ -2870,6 +2870,11 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   child's location frame, only while the depth guard allows the child, so results match. Why: most nodes of
   real schemas are leaves, and on them the general path's bookkeeping (depth, dynamic scope, location frame,
   per-keyword dispatch) cost more than the checks.
+- **Nodes with only `type`** carry their type set on the node, and the member loops test it in place, without
+  calling the leaf function. Why: `type` alone is the most common leaf, and the call and the walk over a
+  one-keyword list cost more than the bit test. The check that a number is an integer sits out of line
+  there: compiled in place, it slowed the loops' other members. The `items` loop keeps it in place, as a call per
+  item slowed arrays of integers.
 - **`items` with a leaf schema swaps the loops**: each keyword once over every item, so the dispatch leaves
   the per-item loop. Safe because a leaf's keywords only assert, so order changes no verdict; a failure in
   collect mode falls back to the per-item path for its errors. `type` is one bit test against the type set.
@@ -2897,6 +2902,14 @@ measurements are in [#143](https://github.com/goddtriffin/json-schema-rs/issues/
   comparable size, it walks both sorted; the schema-order list still builds the errors. Whether maps are
   sorted is checked when the schema is compiled, since serde_json's `preserve_order` is decided by the final
   binary.
+- **`required` inside the closed-object walk**: when `properties` + `additionalProperties: false` (next bullet)
+  directly follows `required` and lists every required name, its table marks those names and the walk counts
+  the ones it meets, so a valid object is walked once. The `required` step then only rejects, in the verdict
+  mode, an object with fewer members than required names. A short count looks the names up in schema order and
+  puts their errors first, where `required` had them. Counting needs unique member names, and the trace
+  records each keyword on its own, so other representations and the trace keep the separate check. Only when
+  adjacent: a keyword between the two would have its errors reordered. Rejected: redoing the `required` check on
+  every failed walk instead of passing on whether the count was short, which slowed invalid objects.
 - **`properties` + `additionalProperties: false`** (no `patternProperties`) compile to one keyword that looks
   each member up once. Collect mode moves the unknown members' errors ahead of the members' own (the two
   keywords' order). In the verdict mode, where `additionalProperties` would have failed before any member was
@@ -3178,7 +3191,7 @@ monomorphised per representation, so the `Value` path costs nothing for the abst
 - **Repeated member names are evaluated like any member**: a custom representation may hold two members of
   one name (serde_json cannot), and every keyword then evaluates each, as a walk over `iter` does. The paths
   that assume one member per name (`properties` looking its names up with `get`, the closed-object form
-  reading extra members as unknown, the member index's name check) depend on `InstanceObject::UNIQUE_NAMES`,
+  reading extra members as unknown and counting the required ones, the member index's name check) depend on `InstanceObject::UNIQUE_NAMES`,
   a constant, so serde_json's maps (which declare it) pay nothing and other representations walk unless
   they declare it. The name-presence keywords (`required`, `dependentRequired`, `dependentSchemas`) need no
   flag, since a repeat changes no answer. Rejected: requiring unique names of every `Instance` with a debug
